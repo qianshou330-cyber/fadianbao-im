@@ -210,10 +210,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v${APP_VERSION}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/* --clobber
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" release_assets/* --clobber
           else
-            gh release create "$TAG" release_assets/* \
+            gh release create "$TAG" -R "$REPO" release_assets/* \
               --title "发电报 ${TAG} — Windows 安装包 + Android APK" \
-              --notes "发电报 (FaDianBao) ${TAG} 私有化多端正式版。\n\n- **Windows 安装包**：\`FaDianBao-Setup-${APP_VERSION}.exe\`（内置 MSVC 运行库，双击安装即用，已在 windows-latest 实机静默安装并启动验收通过）\n- **Windows 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`\n- **Android 手机端**：\`FaDianBao-Android-${APP_VERSION}.apk\`（包名 \`com.fadianbao.im\`）"
+              --notes "发电报 (FaDianBao) ${TAG} 私有化多端正式版。
+
+- **Windows 安装包**：\`FaDianBao-Setup-${APP_VERSION}.exe\`（内置 MSVC 运行库，双击安装即用，已在 windows-latest 实机静默安装并启动验收通过）
+- **Windows 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
+- **Android 手机端**：\`FaDianBao-Android-${APP_VERSION}.apk\`（包名 \`com.fadianbao.im\`）"
           fi
