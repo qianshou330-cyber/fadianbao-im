@@ -43,12 +43,12 @@ class _BroadcastWorkbenchScreenState extends State<BroadcastWorkbenchScreen> {
   }
 
   Future<void> _pickAttachment({required bool isImage}) async {
-    final res = await FilePicker.platform.pickFiles(
+    final picked = await FilePicker.pickFile(
       type: isImage ? FileType.image : FileType.any,
     );
-    if (res != null && res.files.single.path != null) {
+    if (picked != null && picked.path != null) {
       setState(() {
-        _attachment = File(res.files.single.path!);
+        _attachment = File(picked.path!);
         _attachmentType = isImage ? MsgTypes.image : MsgTypes.file;
       });
     }

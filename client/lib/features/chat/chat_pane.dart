@@ -104,11 +104,11 @@ class _ChatPaneState extends State<ChatPane> {
 
   Future<void> _pickAndSendFile({required bool isImage}) async {
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final picked = await FilePicker.pickFile(
         type: isImage ? FileType.image : FileType.any,
       );
-      if (result == null || result.files.single.path == null) return;
-      final file = File(result.files.single.path!);
+      if (picked == null || picked.path == null) return;
+      final file = File(picked.path!);
       await widget.manager.sendMediaFile(
         conv: widget.conversation,
         file: file,
