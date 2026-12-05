@@ -1,0 +1,1356 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/config"
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wukong"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+)
+
+type ctxKey string
+
+const ctxClaimsKey ctxKey = "claims"
+
+type Claims struct {
+	UID      string `json:"uid"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+	jwt.RegisteredClaims
+}
+
+type Server struct {
+	cfg       config.Config
+	store     store.Store
+	messenger wukong.Messenger
+	router    chi.Router
+}
+
+func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
+	s := &Server{
+		cfg:       cfg,
+		store:     st,
+		messenger: msg,
+	}
+	s.router = s.routes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.router
+}
+
+func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
+	if _, err := s.store.GetUserByUsernameOrPhone(ctx, s.cfg.AdminUsername); err == nil {
+		return nil
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(s.cfg.AdminPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	u := &models.User{
+		UID:          "u_admin",
+		Username:     s.cfg.AdminUsername,
+		Nickname:     "超级管理员",
+		PasswordHash: string(hash),
+		Role:         models.RoleSuperAdmin,
+		Status:       "active",
+	}
+	if err := s.store.CreateUser(ctx, u); err != nil && !errors.Is(err, store.ErrConflict) {
+		return err
+	}
+	// Seed one reusable starter invite code for convenience
+	_ = s.store.CreateInviteCode(ctx, &models.InviteCode{
+		Code:      "FDB2026",
+		CreatedBy: u.UID,
+		MaxUses:   100,
+		Enabled:   true,
+	})
+	return nil
+}
+
+func (s *Server) routes() chi.Router {
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(corsMiddleware)
+
+	r.Get("/api/v1/health", s.handleHealth)
+	r.Get("/api/v1/config/public", s.handlePublicConfig)
+	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
+	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
+
+	r.Post("/api/v1/auth/register", s.handleRegister)
+	r.Post("/api/v1/auth/login", s.handleLogin)
+
+	r.Group(func(pr chi.Router) {
+		pr.Use(s.authMiddleware)
+		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Get("/api/v1/users/search", s.handleSearchUsers)
+
+		// Contacts & Groups
+		pr.Get("/api/v1/contacts", s.handleListContacts)
+		pr.Post("/api/v1/contacts/add", s.handleAddContact)
+		pr.Get("/api/v1/groups", s.handleListGroups)
+		pr.Post("/api/v1/groups", s.handleCreateGroup)
+		pr.Post("/api/v1/groups/{groupID}/members", s.handleAddGroupMembers)
+
+		// Messages, Edit, Anti-Recall & Read receipts
+		pr.Post("/api/v1/messages/send", s.handleSendMessage)
+		pr.Post("/api/v1/messages/edit", s.handleEditMessage)
+		pr.Post("/api/v1/messages/recall", s.handleRecallMessage)
+		pr.Post("/api/v1/messages/read", s.handleReadReceipt)
+		pr.Get("/api/v1/messages/history", s.handleMessageHistory)
+
+		// Folders & Tags
+		pr.Get("/api/v1/folders", s.handleListFolders)
+		pr.Post("/api/v1/folders", s.handleCreateFolder)
+		pr.Patch("/api/v1/folders/{folderID}", s.handleUpdateFolder)
+		pr.Delete("/api/v1/folders/{folderID}", s.handleDeleteFolder)
+		pr.Put("/api/v1/folders/{folderID}/items", s.handleSetFolderItems)
+
+		// Quick Replies & Broadcast
+		pr.Get("/api/v1/quick-replies", s.handleListQuickReplies)
+		pr.Post("/api/v1/quick-replies", s.handleCreateQuickReply)
+		pr.Delete("/api/v1/quick-replies/{id}", s.handleDeleteQuickReply)
+
+		pr.Post("/api/v1/broadcast/tasks", s.handleCreateBroadcastTask)
+		pr.Get("/api/v1/broadcast/tasks", s.handleListBroadcastTasks)
+		pr.Get("/api/v1/broadcast/tasks/{taskID}", s.handleGetBroadcastTask)
+		pr.Post("/api/v1/broadcast/tasks/{taskID}/retry", s.handleRetryBroadcastTask)
+
+		// Media upload
+		pr.Post("/api/v1/media/upload", s.handleMediaUpload)
+
+		// Admin Panel routes
+		pr.Group(func(ar chi.Router) {
+			ar.Use(s.adminMiddleware)
+			ar.Get("/api/v1/admin/users", s.handleAdminListUsers)
+			ar.Post("/api/v1/admin/users", s.handleAdminCreateUser)
+			ar.Get("/api/v1/admin/invites", s.handleAdminListInvites)
+			ar.Post("/api/v1/admin/invites", s.handleAdminCreateInvite)
+			ar.Get("/api/v1/admin/settings", s.handleAdminGetSettings)
+			ar.Patch("/api/v1/admin/settings", s.handleAdminUpdateSettings)
+			ar.Get("/api/v1/admin/audit/recalled", s.handleAdminRecalledAudit)
+			ar.Post("/api/v1/admin/releases", s.handleAdminCreateRelease)
+		})
+	})
+
+	return r
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("Authorization")
+		if !strings.HasPrefix(hdr, "Bearer ") {
+			writeErr(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+		raw := strings.TrimPrefix(hdr, "Bearer ")
+		claims := &Claims{}
+		tok, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+			return []byte(s.cfg.JWTSecret), nil
+		})
+		if err != nil || !tok.Valid {
+			writeErr(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxClaimsKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) adminMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims := getClaims(r.Context())
+		if claims == nil || !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "admin permission required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func getClaims(ctx context.Context) *Claims {
+	c, _ := ctx.Value(ctxClaimsKey).(*Claims)
+	return c
+}
+
+func (s *Server) signJWT(u *models.User) (string, error) {
+	claims := Claims{
+		UID:      u.UID,
+		Username: u.Username,
+		Role:     u.Role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(7 * 24 * time.Hour)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(s.cfg.JWTSecret))
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func canonicalPersonChannel(uidA, uidB string) string {
+	pair := []string{uidA, uidB}
+	sort.Strings(pair)
+	return "p:" + pair[0] + ":" + pair[1]
+}
+
+func auditChannelKey(selfUID, targetChannelID string, channelType uint8) string {
+	if channelType == models.ChannelTypePerson {
+		return canonicalPersonChannel(selfUID, targetChannelID)
+	}
+	return targetChannelID
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	wkOK := true
+	wkErr := ""
+	if s.messenger != nil {
+		if err := s.messenger.Ready(r.Context()); err != nil {
+			wkOK = false
+			wkErr = err.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"brand":          "发电报",
+		"wukongim_ready": wkOK,
+		"wukongim_error": wkErr,
+		"ws_url":         s.cfg.PublicWSURL,
+	})
+}
+
+func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"brand":    "发电报",
+		"ws_url":   s.cfg.PublicWSURL,
+		"api_url":  s.cfg.PublicAPIURL,
+		"settings": settings,
+	})
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username   string `json:"username"`
+		Phone      string `json:"phone"`
+		Nickname   string `json:"nickname"`
+		Password   string `json:"password"`
+		InviteCode string `json:"invite_code"`
+		DeviceFlag uint8  `json:"device_flag"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	req.Nickname = strings.TrimSpace(req.Nickname)
+	if req.Username == "" || len(req.Password) < 6 {
+		writeErr(w, http.StatusBadRequest, "用户名不能为空且密码至少 6 位")
+		return
+	}
+	if req.Nickname == "" {
+		req.Nickname = req.Username
+	}
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	switch settings.RegistrationMode {
+	case models.RegModeAdminOnly:
+		writeErr(w, http.StatusForbidden, "当前仅允许管理员创建账号")
+		return
+	case models.RegModeInviteOnly:
+		if strings.TrimSpace(req.InviteCode) == "" {
+			writeErr(w, http.StatusForbidden, "需要填写有效邀请码才能注册")
+			return
+		}
+		if err := s.store.ConsumeInviteCode(r.Context(), strings.TrimSpace(req.InviteCode)); err != nil {
+			writeErr(w, http.StatusForbidden, "邀请码无效、已过期或已用完")
+			return
+		}
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "hash error")
+		return
+	}
+	u := &models.User{
+		UID:          "u_" + randomHex(6),
+		Username:     req.Username,
+		Phone:        strings.TrimSpace(req.Phone),
+		Nickname:     req.Nickname,
+		PasswordHash: string(hash),
+		Role:         models.RoleMember,
+		Status:       "active",
+	}
+	if err := s.store.CreateUser(r.Context(), u); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "该用户名已被占用")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.finishAuthResponse(w, r, u, req.DeviceFlag)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Login      string `json:"login"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		DeviceFlag uint8  `json:"device_flag"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	login := strings.TrimSpace(req.Login)
+	if login == "" {
+		login = strings.TrimSpace(req.Username)
+	}
+	u, err := s.store.GetUserByUsernameOrPhone(r.Context(), login)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
+		return
+	}
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)) != nil {
+		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
+		return
+	}
+	s.finishAuthResponse(w, r, u, req.DeviceFlag)
+}
+
+func (s *Server) finishAuthResponse(w http.ResponseWriter, r *http.Request, u *models.User, deviceFlag uint8) {
+	jwtToken, err := s.signJWT(u)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to sign jwt")
+		return
+	}
+	imToken := randomHex(20)
+	if s.messenger != nil {
+		if err := s.messenger.RegisterUserToken(r.Context(), u.UID, imToken, deviceFlag, 1); err != nil {
+			log.Printf("warn: register wukong token for %s failed: %v", u.UID, err)
+		}
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":    jwtToken,
+		"im_token": imToken,
+		"ws_url":   s.cfg.PublicWSURL,
+		"user":     u,
+		"settings": settings,
+	})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":     u,
+		"settings": settings,
+		"ws_url":   s.cfg.PublicWSURL,
+	})
+}
+
+func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	users, err := s.store.ListUsers(r.Context(), q, 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	contacts, err := s.store.ListContacts(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"contacts": contacts})
+}
+
+func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		PeerUID  string `json:"peer_uid"`
+		Username string `json:"username"`
+		Remark   string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var peer *models.User
+	var err error
+	if req.PeerUID != "" {
+		peer, err = s.store.GetUserByUID(r.Context(), req.PeerUID)
+	} else {
+		peer, err = s.store.GetUserByUsernameOrPhone(r.Context(), strings.TrimSpace(req.Username))
+	}
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "目标用户不存在")
+		return
+	}
+	if peer.UID == claims.UID {
+		writeErr(w, http.StatusBadRequest, "不能添加自己为好友")
+		return
+	}
+	if err := s.store.AddFriend(r.Context(), claims.UID, peer.UID, strings.TrimSpace(req.Remark)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"contact": models.Contact{
+			UID:       peer.UID,
+			Username:  peer.Username,
+			Nickname:  peer.Nickname,
+			AvatarURL: peer.AvatarURL,
+			Role:      peer.Role,
+			Remark:    strings.TrimSpace(req.Remark),
+		},
+	})
+}
+
+func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	groups, err := s.store.ListGroupsForUser(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Name         string   `json:"name"`
+		MemberUIDs   []string `json:"member_uids"`
+		Announcement string   `json:"announcement"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeErr(w, http.StatusBadRequest, "群名称不能为空")
+		return
+	}
+	members := append([]string{claims.UID}, req.MemberUIDs...)
+	unique := dedupStrings(members)
+	g := &models.Group{
+		GroupID:      "g_" + randomHex(6),
+		Name:         req.Name,
+		OwnerUID:     claims.UID,
+		Announcement: req.Announcement,
+		MemberUIDs:   unique,
+	}
+	if err := s.store.CreateGroup(r.Context(), g); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.messenger != nil {
+		if err := s.messenger.UpsertChannel(r.Context(), g.GroupID, models.ChannelTypeGroup, unique); err != nil {
+			log.Printf("warn: wukong upsert group %s failed: %v", g.GroupID, err)
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
+}
+
+func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
+	groupID := chi.URLParam(r, "groupID")
+	var req struct {
+		MemberUIDs []string `json:"member_uids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.AddGroupMembers(r.Context(), groupID, req.MemberUIDs); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.messenger != nil && len(req.MemberUIDs) > 0 {
+		_ = s.messenger.AddSubscribers(r.Context(), groupID, models.ChannelTypeGroup, req.MemberUIDs)
+	}
+	g, err := s.store.GetGroup(r.Context(), groupID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "group not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+}
+
+func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		MessageID   string         `json:"message_id"`
+		ChannelID   string         `json:"channel_id"`
+		ChannelType uint8          `json:"channel_type"`
+		Payload     map[string]any `json:"payload"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelID == "" || req.Payload == nil {
+		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.MessageID == "" {
+		req.MessageID = uuid.NewString()
+	}
+	req.Payload["message_id"] = req.MessageID
+	req.Payload["from_uid"] = claims.UID
+	req.Payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+
+	msgType := models.MsgTypeText
+	if t, ok := req.Payload["type"].(float64); ok {
+		msgType = int(t)
+	}
+	payloadBytes, _ := json.Marshal(req.Payload)
+
+	audit := &models.AuditMessage{
+		MessageID:   req.MessageID,
+		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
+		ChannelType: req.ChannelType,
+		FromUID:     claims.UID,
+		MsgType:     msgType,
+		PayloadJSON: string(payloadBytes),
+	}
+	if err := s.store.SaveAuditMessage(r.Context(), audit); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.messenger != nil {
+		if err := s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, payloadBytes); err != nil {
+			writeErr(w, http.StatusBadGateway, "实时通道投递失败: "+err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"message": audit,
+	})
+}
+
+func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		MessageID   string `json:"message_id"`
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		NewText     string `json:"new_text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	orig, err := s.store.GetAuditMessage(r.Context(), req.MessageID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "message not found")
+		return
+	}
+	if orig.FromUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅可编辑自己的消息")
+		return
+	}
+	var payload map[string]any
+	_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
+	if payload == nil {
+		payload = map[string]any{"type": models.MsgTypeText}
+	}
+	var hist []map[string]any
+	_ = json.Unmarshal([]byte(orig.EditHistoryJSON), &hist)
+	hist = append(hist, map[string]any{
+		"old_text":  payload["text"],
+		"edited_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	payload["text"] = req.NewText
+	payload["edited_at"] = time.Now().UTC().Format(time.RFC3339)
+
+	newPayloadBytes, _ := json.Marshal(payload)
+	histBytes, _ := json.Marshal(hist)
+	if err := s.store.MarkMessageEdited(r.Context(), req.MessageID, string(newPayloadBytes), string(histBytes)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cmdPayload, _ := json.Marshal(map[string]any{
+		"type":          models.MsgTypeEdit,
+		"target_msg_id": req.MessageID,
+		"new_text":      req.NewText,
+		"edited_at":     time.Now().UTC().Format(time.RFC3339),
+		"operator_uid":  claims.UID,
+	})
+	if s.messenger != nil && req.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "edited", "message_id": req.MessageID})
+}
+
+func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		MessageID   string `json:"message_id"`
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	orig, err := s.store.GetAuditMessage(r.Context(), req.MessageID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "message not found")
+		return
+	}
+	if orig.FromUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "无权撤回此消息")
+		return
+	}
+	// Permanent server-side audit retention: NEVER delete original payload!
+	if err := s.store.MarkMessageRecalled(r.Context(), req.MessageID, claims.UID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	cmdPayload, _ := json.Marshal(map[string]any{
+		"type":               models.MsgTypeRecall,
+		"target_msg_id":      req.MessageID,
+		"operator_uid":       claims.UID,
+		"recalled_at":        time.Now().UTC().Format(time.RFC3339),
+		"anti_recall_policy": settings.AntiRecallPolicy,
+	})
+	if s.messenger != nil && req.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "recalled",
+		"message_id":         req.MessageID,
+		"anti_recall_policy": settings.AntiRecallPolicy,
+	})
+}
+
+func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		LastMsgID   string `json:"last_msg_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	cmdPayload, _ := json.Marshal(map[string]any{
+		"type":        models.MsgTypeRead,
+		"channel_id":  req.ChannelID,
+		"last_msg_id": req.LastMsgID,
+		"reader_uid":  claims.UID,
+		"read_at":     time.Now().UTC().Format(time.RFC3339),
+	})
+	if s.messenger != nil && req.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	channelID := r.URL.Query().Get("channel_id")
+	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if chTypeInt == 0 {
+		chTypeInt = models.ChannelTypePerson
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 100
+	}
+	auditKey := auditChannelKey(claims.UID, channelID, uint8(chTypeInt))
+	msgs, err := s.store.ListChannelMessages(r.Context(), auditKey, uint8(chTypeInt), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+	for i := range msgs {
+		if msgs[i].IsRecalled && !allowOriginal {
+			redacted, _ := json.Marshal(map[string]any{
+				"type":       models.MsgTypeText,
+				"message_id": msgs[i].MessageID,
+				"text":       "[对方已撤回一条消息]",
+				"redacted":   true,
+			})
+			msgs[i].PayloadJSON = string(redacted)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":           msgs,
+		"anti_recall_policy": settings.AntiRecallPolicy,
+	})
+}
+
+func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	folders, err := s.store.ListFolders(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
+}
+
+func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Name      string              `json:"name"`
+		ColorHex  string              `json:"color_hex"`
+		IconName  string              `json:"icon_name"`
+		SortOrder int                 `json:"sort_order"`
+		Items     []models.FolderItem `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "分组名称不能为空")
+		return
+	}
+	if req.ColorHex == "" {
+		req.ColorHex = "#16A34A"
+	}
+	if req.IconName == "" {
+		req.IconName = "folder"
+	}
+	f := &models.Folder{
+		ID:        "fld_" + randomHex(6),
+		OwnerUID:  claims.UID,
+		Name:      strings.TrimSpace(req.Name),
+		ColorHex:  req.ColorHex,
+		IconName:  req.IconName,
+		SortOrder: req.SortOrder,
+		Items:     req.Items,
+	}
+	if err := s.store.CreateFolder(r.Context(), f); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(req.Items) > 0 {
+		_ = s.store.SetFolderItems(r.Context(), claims.UID, f.ID, req.Items)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"folder": f})
+}
+
+func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	folderID := chi.URLParam(r, "folderID")
+	var req struct {
+		Name      string `json:"name"`
+		ColorHex  string `json:"color_hex"`
+		IconName  string `json:"icon_name"`
+		SortOrder int    `json:"sort_order"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.UpdateFolder(r.Context(), claims.UID, folderID, req.Name, req.ColorHex, req.IconName, req.SortOrder); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated"})
+}
+
+func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	folderID := chi.URLParam(r, "folderID")
+	if err := s.store.DeleteFolder(r.Context(), claims.UID, folderID); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+func (s *Server) handleSetFolderItems(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	folderID := chi.URLParam(r, "folderID")
+	var req struct {
+		Items []models.FolderItem `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetFolderItems(r.Context(), claims.UID, folderID, req.Items); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleListQuickReplies(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	items, err := s.store.ListQuickReplies(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"quick_replies": items})
+}
+
+func (s *Server) handleCreateQuickReply(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Category string `json:"category"`
+		Title    string `json:"title"`
+		Content  string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Content) == "" {
+		writeErr(w, http.StatusBadRequest, "标题和话术内容不能为空")
+		return
+	}
+	if req.Category == "" {
+		req.Category = "常用"
+	}
+	qr := &models.QuickReply{
+		ID:       "qr_" + randomHex(6),
+		OwnerUID: claims.UID,
+		Category: req.Category,
+		Title:    strings.TrimSpace(req.Title),
+		Content:  req.Content,
+	}
+	if err := s.store.CreateQuickReply(r.Context(), qr); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"quick_reply": qr})
+}
+
+func (s *Server) handleDeleteQuickReply(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	if err := s.store.DeleteQuickReply(r.Context(), claims.UID, id); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+type broadcastTargetInput struct {
+	ChannelID   string `json:"channel_id"`
+	ChannelType uint8  `json:"channel_type"`
+	TargetName  string `json:"target_name"`
+}
+
+func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	settings, _ := s.store.GetSettings(r.Context())
+	if settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "管理员已限制当前仅管理员可使用群发功能")
+		return
+	}
+	var req struct {
+		Title        string                 `json:"title"`
+		TemplateText string                 `json:"template_text"`
+		MediaFileID  string                 `json:"media_file_id"`
+		MediaType    int                    `json:"media_type"`
+		ThrottleMS   int                    `json:"throttle_ms"`
+		Targets      []broadcastTargetInput `json:"targets"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.TemplateText) == "" && req.MediaFileID == "" {
+		writeErr(w, http.StatusBadRequest, "群发内容和附件不能同时为空")
+		return
+	}
+	if len(req.Targets) == 0 {
+		writeErr(w, http.StatusBadRequest, "请至少选择一个群发目标")
+		return
+	}
+	if req.ThrottleMS < 0 {
+		req.ThrottleMS = 250
+	}
+	if req.MediaType == 0 {
+		req.MediaType = models.MsgTypeText
+	}
+	task := &models.BroadcastTask{
+		ID:           "bc_" + randomHex(6),
+		OwnerUID:     claims.UID,
+		Title:        req.Title,
+		TemplateText: req.TemplateText,
+		MediaFileID:  req.MediaFileID,
+		MediaType:    req.MediaType,
+		ThrottleMS:   req.ThrottleMS,
+		Status:       "running",
+	}
+	targets := make([]models.BroadcastTarget, 0, len(req.Targets))
+	for _, t := range req.Targets {
+		chType := t.ChannelType
+		if chType == 0 {
+			chType = models.ChannelTypePerson
+		}
+		name := t.TargetName
+		if name == "" {
+			name = t.ChannelID
+		}
+		rendered := strings.ReplaceAll(req.TemplateText, "{nickname}", name)
+		rendered = strings.ReplaceAll(rendered, "{昵称}", name)
+		targets = append(targets, models.BroadcastTarget{
+			ChannelID:    t.ChannelID,
+			ChannelType:  chType,
+			TargetName:   name,
+			RenderedText: rendered,
+			Status:       "pending",
+		})
+	}
+	if err := s.store.CreateBroadcastTask(r.Context(), task, targets); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Dispatch synchronously if tiny & fast (throttle == 0) or asynchronously with throttle
+	if task.ThrottleMS == 0 {
+		s.executeBroadcast(context.Background(), task)
+		updated, _ := s.store.GetBroadcastTask(r.Context(), claims.UID, task.ID)
+		writeJSON(w, http.StatusCreated, map[string]any{"task": updated})
+		return
+	}
+	go s.executeBroadcast(context.Background(), task)
+	writeJSON(w, http.StatusCreated, map[string]any{"task": task})
+}
+
+func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTask) {
+	sent := 0
+	failed := 0
+	for i, tg := range task.Targets {
+		if tg.Status == "sent" {
+			sent++
+			continue
+		}
+		if i > 0 && task.ThrottleMS > 0 {
+			time.Sleep(time.Duration(task.ThrottleMS) * time.Millisecond)
+		}
+		msgID := uuid.NewString()
+		payload := map[string]any{
+			"type":         task.MediaType,
+			"message_id":   msgID,
+			"from_uid":     task.OwnerUID,
+			"text":         tg.RenderedText,
+			"broadcast_id": task.ID,
+			"sent_at":      time.Now().UTC().Format(time.RFC3339),
+		}
+		if task.MediaFileID != "" {
+			payload["file_id"] = task.MediaFileID
+			payload["url"] = strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + task.MediaFileID
+		}
+		payloadBytes, _ := json.Marshal(payload)
+		var sendErr error
+		if s.messenger != nil {
+			sendErr = s.messenger.SendMessage(ctx, task.OwnerUID, tg.ChannelID, tg.ChannelType, payloadBytes)
+		}
+		if sendErr != nil {
+			failed++
+			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", sendErr.Error())
+		} else {
+			sent++
+			_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
+				MessageID:   msgID,
+				ChannelID:   auditChannelKey(task.OwnerUID, tg.ChannelID, tg.ChannelType),
+				ChannelType: tg.ChannelType,
+				FromUID:     task.OwnerUID,
+				MsgType:     task.MediaType,
+				PayloadJSON: string(payloadBytes),
+			})
+			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "sent", "")
+		}
+		_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
+	}
+	finalStatus := "completed"
+	if failed > 0 && sent == 0 {
+		finalStatus = "failed"
+	} else if failed > 0 {
+		finalStatus = "partial"
+	}
+	_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, finalStatus, sent, failed, true)
+}
+
+func (s *Server) handleListBroadcastTasks(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	tasks, err := s.store.ListBroadcastTasks(r.Context(), claims.UID, 30)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleGetBroadcastTask(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	taskID := chi.URLParam(r, "taskID")
+	task, err := s.store.GetBroadcastTask(r.Context(), claims.UID, taskID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+func (s *Server) handleRetryBroadcastTask(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	taskID := chi.URLParam(r, "taskID")
+	task, err := s.store.GetBroadcastTask(r.Context(), claims.UID, taskID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	if task.ThrottleMS == 0 {
+		s.executeBroadcast(context.Background(), task)
+		updated, _ := s.store.GetBroadcastTask(r.Context(), claims.UID, taskID)
+		writeJSON(w, http.StatusOK, map[string]any{"task": updated})
+		return
+	}
+	go s.executeBroadcast(context.Background(), task)
+	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	maxBytes := s.cfg.MaxUploadMB << 20
+	if err := r.ParseMultipartForm(maxBytes); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid multipart form")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "missing file field")
+		return
+	}
+	defer file.Close()
+
+	kind := r.FormValue("kind")
+	if kind == "" {
+		kind = "file"
+	}
+	durationMS, _ := strconv.Atoi(r.FormValue("duration_ms"))
+
+	if err := os.MkdirAll(s.cfg.MediaDir, 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	fileID := "f_" + randomHex(8)
+	ext := filepath.Ext(header.Filename)
+	storageKey := fileID + ext
+	dstPath := filepath.Join(s.cfg.MediaDir, storageKey)
+	dst, err := os.Create(dstPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h := sha256.New()
+	written, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(file, maxBytes+1))
+	dst.Close()
+	if err != nil {
+		_ = os.Remove(dstPath)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if written > maxBytes {
+		_ = os.Remove(dstPath)
+		writeErr(w, http.StatusRequestEntityTooLarge, "文件超出大小限制")
+		return
+	}
+	mimeType := header.Header.Get("Content-Type")
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	mf := &models.MediaFile{
+		FileID:      fileID,
+		UploaderUID: claims.UID,
+		Kind:        kind,
+		FileName:    header.Filename,
+		MimeType:    mimeType,
+		SizeBytes:   written,
+		SHA256:      hex.EncodeToString(h.Sum(nil)),
+		StorageKey:  storageKey,
+		DurationMS:  durationMS,
+		URL:         strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + fileID,
+	}
+	if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
+		_ = os.Remove(dstPath)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"file": mf})
+}
+
+func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileID")
+	mf, err := s.store.GetMediaFile(r.Context(), fileID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	fullPath := filepath.Join(s.cfg.MediaDir, mf.StorageKey)
+	w.Header().Set("Content-Type", mf.MimeType)
+	w.Header().Set("X-Content-SHA256", mf.SHA256)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mf.FileName))
+	http.ServeFile(w, r, fullPath)
+}
+
+func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
+	platform := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform")))
+	if platform == "" {
+		platform = "windows"
+	}
+	curCode, _ := strconv.Atoi(r.URL.Query().Get("version_code"))
+	latest, err := s.store.GetLatestRelease(r.Context(), platform)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"has_update": false,
+			"platform":   platform,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_update": latest.VersionCode > curCode,
+		"platform":   platform,
+		"latest":     latest,
+	})
+}
+
+func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListUsers(r.Context(), r.URL.Query().Get("q"), 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Phone    string `json:"phone"`
+		Nickname string `json:"nickname"`
+		Password string `json:"password"`
+		Role     string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.Username) == "" || len(req.Password) < 6 {
+		writeErr(w, http.StatusBadRequest, "用户名不能为空且密码至少 6 位")
+		return
+	}
+	if req.Nickname == "" {
+		req.Nickname = req.Username
+	}
+	if req.Role != models.RoleAdmin && req.Role != models.RoleSuperAdmin {
+		req.Role = models.RoleMember
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	u := &models.User{
+		UID:          "u_" + randomHex(6),
+		Username:     strings.TrimSpace(req.Username),
+		Phone:        strings.TrimSpace(req.Phone),
+		Nickname:     strings.TrimSpace(req.Nickname),
+		PasswordHash: string(hash),
+		Role:         req.Role,
+		Status:       "active",
+	}
+	if err := s.store.CreateUser(r.Context(), u); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "用户名已存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+}
+
+func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) {
+	invs, err := s.store.ListInviteCodes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": invs})
+}
+
+func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Code      string `json:"code"`
+		MaxUses   int    `json:"max_uses"`
+		ValidDays int    `json:"valid_days"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	code := strings.ToUpper(strings.TrimSpace(req.Code))
+	if code == "" {
+		code = "FDB-" + strings.ToUpper(randomHex(3))
+	}
+	if req.MaxUses <= 0 {
+		req.MaxUses = 10
+	}
+	var exp *time.Time
+	if req.ValidDays > 0 {
+		t := time.Now().Add(time.Duration(req.ValidDays) * 24 * time.Hour)
+		exp = &t
+	}
+	inv := &models.InviteCode{
+		Code:      code,
+		CreatedBy: claims.UID,
+		MaxUses:   req.MaxUses,
+		Enabled:   true,
+		ExpiresAt: exp,
+	}
+	if err := s.store.CreateInviteCode(r.Context(), inv); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"invite": inv})
+}
+
+func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
+}
+
+func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req models.SystemSettings
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.UpdateSettings(r.Context(), req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetSettings(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
+}
+
+func (s *Server) handleAdminRecalledAudit(w http.ResponseWriter, r *http.Request) {
+	msgs, err := s.store.ListRecalledMessages(r.Context(), 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recalled_messages": msgs})
+}
+
+func (s *Server) handleAdminCreateRelease(w http.ResponseWriter, r *http.Request) {
+	var req models.AppRelease
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Platform = strings.ToLower(strings.TrimSpace(req.Platform))
+	if req.Platform != "windows" && req.Platform != "android" {
+		writeErr(w, http.StatusBadRequest, "platform must be windows or android")
+		return
+	}
+	if err := s.store.CreateRelease(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"release": req})
+}
+
+func dedupStrings(in []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg})
+}

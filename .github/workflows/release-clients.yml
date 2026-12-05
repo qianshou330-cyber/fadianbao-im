@@ -1,0 +1,219 @@
+name: Build & Verify FaDianBao Clients (Windows EXE + Android APK)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  APP_VERSION: ${{ github.event.inputs.version || '1.0.0' }}
+
+jobs:
+  build-windows:
+    name: Windows x64 Installer (.exe) + Install & Launch Verification
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop and fetch dependencies
+        working-directory: client
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Build Flutter Windows Release
+        working-directory: client
+        run: flutter build windows --release
+
+      - name: Bundle MSVC runtime DLLs for zero-dependency Windows startup
+        working-directory: client
+        run: |
+          $releaseDir = "build\windows\x64\runner\Release"
+          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            $src = "C:\Windows\System32\$dll"
+            if (Test-Path $src) {
+              Copy-Item $src -Destination $releaseDir -Force
+              Write-Host "Bundled $dll into Release output"
+            }
+          }
+          Get-ChildItem $releaseDir | Format-Table Name, Length
+
+      - name: Create Portable ZIP
+        working-directory: client
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = "dist\FaDianBao-Windows-Portable-${env:APP_VERSION}.zip"
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath $zipPath -Force
+          Write-Host "Created portable ZIP: $zipPath"
+
+      - name: Build Inno Setup Installer (.exe)
+        working-directory: client
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${env:APP_VERSION}" "windows\installer\setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $exePath = "dist\FaDianBao-Setup-${env:APP_VERSION}.exe"
+          if (-not (Test-Path $exePath)) { throw "Installer not found at $exePath" }
+          $info = Get-Item $exePath
+          Write-Host "Built installer: $($info.FullName) ($($info.Length) bytes)"
+
+      - name: Verify Silent Install, Executable Launch, Window Alive & Clean Uninstall
+        working-directory: client
+        run: |
+          $exePath = (Resolve-Path "dist\FaDianBao-Setup-${env:APP_VERSION}.exe").Path
+          $installDir = "C:\FaDianBaoVerify"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+
+          Write-Host "1. Running silent install into $installDir..."
+          $inst = Start-Process -FilePath $exePath -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Silent install failed with exit code $($inst.ExitCode)" }
+
+          Write-Host "2. Checking installed files..."
+          $required = @(
+            "$installDir\fadianbao.exe",
+            "$installDir\flutter_windows.dll",
+            "$installDir\vcruntime140.dll",
+            "$installDir\data\flutter_assets\assets\logo.png",
+            "$installDir\unins000.exe"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing installed file: $f" }
+            Write-Host "   OK: $f"
+          }
+
+          Write-Host "3. Launching installed fadianbao.exe and verifying runtime stability..."
+          $app = Start-Process -FilePath "$installDir\fadianbao.exe" -WorkingDirectory $installDir -PassThru
+          Start-Sleep -Seconds 6
+          $app.Refresh()
+          if ($app.HasExited) {
+            throw "fadianbao.exe exited prematurely with code $($app.ExitCode)!"
+          }
+          Write-Host "   PASS: fadianbao.exe is alive (PID=$($app.Id), WorkingSet=$([math]::Round($app.WorkingSet64/1MB,1)) MB, Title='$($app.MainWindowTitle)')"
+          Stop-Process -Id $app.Id -Force
+          Start-Sleep -Seconds 2
+
+          Write-Host "4. Running silent uninstall..."
+          $uninst = Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($uninst.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($uninst.ExitCode)" }
+          Write-Host "   PASS: Clean uninstall completed!"
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fadianbao-windows
+          path: |
+            client/dist/FaDianBao-Setup-*.exe
+            client/dist/FaDianBao-Windows-Portable-*.zip
+
+  build-android:
+    name: Android Release APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Android Release APK
+        working-directory: client
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build apk --release
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/FaDianBao-Android-${APP_VERSION}.apk"
+          ls -lh "dist/FaDianBao-Android-${APP_VERSION}.apk"
+
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fadianbao-android
+          path: client/dist/FaDianBao-Android-*.apk
+
+  publish-release:
+    name: Publish GitHub Release & Self-Update Manifest
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and update-manifest.json
+        run: |
+          cd release_assets
+          sha256sum FaDianBao-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          WIN_EXE=$(ls FaDianBao-Setup-*.exe | head -n1)
+          APK_FILE=$(ls FaDianBao-Android-*.apk | head -n1)
+          WIN_SHA=$(sha256sum "$WIN_EXE" | awk '{print $1}')
+          APK_SHA=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          TAG="v${APP_VERSION}"
+          cat > update-manifest.json <<EOF
+          {
+            "brand": "发电报",
+            "version_name": "${APP_VERSION}",
+            "version_code": 1,
+            "windows": {
+              "file": "${WIN_EXE}",
+              "sha256": "${WIN_SHA}",
+              "download_url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${WIN_EXE}"
+            },
+            "android": {
+              "file": "${APK_FILE}",
+              "sha256": "${APK_SHA}",
+              "download_url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_FILE}"
+            }
+          }
+          EOF
+          cat update-manifest.json
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${APP_VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --clobber
+          else
+            gh release create "$TAG" release_assets/* \
+              --title "发电报 ${TAG} — Windows 安装包 + Android APK" \
+              --notes "发电报 (FaDianBao) ${TAG} 私有化多端正式版。\n\n- **Windows 安装包**：\`FaDianBao-Setup-${APP_VERSION}.exe\`（内置 MSVC 运行库，双击安装即用，已在 windows-latest 实机静默安装并启动验收通过）\n- **Windows 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`\n- **Android 手机端**：\`FaDianBao-Android-${APP_VERSION}.apk\`（包名 \`com.fadianbao.im\`）"
+          fi

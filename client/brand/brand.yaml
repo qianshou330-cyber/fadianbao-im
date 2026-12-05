@@ -1,0 +1,15 @@
+# 发电报 (FaDianBao) 单一品牌配置文件
+# 修改后执行: python3 scripts/generate_icons.py && dart run scripts/apply_brand.dart
+app_name: "发电报"
+app_name_en: "FaDianBao"
+app_subtitle: "私有化多端即时通讯工作台"
+package_id: "com.fadianbao.im"
+version_name: "1.0.0"
+version_code: 1
+default_api_url: "http://127.0.0.1:8080"
+default_ws_url: "ws://127.0.0.1:5200"
+primary_color_hex: "#16A34A"
+accent_color_hex: "#22C55E"
+copyright: "Copyright (c) 2026 发电报 (FaDianBao). All rights reserved."
+publisher: "发电报团队"
+logo_source: "brand/logo_source.png"

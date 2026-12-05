@@ -1,0 +1,568 @@
+package store
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"fadianbao/server/internal/models"
+)
+
+// MemoryStore provides a thread-safe in-memory store for fast unit & handler testing.
+type MemoryStore struct {
+	mu             sync.RWMutex
+	nextID         int64
+	users          map[string]*models.User
+	invites        map[string]*models.InviteCode
+	settings       models.SystemSettings
+	friends        map[string]map[string]string
+	groups         map[string]*models.Group
+	messages       map[string]*models.AuditMessage
+	messageOrder   []string
+	folders        map[string]*models.Folder
+	quickReplies   map[string]*models.QuickReply
+	broadcastTasks map[string]*models.BroadcastTask
+	mediaFiles     map[string]*models.MediaFile
+	releases       []models.AppRelease
+}
+
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		nextID:         1,
+		users:          make(map[string]*models.User),
+		invites:        make(map[string]*models.InviteCode),
+		settings:       DefaultSettings(),
+		friends:        make(map[string]map[string]string),
+		groups:         make(map[string]*models.Group),
+		messages:       make(map[string]*models.AuditMessage),
+		folders:        make(map[string]*models.Folder),
+		quickReplies:   make(map[string]*models.QuickReply),
+		broadcastTasks: make(map[string]*models.BroadcastTask),
+		mediaFiles:     make(map[string]*models.MediaFile),
+	}
+}
+
+func (m *MemoryStore) Close()                             {}
+func (m *MemoryStore) InitSchema(_ context.Context) error { return nil }
+
+func (m *MemoryStore) CreateUser(_ context.Context, u *models.User) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ex := range m.users {
+		if ex.Username == u.Username {
+			return ErrConflict
+		}
+	}
+	u.ID = m.nextID
+	m.nextID++
+	u.CreatedAt = time.Now()
+	cp := *u
+	m.users[u.UID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) GetUserByUsernameOrPhone(_ context.Context, login string) (*models.User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, u := range m.users {
+		if u.Username == login || (u.Phone != "" && u.Phone == login) {
+			cp := *u
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) GetUserByUID(_ context.Context, uid string) (*models.User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	u, ok := m.users[uid]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *u
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListUsers(_ context.Context, query string, limit int) ([]models.User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]models.User, 0)
+	for _, u := range m.users {
+		if q == "" || strings.Contains(strings.ToLower(u.Username), q) || strings.Contains(strings.ToLower(u.Nickname), q) || strings.Contains(strings.ToLower(u.Phone), q) {
+			out = append(out, *u)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CreateInviteCode(_ context.Context, inv *models.InviteCode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.invites[inv.Code]; exists {
+		return ErrConflict
+	}
+	inv.CreatedAt = time.Now()
+	cp := *inv
+	m.invites[inv.Code] = &cp
+	return nil
+}
+
+func (m *MemoryStore) ListInviteCodes(_ context.Context) ([]models.InviteCode, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.InviteCode, 0, len(m.invites))
+	for _, inv := range m.invites {
+		out = append(out, *inv)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ConsumeInviteCode(_ context.Context, code string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inv, ok := m.invites[code]
+	if !ok || !inv.Enabled || inv.UsedCount >= inv.MaxUses {
+		return ErrNotFound
+	}
+	if inv.ExpiresAt != nil && inv.ExpiresAt.Before(time.Now()) {
+		return ErrNotFound
+	}
+	inv.UsedCount++
+	return nil
+}
+
+func (m *MemoryStore) GetSettings(_ context.Context) (models.SystemSettings, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settings, nil
+}
+
+func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s.RegistrationMode != "" {
+		m.settings.RegistrationMode = s.RegistrationMode
+	}
+	if s.AntiRecallPolicy != "" {
+		m.settings.AntiRecallPolicy = s.AntiRecallPolicy
+	}
+	if s.BroadcastPolicy != "" {
+		m.settings.BroadcastPolicy = s.BroadcastPolicy
+	}
+	return nil
+}
+
+func (m *MemoryStore) AddFriend(_ context.Context, userUID, peerUID, remark string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.friends[userUID] == nil {
+		m.friends[userUID] = make(map[string]string)
+	}
+	m.friends[userUID][peerUID] = remark
+	if m.friends[peerUID] == nil {
+		m.friends[peerUID] = make(map[string]string)
+	}
+	if _, exists := m.friends[peerUID][userUID]; !exists {
+		m.friends[peerUID][userUID] = ""
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListContacts(_ context.Context, userUID string) ([]models.Contact, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.Contact, 0)
+	for peerUID, remark := range m.friends[userUID] {
+		if u, ok := m.users[peerUID]; ok {
+			out = append(out, models.Contact{
+				UID:       u.UID,
+				Username:  u.Username,
+				Nickname:  u.Nickname,
+				AvatarURL: u.AvatarURL,
+				Role:      u.Role,
+				Remark:    remark,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CreateGroup(_ context.Context, g *models.Group) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g.CreatedAt = time.Now()
+	cp := *g
+	cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	m.groups[g.GroupID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) AddGroupMembers(_ context.Context, groupID string, memberUIDs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.groups[groupID]
+	if !ok {
+		return ErrNotFound
+	}
+	existing := make(map[string]bool)
+	for _, u := range g.MemberUIDs {
+		existing[u] = true
+	}
+	for _, u := range memberUIDs {
+		if !existing[u] {
+			g.MemberUIDs = append(g.MemberUIDs, u)
+			existing[u] = true
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListGroupsForUser(_ context.Context, userUID string) ([]models.Group, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.Group, 0)
+	for _, g := range m.groups {
+		for _, uid := range g.MemberUIDs {
+			if uid == userUID {
+				cp := *g
+				cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+				out = append(out, cp)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) GetGroup(_ context.Context, groupID string) (*models.Group, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *g
+	cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	return &cp, nil
+}
+
+func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.messages[msg.MessageID]; exists {
+		return nil
+	}
+	if msg.EditHistoryJSON == "" {
+		msg.EditHistoryJSON = "[]"
+	}
+	msg.CreatedAt = time.Now()
+	cp := *msg
+	m.messages[msg.MessageID] = &cp
+	m.messageOrder = append(m.messageOrder, msg.MessageID)
+	return nil
+}
+
+func (m *MemoryStore) GetAuditMessage(_ context.Context, messageID string) (*models.AuditMessage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	msg, ok := m.messages[messageID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *msg
+	return &cp, nil
+}
+
+func (m *MemoryStore) MarkMessageEdited(_ context.Context, messageID, newPayloadJSON, editHistoryJSON string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msg, ok := m.messages[messageID]
+	if !ok {
+		return ErrNotFound
+	}
+	msg.PayloadJSON = newPayloadJSON
+	msg.IsEdited = true
+	msg.EditHistoryJSON = editHistoryJSON
+	return nil
+}
+
+func (m *MemoryStore) MarkMessageRecalled(_ context.Context, messageID, recalledBy string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msg, ok := m.messages[messageID]
+	if !ok {
+		return ErrNotFound
+	}
+	now := time.Now()
+	msg.IsRecalled = true
+	msg.RecalledBy = recalledBy
+	msg.RecalledAt = &now
+	return nil
+}
+
+func (m *MemoryStore) ListChannelMessages(_ context.Context, channelID string, channelType uint8, limit int) ([]models.AuditMessage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.AuditMessage, 0)
+	for _, id := range m.messageOrder {
+		msg := m.messages[id]
+		if msg.ChannelID == channelID && msg.ChannelType == channelType {
+			out = append(out, *msg)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListRecalledMessages(_ context.Context, limit int) ([]models.AuditMessage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.AuditMessage, 0)
+	for i := len(m.messageOrder) - 1; i >= 0; i-- {
+		msg := m.messages[m.messageOrder[i]]
+		if msg.IsRecalled {
+			out = append(out, *msg)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CreateFolder(_ context.Context, f *models.Folder) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f.CreatedAt = time.Now()
+	if f.Items == nil {
+		f.Items = make([]models.FolderItem, 0)
+	}
+	cp := *f
+	m.folders[f.ID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) UpdateFolder(_ context.Context, ownerUID, folderID, name, colorHex, iconName string, sortOrder int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.folders[folderID]
+	if !ok || f.OwnerUID != ownerUID {
+		return ErrNotFound
+	}
+	f.Name = name
+	f.ColorHex = colorHex
+	f.IconName = iconName
+	f.SortOrder = sortOrder
+	return nil
+}
+
+func (m *MemoryStore) DeleteFolder(_ context.Context, ownerUID, folderID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.folders[folderID]
+	if !ok || f.OwnerUID != ownerUID {
+		return ErrNotFound
+	}
+	delete(m.folders, folderID)
+	return nil
+}
+
+func (m *MemoryStore) SetFolderItems(_ context.Context, ownerUID, folderID string, items []models.FolderItem) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.folders[folderID]
+	if !ok || f.OwnerUID != ownerUID {
+		return ErrNotFound
+	}
+	f.Items = append([]models.FolderItem(nil), items...)
+	return nil
+}
+
+func (m *MemoryStore) ListFolders(_ context.Context, ownerUID string) ([]models.Folder, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.Folder, 0)
+	for _, f := range m.folders {
+		if f.OwnerUID == ownerUID {
+			cp := *f
+			cp.Items = append([]models.FolderItem(nil), f.Items...)
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SortOrder < out[j].SortOrder })
+	return out, nil
+}
+
+func (m *MemoryStore) CreateQuickReply(_ context.Context, qr *models.QuickReply) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	qr.CreatedAt = time.Now()
+	cp := *qr
+	m.quickReplies[qr.ID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) ListQuickReplies(_ context.Context, ownerUID string) ([]models.QuickReply, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.QuickReply, 0)
+	for _, qr := range m.quickReplies {
+		if qr.OwnerUID == ownerUID {
+			out = append(out, *qr)
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteQuickReply(_ context.Context, ownerUID, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	qr, ok := m.quickReplies[id]
+	if !ok || qr.OwnerUID != ownerUID {
+		return ErrNotFound
+	}
+	delete(m.quickReplies, id)
+	return nil
+}
+
+func (m *MemoryStore) CreateBroadcastTask(_ context.Context, task *models.BroadcastTask, targets []models.BroadcastTarget) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task.CreatedAt = time.Now()
+	task.TotalCount = len(targets)
+	tCopy := make([]models.BroadcastTarget, len(targets))
+	for i := range targets {
+		targets[i].ID = m.nextID
+		m.nextID++
+		targets[i].TaskID = task.ID
+		tCopy[i] = targets[i]
+	}
+	task.Targets = tCopy
+	cp := *task
+	cp.Targets = append([]models.BroadcastTarget(nil), tCopy...)
+	m.broadcastTasks[task.ID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) ListBroadcastTasks(_ context.Context, ownerUID string, limit int) ([]models.BroadcastTask, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.BroadcastTask, 0)
+	for _, t := range m.broadcastTasks {
+		if t.OwnerUID == ownerUID {
+			cp := *t
+			cp.Targets = nil
+			out = append(out, cp)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) GetBroadcastTask(_ context.Context, ownerUID, taskID string) (*models.BroadcastTask, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	t, ok := m.broadcastTasks[taskID]
+	if !ok || t.OwnerUID != ownerUID {
+		return nil, ErrNotFound
+	}
+	cp := *t
+	cp.Targets = append([]models.BroadcastTarget(nil), t.Targets...)
+	return &cp, nil
+}
+
+func (m *MemoryStore) UpdateBroadcastTarget(_ context.Context, targetID int64, status, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.broadcastTasks {
+		for i := range t.Targets {
+			if t.Targets[i].ID == targetID {
+				t.Targets[i].Status = status
+				t.Targets[i].ErrorMessage = errMsg
+				if status == "sent" {
+					now := time.Now()
+					t.Targets[i].SentAt = &now
+				}
+				return nil
+			}
+		}
+	}
+	return ErrNotFound
+}
+
+func (m *MemoryStore) UpdateBroadcastTaskStats(_ context.Context, taskID, status string, sentCount, failedCount int, done bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.broadcastTasks[taskID]
+	if !ok {
+		return ErrNotFound
+	}
+	t.Status = status
+	t.SentCount = sentCount
+	t.FailedCount = failedCount
+	if done {
+		now := time.Now()
+		t.CompletedAt = &now
+	}
+	return nil
+}
+
+func (m *MemoryStore) SaveMediaFile(_ context.Context, mf *models.MediaFile) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mf.CreatedAt = time.Now()
+	cp := *mf
+	m.mediaFiles[mf.FileID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) GetMediaFile(_ context.Context, fileID string) (*models.MediaFile, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mf, ok := m.mediaFiles[fileID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *mf
+	return &cp, nil
+}
+
+func (m *MemoryStore) CreateRelease(_ context.Context, rel *models.AppRelease) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rel.ID = m.nextID
+	m.nextID++
+	rel.PublishedAt = time.Now()
+	m.releases = append(m.releases, *rel)
+	return nil
+}
+
+func (m *MemoryStore) GetLatestRelease(_ context.Context, platform string) (*models.AppRelease, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best *models.AppRelease
+	for i := range m.releases {
+		r := m.releases[i]
+		if r.Platform == platform {
+			if best == nil || r.VersionCode > best.VersionCode || (r.VersionCode == best.VersionCode && r.ID > best.ID) {
+				cp := r
+				best = &cp
+			}
+		}
+	}
+	if best == nil {
+		return nil, ErrNotFound
+	}
+	return best, nil
+}

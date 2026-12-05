@@ -1,0 +1,366 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import '../models/models.dart';
+
+class ApiException implements Exception {
+  final int statusCode;
+  final String message;
+  const ApiException(this.statusCode, this.message);
+
+  @override
+  String toString() => message;
+}
+
+class ApiClient {
+  final String baseUrl;
+  final String? jwtToken;
+  final http.Client _http;
+
+  ApiClient(this.baseUrl, {this.jwtToken, http.Client? client})
+      : _http = client ?? http.Client();
+
+  String get _cleanBase => baseUrl.replaceAll(RegExp(r'/+$'), '');
+
+  Map<String, String> get _headers => {
+        'Content-Type': 'application/json',
+        if (jwtToken != null && jwtToken!.isNotEmpty)
+          'Authorization': 'Bearer $jwtToken',
+      };
+
+  Future<Map<String, dynamic>> _handle(http.Response resp) async {
+    final text = utf8.decode(resp.bodyBytes);
+    final data = text.isNotEmpty
+        ? jsonDecode(text) as Map<String, dynamic>
+        : <String, dynamic>{};
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw ApiException(
+        resp.statusCode,
+        (data['error'] as String?) ?? 'HTTP ${resp.statusCode}',
+      );
+    }
+    return data;
+  }
+
+  Future<Map<String, dynamic>> checkHealth() async {
+    final resp = await _http
+        .get(Uri.parse('$_cleanBase/api/v1/health'))
+        .timeout(const Duration(seconds: 5));
+    return _handle(resp);
+  }
+
+  Future<Map<String, dynamic>> getPublicConfig() async {
+    final resp = await _http
+        .get(Uri.parse('$_cleanBase/api/v1/config/public'))
+        .timeout(const Duration(seconds: 5));
+    return _handle(resp);
+  }
+
+  Future<Map<String, dynamic>> login({
+    required String login,
+    required String password,
+    int deviceFlag = 1,
+  }) async {
+    final resp = await _http
+        .post(
+          Uri.parse('$_cleanBase/api/v1/auth/login'),
+          headers: _headers,
+          body: jsonEncode({
+            'login': login,
+            'password': password,
+            'device_flag': deviceFlag,
+          }),
+        )
+        .timeout(const Duration(seconds: 8));
+    return _handle(resp);
+  }
+
+  Future<Map<String, dynamic>> register({
+    required String username,
+    required String password,
+    String nickname = '',
+    String phone = '',
+    String inviteCode = '',
+    int deviceFlag = 1,
+  }) async {
+    final resp = await _http
+        .post(
+          Uri.parse('$_cleanBase/api/v1/auth/register'),
+          headers: _headers,
+          body: jsonEncode({
+            'username': username,
+            'password': password,
+            'nickname': nickname,
+            'phone': phone,
+            'invite_code': inviteCode,
+            'device_flag': deviceFlag,
+          }),
+        )
+        .timeout(const Duration(seconds: 8));
+    return _handle(resp);
+  }
+
+  Future<List<Map<String, dynamic>>> listContacts() async {
+    final data = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/contacts'),
+      headers: _headers,
+    ));
+    return ((data['contacts'] as List?) ?? []).cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> addContact(String username,
+      {String remark = ''}) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/contacts/add'),
+      headers: _headers,
+      body: jsonEncode({'username': username, 'remark': remark}),
+    ));
+  }
+
+  Future<List<Map<String, dynamic>>> listGroups() async {
+    final data = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/groups'),
+      headers: _headers,
+    ));
+    return ((data['groups'] as List?) ?? []).cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> createGroup(
+      String name, List<String> memberUids) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/groups'),
+      headers: _headers,
+      body: jsonEncode({'name': name, 'member_uids': memberUids}),
+    ));
+  }
+
+  Future<Map<String, dynamic>> sendMessage({
+    required String messageId,
+    required String channelId,
+    required int channelType,
+    required Map<String, dynamic> payload,
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/send'),
+      headers: _headers,
+      body: jsonEncode({
+        'message_id': messageId,
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'payload': payload,
+      }),
+    ));
+  }
+
+  Future<void> editMessage({
+    required String messageId,
+    required String channelId,
+    required int channelType,
+    required String newText,
+  }) async {
+    await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/edit'),
+      headers: _headers,
+      body: jsonEncode({
+        'message_id': messageId,
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'new_text': newText,
+      }),
+    ));
+  }
+
+  Future<void> recallMessage({
+    required String messageId,
+    required String channelId,
+    required int channelType,
+  }) async {
+    await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/recall'),
+      headers: _headers,
+      body: jsonEncode({
+        'message_id': messageId,
+        'channel_id': channelId,
+        'channel_type': channelType,
+      }),
+    ));
+  }
+
+  Future<void> sendReadReceipt({
+    required String channelId,
+    required int channelType,
+    required String lastMsgId,
+  }) async {
+    await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/read'),
+      headers: _headers,
+      body: jsonEncode({
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'last_msg_id': lastMsgId,
+      }),
+    ));
+  }
+
+  Future<Map<String, dynamic>> fetchHistory(
+      String channelId, int channelType) async {
+    return _handle(await _http.get(
+      Uri.parse(
+          '$_cleanBase/api/v1/messages/history?channel_id=$channelId&channel_type=$channelType&limit=100'),
+      headers: _headers,
+    ));
+  }
+
+  Future<List<Map<String, dynamic>>> listFolders() async {
+    final data = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/folders'),
+      headers: _headers,
+    ));
+    return ((data['folders'] as List?) ?? []).cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> createFolder({
+    required String name,
+    required String colorHex,
+    required List<Map<String, dynamic>> items,
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/folders'),
+      headers: _headers,
+      body: jsonEncode({'name': name, 'color_hex': colorHex, 'items': items}),
+    ));
+  }
+
+  Future<void> deleteFolder(String folderId) async {
+    await _handle(await _http.delete(
+      Uri.parse('$_cleanBase/api/v1/folders/$folderId'),
+      headers: _headers,
+    ));
+  }
+
+  Future<Map<String, dynamic>> createBroadcastTask({
+    required String title,
+    required String templateText,
+    required int throttleMs,
+    required List<Map<String, dynamic>> targets,
+    String mediaFileId = '',
+    int mediaType = 1,
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/broadcast/tasks'),
+      headers: _headers,
+      body: jsonEncode({
+        'title': title,
+        'template_text': templateText,
+        'throttle_ms': throttleMs,
+        'targets': targets,
+        'media_file_id': mediaFileId,
+        'media_type': mediaType,
+      }),
+    ));
+  }
+
+  Future<Map<String, dynamic>> uploadMedia(
+    File file, {
+    required String kind,
+    int durationMs = 0,
+  }) async {
+    final req = http.MultipartRequest(
+      'POST',
+      Uri.parse('$_cleanBase/api/v1/media/upload'),
+    );
+    if (jwtToken != null && jwtToken!.isNotEmpty) {
+      req.headers['Authorization'] = 'Bearer $jwtToken';
+    }
+    req.fields['kind'] = kind;
+    req.fields['duration_ms'] = durationMs.toString();
+    req.files.add(await http.MultipartFile.fromPath('file', file.path));
+    final streamed = await req.send();
+    final resp = await http.Response.fromStream(streamed);
+    return _handle(resp);
+  }
+
+  Future<Map<String, dynamic>> checkUpdate(
+      String platform, int versionCode) async {
+    return _handle(await _http
+        .get(Uri.parse(
+            '$_cleanBase/api/v1/updater/check?platform=$platform&version_code=$versionCode'))
+        .timeout(const Duration(seconds: 6)));
+  }
+
+  // Admin APIs
+  Future<Map<String, dynamic>> adminGetSettings() async =>
+      _handle(await _http.get(
+        Uri.parse('$_cleanBase/api/v1/admin/settings'),
+        headers: _headers,
+      ));
+
+  Future<Map<String, dynamic>> adminUpdateSettings(
+      Map<String, String> settings) async {
+    return _handle(await _http.patch(
+      Uri.parse('$_cleanBase/api/v1/admin/settings'),
+      headers: _headers,
+      body: jsonEncode(settings),
+    ));
+  }
+
+  Future<List<Map<String, dynamic>>> adminListInvites() async {
+    final d = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/admin/invites'),
+      headers: _headers,
+    ));
+    return ((d['invites'] as List?) ?? []).cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> adminCreateInvite({int maxUses = 10}) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/admin/invites'),
+      headers: _headers,
+      body: jsonEncode({'max_uses': maxUses, 'valid_days': 30}),
+    ));
+  }
+
+  Future<Map<String, dynamic>> adminCreateUser({
+    required String username,
+    required String nickname,
+    required String password,
+    String role = 'member',
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/admin/users'),
+      headers: _headers,
+      body: jsonEncode({
+        'username': username,
+        'nickname': nickname,
+        'password': password,
+        'role': role,
+      }),
+    ));
+  }
+
+  Future<List<Map<String, dynamic>>> adminRecalledAudit() async {
+    final d = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/admin/audit/recalled'),
+      headers: _headers,
+    ));
+    return ((d['recalled_messages'] as List?) ?? [])
+        .cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> adminPublishRelease(AppReleaseInfo rel) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/admin/releases'),
+      headers: _headers,
+      body: jsonEncode({
+        'platform': rel.platform,
+        'version_name': rel.versionName,
+        'version_code': rel.versionCode,
+        'download_url': rel.downloadUrl,
+        'sha256': rel.sha256,
+        'changelog': rel.changelog,
+        'force_update': rel.forceUpdate,
+      }),
+    ));
+  }
+}

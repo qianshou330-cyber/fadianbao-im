@@ -1,0 +1,66 @@
+services:
+  wukongim:
+    image: ${WUKONGIM_IMAGE:-ghcr.io/wukongim/wukongim:3.0.0}
+    container_name: fadianbao-wukongim
+    restart: unless-stopped
+    user: "0:0"
+    volumes:
+      - ./wukongim.toml:/etc/wukongim/wukongim.toml:ro
+      - wukongim_data:/var/lib/wukongim
+    ports:
+      - "127.0.0.1:5001:5001"
+      - "5100:5100"
+      - "5200:5200"
+      - "127.0.0.1:5301:5301"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/readyz | grep -q ready || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: fadianbao-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fadianbao}
+      POSTGRES_USER: ${POSTGRES_USER:-fadianbao}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fadianbao_secret_change_me}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fadianbao} -d ${POSTGRES_DB:-fadianbao}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  im-api:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    container_name: fadianbao-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      wukongim:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-fadianbao}:${POSTGRES_PASSWORD:-fadianbao_secret_change_me}@postgres:5432/${POSTGRES_DB:-fadianbao}?sslmode=disable"
+      WUKONG_API_URL: "http://wukongim:5001"
+      PUBLIC_WS_URL: "${PUBLIC_WS_URL:-ws://127.0.0.1:5200}"
+      PUBLIC_API_URL: "${PUBLIC_API_URL:-http://127.0.0.1:8080}"
+      JWT_SECRET: "${JWT_SECRET:-fadianbao-jwt-secret-change-in-production-32bytes}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-Admin123456!}"
+      MEDIA_DIR: "/data/media"
+    volumes:
+      - media_data:/data/media
+    ports:
+      - "${API_PORT:-8080}:8080"
+
+volumes:
+  wukongim_data:
+  postgres_data:
+  media_data:
