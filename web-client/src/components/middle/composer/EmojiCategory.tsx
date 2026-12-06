@@ -1,4 +1,4 @@
-import { memo, useRef } from '../../../lib/teact/teact';
+import { memo, useMemo, useRef } from '../../../lib/teact/teact';
 
 import type { ObserveFn } from '../../../hooks/useIntersectionObserver';
 
@@ -19,6 +19,48 @@ const EMOJI_MARGIN = 0.625 * REM;
 const EMOJI_VERTICAL_MARGIN = 0.25 * REM;
 const EMOJI_VERTICAL_MARGIN_MOBILE = 0.5 * REM;
 const MOBILE_CONTAINER_PADDING = 0.5 * REM;
+const CHUNK_SIZE = 48;
+
+type ChunkProps = {
+  names: string[];
+  allEmojis: AllEmojis;
+  observeIntersection: ObserveFn;
+  forceRender: boolean;
+  height: number;
+  className: string;
+  dir?: 'rtl';
+  onEmojiSelect: (emoji: string, name: string) => void;
+};
+
+const EmojiChunk = memo(({
+  names, allEmojis, observeIntersection, forceRender, height, className, dir, onEmojiSelect,
+}: ChunkProps) => {
+  const chunkRef = useRef<HTMLDivElement>();
+  const isChunkIntersecting = useIsIntersecting(chunkRef, observeIntersection);
+  const visible = forceRender || isChunkIntersecting;
+
+  return (
+    <div
+      ref={chunkRef}
+      className={className}
+      style={`height: ${height}px;`}
+      dir={dir}
+    >
+      {visible && names.map((name) => {
+        const emoji = allEmojis[name];
+        if (!emoji) return undefined;
+        const displayedEmoji = 'id' in emoji ? emoji : emoji[1];
+        return (
+          <EmojiButton
+            key={displayedEmoji.id}
+            emoji={displayedEmoji}
+            onClick={onEmojiSelect}
+          />
+        );
+      })}
+    </div>
+  );
+});
 
 type OwnProps = {
   category: EmojiCategory;
@@ -48,8 +90,19 @@ const EmojiCategory = ({
       (windowSize.get().width - MOBILE_CONTAINER_PADDING + EMOJI_MARGIN) / (EMOJI_SIZE_PICKER + EMOJI_MARGIN),
     )
     : EMOJIS_PER_ROW_ON_DESKTOP;
-  const height = Math.ceil(category.emojis.length / emojisPerRow)
-    * (EMOJI_SIZE_PICKER + (isMobile ? EMOJI_VERTICAL_MARGIN_MOBILE : EMOJI_VERTICAL_MARGIN));
+  const rowHeight = EMOJI_SIZE_PICKER + (isMobile ? EMOJI_VERTICAL_MARGIN_MOBILE : EMOJI_VERTICAL_MARGIN);
+  const height = Math.ceil(category.emojis.length / emojisPerRow) * rowHeight;
+
+  const chunks = useMemo(() => {
+    const result: string[][] = [];
+    for (let i = 0; i < category.emojis.length; i += CHUNK_SIZE) {
+      result.push(category.emojis.slice(i, i + CHUNK_SIZE));
+    }
+    return result;
+  }, [category.emojis]);
+
+  const containerClassName = buildClassName('symbol-set-container', transitionClassNames);
+  const dir = lang.isRtl ? 'rtl' : undefined;
 
   return (
     <div
@@ -63,30 +116,28 @@ const EmojiCategory = ({
           {title}
         </p>
       </div>
-      <div
-        className={buildClassName('symbol-set-container', transitionClassNames)}
-        style={`height: ${height}px;`}
-        dir={lang.isRtl ? 'rtl' : undefined}
-      >
-        {shouldRenderContent && category.emojis.map((name) => {
-          const emoji = allEmojis[name];
-          // Recent emojis may contain emoticons that are no longer in the list
-          if (!emoji) {
-            return undefined;
-          }
-          // Some emojis have multiple skins and are represented as an Object with emojis for all skins.
-          // For now, we select only the first emoji with 'neutral' skin.
-          const displayedEmoji = 'id' in emoji ? emoji : emoji[1];
-
-          return (
-            <EmojiButton
-              key={displayedEmoji.id}
-              emoji={displayedEmoji}
-              onClick={onEmojiSelect}
-            />
-          );
-        })}
-      </div>
+      {shouldRenderContent ? chunks.map((chunkNames, chunkIdx) => {
+        const chunkHeight = Math.ceil(chunkNames.length / emojisPerRow) * rowHeight;
+        return (
+          <EmojiChunk
+            key={`${category.id}-${chunkIdx}`}
+            names={chunkNames}
+            allEmojis={allEmojis}
+            observeIntersection={observeIntersection}
+            forceRender={isIntersecting && chunkIdx === 0}
+            height={chunkHeight}
+            className={containerClassName}
+            dir={dir}
+            onEmojiSelect={onEmojiSelect}
+          />
+        );
+      }) : (
+        <div
+          className={containerClassName}
+          style={`height: ${height}px;`}
+          dir={dir}
+        />
+      )}
     </div>
   );
 };

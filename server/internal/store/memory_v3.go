@@ -236,22 +236,28 @@ func (m *MemoryStore) saveSnapshot() {
 
 // --- v3.0.0 Users, Profile & Sessions ---
 
-func (m *MemoryStore) UpdateUserProfile(_ context.Context, uid, nickname, bio, avatarURL, onlinePrivacy string) (*models.User, error) {
+func (m *MemoryStore) UpdateUserProfile(_ context.Context, uid string, nickname, bio, avatarURL, onlinePrivacy *string) (*models.User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.users[uid]
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if nickname != "" {
-		u.Nickname = nickname
+	if nickname != nil {
+		if trimmed := strings.TrimSpace(*nickname); trimmed != "" {
+			u.Nickname = trimmed
+		}
 	}
-	u.Bio = bio
-	if avatarURL != "" {
-		u.AvatarURL = avatarURL
+	if bio != nil {
+		u.Bio = strings.TrimSpace(*bio)
 	}
-	if onlinePrivacy != "" {
-		u.OnlinePrivacy = onlinePrivacy
+	if avatarURL != nil {
+		u.AvatarURL = strings.TrimSpace(*avatarURL)
+	}
+	if onlinePrivacy != nil {
+		if trimmed := strings.TrimSpace(*onlinePrivacy); trimmed != "" {
+			u.OnlinePrivacy = trimmed
+		}
 	}
 	cp := *u
 	return &cp, nil

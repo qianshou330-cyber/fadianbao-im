@@ -180,6 +180,22 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '3.4.1';
+  plugins.push({
+    name: 'fdb-version-manifest',
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'fdb-version.json',
+        source: JSON.stringify({
+          version: fdbAppVersion,
+          buildTime: new Date().toISOString(),
+          changelog: 'v3.4.1：语音播放防卡死、禁加好友与群防互加、头像昵称实时同步、一键热更新与贴纸秒开优化',
+        }, null, 2),
+      });
+    },
+  });
+
   setViteEnv({
     TG_APP_ENV: appEnv,
     TG_APP_NAME: env.APP_NAME || '发电报',
@@ -200,6 +216,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
     assetsInclude: ['**/*.tgs'],
     define: {
       APP_VERSION: JSON.stringify(APP_VERSION),
+      __FDB_APP_VERSION__: JSON.stringify(fdbAppVersion),
       __FDB_DEFAULT_SERVER_URL__: JSON.stringify(
         process.env.VITE_DEFAULT_SERVER_URL || env.VITE_DEFAULT_SERVER_URL || '',
       ),

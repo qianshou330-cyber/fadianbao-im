@@ -35,10 +35,10 @@ export function updateStickerSets<T extends GlobalState>(
       [category]: {
         ...global.stickers[category],
         hash,
-        setIds: [
+        setIds: unique([
           ...(global.stickers[category].setIds || []),
           ...regularSetIds,
-        ],
+        ]),
       },
     },
   };
@@ -78,10 +78,10 @@ export function updateCustomEmojiSets<T extends GlobalState>(
       added: {
         ...global.customEmojis.added,
         hash,
-        setIds: [
+        setIds: unique([
           ...(global.customEmojis.added.setIds || []),
           ...addedSetIds,
-        ],
+        ]),
       },
       byId: {
         ...global.customEmojis.byId,

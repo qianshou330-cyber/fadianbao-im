@@ -40,6 +40,42 @@ import { BUILTIN_STICKER_BY_ID } from './stickers';
 
 export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
 export const directStreamUrlRegistry = new Map<string, string>();
+export const knownContactUids = new Set<string>();
+
+export function markKnownContact(uid: string, isContact = true) {
+  if (!uid) return;
+  if (isContact) knownContactUids.add(uid);
+  else knownContactUids.delete(uid);
+}
+
+export function clearKnownContacts() {
+  knownContactUids.clear();
+}
+
+export function buildVersionedAvatarId(
+  prefix: 'av' | 'gav',
+  tgId: string,
+  avatarUrl?: string,
+): string | undefined {
+  if (!avatarUrl) return undefined;
+  const clean = avatarUrl.split('?')[0].replace(/\/+$/, '');
+  const seg = clean.split('/').pop() || '1';
+  const safeVer = seg.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || '1';
+  return `${prefix}_${tgId}_${safeVer}`;
+}
+
+export function registerAvatarUrls(tgId: string, avatarPhotoId: string | undefined, avatarUrl?: string) {
+  if (!avatarPhotoId || !avatarUrl) return;
+  const resolved = resolveMediaUrl(avatarUrl);
+  registerMediaUrl(`avatar${tgId}?${avatarPhotoId}`, resolved, 'image/jpeg');
+  registerMediaUrl(`profile${tgId}?${avatarPhotoId}`, resolved, 'image/jpeg');
+  registerMediaUrl(`avatar${tgId}`, resolved, 'image/jpeg');
+  registerMediaUrl(`avatar${tgId}?size=big`, resolved, 'image/jpeg');
+  registerMediaUrl(`profile${tgId}`, resolved, 'image/jpeg');
+  registerMediaUrl(`photo${avatarPhotoId}`, resolved, 'image/jpeg');
+  registerMediaUrl(`photo${avatarPhotoId}?size=x`, resolved, 'image/jpeg');
+  registerMediaUrl(`photo${avatarPhotoId}?size=m`, resolved, 'image/jpeg');
+}
 
 export function registerMediaUrl(key: string, url: string, mimeType?: string) {
   if (!key || !url) return;
@@ -74,22 +110,19 @@ export function mapGoUserToApiUser(
   const tgId = goUserIdToTgId(u.uid);
   const isSelf = Boolean(currentUid && u.uid === currentUid);
   const fullName = (u.nickname || u.username || u.uid).trim();
-  const avatarPhotoId = u.avatar_url ? `av_${tgId}` : undefined;
+  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
   if (avatarPhotoId && u.avatar_url) {
-    const resolved = resolveMediaUrl(u.avatar_url);
-    registerMediaUrl(`avatar${tgId}`, resolved, 'image/jpeg');
-    registerMediaUrl(`avatar${tgId}?size=big`, resolved, 'image/jpeg');
-    registerMediaUrl(`profile${tgId}`, resolved, 'image/jpeg');
-    registerMediaUrl(`photo${avatarPhotoId}`, resolved, 'image/jpeg');
+    registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
   }
 
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
+  const isFriend = !isSelf && knownContactUids.has(u.uid);
 
   const user: ApiUser = {
     id: tgId,
     isMin: false,
     isSelf: isSelf ? true : undefined,
-    isContact: isSelf ? undefined : true,
+    isContact: isFriend ? true : undefined,
     isVerified: (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
     type: 'userTypeRegular',
     firstName: fullName,
@@ -133,6 +166,7 @@ export function mapGoUserToApiUser(
 
   const fullInfo: ApiUserFullInfo = {
     bio: u.bio || '',
+    hasPinnedStories: false,
     ...(birthday ? { birthday } : {}),
   };
 
@@ -145,13 +179,16 @@ export function mapGoUserToPrivateChat(
 ): ApiChat {
   const tgId = goUserIdToTgId(u.uid);
   const isSelf = Boolean(currentUid && u.uid === currentUid);
-  const avatarPhotoId = u.avatar_url ? `av_${tgId}` : undefined;
+  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
+  if (avatarPhotoId && u.avatar_url) {
+    registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
+  }
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
   return {
     id: tgId,
     type: 'chatTypePrivate',
     title: isSelf ? '收藏夹' : ((u as GoContact).remark || u.nickname || u.username || u.uid),
-    isVerified: (u as GoUser).role === 'super_admin' ? true : undefined,
+    isVerified: (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
     usernames: u.username ? [{ username: u.username, isActive: true }] : undefined,
     hasUsername: Boolean(u.username),
     accessHash: tgId,
@@ -193,13 +230,9 @@ export function mapGoGroupToApiChat(
   const kind = g.kind || 'group';
   const isChannel = kind === 'channel';
   const isForum = kind === 'forum';
-  const avatarPhotoId = g.avatar_url ? `gav_${tgId}` : undefined;
+  const avatarPhotoId = buildVersionedAvatarId('gav', tgId, g.avatar_url);
   if (avatarPhotoId && g.avatar_url) {
-    const resolved = resolveMediaUrl(g.avatar_url);
-    registerMediaUrl(`avatar${tgId}`, resolved, 'image/jpeg');
-    registerMediaUrl(`avatar${tgId}?size=big`, resolved, 'image/jpeg');
-    registerMediaUrl(`profile${tgId}`, resolved, 'image/jpeg');
-    registerMediaUrl(`photo${avatarPhotoId}`, resolved, 'image/jpeg');
+    registerAvatarUrls(tgId, avatarPhotoId, g.avatar_url);
   }
   const groupColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
 
@@ -253,6 +286,7 @@ export function mapGoGroupToApiChat(
 
   const fullInfo: ApiChatFullInfo = {
     about: [g.description, g.announcement ? `公告：${g.announcement}` : ''].filter(Boolean).join('\n'),
+    hasPinnedStories: false,
     members,
     canViewMembers: !g.participants_hidden || isAdmin,
     areParticipantsHidden: g.participants_hidden || undefined,
@@ -356,7 +390,7 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.4.0',
+    appVersion: '3.4.1',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: s.ip_addr || '127.0.0.1',
@@ -695,6 +729,7 @@ export function mapGoAuditMessageToApiMessage(
     isOutgoing,
     senderId: senderTgId,
     isEdited: msg.is_edited || undefined,
+    editDate: msg.is_edited ? date : undefined,
     viewsCount: msg.views_count || undefined,
     replyInfo,
     groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,

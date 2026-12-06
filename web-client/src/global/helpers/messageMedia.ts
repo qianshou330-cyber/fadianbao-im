@@ -450,8 +450,9 @@ export function getMediaFormat(
   }
 
   if (isAudio || isVoice) {
-    // Safari versions that support Opus are not working with streaming
-    if (isVoice && (IS_SAFARI || !IS_OPUS_SUPPORTED)) {
+    // Voice messages are small Ogg/Opus clips: use same-origin BlobUrl so Tauri proxy-bypass,
+    // Cache API, and AudioContext waveform analyser work reliably without cross-origin stalls/muting.
+    if (isVoice) {
       return ApiMediaFormat.BlobUrl;
     }
 

@@ -337,8 +337,8 @@ func TestReadReceiptsDoubleCheckAndMegaGroupAntiStorm(t *testing.T) {
 		return rr.Code, out
 	}
 
-	// Add alice <-> bob friend
-	doJSON(http.MethodPost, "/api/v1/contacts/add", aliceTok, map[string]any{"peer_uid": bobUID})
+	// Add alice <-> bob friend (in v3.4.1 regular users cannot self-add contacts by default)
+	_ = srv.store.AddFriend(context.Background(), aliceUID, bobUID, "")
 
 	// Alice sends 2 messages to Bob
 	_, m1Res := doJSON(http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{

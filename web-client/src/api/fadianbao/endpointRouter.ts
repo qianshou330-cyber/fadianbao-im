@@ -103,6 +103,53 @@ export async function invokeTauriNativeHttp(req: {
   return undefined;
 }
 
+export interface NativeBinaryResult {
+  status: number;
+  buffer: ArrayBuffer;
+  contentType: string;
+  contentRange?: string;
+  contentLength?: number;
+}
+
+export async function invokeTauriNativeBinary(req: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  bypassProxy?: boolean;
+}): Promise<NativeBinaryResult | undefined> {
+  if (!isTauriRuntime()) return undefined;
+  const tauriInternals = (window as any).__TAURI_INTERNALS__;
+  if (!tauriInternals || typeof tauriInternals.invoke !== 'function') return undefined;
+  const res = await tauriInternals.invoke('native_http_binary', {
+    req: {
+      url: req.url,
+      method: req.method || 'GET',
+      headers: req.headers || {},
+      timeout_ms: req.timeoutMs || 30000,
+      bypass_proxy: req.bypassProxy ?? true,
+    },
+  }) as {
+    status: number;
+    body_b64: string;
+    content_type?: string;
+    content_range?: string;
+    content_length?: number;
+  };
+  const binStr = atob(res.body_b64 || '');
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return {
+    status: res.status,
+    buffer: bytes.buffer,
+    contentType: res.content_type || 'application/octet-stream',
+    contentRange: res.content_range,
+    contentLength: res.content_length,
+  };
+}
+
 export function getBuildServerCandidates(): string[] {
   const list: string[] = [];
   const push = (raw: string) => {

@@ -328,25 +328,77 @@ func (s *Server) resolvedWSURL(r *http.Request) string {
 
 // --- Profile & Multi-Device Session Handlers ---
 
+func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
+	if u == nil || s.hub == nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"user": map[string]any{
+			"uid":            u.UID,
+			"username":       u.Username,
+			"nickname":       u.Nickname,
+			"avatar_url":     u.AvatarURL,
+			"bio":            u.Bio,
+			"role":           u.Role,
+			"online_privacy": u.OnlinePrivacy,
+		},
+	})
+	evt := wshub.Event{
+		Type:      "user.updated",
+		FromUID:   u.UID,
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	directTargets := []string{u.UID}
+	if contacts, err := s.store.ListContacts(ctx, u.UID); err == nil {
+		for _, c := range contacts {
+			if c.UID != "" {
+				directTargets = append(directTargets, c.UID)
+			}
+		}
+	}
+	s.hub.PushToUIDs(dedupStrings(directTargets), evt)
+	if groupIDs, err := s.store.ListGroupIDsForUser(ctx, u.UID); err == nil {
+		for _, gid := range groupIDs {
+			s.hub.PushToGroupOnline(gid, u.UID, evt)
+		}
+	}
+}
+
+func (s *Server) broadcastGroupUpdated(_ context.Context, g *models.Group) {
+	if g == nil || s.hub == nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"group": g,
+	})
+	s.hub.PushToGroupOnline(g.GroupID, "", wshub.Event{
+		Type:        "group.updated",
+		ChannelID:   g.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
+}
+
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
-		Nickname      string `json:"nickname"`
-		Bio           string `json:"bio"`
-		AvatarURL     string `json:"avatar_url"`
-		OnlinePrivacy string `json:"online_privacy"`
+		Nickname      *string `json:"nickname"`
+		Bio           *string `json:"bio"`
+		AvatarURL     *string `json:"avatar_url"`
+		OnlinePrivacy *string `json:"online_privacy"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	u, err := s.store.UpdateUserProfile(r.Context(), claims.UID,
-		strings.TrimSpace(req.Nickname), strings.TrimSpace(req.Bio),
-		strings.TrimSpace(req.AvatarURL), strings.TrimSpace(req.OnlinePrivacy))
+	u, err := s.store.UpdateUserProfile(r.Context(), claims.UID, req.Nickname, req.Bio, req.AvatarURL, req.OnlinePrivacy)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.broadcastUserUpdated(r.Context(), u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
@@ -682,6 +734,7 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 			updated = ex
 		}
 	}
+	s.broadcastGroupUpdated(r.Context(), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 
@@ -955,6 +1008,10 @@ func (s *Server) handleCallSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TargetUID == "" || req.SignalType == "" {
 		writeErr(w, http.StatusBadRequest, "target_uid and signal_type required")
+		return
+	}
+	if req.SignalType == "offer" && !s.canInteractWithUser(r.Context(), claims, req.TargetUID) {
+		writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发起通话")
 		return
 	}
 	if req.CallID == "" {

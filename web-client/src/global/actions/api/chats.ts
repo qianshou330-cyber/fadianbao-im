@@ -38,6 +38,7 @@ import {
 import { copyTextToClipboard } from '../../../util/clipboard';
 import { buildLinkDraft, formatShareText, processDeepLink } from '../../../util/deeplink';
 import { isDeepLink } from '../../../util/deepLinkParser';
+import { canInteractWithPeer } from '../../../api/fadianbao/featureFlags';
 import { isUserId } from '../../../util/entities/ids';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { getOrderedIds, getPinnedChatsCount } from '../../../util/folderManager';
@@ -249,6 +250,14 @@ addActionHandler('openChat', (global, actions, payload): ActionReturnType => {
   if (targetChat && isChatCommunity(targetChat)) {
     actions.openCommunityPanel({ communityId: id!, tabId });
     return;
+  }
+
+  if (id && isUserId(id)) {
+    const targetUser = selectUser(global, id);
+    if (targetUser && !canInteractWithPeer(targetUser, global.currentUserId)) {
+      actions.showNotification({ message: '当前暂不支持添加好友或私聊群内非好友成员', tabId });
+      return;
+    }
   }
 
   if (!selectCanOpenMessageList(global, id, MAIN_THREAD_ID, type, tabId)) return;

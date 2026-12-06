@@ -2,6 +2,7 @@ import type { ApiPeer, ApiUser, ApiUserStatus } from '../../api/types';
 import type { RegularLangKey } from '../../types/language';
 import type { LangFn } from '../../util/localization';
 
+import { fdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { ANONYMOUS_USER_ID, SERVICE_NOTIFICATIONS_USER_ID } from '../../config';
 import { DAY } from '../../util/dates/units';
 import { orderBy } from '../../util/iteratees';
@@ -160,6 +161,7 @@ export function isUserBot(user: ApiUser) {
 }
 
 export function getCanAddContact(user: ApiUser) {
+  if (!fdbFeatureFlags.isAllowed('allow_add_contact')) return false;
   return !user.isSelf && !user.isContact && !isUserBot(user) && user.id !== ANONYMOUS_USER_ID;
 }
 

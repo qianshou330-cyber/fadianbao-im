@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -144,6 +145,8 @@ func (s *Server) routes() chi.Router {
 
 	// Standalone Admin Console Web UI at /admin/
 	s.mountAdminConsoleStatic(r)
+	// Fast client installer mirror downloads at /downloads/*
+	s.mountDownloadsStatic(r)
 
 	// Built-in full-duplex WebSocket endpoint (works on single-port free cloud hosts!)
 	r.Get("/ws", s.handleWebSocket)
@@ -348,7 +351,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.4.0",
+		"version":         "3.4.1",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -370,7 +373,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.TranslateAPIKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                    "发电报",
-		"version":                  "3.4.0",
+		"version":                  "3.4.1",
 		"cluster_id":               s.clusterID(),
 		"ws_url":                   s.cfg.PublicWSURL,
 		"api_url":                  s.cfg.PublicAPIURL,
@@ -580,11 +583,21 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	q := r.URL.Query().Get("q")
 	users, err := s.store.ListUsers(r.Context(), q, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if !s.checkFeature(r.Context(), claims, "allow_add_contact") {
+		filtered := make([]models.User, 0, len(users))
+		for _, u := range users {
+			if s.canInteractWithUser(r.Context(), claims, u.UID) {
+				filtered = append(filtered, u)
+			}
+		}
+		users = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
@@ -645,18 +658,23 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		PeerUID  string `json:"peer_uid"`
-		Username string `json:"username"`
-		Remark   string `json:"remark"`
+		PeerUID   string `json:"peer_uid"`
+		TargetUID string `json:"target_uid"`
+		Username  string `json:"username"`
+		Remark    string `json:"remark"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	peerUID := strings.TrimSpace(req.PeerUID)
+	if peerUID == "" {
+		peerUID = strings.TrimSpace(req.TargetUID)
+	}
 	var peer *models.User
 	var err error
-	if req.PeerUID != "" {
-		peer, err = s.store.GetUserByUID(r.Context(), req.PeerUID)
+	if peerUID != "" {
+		peer, err = s.store.GetUserByUID(r.Context(), peerUID)
 	} else {
 		peer, err = s.store.GetUserByUsernameOrPhone(r.Context(), strings.TrimSpace(req.Username))
 	}
@@ -822,6 +840,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.ChannelType == models.ChannelTypePerson && req.ChannelID != claims.UID {
+		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "当前暂不支持私聊非好友成员")
+			return
+		}
 	}
 
 	msgType := models.MsgTypeText
@@ -1147,6 +1171,12 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
+	}
+	if uint8(chTypeInt) == models.ChannelTypePerson && channelID != "" && channelID != claims.UID {
+		if !s.canInteractWithUser(r.Context(), claims, channelID) {
+			writeErr(w, http.StatusForbidden, "当前暂不支持查看非好友私聊记录")
+			return
+		}
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 200 {
@@ -1851,24 +1881,109 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, mf.FileName, st.ModTime(), f)
 }
 
+func init() {
+	_ = mime.AddExtensionType(".wasm", "application/wasm")
+	_ = mime.AddExtensionType(".avif", "image/avif")
+	_ = mime.AddExtensionType(".tgs", "application/x-tgsticker")
+}
+
+// compareSemver returns >0 if remote > current, 0 if equal, <0 if remote < current.
+func compareSemver(remote, current string) int {
+	parse := func(v string) [3]int {
+		v = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V"))
+		if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+			v = v[:idx]
+		}
+		var out [3]int
+		parts := strings.Split(v, ".")
+		for i := 0; i < 3 && i < len(parts); i++ {
+			n, _ := strconv.Atoi(strings.TrimSpace(parts[i]))
+			out[i] = n
+		}
+		return out
+	}
+	a := parse(remote)
+	b := parse(current)
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			if a[i] > b[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
+
+func (s *Server) readWebDistVersion() (string, string) {
+	dir := strings.TrimSpace(s.cfg.WebDistDir)
+	if dir == "" {
+		if info, err := os.Stat("./web_dist"); err == nil && info.IsDir() {
+			dir = "./web_dist"
+		}
+	}
+	if dir == "" {
+		return "", ""
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "fdb-version.json"))
+	if err != nil {
+		return "", ""
+	}
+	var meta struct {
+		Version   string `json:"version"`
+		Changelog string `json:"changelog"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(meta.Version), strings.TrimSpace(meta.Changelog)
+}
+
 func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	platform := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform")))
 	if platform == "" {
 		platform = "windows"
 	}
+	curVer := strings.TrimSpace(r.URL.Query().Get("version"))
 	curCode, _ := strconv.Atoi(r.URL.Query().Get("version_code"))
+
 	latest, err := s.store.GetLatestRelease(r.Context(), platform)
-	if err != nil {
+	if platform == "web" {
+		diskVer, diskLog := s.readWebDistVersion()
+		if diskVer != "" && (err != nil || latest == nil || compareSemver(diskVer, latest.VersionName) > 0) {
+			latest = &models.AppRelease{
+				Platform:    "web",
+				VersionName: diskVer,
+				VersionCode: 0,
+				DownloadURL: "/",
+				Changelog:   diskLog,
+				PublishedAt: time.Now(),
+			}
+			err = nil
+		}
+	}
+	if err != nil || latest == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"has_update": false,
-			"platform":   platform,
+			"has_update":      false,
+			"platform":        platform,
+			"current_version": curVer,
 		})
 		return
 	}
+
+	hasUpdate := false
+	if curVer != "" && latest.VersionName != "" {
+		hasUpdate = compareSemver(latest.VersionName, curVer) > 0
+	} else {
+		hasUpdate = latest.VersionCode > curCode
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"has_update": latest.VersionCode > curCode,
-		"platform":   platform,
-		"latest":     latest,
+		"has_update":      hasUpdate,
+		"platform":        platform,
+		"current_version": curVer,
+		"latest":          latest,
 	})
 }
 
@@ -2075,15 +2190,33 @@ func (s *Server) handleAdminCreateRelease(w http.ResponseWriter, r *http.Request
 		return
 	}
 	req.Platform = strings.ToLower(strings.TrimSpace(req.Platform))
-	if req.Platform != "windows" && req.Platform != "android" {
-		writeErr(w, http.StatusBadRequest, "platform must be windows or android")
+	switch req.Platform {
+	case "web", "windows", "macos", "linux", "android":
+	default:
+		writeErr(w, http.StatusBadRequest, "platform must be web, windows, macos, linux or android")
 		return
 	}
+	req.VersionName = strings.TrimSpace(req.VersionName)
+	req.DownloadURL = strings.TrimSpace(req.DownloadURL)
+	req.FallbackURL = strings.TrimSpace(req.FallbackURL)
+	req.SHA256 = strings.TrimSpace(req.SHA256)
 	if err := s.store.CreateRelease(r.Context(), &req); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"release": req})
+	s.recordAdminAction(r, "publish_release", "release", req.Platform+":"+req.VersionName, req)
+	if s.hub != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"platform": req.Platform,
+			"release":  req,
+		})
+		s.hub.BroadcastAll(wshub.Event{
+			Type:      "app.update_available",
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"release": req, "broadcasted": true})
 }
 
 func dedupStrings(in []string) []string {

@@ -222,11 +222,24 @@ export async function dispatchFdbV34Method(
       }
       if (p?.minDate) qs.set('min_date', String(Number(p.minDate)));
       if (p?.maxDate) qs.set('max_date', String(Number(p.maxDate)));
-      if (p?.offsetId) {
-        const goId = tgMsgNumToGoId(chat.id, Number(p.offsetId));
-        if (goId) qs.set('before_id', goId);
+      const limit = Math.min(Number(p?.limit || 40), 100);
+      const rawOffsetId = Number(p?.offsetId || 0);
+      const rawAddOffset = Number(p?.addOffset || 0);
+      const isEdgeAnchor = rawOffsetId <= 1 || rawOffsetId >= 2_000_000_000;
+      if (rawOffsetId > 0 && !isEdgeAnchor) {
+        const goId = tgMsgNumToGoId(chat.id, rawOffsetId);
+        if (goId) {
+          qs.set('anchor_id', goId);
+          if (rawAddOffset <= -limit) {
+            qs.set('direction', 'after');
+          } else if (rawAddOffset < 0) {
+            qs.set('direction', 'around');
+          } else {
+            qs.set('direction', 'before');
+          }
+        }
       }
-      qs.set('limit', String(Math.min(Number(p?.limit || 40), 100)));
+      qs.set('limit', String(limit));
 
       const res = await fdbClient.apiFetch<{
         messages?: GoAuditMessage[];
@@ -883,8 +896,29 @@ export async function dispatchFdbV34Method(
     case 'fetchSavedChats': {
       const res = await fdbClient.apiFetch<{ dialogs?: any[] }>('/api/v1/saved/dialogs').catch(() => ({ dialogs: [] }));
       const me = fdbClient.currentUser;
-      if (!me) return { handled: true, value: { chatIds: [], chats: [], users: [], messages: [], isFullyLoaded: true } };
+      if (!me) {
+        return {
+          handled: true,
+          value: {
+            chatIds: [],
+            chats: [],
+            users: [],
+            userStatusesById: {},
+            draftsById: {},
+            aiStylesById: {},
+            threadReadStatesById: {},
+            threadInfos: [],
+            orderedPinnedIds: [],
+            totalChatCount: 0,
+            messages: [],
+            notifyExceptionById: {},
+            lastMessageByChatId: {},
+            isFullyLoaded: true,
+          },
+        };
+      }
       const selfChat = mapGoUserToPrivateChat(me, me.uid);
+      const selfMapped = mapGoUserToApiUser(me, me.uid);
       const messages: ApiMessage[] = [];
       const lastMessageByChatId: Record<string, number> = {};
       for (const d of res?.dialogs || []) {
@@ -899,8 +933,16 @@ export async function dispatchFdbV34Method(
         value: {
           chatIds: [selfChat.id],
           chats: [selfChat],
-          users: [mapGoUserToApiUser(me, me.uid).user],
+          users: [selfMapped.user],
+          userStatusesById: { [selfMapped.user.id]: selfMapped.status },
+          draftsById: {},
+          aiStylesById: {},
+          threadReadStatesById: {},
+          threadInfos: [],
+          orderedPinnedIds: [],
+          totalChatCount: 1,
           messages,
+          notifyExceptionById: {},
           lastMessageByChatId,
           isFullyLoaded: true,
         },

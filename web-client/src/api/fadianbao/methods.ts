@@ -26,7 +26,12 @@ import type {
 } from './types';
 
 import { fdbClient } from './client';
-import { getServerBaseUrl, resolveMediaUrl } from './endpointRouter';
+import {
+  getServerBaseUrl,
+  invokeTauriNativeBinary,
+  isTauriRuntime,
+  resolveMediaUrl,
+} from './endpointRouter';
 import { fdbFeatureFlags } from './featureFlags';
 import {
   cacheChatMessages,
@@ -55,9 +60,11 @@ import {
   mapGoTopicToApiTopicWithState,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
+  markKnownContact,
   mediaUrlRegistry,
   registerMediaUrl,
 } from './mappers';
+import { seedMemoryBlob } from '../../util/mediaLoader';
 import { dispatchFdbV34Method } from './methodsV34';
 import {
   BUILTIN_STICKER_SETS,
@@ -472,13 +479,16 @@ export async function dispatchFdbMethod(
 
       const me = fdbClient.currentUser!;
       const globalProtect = fdbFeatureFlags.isAllowed('global_protect_content');
-      const dialogRes = await fdbClient.apiFetch<{
-        dialogs?: GoDialogSummary[];
-        next_cursor?: string;
-        has_more?: boolean;
-      }>(
-        `/api/v1/dialogs?archived=${archived ? 'true' : 'false'}&limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
-      ).catch(() => ({ dialogs: [], next_cursor: '', has_more: false }));
+      const [dialogRes] = await Promise.all([
+        fdbClient.apiFetch<{
+          dialogs?: GoDialogSummary[];
+          next_cursor?: string;
+          has_more?: boolean;
+        }>(
+          `/api/v1/dialogs?archived=${archived ? 'true' : 'false'}&limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+        ).catch(() => ({ dialogs: [], next_cursor: '', has_more: false })),
+        !isNextPage && !archived ? fdbClient.refreshContactsCache() : Promise.resolve(),
+      ]);
 
       const dialogs = dialogRes?.dialogs || [];
       const nextCursor = dialogRes?.next_cursor || '';
@@ -634,6 +644,7 @@ export async function dispatchFdbMethod(
       const users: ApiUser[] = [];
       const userStatusesById: Record<string, ApiUserStatus> = {};
       for (const c of res?.contacts || []) {
+        markKnownContact(c.uid, true);
         fdbClient.usersByUid.set(c.uid, c);
         const mapped = mapGoUserToApiUser(c, fdbClient.currentUser?.uid);
         users.push(mapped.user);
@@ -676,17 +687,28 @@ export async function dispatchFdbMethod(
             fullInfo.groupCallId = groupCall.id;
             fdbClient.emit({ '@type': 'updateGroupCall', call: groupCall });
           }
+          const userStatusesById: Record<string, ApiUserStatus> = {};
           const pageMembers = (gMembersRes?.members || []).map((m) => {
-            fdbClient.usersByUid.set(m.uid, {
+            const existing = fdbClient.usersByUid.get(m.uid);
+            const goU: GoUser = {
               uid: m.uid,
               username: m.username,
               nickname: m.nickname,
               avatar_url: m.avatar_url,
-              role: m.role,
+              role: existing?.role || 'user',
               online: m.online,
+            };
+            fdbClient.usersByUid.set(m.uid, goU);
+            const mapped = mapGoUserToApiUser(goU, fdbClient.currentUser?.uid);
+            userStatusesById[mapped.user.id] = mapped.status;
+            fdbClient.emit({
+              '@type': 'updateUser',
+              id: mapped.user.id,
+              user: mapped.user,
+              fullInfo: mapped.fullInfo,
             });
             return {
-              userId: goUserIdToTgId(m.uid),
+              userId: mapped.user.id,
               isOwner: m.role === 'owner' || m.uid === g.owner_uid ? true : undefined,
               isAdmin: m.role === 'owner' || m.role === 'admin' ? true : undefined,
               rank: m.title || g.member_titles?.[m.uid],
@@ -699,7 +721,7 @@ export async function dispatchFdbMethod(
           return {
             fullInfo,
             chats: [{ ...chat, membersCount: totalCount, isCallActive: Boolean(groupCall) || undefined }],
-            userStatusesById: {},
+            userStatusesById,
             membersCount: totalCount,
             ...(groupCall ? { groupCall } : {}),
           };
@@ -709,6 +731,7 @@ export async function dispatchFdbMethod(
       return {
         fullInfo: {
           about: fdbClient.usersByUid.get(peer.channelId)?.bio || '',
+          hasPinnedStories: false,
           enabledReactions: { type: 'all' },
         },
         chats: [chat],
@@ -730,12 +753,13 @@ export async function dispatchFdbMethod(
       const users: ApiUser[] = [];
       const userStatusesById: Record<string, ApiUserStatus> = {};
       const members = (res?.members || []).map((m) => {
+        const existing = fdbClient.usersByUid.get(m.uid);
         const goU: GoUser = {
           uid: m.uid,
           username: m.username,
           nickname: m.nickname,
           avatar_url: m.avatar_url,
-          role: m.role,
+          role: existing?.role || 'user',
           online: m.online,
         };
         fdbClient.usersByUid.set(m.uid, goU);
@@ -888,13 +912,28 @@ export async function dispatchFdbMethod(
 
     case 'importContact':
     case 'addContact': {
+      if (!fdbFeatureFlags.isAllowed('allow_add_contact')) {
+        fdbClient.emit({
+          '@type': 'error',
+          error: { message: '当前暂不支持添加好友', isSlowMode: false },
+        });
+        return undefined;
+      }
       const targetUsername = p?.phone || p?.firstName || '';
       const targetUserId = p?.id ? tgIdToGoUserId(p.id) : undefined;
       if (targetUserId) {
-        await fdbClient.apiFetch('/api/v1/contacts/add', {
+        const res = await fdbClient.apiFetch<{ contact?: GoContact }>('/api/v1/contacts/add', {
           method: 'POST',
-          body: JSON.stringify({ target_uid: targetUserId }),
+          body: JSON.stringify({ peer_uid: targetUserId, target_uid: targetUserId }),
         });
+        markKnownContact(targetUserId, true);
+        if (res?.contact) {
+          fdbClient.usersByUid.set(res.contact.uid, res.contact);
+          const mapped = mapGoUserToApiUser(res.contact, fdbClient.currentUser?.uid);
+          const chat = mapGoUserToPrivateChat(res.contact, fdbClient.currentUser?.uid);
+          fdbClient.emit({ '@type': 'updateUser', id: mapped.user.id, user: mapped.user, fullInfo: mapped.fullInfo });
+          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+        }
         return p.id;
       }
       if (targetUsername) {
@@ -903,6 +942,7 @@ export async function dispatchFdbMethod(
           body: JSON.stringify({ username: targetUsername.replace(/^@/, '') }),
         });
         if (res?.contact) {
+          markKnownContact(res.contact.uid, true);
           fdbClient.usersByUid.set(res.contact.uid, res.contact);
           const mapped = mapGoUserToApiUser(res.contact, fdbClient.currentUser?.uid);
           const chat = mapGoUserToPrivateChat(res.contact, fdbClient.currentUser?.uid);
@@ -941,6 +981,8 @@ export async function dispatchFdbMethod(
         await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
           method: 'DELETE',
         }).catch(() => undefined);
+        markKnownContact(targetUid, false);
+        fdbClient.emit({ '@type': 'updateUser', id: p.id, user: { isContact: undefined } });
       }
       return true;
     }
@@ -1536,6 +1578,7 @@ export async function dispatchFdbMethod(
         ...(replyToGoMsgId ? { reply_to_msg_id: replyToGoMsgId } : {}),
       };
 
+      let uploadedVoiceBlob: Blob | undefined;
       if (sticker) {
         payload.type = 7;
         payload.sticker_id = sticker.id;
@@ -1549,6 +1592,7 @@ export async function dispatchFdbMethod(
         }
         if (blob) {
           const isVoice = Boolean(attachment.voice);
+          if (isVoice) uploadedVoiceBlob = blob;
           const isImage = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('image/');
           const isVideo = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('video/');
           const kind = isVoice ? 'voice' : isImage ? 'image' : isVideo ? 'video' : 'file';
@@ -1640,6 +1684,10 @@ export async function dispatchFdbMethod(
 
       if (sendRes?.message) {
         const apiMsg = mapGoAuditMessageToApiMessage(sendRes.message, chat.id, fdbClient.currentUser?.uid, groupId);
+        if (uploadedVoiceBlob && apiMsg.content.voice) {
+          seedMemoryBlob(`msg${chat.id}-${apiMsg.id}`, uploadedVoiceBlob);
+          seedMemoryBlob(`document${apiMsg.content.voice.id}`, uploadedVoiceBlob);
+        }
         fdbClient.rememberMessage(chat.id, apiMsg, sendRes.message);
         if (onProgress) onProgress(1);
 
@@ -2228,31 +2276,58 @@ export async function dispatchFdbMethod(
 
       if (!targetUrl) return undefined;
 
-      const headers = new Headers();
+      const headerMap: Record<string, string> = {};
       if (targetUrl.startsWith(getServerBaseUrl()) && fdbClient.token) {
-        headers.set('Authorization', `Bearer ${fdbClient.token}`);
+        headerMap.Authorization = `Bearer ${fdbClient.token}`;
       }
       const rangeStart = typeof p?.start === 'number' && p.start >= 0 ? Math.floor(p.start) : undefined;
       const rangeEnd = typeof p?.end === 'number' && p.end > 0 ? Math.floor(p.end) : undefined;
       if (rangeStart !== undefined) {
         // Telegram's end is exclusive in progressive callers; HTTP Range end is inclusive
         const inclusiveEnd = rangeEnd !== undefined && rangeEnd > rangeStart ? rangeEnd - 1 : '';
-        headers.set('Range', `bytes=${rangeStart}-${inclusiveEnd}`);
+        headerMap.Range = `bytes=${rangeStart}-${inclusiveEnd}`;
       }
 
-      const res = await fetch(targetUrl, { headers });
-      if (!res.ok && res.status !== 206) return undefined;
+      let buf: ArrayBuffer | undefined;
+      let detectedMime = mimeType || 'application/octet-stream';
+      let fullSize = 0;
 
-      const buf = await res.arrayBuffer();
-      const detectedMime = mimeType || res.headers.get('Content-Type') || 'application/octet-stream';
-      let fullSize = buf.byteLength;
-      const contentRange = res.headers.get('Content-Range');
-      if (contentRange) {
-        const match = contentRange.match(/\/(\d+)$/);
-        if (match) fullSize = Number(match[1]);
-      } else {
-        const cl = Number(res.headers.get('Content-Length') || 0);
-        if (cl > fullSize) fullSize = cl;
+      if (isTauriRuntime() && /^https?:\/\//i.test(targetUrl)) {
+        const nativeRes = await invokeTauriNativeBinary({
+          url: targetUrl,
+          method: 'GET',
+          headers: headerMap,
+          timeoutMs: 30000,
+        }).catch(() => undefined);
+        if (nativeRes && (nativeRes.status === 200 || nativeRes.status === 206)) {
+          buf = nativeRes.buffer;
+          detectedMime = mimeType || nativeRes.contentType || 'application/octet-stream';
+          fullSize = buf.byteLength;
+          if (nativeRes.contentRange) {
+            const match = nativeRes.contentRange.match(/\/(\d+)$/);
+            if (match) fullSize = Number(match[1]);
+          } else if (nativeRes.contentLength && nativeRes.contentLength > fullSize) {
+            fullSize = nativeRes.contentLength;
+          }
+        }
+      }
+
+      if (!buf) {
+        const headers = new Headers(headerMap);
+        const res = await fetch(targetUrl, { headers });
+        if (!res.ok && res.status !== 206) return undefined;
+
+        buf = await res.arrayBuffer();
+        detectedMime = mimeType || res.headers.get('Content-Type') || 'application/octet-stream';
+        fullSize = buf.byteLength;
+        const contentRange = res.headers.get('Content-Range');
+        if (contentRange) {
+          const match = contentRange.match(/\/(\d+)$/);
+          if (match) fullSize = Number(match[1]);
+        } else {
+          const cl = Number(res.headers.get('Content-Length') || 0);
+          if (cl > fullSize) fullSize = cl;
+        }
       }
 
       if (mediaFormat === ApiMediaFormat.Text) {
@@ -2558,13 +2633,7 @@ export async function dispatchFdbMethod(
         body: JSON.stringify({ username }),
       });
       if (res?.user) {
-        fdbClient.currentUser = res.user;
-        const mapped = mapGoUserToApiUser(res.user, res.user.uid);
-        fdbClient.emit({
-          '@type': 'updateCurrentUser',
-          currentUser: mapped.user,
-          currentUserFullInfo: mapped.fullInfo,
-        });
+        fdbClient.syncUserProfile(res.user);
       }
       return true;
     }
@@ -2577,21 +2646,21 @@ export async function dispatchFdbMethod(
     }
 
     case 'updateProfile': {
+      const hasName = p?.firstName !== undefined || p?.lastName !== undefined;
+      const combinedName = [p?.firstName, p?.lastName].filter(Boolean).join(' ').trim();
+      const bodyPayload: Record<string, any> = {};
+      if (hasName && combinedName) {
+        bodyPayload.nickname = combinedName;
+      }
+      if (p?.about !== undefined) {
+        bodyPayload.bio = String(p.about);
+      }
       const res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/account/profile', {
         method: 'PATCH',
-        body: JSON.stringify({
-          ...(p?.firstName !== undefined ? { nickname: [p.firstName, p.lastName].filter(Boolean).join(' ').trim() } : {}),
-          ...(p?.about !== undefined ? { bio: p.about } : {}),
-        }),
+        body: JSON.stringify(bodyPayload),
       });
       if (res?.user) {
-        fdbClient.currentUser = res.user;
-        const mapped = mapGoUserToApiUser(res.user, res.user.uid);
-        fdbClient.emit({
-          '@type': 'updateCurrentUser',
-          currentUser: mapped.user,
-          currentUserFullInfo: mapped.fullInfo,
-        });
+        fdbClient.syncUserProfile(res.user);
       }
       return true;
     }
@@ -2612,15 +2681,16 @@ export async function dispatchFdbMethod(
           body: JSON.stringify({ avatar_url: uploaded.url }),
         });
         if (res?.user) {
-          fdbClient.currentUser = res.user;
-          const mapped = mapGoUserToApiUser(res.user, res.user.uid);
-          const tgId = mapped.user.id;
-          registerMediaUrl(`avatar${tgId}`, resolveMediaUrl(uploaded.url), 'image/jpeg');
-          fdbClient.emit({
-            '@type': 'updateCurrentUser',
-            currentUser: mapped.user,
-            currentUserFullInfo: mapped.fullInfo,
-          });
+          const synced = fdbClient.syncUserProfile(res.user, file);
+          const photoId = synced.user.avatarPhotoId || `av_${synced.user.id}_${Date.now()}`;
+          return {
+            photo: {
+              mediaType: 'photo' as const,
+              id: photoId,
+              date: Math.floor(Date.now() / 1000),
+              sizes: [{ type: 'x' as const, width: 640, height: 640 }],
+            },
+          };
         }
       }
       return { photo: undefined };
@@ -2658,10 +2728,7 @@ export async function dispatchFdbMethod(
           { method: 'PUT' },
         ).catch(() => undefined);
         if (res?.avatar_url && fdbClient.currentUser) {
-          fdbClient.currentUser.avatar_url = res.avatar_url;
-          const mapped = mapGoUserToApiUser(fdbClient.currentUser, uid);
-          registerMediaUrl(`avatar${mapped.user.id}`, resolveMediaUrl(res.avatar_url), 'image/jpeg');
-          fdbClient.emit({ '@type': 'updateCurrentUser', currentUser: mapped.user, currentUserFullInfo: mapped.fullInfo });
+          fdbClient.syncUserProfile({ uid, avatar_url: res.avatar_url });
         }
       }
       return true;
@@ -2682,9 +2749,7 @@ export async function dispatchFdbMethod(
           if (res) lastAvatar = res.avatar_url || '';
         }
         if (lastAvatar !== undefined && fdbClient.currentUser) {
-          fdbClient.currentUser.avatar_url = lastAvatar;
-          const mapped = mapGoUserToApiUser(fdbClient.currentUser, uid);
-          fdbClient.emit({ '@type': 'updateCurrentUser', currentUser: mapped.user, currentUserFullInfo: mapped.fullInfo });
+          fdbClient.syncUserProfile({ uid, avatar_url: lastAvatar });
         }
       }
       return true;
@@ -3126,8 +3191,7 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    case 'fetchTopUsers':
-    case 'fetchTopPeers': {
+    case 'fetchTopUsers': {
       const res = await fdbClient.apiFetch<{ peers?: { user: GoContact; score: number }[] }>('/api/v1/top-peers').catch(() => ({ peers: [] }));
       const users: ApiUser[] = [];
       const ids: string[] = [];
@@ -3138,6 +3202,18 @@ export async function dispatchFdbMethod(
         ids.push(mapped.user.id);
       }
       return { users, ids };
+    }
+
+    case 'fetchTopPeers': {
+      const res = await fdbClient.apiFetch<{ peers?: { user: GoContact; score: number }[] }>('/api/v1/top-peers').catch(() => ({ peers: [] }));
+      const topPeers: { peerId: string; rating: number }[] = [];
+      for (const item of res?.peers || []) {
+        fdbClient.usersByUid.set(item.user.uid, item.user);
+        const mapped = mapGoUserToApiUser(item.user, fdbClient.currentUser?.uid);
+        fdbClient.emit({ '@type': 'updateUser', id: mapped.user.id, user: mapped.user, fullInfo: mapped.fullInfo });
+        topPeers.push({ peerId: mapped.user.id, rating: Number(item.score || 1) });
+      }
+      return { type: 'peers' as const, topPeers };
     }
 
     case 'resetTopPeerRating': {
@@ -3239,6 +3315,13 @@ export async function dispatchFdbMethod(
       return true;
     }
 
+    case 'fetchCustomEmojiSets': {
+      return {
+        hash: 'fdb_ce_0',
+        sets: [],
+      };
+    }
+
     // --- Safe Empty Returns for Non-IM / Telegram-Only Subsystems (Zero Console Errors) ---
     case 'fetchTopInlineBots':
     case 'fetchTopBotApps':
@@ -3268,7 +3351,6 @@ export async function dispatchFdbMethod(
     case 'fetchTonConnectSessions':
     case 'fetchRecommendedChatFolders':
     case 'fetchCommunities':
-    case 'fetchCustomEmojiSets':
     case 'fetchCustomEmoji':
     case 'fetchFeaturedEmojiStickers':
     case 'fetchEmojiKeywords':

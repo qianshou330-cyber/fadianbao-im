@@ -199,7 +199,9 @@ pub fn run() {
     open_new_window_cmd,
     save_current_url,
     set_menu_translations,
-    native_http_request
+    native_http_request,
+    native_http_binary,
+    native_install_exe_update
   ]);
 
   app
@@ -311,6 +313,55 @@ async fn open_new_window_cmd(app: tauri::AppHandle, url: String) -> bool {
   open_new_window(app, url).is_ok()
 }
 
+static DIRECT_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+  reqwest::Client::builder()
+    .no_proxy()
+    .pool_max_idle_per_host(16)
+    .connect_timeout(std::time::Duration::from_secs(6))
+    .build()
+    .expect("direct reqwest client")
+});
+
+static PROXY_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+  reqwest::Client::builder()
+    .pool_max_idle_per_host(16)
+    .connect_timeout(std::time::Duration::from_secs(6))
+    .build()
+    .expect("proxy reqwest client")
+});
+
+fn pooled_http_client(no_proxy: bool) -> &'static reqwest::Client {
+  if no_proxy {
+    &DIRECT_HTTP_CLIENT
+  } else {
+    &PROXY_HTTP_CLIENT
+  }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+  for chunk in input.chunks(3) {
+    let b0 = chunk[0] as u32;
+    let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+    let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+    let triple = (b0 << 16) | (b1 << 8) | b2;
+    out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+    out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+    if chunk.len() > 1 {
+      out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+    } else {
+      out.push('=');
+    }
+    if chunk.len() > 2 {
+      out.push(TABLE[(triple & 0x3F) as usize] as char);
+    } else {
+      out.push('=');
+    }
+  }
+  out
+}
+
 #[derive(serde::Deserialize)]
 struct NativeHttpRequest {
   url: String,
@@ -328,17 +379,20 @@ struct NativeHttpResponse {
   content_type: String,
 }
 
+#[derive(serde::Serialize)]
+struct NativeBinaryResponse {
+  status: u16,
+  body_b64: String,
+  content_type: String,
+  content_range: Option<String>,
+  content_length: Option<u64>,
+}
+
 async fn send_native_http(req: &NativeHttpRequest, no_proxy: bool) -> Result<NativeHttpResponse, String> {
   let timeout = std::time::Duration::from_millis(req.timeout_ms.unwrap_or(10_000).clamp(1_000, 180_000));
-  let mut builder = reqwest::Client::builder()
-    .timeout(timeout)
-    .connect_timeout(std::time::Duration::from_millis(6_000));
-  if no_proxy {
-    builder = builder.no_proxy();
-  }
-  let client = builder.build().map_err(|e| e.to_string())?;
+  let client = pooled_http_client(no_proxy);
   let method = reqwest::Method::from_bytes(req.method.as_bytes()).unwrap_or(reqwest::Method::GET);
-  let mut rb = client.request(method, &req.url);
+  let mut rb = client.request(method, &req.url).timeout(timeout);
   if let Some(hdrs) = &req.headers {
     for (k, v) in hdrs {
       rb = rb.header(k, v);
@@ -359,6 +413,40 @@ async fn send_native_http(req: &NativeHttpRequest, no_proxy: bool) -> Result<Nat
   Ok(NativeHttpResponse { status, body, content_type })
 }
 
+async fn send_native_binary(req: &NativeHttpRequest, no_proxy: bool) -> Result<NativeBinaryResponse, String> {
+  let timeout = std::time::Duration::from_millis(req.timeout_ms.unwrap_or(30_000).clamp(2_000, 300_000));
+  let client = pooled_http_client(no_proxy);
+  let method = reqwest::Method::from_bytes(req.method.as_bytes()).unwrap_or(reqwest::Method::GET);
+  let mut rb = client.request(method, &req.url).timeout(timeout);
+  if let Some(hdrs) = &req.headers {
+    for (k, v) in hdrs {
+      rb = rb.header(k, v);
+    }
+  }
+  let resp = rb.send().await.map_err(|e| e.to_string())?;
+  let status = resp.status().as_u16();
+  let content_type = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("application/octet-stream")
+    .to_string();
+  let content_range = resp
+    .headers()
+    .get(reqwest::header::CONTENT_RANGE)
+    .and_then(|v| v.to_str().ok())
+    .map(|s| s.to_string());
+  let content_length = resp.content_length();
+  let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+  Ok(NativeBinaryResponse {
+    status,
+    body_b64: encode_base64(&bytes),
+    content_type,
+    content_range,
+    content_length,
+  })
+}
+
 #[tauri::command]
 async fn native_http_request(req: NativeHttpRequest) -> Result<NativeHttpResponse, String> {
   let prefer_direct = req.bypass_proxy.unwrap_or(true);
@@ -370,6 +458,189 @@ async fn native_http_request(req: NativeHttpRequest) -> Result<NativeHttpRespons
         format!("direct/proxy failed: {} | {}", first_err, second_err)
       })
     }
+  }
+}
+
+#[tauri::command]
+async fn native_http_binary(req: NativeHttpRequest) -> Result<NativeBinaryResponse, String> {
+  let prefer_direct = req.bypass_proxy.unwrap_or(true);
+  match send_native_binary(&req, prefer_direct).await {
+    Ok(res) => Ok(res),
+    Err(first_err) => {
+      send_native_binary(&req, !prefer_direct).await.map_err(|second_err| {
+        format!("binary direct/proxy failed: {} | {}", first_err, second_err)
+      })
+    }
+  }
+}
+
+#[derive(serde::Deserialize)]
+struct NativeInstallUpdateRequest {
+  download_url: String,
+  fallback_url: Option<String>,
+  sha256: Option<String>,
+  version: String,
+}
+
+async fn download_update_file(
+  app: &tauri::AppHandle,
+  url: &str,
+  dest: &std::path::Path,
+  no_proxy: bool,
+) -> Result<String, String> {
+  use sha2::{Digest, Sha256};
+  use std::io::Write;
+
+  if !(url.starts_with("http://") || url.starts_with("https://")) {
+    return Err("unsupported update URL scheme".to_string());
+  }
+  let client = pooled_http_client(no_proxy);
+  let mut resp = client
+    .get(url)
+    .timeout(std::time::Duration::from_secs(600))
+    .send()
+    .await
+    .map_err(|e| format!("request failed: {}", e))?;
+  if !resp.status().is_success() {
+    return Err(format!("HTTP {}", resp.status().as_u16()));
+  }
+  let total = resp.content_length().unwrap_or(0);
+  let mut file = std::fs::File::create(dest).map_err(|e| format!("create temp file failed: {}", e))?;
+  let mut hasher = Sha256::new();
+  let mut downloaded: u64 = 0;
+  let mut last_percent: i32 = -1;
+
+  while let Some(chunk) = resp.chunk().await.map_err(|e| format!("stream error: {}", e))? {
+    file.write_all(&chunk).map_err(|e| format!("write error: {}", e))?;
+    hasher.update(&chunk);
+    downloaded += chunk.len() as u64;
+    let percent = if total > 0 {
+      ((downloaded.saturating_mul(100)) / total).min(100) as i32
+    } else {
+      0
+    };
+    if percent != last_percent {
+      last_percent = percent;
+      let _ = app.emit(
+        "fdb-update-progress",
+        json!({
+          "stage": "downloading",
+          "percent": percent,
+          "downloaded": downloaded,
+          "total": total,
+        }),
+      );
+    }
+  }
+  file.flush().map_err(|e| format!("flush error: {}", e))?;
+  let digest = hasher.finalize();
+  let hex_digest: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+  Ok(hex_digest)
+}
+
+#[tauri::command]
+async fn native_install_exe_update(
+  app: tauri::AppHandle,
+  req: NativeInstallUpdateRequest,
+) -> Result<String, String> {
+  let safe_ver: String = req
+    .version
+    .chars()
+    .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+    .collect();
+  let file_name = if safe_ver.is_empty() {
+    "FaDianBao-Setup-latest.exe".to_string()
+  } else {
+    format!("FaDianBao-Setup-{}.exe", safe_ver)
+  };
+  let dest = std::env::temp_dir().join(file_name);
+
+  let mut urls = Vec::new();
+  if !req.download_url.trim().is_empty() {
+    urls.push(req.download_url.trim().to_string());
+  }
+  if let Some(fb) = &req.fallback_url {
+    let trimmed = fb.trim();
+    if !trimmed.is_empty() && !urls.iter().any(|u| u == trimmed) {
+      urls.push(trimmed.to_string());
+    }
+  }
+  if urls.is_empty() {
+    return Err("no download URL provided".to_string());
+  }
+
+  let mut downloaded_hash: Option<String> = None;
+  let mut last_err = String::new();
+  'outer: for url in &urls {
+    for no_proxy in [true, false] {
+      match download_update_file(&app, url, &dest, no_proxy).await {
+        Ok(h) => {
+          downloaded_hash = Some(h);
+          break 'outer;
+        }
+        Err(e) => {
+          last_err = e;
+          let _ = std::fs::remove_file(&dest);
+        }
+      }
+    }
+  }
+  let actual_hash = downloaded_hash.ok_or_else(|| format!("download failed: {}", last_err))?;
+
+  let _ = app.emit(
+    "fdb-update-progress",
+    json!({ "stage": "verifying", "percent": 100 }),
+  );
+  if let Some(expected) = &req.sha256 {
+    let exp = expected.trim().to_lowercase();
+    if !exp.is_empty() && actual_hash.to_lowercase() != exp {
+      let _ = std::fs::remove_file(&dest);
+      return Err(format!("SHA-256 mismatch: expected {}, got {}", exp, actual_hash));
+    }
+  }
+
+  let _ = app.emit(
+    "fdb-update-progress",
+    json!({ "stage": "installing", "percent": 100 }),
+  );
+
+  #[cfg(target_os = "windows")]
+  {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let exe_path = std::env::current_exe().map_err(|e| format!("current_exe error: {}", e))?;
+    let install_dir = exe_path
+      .parent()
+      .map(|p| p.to_path_buf())
+      .ok_or_else(|| "unable to resolve install directory".to_string())?;
+    let pid = std::process::id();
+    let bat_path = std::env::temp_dir().join(format!("fdb_self_update_{}.cmd", pid));
+    let script = format!(
+      "@echo off\r\nsetlocal\r\n:waitloop\r\ntasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >nul\r\n  goto waitloop\r\n)\r\n\"{installer}\" /S /D={install_dir}\r\nif exist \"{exe}\" start \"\" \"{exe}\"\r\ndel /f /q \"{installer}\" 2>nul\r\ndel /f /q \"%~f0\" 2>nul\r\n",
+      pid = pid,
+      installer = dest.display(),
+      install_dir = install_dir.display(),
+      exe = exe_path.display(),
+    );
+    std::fs::write(&bat_path, script).map_err(|e| format!("write update script failed: {}", e))?;
+    std::process::Command::new("cmd.exe")
+      .args(["/C", &bat_path.to_string_lossy()])
+      .creation_flags(CREATE_NO_WINDOW)
+      .spawn()
+      .map_err(|e| format!("launch silent updater failed: {}", e))?;
+
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+      std::thread::sleep(std::time::Duration::from_millis(350));
+      app_clone.exit(0);
+    });
+    return Ok(dest.to_string_lossy().to_string());
+  }
+
+  #[cfg(not(target_os = "windows"))]
+  {
+    Ok(dest.to_string_lossy().to_string())
   }
 }
 

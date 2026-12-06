@@ -101,6 +101,14 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 	mediaFilter := strings.TrimSpace(r.URL.Query().Get("media_filter"))
 	fromUID := strings.TrimSpace(r.URL.Query().Get("from_uid"))
 	beforeID := strings.TrimSpace(r.URL.Query().Get("before_id"))
+	anchorID := strings.TrimSpace(r.URL.Query().Get("anchor_id"))
+	direction := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("direction")))
+	if anchorID == "" && beforeID != "" {
+		anchorID = beforeID
+	}
+	if direction != "before" && direction != "after" && direction != "around" {
+		direction = ""
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 100 {
 		limit = 40
@@ -112,6 +120,8 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 		MediaFilter: mediaFilter,
 		FromUID:     fromUID,
 		BeforeID:    beforeID,
+		AnchorID:    anchorID,
+		Direction:   direction,
 		Limit:       limit,
 	}
 

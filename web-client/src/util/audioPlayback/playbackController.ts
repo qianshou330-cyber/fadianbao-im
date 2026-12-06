@@ -494,11 +494,46 @@ function bindElement(element: HTMLMediaElement) {
   });
 
   element.addEventListener('ended', () => {
+    clearEndWatchdog();
     if (!isCurrent(element) || isSafariPatchInProgress(element)) return;
+    updateState({ isPlaying: false });
     if (ownsMediaSession(element)) setPlaybackState('paused');
     if (selectCurrentTrackKey(getGlobal()) !== elementKeys.get(element)) return;
     getActions().handleAudioPlaybackEnded({ withAutoAdvance: currentCapabilities.withAutoAdvance });
   });
+}
+
+let endWatchdogTimer: number | undefined;
+let endWatchdogKey: TrackKey | undefined;
+
+function clearEndWatchdog() {
+  if (endWatchdogTimer !== undefined) {
+    window.clearTimeout(endWatchdogTimer);
+    endWatchdogTimer = undefined;
+  }
+  endWatchdogKey = undefined;
+}
+
+function scheduleEndWatchdog(element: HTMLMediaElement) {
+  const key = elementKeys.get(element);
+  if (!key || endWatchdogKey === key) return;
+  clearEndWatchdog();
+  endWatchdogKey = key;
+  const lastTime = element.currentTime;
+  endWatchdogTimer = window.setTimeout(() => {
+    endWatchdogTimer = undefined;
+    endWatchdogKey = undefined;
+    if (!isCurrent(element) || element.paused || element.ended) return;
+    const dur = getDuration(element);
+    if (dur > 0 && element.currentTime >= dur - 0.12 && Math.abs(element.currentTime - lastTime) < 0.05) {
+      element.pause();
+      updateState({ isPlaying: false });
+      if (ownsMediaSession(element)) setPlaybackState('paused');
+      if (selectCurrentTrackKey(getGlobal()) === key) {
+        getActions().handleAudioPlaybackEnded({ withAutoAdvance: currentCapabilities.withAutoAdvance });
+      }
+    }
+  }, 600);
 }
 
 function markCurrentMessageRead() {
@@ -537,6 +572,12 @@ function syncPlayingProgress(element: HTMLMediaElement, isFrame?: boolean) {
   if (currentCapabilities.mediaSession === 'keep') return;
   const duration = getDuration(element);
   if (!duration) return;
+
+  if (element.currentTime >= duration - 0.08 && !element.ended) {
+    scheduleEndWatchdog(element);
+  } else if (endWatchdogKey === elementKeys.get(element)) {
+    clearEndWatchdog();
+  }
 
   const progress = element.currentTime / duration;
   if (!isFrame || Math.abs(progress - getProgress()) * FRAME_PROGRESS_STEPS >= 1) setProgress(progress);

@@ -239,6 +239,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	s.recordAdminAction(r, "update_user", "user", uid, map[string]any{
 		"role": req.Role, "status": req.Status, "password_reset": passHash != nil,
 	})
+	s.broadcastUserUpdated(r.Context(), u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 

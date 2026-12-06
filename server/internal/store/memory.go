@@ -301,6 +301,25 @@ func (m *MemoryStore) AddFriend(_ context.Context, userUID, peerUID, remark stri
 	return nil
 }
 
+func (m *MemoryStore) IsFriend(_ context.Context, userUID, peerUID string) bool {
+	if userUID == "" || peerUID == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if fMap, ok := m.friends[userUID]; ok {
+		if _, yes := fMap[peerUID]; yes {
+			return true
+		}
+	}
+	if fMap, ok := m.friends[peerUID]; ok {
+		if _, yes := fMap[userUID]; yes {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *MemoryStore) ListContacts(_ context.Context, userUID string) ([]models.Contact, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

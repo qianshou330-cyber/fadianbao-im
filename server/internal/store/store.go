@@ -34,6 +34,7 @@ type Store interface {
 
 	// Contacts & Groups
 	AddFriend(ctx context.Context, userUID, peerUID, remark string) error
+	IsFriend(ctx context.Context, userUID, peerUID string) bool
 	ListContacts(ctx context.Context, userUID string) ([]models.Contact, error)
 	CreateGroup(ctx context.Context, g *models.Group) error
 	AddGroupMembers(ctx context.Context, groupID string, memberUIDs []string) error
@@ -103,7 +104,7 @@ type Store interface {
 
 	// v3.0.0: User Profile, Presence, Multi-Device Sessions, Channels, Forum Topics,
 	// Multi-Pins, Auto-Delete Expiry, Channel Comments, Admin Console & Audit Logs
-	UpdateUserProfile(ctx context.Context, uid, nickname, bio, avatarURL, onlinePrivacy string) (*models.User, error)
+	UpdateUserProfile(ctx context.Context, uid string, nickname, bio, avatarURL, onlinePrivacy *string) (*models.User, error)
 	AdminUpdateUser(ctx context.Context, uid string, nickname, role, status, disabledReason, newPasswordHash *string) (*models.User, error)
 	UpdateUserLastSeen(ctx context.Context, uid string, ts time.Time) error
 

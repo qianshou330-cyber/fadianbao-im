@@ -155,9 +155,16 @@ export default class NativeVoiceRecorder {
 
     this.stream?.getTracks().forEach((track) => track.stop());
 
+    const withTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T | undefined> => Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        window.setTimeout(() => resolve(undefined), ms);
+      }),
+    ]);
+
     if (this.encoder && this.encoder.state !== 'closed') {
       try {
-        await this.encoder.flush();
+        await withTimeout(this.encoder.flush(), 2500);
       } catch (err) {
         // eslint-disable-next-line no-console
         console.error('[NativeVoiceRecorder] flush error:', err);
@@ -176,7 +183,7 @@ export default class NativeVoiceRecorder {
     }
     if (this.audioContext && this.audioContext.state !== 'closed') {
       try {
-        await this.audioContext.close();
+        await withTimeout(this.audioContext.close(), 2500);
       } catch (err) {
         // Already closed
       }

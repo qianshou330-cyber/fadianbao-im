@@ -899,6 +899,11 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if isPrimary {
+		if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
+			s.broadcastUserUpdated(r.Context(), freshUser)
+		}
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"photo": ph})
 }
 
@@ -914,6 +919,9 @@ func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "头像不存在")
 		return
+	}
+	if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
+		s.broadcastUserUpdated(r.Context(), freshUser)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "avatar_url": url})
 }
@@ -931,10 +939,14 @@ func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
+		s.broadcastUserUpdated(r.Context(), freshUser)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "avatar_url": nextAvatar})
 }
 
 func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	phone := strings.TrimSpace(r.URL.Query().Get("phone"))
 	if phone == "" {
 		writeErr(w, http.StatusBadRequest, "phone is required")
@@ -943,6 +955,10 @@ func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
 	u, err := s.store.GetUserByPhone(r.Context(), phone)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "未找到该手机号对应的用户")
+		return
+	}
+	if !s.canInteractWithUser(r.Context(), claims, u.UID) {
+		writeErr(w, http.StatusForbidden, "当前暂不支持通过手机号查找陌生人")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})

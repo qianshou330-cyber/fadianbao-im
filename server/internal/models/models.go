@@ -155,7 +155,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowOnlinePresence:    true,
 		AllowReadReceipts:      true,
 		AllowReactions:         true,
-		AllowAddContact:        true,
+		AllowAddContact:        false,
 		AllowCreateGroup:       true,
 		AllowCreateChannel:     true,
 		AllowCreatePoll:        true,
@@ -504,6 +504,7 @@ type AppRelease struct {
 	VersionName string    `json:"version_name"`
 	VersionCode int       `json:"version_code"`
 	DownloadURL string    `json:"download_url"`
+	FallbackURL string    `json:"fallback_url,omitempty"`
 	SHA256      string    `json:"sha256"`
 	Changelog   string    `json:"changelog"`
 	ForceUpdate bool      `json:"force_update"`
@@ -906,6 +907,8 @@ type MessageSearchFilter struct {
 	MinDate     *time.Time
 	MaxDate     *time.Time
 	BeforeID    string
+	AnchorID    string
+	Direction   string // "" | "before" | "after" | "around"
 	Limit       int
 	AllowedKeys map[string]struct{} // when global search (ChannelKey == ""), restrict to channels user can access
 }

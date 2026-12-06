@@ -11,6 +11,8 @@
     "allow-save-current-url",
     "allow-set-menu-translations",
     "allow-native-http-request",
+    "allow-native-http-binary",
+    "allow-native-install-exe-update",
     "core:event:default",
     "core:window:allow-is-fullscreen",
     "core:window:allow-start-dragging",

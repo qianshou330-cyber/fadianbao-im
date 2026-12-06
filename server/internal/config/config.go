@@ -27,6 +27,7 @@ type Config struct {
 	ICEServersJSON      string
 	AdminDistDir        string
 	WebDistDir          string
+	DownloadsDir        string
 	DefaultRegMode      string
 	MediaCDNBaseURL     string
 	XAccelMediaPrefix   string
@@ -77,6 +78,7 @@ func Load() Config {
 		ICEServersJSON:      getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.miwifi.com:3478","stun:stun.qq.com:3478","stun:stun.chat.bilibili.com:3478"]}]`),
 		AdminDistDir:        strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
 		WebDistDir:          strings.TrimSpace(os.Getenv("WEB_DIST_DIR")),
+		DownloadsDir:        strings.TrimSpace(os.Getenv("DOWNLOADS_DIR")),
 		DefaultRegMode:      regMode,
 		MediaCDNBaseURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("MEDIA_CDN_BASE_URL")), "/"),
 		XAccelMediaPrefix:   strings.TrimRight(strings.TrimSpace(os.Getenv("X_ACCEL_MEDIA_PREFIX")), "/"),

@@ -164,6 +164,7 @@ func TestEndToEndBusinessFlows(t *testing.T) {
 		User  models.User `json:"user"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &bobAuth)
+	_ = st.AddFriend(context.Background(), aliceAuth.User.UID, bobResp.User.UID, "")
 
 	// 5. Send message & recall -> verify Anti-Recall policy all_users vs admins_only
 	rec = doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceAuth.Token, map[string]any{

@@ -9,15 +9,15 @@ export interface LocalStickerEntry {
 
 const PACK_OFFICIAL: LocalStickerEntry[] = [
   { id: '900101', file: 'greeting.tgs', emoji: '👋' },
-  { id: '900102', file: 'hello_status.tgs', emoji: '😊' },
+  { id: '900105', file: 'cake.tgs', emoji: '🎂' },
   { id: '900103', file: 'sparkles_emoji.tgs', emoji: '✨' },
   { id: '900104', file: 'reaction_effect.tgs', emoji: '❤️' },
-  { id: '900105', file: 'cake.tgs', emoji: '🎂' },
   { id: '900106', file: 'diamond.tgs', emoji: '💎' },
   { id: '900107', file: 'winners.tgs', emoji: '🏆' },
   { id: '900108', file: 'robot.tgs', emoji: '🤖' },
   { id: '900109', file: 'palette.tgs', emoji: '🎨' },
   { id: '900110', file: 'writing.tgs', emoji: '✍️' },
+  { id: '900102', file: 'hello_status.tgs', emoji: '😊' },
 ];
 
 const PACK_GAMES: LocalStickerEntry[] = [
@@ -75,6 +75,9 @@ function buildPack(
     BUILTIN_STICKER_BY_ID.set(e.id, s);
     return s;
   });
+  if (entries.length > 0) {
+    BUILTIN_STICKER_URL_BY_ID.set(id, `./stickers/tg_placeholder/${entries[0].file}`);
+  }
   return {
     id,
     accessHash: id,

@@ -2,6 +2,8 @@ import type { ProfileTabType } from '../../../types';
 import type { ActionReturnType, GlobalState } from '../../types';
 import { MAIN_THREAD_ID } from '../../../api/types';
 
+import { canInteractWithPeer } from '../../../api/fadianbao/featureFlags';
+import { isUserId } from '../../../util/entities/ids';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { createMessageHashUrl } from '../../../util/routing';
 import { addActionHandler, execAfterActions, getGlobal, setGlobal } from '../../index';
@@ -16,7 +18,7 @@ import {
 import { updateTabState } from '../../reducers/tabs';
 import { replaceTabThreadParam } from '../../reducers/threads';
 import {
-  selectCanOpenMessageList, selectChat, selectCurrentMessageList, selectTabState,
+  selectCanOpenMessageList, selectChat, selectCurrentMessageList, selectTabState, selectUser,
 } from '../../selectors';
 
 addActionHandler('openDeleteMemberModal', (global, actions, payload): ActionReturnType => {
@@ -135,6 +137,13 @@ addActionHandler('openPreviousChat', (global, actions, payload): ActionReturnTyp
 
 addActionHandler('openChatWithInfo', (global, actions, payload): ActionReturnType => {
   const { profileTab, forceScrollProfileTab, isOwnProfile, tabId = getCurrentTabId(), ...rest } = payload;
+  if (!isOwnProfile && rest.id && isUserId(rest.id)) {
+    const targetUser = selectUser(global, rest.id);
+    if (targetUser && !canInteractWithPeer(targetUser, global.currentUserId)) {
+      actions.showNotification({ message: '当前暂不支持添加好友或私聊群内非好友成员', tabId });
+      return;
+    }
+  }
   if (!selectCanOpenMessageList(global, rest.id, MAIN_THREAD_ID, rest.type, tabId)) return;
 
   const currentMessageList = selectCurrentMessageList(global, tabId);

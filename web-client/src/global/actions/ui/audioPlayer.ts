@@ -90,8 +90,11 @@ addActionHandler('handleAudioPlaybackEnded', (global, actions, payload): ActionR
 
   if (withAutoAdvance) {
     actions.playNextTrack({ isAuto: true, tabId });
-  } else if (selectPlaybackMessage(global, selectPlaybackItem(global, tabId))?.content.video?.isRound) {
-    finishPlayback(global, actions, tabId);
+  } else {
+    const endedMsg = selectPlaybackMessage(global, selectPlaybackItem(global, tabId));
+    if (endedMsg?.content.video?.isRound || endedMsg?.content.voice) {
+      finishPlayback(global, actions, tabId);
+    }
   }
 });
 

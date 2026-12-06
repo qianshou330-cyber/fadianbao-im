@@ -89,6 +89,25 @@ func (s *Server) isGlobalProtectContentActive(ctx context.Context, claims *Claim
 	return settings.Features.GlobalProtectContent
 }
 
+// canInteractWithUser returns true if claims may DM/lookup/call targetUID under allow_add_contact policy.
+// Always allows: self (Saved Messages), admins/exempt users when allow_add_contact is enabled or bypassed,
+// existing friends, and system administrators (customer support).
+func (s *Server) canInteractWithUser(ctx context.Context, claims *Claims, targetUID string) bool {
+	if claims == nil || targetUID == "" || targetUID == claims.UID {
+		return true
+	}
+	if s.checkFeature(ctx, claims, "allow_add_contact") {
+		return true
+	}
+	if s.store.IsFriend(ctx, claims.UID, targetUID) {
+		return true
+	}
+	if target, err := s.store.GetUserByUID(ctx, targetUID); err == nil && target != nil && models.IsAdminRole(target.Role) {
+		return true
+	}
+	return false
+}
+
 // --- 50K Scale Paginated Dialogs ---
 
 func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
@@ -192,12 +211,16 @@ func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) 
 	}
 
 	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
+	allowAddContact := s.checkFeature(r.Context(), claims, "allow_add_contact")
 	for i := range members {
 		if showPresence {
 			members[i].Online = s.hub.IsOnline(members[i].UID)
 		} else {
 			members[i].Online = false
 			members[i].LastSeenAt = nil
+		}
+		if !allowAddContact && !s.canInteractWithUser(r.Context(), claims, members[i].UID) {
+			members[i].Username = ""
 		}
 	}
 
@@ -547,6 +570,7 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.broadcastUserUpdated(r.Context(), u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 

@@ -57,7 +57,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
   // Social & Groups (10)
-  { key: 'allow_add_contact', label: '主动搜索并添加好友', desc: '关闭后普通用户无法自行添加好友（仅管理员可维护关系）', category: 'social' },
+  { key: 'allow_add_contact', label: '主动搜索添加好友与群内私聊非好友', desc: '默认关闭：普通用户全局与群聊内隐藏加好友入口、禁止搜索陌生人及私聊非好友群成员（仍可私聊已有好友及管理员）；管理员可随时开启', category: 'social' },
   { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，后端返回 403 禁止建群', category: 'social' },
   { key: 'allow_create_channel', label: '创建广播频道', desc: '关闭后隐藏新建频道入口，普通用户无法建频道', category: 'social' },
   { key: 'allow_create_poll', label: '群内发起投票', desc: '关闭后隐藏附件菜单中的发起投票入口并拦截投票创建', category: 'social' },

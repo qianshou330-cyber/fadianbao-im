@@ -7,6 +7,7 @@ import { getActions } from '../../../global';
 import type { FolderEditDispatch } from '../../../hooks/reducers/useFoldersReducer';
 import { LeftColumnContent } from '../../../types';
 
+import { useFdbAppUpdate } from '../../../api/fadianbao/appUpdater';
 import { DEBUG } from '../../../config';
 import { selectCommunityPanelId } from '../../../global/selectors';
 import { IS_TAURI } from '../../../util/browser/globalEnvironment';
@@ -16,11 +17,9 @@ import buildClassName from '../../../util/buildClassName';
 import useSelector from '../../../hooks/data/useSelector';
 import useInterval from '../../../hooks/schedulers/useInterval';
 import useForumPanelRender from '../../../hooks/useForumPanelRender';
-import useLang from '../../../hooks/useLang';
 import useLastCallback from '../../../hooks/useLastCallback';
 import useShowTransitionDeprecated from '../../../hooks/useShowTransitionDeprecated';
 
-import Button from '../../ui/Button';
 import Transition from '../../ui/Transition';
 import NewChatButton from '../NewChatButton';
 import LeftSearch from '../search/LeftSearch.async';
@@ -75,6 +74,11 @@ const LeftMain = ({
   const [isNewChatButtonShown, setIsNewChatButtonShown] = useState(IS_TOUCH_ENV);
   const [tauriUpdate, setTauriUpdate] = useState<Update>();
   const [isTauriUpdateDownloading, setIsTauriUpdateDownloading] = useState(false);
+  const {
+    pendingUpdate: fdbPendingUpdate,
+    progress: fdbUpdateProgress,
+    applyUpdate: applyFdbUpdate,
+  } = useFdbAppUpdate();
 
   const {
     shouldRenderForumPanel, handleForumPanelAnimationEnd,
@@ -92,10 +96,11 @@ const LeftMain = ({
   } = useForumPanelRender(isCommunityPanelOpen);
   const isCommunityPanelRendered = isCommunityPanelOpen && content === LeftColumnContent.ChatList;
 
+  const hasAnyUpdate = Boolean(fdbPendingUpdate || isAppUpdateAvailable || tauriUpdate);
   const {
     shouldRender: shouldRenderUpdateButton,
     transitionClassNames: updateButtonClassNames,
-  } = useShowTransitionDeprecated(isAppUpdateAvailable || Boolean(tauriUpdate));
+  } = useShowTransitionDeprecated(hasAnyUpdate);
 
   const isMouseInsideRef = useRef(false);
 
@@ -127,6 +132,10 @@ const LeftMain = ({
   });
 
   const handleUpdateClick = useLastCallback(async () => {
+    if (fdbPendingUpdate) {
+      await applyFdbUpdate();
+      return;
+    }
     if (tauriUpdate) {
       try {
         setIsTauriUpdateDownloading(true);
@@ -189,11 +198,37 @@ const LeftMain = ({
     (IS_TAURI && !DEBUG) ? TAURI_CHECK_UPDATE_INTERVAL : undefined,
   );
 
-  const lang = useLang();
+  const isUpdateBusy = isTauriUpdateDownloading
+    || fdbUpdateProgress.stage === 'downloading'
+    || fdbUpdateProgress.stage === 'verifying'
+    || fdbUpdateProgress.stage === 'installing'
+    || fdbUpdateProgress.stage === 'reloading';
+
+  let updateLabel = '更新 发电报';
+  if (fdbUpdateProgress.stage === 'downloading') {
+    updateLabel = fdbUpdateProgress.percent > 0
+      ? `正在更新 发电报 ${fdbUpdateProgress.percent}%`
+      : '正在下载更新...';
+  } else if (fdbUpdateProgress.stage === 'verifying') {
+    updateLabel = '正在校验安装包...';
+  } else if (fdbUpdateProgress.stage === 'installing') {
+    updateLabel = '正在安装并自动重启...';
+  } else if (fdbUpdateProgress.stage === 'reloading' || isTauriUpdateDownloading) {
+    updateLabel = '正在热更新...';
+  } else if (fdbUpdateProgress.stage === 'error') {
+    updateLabel = '更新失败，点击重试';
+  }
+
+  const updateTitle = fdbUpdateProgress.stage === 'error'
+    ? (fdbUpdateProgress.errorMessage || '点击重试更新')
+    : fdbPendingUpdate
+      ? `点击一键更新至 v${fdbPendingUpdate.version}${fdbPendingUpdate.changelog ? `：${fdbPendingUpdate.changelog}` : ''}`
+      : '点击一键热更新至最新版 发电报';
 
   return (
     <div
       id="LeftColumn-main"
+      className={buildClassName(shouldRenderUpdateButton && 'has-update-banner')}
       onMouseEnter={!IS_TOUCH_ENV ? handleMouseEnter : undefined}
       onMouseLeave={!IS_TOUCH_ENV ? handleMouseLeave : undefined}
     >
@@ -243,15 +278,41 @@ const LeftMain = ({
         }}
       </Transition>
       {shouldRenderUpdateButton && (
-        <Button
-          fluid
-          badge
-          className={buildClassName('btn-update', updateButtonClassNames)}
+        <button
+          type="button"
+          className={buildClassName(
+            'fdb-update-banner',
+            updateButtonClassNames,
+            isUpdateBusy && 'is-updating',
+            fdbUpdateProgress.stage === 'error' && 'is-error',
+          )}
           onClick={handleUpdateClick}
-          isLoading={isTauriUpdateDownloading}
+          disabled={isUpdateBusy}
+          title={updateTitle}
+          aria-label={updateLabel}
         >
-          {lang('UpdateTelegram')}
-        </Button>
+          {fdbUpdateProgress.stage === 'downloading' && fdbUpdateProgress.percent > 0 && (
+            <span
+              className="fdb-update-banner__progress"
+              style={`width: ${fdbUpdateProgress.percent}%`}
+            />
+          )}
+          <span className="fdb-update-banner__content">
+            <span className="fdb-update-banner__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+                <path
+                  d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 0 0-7.75 6h2.1A6 6 0 0 1 12 6c1.66 0 3.14.69 4.22 1.78L13.5 10.5H20V4l-2.35 2.35Z"
+                  fill="currentColor"
+                />
+                <path
+                  d="M6.35 17.65A7.95 7.95 0 0 0 12 20a8 8 0 0 0 7.75-6h-2.1A6 6 0 0 1 12 18c-1.66 0-3.14-.69-4.22-1.78l2.72-2.72H4V20l2.35-2.35Z"
+                  fill="currentColor"
+                />
+              </svg>
+            </span>
+            <span className="fdb-update-banner__label">{updateLabel}</span>
+          </span>
+        </button>
       )}
       {shouldRenderCommunityPanel && (
         <CommunityPanel

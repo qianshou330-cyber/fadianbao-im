@@ -69,7 +69,7 @@ addActionHandler('updateProfile', async (global, actions, payload): Promise<void
     await callApi('uploadProfilePhoto', { photo });
   }
 
-  if (firstName || lastName || about) {
+  if (firstName !== undefined || lastName !== undefined || about !== undefined) {
     const result = await callApi('updateProfile', { firstName, lastName, about });
     if (result) {
       global = getGlobal();

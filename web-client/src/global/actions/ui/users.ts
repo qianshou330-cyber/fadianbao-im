@@ -1,5 +1,6 @@
 import type { ActionReturnType } from '../../types';
 
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { addTabStateResetterAction } from '../../helpers/meta';
 import { addActionHandler } from '../../index';
@@ -9,6 +10,11 @@ import { selectIsCurrentUserFrozen } from '../../selectors';
 
 addActionHandler('openAddContactDialog', (global, actions, payload): ActionReturnType => {
   const { userId, tabId = getCurrentTabId() } = payload;
+
+  if (!fdbFeatureFlags.isAllowed('allow_add_contact')) {
+    actions.showNotification({ message: '当前暂不支持添加好友', tabId });
+    return global;
+  }
 
   if (selectIsCurrentUserFrozen(global)) {
     actions.openFrozenAccountModal({ tabId });
@@ -22,6 +28,11 @@ addActionHandler('openAddContactDialog', (global, actions, payload): ActionRetur
 
 addActionHandler('openNewContactDialog', (global, actions, payload): ActionReturnType => {
   const { tabId = getCurrentTabId() } = payload || {};
+
+  if (!fdbFeatureFlags.isAllowed('allow_add_contact')) {
+    actions.showNotification({ message: '当前暂不支持添加好友', tabId });
+    return global;
+  }
 
   if (selectIsCurrentUserFrozen(global)) {
     actions.openFrozenAccountModal({ tabId });

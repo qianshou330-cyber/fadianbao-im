@@ -55,24 +55,67 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 				w.Header().Set("Content-Type", "application/wasm")
 			case ".svg":
 				w.Header().Set("Content-Type", "image/svg+xml")
+			case ".avif":
+				w.Header().Set("Content-Type", "image/avif")
 			case ".tgs":
-				w.Header().Set("Content-Type", "application/gzip")
+				w.Header().Set("Content-Type", "application/x-tgsticker")
+			case ".json":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			}
-			// Immutable cache for hashed assets; no-cache for index.html
-			if rel == "index.html" || strings.HasSuffix(rel, ".html") {
-				w.Header().Set("Cache-Control", "no-cache")
-			} else if strings.HasPrefix(rel, "assets/") || strings.Contains(rel, ".") {
+			// Never cache index.html or fdb-version.json; immutable cache for versioned assets, stickers, and emojis
+			if rel == "index.html" || rel == "fdb-version.json" || strings.HasSuffix(rel, ".html") {
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			} else if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "stickers/") || strings.HasPrefix(rel, "img-apple-64/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if strings.Contains(rel, ".") {
 				w.Header().Set("Cache-Control", "public, max-age=604800")
 			}
 			fsHandler.ServeHTTP(w, req)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		http.ServeFile(w, req, indexPath)
 	}
 
 	r.Get("/", serveWeb)
 	r.Head("/", serveWeb)
 	r.NotFound(serveWeb)
+}
+
+// mountDownloadsStatic serves mirrored desktop/mobile installers from DOWNLOADS_DIR at /downloads/*
+// with HTTP Range support so mainland China clients download updates at full speed.
+func (s *Server) mountDownloadsStatic(r chi.Router) {
+	dir := strings.TrimSpace(s.cfg.DownloadsDir)
+	if dir == "" {
+		for _, cand := range []string{"./downloads", "/app/downloads", "/opt/fadianbao/downloads"} {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				dir = cand
+				break
+			}
+		}
+	}
+	if dir == "" {
+		return
+	}
+	serveDownload := func(w http.ResponseWriter, req *http.Request) {
+		rel := strings.TrimPrefix(req.URL.Path, "/downloads/")
+		clean := path.Clean("/" + rel)
+		rel = strings.TrimPrefix(clean, "/")
+		if rel == "" || strings.Contains(rel, "..") {
+			http.NotFound(w, req)
+			return
+		}
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() {
+			http.NotFound(w, req)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(full)+`"`)
+		http.ServeFile(w, req, full)
+	}
+	r.Get("/downloads/*", serveDownload)
+	r.Head("/downloads/*", serveDownload)
 }

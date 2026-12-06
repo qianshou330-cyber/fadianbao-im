@@ -61,7 +61,7 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_online_presence: true,
   allow_read_receipts: true,
   allow_reactions: true,
-  allow_add_contact: true,
+  allow_add_contact: false,
   allow_create_group: true,
   allow_create_channel: true,
   allow_create_poll: true,
@@ -220,3 +220,22 @@ export function useFdbFeatureFlags() {
     isAllowed,
   };
 }
+
+/**
+ * Returns true if the current user may open a 1v1 DM or add a peer under `allow_add_contact`.
+ * Always permits: self, when `allow_add_contact` is enabled or bypassed by system admin,
+ * existing contacts (`isContact`), and system administrators (`isVerified`).
+ */
+export function canInteractWithPeer(peer?: {
+  id?: string;
+  isSelf?: boolean;
+  isContact?: boolean;
+  isVerified?: boolean;
+}, currentUserId?: string): boolean {
+  if (!peer) return true;
+  if (peer.isSelf || (currentUserId && peer.id === currentUserId)) return true;
+  if (fdbFeatureFlags.isAllowed('allow_add_contact')) return true;
+  if (peer.isContact || peer.isVerified) return true;
+  return false;
+}
+

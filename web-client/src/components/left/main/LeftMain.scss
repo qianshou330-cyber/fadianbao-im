@@ -90,21 +90,109 @@
     height: 100%;
   }
 
-  .btn-update {
-    position: absolute;
-    z-index: var(--z-chat-float-button);
-    bottom: 1rem;
-    left: 50%;
-    transform: translateX(-50%);
+  &.has-update-banner .NewChatButton {
+    bottom: 4rem;
+  }
 
-    margin: 0 auto;
+  .fdb-update-banner {
+    position: relative;
+    z-index: calc(var(--z-chat-float-button) + 1);
 
+    overflow: hidden;
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+
+    width: 100%;
+    height: 3rem;
+    margin: 0;
+    padding: 0 1rem;
+    border: none;
+    border-radius: 0;
+
+    font-size: 0.9375rem;
+    font-weight: 500;
+    line-height: 1;
+    color: #ffffff;
+    letter-spacing: 0.02em;
     white-space: nowrap;
 
-    @include mixins.glass-accent-button;
+    background: linear-gradient(90deg, #00c853 0%, #00bf72 48%, #00a8b5 100%);
+    box-shadow: 0 -1px 0 rgba(0, 0, 0, 0.06);
+    cursor: pointer;
 
-    &.opacity-transition {
-      transition: background-color 0.2s, color 0.2s, opacity 0.15s ease;
+    transition: filter 150ms ease, opacity 180ms ease, transform 180ms ease;
+
+    &:hover:not(:disabled) {
+      filter: brightness(1.06);
+    }
+
+    &:active:not(:disabled) {
+      filter: brightness(0.95);
+    }
+
+    &:disabled {
+      cursor: default;
+    }
+
+    &.is-error {
+      background: linear-gradient(90deg, #e53935 0%, #ef6c00 100%);
+    }
+
+    &__progress {
+      pointer-events: none;
+      position: absolute;
+      inset: 0 auto 0 0;
+      background: rgba(255, 255, 255, 0.22);
+      transition: width 150ms linear;
+    }
+
+    &__content {
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      gap: 0.5625rem;
+      align-items: center;
+      justify-content: center;
+    }
+
+    &__icon {
+      display: inline-flex;
+      flex-shrink: 0;
+      align-items: center;
+      justify-content: center;
+
+      width: 1.5rem;
+      height: 1.5rem;
+      border-radius: 50%;
+
+      color: #00b874;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    }
+
+    &.is-error &__icon {
+      color: #e53935;
+    }
+
+    &.is-updating &__icon svg {
+      animation: fdb-update-spin 1s linear infinite;
+    }
+
+    &__label {
+      color: #ffffff;
+      text-shadow: 0 1px 1px rgba(0, 0, 0, 0.1);
+    }
+  }
+
+  @keyframes fdb-update-spin {
+    from {
+      transform: rotate(0deg);
+    }
+
+    to {
+      transform: rotate(360deg);
     }
   }
 }

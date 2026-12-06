@@ -4,7 +4,7 @@ let promise: Promise<TLottieClass> | undefined;
 let tlottie: TLottieClass | undefined;
 
 // Time for the main interface to completely load
-const LOTTIE_LOAD_DELAY = 3000;
+const LOTTIE_LOAD_DELAY = 1500;
 
 export async function ensureTLottie() {
   if (!promise) {

@@ -445,6 +445,9 @@ function calcLoadingState(
       areAllItemsLoadedForwards = true;
     } else if (direction === LoadMoreDirection.Backwards) {
       areAllItemsLoadedBackwards = true;
+    } else if (direction === LoadMoreDirection.Around) {
+      areAllItemsLoadedForwards = true;
+      areAllItemsLoadedBackwards = true;
     }
   }
   return {
@@ -558,6 +561,7 @@ async function searchChatMedia<T extends GlobalState>(
     if (currentMediaMessageId === PLAYLIST_NEWEST_ANCHOR_ID) loadingState.areAllItemsLoadedForwards = true;
   }
 
+  const prevFoundCount = currentSegment?.foundIds.length ?? 0;
   const matchingIds = new Set(
     getSharedMediaKeys(byId, newFoundIds, mediaType).map((key) => parseSharedMediaKey(key).messageId),
   );
@@ -568,6 +572,7 @@ async function searchChatMedia<T extends GlobalState>(
     loadingState,
     currentSegment,
   );
+  const didGrow = currentSegment.foundIds.length > prevFoundCount;
 
   const latestSearchParams = selectChatMediaSearch(global, resultChatId, threadId, mediaType, tabId)
     || chatMediaSearchParams;
@@ -586,7 +591,8 @@ async function searchChatMedia<T extends GlobalState>(
     getActions().loadShufflePlaylist({ tabId });
   }
 
-  if (!hasQueuedRequest) settlePlayerStepForSearch(sourceChatId, threadId, mediaType, tabId, true);
+  const shouldContinue = filteredIds.length > 0 && didGrow;
+  if (!hasQueuedRequest) settlePlayerStepForSearch(sourceChatId, threadId, mediaType, tabId, shouldContinue);
 }
 
 function runPendingChatMediaRequest<T extends GlobalState>(

@@ -36,6 +36,7 @@ import {
   tgMsgNumToGoId,
 } from './idMap';
 import {
+  clearKnownContacts,
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
@@ -44,7 +45,10 @@ import {
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
+  markKnownContact,
 } from './mappers';
+import { seedMemoryBlob } from '../../util/mediaLoader';
+import { fdbAppUpdater } from './appUpdater';
 import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
 import { webrtcCallManager } from './webrtcCall';
@@ -160,6 +164,7 @@ class FdbClient {
     this.groupsById.clear();
     this.messagesByChatTgId.clear();
     this.rawMessagesByGoId.clear();
+    clearKnownContacts();
     clearIdMappings();
     void clearAllLocalCache();
     try {
@@ -484,6 +489,94 @@ class FdbClient {
     this.emit({ '@type': 'updateApiReady' });
 
     this.connectWS();
+    fdbAppUpdater.startMonitor();
+    void this.refreshContactsCache();
+  }
+
+  public async refreshContactsCache() {
+    try {
+      const res = await this.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=200');
+      for (const c of res?.contacts || []) {
+        markKnownContact(c.uid, true);
+        const existing = this.usersByUid.get(c.uid);
+        this.usersByUid.set(c.uid, existing ? { ...existing, ...c } : c);
+        const mapped = mapGoUserToApiUser(c, this.currentUser?.uid);
+        this.enqueueEmit({
+          '@type': 'updateUser',
+          id: mapped.user.id,
+          user: mapped.user,
+          fullInfo: mapped.fullInfo,
+        });
+      }
+    } catch {
+      // ignore background contact sync errors
+    }
+  }
+
+  public syncUserProfile(
+    patch: Partial<GoUser> & { uid: string },
+    seedAvatarBlob?: Blob,
+  ): { user: ApiUser; fullInfo: any } {
+    const existing = this.usersByUid.get(patch.uid);
+    const merged: GoUser = {
+      ...(existing as GoUser | undefined),
+      ...patch,
+      uid: patch.uid,
+      username: patch.username ?? existing?.username ?? '',
+      nickname: patch.nickname ?? existing?.nickname ?? '',
+      avatar_url: patch.avatar_url !== undefined ? patch.avatar_url : (existing?.avatar_url || ''),
+      bio: patch.bio !== undefined ? patch.bio : (existing?.bio || ''),
+      role: patch.role ?? existing?.role ?? 'member',
+      status: (patch as GoUser).status ?? (existing as GoUser | undefined)?.status ?? 'active',
+    };
+    this.usersByUid.set(merged.uid, merged);
+
+    const isSelf = Boolean(this.currentUser && this.currentUser.uid === merged.uid);
+    if (isSelf) {
+      this.currentUser = merged;
+      try {
+        localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(merged));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+
+    const mapped = mapGoUserToApiUser(merged, this.currentUser?.uid);
+    const tgId = mapped.user.id;
+    const avatarPhotoId = mapped.user.avatarPhotoId;
+    if (seedAvatarBlob && avatarPhotoId) {
+      seedMemoryBlob(`avatar${tgId}?${avatarPhotoId}`, seedAvatarBlob);
+      seedMemoryBlob(`profile${tgId}?${avatarPhotoId}`, seedAvatarBlob);
+      seedMemoryBlob(`photo${avatarPhotoId}`, seedAvatarBlob);
+      seedMemoryBlob(`avatar${tgId}`, seedAvatarBlob);
+      seedMemoryBlob(`profile${tgId}`, seedAvatarBlob);
+    }
+
+    const chat = mapGoUserToPrivateChat(merged, this.currentUser?.uid);
+    this.emit({
+      '@type': 'updateUser',
+      id: tgId,
+      user: mapped.user,
+      fullInfo: mapped.fullInfo,
+    });
+    this.emit({
+      '@type': 'updateChat',
+      id: chat.id,
+      chat: {
+        title: chat.title,
+        avatarPhotoId: chat.avatarPhotoId,
+        usernames: chat.usernames,
+        hasUsername: chat.hasUsername,
+      },
+    });
+    if (isSelf) {
+      this.emit({
+        '@type': 'updateCurrentUser',
+        currentUser: mapped.user,
+        currentUserFullInfo: mapped.fullInfo,
+      });
+    }
+    return { user: mapped.user, fullInfo: mapped.fullInfo };
   }
 
   private async syncActiveChatGap() {
@@ -697,6 +790,32 @@ class FdbClient {
             });
           });
         }
+        break;
+      }
+
+      case 'user.updated': {
+        const u = evt.payload?.user;
+        if (u?.uid) {
+          this.syncUserProfile(u);
+        }
+        break;
+      }
+
+      case 'group.updated': {
+        const g = evt.payload?.group as GoGroup | undefined;
+        if (g?.group_id) {
+          const prev = this.groupsById.get(g.group_id);
+          const merged = prev ? { ...prev, ...g } : g;
+          this.groupsById.set(g.group_id, merged);
+          const { chat, fullInfo } = mapGoGroupToApiChat(merged, this.currentUser?.uid, this.currentUser?.role);
+          this.emit({ '@type': 'updateChat', id: chat.id, chat });
+          this.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+        }
+        break;
+      }
+
+      case 'app.update_available': {
+        fdbAppUpdater.handleWsUpdateAvailable(evt.payload);
         break;
       }
 

@@ -66,6 +66,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V34SQL); err != nil {
 		return fmt.Errorf("init v3.4 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, `ALTER TABLE app_releases ADD COLUMN IF NOT EXISTS fallback_url TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("init v3.4.1 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -303,6 +306,20 @@ func (s *PostgresStore) AddFriend(ctx context.Context, userUID, peerUID, remark 
 		ON CONFLICT (user_uid, peer_uid) DO NOTHING
 	`, peerUID, userUID)
 	return err
+}
+
+func (s *PostgresStore) IsFriend(ctx context.Context, userUID, peerUID string) bool {
+	if userUID == "" || peerUID == "" {
+		return false
+	}
+	var exists bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM friendships
+			WHERE (user_uid = $1 AND peer_uid = $2) OR (user_uid = $2 AND peer_uid = $1)
+		)
+	`, userUID, peerUID).Scan(&exists)
+	return err == nil && exists
 }
 
 func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]models.Contact, error) {
@@ -855,18 +872,18 @@ func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*model
 
 func (s *PostgresStore) CreateRelease(ctx context.Context, rel *models.AppRelease) error {
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO app_releases (platform, version_name, version_code, download_url, sha256, changelog, force_update)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO app_releases (platform, version_name, version_code, download_url, fallback_url, sha256, changelog, force_update)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id, published_at
-	`, rel.Platform, rel.VersionName, rel.VersionCode, rel.DownloadURL, rel.SHA256, rel.Changelog, rel.ForceUpdate).Scan(&rel.ID, &rel.PublishedAt)
+	`, rel.Platform, rel.VersionName, rel.VersionCode, rel.DownloadURL, rel.FallbackURL, rel.SHA256, rel.Changelog, rel.ForceUpdate).Scan(&rel.ID, &rel.PublishedAt)
 }
 
 func (s *PostgresStore) GetLatestRelease(ctx context.Context, platform string) (*models.AppRelease, error) {
 	var rel models.AppRelease
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, platform, version_name, version_code, download_url, sha256, changelog, force_update, published_at
+		SELECT id, platform, version_name, version_code, download_url, COALESCE(fallback_url, ''), sha256, changelog, force_update, published_at
 		FROM app_releases WHERE platform = $1 ORDER BY version_code DESC, id DESC LIMIT 1
-	`, platform).Scan(&rel.ID, &rel.Platform, &rel.VersionName, &rel.VersionCode, &rel.DownloadURL, &rel.SHA256, &rel.Changelog, &rel.ForceUpdate, &rel.PublishedAt)
+	`, platform).Scan(&rel.ID, &rel.Platform, &rel.VersionName, &rel.VersionCode, &rel.DownloadURL, &rel.FallbackURL, &rel.SHA256, &rel.Changelog, &rel.ForceUpdate, &rel.PublishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

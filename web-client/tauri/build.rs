@@ -8,6 +8,8 @@ fn main() {
       "save_current_url",
       "set_menu_translations",
       "native_http_request",
+      "native_http_binary",
+      "native_install_exe_update",
     ]),
   ))
   .expect("Failed to build Tauri application")

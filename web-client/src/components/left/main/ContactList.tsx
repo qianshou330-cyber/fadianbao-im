@@ -1,3 +1,4 @@
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { memo, useCallback, useMemo } from '../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../global';
 
@@ -42,6 +43,9 @@ const ContactList = ({
     openChat,
     openNewContactDialog,
   } = getActions();
+
+  const { isAllowed } = useFdbFeatureFlags();
+  const canAddContact = isAllowed('allow_add_contact');
 
   const lang = useLang();
   const { isMobile } = useAppLayout();
@@ -93,13 +97,15 @@ const ContactList = ({
       ) : (
         <Loading key="loading" />
       )}
-      <FloatingActionButton
-        key="create-new-contact"
-        isShown
-        onClick={openNewContactDialog}
-        ariaLabel={lang('CreateNewContact')}
-        iconName="add-user-filled"
-      />
+      {canAddContact && (
+        <FloatingActionButton
+          key="create-new-contact"
+          isShown
+          onClick={openNewContactDialog}
+          ariaLabel={lang('CreateNewContact')}
+          iconName="add-user-filled"
+        />
+      )}
     </InfiniteScroll>
   );
 };

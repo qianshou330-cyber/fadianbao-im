@@ -12,17 +12,35 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (s *PostgresStore) UpdateUserProfile(ctx context.Context, uid, nickname, bio, avatarURL, onlinePrivacy string) (*models.User, error) {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE users
-		SET nickname = CASE WHEN $2 <> '' THEN $2 ELSE nickname END,
-		    bio = $3,
-		    avatar_url = CASE WHEN $4 <> '' THEN $4 ELSE avatar_url END,
-		    online_privacy = CASE WHEN $5 <> '' THEN $5 ELSE online_privacy END
-		WHERE uid = $1
-	`, uid, nickname, bio, avatarURL, onlinePrivacy)
-	if err != nil {
-		return nil, err
+func (s *PostgresStore) UpdateUserProfile(ctx context.Context, uid string, nickname, bio, avatarURL, onlinePrivacy *string) (*models.User, error) {
+	sets := []string{}
+	args := []any{uid}
+	idx := 2
+	if nickname != nil && strings.TrimSpace(*nickname) != "" {
+		sets = append(sets, fmt.Sprintf("nickname = $%d", idx))
+		args = append(args, strings.TrimSpace(*nickname))
+		idx++
+	}
+	if bio != nil {
+		sets = append(sets, fmt.Sprintf("bio = $%d", idx))
+		args = append(args, strings.TrimSpace(*bio))
+		idx++
+	}
+	if avatarURL != nil {
+		sets = append(sets, fmt.Sprintf("avatar_url = $%d", idx))
+		args = append(args, strings.TrimSpace(*avatarURL))
+		idx++
+	}
+	if onlinePrivacy != nil && strings.TrimSpace(*onlinePrivacy) != "" {
+		sets = append(sets, fmt.Sprintf("online_privacy = $%d", idx))
+		args = append(args, strings.TrimSpace(*onlinePrivacy))
+		idx++
+	}
+	if len(sets) > 0 {
+		q := "UPDATE users SET " + strings.Join(sets, ", ") + " WHERE uid = $1"
+		if _, err := s.pool.Exec(ctx, q, args...); err != nil {
+			return nil, err
+		}
 	}
 	return s.GetUserByUID(ctx, uid)
 }
@@ -453,7 +471,7 @@ func (s *PostgresStore) ListReleases(ctx context.Context, limit int) ([]models.A
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, platform, version_name, version_code, download_url, sha256, changelog, force_update, published_at
+		SELECT id, platform, version_name, version_code, download_url, COALESCE(fallback_url, ''), sha256, changelog, force_update, published_at
 		FROM app_releases ORDER BY published_at DESC LIMIT $1
 	`, limit)
 	if err != nil {
@@ -463,7 +481,7 @@ func (s *PostgresStore) ListReleases(ctx context.Context, limit int) ([]models.A
 	var out []models.AppRelease
 	for rows.Next() {
 		var r models.AppRelease
-		if err := rows.Scan(&r.ID, &r.Platform, &r.VersionName, &r.VersionCode, &r.DownloadURL, &r.SHA256, &r.Changelog, &r.ForceUpdate, &r.PublishedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Platform, &r.VersionName, &r.VersionCode, &r.DownloadURL, &r.FallbackURL, &r.SHA256, &r.Changelog, &r.ForceUpdate, &r.PublishedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

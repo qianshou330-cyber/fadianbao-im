@@ -251,13 +251,16 @@ const TrackRow = ({
       return;
     }
 
-    if (!isPlaying) {
-      if (withPlayingRing) ensureAudioContext();
-      onBeforePlay?.();
+    if (isPlaying || isLoadingForPlaying || isActivated) {
+      setIsActivated(false);
+      pause();
+      return;
     }
 
-    setIsActivated(!isActivated);
-    playPause();
+    if (withPlayingRing) ensureAudioContext();
+    onBeforePlay?.();
+    setIsActivated(true);
+    play();
   });
 
   const {

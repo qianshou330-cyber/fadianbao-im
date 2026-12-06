@@ -128,6 +128,7 @@ function destroyElement(element: HTMLMediaElement) {
 
 function createAudioElement() {
   const element = new Audio();
+  element.crossOrigin = 'anonymous';
   element.preload = 'none';
   return element;
 }

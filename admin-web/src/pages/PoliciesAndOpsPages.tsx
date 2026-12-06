@@ -254,11 +254,13 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
 
 export function ReleasesPage({ client }: { client: AdminApiClient }) {
   const [releases, setReleases] = useState<AppRelease[]>([]);
+  const [notice, setNotice] = useState('');
   const [form, setForm] = useState({
     platform: 'windows',
-    version_name: '3.0.0',
-    version_code: 5,
+    version_name: '3.4.1',
+    version_code: 30401,
     download_url: '',
+    fallback_url: '',
     sha256: '',
     changelog: '',
     force_update: false,
@@ -275,16 +277,27 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     await client.createRelease(form);
-    setForm({ ...form, download_url: '', sha256: '', changelog: '' });
+    setNotice(`已发布 ${form.platform} v${form.version_name}，并向全网在线客户端实时推送底部「更新 发电报」提示条！`);
+    setForm({ ...form, download_url: '', fallback_url: '', sha256: '', changelog: '' });
     await load();
   };
 
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold text-white flex items-center gap-2">
-        <Rocket className="w-5 h-5 text-emerald-400" />
-        客户端 OTA 热更新发布台
-      </h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-xl font-bold text-white flex items-center gap-2">
+          <Rocket className="w-5 h-5 text-emerald-400" />
+          客户端 OTA 热更新发布台
+        </h2>
+        <span className="text-xs text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full">
+          发布后自动通过 WebSocket 秒级推送到所有在线端左侧底部「更新 发电报」横条
+        </span>
+      </div>
+      {notice && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-sm">
+          {notice}
+        </div>
+      )}
       <form onSubmit={submit} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 grid grid-cols-1 md:grid-cols-3 gap-3.5">
         <select
           value={form.platform}
@@ -292,26 +305,29 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         >
           <option value="windows">Windows x64 (.exe)</option>
+          <option value="web">Web 网页端 (一键热重载)</option>
+          <option value="macos">macOS (.dmg)</option>
+          <option value="linux">Linux (.AppImage)</option>
           <option value="android">Android (.apk)</option>
         </select>
         <input
           value={form.version_name}
           onChange={(e) => setForm({ ...form, version_name: e.target.value })}
-          placeholder="版本号 如 3.0.0"
+          placeholder="版本号 如 3.4.1"
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
           type="number"
           value={form.version_code}
           onChange={(e) => setForm({ ...form, version_code: Number(e.target.value) })}
-          placeholder="version_code"
+          placeholder="version_code 如 30401"
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
-          required
+          required={form.platform !== 'web'}
           value={form.download_url}
           onChange={(e) => setForm({ ...form, download_url: e.target.value })}
-          placeholder="安装包直链 URL"
+          placeholder="主下载地址（如 /downloads/FaDianBao-Setup-3.4.1.exe 或 /）"
           className="md:col-span-2 px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
@@ -319,6 +335,12 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
           onChange={(e) => setForm({ ...form, sha256: e.target.value })}
           placeholder="SHA-256 校验值"
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
+        />
+        <input
+          value={form.fallback_url}
+          onChange={(e) => setForm({ ...form, fallback_url: e.target.value })}
+          placeholder="备用镜像下载地址（如 GitHub Releases 直链，可选）"
+          className="md:col-span-3 px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
           value={form.changelog}
@@ -336,7 +358,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
             强制更新
           </label>
           <button className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold cursor-pointer">
-            发布热更新
+            发布并推送更新
           </button>
         </div>
       </form>

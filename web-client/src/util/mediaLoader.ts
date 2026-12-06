@@ -12,6 +12,7 @@ import {
   MEDIA_CACHE_NAME_AVATARS,
 } from '../config';
 import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
+import { BUILTIN_STICKER_URL_BY_ID } from '../api/fadianbao/stickers';
 import { callApi, cancelApiProgress } from '../api/gramjs';
 import {
   IS_OPUS_SUPPORTED, IS_PROGRESSIVE_SUPPORTED,
@@ -39,6 +40,22 @@ const progressCallbacks = new Map<string, Map<string, ApiOnProgress>>();
 const cancellableCallbacks = new Map<string, ApiOnProgress>();
 
 let memoryCacheGeneration = 0;
+
+function resolveBuiltinStickerAsset(url: string): { matched: boolean; resolvedUrl?: string } {
+  const [baseKey, qs = ''] = url.split('?');
+  const m = baseKey.match(/^(?:document|sticker|stickerSet)(\d+)$/);
+  if (!m) return { matched: false };
+  const relPath = BUILTIN_STICKER_URL_BY_ID.get(m[1]);
+  if (!relPath) return { matched: false };
+  // Built-in .tgs Lottie files are not raster thumbnails — skip ?size=m <img> preview downloads!
+  if (/(?:^|&)size=/.test(qs)) {
+    return { matched: true, resolvedUrl: undefined };
+  }
+  const absUrl = typeof window !== 'undefined'
+    ? new URL(relPath, window.location.href).href
+    : relPath;
+  return { matched: true, resolvedUrl: absUrl };
+}
 
 export function fetch<T extends ApiMediaFormat>(
   url: string,
@@ -79,6 +96,15 @@ export function fetch<T extends ApiMediaFormat>(
     return Promise.resolve(cached);
   }
 
+  // v3.4.1: Zero-copy direct asset URL for built-in .tgs animated stickers (0ms, no double-fetch!)
+  const builtinSticker = resolveBuiltinStickerAsset(url);
+  if (builtinSticker.matched) {
+    if (builtinSticker.resolvedUrl) {
+      memoryCache.set(url, builtinSticker.resolvedUrl);
+    }
+    return Promise.resolve(builtinSticker.resolvedUrl as ApiPreparedMedia);
+  }
+
   if (!fetchPromises.has(url)) {
     const generation = memoryCacheGeneration;
     const promise = fetchFromCacheOrRemote(url, mediaFormat, generation)
@@ -114,6 +140,16 @@ export function fetch<T extends ApiMediaFormat>(
 
 export function getFromMemory(url: string) {
   return memoryCache.get(url) as ApiPreparedMedia;
+}
+
+export function seedMemoryBlob(url: string, blob: Blob): string {
+  const prev = memoryCache.get(url);
+  const blobUrl = URL.createObjectURL(blob);
+  memoryCache.set(url, blobUrl);
+  if (typeof prev === 'string' && prev.startsWith('blob:') && prev !== blobUrl) {
+    setTimeout(() => URL.revokeObjectURL(prev), RELEASE_REVOKE_DELAY);
+  }
+  return blobUrl;
 }
 
 // For media that nothing shows, such as a saved download

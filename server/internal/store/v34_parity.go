@@ -80,11 +80,19 @@ func (s *MemoryStore) SearchMessagesV34(_ context.Context, f models.MessageSearc
 		limit = 40
 	}
 	qLower := strings.ToLower(strings.TrimSpace(f.Query))
-	var beforeTime *time.Time
-	if f.BeforeID != "" {
-		if bm, ok := s.messages[f.BeforeID]; ok {
-			t := bm.CreatedAt
-			beforeTime = &t
+	anchorID := strings.TrimSpace(f.AnchorID)
+	if anchorID == "" {
+		anchorID = strings.TrimSpace(f.BeforeID)
+	}
+	direction := strings.ToLower(strings.TrimSpace(f.Direction))
+	if direction == "" && anchorID != "" {
+		direction = "before"
+	}
+	var anchorTime *time.Time
+	if anchorID != "" {
+		if am, ok := s.messages[anchorID]; ok {
+			t := am.CreatedAt
+			anchorTime = &t
 		}
 	}
 
@@ -113,9 +121,8 @@ func (s *MemoryStore) SearchMessagesV34(_ context.Context, f models.MessageSearc
 		}
 	}
 
-	// Scan newest-first
-	matched := make([]models.AuditMessage, 0)
-	total := 0
+	// Collect all matching messages newest-first so total & directional windows are exact.
+	allMatched := make([]models.AuditMessage, 0)
 	for i := len(candidates) - 1; i >= 0; i-- {
 		m := candidates[i]
 		if m == nil || m.IsRecalled {
@@ -136,15 +143,85 @@ func (s *MemoryStore) SearchMessagesV34(_ context.Context, f models.MessageSearc
 		if qLower != "" && !strings.Contains(strings.ToLower(extractSearchablePayloadText(m.PayloadJSON)), qLower) {
 			continue
 		}
-		total++
-		if beforeTime != nil && !m.CreatedAt.Before(*beforeTime) {
-			continue
-		}
-		if len(matched) < limit {
-			matched = append(matched, *m)
-		}
+		allMatched = append(allMatched, *m)
 	}
-	return matched, total, nil
+	total := len(allMatched)
+	if total == 0 {
+		return []models.AuditMessage{}, 0, nil
+	}
+
+	if anchorID == "" || anchorTime == nil {
+		if len(allMatched) > limit {
+			return allMatched[:limit], total, nil
+		}
+		return allMatched, total, nil
+	}
+
+	switch direction {
+	case "after":
+		// Strictly newer than anchor (closest limit messages after anchor, returned newest-first)
+		newer := make([]models.AuditMessage, 0)
+		for _, m := range allMatched {
+			if m.MessageID == anchorID {
+				break
+			}
+			if m.CreatedAt.After(*anchorTime) {
+				newer = append(newer, m)
+			}
+		}
+		if len(newer) > limit {
+			newer = newer[len(newer)-limit:]
+		}
+		return newer, total, nil
+
+	case "around":
+		// Include anchor itself + up to limit/2 newer and remaining older (newest-first)
+		anchorIdx := -1
+		for i, m := range allMatched {
+			if m.MessageID == anchorID {
+				anchorIdx = i
+				break
+			}
+			if anchorIdx == -1 && !m.CreatedAt.After(*anchorTime) {
+				anchorIdx = i
+			}
+		}
+		if anchorIdx == -1 {
+			anchorIdx = len(allMatched) - 1
+		}
+		half := limit / 2
+		start := anchorIdx - half
+		if start < 0 {
+			start = 0
+		}
+		end := start + limit
+		if end > len(allMatched) {
+			end = len(allMatched)
+			if end-limit >= 0 {
+				start = end - limit
+			} else {
+				start = 0
+			}
+		}
+		return allMatched[start:end], total, nil
+
+	default: // "before"
+		older := make([]models.AuditMessage, 0, limit)
+		seenAnchor := false
+		for _, m := range allMatched {
+			if m.MessageID == anchorID {
+				seenAnchor = true
+				continue
+			}
+			if seenAnchor || m.CreatedAt.Before(*anchorTime) {
+				older = append(older, m)
+				if len(older) >= limit {
+					break
+				}
+			}
+		}
+		return older, total, nil
+	}
 }
 
 func (s *MemoryStore) GetUserPrivacySettings(_ context.Context, uid string) (map[string]models.PrivacyRule, error) {
@@ -1130,39 +1207,138 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 	var total int
 	_ = s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM message_audit_logs WHERE "+whereSQL, args...).Scan(&total)
 
-	pageConds := append([]string(nil), conds...)
-	pageArgs := append([]any(nil), args...)
-	if f.BeforeID != "" {
-		pageArgs = append(pageArgs, f.BeforeID)
-		pageConds = append(pageConds, fmt.Sprintf("created_at < (SELECT created_at FROM message_audit_logs WHERE message_id = $%d LIMIT 1)", len(pageArgs)))
+	scanMsgs := func(querySQL string, qArgs []any) ([]models.AuditMessage, error) {
+		rows, err := s.pool.Query(ctx, querySQL, qArgs...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := make([]models.AuditMessage, 0)
+		for rows.Next() {
+			var m models.AuditMessage
+			if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+				&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
+				&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
+				return nil, err
+			}
+			out = append(out, m)
+		}
+		return out, rows.Err()
 	}
-	pageArgs = append(pageArgs, limit)
-	querySQL := fmt.Sprintf(`
+
+	anchorID := strings.TrimSpace(f.AnchorID)
+	if anchorID == "" {
+		anchorID = strings.TrimSpace(f.BeforeID)
+	}
+	direction := strings.ToLower(strings.TrimSpace(f.Direction))
+	if direction == "" && anchorID != "" {
+		direction = "before"
+	}
+
+	var anchorTime *time.Time
+	if anchorID != "" {
+		var ts time.Time
+		if err := s.pool.QueryRow(ctx, `SELECT created_at FROM message_audit_logs WHERE message_id = $1 LIMIT 1`, anchorID).Scan(&ts); err == nil {
+			anchorTime = &ts
+		}
+	}
+
+	const selectCols = `
 		SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
 		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
 		       views_count, comment_count, link_preview_json, created_at
-		FROM message_audit_logs
-		WHERE %s
-		ORDER BY created_at DESC
-		LIMIT $%d
-	`, strings.Join(pageConds, " AND "), len(pageArgs))
+		FROM message_audit_logs`
 
-	rows, err := s.pool.Query(ctx, querySQL, pageArgs...)
+	if anchorTime != nil && direction == "after" {
+		pageConds := append([]string(nil), conds...)
+		pageArgs := append([]any(nil), args...)
+		pageArgs = append(pageArgs, *anchorTime, anchorID, limit)
+		pageConds = append(pageConds, fmt.Sprintf("(created_at > $%d OR (created_at = $%d AND message_id > $%d))", len(pageArgs)-2, len(pageArgs)-2, len(pageArgs)-1))
+		querySQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at ASC, message_id ASC LIMIT $%d`,
+			selectCols, strings.Join(pageConds, " AND "), len(pageArgs))
+		out, err := scanMsgs(querySQL, pageArgs)
+		if err != nil {
+			return nil, 0, err
+		}
+		// Reverse to newest-first
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		return out, total, nil
+	}
+
+	if anchorTime != nil && direction == "around" {
+		half := limit/2 + 1
+		// Newer or equal (includes anchor itself if matching)
+		upConds := append([]string(nil), conds...)
+		upArgs := append([]any(nil), args...)
+		upArgs = append(upArgs, *anchorTime, half)
+		upConds = append(upConds, fmt.Sprintf("created_at >= $%d", len(upArgs)-1))
+		upSQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at ASC, message_id ASC LIMIT $%d`,
+			selectCols, strings.Join(upConds, " AND "), len(upArgs))
+		upMsgs, err := scanMsgs(upSQL, upArgs)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		// Older than anchor
+		downLimit := limit - len(upMsgs)
+		if downLimit < limit/2 {
+			downLimit = limit / 2
+		}
+		if downLimit < 1 {
+			downLimit = 1
+		}
+		downConds := append([]string(nil), conds...)
+		downArgs := append([]any(nil), args...)
+		downArgs = append(downArgs, *anchorTime, downLimit)
+		downConds = append(downConds, fmt.Sprintf("created_at < $%d", len(downArgs)-1))
+		downSQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at DESC, message_id DESC LIMIT $%d`,
+			selectCols, strings.Join(downConds, " AND "), len(downArgs))
+		downMsgs, err := scanMsgs(downSQL, downArgs)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		// Merge & dedupe newest-first
+		seen := make(map[string]struct{}, len(upMsgs)+len(downMsgs))
+		merged := make([]models.AuditMessage, 0, len(upMsgs)+len(downMsgs))
+		for i := len(upMsgs) - 1; i >= 0; i-- {
+			if _, ok := seen[upMsgs[i].MessageID]; !ok {
+				seen[upMsgs[i].MessageID] = struct{}{}
+				merged = append(merged, upMsgs[i])
+			}
+		}
+		for _, m := range downMsgs {
+			if _, ok := seen[m.MessageID]; !ok {
+				seen[m.MessageID] = struct{}{}
+				merged = append(merged, m)
+			}
+		}
+		sort.SliceStable(merged, func(i, j int) bool {
+			return merged[i].CreatedAt.After(merged[j].CreatedAt)
+		})
+		if len(merged) > limit {
+			merged = merged[:limit]
+		}
+		return merged, total, nil
+	}
+
+	// Default ("before" or no anchor)
+	pageConds := append([]string(nil), conds...)
+	pageArgs := append([]any(nil), args...)
+	if anchorTime != nil {
+		pageArgs = append(pageArgs, *anchorTime, anchorID)
+		pageConds = append(pageConds, fmt.Sprintf("(created_at < $%d OR (created_at = $%d AND message_id < $%d))", len(pageArgs)-1, len(pageArgs)-1, len(pageArgs)))
+	}
+	pageArgs = append(pageArgs, limit)
+	querySQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at DESC, message_id DESC LIMIT $%d`,
+		selectCols, strings.Join(pageConds, " AND "), len(pageArgs))
+	out, err := scanMsgs(querySQL, pageArgs)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	out := make([]models.AuditMessage, 0)
-	for rows.Next() {
-		var m models.AuditMessage
-		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
-			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
-			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
-			return nil, 0, err
-		}
-		out = append(out, m)
-	}
-	return out, total, rows.Err()
+	return out, total, nil
 }
 
 func (s *PostgresStore) GetUserPrivacySettings(ctx context.Context, uid string) (map[string]models.PrivacyRule, error) {

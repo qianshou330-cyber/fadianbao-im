@@ -46,6 +46,7 @@ const EmojiButton: FC<OwnProps> = ({
           className={!isLoaded ? 'opacity-transition shown' : undefined}
           alt={emoji.native}
           loading="lazy"
+          decoding="async"
           data-path={src}
           onLoad={!isLoaded ? handleEmojiLoad : undefined}
           draggable={false}

@@ -38,14 +38,25 @@ export function getCurrentTrackAnalyser() {
 
   let analyser = analyserByElement.get(element);
   if (!analyser) {
-    const source = audioContext.createMediaElementSource(element);
-    analyser = audioContext.createAnalyser();
-    analyser.fftSize = FFT_SIZE;
-    analyser.smoothingTimeConstant = SMOOTHING;
-    source.connect(analyser);
-    analyser.connect(audioContext.destination);
-    analyserByElement.set(element, analyser);
-    sourceByElement.set(element, source);
+    const src = element.currentSrc || element.src || '';
+    const isCrossOrigin = /^https?:\/\//i.test(src)
+      && typeof window !== 'undefined'
+      && !src.startsWith(window.location.origin);
+    if (isCrossOrigin && element.crossOrigin !== 'anonymous') {
+      return undefined;
+    }
+    try {
+      const source = audioContext.createMediaElementSource(element);
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = FFT_SIZE;
+      analyser.smoothingTimeConstant = SMOOTHING;
+      source.connect(analyser);
+      analyser.connect(audioContext.destination);
+      analyserByElement.set(element, analyser);
+      sourceByElement.set(element, source);
+    } catch {
+      return undefined;
+    }
   }
 
   return analyser;

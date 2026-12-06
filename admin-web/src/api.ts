@@ -109,7 +109,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_online_presence: true,
   allow_read_receipts: true,
   allow_reactions: true,
-  allow_add_contact: true,
+  allow_add_contact: false,
   allow_create_group: true,
   allow_create_channel: true,
   allow_create_poll: true,
@@ -202,6 +202,7 @@ export interface AppRelease {
   version_name: string;
   version_code: number;
   download_url: string;
+  fallback_url?: string;
   sha256: string;
   changelog: string;
   force_update: boolean;

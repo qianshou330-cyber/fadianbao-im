@@ -122,11 +122,13 @@ const StickerView = ({
   const isReadyToMountFullMedia = forceOnHeavyAnimation
     ? hasIntersectedForPlayingRef.current
     : isMountedAfterHeavyAnimation;
-  const shouldForcePreview = !skipPreview && (isUnsupportedVideo || (isStatic ? isSmall : noPlay));
-  const shouldLoadPreview = !skipPreview && (!customColor || shouldForcePreview) && !cachedPreview
+  const hasNoRasterPreview = isLottie && !sticker.thumbnail;
+  const effectiveSkipPreview = Boolean(skipPreview || hasNoRasterPreview);
+  const shouldForcePreview = !effectiveSkipPreview && (isUnsupportedVideo || (isStatic ? isSmall : noPlay));
+  const shouldLoadPreview = !effectiveSkipPreview && (!customColor || shouldForcePreview) && !cachedPreview
     && (!isReadyToMountFullMedia || shouldForcePreview);
   const previewMediaData = useMedia(previewMediaHash, !shouldLoadPreview);
-  const withPreview = !skipPreview && (shouldLoadPreview || cachedPreview);
+  const withPreview = !effectiveSkipPreview && (shouldLoadPreview || cachedPreview);
   const fullMediaHashForLoad = fullMediaHash || getStickerMediaHash(sticker, 'inline');
 
   const shouldSkipLoadingFullMedia = Boolean(shouldForcePreview || (
