@@ -59,8 +59,9 @@ export function updateTabThread<T extends GlobalState>(
 export function updateThreadLocalState<T extends GlobalState>(
   global: T, chatId: string, threadId: ThreadId, threadUpdate: Partial<ThreadLocalState> | undefined,
 ): T {
-  const currentThread = selectThread(global, chatId, threadId);
-  if (!currentThread) return global;
+  const existingThread = selectThread(global, chatId, threadId);
+  if (!existingThread && !threadUpdate) return global;
+  const currentThread = existingThread || { localState: {} };
 
   if (!threadUpdate && !currentThread.threadInfo) {
     return updateMessageStore(global, chatId, {
@@ -87,8 +88,7 @@ export function updateThreadLocalState<T extends GlobalState>(
 export function updateThreadReadState<T extends GlobalState>(
   global: T, chatId: string, threadId: ThreadId, threadUpdate: Partial<ThreadReadState>,
 ): T {
-  const currentThread = selectThread(global, chatId, threadId);
-  if (!currentThread) return global;
+  const currentThread = selectThread(global, chatId, threadId) || { localState: {} };
 
   const updated: ThreadReadState = {
     ...currentThread.readState,

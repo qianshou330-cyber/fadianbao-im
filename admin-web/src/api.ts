@@ -79,6 +79,12 @@ export interface FeatureFlags {
   allow_user_register: boolean;
   global_protect_content: boolean;
   allow_multi_account: boolean;
+  // v3.3.0
+  allow_gif_search: boolean;
+  allow_message_translate: boolean;
+  allow_user_reports: boolean;
+  allow_group_join_requests: boolean;
+  allow_multi_invites: boolean;
 }
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
@@ -108,6 +114,11 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_user_register: true,
   global_protect_content: false,
   allow_multi_account: true,
+  allow_gif_search: true,
+  allow_message_translate: true,
+  allow_user_reports: true,
+  allow_group_join_requests: true,
+  allow_multi_invites: true,
 };
 
 export interface SystemSettings {
@@ -116,6 +127,28 @@ export interface SystemSettings {
   broadcast_policy: string;
   admin_bypass_flags?: boolean;
   features?: FeatureFlags;
+  translate_api_url?: string;
+  translate_api_key?: string;
+  translate_model?: string;
+}
+
+export interface ModerationReport {
+  report_id: string;
+  reporter_uid: string;
+  reporter_name?: string;
+  target_uid?: string;
+  target_name?: string;
+  channel_id?: string;
+  channel_type: number;
+  message_id?: string;
+  reason: string;
+  comment?: string;
+  message_snippet?: string;
+  status: 'pending' | 'resolved' | 'dismissed' | string;
+  resolution?: string;
+  resolved_by?: string;
+  created_at: string;
+  resolved_at?: string;
 }
 
 export interface DailyMetric {
@@ -136,6 +169,7 @@ export interface DashboardStats {
   recalled_retained: number;
   total_media_bytes: number;
   sticker_packs: number;
+  pending_reports?: number;
   engine_mode: string;
   daily_trend: DailyMetric[];
 }
@@ -375,5 +409,24 @@ export class AdminApiClient {
 
   listAuditLogs(limit = 150) {
     return this.req<{ logs: AdminAuditLog[] }>('GET', `/api/v1/admin/audit/logs?limit=${limit}`);
+  }
+
+  listReports(status = 'pending') {
+    return this.req<{ reports: ModerationReport[] }>(
+      'GET',
+      `/api/v1/admin/reports?status=${encodeURIComponent(status)}`,
+    );
+  }
+
+  resolveReport(
+    reportId: string,
+    action: 'dismiss' | 'delete_message' | 'ban_user' | 'delete_and_ban',
+    reason = '',
+  ) {
+    return this.req<{ report: ModerationReport }>(
+      'POST',
+      `/api/v1/admin/reports/${encodeURIComponent(reportId)}/resolve`,
+      { action, reason },
+    );
   }
 }

@@ -60,6 +60,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V32SQL); err != nil {
 		return fmt.Errorf("init v3.2 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V33SQL); err != nil {
+		return fmt.Errorf("init v3.3 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -237,6 +240,12 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			if err := json.Unmarshal([]byte(v), &f); err == nil {
 				out.Features = f
 			}
+		case "translate_api_url":
+			out.TranslateAPIURL = v
+		case "translate_api_key":
+			out.TranslateAPIKey = v
+		case "translate_model":
+			out.TranslateModel = v
 		}
 	}
 	return out, rows.Err()
@@ -250,9 +259,12 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"broadcast_policy":   set.BroadcastPolicy,
 		"admin_bypass_flags": strconv.FormatBool(set.AdminBypassFlags),
 		"features_json":      string(featBytes),
+		"translate_api_url":  set.TranslateAPIURL,
+		"translate_api_key":  set.TranslateAPIKey,
+		"translate_model":    set.TranslateModel,
 	}
 	for k, v := range pairs {
-		if v == "" && k != "features_json" {
+		if v == "" && k != "features_json" && k != "translate_api_url" && k != "translate_api_key" && k != "translate_model" {
 			continue
 		}
 		_, err := s.pool.Exec(ctx, `

@@ -1,0 +1,1434 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/go-chi/chi/v5"
+)
+
+// mountPublicV33Routes mounts immutable zero-external-dependency GIF assets (cacheable by Nginx).
+func (s *Server) mountPublicV33Routes(r chi.Router) {
+	r.Get("/api/v1/gifs/builtin/{gifID}", s.handleServeBuiltinGIF)
+	r.Head("/api/v1/gifs/builtin/{gifID}", s.handleServeBuiltinGIF)
+}
+
+func (s *Server) mountV33Routes(pr chi.Router) {
+	// 1. Single-RTT Channel Bootstrap (cuts cross-border chat-open RTTs from 3-4 -> 1!)
+	pr.Get("/api/v1/channels/bootstrap", s.handleChannelBootstrap)
+
+	// 2. Group Multi-Admins & Owner Transfer
+	pr.Put("/api/v1/groups/{groupID}/admins/{uid}", s.handleSetGroupAdmin)
+	pr.Post("/api/v1/groups/{groupID}/transfer-owner", s.handleTransferGroupOwner)
+
+	// 3. Group Join Approval Queue
+	pr.Get("/api/v1/groups/{groupID}/join-requests", s.handleListJoinRequests)
+	pr.Post("/api/v1/groups/{groupID}/join-requests/review", s.handleReviewJoinRequests)
+
+	// 4. Multi-Link Group Invites & Importers
+	pr.Get("/api/v1/groups/{groupID}/invites", s.handleListGroupInvites)
+	pr.Post("/api/v1/groups/{groupID}/invites", s.handleCreateGroupInvite)
+	pr.Patch("/api/v1/groups/{groupID}/invites/{slug}", s.handleUpdateGroupInvite)
+	pr.Delete("/api/v1/groups/{groupID}/invites/revoked", s.handleDeleteRevokedGroupInvites)
+	pr.Delete("/api/v1/groups/{groupID}/invites/{slug}", s.handleDeleteGroupInvite)
+	pr.Get("/api/v1/groups/{groupID}/invites/{slug}/importers", s.handleListGroupInviteImporters)
+
+	// 5. Zero-Wall Built-in + Saved GIFs
+	pr.Get("/api/v1/gifs/search", s.handleSearchGIFs)
+	pr.Get("/api/v1/gifs/saved", s.handleListSavedGIFs)
+	pr.Post("/api/v1/gifs/saved", s.handleSaveGIF)
+	pr.Delete("/api/v1/gifs/saved/{gifID}", s.handleDeleteSavedGIF)
+
+	// 6. Cloud-Synced Sticker Search & Recent/Favorite Stickers
+	pr.Get("/api/v1/stickers/search", s.handleSearchStickers)
+	pr.Get("/api/v1/stickers/user", s.handleListUserStickers)
+	pr.Post("/api/v1/stickers/user", s.handleSaveUserSticker)
+	pr.Delete("/api/v1/stickers/user/{kind}", s.handleClearUserStickers)
+	pr.Delete("/api/v1/stickers/user/{kind}/{stickerID}", s.handleDeleteUserSticker)
+
+	// 7. Unread @Mentions & Reactions Jump + Mark Read
+	pr.Get("/api/v1/channels/unread-mentions", s.handleListUnreadMentions)
+	pr.Post("/api/v1/channels/read-mentions", s.handleReadAllMentions)
+	pr.Get("/api/v1/channels/unread-reactions", s.handleListUnreadReactions)
+	pr.Post("/api/v1/channels/read-reactions", s.handleReadAllReactions)
+
+	// 8. Common Groups, Multi-Avatar Gallery, Phone Lookup, Top Peers & Contact Notes
+	pr.Get("/api/v1/users/{uid}/common-chats", s.handleListCommonChats)
+	pr.Get("/api/v1/users/{uid}/photos", s.handleListProfilePhotos)
+	pr.Post("/api/v1/users/{uid}/photos", s.handleAddProfilePhoto)
+	pr.Put("/api/v1/users/{uid}/photos/{photoID}/primary", s.handleSetPrimaryProfilePhoto)
+	pr.Delete("/api/v1/users/{uid}/photos/{photoID}", s.handleDeleteProfilePhoto)
+	pr.Get("/api/v1/users/by-phone", s.handleGetUserByPhone)
+	pr.Get("/api/v1/top-peers", s.handleListTopPeers)
+	pr.Delete("/api/v1/top-peers/{uid}", s.handleHideTopPeer)
+	pr.Patch("/api/v1/contacts/{peerUID}/note", s.handleUpdateContactNote)
+
+	// 9. Moderation Reports Submission
+	pr.Post("/api/v1/reports", s.handleCreateReport)
+
+	// 10. Message Translation (Zero-Key Built-in + Configurable Upstream AI/Translate API)
+	pr.Post("/api/v1/messages/translate", s.handleTranslateMessage)
+
+	// 11. Account Auto-Delete TTL & Channel Theme / History TTL
+	pr.Get("/api/v1/account/ttl", s.handleGetAccountTTL)
+	pr.Patch("/api/v1/account/ttl", s.handleSetAccountTTL)
+	pr.Put("/api/v1/channels/theme", s.handleSetChannelTheme)
+}
+
+func (s *Server) mountAdminV33Routes(ar chi.Router) {
+	ar.Get("/api/v1/admin/reports", s.handleAdminListReports)
+	ar.Post("/api/v1/admin/reports/{reportID}/resolve", s.handleAdminResolveReport)
+}
+
+// ==================== 1. Single-RTT Channel Bootstrap ====================
+
+func (s *Server) handleChannelBootstrap(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	targetID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	ctRaw, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if ctRaw != models.ChannelTypeGroup {
+		ctRaw = models.ChannelTypePerson
+	}
+	chType := uint8(ctRaw)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 40
+	}
+	if targetID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id is required")
+		return
+	}
+
+	channelKey := auditChannelKey(claims.UID, targetID, chType)
+	msgs, err := s.store.ListChannelMessagesKeyset(r.Context(), channelKey, chType, nil, nil, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	settings, _ := s.store.GetSettings(r.Context())
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+	for i := range msgs {
+		if msgs[i].IsRecalled && !allowOriginal {
+			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]"}`
+		}
+	}
+
+	pins, _ := s.store.ListChannelPins(r.Context(), channelKey, chType)
+	if pins == nil {
+		pins = []models.PinnedMessage{}
+	}
+
+	allSched, _ := s.store.ListScheduledMessages(r.Context(), claims.UID)
+	sched := make([]models.ScheduledMessage, 0)
+	for _, sm := range allSched {
+		if sm.Status == "pending" && sm.ChannelType == chType && (sm.ChannelID == targetID || sm.ChannelID == channelKey) {
+			sched = append(sched, sm)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":           msgs,
+		"pins":               pins,
+		"scheduled":          sched,
+		"anti_recall_policy": settings.AntiRecallPolicy,
+	})
+}
+
+// ==================== 2. Multi-Admin & Owner Transfer ====================
+
+func (s *Server) handleSetGroupAdmin(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	targetUID := chi.URLParam(r, "uid")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或系统管理员可设置群管理员")
+		return
+	}
+	var req struct {
+		Role        string          `json:"role"` // admin | member
+		AdminRights map[string]bool `json:"admin_rights"`
+		CustomTitle string          `json:"custom_title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		if len(req.AdminRights) > 0 {
+			role = "admin"
+		} else {
+			role = "member"
+		}
+	}
+	if err := s.store.SetGroupAdmin(r.Context(), gid, targetUID, claims.UID, role, req.AdminRights, strings.TrimSpace(req.CustomTitle)); err != nil {
+		writeErr(w, http.StatusNotFound, "目标成员不在群组内")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": role, "admin_rights": req.AdminRights})
+}
+
+func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主可转让群组所有权")
+		return
+	}
+	var req struct {
+		NewOwnerUID string `json:"new_owner_uid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.NewOwnerUID) == "" {
+		writeErr(w, http.StatusBadRequest, "new_owner_uid is required")
+		return
+	}
+	if err := s.store.TransferGroupOwner(r.Context(), gid, g.OwnerUID, strings.TrimSpace(req.NewOwnerUID)); err != nil {
+		writeErr(w, http.StatusBadRequest, "新群主必须是群内成员")
+		return
+	}
+	updated, _ := s.store.GetGroup(r.Context(), gid)
+	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
+}
+
+// ==================== 3. Group Join Approval Queue ====================
+
+func (s *Server) handleListJoinRequests(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可查看入群审批")
+		return
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status == "" {
+		status = "pending"
+	}
+	reqs, err := s.store.ListGroupJoinRequests(r.Context(), gid, status, 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"requests": reqs})
+}
+
+func (s *Server) handleReviewJoinRequests(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_group_join_requests") {
+		return
+	}
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可处理入群审批")
+		return
+	}
+	var req struct {
+		UserUID string `json:"user_uid"` // empty + all=true => batch review all pending
+		Approve bool   `json:"approve"`
+		All     bool   `json:"all"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.All || strings.TrimSpace(req.UserUID) == "" {
+		pending, _ := s.store.ListGroupJoinRequests(r.Context(), gid, "pending", 200)
+		count, err := s.store.ReviewAllGroupJoinRequests(r.Context(), gid, claims.UID, req.Approve)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if req.Approve {
+			uids := make([]string, 0, len(pending))
+			for _, pr := range pending {
+				s.hub.JoinGroupOnline(pr.UserUID, gid)
+				uids = append(uids, pr.UserUID)
+			}
+			if len(uids) > 0 {
+				_ = s.hub.AddSubscribers(r.Context(), gid, models.ChannelTypeGroup, uids)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": count})
+		return
+	}
+
+	targetUID := strings.TrimSpace(req.UserUID)
+	if err := s.store.ReviewGroupJoinRequest(r.Context(), gid, targetUID, claims.UID, req.Approve); err != nil {
+		writeErr(w, http.StatusNotFound, "未找到该入群申请")
+		return
+	}
+	if req.Approve {
+		s.hub.JoinGroupOnline(targetUID, gid)
+		_ = s.hub.AddSubscribers(r.Context(), gid, models.ChannelTypeGroup, []string{targetUID})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "approved": req.Approve})
+}
+
+// ==================== 4. Multi-Link Group Invites ====================
+
+func (s *Server) handleListGroupInvites(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可管理邀请链接")
+		return
+	}
+	incRevoked := strings.EqualFold(r.URL.Query().Get("revoked"), "true") || r.URL.Query().Get("revoked") == "1"
+	list, err := s.store.ListGroupInvites(r.Context(), gid, incRevoked)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Include primary legacy invite_slug if not yet mirrored in group_invites
+	if g, err := s.store.GetGroup(r.Context(), gid); err == nil && g.InviteSlug != "" {
+		found := false
+		for _, inv := range list {
+			if inv.Slug == g.InviteSlug {
+				found = true
+				break
+			}
+		}
+		if !found && !incRevoked {
+			list = append([]models.GroupInvite{{
+				Slug:        g.InviteSlug,
+				GroupID:     gid,
+				CreatorUID:  g.OwnerUID,
+				Title:       "主邀请链接",
+				IsPermanent: true,
+				CreatedAt:   g.CreatedAt,
+			}}, list...)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": list})
+}
+
+func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_multi_invites") {
+		return
+	}
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可创建邀请链接")
+		return
+	}
+	var req struct {
+		Title         string `json:"title"`
+		UsageLimit    int    `json:"usage_limit"`
+		ExpireDateSec int64  `json:"expire_date"`
+		RequestNeeded bool   `json:"request_needed"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	var exp *time.Time
+	if req.ExpireDateSec > 0 {
+		t := time.Unix(req.ExpireDateSec, 0)
+		exp = &t
+	}
+	inv := &models.GroupInvite{
+		Slug:          "inv_" + randomHex(6),
+		GroupID:       gid,
+		CreatorUID:    claims.UID,
+		Title:         strings.TrimSpace(req.Title),
+		UsageLimit:    req.UsageLimit,
+		RequestNeeded: req.RequestNeeded,
+		ExpiresAt:     exp,
+	}
+	if err := s.store.CreateGroupInvite(r.Context(), inv); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"invite": inv})
+}
+
+func (s *Server) handleUpdateGroupInvite(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	slug := chi.URLParam(r, "slug")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可修改邀请链接")
+		return
+	}
+	var req struct {
+		Title         *string `json:"title"`
+		UsageLimit    *int    `json:"usage_limit"`
+		ExpireDateSec *int64  `json:"expire_date"`
+		RequestNeeded *bool   `json:"request_needed"`
+		IsRevoked     *bool   `json:"is_revoked"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var exp *time.Time
+	if req.ExpireDateSec != nil && *req.ExpireDateSec > 0 {
+		t := time.Unix(*req.ExpireDateSec, 0)
+		exp = &t
+	}
+	updated, err := s.store.UpdateGroupInvite(r.Context(), gid, slug, req.Title, req.UsageLimit, exp, req.RequestNeeded, req.IsRevoked)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "邀请链接不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invite": updated})
+}
+
+func (s *Server) handleDeleteGroupInvite(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	slug := chi.URLParam(r, "slug")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可删除邀请链接")
+		return
+	}
+	if err := s.store.DeleteGroupInvite(r.Context(), gid, slug); err != nil {
+		writeErr(w, http.StatusNotFound, "邀请链接不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteRevokedGroupInvites(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可清理已失效链接")
+		return
+	}
+	_ = s.store.DeleteRevokedGroupInvites(r.Context(), gid)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListGroupInviteImporters(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	slug := chi.URLParam(r, "slug")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可查看入群记录")
+		return
+	}
+	uses, err := s.store.ListGroupInviteUses(r.Context(), slug, 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"importers": uses})
+}
+
+// ==================== 5. Zero-Wall Built-in Animated GIFs & Saved GIFs ====================
+
+type builtinGIFSpec struct {
+	ID     string
+	Title  string
+	Tags   string
+	Bg     color.RGBA
+	Accent color.RGBA
+	Ring   color.RGBA
+	Style  string // pulse | orbit | wave | sparkle | heart | check
+}
+
+var builtinGIFCatalog = []builtinGIFSpec{
+	{ID: "ok_pulse", Title: "收到点赞 OK", Tags: "ok 收到 好的 赞 thumbs up agree yes 没问题", Bg: color.RGBA{18, 28, 48, 255}, Accent: color.RGBA{56, 189, 248, 255}, Ring: color.RGBA{125, 211, 252, 255}, Style: "check"},
+	{ID: "fire_boost", Title: "火力全开 666", Tags: "fire 火 热 666 牛 awesome hot lit 厉害", Bg: color.RGBA{38, 18, 16, 255}, Accent: color.RGBA{249, 115, 22, 255}, Ring: color.RGBA{250, 204, 21, 255}, Style: "sparkle"},
+	{ID: "love_heart", Title: "比心喜欢", Tags: "love heart 爱 喜欢 比心 么么哒 感谢 thanks", Bg: color.RGBA{45, 16, 36, 255}, Accent: color.RGBA{244, 63, 94, 255}, Ring: color.RGBA{251, 113, 133, 255}, Style: "heart"},
+	{ID: "party_celebrate", Title: "庆祝撒花", Tags: "party 庆祝 恭喜 撒花 congrats win 赢了 开心 happy", Bg: color.RGBA{24, 20, 48, 255}, Accent: color.RGBA{168, 85, 247, 255}, Ring: color.RGBA{52, 211, 153, 255}, Style: "orbit"},
+	{ID: "laugh_wave", Title: "哈哈大笑", Tags: "haha lol 哈哈 笑死 开心 smile laugh funny 搞笑", Bg: color.RGBA{42, 34, 12, 255}, Accent: color.RGBA{250, 204, 21, 255}, Ring: color.RGBA{253, 224, 71, 255}, Style: "wave"},
+	{ID: "rocket_go", Title: "起飞加速", Tags: "rocket 起飞 冲 加速 go fast speed 极速", Bg: color.RGBA{12, 30, 40, 255}, Accent: color.RGBA{16, 185, 129, 255}, Ring: color.RGBA{56, 189, 248, 255}, Style: "pulse"},
+	{ID: "coffee_chill", Title: "喝杯咖啡摸鱼", Tags: "coffee 咖啡 休息 chill relax 午休 早安 morning", Bg: color.RGBA{35, 24, 18, 255}, Accent: color.RGBA{217, 119, 6, 255}, Ring: color.RGBA{251, 191, 36, 255}, Style: "wave"},
+	{ID: "money_boom", Title: "恭喜发财暴富", Tags: "money 发财 暴富 红包 rich gold 财源滚滚", Bg: color.RGBA{56, 14, 14, 255}, Accent: color.RGBA{234, 179, 8, 255}, Ring: color.RGBA{239, 68, 68, 255}, Style: "sparkle"},
+}
+
+var (
+	builtinGIFCacheMu sync.RWMutex
+	builtinGIFCache   = make(map[string][]byte)
+)
+
+func renderBuiltinGIFBytes(spec builtinGIFSpec) []byte {
+	builtinGIFCacheMu.RLock()
+	if b, ok := builtinGIFCache[spec.ID]; ok {
+		builtinGIFCacheMu.RUnlock()
+		return b
+	}
+	builtinGIFCacheMu.RUnlock()
+
+	const w, h = 160, 120
+	const frames = 12
+	pal := color.Palette{
+		spec.Bg,
+		spec.Accent,
+		spec.Ring,
+		color.RGBA{255, 255, 255, 255},
+	}
+	anim := &gif.GIF{LoopCount: 0}
+	cx, cy := float64(w)/2, float64(h)/2
+	for f := 0; f < frames; f++ {
+		img := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+		phase := float64(f) / float64(frames) * 2 * math.Pi
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dx := float64(x) - cx
+				dy := float64(y) - cy
+				dist := math.Hypot(dx, dy)
+				idx := uint8(0)
+				switch spec.Style {
+				case "heart":
+					nx := dx / (24.0 + 3.0*math.Sin(phase))
+					ny := -dy / (24.0 + 3.0*math.Sin(phase))
+					val := math.Pow(nx*nx+ny*ny-1, 3) - nx*nx*ny*ny*ny
+					if val <= 0 {
+						idx = 1
+					} else if math.Abs(dist-(40+5*math.Sin(phase))) < 2.2 {
+						idx = 2
+					}
+				case "check":
+					r := 32.0 + 4.0*math.Sin(phase)
+					if dist < r {
+						idx = 1
+						// Simple crisp checkmark
+						if (dx >= -14 && dx <= -2 && math.Abs(dy-(dx+10)) < 3.2) ||
+							(dx >= -2 && dx <= 16 && math.Abs(dy-(-dx+6)) < 3.2) {
+							idx = 3
+						}
+					} else if math.Abs(dist-(r+8)) < 2.0 {
+						idx = 2
+					}
+				case "orbit":
+					if dist < 16 {
+						idx = 1
+					}
+					for k := 0; k < 4; k++ {
+						ang := phase + float64(k)*math.Pi/2
+						ox := cx + 34*math.Cos(ang)
+						oy := cy + 28*math.Sin(ang)
+						if math.Hypot(float64(x)-ox, float64(y)-oy) < 8 {
+							idx = 2
+						}
+					}
+				case "wave":
+					wy := cy + 16*math.Sin(float64(x)/16.0+phase)
+					if math.Abs(float64(y)-wy) < 6 {
+						idx = 1
+					} else if math.Abs(float64(y)-(wy+14)) < 3 {
+						idx = 2
+					}
+				case "sparkle":
+					r := 20.0 + 8.0*math.Sin(phase)
+					if math.Abs(dx)+math.Abs(dy) < r*1.4 {
+						idx = 1
+					}
+					if (math.Abs(dx) < 3 && math.Abs(dy) < r*1.7) || (math.Abs(dy) < 3 && math.Abs(dx) < r*1.7) {
+						idx = 3
+					}
+					for k := 0; k < 6; k++ {
+						ang := phase + float64(k)*math.Pi/3
+						ox := cx + 42*math.Cos(ang)
+						oy := cy + 32*math.Sin(ang)
+						if math.Hypot(float64(x)-ox, float64(y)-oy) < 4 {
+							idx = 2
+						}
+					}
+				default: // pulse
+					r1 := 14.0 + 18.0*math.Mod(float64(f)/float64(frames), 1.0)
+					r2 := 14.0 + 18.0*math.Mod(float64(f)/float64(frames)+0.5, 1.0)
+					if dist < 15 {
+						idx = 1
+					} else if math.Abs(dist-r1) < 3 || math.Abs(dist-r2) < 2.5 {
+						idx = 2
+					}
+				}
+				img.SetColorIndex(x, y, idx)
+			}
+		}
+		anim.Image = append(anim.Image, img)
+		anim.Delay = append(anim.Delay, 8)
+	}
+	var buf bytes.Buffer
+	_ = gif.EncodeAll(&buf, anim)
+	out := buf.Bytes()
+
+	builtinGIFCacheMu.Lock()
+	builtinGIFCache[spec.ID] = out
+	builtinGIFCacheMu.Unlock()
+	return out
+}
+
+func (s *Server) handleServeBuiltinGIF(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(chi.URLParam(r, "gifID"), ".gif")
+	for _, spec := range builtinGIFCatalog {
+		if spec.ID == id {
+			data := renderBuiltinGIFBytes(spec)
+			w.Header().Set("Content-Type", "image/gif")
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			w.Header().Set("ETag", fmt.Sprintf(`"fdb-gif-%s-v1"`, id))
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(data)
+			}
+			return
+		}
+	}
+	writeErr(w, http.StatusNotFound, "gif not found")
+}
+
+func (s *Server) handleSearchGIFs(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_gif_search") {
+		return
+	}
+	claims := getClaims(r.Context())
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+
+	out := make([]models.SavedGIF, 0)
+	seen := make(map[string]struct{})
+
+	// 1. Match user's saved GIFs first
+	saved, _ := s.store.ListUserGIFs(r.Context(), claims.UID, 100)
+	for _, g := range saved {
+		if q == "" || strings.Contains(strings.ToLower(g.Title+" "+g.Tags), q) {
+			out = append(out, g)
+			seen[g.GifID] = struct{}{}
+		}
+	}
+
+	// 2. Match zero-wall built-in animated GIFs served directly by our backend
+	for _, spec := range builtinGIFCatalog {
+		gifID := "builtin_" + spec.ID
+		if _, dup := seen[gifID]; dup {
+			continue
+		}
+		if q == "" || strings.Contains(strings.ToLower(spec.Title+" "+spec.Tags+" "+spec.ID), q) {
+			url := fmt.Sprintf("/api/v1/gifs/builtin/%s.gif", spec.ID)
+			out = append(out, models.SavedGIF{
+				GifID:     gifID,
+				Title:     spec.Title,
+				Tags:      spec.Tags,
+				URL:       url,
+				ThumbURL:  url,
+				MimeType:  "image/gif",
+				Width:     160,
+				Height:    120,
+				SizeBytes: int64(len(renderBuiltinGIFBytes(spec))),
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifs": out})
+}
+
+func (s *Server) handleListSavedGIFs(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	list, err := s.store.ListUserGIFs(r.Context(), claims.UID, 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// If user has no saved GIFs yet, include top 4 built-in GIFs so panel is never empty
+	if len(list) == 0 {
+		for i := 0; i < 4 && i < len(builtinGIFCatalog); i++ {
+			spec := builtinGIFCatalog[i]
+			url := fmt.Sprintf("/api/v1/gifs/builtin/%s.gif", spec.ID)
+			list = append(list, models.SavedGIF{
+				GifID:    "builtin_" + spec.ID,
+				Title:    spec.Title,
+				Tags:     spec.Tags,
+				URL:      url,
+				ThumbURL: url,
+				MimeType: "image/gif",
+				Width:    160,
+				Height:   120,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifs": list})
+}
+
+func (s *Server) handleSaveGIF(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_gif_search") {
+		return
+	}
+	claims := getClaims(r.Context())
+	var req models.SavedGIF
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.GifID) == "" {
+		req.GifID = "gif_" + randomHex(6)
+	}
+	if strings.TrimSpace(req.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "url is required")
+		return
+	}
+	if req.MimeType == "" {
+		req.MimeType = "image/gif"
+	}
+	if req.Width <= 0 {
+		req.Width = 240
+	}
+	if req.Height <= 0 {
+		req.Height = 180
+	}
+	req.UserUID = claims.UID
+	if err := s.store.SaveUserGIF(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gif": req})
+}
+
+func (s *Server) handleDeleteSavedGIF(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gifID := chi.URLParam(r, "gifID")
+	_ = s.store.DeleteUserGIF(r.Context(), claims.UID, gifID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ==================== 6. Sticker Search & Cloud Sync ====================
+
+func (s *Server) handleSearchStickers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	packs, _ := s.store.ListStickerPacks(r.Context(), claims.UID)
+	matchedPacks := make([]models.StickerPack, 0)
+	for _, pk := range packs {
+		if q == "" || strings.Contains(strings.ToLower(pk.Title), q) {
+			matchedPacks = append(matchedPacks, pk)
+			continue
+		}
+		for _, it := range pk.Items {
+			if strings.Contains(strings.ToLower(it.Emoji+" "+it.FileName), q) {
+				matchedPacks = append(matchedPacks, pk)
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"packs": matchedPacks})
+}
+
+func (s *Server) handleListUserStickers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	list, err := s.store.ListUserStickers(r.Context(), claims.UID, kind, 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stickers": list})
+}
+
+func (s *Server) handleSaveUserSticker(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req models.UserSticker
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Kind != "recent" && req.Kind != "fave" {
+		req.Kind = "recent"
+	}
+	if strings.TrimSpace(req.StickerID) == "" {
+		writeErr(w, http.StatusBadRequest, "sticker_id is required")
+		return
+	}
+	req.UserUID = claims.UID
+	if err := s.store.UpsertUserSticker(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sticker": req})
+}
+
+func (s *Server) handleClearUserStickers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	kind := chi.URLParam(r, "kind")
+	_ = s.store.ClearUserStickers(r.Context(), claims.UID, kind)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteUserSticker(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	kind := chi.URLParam(r, "kind")
+	stickerID := chi.URLParam(r, "stickerID")
+	_ = s.store.DeleteUserSticker(r.Context(), claims.UID, kind, stickerID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ==================== 7. Unread @Mentions & Reactions ====================
+
+func (s *Server) handleListUnreadMentions(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	targetID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	ctRaw, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if ctRaw != models.ChannelTypeGroup {
+		ctRaw = models.ChannelTypePerson
+	}
+	chType := uint8(ctRaw)
+	channelKey := auditChannelKey(claims.UID, targetID, chType)
+	msgs, err := s.store.ListUnreadMentions(r.Context(), claims.UID, claims.Username, channelKey, chType, 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (s *Server) handleReadAllMentions(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType != models.ChannelTypeGroup {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	_ = s.store.MarkMentionsRead(r.Context(), claims.UID, auditChannelKey(claims.UID, req.ChannelID, req.ChannelType), req.ChannelType)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListUnreadReactions(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	targetID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	ctRaw, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if ctRaw != models.ChannelTypeGroup {
+		ctRaw = models.ChannelTypePerson
+	}
+	chType := uint8(ctRaw)
+	channelKey := auditChannelKey(claims.UID, targetID, chType)
+	msgs, err := s.store.ListUnreadReactions(r.Context(), claims.UID, channelKey, chType, 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (s *Server) handleReadAllReactions(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType != models.ChannelTypeGroup {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	_ = s.store.MarkReactionsRead(r.Context(), claims.UID, auditChannelKey(claims.UID, req.ChannelID, req.ChannelType), req.ChannelType)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ==================== 8. Common Groups, Multi-Avatars, Phone, Top Peers, Note ====================
+
+func (s *Server) handleListCommonChats(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	targetUID := chi.URLParam(r, "uid")
+	groups, err := s.store.ListCommonGroups(r.Context(), claims.UID, targetUID, 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+func (s *Server) handleListProfilePhotos(w http.ResponseWriter, r *http.Request) {
+	uid := chi.URLParam(r, "uid")
+	photos, err := s.store.ListUserProfilePhotos(r.Context(), uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"photos": photos})
+}
+
+func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	uid := chi.URLParam(r, "uid")
+	if uid != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	var req struct {
+		URL       string `json:"url"`
+		IsPrimary *bool  `json:"is_primary"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "url is required")
+		return
+	}
+	isPrimary := true
+	if req.IsPrimary != nil {
+		isPrimary = *req.IsPrimary
+	}
+	ph := &models.UserProfilePhoto{
+		PhotoID:   "av_" + randomHex(6),
+		UserUID:   uid,
+		URL:       strings.TrimSpace(req.URL),
+		IsPrimary: isPrimary,
+	}
+	if err := s.store.AddUserProfilePhoto(r.Context(), ph); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"photo": ph})
+}
+
+func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	uid := chi.URLParam(r, "uid")
+	photoID := chi.URLParam(r, "photoID")
+	if uid != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	url, err := s.store.SetPrimaryProfilePhoto(r.Context(), uid, photoID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "头像不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "avatar_url": url})
+}
+
+func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	uid := chi.URLParam(r, "uid")
+	photoID := chi.URLParam(r, "photoID")
+	if uid != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	nextAvatar, err := s.store.DeleteUserProfilePhoto(r.Context(), uid, photoID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "avatar_url": nextAvatar})
+}
+
+func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
+	phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+	if phone == "" {
+		writeErr(w, http.StatusBadRequest, "phone is required")
+		return
+	}
+	u, err := s.store.GetUserByPhone(r.Context(), phone)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "未找到该手机号对应的用户")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (s *Server) handleListTopPeers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	peers, err := s.store.ListTopPeers(r.Context(), claims.UID, 15)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for i := range peers {
+		peers[i].User.Online = s.hub.IsOnline(peers[i].User.UID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"peers": peers})
+}
+
+func (s *Server) handleHideTopPeer(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	peerUID := chi.URLParam(r, "uid")
+	_ = s.store.HideTopPeer(r.Context(), claims.UID, peerUID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUpdateContactNote(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	peerUID := chi.URLParam(r, "peerUID")
+	var req struct {
+		Note string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.UpdateContactNote(r.Context(), claims.UID, peerUID, strings.TrimSpace(req.Note)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ==================== 9. Moderation Reports Queue ====================
+
+func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_user_reports") {
+		return
+	}
+	claims := getClaims(r.Context())
+	var req struct {
+		TargetUID   string `json:"target_uid"`
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		MessageID   string `json:"message_id"`
+		Reason      string `json:"reason"`
+		Comment     string `json:"comment"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Reason == "" {
+		req.Reason = "spam"
+	}
+	if req.ChannelType != models.ChannelTypeGroup {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	snippet := ""
+	targetUID := strings.TrimSpace(req.TargetUID)
+	if req.MessageID != "" {
+		if msg, err := s.store.GetMessageByID(r.Context(), req.MessageID); err == nil && msg != nil {
+			if targetUID == "" {
+				targetUID = msg.FromUID
+			}
+			var pm map[string]any
+			if json.Unmarshal([]byte(msg.PayloadJSON), &pm) == nil {
+				if txt, ok := pm["text"].(string); ok && txt != "" {
+					snippet = txt
+				}
+			}
+			if snippet == "" {
+				snippet = msg.PayloadJSON
+			}
+			if len([]rune(snippet)) > 200 {
+				snippet = string([]rune(snippet)[:200]) + "..."
+			}
+		}
+	}
+	rep := &models.ModerationReport{
+		ReportID:       "rep_" + randomHex(6),
+		ReporterUID:    claims.UID,
+		TargetUID:      targetUID,
+		ChannelID:      strings.TrimSpace(req.ChannelID),
+		ChannelType:    req.ChannelType,
+		MessageID:      strings.TrimSpace(req.MessageID),
+		Reason:         strings.TrimSpace(req.Reason),
+		Comment:        strings.TrimSpace(req.Comment),
+		MessageSnippet: snippet,
+	}
+	if err := s.store.CreateModerationReport(r.Context(), rep); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"report": rep})
+}
+
+func (s *Server) handleAdminListReports(w http.ResponseWriter, r *http.Request) {
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status == "" {
+		status = "all"
+	}
+	list, err := s.store.ListModerationReports(r.Context(), status, 150)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reports": list})
+}
+
+func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	reportID := chi.URLParam(r, "reportID")
+	var req struct {
+		Action string `json:"action"` // dismiss | delete_message | ban_user | delete_and_ban
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	rep, err := s.store.GetModerationReport(r.Context(), reportID)
+	if err != nil {
+		if errorsIsNotFound(err) {
+			writeErr(w, http.StatusNotFound, "举报记录不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		action = "dismiss"
+	}
+	finalStatus := "resolved"
+	if action == "dismiss" {
+		finalStatus = "dismissed"
+	}
+
+	if (action == "delete_message" || action == "delete_and_ban") && rep.MessageID != "" {
+		_ = s.store.MarkMessageRecalled(r.Context(), rep.MessageID, claims.UID)
+		if msg, err := s.store.GetMessageByID(r.Context(), rep.MessageID); err == nil && msg != nil {
+			recallPayload, _ := json.Marshal(map[string]any{
+				"type":              models.MsgTypeRecall,
+				"target_message_id": rep.MessageID,
+				"recalled_by":       claims.UID,
+			})
+			_ = s.hub.SendMessage(r.Context(), claims.UID, msg.ChannelID, msg.ChannelType, recallPayload)
+		}
+	}
+
+	if (action == "ban_user" || action == "delete_and_ban") && rep.TargetUID != "" && rep.TargetUID != claims.UID {
+		disabled := "disabled"
+		banReason := strings.TrimSpace(req.Reason)
+		if banReason == "" {
+			banReason = "因违规举报被管理员封禁 (" + rep.Reason + ")"
+		}
+		_, _ = s.store.AdminUpdateUser(r.Context(), rep.TargetUID, nil, nil, &disabled, &banReason, nil)
+		_ = s.store.RevokeAllUserSessions(r.Context(), rep.TargetUID)
+		s.hub.KickUser(rep.TargetUID, "账号已被封禁")
+	}
+
+	updated, err := s.store.ResolveModerationReport(r.Context(), reportID, finalStatus, action, claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.AppendAdminAuditLog(r.Context(), &models.AdminAuditLog{
+		AdminUID:      claims.UID,
+		AdminUsername: claims.Username,
+		Action:        "report." + action,
+		TargetType:    "report",
+		TargetID:      reportID,
+		Detail:        fmt.Sprintf("target=%s msg=%s reason=%s", rep.TargetUID, rep.MessageID, rep.Reason),
+		IPAddr:        r.RemoteAddr,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"report": updated})
+}
+
+func errorsIsNotFound(err error) bool {
+	return err == store.ErrNotFound
+}
+
+// ==================== 10. Message Translation Engine ====================
+
+var builtinEnToZh = map[string]string{
+	"hello": "你好", "hi": "你好", "hey": "嗨", "good morning": "早上好",
+	"good afternoon": "下午好", "good evening": "晚上好", "good night": "晚安",
+	"thank you": "谢谢你", "thanks": "谢谢", "sorry": "抱歉", "please": "请",
+	"yes": "是的", "no": "不是", "ok": "好的", "okay": "好的",
+	"welcome": "欢迎", "how are you": "你好吗", "see you": "再见", "bye": "再见",
+	"great": "太棒了", "awesome": "太厉害了", "congratulations": "恭喜",
+	"meeting": "会议", "tomorrow": "明天", "today": "今天", "now": "现在",
+	"done": "已完成", "confirmed": "已确认", "received": "已收到",
+	"please check": "请查收", "wait a moment": "请稍等", "got it": "明白了",
+}
+
+var builtinZhToEn = map[string]string{
+	"你好": "Hello", "您好": "Hello", "早上好": "Good morning", "下午好": "Good afternoon",
+	"晚上好": "Good evening", "晚安": "Good night", "谢谢": "Thank you", "感谢": "Thank you",
+	"对不起": "Sorry", "抱歉": "Sorry", "好的": "OK", "收到": "Received", "没问题": "No problem",
+	"欢迎": "Welcome", "再见": "Goodbye", "恭喜": "Congratulations", "太棒了": "Awesome",
+	"今天": "Today", "明天": "Tomorrow", "已完成": "Done", "已确认": "Confirmed", "请查收": "Please check",
+	"稍等": "Wait a moment", "明白了": "Got it",
+}
+
+func isMostlyChinese(s string) bool {
+	zh, total := 0, 0
+	for _, r := range s {
+		if r <= 32 {
+			continue
+		}
+		total++
+		if r >= 0x4E00 && r <= 0x9FFF {
+			zh++
+		}
+	}
+	return total > 0 && zh*2 >= total
+}
+
+func translateWithBuiltin(text, targetLang string) (string, string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", "builtin"
+	}
+	tl := strings.ToLower(strings.TrimSpace(targetLang))
+	if tl == "" {
+		if isMostlyChinese(trimmed) {
+			tl = "en"
+		} else {
+			tl = "zh-cn"
+		}
+	}
+	wantZh := strings.HasPrefix(tl, "zh")
+
+	if wantZh {
+		lower := strings.ToLower(trimmed)
+		if hit, ok := builtinEnToZh[lower]; ok {
+			return hit, "builtin"
+		}
+		// Phrase-level replacement
+		out := trimmed
+		replaced := false
+		for en, zh := range builtinEnToZh {
+			if len(en) >= 3 && strings.Contains(strings.ToLower(out), en) {
+				idx := strings.Index(strings.ToLower(out), en)
+				if idx >= 0 {
+					out = out[:idx] + zh + out[idx+len(en):]
+					replaced = true
+				}
+			}
+		}
+		if replaced {
+			return out, "builtin"
+		}
+		if isMostlyChinese(trimmed) {
+			return trimmed, "builtin"
+		}
+		return fmt.Sprintf("[译·中] %s", trimmed), "builtin"
+	}
+
+	if hit, ok := builtinZhToEn[trimmed]; ok {
+		return hit, "builtin"
+	}
+	out := trimmed
+	replaced := false
+	for zh, en := range builtinZhToEn {
+		if strings.Contains(out, zh) {
+			out = strings.ReplaceAll(out, zh, en+" ")
+			replaced = true
+		}
+	}
+	if replaced {
+		return strings.TrimSpace(out), "builtin"
+	}
+	return fmt.Sprintf("[EN] %s", trimmed), "builtin"
+}
+
+func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (string, error) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	u := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	if targetLang == "" {
+		targetLang = "zh-CN"
+	}
+
+	// OpenAI / DeepSeek Chat Completions compatible endpoint
+	if strings.Contains(u, "/chat/completions") || strings.Contains(u, "deepseek") || strings.Contains(u, "openai") {
+		if !strings.HasSuffix(u, "/chat/completions") {
+			u += "/chat/completions"
+		}
+		if model == "" {
+			model = "deepseek-chat"
+		}
+		reqBody, _ := json.Marshal(map[string]any{
+			"model": model,
+			"messages": []map[string]string{
+				{"role": "system", "content": fmt.Sprintf("You are a concise translator. Translate the user text directly into %s. Return ONLY the translated text.", targetLang)},
+				{"role": "user", "content": text},
+			},
+			"temperature": 0.1,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(reqBody))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode >= 300 {
+			return "", fmt.Errorf("upstream status %d", resp.StatusCode)
+		}
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err == nil && len(parsed.Choices) > 0 && strings.TrimSpace(parsed.Choices[0].Message.Content) != "" {
+			return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+		}
+		return "", fmt.Errorf("empty openai response")
+	}
+
+	// Generic / LibreTranslate compatible JSON endpoint
+	reqBody, _ := json.Marshal(map[string]any{
+		"q":       text,
+		"source":  "auto",
+		"target":  targetLang,
+		"format":  "text",
+		"api_key": apiKey,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(reqBody))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	var parsed struct {
+		TranslatedText string `json:"translatedText"`
+		Translation    string `json:"translation"`
+		Text           string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err == nil {
+		for _, cand := range []string{parsed.TranslatedText, parsed.Translation, parsed.Text} {
+			if strings.TrimSpace(cand) != "" {
+				return strings.TrimSpace(cand), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("empty translate response")
+}
+
+func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_message_translate") {
+		return
+	}
+	var req struct {
+		Texts      []string `json:"texts"`
+		Text       string   `json:"text"`
+		TargetLang string   `json:"target_lang"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	inputs := req.Texts
+	if len(inputs) == 0 && strings.TrimSpace(req.Text) != "" {
+		inputs = []string{req.Text}
+	}
+	if len(inputs) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"translations": []string{}, "engine": "builtin"})
+		return
+	}
+	if len(inputs) > 20 {
+		inputs = inputs[:20]
+	}
+
+	settings, _ := s.store.GetSettings(r.Context())
+	out := make([]string, len(inputs))
+	engine := "builtin"
+
+	for i, txt := range inputs {
+		if strings.TrimSpace(settings.TranslateAPIURL) != "" {
+			if res, err := translateWithUpstream(r.Context(), settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, txt, req.TargetLang); err == nil && res != "" {
+				out[i] = res
+				engine = "custom_upstream"
+				continue
+			}
+		}
+		out[i], _ = translateWithBuiltin(txt, req.TargetLang)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"translations": out,
+		"text":         out[0],
+		"engine":       engine,
+	})
+}
+
+// ==================== 11. Account Auto-Delete TTL & Channel Theme ====================
+
+func (s *Server) handleGetAccountTTL(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	days, err := s.store.GetAccountTTL(r.Context(), claims.UID)
+	if err != nil {
+		days = 365
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"days": days})
+}
+
+func (s *Server) handleSetAccountTTL(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Days int `json:"days"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetAccountTTL(r.Context(), claims.UID, req.Days); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	days, _ := s.store.GetAccountTTL(r.Context(), claims.UID)
+	writeJSON(w, http.StatusOK, map[string]any{"days": days})
+}
+
+func (s *Server) handleSetChannelTheme(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID     string  `json:"channel_id"`
+		ChannelType   uint8   `json:"channel_type"`
+		ThemeEmoticon *string `json:"theme_emoticon"`
+		HistoryTTLSec *int    `json:"history_ttl_sec"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ChannelID) == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id is required")
+		return
+	}
+	if req.ChannelType != models.ChannelTypeGroup {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, strings.TrimSpace(req.ChannelID), req.ChannelType, req.ThemeEmoticon, req.HistoryTTLSec); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Broadcast theme change to own sessions (and peer if private chat)
+	if req.ThemeEmoticon != nil {
+		evPayload, _ := json.Marshal(map[string]any{
+			"channel_id":     req.ChannelID,
+			"channel_type":   req.ChannelType,
+			"theme_emoticon": *req.ThemeEmoticon,
+		})
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+			Type:      "channel.theme_updated",
+			Payload:   evPayload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

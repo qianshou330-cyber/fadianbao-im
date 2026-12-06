@@ -1,4 +1,4 @@
-name: Build & Verify FaDianBao v3.2 Clients (Windows EXE + Android APK)
+name: Build & Verify FaDianBao v3.3 Clients (Windows EXE + Android APK)
 
 on:
   push:
@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 3.2.0)"
+        description: "Release version (e.g. 3.3.0)"
         required: false
-        default: "3.2.0"
+        default: "3.3.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '3.2.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '3.3.0' }}
 
 jobs:
   build-windows:
@@ -45,6 +45,7 @@ jobs:
         working-directory: web-client
         env:
           VITE_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
+          VITE_DEFAULT_SERVER_URLS: ${{ secrets.FDB_DEFAULT_SERVER_URLS }}
         run: |
           npm install --no-audit --no-fund
           npm run build:production
@@ -59,6 +60,7 @@ jobs:
         env:
           APP_TITLE: "发电报"
           VITE_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
+          VITE_DEFAULT_SERVER_URLS: ${{ secrets.FDB_DEFAULT_SERVER_URLS }}
         run: |
           npx tauri build --bundles nsis
           if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
@@ -192,8 +194,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 7,
-            "changelog": "v3.2.0 万人并发秒开音视频与原生双对钩已读升级：1) 全链路 6 层音视频秒开加速架构（SHA-256 内容寻址零冗余去重 + 纯 Go 三档图片金字塔 32px 瞬现微缩图/480px 聊天气泡/1280px 高清预览 + 纯 Go MP4 moov 前置 FastStart 重排 + 视频首帧封面抓取）；2) 播放引擎直连 HMAC 签名 HTTP 206 Range 分片流，彻底绕过浏览器全文件内存缓冲，配合服务端 50,000 条零 DB 命中 LRU 缓存与 Nginx 1MB 分片防雪崩缓存（proxy_cache_lock），支持万人同抢热点视频/图片秒级打开；3) 完整补齐官方原生已读双对钩（✓ → ✓✓）动效与持久化水位（1v1 毫秒级实时翻勾、刷新不丢失、真实未读角标计数、多端已读同步与万人大群首读单次防风暴推送）。",
+            "version_code": 8,
+            "changelog": "v3.3.0 中国大陆专线级网络优化 · EXE 零报错自愈 · 零转圈秒开对话 · 12 项原生能力与后台治理补齐：1) 彻底根治旧版 EXE 缓存 localhost 导致的断网提示，内置 Rust reqwest 原生直连兜底绕过异常系统代理 + 多线路并发测速择优；2) 修复论坛群空白面板与对话点开无限转圈，启用单 RTT /channels/bootstrap 聚合接口 + IndexedDB 秒开本地缓存（开启全局防泄密自动清空）+ Nginx Gzip/预压缩静态资源与 RFC 7692 WS 压缩 + 中国大陆低延迟 STUN；3) 补齐 12 项原生能力（多管理员权限/群主转让、隐藏成员、频道署名、入群审批队列、多链接限时限次邀请、内置零墙动态 GIF 与云端贴纸收藏、未读 @提及/回应定位、共同群组、多头像相册、手机号查人、违规举报中心与零密钥/大模型翻译引擎）及全站 100% 简体中文化，管理后台升级至 31 项开关并新增「举报审核中心」。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -215,24 +217,29 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} — 万人并发音视频秒开架构 · 原生双对钩已读回执（✓ → ✓✓）
+          ## 发电报 (FaDianBao) ${TAG} — 中国大陆网络全栈加速 · EXE 零报错自愈 · 零转圈秒开 · 12 项原生能力全补齐
 
-          本次 \`v3.2.0\` 面向高并发万人大群多媒体场景与原生聊天质感进行深度底层重构，全面涵盖 Windows 桌面端（\`.exe\`）、网页端、Android 客户端与云端服务端。
+          本次 \`v3.3.0\` 全面针对中国大陆复杂网络环境、Windows 桌面端首次打开与覆盖升级体验、网页端秒开对话流畅度，以及 12 项核心即时通讯原生功能与管理后台治理能力进行深度升级。
 
-          ### 1. 万人并发图片 & 视频秒级打开（全链路 6 层加速管线）
-          - **SHA-256 内容寻址去重 + 三档图片金字塔**：上传图片自动生成 \`32px\` Base64 瞬现模糊图（\`0ms\` 占位）、\`480px\` 聊天气泡缩略图（\`~25KB\`）、\`1280px\` 高清预览图（\`~110KB\`）与无损原图，万人转发同一文件零重复存储与编码。
-          - **纯 Go MP4 \`moov\` FastStart 重排 + 首帧封面抓取**：上传视频自动将 MP4 索引头前置并修正 \`stco/co64\` 偏移量，同时提取视频首帧封面，无需等待全片下载即可在首帧分片到达时瞬间起播。
-          - **直连 HTTP \`206 Partial Content\` 分片流**：绕过浏览器全量 Blob 内存下载，配合 7 天稳定窗口 HMAC 签名链接、\`Cache-Control: immutable\`、服务端 \`50,000\` 条 LRU 元数据零 DB 缓存及 Nginx 防雪崩分片缓存（\`proxy_cache_lock\`），万人同时打开同一热点图片或视频依然丝滑秒开，并支持 \`MEDIA_CDN_BASE_URL\` 零代码无缝接入全球 CDN。
+          ### 1. Windows EXE 彻底根治「网络连接异常」
+          - **旧缓存自动自愈**：启动时自动清理历史旧版本 WebView2 目录遗留的 \`127.0.0.1\` / \`localhost\` 无效地址，直接对齐云端正式节点。
+          - **Rust 原生网络兜底（绕过故障系统代理）**：内嵌 \`reqwest (rustls-tls)\` 原生 HTTP 引擎，当 Windows WebView2 被异常代理/VPN 拦截或出现 PNA/CORS 失败时，自动无感回落原生直连，且登录失败绝不污染本地配置。
+          - **多线路智能择优**：支持 \`VITE_DEFAULT_SERVER_URLS\` 多入口并发竞速选路；仅在真实断网错误条内提供克制的「一键测速诊断」，正常界面保持纯粹商业版质感。
 
-          ### 2. 官方原生已读双对钩（✓ → ✓✓）与未读精准同步
-          - **实时动态翻勾**：消息发出后显示单对钩（\`✓\`），对方打开并阅读会话后通过 WebSocket 实时下发已读水位，聊天气泡与左侧会话列表同步呈现原生 \`✓ → ✓✓\` 动效。
-          - **持久化水位与真实未读角标**：新增 \`channel_read_states\` 水位表，刷新页面或重登后已读双对钩完整保留，会话列表精准展示未读消息数并支持多端已读实时清零。
-          - **万人大群已读防风暴**：大群场景下仅在首位非发送者阅读推进水位时广播一次，彻底杜绝 10,000 人同时阅读触发广播风暴。
+          ### 2. 中国大陆网络全栈加速 & 对话零转圈秒开
+          - **前端与传输减重 70%+**：启用 Nginx \`gzip\` + 预压缩 \`.gz\` 静态分发、\`upstream keepalive 64\` 复用、RFC 7692 WebSocket 帧压缩、15s 主动心跳与 6s 假死检测自动补齐断线漏收消息，并全量替换国内直连 STUN（小米/腾讯/B站），零境外不可达阻塞。
+          - **零转圈秒开体验**：修复论坛群 \`notifySettings\` 缺失导致的空白遮罩与线程未初始化死等转圈问题；新增单 RTT \`/api/v1/channels/bootstrap\` 聚合首屏 + IndexedDB \`<10ms\` 本地优先缓存（管理后台开启 \`global_protect_content\` 时自动实时禁用并清空）。
+          - **附带一键中国大陆加速中继套件**：仓库 \`deploy/china-relay/\` 提供 CN2 GIA / HTTP3 / BBR + 自建 \`coturn\` 一键脚本，随时可秒级扩容内地专线入口。
+
+          ### 3. 12 项核心原生能力 + 管理后台 31 项开关 + 100% 简体中文
+          - **群组高阶治理**：多管理员细粒度权限与群主转让、超级群隐藏成员、频道管理员署名、入群审批队列、多链接限时/限次/可吊销邀请与加入明细。
+          - **零墙媒体与翻译**：内置纯 Go 渲染零墙动态 GIF 与收藏搜索、贴纸搜索与云端最近/收藏同步、默认零密钥内置翻译（管理后台支持配置 DeepSeek/OpenAI/LibreTranslate 上游，密钥绝不下发客户端）。
+          - **社交与审计闭环**：未读 \`@提及\` / 回应定位与一键标读、共同群组、多头像相册、手机号精准查人、高频联系人、联系人备注、消息直链，以及全新管理后台 **「举报审核中心」**（一键全端删消息/封禁踢下线/驳回）与 31 项热下发开关。
 
           ### 下载清单
           - **Windows x64 桌面端安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
           - **Windows x64 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=7\`）
+          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=8\`）
           - **校验与更新清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
@@ -241,6 +248,6 @@ jobs:
           else
             gh release create "$TAG" release_assets/* \
               -R "$REPO" \
-              --title "发电报 (FaDianBao) ${TAG} — 商业旗舰版 · 26 项功能总控 · 5 万人大群架构" \
+              --title "发电报 (FaDianBao) ${TAG} — 中国大陆极速优化 · EXE 零报错自愈 · 31 项功能总控" \
               --notes-file release_notes.md
           fi

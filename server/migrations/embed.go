@@ -19,3 +19,6 @@ var V31SQL string
 
 //go:embed 006_v32_media_and_read_watermarks.sql
 var V32SQL string
+
+//go:embed 007_v33_parity_and_moderation.sql
+var V33SQL string

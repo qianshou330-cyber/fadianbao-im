@@ -179,6 +179,60 @@ type Store interface {
 	UpsertChannelReadState(ctx context.Context, channelKey string, channelType uint8, readerUID, msgID string, msgTS time.Time, msgSenderUID string) (advancedPeerMax bool, err error)
 	GetChannelLatestMessage(ctx context.Context, channelKey string, channelType uint8) (*models.AuditMessage, error)
 	GetMessageByID(ctx context.Context, messageID string) (*models.AuditMessage, error)
+
+	// v3.3.0: Official Parity, Multi-Admin, Join Requests, Multi-Invites, GIFs/Stickers, Multi-Avatars & Moderation Reports
+	SetGroupAdmin(ctx context.Context, groupID, targetUID, promotedBy, role string, rights map[string]bool, customTitle string) error
+	IsGroupAdminOrOwner(ctx context.Context, groupID, uid string) bool
+	TransferGroupOwner(ctx context.Context, groupID, oldOwnerUID, newOwnerUID string) error
+	UpdateGroupV33Flags(ctx context.Context, groupID string, participantsHidden, signaturesEnabled, joinRequestRequired *bool) (*models.Group, error)
+
+	CreateGroupJoinRequest(ctx context.Context, req *models.GroupJoinRequest) error
+	ListGroupJoinRequests(ctx context.Context, groupID string, status string, limit int) ([]models.GroupJoinRequest, error)
+	ReviewGroupJoinRequest(ctx context.Context, groupID, userUID, reviewerUID string, approve bool) error
+	ReviewAllGroupJoinRequests(ctx context.Context, groupID, reviewerUID string, approve bool) (int, error)
+
+	CreateGroupInvite(ctx context.Context, inv *models.GroupInvite) error
+	ListGroupInvites(ctx context.Context, groupID string, includeRevoked bool) ([]models.GroupInvite, error)
+	GetGroupInviteBySlug(ctx context.Context, slug string) (*models.GroupInvite, error)
+	UpdateGroupInvite(ctx context.Context, groupID, slug string, title *string, usageLimit *int, expiresAt *time.Time, requestNeeded, isRevoked *bool) (*models.GroupInvite, error)
+	DeleteGroupInvite(ctx context.Context, groupID, slug string) error
+	DeleteRevokedGroupInvites(ctx context.Context, groupID string) error
+	RecordGroupInviteUse(ctx context.Context, slug, groupID, userUID string) error
+	ListGroupInviteUses(ctx context.Context, slug string, limit int) ([]models.GroupInviteUse, error)
+
+	SaveUserGIF(ctx context.Context, g *models.SavedGIF) error
+	DeleteUserGIF(ctx context.Context, userUID, gifID string) error
+	ListUserGIFs(ctx context.Context, userUID string, limit int) ([]models.SavedGIF, error)
+
+	UpsertUserSticker(ctx context.Context, st *models.UserSticker) error
+	DeleteUserSticker(ctx context.Context, userUID, kind, stickerID string) error
+	ClearUserStickers(ctx context.Context, userUID, kind string) error
+	ListUserStickers(ctx context.Context, userUID, kind string, limit int) ([]models.UserSticker, error)
+
+	AddUserProfilePhoto(ctx context.Context, ph *models.UserProfilePhoto) error
+	ListUserProfilePhotos(ctx context.Context, userUID string) ([]models.UserProfilePhoto, error)
+	SetPrimaryProfilePhoto(ctx context.Context, userUID, photoID string) (string, error)
+	DeleteUserProfilePhoto(ctx context.Context, userUID, photoID string) (string, error)
+
+	ListCommonGroups(ctx context.Context, uidA, uidB string, limit int) ([]models.Group, error)
+	GetUserByPhone(ctx context.Context, phone string) (*models.User, error)
+	UpdateContactNote(ctx context.Context, userUID, peerUID, note string) error
+	ListTopPeers(ctx context.Context, userUID string, limit int) ([]models.TopPeer, error)
+	HideTopPeer(ctx context.Context, userUID, peerUID string) error
+
+	GetAccountTTL(ctx context.Context, uid string) (int, error)
+	SetAccountTTL(ctx context.Context, uid string, days int) error
+	SetChannelThemeAndTTL(ctx context.Context, userUID, channelID string, channelType uint8, themeEmoticon *string, historyTTLSec *int) error
+
+	ListUnreadMentions(ctx context.Context, userUID, username, channelKey string, channelType uint8, limit int) ([]models.AuditMessage, error)
+	MarkMentionsRead(ctx context.Context, userUID, channelKey string, channelType uint8) error
+	ListUnreadReactions(ctx context.Context, userUID, channelKey string, channelType uint8, limit int) ([]models.AuditMessage, error)
+	MarkReactionsRead(ctx context.Context, userUID, channelKey string, channelType uint8) error
+
+	CreateModerationReport(ctx context.Context, rep *models.ModerationReport) error
+	ListModerationReports(ctx context.Context, status string, limit int) ([]models.ModerationReport, error)
+	GetModerationReport(ctx context.Context, reportID string) (*models.ModerationReport, error)
+	ResolveModerationReport(ctx context.Context, reportID, status, resolution, resolvedBy string) (*models.ModerationReport, error)
 }
 
 func DefaultSettings() models.SystemSettings {

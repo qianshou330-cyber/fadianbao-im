@@ -154,6 +154,7 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
+	s.mountPublicV33Routes(r)
 
 	r.Group(func(authR chi.Router) {
 		if authLimiter != nil {
@@ -208,6 +209,8 @@ func (s *Server) routes() chi.Router {
 		s.mountV3Routes(pr)
 		// v3.1.0 50K scale pagination, drafts, blocks, seen-by & extended governance routes
 		s.mountV31Routes(pr)
+		// v3.3.0 China single-RTT bootstrap, official parity & reports routes
+		s.mountV33Routes(pr)
 
 		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
@@ -221,6 +224,7 @@ func (s *Server) routes() chi.Router {
 			ar.Get("/api/v1/admin/audit/recalled", s.handleAdminRecalledAudit)
 			ar.Post("/api/v1/admin/releases", s.handleAdminCreateRelease)
 			s.mountAdminV3Routes(ar)
+			s.mountAdminV33Routes(ar)
 		})
 	})
 
@@ -341,7 +345,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.2.0",
+		"version":         "3.3.0",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -359,15 +363,18 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	pubSettings := settings
+	pubSettings.TranslateAPIKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"brand":              "发电报",
-		"version":            "3.2.0",
-		"cluster_id":         s.clusterID(),
-		"ws_url":             s.cfg.PublicWSURL,
-		"api_url":            s.cfg.PublicAPIURL,
-		"settings":           settings,
-		"features":           settings.Features,
-		"admin_bypass_flags": settings.AdminBypassFlags,
+		"brand":                    "发电报",
+		"version":                  "3.3.0",
+		"cluster_id":               s.clusterID(),
+		"ws_url":                   s.cfg.PublicWSURL,
+		"api_url":                  s.cfg.PublicAPIURL,
+		"settings":                 pubSettings,
+		"features":                 settings.Features,
+		"admin_bypass_flags":       settings.AdminBypassFlags,
+		"translate_api_configured": strings.TrimSpace(settings.TranslateAPIURL) != "",
 	})
 }
 
@@ -1984,6 +1991,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		BroadcastPolicy  *string         `json:"broadcast_policy"`
 		AdminBypassFlags *bool           `json:"admin_bypass_flags"`
 		Features         json.RawMessage `json:"features"`
+		TranslateAPIURL  *string         `json:"translate_api_url"`
+		TranslateAPIKey  *string         `json:"translate_api_key"`
+		TranslateModel   *string         `json:"translate_model"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2001,6 +2011,15 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if patch.AdminBypassFlags != nil {
 		cur.AdminBypassFlags = *patch.AdminBypassFlags
 	}
+	if patch.TranslateAPIURL != nil {
+		cur.TranslateAPIURL = strings.TrimSpace(*patch.TranslateAPIURL)
+	}
+	if patch.TranslateAPIKey != nil {
+		cur.TranslateAPIKey = strings.TrimSpace(*patch.TranslateAPIKey)
+	}
+	if patch.TranslateModel != nil {
+		cur.TranslateModel = strings.TrimSpace(*patch.TranslateModel)
+	}
 	if len(patch.Features) > 0 && string(patch.Features) != "null" {
 		mergedFeat := cur.Features
 		if err := json.Unmarshal(patch.Features, &mergedFeat); err != nil {
@@ -2014,11 +2033,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	updated, _ := s.store.GetSettings(r.Context())
-	s.recordAdminAction(r, "update_settings", "system", "settings", updated)
+	pubSettings := updated
+	pubSettings.TranslateAPIKey = ""
+	s.recordAdminAction(r, "update_settings", "system", "settings", pubSettings)
 
-	// Push live config.updated to ALL connected clients for <1s real-time UI sync!
+	// Push live config.updated to ALL connected clients for <1s real-time UI sync (key redacted!)
 	payload, _ := json.Marshal(map[string]any{
-		"settings":           updated,
+		"settings":           pubSettings,
 		"features":           updated.Features,
 		"admin_bypass_flags": updated.AdminBypassFlags,
 	})

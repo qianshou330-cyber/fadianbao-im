@@ -210,7 +210,9 @@ export function mapGoGroupToApiChat(
   const fullInfo: ApiChatFullInfo = {
     about: [g.description, g.announcement ? `公告：${g.announcement}` : ''].filter(Boolean).join('\n'),
     members,
-    canViewMembers: true,
+    canViewMembers: !g.participants_hidden || isAdmin,
+    areParticipantsHidden: g.participants_hidden || undefined,
+    isJoinRequest: g.join_request_required || undefined,
     inviteLink: g.invite_slug ? `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${g.invite_slug}` : undefined,
     slowMode: g.slow_mode_sec ? { seconds: g.slow_mode_sec } : undefined,
     enabledReactions: { type: 'all' },
@@ -238,6 +240,10 @@ export function mapGoTopicToApiTopicWithState(
       isOwner: false,
       date: isoToUnixSec(t.created_at),
       fromId: t.creator_uid ? goUserIdToTgId(t.creator_uid) : undefined,
+      notifySettings: {
+        isSilent: false,
+        shouldShowPreviews: true,
+      },
     },
     readState: {
       unreadCount: 0,
@@ -302,7 +308,7 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.2.0',
+    appVersion: '3.3.0',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: s.ip_addr || '127.0.0.1',

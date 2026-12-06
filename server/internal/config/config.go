@@ -74,7 +74,7 @@ func Load() Config {
 		TestAccountPassword: getEnv("TEST_ACCOUNT_PASSWORD", "Test123456!"),
 		MediaDir:            getEnv("MEDIA_DIR", "./media"),
 		MaxUploadMB:         maxMB,
-		ICEServersJSON:      getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.l.google.com:19302","stun:stun1.l.google.com:19302"]}]`),
+		ICEServersJSON:      getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.miwifi.com:3478","stun:stun.qq.com:3478","stun:stun.chat.bilibili.com:3478"]}]`),
 		AdminDistDir:        strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
 		WebDistDir:          strings.TrimSpace(os.Getenv("WEB_DIST_DIR")),
 		DefaultRegMode:      regMode,

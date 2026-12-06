@@ -2,6 +2,7 @@
 import { useEffect, useState } from '../../lib/teact/teact';
 
 import { getServerBaseUrl } from './endpointRouter';
+import { setLocalCacheEnabled } from './localCache';
 
 export interface FdbFeatureFlags {
   allow_send_image: boolean;
@@ -30,6 +31,12 @@ export interface FdbFeatureFlags {
   allow_user_register: boolean;
   global_protect_content: boolean;
   allow_multi_account: boolean;
+  // v3.3.0 (5 new)
+  allow_gif_search: boolean;
+  allow_message_translate: boolean;
+  allow_user_reports: boolean;
+  allow_group_join_requests: boolean;
+  allow_multi_invites: boolean;
 }
 
 export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
@@ -59,6 +66,11 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_user_register: true,
   global_protect_content: false,
   allow_multi_account: true,
+  allow_gif_search: true,
+  allow_message_translate: true,
+  allow_user_reports: true,
+  allow_group_join_requests: true,
+  allow_multi_invites: true,
 };
 
 export interface FdbFeatureSnapshot {
@@ -103,6 +115,7 @@ class FdbFeatureFlagStore {
     const next = role || 'member';
     if (next !== this.currentRole) {
       this.currentRole = next;
+      setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
       this.notify();
     }
   }
@@ -122,6 +135,8 @@ class FdbFeatureFlagStore {
     if (settings.features && typeof settings.features === 'object') {
       this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
     }
+    // Automatically disable & wipe IndexedDB local cache when high-security anti-leak mode is active!
+    setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
     this.notify();
   }
 

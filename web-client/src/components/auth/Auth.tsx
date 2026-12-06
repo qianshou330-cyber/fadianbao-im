@@ -25,9 +25,14 @@ type StateProps = {
   authState: GlobalState['auth']['state'];
 };
 
+function isLikelyNetworkError(err: any): boolean {
+  const raw = String(err?.message || '').trim();
+  return !raw || /failed to fetch|networkerror|load failed|fetch|abort|timeout|direct\/proxy/i.test(raw);
+}
+
 function formatFriendlyError(err: any): string {
   const raw = String(err?.message || '').trim();
-  if (!raw || /failed to fetch|networkerror|load failed|fetch/i.test(raw)) {
+  if (isLikelyNetworkError(err)) {
     return '网络连接异常，请检查网络状态后重试';
   }
   return raw;
@@ -45,8 +50,9 @@ const Auth = (_props: StateProps) => {
   const [inviteCode, setInviteCode] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [isNetError, setIsNetError] = useState(false);
 
-  // Hidden 5-tap version route modal (invisible to ordinary commercial users)
+  // Hidden 5-tap version route modal (invisible to ordinary commercial users; also reachable via network-error diagnose button)
   const [showRouteModal, setShowRouteModal] = useState(false);
   const [serverUrl, setServerUrl] = useState(() => getServerBaseUrl());
   const [health, setHealth] = useState<RouteHealthResult | undefined>();
@@ -55,7 +61,9 @@ const Auth = (_props: StateProps) => {
   const tapTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    void fdbFeatureFlags.fetchPublicConfig(getServerBaseUrl());
+    const initial = getServerBaseUrl();
+    setServerUrl(initial);
+    void fdbFeatureFlags.fetchPublicConfig(initial);
   }, []);
 
   useEffect(() => {
@@ -102,6 +110,10 @@ const Auth = (_props: StateProps) => {
     if (best) {
       setServerUrl(best.url);
       setHealth(best);
+      if (best.ok) {
+        setErrorMsg('');
+        setIsNetError(false);
+      }
       await fdbFeatureFlags.fetchPublicConfig(best.url);
     }
     setIsChecking(false);
@@ -110,6 +122,7 @@ const Auth = (_props: StateProps) => {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setIsNetError(false);
     if (!username.trim() || !password) {
       setErrorMsg('请输入账号和密码');
       return;
@@ -134,6 +147,7 @@ const Auth = (_props: StateProps) => {
         });
       }
     } catch (err: any) {
+      setIsNetError(isLikelyNetworkError(err));
       setErrorMsg(formatFriendlyError(err));
     } finally {
       setIsSubmitting(false);
@@ -166,7 +180,7 @@ const Auth = (_props: StateProps) => {
               role="tab"
               aria-selected={mode === 'login'}
               className={`FdbAuth__tab ${mode === 'login' ? 'FdbAuth__tab--active' : ''}`}
-              onClick={() => { setMode('login'); setErrorMsg(''); }}
+              onClick={() => { setMode('login'); setErrorMsg(''); setIsNetError(false); }}
             >
               账号登录
             </button>
@@ -175,7 +189,7 @@ const Auth = (_props: StateProps) => {
               role="tab"
               aria-selected={mode === 'register'}
               className={`FdbAuth__tab ${mode === 'register' ? 'FdbAuth__tab--active' : ''}`}
-              onClick={() => { setMode('register'); setErrorMsg(''); }}
+              onClick={() => { setMode('register'); setErrorMsg(''); setIsNetError(false); }}
             >
               注册新号
             </button>
@@ -247,7 +261,22 @@ const Auth = (_props: StateProps) => {
 
           {errorMsg && (
             <div className="FdbAuth__error" role="alert">
-              {errorMsg}
+              <div>{errorMsg}</div>
+              {isNetError && (
+                <button
+                  type="button"
+                  className="FdbAuth__smallBtn"
+                  style="margin-top: 8px; font-size: 12px;"
+                  onClick={() => {
+                    const cur = getServerBaseUrl();
+                    setServerUrl(cur);
+                    setShowRouteModal(true);
+                    void handleAutoDiscover();
+                  }}
+                >
+                  一键测速诊断
+                </button>
+              )}
             </div>
           )}
 
@@ -268,7 +297,7 @@ const Auth = (_props: StateProps) => {
             className="FdbAuth__versionBtn"
             onClick={handleVersionTap}
           >
-            发电报 v3.2.0
+            发电报 v3.3.0
           </button>
         </div>
       </div>

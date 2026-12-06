@@ -203,6 +203,9 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
       __FDB_DEFAULT_SERVER_URL__: JSON.stringify(
         process.env.VITE_DEFAULT_SERVER_URL || env.VITE_DEFAULT_SERVER_URL || '',
       ),
+      __FDB_DEFAULT_SERVER_URLS__: JSON.stringify(
+        process.env.VITE_DEFAULT_SERVER_URLS || env.VITE_DEFAULT_SERVER_URLS || '',
+      ),
     },
     resolve: {
       tsconfigPaths: true,

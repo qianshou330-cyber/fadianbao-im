@@ -12,6 +12,8 @@ import {
   ShieldAlert,
   Sparkles,
   Radio,
+  Languages,
+  Save,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -31,13 +33,15 @@ interface FlagMeta {
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
-  // Media & Input (7)
+  // Media & Input (9)
   { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，后端拒绝图片消息', category: 'media' },
   { key: 'allow_send_original_image', label: '原图无损发送', desc: '关闭后禁止以原图文件形式发送图片，仅保留标准压缩图', category: 'media' },
   { key: 'allow_send_file', label: '发送文档与文件', desc: '关闭后隐藏文件发送按钮，后端拦截文档类上传与投递', category: 'media' },
   { key: 'allow_send_voice', label: '语音消息录制', desc: '关闭后隐藏输入框麦克风录制按钮，拦截语音消息', category: 'media' },
   { key: 'allow_send_video', label: '视频与圆形短视频', desc: '关闭后禁止发送视频与圆形视频消息', category: 'media' },
   { key: 'allow_stickers_and_gif', label: '动态贴纸与表情包', desc: '关闭后隐藏贴纸/表情面板入口并拦截贴纸发送', category: 'media' },
+  { key: 'allow_gif_search', label: '内置零墙 GIF 动图搜索', desc: '关闭后禁止搜索与收藏动图，后端拒绝 GIF 搜索与保存', category: 'media' },
+  { key: 'allow_message_translate', label: '单条消息一键翻译', desc: '关闭后禁止右键翻译消息，后端返回 403 拒绝翻译请求', category: 'media' },
   { key: 'allow_link_preview', label: '网页链接富卡片预览', desc: '关闭后不再抓取并展示外部网页标题/封面预览', category: 'media' },
 
   // Calls & Presence (7)
@@ -49,20 +53,23 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_read_receipts', label: '消息已读回执与已读名单', desc: '关闭后不再上报双勾已读状态与群消息已读人员列表', category: 'calls' },
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
-  // Social & Groups (5)
+  // Social & Groups (7)
   { key: 'allow_add_contact', label: '主动搜索并添加好友', desc: '关闭后普通用户无法自行添加好友（仅管理员可维护关系）', category: 'social' },
   { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，后端返回 403 禁止建群', category: 'social' },
   { key: 'allow_create_channel', label: '创建广播频道', desc: '关闭后隐藏新建频道入口，普通用户无法建频道', category: 'social' },
   { key: 'allow_create_poll', label: '群内发起投票', desc: '关闭后隐藏附件菜单中的发起投票入口并拦截投票创建', category: 'social' },
   { key: 'allow_forum_topics', label: '论坛模式与多话题分区', desc: '关闭后禁止新建论坛群或新增讨论话题', category: 'social' },
+  { key: 'allow_group_join_requests', label: '入群审核申请队列', desc: '关闭后禁止群主开启加群需审批功能与待审入群申请', category: 'social' },
+  { key: 'allow_multi_invites', label: '多链接限时限次群邀请', desc: '关闭后禁止群管理创建额外的限次/限时分渠道邀请链接', category: 'social' },
 
-  // Security & Permissions (7)
+  // Security & Permissions (8)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
   { key: 'allow_message_recall', label: '撤回已发送消息', desc: '关闭后隐藏撤回入口，所有消息均不可撤回', category: 'security' },
   { key: 'allow_forward_messages', label: '转发消息到其他会话', desc: '关闭后隐藏单选/多选转发按钮，后端禁止转发', category: 'security' },
   { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
+  { key: 'allow_user_reports', label: '用户违规举报入口', desc: '关闭后禁止普通用户提交消息/群组举报，后端返回 403', category: 'security' },
   { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后商业登录页立即隐藏注册标签，后端拒绝自助注册', category: 'security' },
-  { key: 'global_protect_content', label: '全局内容防转发与防保存', desc: '开启后强制全站禁止转发消息、复制受保护媒体与右键另存', category: 'security', dangerWhenOn: true },
+  { key: 'global_protect_content', label: '全局内容防转发与零本地缓存', desc: '开启后强制全站禁止转发、另存，并立即停用且清空所有客户端本地 IndexedDB 离线缓存', category: 'security', dangerWhenOn: true },
   { key: 'allow_multi_account', label: '单客户端多账号切换', desc: '关闭后隐藏侧边栏「添加账号」入口，每端仅限单账号登录', category: 'security' },
 ];
 
@@ -72,16 +79,19 @@ const CATEGORIES: {
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'media', title: '媒体与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸与链接预览', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
+  { id: 'media', title: '媒体与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸、GIF 搜索与消息翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
   { id: 'calls', title: '音视频通话与实时状态', subtitle: '语音/视频通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
-  { id: 'social', title: '社交关系与群组能力', subtitle: '添加好友、建群、建频道、投票与论坛话题', icon: <Users className="w-4 h-4 text-emerald-400" /> },
-  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、注册入口与全局防泄密保护', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+  { id: 'social', title: '社交关系与群组能力', subtitle: '添加好友、建群、建频道、投票、论坛话题、入群审批与多邀请链接', icon: <Users className="w-4 h-4 text-emerald-400" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、举报、注册入口与全局防泄密保护', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
 export default function FeatureFlagsPage({ client }: { client: AdminApiClient }) {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [flags, setFlags] = useState<FeatureFlags>({ ...DEFAULT_FEATURE_FLAGS });
   const [adminBypass, setAdminBypass] = useState(true);
+  const [translateUrl, setTranslateUrl] = useState('');
+  const [translateKey, setTranslateKey] = useState('');
+  const [translateModel, setTranslateModel] = useState('');
   const [query, setQuery] = useState('');
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [toast, setToast] = useState('');
@@ -96,13 +106,22 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     setSettings(res.settings);
     setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
     setAdminBypass(res.settings.admin_bypass_flags !== false);
+    setTranslateUrl(res.settings.translate_api_url || '');
+    setTranslateKey(res.settings.translate_api_key || '');
+    setTranslateModel(res.settings.translate_model || '');
   };
 
   useEffect(() => {
     void load();
   }, [client]);
 
-  const persist = async (nextFlags: FeatureFlags, nextBypass: boolean, keyTag: string, label: string) => {
+  const persist = async (
+    nextFlags: FeatureFlags,
+    nextBypass: boolean,
+    keyTag: string,
+    label: string,
+    translateOverride?: { translate_api_url: string; translate_api_key: string; translate_model: string },
+  ) => {
     setSavingKey(keyTag);
     setFlags(nextFlags);
     setAdminBypass(nextBypass);
@@ -115,10 +134,16 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         }),
         admin_bypass_flags: nextBypass,
         features: nextFlags,
+        translate_api_url: translateOverride ? translateOverride.translate_api_url : translateUrl,
+        translate_api_key: translateOverride ? translateOverride.translate_api_key : translateKey,
+        translate_model: translateOverride ? translateOverride.translate_model : translateModel,
       });
       setSettings(res.settings);
       setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
       setAdminBypass(res.settings.admin_bypass_flags !== false);
+      setTranslateUrl(res.settings.translate_api_url || '');
+      setTranslateKey(res.settings.translate_api_key || '');
+      setTranslateModel(res.settings.translate_model || '');
       showToast(`${label} — 已实时推送至全部在线客户端`);
     } catch (err) {
       showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`);
@@ -132,6 +157,15 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     const nextVal = !flags[item.key];
     const next = { ...flags, [item.key]: nextVal };
     void persist(next, adminBypass, item.key, `${item.label}已${nextVal ? '开启' : '关闭'}`);
+  };
+
+  const saveTranslateConfig = (e: React.FormEvent) => {
+    e.preventDefault();
+    void persist(flags, adminBypass, 'translate_engine', '消息翻译引擎配置已更新', {
+      translate_api_url: translateUrl.trim(),
+      translate_api_key: translateKey.trim(),
+      translate_model: translateModel.trim(),
+    });
   };
 
   const applyPresetAllOn = () => {
@@ -182,7 +216,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         <div>
           <div className="flex items-center gap-2">
             <ToggleRight className="w-5 h-5 text-sky-400" />
-            <h2 className="text-xl font-bold text-white">前端功能总控开关（26 项实时下发）</h2>
+            <h2 className="text-xl font-bold text-white">前端功能总控开关（{FLAG_CATALOG.length} 项实时下发）</h2>
           </div>
           <p className="text-sm text-slate-400 mt-1">
             任意切换开关后，通过 WebSocket <code className="text-sky-400">config.updated</code> 在 1 秒内热生效到全部网页与桌面端，同时后端 API 强制 403 校验。
@@ -276,7 +310,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         </div>
       </div>
 
-      {/* Categorized 26 Toggle Cards */}
+      {/* Categorized 31 Toggle Cards */}
       <div className="space-y-6">
         {filteredByCategory.map((group) => (
           <section key={group.id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -348,6 +382,77 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
           </div>
         )}
       </div>
+
+      {/* Translation Engine Configuration Card */}
+      <form
+        onSubmit={saveTranslateConfig}
+        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+          <div className="flex items-center gap-2.5">
+            <Languages className="w-4 h-4 text-sky-400" />
+            <div>
+              <h3 className="text-sm font-semibold text-white">消息翻译引擎配置</h3>
+              <p className="text-xs text-slate-500">
+                默认零密钥启用内置翻译引擎；如需大模型精准多语翻译，可填写兼容 OpenAI / DeepSeek / LibreTranslate 的上游接口（API Key 仅存服务端，绝不下发客户端）。
+              </p>
+            </div>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-full text-[11px] font-medium ${
+              translateUrl.trim()
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'bg-slate-800 text-slate-300'
+            }`}
+          >
+            {translateUrl.trim() ? '自定义上游引擎' : '内置零密钥引擎'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">上游接口 URL（留空使用内置引擎）</label>
+            <input
+              type="text"
+              value={translateUrl}
+              onChange={(e) => setTranslateUrl(e.target.value)}
+              placeholder="https://api.deepseek.com/v1/chat/completions"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">API Key（服务端保密存储）</label>
+            <input
+              type="password"
+              value={translateKey}
+              onChange={(e) => setTranslateKey(e.target.value)}
+              placeholder="sk-..."
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">模型名称（可选）</label>
+            <input
+              type="text"
+              value={translateModel}
+              onChange={(e) => setTranslateModel(e.target.value)}
+              placeholder="deepseek-chat / gpt-4o-mini"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={savingKey === 'translate_engine'}
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            保存翻译引擎配置
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

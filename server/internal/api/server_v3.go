@@ -120,10 +120,10 @@ func (s *Server) EnsureTestAccounts(ctx context.Context) error {
 			g := &models.Group{
 				GroupID:      testGroupID,
 				Name:         "发电报在线测试群",
-				Kind:         models.GroupKindForum,
-				Description:  "用于 test01 与 test02 实测在线群聊、多图原图、动态贴纸与音视频通话",
+				Kind:         models.GroupKindGroup,
+				Description:  "用于 test01 与 test02 体验在线群聊、高清原图、视频秒开与音视频通话",
 				OwnerUID:     uids[0],
-				Announcement: "欢迎使用发电报 v3.0！可以直接拖拽原图、发 .tgs 贴纸或发起音视频通话。",
+				Announcement: "欢迎使用发电报！支持高清原图、视频秒开、动态贴纸与音视频通话。",
 				InviteSlug:   "fdb-test-room",
 				MemberUIDs:   uids,
 			}
@@ -640,25 +640,28 @@ func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	g, err := s.store.GetGroup(r.Context(), gid)
+	_, err := s.store.GetGroup(r.Context(), gid)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
 		return
 	}
 	var req struct {
-		Name           *string `json:"name"`
-		Description    *string `json:"description"`
-		Announcement   *string `json:"announcement"`
-		InviteSlug     *string `json:"invite_slug"`
-		SlowModeSec    *int    `json:"slow_mode_sec"`
-		IsMutedAll     *bool   `json:"is_muted_all"`
-		AvatarURL      *string `json:"avatar_url"`
-		Kind           *string `json:"kind"`
-		ProtectContent *bool   `json:"protect_content"`
+		Name                *string `json:"name"`
+		Description         *string `json:"description"`
+		Announcement        *string `json:"announcement"`
+		InviteSlug          *string `json:"invite_slug"`
+		SlowModeSec         *int    `json:"slow_mode_sec"`
+		IsMutedAll          *bool   `json:"is_muted_all"`
+		AvatarURL           *string `json:"avatar_url"`
+		Kind                *string `json:"kind"`
+		ProtectContent      *bool   `json:"protect_content"`
+		ParticipantsHidden  *bool   `json:"participants_hidden"`
+		SignaturesEnabled   *bool   `json:"signatures_enabled"`
+		JoinRequestRequired *bool   `json:"join_request_required"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -674,20 +677,74 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 			updated = ex
 		}
 	}
+	if req.ParticipantsHidden != nil || req.SignaturesEnabled != nil || req.JoinRequestRequired != nil {
+		if ex, err := s.store.UpdateGroupV33Flags(r.Context(), gid, req.ParticipantsHidden, req.SignaturesEnabled, req.JoinRequestRequired); err == nil {
+			updated = ex
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 
 func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	slug := chi.URLParam(r, "inviteSlug")
-	g, err := s.store.GetGroupByInviteSlug(r.Context(), slug)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "邀请链接无效或已失效")
+	var g *models.Group
+	var multiInv *models.GroupInvite
+	if inv, err := s.store.GetGroupInviteBySlug(r.Context(), slug); err == nil && inv != nil {
+		if inv.IsRevoked {
+			writeErr(w, http.StatusGone, "该邀请链接已被撤销")
+			return
+		}
+		if inv.ExpiresAt != nil && time.Now().After(*inv.ExpiresAt) {
+			writeErr(w, http.StatusGone, "该邀请链接已过期")
+			return
+		}
+		if inv.UsageLimit > 0 && inv.UsageCount >= inv.UsageLimit {
+			writeErr(w, http.StatusGone, "该邀请链接已达使用人数上限")
+			return
+		}
+		grp, gErr := s.store.GetGroup(r.Context(), inv.GroupID)
+		if gErr != nil {
+			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		g = grp
+		multiInv = inv
+	} else {
+		grp, gErr := s.store.GetGroupByInviteSlug(r.Context(), slug)
+		if gErr != nil {
+			writeErr(w, http.StatusNotFound, "邀请链接无效或已失效")
+			return
+		}
+		g = grp
+	}
+
+	needApproval := g.JoinRequestRequired || (multiInv != nil && multiInv.RequestNeeded)
+	if needApproval && g.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), g.GroupID, claims.UID) {
+		jr := &models.GroupJoinRequest{
+			GroupID:    g.GroupID,
+			UserUID:    claims.UID,
+			InviteSlug: slug,
+		}
+		if err := s.store.CreateGroupJoinRequest(r.Context(), jr); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"pending_approval": true,
+			"group":            g,
+			"request":          jr,
+			"message":          "已提交入群申请，等待管理员审批",
+		})
 		return
 	}
+
 	if err := s.store.AddGroupMembers(r.Context(), g.GroupID, []string{claims.UID}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if multiInv != nil {
+		_ = s.store.RecordGroupInviteUse(r.Context(), multiInv.Slug, g.GroupID, claims.UID)
 	}
 	s.hub.JoinGroupOnline(claims.UID, g.GroupID)
 	_ = s.hub.AddSubscribers(r.Context(), g.GroupID, models.ChannelTypeGroup, []string{claims.UID})
@@ -699,12 +756,12 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	targetUID := chi.URLParam(r, "uid")
-	g, err := s.store.GetGroup(r.Context(), gid)
+	_, err := s.store.GetGroup(r.Context(), gid)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
-	if g.OwnerUID != claims.UID && claims.UID != targetUID && !models.IsAdminRole(claims.Role) {
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && claims.UID != targetUID && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "permission denied")
 		return
 	}
@@ -859,7 +916,7 @@ func (s *Server) handleGetICEServers(w http.ResponseWriter, _ *http.Request) {
 	var parsed any
 	if err := json.Unmarshal([]byte(s.cfg.ICEServersJSON), &parsed); err != nil {
 		parsed = []map[string]any{
-			{"urls": []string{"stun:stun.l.google.com:19302"}},
+			{"urls": []string{"stun:stun.miwifi.com:3478", "stun:stun.qq.com:3478", "stun:stun.chat.bilibili.com:3478"}},
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ice_servers": parsed})

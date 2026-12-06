@@ -1,6 +1,6 @@
 [package]
 name = "fadianbao"
-version = "3.2.0"
+version = "3.3.0"
 description = "FaDianBao Desktop Client"
 authors = ["FaDianBao Team", "Alexander Zinchuk"]
 license = "GPL-3.0-or-later"
@@ -32,6 +32,7 @@ image      = "0.25.10"
 imageproc  = "0.27.0"
 ab_glyph   = "0.2.32"
 tauri-plugin-os = "2.4.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json"] }
 
 [target."cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))".dependencies]
 tauri-plugin-single-instance = { version = "2.5.2", features = ["deep-link"] }

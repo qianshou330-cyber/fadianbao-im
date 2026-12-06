@@ -31,6 +31,7 @@ jobs:
         working-directory: web-client
         env:
           VITE_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
+          VITE_DEFAULT_SERVER_URLS: ${{ secrets.FDB_DEFAULT_SERVER_URLS }}
         run: |
           npm install --no-audit --no-fund
           npm run build:production

@@ -18,11 +18,15 @@ import type {
 } from './types';
 
 import {
+  discoverHealthyEndpoint,
   getPlatformTag,
   getServerBaseUrl,
   getWebSocketUrl,
+  invokeTauriNativeHttp,
+  isTauriRuntime,
   setServerBaseUrl,
 } from './endpointRouter';
+import { clearAllLocalCache } from './localCache';
 import {
   clearIdMappings,
   goGroupIdToTgId,
@@ -60,14 +64,17 @@ class FdbClient {
   private ws?: WebSocket;
   private reconnectTimer?: number;
   private pingTimer?: number;
+  private pongTimeoutTimer?: number;
   private reconnectAttempts = 0;
   private closedManually = false;
+  private hasConnectedOnce = false;
 
   // v3.1: 16ms RAF batch coalescing queue & viewport presence subscription
   private pendingUpdates: ApiUpdate[] = [];
   private rafScheduled = false;
   private subscribedPresenceUids: string[] = [];
   private presenceSubTimer?: number;
+  public activeChatPeer?: { tgChatId: string; channelId: string; channelType: 1 | 2 };
 
   public token = '';
   public sessionId = '';
@@ -92,7 +99,11 @@ class FdbClient {
       },
       async () => {
         const res = await this.apiFetch<{ ice_servers?: RTCIceServer[] }>('/api/v1/calls/ice-servers');
-        return res?.ice_servers || [{ urls: 'stun:stun.l.google.com:19302' }];
+        return res?.ice_servers || [
+          { urls: 'stun:stun.miwifi.com:3478' },
+          { urls: 'stun:stun.qq.com:3478' },
+          { urls: 'stun:stun.chat.bilibili.com:3478' },
+        ];
       },
     );
   }
@@ -127,11 +138,13 @@ class FdbClient {
     this.token = '';
     this.sessionId = '';
     this.currentUser = undefined;
+    this.activeChatPeer = undefined;
     this.usersByUid.clear();
     this.groupsById.clear();
     this.messagesByChatTgId.clear();
     this.rawMessagesByGoId.clear();
     clearIdMappings();
+    void clearAllLocalCache();
     try {
       localStorage.removeItem(STORAGE_TOKEN_KEY);
       localStorage.removeItem(STORAGE_USER_KEY);
@@ -194,29 +207,92 @@ class FdbClient {
     }, 120);
   }
 
-  public async apiFetch<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-    const base = getServerBaseUrl();
-    const url = path.startsWith('http') ? path : `${base}${path}`;
-    const headers = new Headers(init.headers || {});
-    if (this.token && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${this.token}`);
+  private async executeRawRequest(
+    url: string,
+    init: RequestInit,
+    headers: Headers,
+    timeoutMs: number,
+  ): Promise<{ status: number; ok: boolean; text: string }> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, headers, signal: controller.signal });
+      const text = await res.text();
+      return { status: res.status, ok: res.ok, text };
+    } catch (fetchErr) {
+      // Desktop EXE self-healing: when WebView2 fetch fails (Windows proxy/PAC/PNA/CORS),
+      // seamlessly fall back to Rust reqwest direct native HTTP!
+      if (isTauriRuntime() && !(init.body instanceof FormData)) {
+        const hdrObj: Record<string, string> = {};
+        headers.forEach((v, k) => { hdrObj[k] = v; });
+        const bodyStr = typeof init.body === 'string' ? init.body : undefined;
+        const nativeRes = await invokeTauriNativeHttp({
+          url,
+          method: (init.method || 'GET').toUpperCase(),
+          headers: hdrObj,
+          body: bodyStr,
+          timeoutMs,
+          bypassProxy: true,
+        });
+        if (nativeRes) {
+          return {
+            status: nativeRes.status,
+            ok: nativeRes.status >= 200 && nativeRes.status < 300,
+            text: nativeRes.body || '',
+          };
+        }
+      }
+      throw fetchErr;
+    } finally {
+      window.clearTimeout(timer);
     }
-    if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
+  }
+
+  public async apiFetch<T = any>(path: string, init: RequestInit = {}, overrideBase?: string): Promise<T> {
+    const isFormData = init.body instanceof FormData;
+    const timeoutMs = isFormData ? 180000 : 10000;
+    const method = (init.method || 'GET').toUpperCase();
+    const canAutoFailover = !path.startsWith('http') && !isFormData && (
+      method === 'GET' || path.includes('/auth/login') || path.includes('/auth/register')
+    );
+
+    const buildHeaders = () => {
+      const headers = new Headers(init.headers || {});
+      if (this.token && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${this.token}`);
+      }
+      if (init.body && !isFormData && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      return headers;
+    };
+
+    const base = overrideBase || getServerBaseUrl();
+    const url = path.startsWith('http') ? path : `${base}${path}`;
+
+    let rawResp: { status: number; ok: boolean; text: string };
+    try {
+      rawResp = await this.executeRawRequest(url, init, buildHeaders(), timeoutMs);
+    } catch (firstErr) {
+      if (!canAutoFailover) {
+        throw firstErr;
+      }
+      // Auto-race all compiled endpoints + beacons to self-heal stale/unreachable routes!
+      const best = await discoverHealthyEndpoint().catch(() => undefined);
+      const retryBase = best?.ok ? best.url : base;
+      rawResp = await this.executeRawRequest(`${retryBase}${path}`, init, buildHeaders(), timeoutMs);
     }
 
-    const res = await fetch(url, { ...init, headers });
-    const text = await res.text();
     let data: any = {};
-    if (text) {
+    if (rawResp.text) {
       try {
-        data = JSON.parse(text);
+        data = JSON.parse(rawResp.text);
       } catch {
-        data = { raw: text };
+        data = { raw: rawResp.text };
       }
     }
 
-    if (res.status === 401 && this.token && !path.includes('/auth/login') && !path.includes('/auth/register')) {
+    if (rawResp.status === 401 && this.token && !path.includes('/auth/login') && !path.includes('/auth/register')) {
       this.disconnectWS();
       this.clearAuthStorage();
       this.emit({
@@ -226,8 +302,8 @@ class FdbClient {
       throw new Error(data.error || '登录已过期，请重新登录');
     }
 
-    if (!res.ok) {
-      throw new Error(data.error || data.message || `请求失败 (${res.status})`);
+    if (!rawResp.ok) {
+      throw new Error(data.error || data.message || `请求失败 (${rawResp.status})`);
     }
 
     return data as T;
@@ -298,9 +374,7 @@ class FdbClient {
   }
 
   public async login(creds: AuthCredentials): Promise<GoUser> {
-    if (creds.serverUrl) {
-      setServerBaseUrl(creds.serverUrl);
-    }
+    // Never poison localStorage with an unreachable serverUrl before login succeeds!
     const res = await this.apiFetch<{
       token: string;
       session_id?: string;
@@ -314,12 +388,13 @@ class FdbClient {
         password: creds.password,
         device_flag: 1,
         platform: getPlatformTag(),
-        device_name: typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window)
-          ? '发电报桌面端'
-          : '发电报网页端',
+        device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
       }),
-    });
+    }, creds.serverUrl);
 
+    if (creds.serverUrl) {
+      setServerBaseUrl(creds.serverUrl);
+    }
     fdbFeatureFlags.setCurrentRole(res.user.role);
     if (res.settings) {
       if (res.settings.anti_recall_policy) {
@@ -333,9 +408,6 @@ class FdbClient {
   }
 
   public async register(creds: AuthCredentials): Promise<GoUser> {
-    if (creds.serverUrl) {
-      setServerBaseUrl(creds.serverUrl);
-    }
     const res = await this.apiFetch<{
       token: string;
       session_id?: string;
@@ -350,8 +422,11 @@ class FdbClient {
         invite_code: (creds.inviteCode || '').trim(),
         device_flag: 1,
       }),
-    });
+    }, creds.serverUrl);
 
+    if (creds.serverUrl) {
+      setServerBaseUrl(creds.serverUrl);
+    }
     fdbFeatureFlags.setCurrentRole(res.user.role);
     if (res.settings) {
       if (res.settings.anti_recall_policy) {
@@ -394,6 +469,39 @@ class FdbClient {
     this.connectWS();
   }
 
+  private async syncActiveChatGap() {
+    const active = this.activeChatPeer;
+    if (!active || !this.currentUser) return;
+    try {
+      const existing = this.messagesByChatTgId.get(active.tgChatId);
+      let latestDate = 0;
+      if (existing) {
+        existing.forEach((m) => {
+          if (m.date > latestDate) latestDate = m.date;
+        });
+      }
+      const afterParam = latestDate > 0 ? `&after_ts=${latestDate - 2}` : '';
+      const res = await this.apiFetch<{ messages?: GoAuditMessage[] }>(
+        `/api/v1/messages/history?channel_id=${encodeURIComponent(active.channelId)}&channel_type=${active.channelType}&limit=30${afterParam}`,
+      );
+      const groupId = active.channelType === 2 ? active.channelId : undefined;
+      for (const m of res?.messages || []) {
+        const apiMsg = mapGoAuditMessageToApiMessage(m, active.tgChatId, this.currentUser.uid, groupId);
+        if (!existing?.has(apiMsg.id)) {
+          this.rememberMessage(active.tgChatId, apiMsg, m);
+          this.enqueueEmit({
+            '@type': 'newMessage',
+            chatId: active.tgChatId,
+            id: apiMsg.id,
+            message: apiMsg,
+          });
+        }
+      }
+    } catch {
+      // ignore catch-up errors
+    }
+  }
+
   public connectWS() {
     this.disconnectWS();
     if (!this.token) return;
@@ -405,6 +513,8 @@ class FdbClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        const isReconnect = this.hasConnectedOnce;
+        this.hasConnectedOnce = true;
         this.reconnectAttempts = 0;
         this.emit({
           '@type': 'updateConnectionState',
@@ -416,15 +526,36 @@ class FdbClient {
             uids: this.subscribedPresenceUids,
           });
         }
+        if (isReconnect) {
+          void this.syncActiveChatGap();
+        }
+        // China ISP/4G/5G NAT-safe heartbeat: 15s ping + 6s dead-link detection
         if (this.pingTimer) window.clearInterval(this.pingTimer);
         this.pingTimer = window.setInterval(() => {
           if (this.ws?.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: 'ping' }));
+            try {
+              this.ws.send(JSON.stringify({ type: 'ping' }));
+              if (this.pongTimeoutTimer) window.clearTimeout(this.pongTimeoutTimer);
+              this.pongTimeoutTimer = window.setTimeout(() => {
+                // Socket went silent across NAT — force clean reconnect immediately!
+                try {
+                  this.ws?.close(4000, 'ping_timeout');
+                } catch {
+                  // ignore
+                }
+              }, 6000);
+            } catch {
+              // ignore
+            }
           }
-        }, 25000);
+        }, 15000);
       };
 
       ws.onmessage = (ev) => {
+        if (this.pongTimeoutTimer) {
+          window.clearTimeout(this.pongTimeoutTimer);
+          this.pongTimeoutTimer = undefined;
+        }
         try {
           const evt = JSON.parse(String(ev.data)) as GoWSEvent;
           this.handleWSEvent(evt);
@@ -438,18 +569,24 @@ class FdbClient {
           window.clearInterval(this.pingTimer);
           this.pingTimer = undefined;
         }
+        if (this.pongTimeoutTimer) {
+          window.clearTimeout(this.pongTimeoutTimer);
+          this.pongTimeoutTimer = undefined;
+        }
         if (this.closedManually || !this.token) return;
         this.emit({
           '@type': 'updateConnectionState',
           connectionState: 'connectionStateConnecting',
         });
-        const delay = Math.min(15000, 1200 * (2 ** Math.min(this.reconnectAttempts, 4)));
+        // Fast jittered backoff: 500ms -> 1s -> 2s -> 4s
+        const baseDelay = Math.min(4000, 500 * (2 ** Math.min(this.reconnectAttempts, 3)));
+        const jitter = Math.round(Math.random() * 300);
         this.reconnectAttempts += 1;
-        this.reconnectTimer = window.setTimeout(() => this.connectWS(), delay);
+        this.reconnectTimer = window.setTimeout(() => this.connectWS(), baseDelay + jitter);
       };
 
       ws.onerror = () => {
-        // onclose will trigger reconnect
+        // onclose will trigger fast reconnect
       };
     } catch {
       // ignore
@@ -465,6 +602,10 @@ class FdbClient {
     if (this.pingTimer) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = undefined;
+    }
+    if (this.pongTimeoutTimer) {
+      window.clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = undefined;
     }
     if (this.presenceSubTimer) {
       window.clearTimeout(this.presenceSubTimer);

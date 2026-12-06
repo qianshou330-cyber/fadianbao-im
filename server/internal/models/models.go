@@ -56,6 +56,7 @@ type User struct {
 	Status         string     `json:"status"` // active | disabled
 	DisabledReason string     `json:"disabled_reason,omitempty"`
 	OnlinePrivacy  string     `json:"online_privacy"` // everyone | contacts | nobody
+	AccountTTLDays int        `json:"account_ttl_days,omitempty"`
 	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 }
@@ -116,6 +117,13 @@ type FeatureFlags struct {
 	AllowUserRegister    bool `json:"allow_user_register"`
 	GlobalProtectContent bool `json:"global_protect_content"`
 	AllowMultiAccount    bool `json:"allow_multi_account"`
+
+	// v3.3.0: Official Parity & Governance (5)
+	AllowGIFSearch         bool `json:"allow_gif_search"`
+	AllowMessageTranslate  bool `json:"allow_message_translate"`
+	AllowUserReports       bool `json:"allow_user_reports"`
+	AllowGroupJoinRequests bool `json:"allow_group_join_requests"`
+	AllowMultiInvites      bool `json:"allow_multi_invites"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
@@ -146,6 +154,11 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowUserRegister:      true,
 		GlobalProtectContent:   false,
 		AllowMultiAccount:      true,
+		AllowGIFSearch:         true,
+		AllowMessageTranslate:  true,
+		AllowUserReports:       true,
+		AllowGroupJoinRequests: true,
+		AllowMultiInvites:      true,
 	}
 }
 
@@ -203,6 +216,16 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 		return f.GlobalProtectContent
 	case "allow_multi_account":
 		return f.AllowMultiAccount
+	case "allow_gif_search":
+		return f.AllowGIFSearch
+	case "allow_message_translate":
+		return f.AllowMessageTranslate
+	case "allow_user_reports":
+		return f.AllowUserReports
+	case "allow_group_join_requests":
+		return f.AllowGroupJoinRequests
+	case "allow_multi_invites":
+		return f.AllowMultiInvites
 	default:
 		return true
 	}
@@ -214,50 +237,59 @@ type SystemSettings struct {
 	BroadcastPolicy  string       `json:"broadcast_policy"`
 	AdminBypassFlags bool         `json:"admin_bypass_flags"`
 	Features         FeatureFlags `json:"features"`
+	TranslateAPIURL  string       `json:"translate_api_url,omitempty"`
+	TranslateAPIKey  string       `json:"translate_api_key,omitempty"`
+	TranslateModel   string       `json:"translate_model,omitempty"`
 }
 
 type Contact struct {
 	UID        string     `json:"uid"`
 	Username   string     `json:"username"`
+	Phone      string     `json:"phone,omitempty"`
 	Nickname   string     `json:"nickname"`
 	AvatarURL  string     `json:"avatar_url"`
 	Bio        string     `json:"bio"`
 	Role       string     `json:"role"`
 	Remark     string     `json:"remark"`
+	Note       string     `json:"note,omitempty"`
 	Online     bool       `json:"online"`
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 }
 
 type Group struct {
-	GroupID        string            `json:"group_id"`
-	Name           string            `json:"name"`
-	Kind           string            `json:"kind"` // group | channel | forum
-	Description    string            `json:"description"`
-	AvatarURL      string            `json:"avatar_url"`
-	OwnerUID       string            `json:"owner_uid"`
-	Announcement   string            `json:"announcement"`
-	InviteSlug     string            `json:"invite_slug"`
-	SlowModeSec    int               `json:"slow_mode_sec"`
-	IsMutedAll     bool              `json:"is_muted_all"`
-	ProtectContent bool              `json:"protect_content"`
-	MemberCount    int               `json:"member_count"`
-	MemberUIDs     []string          `json:"member_uids,omitempty"`
-	MemberTitles   map[string]string `json:"member_titles,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
+	GroupID             string            `json:"group_id"`
+	Name                string            `json:"name"`
+	Kind                string            `json:"kind"` // group | channel | forum
+	Description         string            `json:"description"`
+	AvatarURL           string            `json:"avatar_url"`
+	OwnerUID            string            `json:"owner_uid"`
+	Announcement        string            `json:"announcement"`
+	InviteSlug          string            `json:"invite_slug"`
+	SlowModeSec         int               `json:"slow_mode_sec"`
+	IsMutedAll          bool              `json:"is_muted_all"`
+	ProtectContent      bool              `json:"protect_content"`
+	ParticipantsHidden  bool              `json:"participants_hidden"`
+	SignaturesEnabled   bool              `json:"signatures_enabled"`
+	JoinRequestRequired bool              `json:"join_request_required"`
+	MemberCount         int               `json:"member_count"`
+	MemberUIDs          []string          `json:"member_uids,omitempty"`
+	MemberTitles        map[string]string `json:"member_titles,omitempty"`
+	CreatedAt           time.Time         `json:"created_at"`
 }
 
 type GroupMemberInfo struct {
-	UID         string     `json:"uid"`
-	Username    string     `json:"username"`
-	Nickname    string     `json:"nickname"`
-	AvatarURL   string     `json:"avatar_url"`
-	Bio         string     `json:"bio"`
-	Role        string     `json:"role"` // owner | admin | member
-	CustomTitle string     `json:"custom_title,omitempty"`
-	IsMuted     bool       `json:"is_muted"`
-	Online      bool       `json:"online"`
-	LastSeenAt  *time.Time `json:"last_seen_at,omitempty"`
-	JoinedAt    time.Time  `json:"joined_at"`
+	UID         string          `json:"uid"`
+	Username    string          `json:"username"`
+	Nickname    string          `json:"nickname"`
+	AvatarURL   string          `json:"avatar_url"`
+	Bio         string          `json:"bio"`
+	Role        string          `json:"role"` // owner | admin | member
+	AdminRights map[string]bool `json:"admin_rights,omitempty"`
+	CustomTitle string          `json:"custom_title,omitempty"`
+	IsMuted     bool            `json:"is_muted"`
+	Online      bool            `json:"online"`
+	LastSeenAt  *time.Time      `json:"last_seen_at,omitempty"`
+	JoinedAt    time.Time       `json:"joined_at"`
 }
 
 type UserDraft struct {
@@ -496,6 +528,8 @@ type ChannelPref struct {
 	MarkedUnread     bool       `json:"marked_unread"`
 	AutoDeleteTTLSec int        `json:"auto_delete_ttl_sec"`
 	ProtectContent   bool       `json:"protect_content"`
+	ThemeEmoticon    string     `json:"theme_emoticon,omitempty"`
+	HistoryTTLSec    int        `json:"history_ttl_sec,omitempty"`
 }
 
 type StickerItem struct {
@@ -553,6 +587,103 @@ type DashboardStats struct {
 	RecalledRetained int           `json:"recalled_retained"`
 	TotalMediaBytes  int64         `json:"total_media_bytes"`
 	StickerPacks     int           `json:"sticker_packs"`
+	PendingReports   int           `json:"pending_reports"`
 	EngineMode       string        `json:"engine_mode"` // builtin_ws | wukongim_cluster
 	DailyTrend       []DailyMetric `json:"daily_trend"`
+}
+
+// --- v3.3.0 Official Parity & Moderation Models ---
+
+type GroupJoinRequest struct {
+	ID         int64      `json:"id"`
+	GroupID    string     `json:"group_id"`
+	UserUID    string     `json:"user_uid"`
+	Username   string     `json:"username,omitempty"`
+	Nickname   string     `json:"nickname,omitempty"`
+	AvatarURL  string     `json:"avatar_url,omitempty"`
+	InviteSlug string     `json:"invite_slug,omitempty"`
+	Bio        string     `json:"bio,omitempty"`
+	Status     string     `json:"status"` // pending | approved | rejected
+	ReviewedBy string     `json:"reviewed_by,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ReviewedAt *time.Time `json:"reviewed_at,omitempty"`
+}
+
+type GroupInvite struct {
+	Slug          string     `json:"slug"`
+	GroupID       string     `json:"group_id"`
+	CreatorUID    string     `json:"creator_uid"`
+	Title         string     `json:"title,omitempty"`
+	UsageLimit    int        `json:"usage_limit"`
+	UsageCount    int        `json:"usage_count"`
+	RequestNeeded bool       `json:"request_needed"`
+	IsRevoked     bool       `json:"is_revoked"`
+	IsPermanent   bool       `json:"is_permanent"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+type GroupInviteUse struct {
+	Slug      string    `json:"slug"`
+	GroupID   string    `json:"group_id"`
+	UserUID   string    `json:"user_uid"`
+	Username  string    `json:"username,omitempty"`
+	Nickname  string    `json:"nickname,omitempty"`
+	AvatarURL string    `json:"avatar_url,omitempty"`
+	JoinedAt  time.Time `json:"joined_at"`
+}
+
+type SavedGIF struct {
+	UserUID   string    `json:"user_uid,omitempty"`
+	GifID     string    `json:"gif_id"`
+	Title     string    `json:"title"`
+	Tags      string    `json:"tags,omitempty"`
+	URL       string    `json:"url"`
+	ThumbURL  string    `json:"thumb_url,omitempty"`
+	MimeType  string    `json:"mime_type"`
+	Width     int       `json:"width"`
+	Height    int       `json:"height"`
+	SizeBytes int64     `json:"size_bytes"`
+	SavedAt   time.Time `json:"saved_at"`
+}
+
+type UserSticker struct {
+	UserUID   string    `json:"user_uid,omitempty"`
+	StickerID string    `json:"sticker_id"`
+	Kind      string    `json:"kind"` // recent | fave
+	SetID     string    `json:"set_id,omitempty"`
+	Emoji     string    `json:"emoji,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type UserProfilePhoto struct {
+	PhotoID   string    `json:"photo_id"`
+	UserUID   string    `json:"user_uid"`
+	URL       string    `json:"url"`
+	IsPrimary bool      `json:"is_primary"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type ModerationReport struct {
+	ReportID       string     `json:"report_id"`
+	ReporterUID    string     `json:"reporter_uid"`
+	ReporterName   string     `json:"reporter_name,omitempty"`
+	TargetUID      string     `json:"target_uid,omitempty"`
+	TargetName     string     `json:"target_name,omitempty"`
+	ChannelID      string     `json:"channel_id,omitempty"`
+	ChannelType    uint8      `json:"channel_type"`
+	MessageID      string     `json:"message_id,omitempty"`
+	Reason         string     `json:"reason"`
+	Comment        string     `json:"comment,omitempty"`
+	MessageSnippet string     `json:"message_snippet,omitempty"`
+	Status         string     `json:"status"` // pending | resolved | dismissed
+	Resolution     string     `json:"resolution,omitempty"`
+	ResolvedBy     string     `json:"resolved_by,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ReviewedAt     *time.Time `json:"resolved_at,omitempty"`
+}
+
+type TopPeer struct {
+	User  Contact `json:"user"`
+	Score int     `json:"score"`
 }

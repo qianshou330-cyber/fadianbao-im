@@ -198,7 +198,8 @@ pub fn run() {
     set_window_title,
     open_new_window_cmd,
     save_current_url,
-    set_menu_translations
+    set_menu_translations,
+    native_http_request
   ]);
 
   app
@@ -310,6 +311,68 @@ async fn open_new_window_cmd(app: tauri::AppHandle, url: String) -> bool {
   open_new_window(app, url).is_ok()
 }
 
+#[derive(serde::Deserialize)]
+struct NativeHttpRequest {
+  url: String,
+  method: String,
+  headers: Option<HashMap<String, String>>,
+  body: Option<String>,
+  timeout_ms: Option<u64>,
+  bypass_proxy: Option<bool>,
+}
+
+#[derive(serde::Serialize)]
+struct NativeHttpResponse {
+  status: u16,
+  body: String,
+  content_type: String,
+}
+
+async fn send_native_http(req: &NativeHttpRequest, no_proxy: bool) -> Result<NativeHttpResponse, String> {
+  let timeout = std::time::Duration::from_millis(req.timeout_ms.unwrap_or(10_000).clamp(1_000, 180_000));
+  let mut builder = reqwest::Client::builder()
+    .timeout(timeout)
+    .connect_timeout(std::time::Duration::from_millis(6_000));
+  if no_proxy {
+    builder = builder.no_proxy();
+  }
+  let client = builder.build().map_err(|e| e.to_string())?;
+  let method = reqwest::Method::from_bytes(req.method.as_bytes()).unwrap_or(reqwest::Method::GET);
+  let mut rb = client.request(method, &req.url);
+  if let Some(hdrs) = &req.headers {
+    for (k, v) in hdrs {
+      rb = rb.header(k, v);
+    }
+  }
+  if let Some(body) = &req.body {
+    rb = rb.body(body.clone());
+  }
+  let resp = rb.send().await.map_err(|e| e.to_string())?;
+  let status = resp.status().as_u16();
+  let content_type = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .to_string();
+  let body = resp.text().await.map_err(|e| e.to_string())?;
+  Ok(NativeHttpResponse { status, body, content_type })
+}
+
+#[tauri::command]
+async fn native_http_request(req: NativeHttpRequest) -> Result<NativeHttpResponse, String> {
+  let prefer_direct = req.bypass_proxy.unwrap_or(true);
+  match send_native_http(&req, prefer_direct).await {
+    Ok(res) => Ok(res),
+    Err(first_err) => {
+      // Automatically retry toggling system proxy mode so EXE works both behind corporate proxies AND broken Clash/PAC rules!
+      send_native_http(&req, !prefer_direct).await.map_err(|second_err| {
+        format!("direct/proxy failed: {} | {}", first_err, second_err)
+      })
+    }
+  }
+}
+
 #[tauri::command]
 fn save_current_url(window: tauri::WebviewWindow) {
   if let Ok(current_url) = window.url() {
@@ -344,7 +407,7 @@ pub(crate) fn open_new_window(
     window_label.clone(),
     webview_url,
   )
-  .additional_browser_args("--autoplay-policy=no-user-gesture-required")
+  .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults")
   .fullscreen(false)
   .resizable(true)
   .title(DEFAULT_WINDOW_TITLE)

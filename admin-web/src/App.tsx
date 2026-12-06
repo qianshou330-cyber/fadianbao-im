@@ -4,6 +4,7 @@ import {
   Users,
   MessagesSquare,
   ShieldAlert,
+  Flag,
   Sliders,
   ToggleRight,
   Smile,
@@ -24,6 +25,7 @@ import FeatureFlagsPage from './pages/FeatureFlagsPage';
 import UsersPage from './pages/UsersPage';
 import GroupsPage from './pages/GroupsPage';
 import AuditPage from './pages/AuditPage';
+import ReportsPage from './pages/ReportsPage';
 import {
   PoliciesPage,
   ReleasesPage,
@@ -37,6 +39,7 @@ type TabKey =
   | 'users'
   | 'groups'
   | 'audit'
+  | 'reports'
   | 'policies'
   | 'stickers'
   | 'releases'
@@ -48,6 +51,7 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'users', label: '用户账号管理', icon: <Users className="w-4 h-4" /> },
   { key: 'groups', label: '群组与频道', icon: <MessagesSquare className="w-4 h-4" /> },
   { key: 'audit', label: '消息与防撤回审计', icon: <ShieldAlert className="w-4 h-4" /> },
+  { key: 'reports', label: '举报审核中心', icon: <Flag className="w-4 h-4" /> },
   { key: 'policies', label: '安全策略与邀请码', icon: <Sliders className="w-4 h-4" /> },
   { key: 'stickers', label: '公共贴纸包', icon: <Smile className="w-4 h-4" /> },
   { key: 'releases', label: '客户端版本发布', icon: <Rocket className="w-4 h-4" /> },
@@ -94,7 +98,7 @@ export default function App() {
           />
           <div>
             <div className="font-bold text-white text-sm leading-tight">发电报管理后台</div>
-            <div className="text-[11px] text-sky-400 font-medium">Enterprise Console v3.1</div>
+            <div className="text-[11px] text-sky-400 font-medium">Enterprise Console v3.3</div>
           </div>
         </div>
 
@@ -176,6 +180,7 @@ export default function App() {
           )}
           {tab === 'groups' && <GroupsPage client={client} />}
           {tab === 'audit' && <AuditPage client={client} />}
+          {tab === 'reports' && <ReportsPage client={client} />}
           {tab === 'policies' && <PoliciesPage client={client} />}
           {tab === 'stickers' && <StickersPage client={client} />}
           {tab === 'releases' && <ReleasesPage client={client} />}

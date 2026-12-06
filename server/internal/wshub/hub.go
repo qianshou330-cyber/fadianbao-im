@@ -331,6 +331,7 @@ func (h *Hub) SendMessage(ctx context.Context, fromUID, channelID string, channe
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, platform string, groupIDs []string, onClientEvent func(uid, sessionID string, raw []byte)) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Auth validated via signed JWT bearer/query token
+		CompressionMode:    websocket.CompressionNoContextTakeover,
 	})
 	if err != nil {
 		return

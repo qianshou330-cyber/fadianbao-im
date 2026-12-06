@@ -19,11 +19,13 @@ export interface GoUser {
 export interface GoContact {
   uid: string;
   username: string;
+  phone?: string;
   nickname: string;
   avatar_url?: string;
   bio?: string;
   role?: string;
   remark?: string;
+  note?: string;
   online?: boolean;
   last_seen_at?: string;
 }
@@ -40,6 +42,9 @@ export interface GoGroup {
   slow_mode_sec?: number;
   is_muted_all?: boolean;
   protect_content?: boolean;
+  participants_hidden?: boolean;
+  signatures_enabled?: boolean;
+  join_request_required?: boolean;
   member_count?: number;
   member_uids?: string[];
   member_titles?: Record<string, string>;
@@ -52,7 +57,9 @@ export interface GoGroupMemberInfo {
   nickname: string;
   avatar_url?: string;
   role: string;
+  admin_rights?: Record<string, boolean>;
   title?: string;
+  custom_title?: string;
   is_muted?: boolean;
   online?: boolean;
   joined_at?: string;

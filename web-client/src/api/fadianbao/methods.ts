@@ -29,6 +29,11 @@ import { fdbClient } from './client';
 import { getServerBaseUrl, resolveMediaUrl } from './endpointRouter';
 import { fdbFeatureFlags } from './featureFlags';
 import {
+  cacheChatMessages,
+  cacheDialogsSnapshot,
+  readCachedChatMessages,
+} from './localCache';
+import {
   goGroupIdToTgId,
   goMsgIdToTgNum,
   goTopicIdToTgId,
@@ -393,7 +398,15 @@ export async function dispatchFdbMethod(
       return { wallpapers: uploadedWallpapers };
     }
     case 'fetchChatThemes': {
-      return { chatThemes: [] };
+      return {
+        chatThemes: [
+          { emoticon: '🌊', lightSettings: { accentColor: 0x2AABEE }, darkSettings: { accentColor: 0x38BDF8 } },
+          { emoticon: '🌲', lightSettings: { accentColor: 0x16A34A }, darkSettings: { accentColor: 0x4ADE80 } },
+          { emoticon: '🌅', lightSettings: { accentColor: 0xEA580C }, darkSettings: { accentColor: 0xFB923C } },
+          { emoticon: '🌌', lightSettings: { accentColor: 0x7C3AED }, darkSettings: { accentColor: 0xA78BFA } },
+          { emoticon: '🌸', lightSettings: { accentColor: 0xDB2777 }, darkSettings: { accentColor: 0xF472B6 } },
+        ],
+      };
     }
     case 'fetchContentSettings': {
       return { isSensitiveEnabled: false, canChangeSensitive: false };
@@ -569,6 +582,9 @@ export async function dispatchFdbMethod(
       // Subscribe viewport contacts to live presence (eliminating 50K BroadcastAll storms!)
       if (visiblePresenceUids.length > 0 && fdbFeatureFlags.isAllowed('allow_online_presence')) {
         fdbClient.subscribePresence(visiblePresenceUids);
+      }
+      if (!isNextPage && !archived && chats.length > 0) {
+        void cacheDialogsSnapshot(me.uid, chats);
       }
 
       const lastMsg = messages[messages.length - 1];
@@ -1214,7 +1230,7 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    // --- Messages, Keyset History, Media Upload, Drag & Drop Photos/Albums/Files, Anti-Recall ---
+    // --- Messages, Single-RTT Bootstrap, IndexedDB Instant Open, Media Upload & Anti-Recall ---
     case 'fetchMessages': {
       const chat: ApiChat = p?.chat;
       if (!chat?.id) return undefined;
@@ -1222,6 +1238,14 @@ export async function dispatchFdbMethod(
       if (!peer) {
         return { messages: [], users: [], chats: [], count: 0, topics: [] };
       }
+
+      const meUid = fdbClient.currentUser?.uid || '';
+      const activeThreadId = p?.threadId ?? MAIN_THREAD_ID;
+      fdbClient.activeChatPeer = {
+        tgChatId: chat.id,
+        channelId: peer.channelId,
+        channelType: peer.channelType as 1 | 2,
+      };
 
       const limit = Math.min(Number(p?.limit || 40), 200);
       let cursorQuery = '';
@@ -1236,9 +1260,38 @@ export async function dispatchFdbMethod(
         }
       }
 
-      const res = await fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string }>(
-        `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}${cursorQuery}`,
-      ).catch(() => ({ messages: [] }));
+      const isInitialLoad = !p?.offsetId && (!p?.threadId || p.threadId === MAIN_THREAD_ID);
+
+      // Instant-open <10ms SWR hydration from IndexedDB before cross-border network round-trip completes!
+      if (isInitialLoad && meUid && !fdbClient.messagesByChatTgId.has(chat.id)) {
+        const cachedMsgs = await readCachedChatMessages(meUid, chat.id);
+        if (cachedMsgs.length > 0) {
+          fdbClient.emit({
+            '@type': 'updateThreadInfo',
+            threadInfo: {
+              isCommentsInfo: false,
+              chatId: chat.id,
+              threadId: MAIN_THREAD_ID,
+              lastMessageId: cachedMsgs[cachedMsgs.length - 1]?.id,
+            },
+          });
+        }
+      }
+
+      // Single-RTT /api/v1/channels/bootstrap for initial chat open (messages + pins + scheduled in 1 RTT!)
+      const endpoint = isInitialLoad
+        ? `/api/v1/channels/bootstrap?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}`
+        : `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}${cursorQuery}`;
+
+      let networkFailed = false;
+      const res = await fdbClient.apiFetch<{
+        messages?: GoAuditMessage[];
+        pins?: GoPinnedMessage[];
+        anti_recall_policy?: string;
+      }>(endpoint).catch(() => {
+        networkFailed = true;
+        return { messages: [] as GoAuditMessage[] };
+      });
 
       if (res?.anti_recall_policy) {
         fdbClient.antiRecallPolicy = res.anti_recall_policy;
@@ -1250,12 +1303,19 @@ export async function dispatchFdbMethod(
         ? tgTopicIdToGoId(groupId, Number(p.threadId))
         : undefined;
 
-      const mapped: ApiMessage[] = [];
+      let mapped: ApiMessage[] = [];
       for (const m of rawMsgs) {
         if (filterTopicId && m.topic_id && m.topic_id !== filterTopicId) continue;
-        const apiMsg = mapGoAuditMessageToApiMessage(m, chat.id, fdbClient.currentUser?.uid, groupId);
+        const apiMsg = mapGoAuditMessageToApiMessage(m, chat.id, meUid, groupId);
         fdbClient.rememberMessage(chat.id, apiMsg, m);
         mapped.push(apiMsg);
+      }
+
+      // If cross-border network failed on initial load, fall back cleanly to IndexedDB cached messages instead of spinning!
+      if (networkFailed && isInitialLoad && meUid && mapped.length === 0) {
+        mapped = await readCachedChatMessages(meUid, chat.id);
+      } else if (isInitialLoad && meUid && mapped.length > 0) {
+        void cacheChatMessages(meUid, chat.id, mapped);
       }
 
       let filtered = mapped;
@@ -1263,17 +1323,16 @@ export async function dispatchFdbMethod(
         filtered = mapped.filter((m) => m.id < Number(p.offsetId));
       }
 
-      if (!p?.threadId || p.threadId === MAIN_THREAD_ID) {
-        fdbClient.emit({
-          '@type': 'updateThreadInfo',
-          threadInfo: {
-            isCommentsInfo: false,
-            chatId: chat.id,
-            threadId: MAIN_THREAD_ID,
-            lastMessageId: filtered[filtered.length - 1]?.id,
-          },
-        });
-      }
+      // Always ensure threadInfo exists for BOTH main threads AND forum topics so MessageList never gets stuck loading!
+      fdbClient.emit({
+        '@type': 'updateThreadInfo',
+        threadInfo: {
+          isCommentsInfo: false,
+          chatId: chat.id,
+          threadId: activeThreadId,
+          lastMessageId: filtered[filtered.length - 1]?.id,
+        },
+      });
 
       return {
         messages: filtered,
@@ -2144,13 +2203,35 @@ export async function dispatchFdbMethod(
       };
     }
     case 'fetchRecentStickers': {
+      const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
+      const res = await fdbClient.apiFetch<{ stickers?: { sticker_id: string }[] }>('/api/v1/stickers/user?kind=recent').catch(() => ({ stickers: [] }));
+      const ids = (res?.stickers || []).map((x) => x.sticker_id);
+      const matched = ids.length > 0
+        ? ids.map((id) => all.find((st) => st.id === id)).filter(Boolean)
+        : all.slice(0, 8);
       return {
-        hash: 'fdb_recent',
-        stickers: BUILTIN_STICKER_SETS[0].stickers?.slice(0, 8) || [],
+        hash: `fdb_recent_${matched.length}`,
+        stickers: matched,
       };
+    }
+    case 'clearRecentStickers': {
+      await fdbClient.apiFetch('/api/v1/stickers/user/recent', { method: 'DELETE' }).catch(() => undefined);
+      return true;
+    }
+    case 'removeRecentSticker': {
+      const stickerId = String(p?.sticker?.id || '');
+      if (stickerId) {
+        await fdbClient.apiFetch(`/api/v1/stickers/user/recent/${encodeURIComponent(stickerId)}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+      return true;
     }
     case 'fetchFavoriteStickers': {
       const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
+      const res = await fdbClient.apiFetch<{ stickers?: { sticker_id: string }[] }>('/api/v1/stickers/user?kind=fave').catch(() => ({ stickers: [] }));
+      if ((res?.stickers || []).length > 0) {
+        faveStickerIds.clear();
+        res.stickers!.forEach((x) => faveStickerIds.add(x.sticker_id));
+      }
       return {
         hash: `fdb_fav_${faveStickerIds.size}`,
         stickers: all.filter((st) => faveStickerIds.has(st.id)),
@@ -2159,18 +2240,37 @@ export async function dispatchFdbMethod(
     case 'faveSticker': {
       const stickerId = String(p?.sticker?.id || '');
       if (stickerId) {
-        if (p?.isUnfave) faveStickerIds.delete(stickerId);
-        else faveStickerIds.add(stickerId);
+        if (p?.isUnfave) {
+          faveStickerIds.delete(stickerId);
+          await fdbClient.apiFetch(`/api/v1/stickers/user/fave/${encodeURIComponent(stickerId)}`, { method: 'DELETE' }).catch(() => undefined);
+        } else {
+          faveStickerIds.add(stickerId);
+          await fdbClient.apiFetch('/api/v1/stickers/user', {
+            method: 'POST',
+            body: JSON.stringify({ sticker_id: stickerId, kind: 'fave', emoji: p?.sticker?.emoji || '' }),
+          }).catch(() => undefined);
+        }
       }
       return true;
     }
-    case 'searchStickers': {
+    case 'searchStickers':
+    case 'searchStickersGlobal': {
       const q = String(p?.query || '').trim().toLowerCase();
       const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
       const matched = q
         ? all.filter((st) => (st.emoji || '').includes(q) || st.id.includes(q))
         : all;
-      return { hash: 'fdb_search', stickers: matched };
+      const remoteRes = q
+        ? await fdbClient.apiFetch<{ packs?: any[] }>(`/api/v1/stickers/search?q=${encodeURIComponent(q)}`).catch(() => ({ packs: [] }))
+        : { packs: [] };
+      const remoteSets = (remoteRes?.packs || []).map((pk: any) => ({
+        id: pk.pack_id,
+        shortName: pk.pack_id,
+        title: pk.title || '自定义贴纸包',
+        count: (pk.items || []).length,
+        stickers: [],
+      }));
+      return { hash: `fdb_search_${matched.length}`, stickers: matched, sets: remoteSets };
     }
     case 'fetchFeaturedStickers': {
       return {
@@ -2408,6 +2508,13 @@ export async function dispatchFdbMethod(
       const file: File | Blob | undefined = p?.photo?.file || p?.photo;
       if (file instanceof Blob) {
         const uploaded = await fdbClient.uploadFile(file, 'avatar.jpg', 'avatar');
+        const uid = fdbClient.currentUser?.uid;
+        if (uid) {
+          await fdbClient.apiFetch(`/api/v1/users/${encodeURIComponent(uid)}/photos`, {
+            method: 'POST',
+            body: JSON.stringify({ url: uploaded.url, is_primary: true }),
+          }).catch(() => undefined);
+        }
         const res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/account/profile', {
           method: 'PATCH',
           body: JSON.stringify({ avatar_url: uploaded.url }),
@@ -2425,6 +2532,70 @@ export async function dispatchFdbMethod(
         }
       }
       return { photo: undefined };
+    }
+
+    case 'fetchProfilePhotos': {
+      const peerId = p?.peer?.id || p?.user?.id || (fdbClient.currentUser ? goUserIdToTgId(fdbClient.currentUser.uid) : '');
+      const uid = peerId ? tgIdToGoUserId(peerId) : fdbClient.currentUser?.uid;
+      if (!uid) return { photos: [], count: 0 };
+      const res = await fdbClient.apiFetch<{ photos?: any[] }>(`/api/v1/users/${encodeURIComponent(uid)}/photos`).catch(() => ({ photos: [] }));
+      const photos = (res?.photos || []).map((ph: any) => {
+        const resolved = resolveMediaUrl(ph.url || '');
+        const pid = String(ph.photo_id || `av_${uid}`);
+        if (resolved) {
+          registerMediaUrl(`photo${pid}`, resolved, 'image/jpeg');
+          registerMediaUrl(`photo${pid}?size=x`, resolved, 'image/jpeg');
+          registerMediaUrl(`photo${pid}?size=m`, resolved, 'image/jpeg');
+        }
+        return {
+          mediaType: 'photo' as const,
+          id: pid,
+          date: isoToUnixSec(ph.created_at),
+          sizes: [{ type: 'x' as const, width: 640, height: 640 }],
+        };
+      });
+      return { photos, count: photos.length };
+    }
+
+    case 'updateProfilePhoto': {
+      const uid = fdbClient.currentUser?.uid;
+      const photoId = String(p?.photo?.id || '');
+      if (uid && photoId) {
+        const res = await fdbClient.apiFetch<{ avatar_url?: string }>(
+          `/api/v1/users/${encodeURIComponent(uid)}/photos/${encodeURIComponent(photoId)}/primary`,
+          { method: 'PUT' },
+        ).catch(() => undefined);
+        if (res?.avatar_url && fdbClient.currentUser) {
+          fdbClient.currentUser.avatar_url = res.avatar_url;
+          const mapped = mapGoUserToApiUser(fdbClient.currentUser, uid);
+          registerMediaUrl(`avatar${mapped.user.id}`, resolveMediaUrl(res.avatar_url), 'image/jpeg');
+          fdbClient.emit({ '@type': 'updateCurrentUser', currentUser: mapped.user, currentUserFullInfo: mapped.fullInfo });
+        }
+      }
+      return true;
+    }
+
+    case 'deleteProfilePhotos': {
+      const uid = fdbClient.currentUser?.uid;
+      const photos: any[] = p?.photos || [];
+      if (uid) {
+        let lastAvatar: string | undefined;
+        for (const ph of photos) {
+          const pid = String(ph?.id || '');
+          if (!pid) continue;
+          const res = await fdbClient.apiFetch<{ avatar_url?: string }>(
+            `/api/v1/users/${encodeURIComponent(uid)}/photos/${encodeURIComponent(pid)}`,
+            { method: 'DELETE' },
+          ).catch(() => undefined);
+          if (res) lastAvatar = res.avatar_url || '';
+        }
+        if (lastAvatar !== undefined && fdbClient.currentUser) {
+          fdbClient.currentUser.avatar_url = lastAvatar;
+          const mapped = mapGoUserToApiUser(fdbClient.currentUser, uid);
+          fdbClient.emit({ '@type': 'updateCurrentUser', currentUser: mapped.user, currentUserFullInfo: mapped.fullInfo });
+        }
+      }
+      return true;
     }
 
     case 'fetchAuthorizations': {
@@ -2531,15 +2702,458 @@ export async function dispatchFdbMethod(
       return buildOfficialPeerColors();
     }
 
-    // --- Safe Empty Returns for Optional Subsystems (Zero Console Errors) ---
+    // ==================== v3.3.0 Official Telegram Web A 12-Feature Parity ====================
+
+    // 1. Multi-Admin Rights, Owner Transfer, Hidden Members, Channel Signatures & Join Requests
+    case 'updateChatAdmin': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const targetUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
+      if (groupId && targetUid) {
+        const rightsObj = p?.adminRights || {};
+        const hasAnyRight = Object.values(rightsObj).some(Boolean);
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/admins/${encodeURIComponent(targetUid)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            role: hasAnyRight ? 'admin' : 'member',
+            admin_rights: rightsObj,
+            custom_title: p?.customTitle || '',
+          }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'editChatCreator': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const newOwnerUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
+      if (groupId && newOwnerUid) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/transfer-owner`, {
+          method: 'POST',
+          body: JSON.stringify({ new_owner_uid: newOwnerUid }),
+        });
+      }
+      return true;
+    }
+
+    case 'toggleParticipantsHidden': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ participants_hidden: Boolean(p?.isEnabled) }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'toggleSignatures': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ signatures_enabled: Boolean(p?.isEnabled) }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'toggleJoinRequest': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ join_request_required: Boolean(p?.isEnabled) }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'hideChatJoinRequest': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const userUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
+      if (groupId && userUid) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/join-requests/review`, {
+          method: 'POST',
+          body: JSON.stringify({ user_uid: userUid, approve: Boolean(p?.isApproved) }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'hideAllChatJoinRequests': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/join-requests/review`, {
+          method: 'POST',
+          body: JSON.stringify({ all: true, approve: Boolean(p?.isApproved) }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    // 2. Multi-Link Group Invites & Importers
+    case 'fetchExportedChatInvites': {
+      const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
+      if (!groupId) return { invites: [] };
+      const isRevoked = Boolean(p?.isRevoked);
+      const res = await fdbClient.apiFetch<{ invites?: any[] }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/invites?revoked=${isRevoked ? 'true' : 'false'}`,
+      ).catch(() => ({ invites: [] }));
+      const baseOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+      const invites = (res?.invites || []).map((inv: any) => ({
+        link: `${baseOrigin}/#join/${inv.slug}`,
+        adminId: inv.creator_uid ? goUserIdToTgId(inv.creator_uid) : '',
+        date: isoToUnixSec(inv.created_at),
+        expireDate: inv.expires_at ? isoToUnixSec(inv.expires_at) : undefined,
+        usageLimit: inv.usage_limit || undefined,
+        usage: inv.usage_count || 0,
+        title: inv.title || undefined,
+        isRequestNeeded: Boolean(inv.request_needed),
+        isRevoked: Boolean(inv.is_revoked),
+        isPermanent: Boolean(inv.is_permanent),
+      }));
+      return { invites };
+    }
+
+    case 'editExportedChatInvite': {
+      const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
+      const slug = String(p?.link || '').split('/').pop() || '';
+      if (groupId && slug) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(slug)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...(p?.title !== undefined ? { title: p.title } : {}),
+            ...(p?.usageLimit !== undefined ? { usage_limit: Number(p.usageLimit) } : {}),
+            ...(p?.expireDate !== undefined ? { expire_date: Number(p.expireDate) } : {}),
+            ...(p?.isRequestNeeded !== undefined ? { request_needed: Boolean(p.isRequestNeeded) } : {}),
+            ...(p?.isRevoked !== undefined ? { is_revoked: Boolean(p.isRevoked) } : {}),
+          }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'deleteExportedChatInvite': {
+      const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
+      const slug = String(p?.link || '').split('/').pop() || '';
+      if (groupId && slug) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(slug)}`, {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'deleteRevokedExportedChatInvites': {
+      const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
+      if (groupId) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/invites/revoked`, {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'fetchChatInviteImporters': {
+      const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
+      if (!groupId) return { importers: [], users: [] };
+      const isRequested = Boolean(p?.isRequested);
+      if (isRequested) {
+        const res = await fdbClient.apiFetch<{ requests?: any[] }>(
+          `/api/v1/groups/${encodeURIComponent(groupId)}/join-requests?status=pending`,
+        ).catch(() => ({ requests: [] }));
+        const users: ApiUser[] = [];
+        const importers = (res?.requests || []).map((r: any) => {
+          const u: GoUser = { uid: r.user_uid, username: r.username || r.user_uid, nickname: r.nickname || r.username || r.user_uid, avatar_url: r.avatar_url, bio: r.bio, role: 'member' };
+          fdbClient.usersByUid.set(u.uid, u);
+          const mapped = mapGoUserToApiUser(u, fdbClient.currentUser?.uid);
+          users.push(mapped.user);
+          return { userId: mapped.user.id, date: isoToUnixSec(r.created_at), about: r.bio || undefined };
+        });
+        return { importers, users };
+      }
+      const slug = String(p?.link || '').split('/').pop() || '';
+      if (!slug) return { importers: [], users: [] };
+      const res = await fdbClient.apiFetch<{ importers?: any[] }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(slug)}/importers`,
+      ).catch(() => ({ importers: [] }));
+      const users: ApiUser[] = [];
+      const importers = (res?.importers || []).map((im: any) => {
+        const u: GoUser = { uid: im.user_uid, username: im.username || im.user_uid, nickname: im.nickname || im.username || im.user_uid, avatar_url: im.avatar_url, role: 'member' };
+        fdbClient.usersByUid.set(u.uid, u);
+        const mapped = mapGoUserToApiUser(u, fdbClient.currentUser?.uid);
+        users.push(mapped.user);
+        return { userId: mapped.user.id, date: isoToUnixSec(im.joined_at) };
+      });
+      return { importers, users };
+    }
+
+    // 3. Zero-Wall Built-in & Saved GIFs
+    case 'fetchSavedGifs':
+    case 'searchGifs': {
+      const q = fnName === 'searchGifs' ? String(p?.query || '').trim() : '';
+      const path = fnName === 'searchGifs'
+        ? `/api/v1/gifs/search?q=${encodeURIComponent(q)}`
+        : '/api/v1/gifs/saved';
+      const res = await fdbClient.apiFetch<{ gifs?: any[] }>(path).catch(() => ({ gifs: [] }));
+      const gifs = (res?.gifs || []).map((g: any) => {
+        const gid = String(g.gif_id);
+        const resolved = resolveMediaUrl(g.url || '');
+        if (resolved) {
+          registerMediaUrl(`document${gid}`, resolved, g.mime_type || 'image/gif');
+          registerMediaUrl(`document${gid}?size=m`, resolved, g.mime_type || 'image/gif');
+          registerMediaUrl(`document${gid}?size=x`, resolved, g.mime_type || 'image/gif');
+        }
+        return {
+          mediaType: 'video' as const,
+          id: gid,
+          mimeType: g.mime_type || 'image/gif',
+          duration: 2,
+          fileName: `${gid}.gif`,
+          size: Number(g.size_bytes || 4096),
+          width: Number(g.width || 160),
+          height: Number(g.height || 120),
+          isGif: true,
+        };
+      });
+      return fnName === 'searchGifs'
+        ? { gifs, nextOffset: '' }
+        : { hash: `fdb_gifs_${gifs.length}`, gifs };
+    }
+
+    case 'saveGif': {
+      const video = p?.gif;
+      const gid = String(video?.id || '');
+      if (gid) {
+        if (p?.shouldUnsave) {
+          await fdbClient.apiFetch(`/api/v1/gifs/saved/${encodeURIComponent(gid)}`, { method: 'DELETE' }).catch(() => undefined);
+        } else {
+          const reg = mediaUrlRegistry.get(`document${gid}`);
+          if (reg?.url) {
+            await fdbClient.apiFetch('/api/v1/gifs/saved', {
+              method: 'POST',
+              body: JSON.stringify({
+                gif_id: gid,
+                title: video?.fileName || gid,
+                url: reg.url,
+                mime_type: video?.mimeType || 'image/gif',
+                width: video?.width || 160,
+                height: video?.height || 120,
+                size_bytes: video?.size || 0,
+              }),
+            }).catch(() => undefined);
+          }
+        }
+      }
+      return true;
+    }
+
+    // 4. Unread @Mentions & Reactions Jump + Mark All Read
+    case 'fetchUnreadMentions': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (!peer) return { messages: [] };
+      const res = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
+        `/api/v1/channels/unread-mentions?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
+      ).catch(() => ({ messages: [] }));
+      const groupId = peer.channelType === 2 ? peer.channelId : undefined;
+      const messages = (res?.messages || []).map((m) => mapGoAuditMessageToApiMessage(m, chat.id, fdbClient.currentUser?.uid, groupId));
+      return { messages };
+    }
+
+    case 'readAllMentions': {
+      const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/read-mentions', {
+          method: 'POST',
+          body: JSON.stringify({ channel_id: peer.channelId, channel_type: peer.channelType }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'fetchUnreadReactions': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (!peer) return { messages: [] };
+      const res = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
+        `/api/v1/channels/unread-reactions?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
+      ).catch(() => ({ messages: [] }));
+      const groupId = peer.channelType === 2 ? peer.channelId : undefined;
+      const messages = (res?.messages || []).map((m) => mapGoAuditMessageToApiMessage(m, chat.id, fdbClient.currentUser?.uid, groupId));
+      return { messages };
+    }
+
+    case 'readAllReactions': {
+      const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/read-reactions', {
+          method: 'POST',
+          body: JSON.stringify({ channel_id: peer.channelId, channel_type: peer.channelType }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    // 5. Common Groups, Phone Lookup, Top Peers & Contact Notes
+    case 'fetchCommonChats': {
+      const uid = p?.id ? tgIdToGoUserId(p.id) : undefined;
+      if (!uid) return { chats: [], chatIds: [], isFullyLoaded: true };
+      const res = await fdbClient.apiFetch<{ groups?: GoGroup[] }>(`/api/v1/users/${encodeURIComponent(uid)}/common-chats`).catch(() => ({ groups: [] }));
+      const chats: ApiChat[] = [];
+      const chatIds: string[] = [];
+      for (const g of res?.groups || []) {
+        fdbClient.groupsById.set(g.group_id, g);
+        const mapped = mapGoGroupToApiChat(g, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+        chats.push(mapped.chat);
+        chatIds.push(mapped.chat.id);
+      }
+      return { chats, chatIds, isFullyLoaded: true };
+    }
+
+    case 'getChatByPhoneNumber': {
+      const phone = String(p || '').trim();
+      if (!phone) return undefined;
+      const res = await fdbClient.apiFetch<{ user?: GoUser }>(`/api/v1/users/by-phone?phone=${encodeURIComponent(phone)}`).catch(() => undefined);
+      if (!res?.user) return undefined;
+      fdbClient.usersByUid.set(res.user.uid, res.user);
+      const mapped = mapGoUserToApiUser(res.user, fdbClient.currentUser?.uid);
+      const chat = mapGoUserToPrivateChat(res.user, fdbClient.currentUser?.uid);
+      return { chat, user: mapped.user };
+    }
+
+    case 'updateContactNote': {
+      const uid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
+      const noteText = typeof p?.note === 'string' ? p.note : String(p?.note?.text || '');
+      if (uid) {
+        await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(uid)}/note`, {
+          method: 'PATCH',
+          body: JSON.stringify({ note: noteText }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
     case 'fetchTopUsers':
+    case 'fetchTopPeers': {
+      const res = await fdbClient.apiFetch<{ peers?: { user: GoContact; score: number }[] }>('/api/v1/top-peers').catch(() => ({ peers: [] }));
+      const users: ApiUser[] = [];
+      const ids: string[] = [];
+      for (const item of res?.peers || []) {
+        fdbClient.usersByUid.set(item.user.uid, item.user);
+        const mapped = mapGoUserToApiUser(item.user, fdbClient.currentUser?.uid);
+        users.push(mapped.user);
+        ids.push(mapped.user.id);
+      }
+      return { users, ids };
+    }
+
+    case 'resetTopPeerRating': {
+      const uid = p?.peer?.id ? tgIdToGoUserId(p.peer.id) : undefined;
+      if (uid) {
+        await fdbClient.apiFetch(`/api/v1/top-peers/${encodeURIComponent(uid)}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    // 6. Message Link Export
+    case 'exportMessageLink': {
+      const chat: ApiChat = p?.chat;
+      const msgId = Number(p?.id || 0);
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      const baseOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+      return `${baseOrigin}/#msg/${peer?.channelId || chat?.id || 'chat'}/${msgId}`;
+    }
+
+    // 7. Moderation Reports -> Standalone Admin Console Review Queue
+    case 'reportMessages':
+    case 'reportPeer':
+    case 'reportSpam':
+    case 'reportChannelSpam': {
+      const peer = p?.peer?.id ? resolveGoPeer(p.peer.id) : (p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined);
+      const firstMsgNum = Array.isArray(p?.messageIds) ? Number(p.messageIds[0] || 0) : 0;
+      const chatId = p?.peer?.id || p?.chat?.id || '';
+      const goMsgId = chatId && firstMsgNum ? tgMsgNumToGoId(chatId, firstMsgNum) : '';
+      const targetUid = peer?.channelType === 1 ? peer.channelId : '';
+      await fdbClient.apiFetch('/api/v1/reports', {
+        method: 'POST',
+        body: JSON.stringify({
+          target_uid: targetUid,
+          channel_id: peer?.channelId || '',
+          channel_type: peer?.channelType || 1,
+          message_id: goMsgId || '',
+          reason: String(p?.reason || 'spam'),
+          comment: String(p?.description || p?.message || ''),
+        }),
+      }).catch(() => undefined);
+      return { result: true };
+    }
+
+    // 8. Message Translation (Zero-Key Built-in + Admin Custom Upstream)
+    case 'translateText': {
+      const texts: string[] = Array.isArray(p?.texts)
+        ? p.texts.map((t: any) => (typeof t === 'string' ? t : String(t?.text || '')))
+        : [typeof p?.text === 'string' ? p.text : String(p?.text?.text || '')];
+      const toLang = String(p?.toLanguageCode || 'zh-CN');
+      const res = await fdbClient.apiFetch<{ translations?: string[] }>('/api/v1/messages/translate', {
+        method: 'POST',
+        body: JSON.stringify({ texts, target_lang: toLang }),
+      }).catch(() => ({ translations: texts }));
+      return (res?.translations || texts).map((t) => ({ text: t }));
+    }
+
+    // 9. Account TTL, Chat Theme & Per-Chat History TTL
+    case 'fetchAccountTTL': {
+      const res = await fdbClient.apiFetch<{ days?: number }>('/api/v1/account/ttl').catch(() => ({ days: 365 }));
+      return { days: res?.days || 365 };
+    }
+
+    case 'setAccountTTL': {
+      const days = Number(p?.days || 365);
+      await fdbClient.apiFetch('/api/v1/account/ttl', {
+        method: 'PATCH',
+        body: JSON.stringify({ days }),
+      }).catch(() => undefined);
+      return true;
+    }
+
+    case 'setShareTheme': {
+      const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/theme', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            theme_emoticon: String(p?.theme?.emoticon || p?.emoticon || ''),
+          }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'setHistoryTtl': {
+      const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/theme', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            history_ttl_sec: Number(p?.period || 0),
+          }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    // --- Safe Empty Returns for Non-IM / Telegram-Only Subsystems (Zero Console Errors) ---
     case 'fetchTopInlineBots':
     case 'fetchTopBotApps':
     case 'fetchRecentEmojiStatuses':
     case 'fetchDefaultStatusEmojis':
     case 'fetchCollectibleEmojiStatuses':
     case 'fetchAvailableEffects':
-    case 'fetchSavedGifs':
     case 'fetchAttachMenuBots':
     case 'fetchAllStories':
     case 'fetchPeerStories':
@@ -2566,13 +3180,8 @@ export async function dispatchFdbMethod(
     case 'fetchCustomEmoji':
     case 'fetchFeaturedEmojiStickers':
     case 'fetchEmojiKeywords':
-    case 'fetchUnreadMentions':
-    case 'fetchUnreadReactions':
     case 'fetchUnreadPolls':
     case 'fetchChatlistInvites':
-    case 'fetchExportedChatInvites':
-    case 'fetchChatInviteImporters':
-    case 'fetchCommonChats':
     case 'fetchSimilarChannels':
     case 'fetchSimilarBots':
     case 'fetchSendAs':
