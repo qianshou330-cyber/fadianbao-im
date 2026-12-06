@@ -4,8 +4,8 @@ app_name: "发电报"
 app_name_en: "FaDianBao"
 app_subtitle: "私有化多端即时通讯工作台"
 package_id: "com.fadianbao.im"
-version_name: "2.0.0"
-version_code: 2
+version_name: "2.1.0"
+version_code: 3
 default_api_url: "http://127.0.0.1:8080"
 default_ws_url: "ws://127.0.0.1:5200"
 primary_color_hex: "#16A34A"

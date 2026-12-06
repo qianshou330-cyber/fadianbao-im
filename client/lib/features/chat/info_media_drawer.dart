@@ -4,17 +4,16 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../brand/brand_config.dart';
 import '../../core/accounts/account_manager.dart';
 import '../../core/models/models.dart';
 import '../../theme/fadianbao_theme.dart';
 import '../../theme/fdb_icons.dart';
+import '../shell/tg_peer_avatar.dart';
 import '../updater/update_service.dart';
 import 'image_lightbox.dart';
 
-/// Right-hand 320px collapsible Telegram-style Info & 5-Tab Shared Media Drawer
+/// Right-hand 300px collapsible Telegram-style Info & 5-Tab Shared Media Drawer
 /// (Photos / Files / Voice / Links / Recalled Retention).
-/// Works both embedded on desktop and pushed as a full screen on mobile.
 class InfoMediaDrawer extends StatefulWidget {
   final AccountManager manager;
   final ChatConversation conversation;
@@ -68,18 +67,15 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
       color: fdb.sidebarBg,
       child: Column(
         children: [
-          // Header
+          // 54px Header aligned pixel-for-pixel with TG Chat Top Bar
           Container(
-            height: 62,
+            height: 54,
             padding: const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
               border: Border(bottom: BorderSide(color: fdb.dividerColor)),
             ),
             child: Row(
               children: [
-                const FdbIcon(FdbIconName.info,
-                    size: 20, color: BrandConfig.primaryColor),
-                const SizedBox(width: 8),
                 Text(
                   conv.isGroup ? '群组资料与媒体' : '会话资料与媒体',
                   style: const TextStyle(
@@ -89,7 +85,8 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
                 if (widget.onClose != null)
                   IconButton(
                     tooltip: '关闭资料面板',
-                    icon: const FdbIcon(FdbIconName.infoClose, size: 18),
+                    icon: FdbIcon(FdbIconName.infoClose,
+                        size: 18, color: fdb.subtleText),
                     onPressed: widget.onClose,
                   ),
               ],
@@ -104,28 +101,7 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
               children: [
                 Row(
                   children: [
-                    CircleAvatar(
-                      radius: 26,
-                      backgroundColor: conv.isSavedMessages
-                          ? BrandConfig.primaryColor
-                          : (conv.isGroup
-                              ? const Color(0xFF0EA5E9).withValues(alpha: 0.16)
-                              : BrandConfig.primaryColor
-                                  .withValues(alpha: 0.15)),
-                      child: FdbIcon(
-                        conv.isSavedMessages
-                            ? FdbIconName.savedMessages
-                            : (conv.isGroup
-                                ? FdbIconName.groups
-                                : FdbIconName.profile),
-                        size: 24,
-                        color: conv.isSavedMessages
-                            ? Colors.white
-                            : (conv.isGroup
-                                ? const Color(0xFF0284C7)
-                                : BrandConfig.primaryColor),
-                      ),
-                    ),
+                    TgPeerAvatar.fromConversation(conv, size: 52),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -231,8 +207,8 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
             controller: _tabCtrl,
             isScrollable: false,
             labelPadding: EdgeInsets.zero,
-            indicatorColor: BrandConfig.primaryColor,
-            labelColor: BrandConfig.primaryColor,
+            indicatorColor: fdb.accent,
+            labelColor: fdb.accent,
             unselectedLabelColor: fdb.subtleText,
             labelStyle:
                 const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
@@ -271,7 +247,8 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
     required bool active,
     required VoidCallback onTap,
   }) {
-    final color = active ? BrandConfig.primaryColor : context.fdbColors.subtleText;
+    final fdb = context.fdbColors;
+    final color = active ? fdb.accent : fdb.subtleText;
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
@@ -280,8 +257,8 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(10),
           color: active
-              ? BrandConfig.primaryColor.withValues(alpha: 0.12)
-              : context.fdbColors.dividerColor.withValues(alpha: 0.32),
+              ? fdb.accent.withValues(alpha: 0.12)
+              : fdb.dividerColor.withValues(alpha: 0.32),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -340,11 +317,10 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
                   : (m.mediaUrl.isNotEmpty
                       ? Image.network(m.mediaUrl, fit: BoxFit.cover)
                       : Container(
-                          color:
-                              BrandConfig.primaryColor.withValues(alpha: 0.12),
-                          child: const Center(
+                          color: fdb.accent.withValues(alpha: 0.12),
+                          child: Center(
                             child: FdbIcon(FdbIconName.infoMediaPhoto,
-                                size: 22, color: BrandConfig.primaryColor),
+                                size: 22, color: fdb.accent),
                           ),
                         )),
             ),
@@ -365,14 +341,14 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
           final url = match?.group(0) ?? m.text;
           return ListTile(
             dense: true,
-            leading: const FdbIcon(FdbIconName.infoMediaLink,
-                size: 18, color: BrandConfig.primaryColor),
+            leading: FdbIcon(FdbIconName.infoMediaLink,
+                size: 18, color: fdb.accent),
             title: Text(
               url,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: BrandConfig.primaryColor,
+              style: TextStyle(
+                color: fdb.accent,
                 decoration: TextDecoration.underline,
                 fontSize: 12.5,
               ),
@@ -392,8 +368,7 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
           final kb = (m.fileSize / 1024).toStringAsFixed(1);
           return ListTile(
             dense: true,
-            leading: const FdbIcon(FdbIconName.file,
-                size: 19, color: BrandConfig.primaryColor),
+            leading: FdbIcon(FdbIconName.file, size: 19, color: fdb.accent),
             title: Text(
               m.fileName.isNotEmpty ? m.fileName : '附件文件',
               maxLines: 1,
@@ -412,8 +387,8 @@ class _InfoMediaDrawerState extends State<InfoMediaDrawer>
           final sec = (m.durationMs / 1000).ceil().clamp(1, 300);
           return ListTile(
             dense: true,
-            leading: const FdbIcon(FdbIconName.infoMediaVoice,
-                size: 19, color: BrandConfig.primaryColor),
+            leading: FdbIcon(FdbIconName.infoMediaVoice,
+                size: 19, color: fdb.accent),
             title: Text('语音消息 ${sec}s', style: const TextStyle(fontSize: 13)),
             subtitle: Text('${m.fromName} · ${fmt.format(m.createdAt)}',
                 style: const TextStyle(fontSize: 11)),

@@ -6,8 +6,8 @@ import 'package:flutter/material.dart';
 import '../../core/models/models.dart';
 import '../../theme/fadianbao_theme.dart';
 
-/// Telegram-inspired chat canvas background supporting 4 built-in procedural
-/// vector/solid themes plus user-selected custom local wallpaper images.
+/// Telegram-authentic chat canvas background supporting TG Classic Doodle
+/// (default), 4 additional procedural themes, and custom local wallpaper images.
 class ChatWallpaper extends StatelessWidget {
   final WallpaperPreset preset;
   final String customImagePath;
@@ -49,13 +49,38 @@ class ChatWallpaper extends StatelessWidget {
           ColoredBox(
             color: isDark
                 ? Colors.black.withValues(alpha: 0.42)
-                : Colors.white.withValues(alpha: 0.16),
+                : Colors.white.withValues(alpha: 0.14),
           ),
         ],
       );
     }
 
     switch (preset) {
+      case WallpaperPreset.tgClassicDoodle:
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: isDark
+                  ? [
+                      fdb.chatCanvasBg,
+                      Color.lerp(fdb.chatCanvasBg, fdb.dialogActiveBg, 0.14)!,
+                      fdb.chatCanvasBg,
+                    ]
+                  : const [
+                      Color(0xFFCADDB8),
+                      Color(0xFFDCE6C6),
+                      Color(0xFFBDDBBD),
+                      Color(0xFFD5E4C5),
+                    ],
+            ),
+          ),
+          child: CustomPaint(
+            painter: _TgDoodlePainter(isDark: isDark),
+          ),
+        );
+
       case WallpaperPreset.emeraldPattern:
         return DecoratedBox(
           decoration: BoxDecoration(
@@ -103,6 +128,73 @@ class ChatWallpaper extends StatelessWidget {
   }
 }
 
+/// Delicate Telegram-style subtle repeating vector motifs (chat bubbles, stars,
+/// paper planes, locks, waves) matching official TG Desktop default wallpaper.
+class _TgDoodlePainter extends CustomPainter {
+  final bool isDark;
+  const _TgDoodlePainter({required this.isDark});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = isDark
+          ? const Color(0xFF5EB5F7).withValues(alpha: 0.045)
+          : const Color(0xFF4F7A4A).withValues(alpha: 0.105)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.35
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    const tile = 92.0;
+    var row = 0;
+    for (double y = 18; y < size.height + tile; y += tile) {
+      var col = 0;
+      final shiftX = row.isOdd ? tile * 0.5 : 0.0;
+      for (double x = 18 - shiftX; x < size.width + tile; x += tile) {
+        final kind = (row * 3 + col) % 4;
+        if (kind == 0) {
+          // Paper plane motif
+          final path = Path()
+            ..moveTo(x - 9, y + 1)
+            ..lineTo(x + 9, y - 6)
+            ..lineTo(x + 3, y + 8)
+            ..lineTo(x - 1, y + 2)
+            ..close();
+          canvas.drawPath(path, paint);
+        } else if (kind == 1) {
+          // Chat bubble motif
+          final rect = RRect.fromRectAndRadius(
+            Rect.fromCenter(center: Offset(x, y), width: 17, height: 12),
+            const Radius.circular(5),
+          );
+          canvas.drawRRect(rect, paint);
+        } else if (kind == 2) {
+          // Four-point sparkle / star motif
+          canvas.drawLine(Offset(x - 6, y), Offset(x + 6, y), paint);
+          canvas.drawLine(Offset(x, y - 6), Offset(x, y + 6), paint);
+          canvas.drawCircle(Offset(x, y), 2.2, paint);
+        } else {
+          // Signal arc / cloud dot motif
+          canvas.drawArc(
+            Rect.fromCircle(center: Offset(x, y + 3), radius: 7),
+            math.pi * 1.15,
+            math.pi * 0.7,
+            false,
+            paint,
+          );
+          canvas.drawCircle(Offset(x, y + 4), 1.6, paint);
+        }
+        col++;
+      }
+      row++;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TgDoodlePainter oldDelegate) =>
+      oldDelegate.isDark != isDark;
+}
+
 class _EmeraldPatternPainter extends CustomPainter {
   final bool isDark;
   const _EmeraldPatternPainter({required this.isDark});
@@ -117,7 +209,6 @@ class _EmeraldPatternPainter extends CustomPainter {
       ..strokeWidth = 1.2
       ..style = PaintingStyle.stroke;
 
-    // Subtle diagonal geometric weave + paper-plane chevrons
     const step = 44.0;
     for (double x = -size.height; x < size.width + size.height; x += step) {
       canvas.drawLine(

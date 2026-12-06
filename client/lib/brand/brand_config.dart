@@ -8,11 +8,15 @@ class BrandConfig {
   static const String appNameEn = 'FaDianBao';
   static const String appSubtitle = '私有化多端即时通讯工作台';
   static const String packageId = 'com.fadianbao.im';
-  static const String versionName = '2.0.0';
-  static const int versionCode = 2;
+  static const String versionName = '2.1.0';
+  static const int versionCode = 3;
 
   static const String defaultApiUrl = 'http://127.0.0.1:8080';
   static const String defaultWsUrl = 'ws://127.0.0.1:5200';
+  static const String publicRepoUrl =
+      'https://github.com/qianshou330-cyber/fadianbao-im';
+  static const String publicReleaseManifestUrl =
+      'https://github.com/qianshou330-cyber/fadianbao-im/releases/latest/download/update-manifest.json';
 
   static const Color primaryColor = Color(0xFF16A34A);
   static const Color primaryLight = Color(0xFF22C55E);

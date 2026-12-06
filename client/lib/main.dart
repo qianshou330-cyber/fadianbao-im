@@ -25,8 +25,6 @@ Future<void> main() async {
     lockService.load(),
   ]);
 
-  // Wire Windows-native window bounds, system tray, and toast notifications.
-  // Safely no-ops on Android / Linux / macOS or headless environments.
   accountManager.onMinimizeToTrayChanged = (enabled) {
     desktopService.minimizeToTrayOnClose = enabled;
   };
@@ -37,13 +35,14 @@ Future<void> main() async {
       body: body,
     ));
   };
+
   runApp(FaDianBaoApp(
     accountManager: accountManager,
     lockService: lockService,
   ));
 
-  // Initialize Windows-native window bounds, system tray, and toast notifications
-  // after first frame so the Win32 HWND is already created and visible.
+  // Initialize Windows-native tray/window bounds and silently check for public
+  // release updates after first frame (never blocks startup or widget tests).
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(desktopService
         .initialize(
@@ -57,6 +56,8 @@ Future<void> main() async {
         .then((_) {
       desktopService.updateUnreadBadge(accountManager.grandTotalUnread);
     }));
+
+    unawaited(accountManager.checkForUpdates(silent: true));
   });
 }
 
@@ -109,14 +110,15 @@ class _FaDianBaoAppState extends State<FaDianBaoApp> {
           );
         }
 
+        final colorPreset = widget.accountManager.colorSchemePreset;
         return Listener(
           behavior: HitTestBehavior.translucent,
           onPointerDown: (_) => widget.lockService.recordActivity(),
           child: MaterialApp(
             title: BrandConfig.appName,
             debugShowCheckedModeBanner: false,
-            theme: FaDianBaoTheme.lightTheme(),
-            darkTheme: FaDianBaoTheme.darkTheme(),
+            theme: FaDianBaoTheme.lightTheme(colorPreset),
+            darkTheme: FaDianBaoTheme.darkTheme(colorPreset),
             themeMode: widget.accountManager.themeMode,
             home: home,
           ),

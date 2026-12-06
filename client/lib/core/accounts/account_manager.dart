@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 import 'package:wukong_easy_sdk/wukong_easy_sdk.dart';
 
 import '../../brand/brand_config.dart';
+import '../../features/updater/update_service.dart';
 import '../models/models.dart';
 import '../network/api_client.dart';
 import '../storage/account_database.dart';
@@ -62,6 +63,8 @@ class AccountManager extends ChangeNotifier {
   static const _kWallpaperPreset = 'fdb_wallpaper_preset_v2';
   static const _kCustomWallpaperPath = 'fdb_custom_wallpaper_path_v2';
   static const _kMinimizeToTray = 'fdb_minimize_to_tray_v2';
+  static const _kColorSchemePreset = 'fdb_color_scheme_v21';
+  static const _kUpdateMirrorPrefix = 'fdb_update_mirror_v21';
 
   final Map<String, AccountSession> _sessions = {};
   final _uuid = const Uuid();
@@ -72,13 +75,22 @@ class AccountManager extends ChangeNotifier {
   String? _selectedFolderId;
   bool _recalledOnlyFilter = false;
   ThemeMode _themeMode = ThemeMode.light;
-  WallpaperPreset _wallpaperPreset = WallpaperPreset.emeraldPattern;
+  AppColorSchemePreset _colorSchemePreset = AppColorSchemePreset.tgClassic;
+  WallpaperPreset _wallpaperPreset = WallpaperPreset.tgClassicDoodle;
   String _customWallpaperPath = '';
   bool _minimizeToTrayOnClose = true;
   bool _mobileAllAlive = false;
   String _lastApiUrl = BrandConfig.defaultApiUrl;
   String _lastWsUrl = BrandConfig.defaultWsUrl;
+  String _updateMirrorPrefix = '';
   bool _initialized = false;
+
+  // In-app auto-updater state
+  AppReleaseInfo? _availableUpdate;
+  double? _updateDownloadProgress;
+  bool _isCheckingUpdate = false;
+  bool _isDownloadingUpdate = false;
+  String? _updateStatusMessage;
 
   /// Optional desktop integration hooks (wired in main.dart on Windows).
   void Function(String title, String body)? onDesktopNotify;
@@ -113,15 +125,34 @@ class AccountManager extends ChangeNotifier {
   String? get selectedFolderId => _selectedFolderId;
   bool get recalledOnlyFilter => _recalledOnlyFilter;
   ThemeMode get themeMode => _themeMode;
+  AppColorSchemePreset get colorSchemePreset => _colorSchemePreset;
   WallpaperPreset get wallpaperPreset => _wallpaperPreset;
   String get customWallpaperPath => _customWallpaperPath;
   bool get minimizeToTrayOnClose => _minimizeToTrayOnClose;
   bool get mobileAllAlive => _mobileAllAlive;
   String get lastApiUrl => _lastApiUrl;
   String get lastWsUrl => _lastWsUrl;
+  String get updateMirrorPrefix => _updateMirrorPrefix;
+  AppReleaseInfo? get availableUpdate => _availableUpdate;
+  double? get updateDownloadProgress => _updateDownloadProgress;
+  bool get isCheckingUpdate => _isCheckingUpdate;
+  bool get isDownloadingUpdate => _isDownloadingUpdate;
+  String? get updateStatusMessage => _updateStatusMessage;
 
   int get grandTotalUnread =>
       _sessions.values.fold<int>(0, (sum, s) => sum + s.totalUnread);
+
+  int folderUnreadCount(String? folderId) {
+    final s = activeSession;
+    if (s == null) return 0;
+    if (folderId == null) return s.totalUnread;
+    final found = s.folders.where((f) => f.id == folderId);
+    if (found.isEmpty) return 0;
+    final keys = found.first.channelKeys;
+    return s.conversations
+        .where((c) => !c.isArchived && keys.contains(c.channelKey))
+        .fold<int>(0, (sum, c) => sum + c.unreadCount);
+  }
 
   bool get _isDesktop =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
@@ -212,6 +243,8 @@ class AccountManager extends ChangeNotifier {
     } else {
       _themeMode = ThemeMode.light;
     }
+    _colorSchemePreset =
+        AppColorSchemePreset.fromKey(prefs.getString(_kColorSchemePreset));
     _wallpaperPreset =
         WallpaperPreset.fromKey(prefs.getString(_kWallpaperPreset));
     _customWallpaperPath = prefs.getString(_kCustomWallpaperPath) ?? '';
@@ -219,6 +252,7 @@ class AccountManager extends ChangeNotifier {
     _mobileAllAlive = prefs.getBool(_kMobileAllAlive) ?? false;
     _lastApiUrl = prefs.getString(_kLastServerApi) ?? BrandConfig.defaultApiUrl;
     _lastWsUrl = prefs.getString(_kLastServerWs) ?? BrandConfig.defaultWsUrl;
+    _updateMirrorPrefix = prefs.getString(_kUpdateMirrorPrefix) ?? '';
 
     final rawAccounts = prefs.getString(_kSavedAccounts);
     final savedActive = prefs.getString(_kActiveAccount);
@@ -262,6 +296,85 @@ class AccountManager extends ChangeNotifier {
           : (mode == ThemeMode.system ? 'system' : 'light'),
     );
     _emitChanges();
+  }
+
+  Future<void> setColorSchemePreset(AppColorSchemePreset preset) async {
+    _colorSchemePreset = preset;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kColorSchemePreset, preset.key);
+    _emitChanges();
+  }
+
+  Future<void> setUpdateMirrorPrefix(String prefix) async {
+    _updateMirrorPrefix = prefix.trim();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kUpdateMirrorPrefix, _updateMirrorPrefix);
+    _emitChanges();
+  }
+
+  /// Checks for updates from private server (if live) or public GitHub Release
+  /// `update-manifest.json`.
+  Future<UpdateCheckResult> checkForUpdates({bool silent = false}) async {
+    if (_isCheckingUpdate) {
+      return UpdateCheckResult(
+        hasUpdate: _availableUpdate != null,
+        latest: _availableUpdate,
+        message: _updateStatusMessage ?? '正在检查更新...',
+      );
+    }
+    _isCheckingUpdate = true;
+    if (!silent) {
+      _updateStatusMessage = '正在检测最新版本...';
+      notifyListeners();
+    }
+    try {
+      final session = activeSession;
+      final apiUrl = session?.profile.apiUrl ?? _lastApiUrl;
+      final isDemo = session == null || session.profile.isDemo;
+      final res = await UpdateService.checkForUpdates(
+        apiUrl,
+        isDemo: isDemo,
+        mirrorPrefix: _updateMirrorPrefix,
+      );
+      _availableUpdate = res.hasUpdate ? res.latest : null;
+      _updateStatusMessage = res.message;
+      return res;
+    } finally {
+      _isCheckingUpdate = false;
+      notifyListeners();
+    }
+  }
+
+  /// Downloads verified installer in-app and triggers Windows silent overwrite
+  /// + automatic relaunch (or Android system installer).
+  Future<void> startInAppUpdate() async {
+    final rel = _availableUpdate;
+    if (rel == null || _isDownloadingUpdate) return;
+    _isDownloadingUpdate = true;
+    _updateDownloadProgress = 0.0;
+    _updateStatusMessage = '正在下载 v${rel.versionName}...';
+    notifyListeners();
+    try {
+      final file = await UpdateService.downloadAndVerify(
+        rel,
+        mirrorPrefix: _updateMirrorPrefix,
+        onProgress: (p) {
+          _updateDownloadProgress = p;
+          _updateStatusMessage =
+              '正在下载 v${rel.versionName} (${(p * 100).round()}%)...';
+          notifyListeners();
+        },
+      );
+      _updateStatusMessage = '校验通过，正在自动安装并重启...';
+      notifyListeners();
+      await UpdateService.launchInstaller(file, autoUpdate: true);
+    } catch (e) {
+      _updateStatusMessage = '在线更新失败：$e';
+    } finally {
+      _isDownloadingUpdate = false;
+      _updateDownloadProgress = null;
+      notifyListeners();
+    }
   }
 
   Future<void> setWallpaper(WallpaperPreset preset, {String? customPath}) async {

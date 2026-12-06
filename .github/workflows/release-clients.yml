@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 2.0.0)"
+        description: "Release version (e.g. 2.1.0)"
         required: false
-        default: "2.0.0"
+        default: "2.1.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '2.0.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '2.1.0' }}
 
 jobs:
   build-windows:
@@ -98,6 +98,7 @@ jobs:
             "$installDir\flutter_windows.dll",
             "$installDir\vcruntime140.dll",
             "$installDir\data\flutter_assets\assets\logo.png",
+            "$installDir\data\flutter_assets\assets\icons\tg_placeholder\menu.png",
             "$installDir\data\flutter_assets\assets\icons\tg_placeholder\send.png",
             "$installDir\unins000.exe"
           )
@@ -191,7 +192,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 2,
+            "version_code": 3,
+            "changelog": "1:1 像素级复刻 Telegram Desktop 与 Android 官方前端界面（72px 纵向文件夹轨、274px 左滑抽屉、62px 整行高亮会话项、弧形尾角气泡与行内时间双勾、46px 无框底栏）；全面支持公开仓库零配置在线一键静默覆盖更新。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -213,28 +215,31 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} 全面升级版正式发布
+          ## 发电报 (FaDianBao) ${TAG} — 1:1 复刻 Telegram 官方前端 + 公开仓一键在线热更新
 
-          完全私有化多端即时通讯系统（WuKongIM v3.0.0 + Go 1.24 业务后端 + PostgreSQL 16 + Flutter 3.50 统一客户端），深度吸取 Telegram Desktop 交互精髓，保留「发电报」专属翠绿纸飞机品牌视觉。
+          完全私有化多端即时通讯系统（WuKongIM v3.0.0 + Go 1.24 + PostgreSQL 16 + Flutter 3.50），严格按照官方 \`telegramdesktop/tdesktop\` 源码色表与布局尺寸 1:1 重构 Windows 与 Android 双端界面，保留「发电报」专属翠绿纸飞机品牌 Logo，并正式启用公开仓免重装在线自动更新。
 
-          ### v2.0.0 核心亮点
-          - **84 枚 Telegram 风格占位图标体系（物理隔离）**：全部透明 RGBA \`@1x/2x/3x\` 图标收口在 \`assets/icons/tg_placeholder/\`，经 \`FdbIcon\` 统一调度，后续一键替换原创商用图标零改 UI 代码。
-          - **高保真视觉与 4 套内置壁纸 + 自定义壁纸**：2 分钟同人连续消息合并与动态气泡圆角、浮动日期分隔胶囊、回到底部悬浮按钮、桌面端悬停快捷条、4 套矢量/素色聊天壁纸（翠绿斜纹/午夜极光/极简点阵/纯净素色）+ 本地图片自定义壁纸。
-          - **核心高频交互与云端全链路同步**：每会话草稿自动持久化（红色 \`[草稿]\` 预览）、置顶个人「收藏夹（Saved Messages）」、会话顶置消息横幅（点击跳转高亮）、Emoji 快捷表态（\`👍❤️🔥😂🎉🙏👀\`）、多选批量转发（同时支持**逐条转发+隐藏原发送者**与**合并为一条聊天记录卡片**）、超链接点击跳转、全屏可缩放图片灯箱、发图预览加说明弹窗。
-          - **Windows 原生桌面生产力**：关闭按钮默认最小化到「发电报」系统托盘驻留（右键菜单打开/锁屏/彻底退出，设置中可切换直接退出）、Windows 原生 Toast 消息通知、窗口尺寸位置记忆、\`Ctrl+K\` 极速会话跳转器、\`Ctrl+F\` 搜索、\`↑\` 快捷编辑上条消息、\`Ctrl+V\` 剪贴板贴图、拖拽文件/图片直发。
-          - **高级协作与群治 + 右侧共享媒体抽屉**：Go 后端 5 秒定时调度器持久化定时发送（关客户端仍准时送达）、群投票（单选/多选/匿名/实时进度条/结束投票）、\`@\` 成员提及自动补全与徽章、静音与可折叠归档会话区、右侧 320px 可折叠资料与 5 标签共享媒体抽屉（图片/文件/语音/链接/已撤回留存）、12 款分组图标选择器。
-          - **平滑无损升级**：客户端本地 SQLite 内置 \`v1 → v2\` 自动迁移，老版本聊天记录与防撤回留存零丢失。
+          ### v2.1.0 核心升级
+          - **1:1 复刻 Telegram Desktop 官方视觉与骨架**：
+            - 默认提供官方经典蓝白日间（\`#419FD9\` 整行高亮 + \`#EFFDDE\` 己方浅绿气泡 + \`#293A4C\` 文件夹竖栏）与官方暗夜深海蓝（\`#17212B\` + \`#2B5278\`），设置内一键切换「发电报翠绿」与「暗夜墨绿」。
+            - **72px 纵向文件夹轨** + **274px 左滑抽屉**（内嵌折叠式多账号切换、收藏夹、快捷群发台、管理后台与实时夜间模式开关）。
+            - **320px 可拖拽调宽会话列** + **62px 高密度会话行** + **7 套官方双色渐变头像** + **选中会话整行实心高亮白字**。
+            - **54px 极简聊天顶栏** + **CustomPainter 真实弧形气泡尾角 + 末行右下角内联时间双勾** + **46px 纯平无边框输入底栏**（左 \`📎\` 菜单收纳图片/文件/群投票/话术，右动态 \`🎤/➤\` 右键或长按定时发送）。
+            - **极简居中 TG 引导/登录页**（服务器地址收进右上角齿轮弹窗）与 **1:1 Telegram Android 手机端**（下划线文件夹 Tab + 右下角浮动新建按钮）。
+          - **公开仓库免重装一键在线热更新**：
+            - 客户端启动后自动后台静默检测公开仓 \`update-manifest.json\`，有新版本时左下角弹出官方同款 **「更新发电报」** 按钮；
+            - 点击后应用内下载 + SHA-256 校验，Windows 端自动静默关闭覆盖安装并自动重启新版（聊天记录与多账号零丢失），支持设置自定义加速镜像兜底。
 
           ### 下载清单
-          - **Windows x64 安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`（已在 \`windows-latest\` 实机完成静默安装、拉起窗口标题「发电报」存活校验及干净卸载）
+          - **Windows x64 安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
           - **Windows 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（包名 \`com.fadianbao.im\`，应用名「发电报」，\`versionCode=2\`）
-          - **校验与更新清单**：\`SHA256SUMS.txt\`、\`update-manifest.json\`
+          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=3\`）
+          - **在线更新与校验清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$REPO" release_assets/* --clobber
           else
             gh release create "$TAG" -R "$REPO" release_assets/* \
-              --title "发电报 ${TAG} — Windows 安装包 (.exe) + Android APK" \
+              --title "发电报 ${TAG} — 1:1 TG 前端 + 在线热更新 (EXE + APK)" \
               --notes-file release_notes.md
           fi

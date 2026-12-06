@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:fadianbao/brand/brand_config.dart';
@@ -5,10 +6,13 @@ import 'package:fadianbao/core/accounts/account_manager.dart';
 import 'package:fadianbao/core/models/models.dart';
 import 'package:fadianbao/core/storage/account_database.dart';
 import 'package:fadianbao/core/storage/app_lock_service.dart';
+import 'package:fadianbao/features/updater/update_service.dart';
 import 'package:fadianbao/main.dart';
 import 'package:fadianbao/theme/fdb_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -319,20 +323,95 @@ void main() {
       isTrue,
     );
 
-    // Wallpaper & Tray preference persistence
+    // Color scheme, Wallpaper & Tray preference persistence (v2.1.0 defaults)
+    expect(manager.colorSchemePreset, AppColorSchemePreset.tgClassic);
+    expect(manager.wallpaperPreset, WallpaperPreset.tgClassicDoodle);
+    await manager.setColorSchemePreset(AppColorSchemePreset.fdbEmerald);
+    expect(manager.colorSchemePreset, AppColorSchemePreset.fdbEmerald);
     await manager.setWallpaper(WallpaperPreset.midnightAurora);
     expect(manager.wallpaperPreset, WallpaperPreset.midnightAurora);
     await manager.setMinimizeToTrayOnClose(false);
     expect(manager.minimizeToTrayOnClose, isFalse);
 
-    // Verify all 84 FdbIconName definitions resolve cleanly
-    expect(FdbIconName.values.length, 84);
+    // Verify all 85 FdbIconName definitions (incl. menu) resolve cleanly
+    expect(FdbIconName.values.length, 85);
     expect(FdbIconName.folderCatalog.length, 12);
 
     manager.dispose();
     for (final s in manager.sessions) {
       await s.db.close();
     }
+  });
+
+  test('v2.1.0 Public GitHub Release auto-update manifest parsing, mirror acceleration & fallback check', () async {
+    const rawGitHubUrl =
+        'https://github.com/qianshou330-cyber/fadianbao-im/releases/download/v2.2.0/FaDianBao-Setup-2.2.0.exe';
+    expect(
+      UpdateService.applyMirror(rawGitHubUrl, 'https://ghfast.top'),
+      equals('https://ghfast.top/$rawGitHubUrl'),
+    );
+    expect(
+      UpdateService.applyMirror(rawGitHubUrl, 'https://ghfast.top/'),
+      equals('https://ghfast.top/$rawGitHubUrl'),
+    );
+    // Already-mirrored URL is not double-prefixed
+    expect(
+      UpdateService.applyMirror('https://ghfast.top/$rawGitHubUrl', 'https://ghfast.top'),
+      equals('https://ghfast.top/$rawGitHubUrl'),
+    );
+    // Private server URL is untouched by GitHub mirror
+    expect(
+      UpdateService.applyMirror('https://im.example.com/pkg.exe', 'https://ghfast.top'),
+      equals('https://im.example.com/pkg.exe'),
+    );
+
+    final manifest = <String, dynamic>{
+      'app_name': '发电报',
+      'version_name': '2.2.0',
+      'version_code': BrandConfig.versionCode + 1,
+      'changelog': 'v2.2.0 测试更新说明',
+      'windows': {
+        'filename': 'FaDianBao-Setup-2.2.0.exe',
+        'download_url': rawGitHubUrl,
+        'sha256': 'deadbeef',
+      },
+      'android': {
+        'filename': 'FaDianBao-Android-2.2.0.apk',
+        'download_url':
+            'https://github.com/qianshou330-cyber/fadianbao-im/releases/download/v2.2.0/FaDianBao-Android-2.2.0.apk',
+        'sha256': 'cafebabe',
+      },
+    };
+
+    final winRel = UpdateService.parsePublicManifestJson(
+      manifest,
+      platform: 'windows',
+      mirrorPrefix: 'https://ghfast.top',
+    );
+    expect(winRel, isNotNull);
+    expect(winRel!.versionName, '2.2.0');
+    expect(winRel.versionCode, BrandConfig.versionCode + 1);
+    expect(winRel.downloadUrl, startsWith('https://ghfast.top/https://github.com/'));
+    expect(winRel.sha256, 'deadbeef');
+
+    final mockClient = MockClient((req) async {
+      if (req.url.toString() == BrandConfig.publicReleaseManifestUrl) {
+        return http.Response(
+          utf8.encode(jsonEncode(manifest)).map((b) => String.fromCharCode(b)).join(),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      return http.Response('not found', 404);
+    });
+    final checkRes = await UpdateService.checkForUpdates(
+      '',
+      isDemo: true,
+      client: mockClient,
+    );
+    expect(checkRes.hasUpdate, isTrue);
+    expect(checkRes.source, 'public_github');
+    expect(checkRes.latest!.versionName, '2.2.0');
   });
 
   test('PIN lock hashes, verifies, and locks properly', () async {
@@ -360,7 +439,7 @@ void main() {
     expect(rendered, equals('你好 陈安，欢迎使用发电报（陈安）！'));
   });
 
-  testWidgets('Adaptive v2 layout renders 3-column desktop + InfoDrawer on 1280x800 and mobile shell on 390x844',
+  testWidgets('1:1 Telegram Desktop (1280x800) & Telegram Android (390x844) layout renders cleanly with 0 overflow',
       (tester) async {
     final manager = AccountManager();
     final lock = AppLockService();
@@ -368,7 +447,7 @@ void main() {
       await manager.startLocalDemoWorkspace(useInMemoryDb: true);
     });
 
-    // Desktop 1280x800
+    // Desktop 1280x800 (TG Desktop: 72px folder rail + slide-out 274px drawer + conversation list + chat pane + 300px info drawer)
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -380,18 +459,35 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
 
     expect(find.byKey(const Key('desktop_workspace_shell')), findsOneWidget);
-    expect(find.text('林默 · 主号'), findsWidgets);
+    expect(find.byKey(const Key('tg_folder_rail')), findsOneWidget);
+    expect(find.byKey(const Key('tg_compose_bar')), findsOneWidget);
     expect(find.text('陈安（VIP 客户）'), findsWidgets);
     expect(find.textContaining('已归档会话'), findsOneWidget);
     expect(find.text('置顶消息'), findsOneWidget);
 
-    // Open right 320px Info & 5-Tab Shared Media Drawer
+    // Verify 274px TG slide-out Main Menu Drawer starts offscreen (-280px)
+    final drawerFinder = find.byKey(const Key('tg_desktop_main_drawer'));
+    expect(drawerFinder, findsOneWidget);
+    expect(tester.getTopLeft(drawerFinder).dx, equals(-280.0));
+
+    // Open left 274px TG slide-out Main Menu Drawer via ☰ hamburger button
+    await tester.tap(find.byKey(const Key('tg_hamburger_btn')));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(drawerFinder).dx, equals(0.0));
+    expect(find.text('林默 · 主号'), findsWidgets);
+
+    // Close slide-out drawer by tapping backdrop scrim on right side
+    await tester.tapAt(const Offset(900, 400));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(drawerFinder).dx, equals(-280.0));
+
+    // Open right 300px Info & 5-Tab Shared Media Drawer
     await tester.tap(find.byKey(const Key('toggle_info_drawer_btn')));
     await tester.pump(const Duration(milliseconds: 250));
     expect(find.byKey(const Key('desktop_info_media_drawer')), findsOneWidget);
     expect(find.text('会话资料与媒体'), findsOneWidget);
 
-    // Switch to Mobile 390x844
+    // Switch to Mobile 390x844 (TG Android: solid AppBar + folder TabBar + circular Compose FAB)
     tester.view.physicalSize = const Size(390, 844);
     await tester.pumpWidget(FaDianBaoApp(
       accountManager: manager,
@@ -400,6 +496,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
 
     expect(find.byKey(const Key('mobile_workspace_shell')), findsOneWidget);
+    expect(find.byKey(const Key('tg_mobile_compose_fab')), findsOneWidget);
     expect(find.textContaining(BrandConfig.appName), findsWidgets);
 
     await tester.pumpWidget(const SizedBox.shrink());

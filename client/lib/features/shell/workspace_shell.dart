@@ -16,7 +16,15 @@ import '../chat/info_media_drawer.dart';
 import '../folders/folders_dialog.dart';
 import '../settings/settings_dialog.dart';
 import 'quick_switcher_dialog.dart';
+import 'tg_main_drawer.dart';
+import 'tg_peer_avatar.dart';
 
+/// 1:1 Telegram Desktop (`>= 840px`) and Telegram Android (`< 840px`) main shell:
+/// - Desktop: 72px vertical folder rail + 274px slide-out drawer + resizable
+///   320px conversation column (54px pill search, 62px solid-active rows,
+///   bottom-left auto-update banner) + ChatPane + collapsible 300px InfoDrawer.
+/// - Mobile: TG solid AppBar + underlined horizontal Folder TabBar + 62px list +
+///   bottom-right circular Compose FAB.
 class WorkspaceShell extends StatefulWidget {
   final AccountManager manager;
   final AppLockService lockService;
@@ -35,8 +43,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   final _searchCtrl = TextEditingController();
   final _chatPaneKey = GlobalKey<ChatPaneState>();
   bool _mobileInChat = false;
+  bool _mobileSearching = false;
   bool _showArchived = false;
   bool _infoDrawerOpen = false;
+  bool _desktopDrawerOpen = false;
+  double _sidebarWidth = 320.0;
+  String? _hoveredChannelKey;
 
   @override
   void dispose() {
@@ -44,14 +56,14 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     super.dispose();
   }
 
-  Future<void> _showNewChatDialog() async {
+  Future<void> _showNewChatDialog({bool defaultGroup = false}) async {
     final ctrl = TextEditingController();
-    var isGroup = false;
+    var isGroup = defaultGroup;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
-          title: const Text('发起新私聊或创建私有群组'),
+          title: Text(isGroup ? '新建私有群组' : '添加好友 / 发起私聊'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -242,6 +254,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             _chatPaneKey.currentState?.toggleSearchBar(openOnly: true),
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () =>
             _chatPaneKey.currentState?.toggleSearchBar(openOnly: true),
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_desktopDrawerOpen) {
+            setState(() => _desktopDrawerOpen = false);
+          }
+        },
       },
       child: Focus(
         autofocus: true,
@@ -254,298 +271,483 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             final width = MediaQuery.of(context).size.width;
             final isDesktopLayout = width >= 840;
             final selected = widget.manager.selectedConversation;
-            final canShowSideDrawer =
-                isDesktopLayout && width >= 1120 && _infoDrawerOpen && selected != null;
+            final canShowSideDrawer = isDesktopLayout &&
+                width >= 1120 &&
+                _infoDrawerOpen &&
+                selected != null;
 
             if (isDesktopLayout) {
-              return Scaffold(
-                key: const Key('desktop_workspace_shell'),
-                body: Row(
-                  children: [
-                    _buildAccountRail(session),
-                    SizedBox(
-                      width: 318,
-                      child: _buildConversationColumn(session, isDesktop: true),
-                    ),
-                    VerticalDivider(
-                        width: 1, color: context.fdbColors.dividerColor),
-                    Expanded(
-                      child: _buildChatArea(
-                        selected,
-                        onToggleInfo: () {
-                          if (selected == null) return;
-                          if (width >= 1120) {
-                            setState(() => _infoDrawerOpen = !_infoDrawerOpen);
-                          } else {
-                            _openMobileInfoDrawer(selected);
-                          }
-                        },
-                      ),
-                    ),
-                    if (canShowSideDrawer) ...[
-                      VerticalDivider(
-                          width: 1, color: context.fdbColors.dividerColor),
-                      SizedBox(
-                        key: const Key('desktop_info_media_drawer'),
-                        width: 320,
-                        child: InfoMediaDrawer(
-                          manager: widget.manager,
-                          conversation: selected,
-                          onClose: () =>
-                              setState(() => _infoDrawerOpen = false),
-                          onJumpToMessage: (msg) => _chatPaneKey.currentState
-                              ?.jumpToMessage(msg.messageId),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
+              return _buildDesktopShell(
+                session: session,
+                selected: selected,
+                width: width,
+                canShowSideDrawer: canShowSideDrawer,
               );
             }
 
-            // Mobile adaptive layout (< 840px)
-            if (_mobileInChat && selected != null) {
-              return Scaffold(
-                key: const Key('mobile_chat_scaffold'),
-                body: SafeArea(
-                  child: ChatPane(
-                    key: _chatPaneKey,
-                    manager: widget.manager,
-                    conversation: selected,
-                    onBackMobile: () => setState(() => _mobileInChat = false),
-                    onToggleInfoDrawer: () => _openMobileInfoDrawer(selected),
-                  ),
-                ),
-              );
-            }
-
-            return Scaffold(
-              key: const Key('mobile_workspace_shell'),
-              appBar: AppBar(
-                title: Row(
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: Image.asset(BrandConfig.logoAsset,
-                          width: 26, height: 26),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '${BrandConfig.appName} · ${session.profile.nickname}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ],
-                ),
-                actions: [
-                  IconButton(
-                    tooltip: '快捷群发',
-                    icon: const FdbIcon(FdbIconName.broadcast, size: 20),
-                    onPressed: _openBroadcast,
-                  ),
-                  IconButton(
-                    tooltip: '新建聊天/群聊',
-                    icon: const FdbIcon(FdbIconName.add, size: 20),
-                    onPressed: _showNewChatDialog,
-                  ),
-                ],
-              ),
-              drawer: _buildMobileDrawer(session),
-              body: _buildConversationColumn(session, isDesktop: false),
-            );
+            return _buildMobileShell(session: session, selected: selected);
           },
         ),
       ),
     );
   }
 
-  Widget _buildAccountRail(AccountSession active) {
+  /// 1:1 Official Telegram Desktop 3-column shell + 274px slide-out drawer.
+  Widget _buildDesktopShell({
+    required AccountSession session,
+    required ChatConversation? selected,
+    required double width,
+    required bool canShowSideDrawer,
+  }) {
     final fdb = context.fdbColors;
-    return Container(
-      width: 68,
-      color: fdb.railBg,
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Column(
+    return Scaffold(
+      key: const Key('desktop_workspace_shell'),
+      body: Stack(
         children: [
-          Tooltip(
-            message: '${BrandConfig.appName} v${BrandConfig.versionName}',
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Image.asset(BrandConfig.logoAsset, width: 42, height: 42),
+          Row(
+            children: [
+              // 1. Official 72px vertical Folder Rail (`windowFiltersWidth: 72px`)
+              _buildTgFolderRail(session, fdb),
+              // 2. Resizable Conversation List Column (260px ~ 460px, default 320px)
+              SizedBox(
+                width: _sidebarWidth,
+                child: _buildConversationColumn(session, isDesktop: true),
+              ),
+              // Draggable hairline splitter matching TG Desktop
+              MouseRegion(
+                cursor: SystemMouseCursors.resizeColumn,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onHorizontalDragUpdate: (d) {
+                    setState(() {
+                      _sidebarWidth =
+                          (_sidebarWidth + d.delta.dx).clamp(260.0, 460.0);
+                    });
+                  },
+                  child: Container(
+                    width: 4,
+                    color: Colors.transparent,
+                    child: Center(
+                      child: Container(width: 1, color: fdb.dividerColor),
+                    ),
+                  ),
+                ),
+              ),
+              // 3. Main Chat Area
+              Expanded(
+                child: _buildChatArea(
+                  selected,
+                  onToggleInfo: () {
+                    if (selected == null) return;
+                    if (width >= 1120) {
+                      setState(() => _infoDrawerOpen = !_infoDrawerOpen);
+                    } else {
+                      _openMobileInfoDrawer(selected);
+                    }
+                  },
+                ),
+              ),
+              // 4. Optional Right 300px Info & 5-Tab Shared Media Drawer
+              if (canShowSideDrawer) ...[
+                Container(width: 1, color: fdb.dividerColor),
+                SizedBox(
+                  key: const Key('desktop_info_media_drawer'),
+                  width: 300,
+                  child: InfoMediaDrawer(
+                    manager: widget.manager,
+                    conversation: selected!,
+                    onClose: () => setState(() => _infoDrawerOpen = false),
+                    onJumpToMessage: (msg) =>
+                        _chatPaneKey.currentState?.jumpToMessage(msg.messageId),
+                  ),
+                ),
+              ],
+            ],
+          ),
+
+          // Scrim + Animated 274px Telegram Slide-out Main Menu Drawer
+          if (_desktopDrawerOpen)
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: () => setState(() => _desktopDrawerOpen = false),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  color: Colors.black.withValues(alpha: 0.38),
+                ),
+              ),
+            ),
+          AnimatedPositioned(
+            duration: const Duration(milliseconds: 210),
+            curve: Curves.easeOutCubic,
+            top: 0,
+            bottom: 0,
+            left: _desktopDrawerOpen ? 0 : -280,
+            child: IgnorePointer(
+              ignoring: !_desktopDrawerOpen,
+              child: TgMainDrawer(
+                key: const Key('tg_desktop_main_drawer'),
+                manager: widget.manager,
+                lockService: widget.lockService,
+                onClose: () => setState(() => _desktopDrawerOpen = false),
+                onNewGroup: () => _showNewChatDialog(defaultGroup: true),
+                onAddContact: () => _showNewChatDialog(defaultGroup: false),
+                onAddAccount: _openAddAccount,
+                onOpenBroadcast: _openBroadcast,
+                onOpenFolders: _openFolders,
+                onOpenAdmin: _openAdmin,
+                onOpenSettings: _openSettings,
+                onOpenSavedMessages: () => widget.manager.openSavedMessages(),
+              ),
             ),
           ),
-          const SizedBox(height: 14),
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 14),
-            child: Divider(color: Colors.white24, height: 1),
-          ),
-          const SizedBox(height: 12),
-          // Multi-Account Workspace Switcher
-          Expanded(
-            child: ListView(
-              children: [
-                ...widget.manager.sessions.map((s) {
-                  final isSelected =
-                      s.profile.accountId == active.profile.accountId;
-                  final unread = s.totalUnread;
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: Tooltip(
-                      message:
-                          '${s.profile.nickname} (@${s.profile.username})${s.connected ? ' · 在线' : ' · 离线'}',
-                      child: InkWell(
-                        onTap: () =>
-                            widget.manager.switchAccount(s.profile.accountId),
-                        child: Center(
-                          child: Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.all(2.5),
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: isSelected
-                                        ? BrandConfig.primaryLight
-                                        : Colors.transparent,
-                                    width: 2.5,
-                                  ),
-                                ),
-                                child: CircleAvatar(
-                                  radius: 20,
-                                  backgroundColor: isSelected
-                                      ? BrandConfig.primaryColor
-                                      : Colors.white12,
-                                  child: Text(
-                                    s.profile.nickname.characters.first,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                right: 0,
-                                bottom: 0,
-                                child: Container(
-                                  width: 11,
-                                  height: 11,
-                                  decoration: BoxDecoration(
-                                    color: s.connected
-                                        ? const Color(0xFF22C55E)
-                                        : Colors.grey,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                        color: fdb.railBg, width: 2),
-                                  ),
-                                ),
-                              ),
-                              if (unread > 0)
-                                Positioned(
-                                  right: -4,
-                                  top: -4,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 5, vertical: 1.5),
-                                    decoration: BoxDecoration(
-                                      color: Colors.redAccent,
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    child: Text(
-                                      unread > 99 ? '99+' : '$unread',
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
+        ],
+      ),
+    );
+  }
+
+  /// 1:1 Official Telegram Desktop 72px vertical Folder Rail.
+  Widget _buildTgFolderRail(AccountSession session, FaDianBaoColors fdb) {
+    final otherAccountsUnread = widget.manager.sessions
+        .where((s) => s.profile.accountId != session.profile.accountId)
+        .fold<int>(0, (sum, s) => sum + s.totalUnread);
+    final folders = session.folders;
+
+    return Container(
+      key: const Key('tg_folder_rail'),
+      width: 72,
+      color: fdb.railBg,
+      child: Column(
+        children: [
+          // Top 54px Hamburger Menu trigger (`dialogs/dialogs_menu`)
+          SizedBox(
+            height: 54,
+            width: 72,
+            child: InkWell(
+              key: const Key('tg_hamburger_btn'),
+              onTap: () => setState(() => _desktopDrawerOpen = true),
+              child: Center(
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    FdbIcon(FdbIconName.menu,
+                        size: 22, color: fdb.railIconFg),
+                    if (otherAccountsUnread > 0)
+                      Positioned(
+                        right: -4,
+                        top: -4,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: fdb.unreadBg,
+                            shape: BoxShape.circle,
                           ),
                         ),
                       ),
-                    ),
-                  );
-                }),
-                Center(
-                  child: IconButton(
-                    tooltip: '添加新账号到多账号工作区',
-                    onPressed: _openAddAccount,
-                    icon: const FdbIcon(FdbIconName.addAccount,
-                        color: Colors.white70, size: 22),
-                  ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          // Vertical Folder Tabs
+          Expanded(
+            child: ListView(
+              padding: EdgeInsets.zero,
+              children: [
+                _folderRailItem(
+                  icon: FdbIconName.folderAll,
+                  label: '全部会话',
+                  selected: widget.manager.selectedFolderId == null,
+                  unreadCount: widget.manager.folderUnreadCount(null),
+                  onTap: () => widget.manager.selectFolder(null),
+                  fdb: fdb,
+                ),
+                ...folders.map((f) => _folderRailItem(
+                      icon: FdbIconName.folderFromKey(f.iconName),
+                      label: f.name,
+                      selected: widget.manager.selectedFolderId == f.id,
+                      unreadCount: widget.manager.folderUnreadCount(f.id),
+                      onTap: () => widget.manager.selectFolder(f.id),
+                      fdb: fdb,
+                    )),
+                _folderRailItem(
+                  icon: FdbIconName.folderEdit,
+                  label: '编辑',
+                  selected: false,
+                  unreadCount: 0,
+                  onTap: _openFolders,
+                  fdb: fdb,
                 ),
               ],
             ),
           ),
-          // Tool shortcuts using FdbIcon
-          IconButton(
-            tooltip: '收藏夹（Saved Messages）',
-            onPressed: () => widget.manager.openSavedMessages(),
-            icon: const FdbIcon(FdbIconName.savedMessages,
-                color: Colors.white70, size: 20),
-          ),
-          IconButton(
-            tooltip: '快捷跳转 (Ctrl+K)',
-            onPressed: _openQuickSwitcher,
-            icon: const FdbIcon(FdbIconName.search,
-                color: Colors.white70, size: 20),
-          ),
-          IconButton(
-            tooltip: '快捷群发工作台',
-            onPressed: _openBroadcast,
-            icon: const FdbIcon(FdbIconName.broadcast,
-                color: Colors.white70, size: 20),
-          ),
-          IconButton(
-            tooltip: '标签分组管理',
-            onPressed: _openFolders,
-            icon: const FdbIcon(FdbIconName.settingsFolders,
-                color: Colors.white70, size: 20),
-          ),
-          if (active.profile.isAdmin)
-            IconButton(
-              tooltip: '私有管理后台',
-              onPressed: _openAdmin,
-              icon: const FdbIcon(FdbIconName.admin,
-                  color: Color(0xFF4ADE80), size: 20),
+          // Bottom subtle brand badge tooltip
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Tooltip(
+              message: '${BrandConfig.appName} v${BrandConfig.versionName}',
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.asset(BrandConfig.logoAsset, width: 28, height: 28),
+              ),
             ),
-          if (widget.lockService.isEnabled)
-            IconButton(
-              tooltip: '立即锁定工作区',
-              onPressed: widget.lockService.lockNow,
-              icon: const FdbIcon(FdbIconName.dialogsLockOn,
-                  color: Colors.amberAccent, size: 20),
-            ),
-          IconButton(
-            tooltip: '切换浅色 / 深色主题',
-            onPressed: () {
-              final next = widget.manager.themeMode == ThemeMode.dark
-                  ? ThemeMode.light
-                  : ThemeMode.dark;
-              widget.manager.setThemeMode(next);
-            },
-            icon: FdbIcon(
-              FdbIconName.nightMode,
-              color: widget.manager.themeMode == ThemeMode.dark
-                  ? const Color(0xFF4ADE80)
-                  : Colors.white70,
-              size: 20,
-            ),
-          ),
-          IconButton(
-            tooltip: '设置与更新',
-            onPressed: _openSettings,
-            icon: const FdbIcon(FdbIconName.settings,
-                color: Colors.white70, size: 20),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _folderRailItem({
+    required FdbIconName icon,
+    required String label,
+    required bool selected,
+    required int unreadCount,
+    required VoidCallback onTap,
+    required FaDianBaoColors fdb,
+  }) {
+    final fg = selected ? fdb.railIconActiveFg : fdb.railIconFg;
+    return Material(
+      color: selected ? fdb.railActiveBg : Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: SizedBox(
+          height: 62,
+          width: 72,
+          child: Stack(
+            children: [
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FdbIcon(icon, size: 24, color: fg),
+                    const SizedBox(height: 4),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w400,
+                          color: fg,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (unreadCount > 0)
+                Positioned(
+                  right: 8,
+                  top: 7,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: fdb.unreadBg,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Text(
+                      unreadCount > 99 ? '99+' : '$unreadCount',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 1:1 Official Telegram Android layout (`< 840px`).
+  Widget _buildMobileShell({
+    required AccountSession session,
+    required ChatConversation? selected,
+  }) {
+    final fdb = context.fdbColors;
+    if (_mobileInChat && selected != null) {
+      return Scaffold(
+        key: const Key('mobile_chat_scaffold'),
+        body: SafeArea(
+          child: ChatPane(
+            key: _chatPaneKey,
+            manager: widget.manager,
+            conversation: selected,
+            onBackMobile: () => setState(() => _mobileInChat = false),
+            onToggleInfoDrawer: () => _openMobileInfoDrawer(selected),
+          ),
+        ),
+      );
+    }
+
+    final folders = session.folders;
+    return Scaffold(
+      key: const Key('mobile_workspace_shell'),
+      appBar: AppBar(
+        backgroundColor: fdb.drawerCoverBg,
+        foregroundColor: Colors.white,
+        titleSpacing: 4,
+        title: _mobileSearching
+            ? TextField(
+                controller: _searchCtrl,
+                autofocus: true,
+                style: const TextStyle(color: Colors.white, fontSize: 16),
+                cursorColor: Colors.white,
+                decoration: InputDecoration(
+                  hintText: '搜索会话或消息...',
+                  hintStyle:
+                      TextStyle(color: Colors.white.withValues(alpha: 0.72)),
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  filled: false,
+                  isDense: true,
+                ),
+                onChanged: (_) => setState(() {}),
+              )
+            : const Text(
+                BrandConfig.appName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 19, fontWeight: FontWeight.w600),
+              ),
+        actions: [
+          IconButton(
+            tooltip: _mobileSearching ? '关闭搜索' : '搜索',
+            icon: FdbIcon(
+              _mobileSearching ? FdbIconName.clear : FdbIconName.search,
+              size: 20,
+              color: Colors.white,
+            ),
+            onPressed: () {
+              setState(() {
+                _mobileSearching = !_mobileSearching;
+                if (!_mobileSearching) _searchCtrl.clear();
+              });
+            },
+          ),
+        ],
+        // Underlined Horizontal Folder TabBar matching Telegram Android!
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(40),
+          child: SizedBox(
+            height: 40,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: [
+                _mobileFolderTab(
+                  label: '全部会话',
+                  unread: widget.manager.folderUnreadCount(null),
+                  selected: widget.manager.selectedFolderId == null,
+                  onTap: () => widget.manager.selectFolder(null),
+                ),
+                ...folders.map((f) => _mobileFolderTab(
+                      label: f.name,
+                      unread: widget.manager.folderUnreadCount(f.id),
+                      selected: widget.manager.selectedFolderId == f.id,
+                      onTap: () => widget.manager.selectFolder(f.id),
+                    )),
+              ],
+            ),
+          ),
+        ),
+      ),
+      drawer: Drawer(
+        width: 274,
+        child: SafeArea(
+          child: TgMainDrawer(
+            manager: widget.manager,
+            lockService: widget.lockService,
+            onClose: () => Navigator.of(context).pop(),
+            onNewGroup: () => _showNewChatDialog(defaultGroup: true),
+            onAddContact: () => _showNewChatDialog(defaultGroup: false),
+            onAddAccount: _openAddAccount,
+            onOpenBroadcast: _openBroadcast,
+            onOpenFolders: _openFolders,
+            onOpenAdmin: _openAdmin,
+            onOpenSettings: _openSettings,
+            onOpenSavedMessages: () async {
+              await widget.manager.openSavedMessages();
+              if (mounted) setState(() => _mobileInChat = true);
+            },
+          ),
+        ),
+      ),
+      body: _buildConversationColumn(session, isDesktop: false),
+      // Iconic Telegram Android circular compose FAB
+      floatingActionButton: FloatingActionButton(
+        key: const Key('tg_mobile_compose_fab'),
+        backgroundColor: fdb.accent,
+        foregroundColor: Colors.white,
+        shape: const CircleBorder(),
+        onPressed: () => _showNewChatDialog(defaultGroup: false),
+        child: const FdbIcon(FdbIconName.edit, size: 22, color: Colors.white),
+      ),
+    );
+  }
+
+  Widget _mobileFolderTab({
+    required String label,
+    required int unread,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? Colors.white : Colors.transparent,
+              width: 3,
+            ),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                color: selected
+                    ? Colors.white
+                    : Colors.white.withValues(alpha: 0.72),
+                fontSize: 13.5,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
+            if (unread > 0) ...[
+              const SizedBox(width: 5),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: selected ? 0.95 : 0.35),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '$unread',
+                  style: TextStyle(
+                    color: selected
+                        ? context.fdbColors.drawerCoverBg
+                        : Colors.white,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -556,166 +758,106 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     final query = _searchCtrl.text;
     final convs = widget.manager.filteredConversations(query);
     final archived = widget.manager.archivedConversations;
-    final folders = session.folders;
+    final update = widget.manager.availableUpdate;
 
     return Container(
       color: fdb.sidebarBg,
       child: Column(
         children: [
+          // 54px Top Pill Search Bar on Desktop (aligned with 54px Chat Header!)
           if (isDesktop)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                session.profile.nickname,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            if (session.profile.isDemo)
-                              Container(
-                                margin: const EdgeInsets.only(left: 6),
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 6, vertical: 1.5),
-                                decoration: BoxDecoration(
-                                  color: BrandConfig.primaryColor
-                                      .withValues(alpha: 0.14),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: const Text(
-                                  '本地体验',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                    color: BrandConfig.primaryColor,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        Text(
-                          session.connected ? '私有安全通道在线' : '离线（重连中）',
-                          style: TextStyle(fontSize: 11, color: fdb.subtleText),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '新建私聊或群聊',
-                    icon: const FdbIcon(FdbIconName.edit, size: 19),
-                    onPressed: _showNewChatDialog,
-                  ),
-                ],
-              ),
-            ),
-          // Search bar
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-            child: TextField(
-              controller: _searchCtrl,
-              decoration: InputDecoration(
-                hintText: isDesktop ? '搜索会话 / Ctrl+K 速切...' : '搜索联系人、群聊或消息...',
-                prefixIcon: const Padding(
-                  padding: EdgeInsets.all(11),
-                  child: FdbIcon(FdbIconName.search, size: 17),
+            Container(
+              height: 54,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              alignment: Alignment.center,
+              child: Container(
+                height: 34,
+                decoration: BoxDecoration(
+                  color: fdb.filterInputBg,
+                  borderRadius: BorderRadius.circular(18),
                 ),
-                suffixIcon: _searchCtrl.text.isNotEmpty
-                    ? IconButton(
-                        icon: const FdbIcon(FdbIconName.clear, size: 15),
+                child: Row(
+                  children: [
+                    const SizedBox(width: 12),
+                    FdbIcon(FdbIconName.search,
+                        size: 16, color: fdb.subtleText),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _searchCtrl,
+                        style: const TextStyle(fontSize: 13.5),
+                        decoration: InputDecoration(
+                          hintText: '搜索',
+                          hintStyle:
+                              TextStyle(fontSize: 13.5, color: fdb.subtleText),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          filled: false,
+                          isDense: true,
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ),
+                    if (_searchCtrl.text.isNotEmpty)
+                      IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
+                        icon: FdbIcon(FdbIconName.clear,
+                            size: 14, color: fdb.subtleText),
                         onPressed: () {
                           _searchCtrl.clear();
                           setState(() {});
                         },
                       )
-                    : null,
-                isDense: true,
+                    else
+                      const SizedBox(width: 10),
+                  ],
+                ),
               ),
-              onChanged: (_) => setState(() {}),
             ),
-          ),
-          // Folder / Tag horizontal filter tabs with FdbIcon folder icons
-          SizedBox(
-            height: 38,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ChoiceChip(
-                    avatar: const FdbIcon(FdbIconName.folderAll, size: 14),
-                    label: const Text('全部', style: TextStyle(fontSize: 12)),
-                    selected: widget.manager.selectedFolderId == null,
-                    onSelected: (_) => widget.manager.selectFolder(null),
-                  ),
-                ),
-                ...folders.map((f) => Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: ChoiceChip(
-                        avatar: FdbIcon(
-                          FdbIconName.folderFromKey(f.iconName),
-                          size: 14,
-                        ),
-                        label: Text(f.name, style: const TextStyle(fontSize: 12)),
-                        selected: widget.manager.selectedFolderId == f.id,
-                        onSelected: (_) => widget.manager.selectFolder(f.id),
-                      ),
-                    )),
-                ActionChip(
-                  avatar: const FdbIcon(FdbIconName.add, size: 14),
-                  label: const Text('分组', style: TextStyle(fontSize: 12)),
-                  onPressed: _openFolders,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 6),
-          Divider(height: 1, color: fdb.dividerColor),
 
-          // Collapsible Archive section (when searching is empty)
+          // Collapsible Archive section
           if (query.trim().isEmpty &&
               widget.manager.selectedFolderId == null &&
               archived.isNotEmpty)
             Column(
               children: [
-                Material(
-                  color: fdb.dividerColor.withValues(alpha: 0.22),
-                  child: InkWell(
-                    onTap: () => setState(() => _showArchived = !_showArchived),
+                InkWell(
+                  onTap: () => setState(() => _showArchived = !_showArchived),
+                  child: SizedBox(
+                    height: 48,
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 9),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
                       child: Row(
                         children: [
-                          CircleAvatar(
-                            radius: 14,
-                            backgroundColor: fdb.subtleText.withValues(alpha: 0.2),
-                            child: FdbIcon(
-                              _showArchived
-                                  ? FdbIconName.archiveOpen
-                                  : FdbIconName.archive,
-                              size: 15,
-                              color: fdb.subtleText,
+                          Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: fdb.unreadMutedBg,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Center(
+                              child: FdbIcon(
+                                _showArchived
+                                    ? FdbIconName.archiveOpen
+                                    : FdbIconName.archive,
+                                size: 18,
+                                color: Colors.white,
+                              ),
                             ),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 12),
                           Expanded(
                             child: Text(
                               '已归档会话 (${archived.length})',
                               style: const TextStyle(
-                                  fontSize: 13, fontWeight: FontWeight.w600),
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                           if (session.archivedUnread > 0)
@@ -723,16 +865,17 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 6, vertical: 1.5),
                               decoration: BoxDecoration(
-                                color: fdb.subtleText,
+                                color: fdb.unreadMutedBg,
                                 borderRadius: BorderRadius.circular(10),
                               ),
                               child: Text(
                                 '${session.archivedUnread}',
                                 style: const TextStyle(
-                                    color: Colors.white, fontSize: 10.5),
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600),
                               ),
                             ),
-                          const SizedBox(width: 4),
                           Icon(
                             _showArchived
                                 ? Icons.expand_less
@@ -747,7 +890,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                 ),
                 if (_showArchived)
                   ...archived.map((c) {
-                    final selected =
+                    final selected = isDesktop &&
                         widget.manager.selectedChannelKey == c.channelKey;
                     return _buildConvTile(c, selected, isDesktop, fdb);
                   }),
@@ -755,12 +898,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               ],
             ),
 
-          // Main Conversation list
+          // Main 62px High-Density Conversation List
           Expanded(
             child: convs.isEmpty
                 ? Center(
                     child: Text(
-                      '暂无会话，点击右上角添加好友或建群',
+                      '暂无会话，点击左上角 ☰ 添加好友或建群',
                       style: TextStyle(color: fdb.subtleText, fontSize: 13),
                     ),
                   )
@@ -768,17 +911,75 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     itemCount: convs.length,
                     itemBuilder: (ctx, i) {
                       final c = convs[i];
-                      final selected =
+                      final selected = isDesktop &&
                           widget.manager.selectedChannelKey == c.channelKey;
                       return _buildConvTile(c, selected, isDesktop, fdb);
                     },
                   ),
           ),
+
+          // Iconic Telegram Desktop bottom-left "UPDATE" solid pill banner!
+          if (update != null || widget.manager.isDownloadingUpdate)
+            _buildBottomUpdateBanner(fdb),
         ],
       ),
     );
   }
 
+  Widget _buildBottomUpdateBanner(FaDianBaoColors fdb) {
+    final update = widget.manager.availableUpdate;
+    final progress = widget.manager.updateDownloadProgress;
+    final downloading = widget.manager.isDownloadingUpdate;
+
+    return Material(
+      key: const Key('tg_update_banner'),
+      color: fdb.dialogActiveBg,
+      child: InkWell(
+        onTap: downloading ? null : () => widget.manager.startInAppUpdate(),
+        child: SizedBox(
+          height: 46,
+          width: double.infinity,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const FdbIcon(FdbIconName.download,
+                      size: 16, color: Colors.white),
+                  const SizedBox(width: 8),
+                  Text(
+                    downloading
+                        ? '正在更新 ${((progress ?? 0) * 100).round()}%...'
+                        : '更新${BrandConfig.appName} v${update?.versionName ?? ''}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.3,
+                    ),
+                  ),
+                ],
+              ),
+              if (downloading && progress != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                  child: LinearProgressIndicator(
+                    value: progress,
+                    minHeight: 3,
+                    backgroundColor: Colors.white24,
+                    valueColor:
+                        const AlwaysStoppedAnimation<Color>(Colors.white),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 1:1 Official Telegram Desktop `62px` conversation row (`dialogsRowHeight: 62px`).
   Widget _buildConvTile(
     ChatConversation c,
     bool selected,
@@ -786,159 +987,199 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     FaDianBaoColors fdb,
   ) {
     final timeStr = DateFormat('HH:mm').format(c.lastMessageAt);
-    return Material(
-      color: selected
-          ? BrandConfig.primaryColor.withValues(alpha: 0.12)
-          : Colors.transparent,
-      child: GestureDetector(
-        onSecondaryTapDown: (d) => _showConvContextMenu(c, d.globalPosition),
-        onLongPressStart: (d) => _showConvContextMenu(c, d.globalPosition),
-        child: InkWell(
-          onTap: () async {
-            await widget.manager.selectConversation(c);
-            if (!isDesktop && mounted) {
-              setState(() => _mobileInChat = true);
-            }
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              children: [
-                CircleAvatar(
-                  radius: 23,
-                  backgroundColor: c.isSavedMessages
-                      ? BrandConfig.primaryColor
-                      : (c.isGroup
-                          ? const Color(0xFF0EA5E9).withValues(alpha: 0.16)
-                          : BrandConfig.primaryColor.withValues(alpha: 0.15)),
-                  child: FdbIcon(
-                    c.isSavedMessages
-                        ? FdbIconName.savedMessages
-                        : (c.isGroup ? FdbIconName.groups : FdbIconName.profile),
-                    size: 21,
-                    color: c.isSavedMessages
-                        ? Colors.white
-                        : (c.isGroup
-                            ? const Color(0xFF0284C7)
-                            : BrandConfig.primaryColor),
-                  ),
-                ),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+    final isHovered = _hoveredChannelKey == c.channelKey && !selected;
+    final rowBg = selected
+        ? fdb.dialogActiveBg
+        : (isHovered ? fdb.dialogHoverBg : Colors.transparent);
+    final titleColor = selected ? Colors.white : null;
+    final subColor =
+        selected ? Colors.white.withValues(alpha: 0.88) : fdb.subtleText;
+    final timeColor =
+        selected ? Colors.white.withValues(alpha: 0.85) : fdb.subtleText;
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hoveredChannelKey = c.channelKey),
+      onExit: (_) {
+        if (_hoveredChannelKey == c.channelKey) {
+          setState(() => _hoveredChannelKey = null);
+        }
+      },
+      child: Material(
+        color: rowBg,
+        child: GestureDetector(
+          onSecondaryTapDown: (d) => _showConvContextMenu(c, d.globalPosition),
+          onLongPressStart: (d) => _showConvContextMenu(c, d.globalPosition),
+          child: InkWell(
+            hoverColor: Colors.transparent,
+            onTap: () async {
+              await widget.manager.selectConversation(c);
+              if (!isDesktop && mounted) {
+                setState(() => _mobileInChat = true);
+              }
+            },
+            child: SizedBox(
+              height: 62,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Row(
+                  children: [
+                    TgPeerAvatar.fromConversation(c, size: 46),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (c.isPinned)
-                            const Padding(
-                              padding: EdgeInsets.only(right: 4),
-                              child: FdbIcon(FdbIconName.dialogsPinned,
-                                  size: 13, color: BrandConfig.primaryColor),
-                            ),
-                          Expanded(
-                            child: Text(
-                              c.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ),
-                          if (c.isMuted)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 4),
-                              child: FdbIcon(FdbIconName.dialogsMute,
-                                  size: 13, color: fdb.subtleText),
-                            ),
-                          Text(timeStr,
-                              style: TextStyle(
-                                  fontSize: 11, color: fdb.subtleText)),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          if (c.hasDraft)
-                            Expanded(
-                              child: RichText(
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                text: TextSpan(
+                          Row(
+                            children: [
+                              if (c.isGroup)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: FdbIcon(
+                                    FdbIconName.groups,
+                                    size: 14,
+                                    color: selected
+                                        ? Colors.white.withValues(alpha: 0.9)
+                                        : fdb.subtleText,
+                                  ),
+                                ),
+                              Expanded(
+                                child: Text(
+                                  c.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                      fontSize: 12.5, color: fdb.subtleText),
-                                  children: [
-                                    const TextSpan(
-                                      text: '[草稿] ',
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                    color: titleColor,
+                                  ),
+                                ),
+                              ),
+                              if (c.isMuted)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: FdbIcon(
+                                    FdbIconName.dialogsMute,
+                                    size: 13,
+                                    color: timeColor,
+                                  ),
+                                ),
+                              Text(
+                                timeStr,
+                                style:
+                                    TextStyle(fontSize: 11.5, color: timeColor),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 3.5),
+                          Row(
+                            children: [
+                              if (c.hasDraft)
+                                Expanded(
+                                  child: RichText(
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    text: TextSpan(
                                       style: TextStyle(
-                                        color: Colors.redAccent,
-                                        fontWeight: FontWeight.w700,
-                                      ),
+                                          fontSize: 13, color: subColor),
+                                      children: [
+                                        TextSpan(
+                                          text: '草稿: ',
+                                          style: TextStyle(
+                                            color: selected
+                                                ? Colors.white
+                                                : fdb.draftFg,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        TextSpan(text: c.draftText),
+                                      ],
                                     ),
-                                    TextSpan(text: c.draftText),
-                                  ],
+                                  ),
+                                )
+                              else ...[
+                                if (c.hasRecalled)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 4),
+                                    child: FdbIcon(
+                                      FdbIconName.shield,
+                                      size: 13,
+                                      color: selected
+                                          ? Colors.amber.shade200
+                                          : Colors.amber.shade700,
+                                    ),
+                                  ),
+                                Expanded(
+                                  child: Text(
+                                    c.lastMessage,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style:
+                                        TextStyle(fontSize: 13, color: subColor),
+                                  ),
                                 ),
-                              ),
-                            )
-                          else ...[
-                            if (c.hasRecalled)
-                              const Padding(
-                                padding: EdgeInsets.only(right: 4),
-                                child: FdbIcon(FdbIconName.shield,
-                                    size: 13, color: Colors.amber),
-                              ),
-                            Expanded(
-                              child: Text(
-                                c.lastMessage,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 12.5, color: fdb.subtleText),
-                              ),
-                            ),
-                          ],
-                          if (c.hasUnreadMention)
-                            Container(
-                              margin: const EdgeInsets.only(left: 5),
-                              width: 20,
-                              height: 20,
-                              decoration: const BoxDecoration(
-                                color: BrandConfig.primaryColor,
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Center(
-                                child: FdbIcon(FdbIconName.dialogsMention,
-                                    size: 12, color: Colors.white),
-                              ),
-                            ),
-                          if (c.unreadCount > 0)
-                            Container(
-                              margin: const EdgeInsets.only(left: 5),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 7, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: c.isMuted
-                                    ? fdb.subtleText.withValues(alpha: 0.65)
-                                    : BrandConfig.primaryColor,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Text(
-                                '${c.unreadCount}',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
+                              ],
+                              if (c.hasUnreadMention)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 5),
+                                  width: 20,
+                                  height: 20,
+                                  decoration: BoxDecoration(
+                                    color:
+                                        selected ? Colors.white : fdb.unreadBg,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Center(
+                                    child: FdbIcon(
+                                      FdbIconName.dialogsMention,
+                                      size: 12,
+                                      color: selected
+                                          ? fdb.dialogActiveBg
+                                          : Colors.white,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ),
+                              if (c.unreadCount > 0)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 5),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6.5, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: selected
+                                        ? Colors.white
+                                        : (c.isMuted
+                                            ? fdb.unreadMutedBg
+                                            : fdb.unreadBg),
+                                    borderRadius: BorderRadius.circular(11),
+                                  ),
+                                  child: Text(
+                                    '${c.unreadCount}',
+                                    style: TextStyle(
+                                      color: selected
+                                          ? fdb.dialogActiveBg
+                                          : Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                )
+                              else if (c.isPinned)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 6),
+                                  child: FdbIcon(
+                                    FdbIconName.dialogsPinned,
+                                    size: 14,
+                                    color: timeColor,
+                                  ),
+                                ),
+                            ],
+                          ),
                         ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -950,26 +1191,26 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     ChatConversation? conv, {
     required VoidCallback onToggleInfo,
   }) {
+    final fdb = context.fdbColors;
     if (conv == null) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(22),
-              child: Image.asset(BrandConfig.logoAsset, width: 72, height: 72),
+      return ColoredBox(
+        color: fdb.chatCanvasBg,
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+            decoration: BoxDecoration(
+              color: fdb.servicePillBg,
+              borderRadius: BorderRadius.circular(16),
             ),
-            const SizedBox(height: 14),
-            const Text(
-              BrandConfig.appName,
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            child: const Text(
+              '选择一个聊天开始发送消息',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-            const SizedBox(height: 6),
-            Text(
-              '在左侧选择一个会话开始私有安全通讯',
-              style: TextStyle(color: context.fdbColors.subtleText),
-            ),
-          ],
+          ),
         ),
       );
     }
@@ -979,126 +1220,6 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       conversation: conv,
       onToggleInfoDrawer: onToggleInfo,
       infoDrawerOpen: _infoDrawerOpen,
-    );
-  }
-
-  Widget _buildMobileDrawer(AccountSession active) {
-    return Drawer(
-      child: SafeArea(
-        child: ListView(
-          padding: EdgeInsets.zero,
-          children: [
-            DrawerHeader(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    BrandConfig.gradientTop,
-                    BrandConfig.gradientBottom,
-                  ],
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: Image.asset(BrandConfig.logoAsset,
-                        width: 48, height: 48),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    active.profile.nickname,
-                    style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700),
-                  ),
-                  Text(
-                    '@${active.profile.username} · ${active.profile.isDemo ? '本地体验模式' : '私有节点'}',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                ],
-              ),
-            ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
-              child: Text('切换多账号工作区',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-            ),
-            ...widget.manager.sessions.map((s) => ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor:
-                        BrandConfig.primaryColor.withValues(alpha: 0.16),
-                    child: Text(s.profile.nickname.characters.first),
-                  ),
-                  title: Text(s.profile.nickname),
-                  trailing: s.totalUnread > 0
-                      ? Badge.count(count: s.totalUnread)
-                      : (s.profile.accountId == active.profile.accountId
-                          ? const Icon(Icons.check,
-                              color: BrandConfig.primaryColor)
-                          : null),
-                  onTap: () {
-                    Navigator.pop(context);
-                    widget.manager.switchAccount(s.profile.accountId);
-                  },
-                )),
-            ListTile(
-              leading: const FdbIcon(FdbIconName.addAccount, size: 20),
-              title: const Text('添加新账号'),
-              onTap: () {
-                Navigator.pop(context);
-                _openAddAccount();
-              },
-            ),
-            const Divider(),
-            ListTile(
-              leading: const FdbIcon(FdbIconName.savedMessages,
-                  size: 20, color: BrandConfig.primaryColor),
-              title: const Text('收藏夹（Saved Messages）'),
-              onTap: () async {
-                Navigator.pop(context);
-                await widget.manager.openSavedMessages();
-                if (mounted) setState(() => _mobileInChat = true);
-              },
-            ),
-            ListTile(
-              leading: const FdbIcon(FdbIconName.broadcast, size: 20),
-              title: const Text('快捷群发工作台'),
-              onTap: () {
-                Navigator.pop(context);
-                _openBroadcast();
-              },
-            ),
-            ListTile(
-              leading: const FdbIcon(FdbIconName.settingsFolders, size: 20),
-              title: const Text('自定义标签分组'),
-              onTap: () {
-                Navigator.pop(context);
-                _openFolders();
-              },
-            ),
-            if (active.profile.isAdmin)
-              ListTile(
-                leading: const FdbIcon(FdbIconName.admin, size: 20),
-                title: const Text('私有管理后台'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _openAdmin();
-                },
-              ),
-            ListTile(
-              leading: const FdbIcon(FdbIconName.settings, size: 20),
-              title: const Text('设置与壁纸 / 更新'),
-              onTap: () {
-                Navigator.pop(context);
-                _openSettings();
-              },
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

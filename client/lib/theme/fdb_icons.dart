@@ -59,6 +59,7 @@ enum FdbIconName {
   dialogsPinned('dialogs_pinned'),
   dialogsSent('dialogs_sent'),
   dialogsReceived('dialogs_received'),
+  menu('menu'),
   historyDown('history_down'),
   bubbleTail('bubble_tail'),
   play('play'),

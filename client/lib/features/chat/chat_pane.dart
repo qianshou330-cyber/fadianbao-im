@@ -15,19 +15,26 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../brand/brand_config.dart';
 import '../../core/accounts/account_manager.dart';
 import '../../core/models/models.dart';
 import '../../core/storage/account_database.dart';
 import '../../theme/fadianbao_theme.dart';
 import '../../theme/fdb_icons.dart';
+import '../shell/tg_peer_avatar.dart';
 import '../updater/update_service.dart';
 import 'chat_wallpaper.dart';
 import 'forward_dialog.dart';
 import 'image_lightbox.dart';
 import 'poll_widgets.dart';
 import 'scheduled_dialog.dart';
+import 'tg_bubble_shape.dart';
 
+/// 1:1 Telegram Desktop & Android Chat Pane:
+/// - 54px minimalist top bar (Search / Info Drawer / ⋮ More)
+/// - Authentic curved-tail bubbles (`TgBubbleContainer`) with inline bottom-right
+///   timestamp + double-tick on text messages
+/// - 46px flat borderless compose bar (Attach menu + borderless input + Emoji +
+///   dynamic Mic / Send with right-click/long-press Schedule Send)
 class ChatPane extends StatefulWidget {
   final AccountManager manager;
   final ChatConversation conversation;
@@ -64,6 +71,7 @@ class ChatPaneState extends State<ChatPane> {
   bool _isRecording = false;
   bool _isDraggingFile = false;
   bool _showScrollToBottom = false;
+  bool _hasInputText = false;
   DateTime? _recordStart;
   String? _playingMsgId;
   String? _hoveredMsgId;
@@ -95,6 +103,7 @@ class ChatPaneState extends State<ChatPane> {
   void initState() {
     super.initState();
     _inputCtrl.text = widget.conversation.draftText;
+    _hasInputText = _inputCtrl.text.trim().isNotEmpty;
     _inputCtrl.addListener(_onInputChanged);
     _scrollCtrl.addListener(_onScrollChanged);
   }
@@ -103,14 +112,13 @@ class ChatPaneState extends State<ChatPane> {
   void didUpdateWidget(covariant ChatPane oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.conversation.channelKey != widget.conversation.channelKey) {
-      // Flush previous conversation draft
       _draftTimer?.cancel();
       unawaited(widget.manager.saveDraft(oldWidget.conversation, _inputCtrl.text));
-      // Restore new conversation draft & reset per-chat transient UI state
       _inputCtrl.removeListener(_onInputChanged);
       _inputCtrl.text = widget.conversation.draftText;
       _inputCtrl.selection =
           TextSelection.collapsed(offset: _inputCtrl.text.length);
+      _hasInputText = _inputCtrl.text.trim().isNotEmpty;
       _inputCtrl.addListener(_onInputChanged);
       _replyingTo = null;
       _multiSelectMode = false;
@@ -123,7 +131,6 @@ class ChatPaneState extends State<ChatPane> {
     }
   }
 
-  /// External hook called by Ctrl+F from WorkspaceShell.
   void toggleSearchBar({bool openOnly = false}) {
     setState(() {
       _showSearch = openOnly ? true : !_showSearch;
@@ -131,7 +138,6 @@ class ChatPaneState extends State<ChatPane> {
     });
   }
 
-  /// External hook to jump to & flash a specific message (used by Pinned Banner & Info Drawer).
   void jumpToMessage(String messageId) {
     final key = _messageKeys[messageId];
     final ctx = key?.currentContext;
@@ -161,22 +167,26 @@ class ChatPaneState extends State<ChatPane> {
   }
 
   void _onInputChanged() {
-    // Debounced per-chat draft save
+    final currentText = _inputCtrl.text;
+    final nonEmpty = currentText.trim().isNotEmpty;
+    if (nonEmpty != _hasInputText) {
+      setState(() => _hasInputText = nonEmpty);
+    }
+
     _draftTimer?.cancel();
     final conv = widget.conversation;
-    final currentText = _inputCtrl.text;
     _draftTimer = Timer(const Duration(milliseconds: 300), () {
       if (mounted) {
         unawaited(widget.manager.saveDraft(conv, currentText));
       }
     });
 
-    // @ mention autocomplete detection in group chats
     if (widget.conversation.isGroup) {
       final sel = _inputCtrl.selection;
       final cursor = sel.isValid ? sel.baseOffset : currentText.length;
-      final before =
-          cursor >= 0 && cursor <= currentText.length ? currentText.substring(0, cursor) : '';
+      final before = cursor >= 0 && cursor <= currentText.length
+          ? currentText.substring(0, cursor)
+          : '';
       final match = RegExp(r'@([^\s@]*)$').firstMatch(before);
       final nextQuery = match?.group(1);
       if (nextQuery != _mentionQuery) {
@@ -227,6 +237,7 @@ class ChatPaneState extends State<ChatPane> {
     setState(() {
       _replyingTo = null;
       _mentionQuery = null;
+      _hasInputText = false;
     });
     await widget.manager.sendMessage(
       conv: widget.conversation,
@@ -271,9 +282,7 @@ class ChatPaneState extends State<ChatPane> {
         );
         _scrollToBottom();
       }
-    } catch (_) {
-      // Fall back silently to normal text paste
-    }
+    } catch (_) {}
   }
 
   Future<void> _handleDroppedFiles(List<DropItem> files) async {
@@ -582,7 +591,6 @@ class ChatPaneState extends State<ChatPane> {
     final canRecall = isMine || session.profile.isAdmin;
 
     final items = <PopupMenuEntry<String>>[
-      // Top quick emoji reaction strip
       PopupMenuItem<String>(
         enabled: false,
         height: 40,
@@ -593,12 +601,10 @@ class ChatPaneState extends State<ChatPane> {
               .map(
                 (emoji) => InkWell(
                   borderRadius: BorderRadius.circular(14),
-                  onTap: () {
-                    Navigator.pop(context, 'react:$emoji');
-                  },
+                  onTap: () => Navigator.pop(context, 'react:$emoji'),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 4, vertical: 2),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                     child: Text(emoji, style: const TextStyle(fontSize: 19)),
                   ),
                 ),
@@ -739,6 +745,7 @@ class ChatPaneState extends State<ChatPane> {
   }
 
   Future<void> _showQuickReplySheet() async {
+    final fdb = context.fdbColors;
     final replies = widget.manager.activeSession?.quickReplies ?? [];
     final picked = await showModalBottomSheet<String>(
       context: context,
@@ -760,8 +767,8 @@ class ChatPaneState extends State<ChatPane> {
             else
               ...replies.map(
                 (qr) => ListTile(
-                  leading: const FdbIcon(FdbIconName.quickReply,
-                      size: 19, color: BrandConfig.primaryColor),
+                  leading: FdbIcon(FdbIconName.quickReply,
+                      size: 19, color: fdb.accent),
                   title: Text(qr.title),
                   subtitle: Text(qr.content,
                       maxLines: 2, overflow: TextOverflow.ellipsis),
@@ -842,22 +849,70 @@ class ChatPaneState extends State<ChatPane> {
 
     Widget body = Column(
       children: [
-        _buildHeader(fdb),
+        _buildTgHeader(fdb),
+        if (widget.manager.recalledOnlyFilter)
+          Container(
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            color: fdb.recalledBannerBg,
+            child: Row(
+              children: [
+                FdbIcon(FdbIconName.shield,
+                    size: 14, color: fdb.recalledBannerText),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '当前仅显示本会话防撤回留存消息',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: fdb.recalledBannerText,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: widget.manager.toggleRecalledOnlyFilter,
+                  child: const Text('退出筛选', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+          ),
         if (_showSearch)
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            color: fdb.sidebarBg,
-            child: TextField(
-              controller: _searchCtrl,
-              autofocus: true,
-              decoration: InputDecoration(
-                hintText: '搜索当前会话内的消息或文件名...',
-                prefixIcon: const Padding(
-                  padding: EdgeInsets.all(11),
-                  child: FdbIcon(FdbIconName.search, size: 17),
+            height: 44,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              color: fdb.sidebarBg,
+              border: Border(bottom: BorderSide(color: fdb.dividerColor)),
+            ),
+            child: Row(
+              children: [
+                FdbIcon(FdbIconName.search, size: 17, color: fdb.subtleText),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _searchCtrl,
+                    autofocus: true,
+                    style: const TextStyle(fontSize: 13.5),
+                    decoration: InputDecoration(
+                      hintText: '搜索当前会话内的消息或文件名...',
+                      hintStyle: TextStyle(color: fdb.subtleText),
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      filled: false,
+                      isDense: true,
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
                 ),
-                suffixIcon: IconButton(
-                  icon: const FdbIcon(FdbIconName.clear, size: 16),
+                IconButton(
+                  icon: FdbIcon(FdbIconName.clear,
+                      size: 16, color: fdb.subtleText),
                   onPressed: () {
                     setState(() {
                       _searchCtrl.clear();
@@ -865,15 +920,12 @@ class ChatPaneState extends State<ChatPane> {
                     });
                   },
                 ),
-                isDense: true,
-              ),
-              onChanged: (_) => setState(() {}),
+              ],
             ),
           ),
 
         // Pinned Message Banner
-        if (widget.conversation.hasPinnedMessage)
-          _buildPinnedBanner(fdb),
+        if (widget.conversation.hasPinnedMessage) _buildPinnedBanner(fdb),
 
         // Message List with ChatWallpaper + Floating Scroll-to-Bottom FAB
         Expanded(
@@ -886,35 +938,26 @@ class ChatPaneState extends State<ChatPane> {
                     ? Center(
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 20, vertical: 14),
+                              horizontal: 16, vertical: 8),
                           decoration: BoxDecoration(
-                            color: fdb.sidebarBg.withValues(alpha: 0.85),
-                            borderRadius: BorderRadius.circular(14),
+                            color: fdb.servicePillBg,
+                            borderRadius: BorderRadius.circular(16),
                           ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FdbIcon(
-                                widget.manager.recalledOnlyFilter
-                                    ? FdbIconName.shield
-                                    : FdbIconName.savedMessages,
-                                size: 36,
-                                color: fdb.subtleText,
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                widget.manager.recalledOnlyFilter
-                                    ? '本会话暂无已撤回留存的消息'
-                                    : '开始在私有安全通道中发第一条消息吧',
-                                style: TextStyle(color: fdb.subtleText),
-                              ),
-                            ],
+                          child: Text(
+                            widget.manager.recalledOnlyFilter
+                                ? '本会话暂无已撤回留存的消息'
+                                : '暂无消息，发送第一条安全消息吧',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
                       )
                     : ListView.builder(
                         controller: _scrollCtrl,
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 14),
                         itemCount: msgs.length,
                         itemBuilder: (ctx, i) {
                           final m = msgs[i];
@@ -922,17 +965,19 @@ class ChatPaneState extends State<ChatPane> {
                           final next = i < msgs.length - 1 ? msgs[i + 1] : null;
                           final isMine = m.fromUid == session?.profile.uid;
 
-                          final showDateHeader =
-                              prev == null || !_isSameDay(prev.createdAt, m.createdAt);
+                          final showDateHeader = prev == null ||
+                              !_isSameDay(prev.createdAt, m.createdAt);
                           final groupedWithPrev = !showDateHeader &&
                               prev.fromUid == m.fromUid &&
-                              m.createdAt.difference(prev.createdAt).inMinutes < 2 &&
+                              m.createdAt.difference(prev.createdAt).inMinutes <
+                                  2 &&
                               !m.isRecalled &&
                               !prev.isRecalled;
                           final groupedWithNext = next != null &&
                               _isSameDay(next.createdAt, m.createdAt) &&
                               next.fromUid == m.fromUid &&
-                              next.createdAt.difference(m.createdAt).inMinutes < 2 &&
+                              next.createdAt.difference(m.createdAt).inMinutes <
+                                  2 &&
                               !m.isRecalled &&
                               !next.isRecalled;
 
@@ -942,7 +987,8 @@ class ChatPaneState extends State<ChatPane> {
                           return Column(
                             key: msgKey,
                             children: [
-                              if (showDateHeader) _buildDatePill(m.createdAt, fdb),
+                              if (showDateHeader)
+                                _buildDatePill(m.createdAt, fdb),
                               _buildMessageRow(
                                 m,
                                 isMine: isMine,
@@ -955,29 +1001,25 @@ class ChatPaneState extends State<ChatPane> {
                         },
                       ),
 
-                // Floating Scroll-to-Bottom Button
+                // Floating Scroll-to-Bottom Button (exact TG circular 40px button)
                 if (_showScrollToBottom)
                   Positioned(
-                    right: 18,
-                    bottom: 16,
+                    right: 16,
+                    bottom: 14,
                     child: Material(
-                      elevation: 4,
+                      elevation: 3,
                       shape: const CircleBorder(),
                       color: fdb.sidebarBg,
                       child: InkWell(
                         customBorder: const CircleBorder(),
                         onTap: _scrollToBottom,
-                        child: Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(color: fdb.dividerColor),
-                          ),
+                        child: SizedBox(
+                          width: 40,
+                          height: 40,
                           child: Center(
                             child: FdbIcon(
                               FdbIconName.historyDown,
-                              size: 20,
+                              size: 19,
                               color: fdb.subtleText,
                             ),
                           ),
@@ -990,29 +1032,28 @@ class ChatPaneState extends State<ChatPane> {
                 if (_isDraggingFile)
                   Positioned.fill(
                     child: Container(
-                      color: BrandConfig.primaryColor.withValues(alpha: 0.14),
+                      color: fdb.accent.withValues(alpha: 0.14),
                       child: Center(
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 28, vertical: 20),
                           decoration: BoxDecoration(
                             color: fdb.sidebarBg,
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(
-                                color: BrandConfig.primaryColor, width: 2),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: fdb.accent, width: 2),
                           ),
-                          child: const Column(
+                          child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               FdbIcon(FdbIconName.inputAttach,
-                                  size: 36, color: BrandConfig.primaryColor),
-                              SizedBox(height: 10),
+                                  size: 34, color: fdb.accent),
+                              const SizedBox(height: 10),
                               Text(
                                 '松开鼠标，立即发送文件或图片到当前会话',
                                 style: TextStyle(
-                                  fontSize: 15,
+                                  fontSize: 14.5,
                                   fontWeight: FontWeight.w700,
-                                  color: BrandConfig.primaryColor,
+                                  color: fdb.accent,
                                 ),
                               ),
                             ],
@@ -1036,11 +1077,11 @@ class ChatPaneState extends State<ChatPane> {
         // Quick Emoji Bar
         if (_showEmoji) _buildEmojiBar(fdb),
 
-        // Multi-Select Batch Action Bar OR Composer Bar
+        // Multi-Select Batch Bar OR 1:1 46px Flat Borderless Telegram Compose Bar
         if (_multiSelectMode)
           _buildMultiSelectBar(allMsgs, fdb)
         else
-          _buildComposerBar(pendingScheduled.length, fdb),
+          _buildTgComposerBar(pendingScheduled.length, fdb),
       ],
     );
 
@@ -1059,44 +1100,31 @@ class ChatPaneState extends State<ChatPane> {
     return body;
   }
 
-  Widget _buildHeader(FaDianBaoColors fdb) {
+  /// 1:1 Official Telegram Desktop `54px` minimalist Top Bar (exact 3 icons right).
+  Widget _buildTgHeader(FaDianBaoColors fdb) {
     final conv = widget.conversation;
+    final isMobile = widget.onBackMobile != null;
+
     return Container(
-      height: 62,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
+      height: 54,
+      padding: EdgeInsets.only(left: isMobile ? 4 : 16, right: 6),
       decoration: BoxDecoration(
         color: fdb.sidebarBg,
         border: Border(bottom: BorderSide(color: fdb.dividerColor)),
       ),
       child: Row(
         children: [
-          if (widget.onBackMobile != null)
+          if (isMobile) ...[
             IconButton(
               icon: const FdbIcon(FdbIconName.infoBack, size: 20),
               onPressed: widget.onBackMobile,
             ),
-          CircleAvatar(
-            radius: 20,
-            backgroundColor: conv.isSavedMessages
-                ? BrandConfig.primaryColor
-                : (conv.isGroup
-                    ? const Color(0xFF0EA5E9).withValues(alpha: 0.16)
-                    : BrandConfig.primaryColor.withValues(alpha: 0.15)),
-            child: FdbIcon(
-              conv.isSavedMessages
-                  ? FdbIconName.savedMessages
-                  : (conv.isGroup ? FdbIconName.groups : FdbIconName.profile),
-              size: 20,
-              color: conv.isSavedMessages
-                  ? Colors.white
-                  : (conv.isGroup
-                      ? const Color(0xFF0284C7)
-                      : BrandConfig.primaryColor),
-            ),
-          ),
-          const SizedBox(width: 11),
+            TgPeerAvatar.fromConversation(conv, size: 36),
+            const SizedBox(width: 10),
+          ],
           Expanded(
             child: InkWell(
+              hoverColor: Colors.transparent,
               onTap: widget.onToggleInfoDrawer,
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -1110,7 +1138,7 @@ class ChatPaneState extends State<ChatPane> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 15,
+                            fontSize: 14.5,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
@@ -1126,7 +1154,7 @@ class ChatPaneState extends State<ChatPane> {
                   Text(
                     conv.subtitle.isNotEmpty
                         ? conv.subtitle
-                        : (conv.isGroup ? '私有群聊' : '在线'),
+                        : (conv.isGroup ? '${conv.memberCount} 位成员' : '在线'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, color: fdb.subtleText),
@@ -1135,39 +1163,14 @@ class ChatPaneState extends State<ChatPane> {
               ),
             ),
           ),
-          Tooltip(
-            message: '仅查看本会话已撤回留存消息',
-            child: FilterChip(
-              selected: widget.manager.recalledOnlyFilter,
-              avatar: FdbIcon(
-                FdbIconName.shield,
-                size: 15,
-                color: widget.manager.recalledOnlyFilter
-                    ? Colors.amber.shade900
-                    : fdb.subtleText,
-              ),
-              label: const Text('防撤回留存', style: TextStyle(fontSize: 12)),
-              onSelected: (_) => widget.manager.toggleRecalledOnlyFilter(),
-            ),
-          ),
-          const SizedBox(width: 4),
           IconButton(
             tooltip: '会话内搜索 (Ctrl+F)',
             icon: FdbIcon(
               _showSearch ? FdbIconName.clear : FdbIconName.search,
               size: 19,
+              color: _showSearch ? fdb.accent : fdb.subtleText,
             ),
             onPressed: () => toggleSearchBar(),
-          ),
-          PopupMenuButton<String>(
-            tooltip: '导出聊天记录',
-            icon: const FdbIcon(FdbIconName.exportChat, size: 19),
-            onSelected: _exportChat,
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'html', child: Text('导出为 HTML 网页（推荐）')),
-              PopupMenuItem(value: 'txt', child: Text('导出为 TXT 纯文本')),
-              PopupMenuItem(value: 'json', child: Text('导出为 JSON 结构化数据')),
-            ],
           ),
           if (widget.onToggleInfoDrawer != null)
             IconButton(
@@ -1175,13 +1178,93 @@ class ChatPaneState extends State<ChatPane> {
               tooltip: '资料与共享媒体面板',
               icon: FdbIcon(
                 FdbIconName.info,
-                size: 20,
-                color: widget.infoDrawerOpen
-                    ? BrandConfig.primaryColor
-                    : null,
+                size: 19,
+                color: widget.infoDrawerOpen ? fdb.accent : fdb.subtleText,
               ),
               onPressed: widget.onToggleInfoDrawer,
             ),
+          PopupMenuButton<String>(
+            tooltip: '更多会话选项',
+            icon: Icon(Icons.more_vert_rounded,
+                size: 20, color: fdb.subtleText),
+            onSelected: (v) {
+              switch (v) {
+                case 'recalled':
+                  widget.manager.toggleRecalledOnlyFilter();
+                  break;
+                case 'mute':
+                  widget.manager.toggleMuteConversation(conv);
+                  break;
+                case 'export_html':
+                  _exportChat('html');
+                  break;
+                case 'export_txt':
+                  _exportChat('txt');
+                  break;
+                case 'export_json':
+                  _exportChat('json');
+                  break;
+              }
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'recalled',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(
+                    FdbIconName.shield,
+                    size: 17,
+                    color: widget.manager.recalledOnlyFilter
+                        ? Colors.amber.shade700
+                        : null,
+                  ),
+                  title: Text(widget.manager.recalledOnlyFilter
+                      ? '显示全部消息'
+                      : '仅查看防撤回留存消息'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'mute',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(
+                      conv.isMuted ? FdbIconName.unmute : FdbIconName.mute,
+                      size: 17),
+                  title: Text(conv.isMuted ? '开启消息提醒' : '静音此会话'),
+                ),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem(
+                value: 'export_html',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.exportChat, size: 17),
+                  title: Text('导出聊天记录 (HTML)'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'export_txt',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.file, size: 17),
+                  title: Text('导出聊天记录 (TXT)'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'export_json',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.download, size: 17),
+                  title: Text('导出聊天记录 (JSON)'),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -1193,34 +1276,33 @@ class ChatPaneState extends State<ChatPane> {
       child: InkWell(
         onTap: () => jumpToMessage(widget.conversation.pinnedMessageId),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+          height: 46,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
             border: Border(bottom: BorderSide(color: fdb.dividerColor)),
           ),
           child: Row(
             children: [
               Container(
-                width: 3,
+                width: 2.5,
                 height: 28,
                 decoration: BoxDecoration(
-                  color: BrandConfig.primaryColor,
+                  color: fdb.accent,
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
               const SizedBox(width: 10),
-              const FdbIcon(FdbIconName.pin,
-                  size: 16, color: BrandConfig.primaryColor),
-              const SizedBox(width: 8),
               Expanded(
                 child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
+                    Text(
                       '置顶消息',
                       style: TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.w700,
-                        color: BrandConfig.primaryColor,
+                        color: fdb.accent,
                       ),
                     ),
                     Text(
@@ -1247,24 +1329,21 @@ class ChatPaneState extends State<ChatPane> {
   }
 
   Widget _buildDatePill(DateTime dt, FaDianBaoColors fdb) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
       child: Center(
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3.5),
           decoration: BoxDecoration(
-            color: isDark
-                ? Colors.black.withValues(alpha: 0.45)
-                : const Color(0xFF0C2418).withValues(alpha: 0.14),
+            color: fdb.servicePillBg,
             borderRadius: BorderRadius.circular(14),
           ),
           child: Text(
             _formatDayLabel(dt),
-            style: TextStyle(
-              fontSize: 11.5,
+            style: const TextStyle(
+              fontSize: 12,
               fontWeight: FontWeight.w600,
-              color: isDark ? Colors.white70 : const Color(0xFF133622),
+              color: Colors.white,
             ),
           ),
         ),
@@ -1290,7 +1369,7 @@ class ChatPaneState extends State<ChatPane> {
       children: [
         if (_multiSelectMode)
           Padding(
-            padding: const EdgeInsets.only(right: 8, bottom: 8),
+            padding: const EdgeInsets.only(right: 6, bottom: 4),
             child: Checkbox(
               value: isSelected,
               onChanged: (v) {
@@ -1304,8 +1383,19 @@ class ChatPaneState extends State<ChatPane> {
               },
             ),
           ),
-        if (isMine && isHovered && _isDesktop)
-          _buildHoverToolbar(m, fdb),
+        // Group peer avatar at bottom-left of last bubble in group (exact TG Desktop!)
+        if (!isMine && widget.conversation.isGroup) ...[
+          if (isLastInGroup)
+            TgPeerAvatar(
+              seedId: m.fromUid,
+              displayName: m.fromName.isNotEmpty ? m.fromName : m.fromUid,
+              size: 32,
+            )
+          else
+            const SizedBox(width: 32),
+          const SizedBox(width: 4),
+        ],
+        if (isMine && isHovered && _isDesktop) _buildHoverToolbar(m, fdb),
         Flexible(
           child: _buildBubble(
             m,
@@ -1316,14 +1406,13 @@ class ChatPaneState extends State<ChatPane> {
             fdb: fdb,
           ),
         ),
-        if (!isMine && isHovered && _isDesktop)
-          _buildHoverToolbar(m, fdb),
+        if (!isMine && isHovered && _isDesktop) _buildHoverToolbar(m, fdb),
       ],
     );
 
     if (_multiSelectMode) {
       rowContent = InkWell(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
         onTap: () {
           setState(() {
             if (isSelected) {
@@ -1336,9 +1425,9 @@ class ChatPaneState extends State<ChatPane> {
         child: Container(
           decoration: BoxDecoration(
             color: isSelected
-                ? BrandConfig.primaryColor.withValues(alpha: 0.12)
+                ? fdb.accent.withValues(alpha: 0.14)
                 : Colors.transparent,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(10),
           ),
           child: rowContent,
         ),
@@ -1353,7 +1442,7 @@ class ChatPaneState extends State<ChatPane> {
         }
       },
       child: Padding(
-        padding: EdgeInsets.only(bottom: isLastInGroup ? 9 : 3),
+        padding: EdgeInsets.only(bottom: isLastInGroup ? 8 : 2.5),
         child: rowContent,
       ),
     );
@@ -1361,17 +1450,16 @@ class ChatPaneState extends State<ChatPane> {
 
   Widget _buildHoverToolbar(ChatMessage m, FaDianBaoColors fdb) {
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
       decoration: BoxDecoration(
         color: fdb.sidebarBg.withValues(alpha: 0.96),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: fdb.dividerColor),
+        borderRadius: BorderRadius.circular(16),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.08),
+            color: Colors.black.withValues(alpha: 0.10),
             blurRadius: 6,
-            offset: const Offset(0, 2),
+            offset: const Offset(0, 1),
           ),
         ],
       ),
@@ -1381,7 +1469,7 @@ class ChatPaneState extends State<ChatPane> {
           _hoverActionBtn(
             tooltip: '点赞 👍',
             onTap: () => widget.manager.toggleReaction(m, '👍'),
-            child: const Text('👍', style: TextStyle(fontSize: 14)),
+            child: const Text('👍', style: TextStyle(fontSize: 13.5)),
           ),
           _hoverActionBtn(
             tooltip: '回复',
@@ -1389,13 +1477,13 @@ class ChatPaneState extends State<ChatPane> {
               setState(() => _replyingTo = m);
               _inputFocus.requestFocus();
             },
-            child: FdbIcon(FdbIconName.reply, size: 15, color: fdb.subtleText),
+            child: FdbIcon(FdbIconName.reply, size: 14, color: fdb.subtleText),
           ),
           _hoverActionBtn(
             tooltip: '转发',
             onTap: () => _forwardMessages([m]),
             child:
-                FdbIcon(FdbIconName.forward, size: 15, color: fdb.subtleText),
+                FdbIcon(FdbIconName.forward, size: 14, color: fdb.subtleText),
           ),
         ],
       ),
@@ -1413,7 +1501,7 @@ class ChatPaneState extends State<ChatPane> {
         borderRadius: BorderRadius.circular(14),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(5),
+          padding: const EdgeInsets.all(4.5),
           child: child,
         ),
       ),
@@ -1428,19 +1516,13 @@ class ChatPaneState extends State<ChatPane> {
     required bool isHighlighted,
     required FaDianBaoColors fdb,
   }) {
-    final timeStr = DateFormat('HH:mm').format(m.createdAt);
     final bg = m.isRecalled
         ? fdb.recalledBannerBg
         : (isMine ? fdb.outgoingBubble : fdb.incomingBubble);
     final textColor = isMine ? fdb.outgoingBubbleText : fdb.incomingBubbleText;
+    final metaColor = isMine ? fdb.outgoingMetaFg : fdb.incomingMetaFg;
     final myUid = widget.manager.activeSession?.profile.uid ?? '';
-
-    final radius = BorderRadius.only(
-      topLeft: Radius.circular(!isMine && !isFirstInGroup ? 6 : 16),
-      topRight: Radius.circular(isMine && !isFirstInGroup ? 6 : 16),
-      bottomLeft: Radius.circular(!isMine && isLastInGroup ? 4 : 16),
-      bottomRight: Radius.circular(isMine && isLastInGroup ? 4 : 16),
-    );
+    final isInlineText = m.msgType == MsgTypes.text && !m.isRedacted;
 
     return GestureDetector(
       onSecondaryTapDown: (d) => _showMessageMenu(m, d.globalPosition),
@@ -1449,81 +1531,61 @@ class ChatPaneState extends State<ChatPane> {
         crossAxisAlignment:
             isMine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
         children: [
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 240),
-            constraints: const BoxConstraints(maxWidth: 520),
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: radius,
-              border: isHighlighted
-                  ? Border.all(color: BrandConfig.primaryColor, width: 2.2)
-                  : (m.isRecalled
-                      ? Border.all(color: fdb.recalledBannerBorder, width: 1.2)
-                      : Border.all(
-                          color: fdb.dividerColor.withValues(alpha: 0.65))),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.03),
-                  blurRadius: 4,
-                  offset: const Offset(0, 1),
-                ),
-              ],
-            ),
+          TgBubbleContainer(
+            color: bg,
+            isMine: isMine,
+            isFirstInGroup: isFirstInGroup,
+            isLastInGroup: isLastInGroup,
+            highlightBorderColor: isHighlighted
+                ? fdb.accent
+                : (m.isRecalled ? fdb.recalledBannerBorder : null),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
                 if (!isMine && widget.conversation.isGroup && isFirstInGroup)
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
+                    padding: const EdgeInsets.only(bottom: 3),
                     child: Text(
                       m.fromName.isNotEmpty ? m.fromName : m.fromUid,
-                      style: const TextStyle(
-                        fontSize: 12,
+                      style: TextStyle(
+                        fontSize: 12.5,
                         fontWeight: FontWeight.w700,
-                        color: BrandConfig.primaryColor,
+                        color: fdb.accent,
                       ),
                     ),
                   ),
                 if (m.forwardedFrom.isNotEmpty)
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const FdbIcon(FdbIconName.forward,
-                            size: 13, color: BrandConfig.primaryColor),
-                        const SizedBox(width: 4),
-                        Text(
-                          '转发自 ${m.forwardedFrom}',
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            fontStyle: FontStyle.italic,
-                            color: BrandConfig.primaryColor,
-                          ),
-                        ),
-                      ],
+                    padding: const EdgeInsets.only(bottom: 3),
+                    child: Text(
+                      '转发自 ${m.forwardedFrom}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: fdb.accent,
+                      ),
                     ),
                   ),
                 if (m.isRecalled)
                   Container(
-                    margin: const EdgeInsets.only(bottom: 6),
+                    margin: const EdgeInsets.only(bottom: 5),
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                     decoration: BoxDecoration(
                       color: fdb.recalledBannerBorder.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(6),
+                      borderRadius: BorderRadius.circular(5),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         FdbIcon(FdbIconName.shield,
-                            size: 13, color: fdb.recalledBannerText),
+                            size: 12.5, color: fdb.recalledBannerText),
                         const SizedBox(width: 4),
                         Text(
                           m.isRedacted
-                              ? '对方已撤回（当前策略仅管理员可见原文）'
-                              : '对方已撤回 · 本地防撤回已留存原文',
+                              ? '对方已撤回（仅管理员可见原文）'
+                              : '对方已撤回 · 防撤回已留存原文',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
@@ -1539,15 +1601,14 @@ class ChatPaneState extends State<ChatPane> {
                         ? () => jumpToMessage(m.replyToId)
                         : null,
                     child: Container(
-                      margin: const EdgeInsets.only(bottom: 6),
+                      margin: const EdgeInsets.only(bottom: 5),
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 5),
+                          horizontal: 8, vertical: 4),
                       decoration: BoxDecoration(
-                        color: BrandConfig.primaryColor.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(8),
-                        border: const Border(
-                          left: BorderSide(
-                              color: BrandConfig.primaryColor, width: 3),
+                        color: fdb.accent.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border(
+                          left: BorderSide(color: fdb.accent, width: 2.5),
                         ),
                       ),
                       child: Text(
@@ -1558,37 +1619,17 @@ class ChatPaneState extends State<ChatPane> {
                       ),
                     ),
                   ),
-                _buildMessageContent(m, textColor, fdb),
-                const SizedBox(height: 5),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (m.isEdited)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: Text(
-                          '已编辑',
-                          style: TextStyle(fontSize: 11, color: fdb.subtleText),
-                        ),
-                      ),
-                    Text(
-                      timeStr,
-                      style: TextStyle(fontSize: 11, color: fdb.subtleText),
-                    ),
-                    if (isMine) ...[
-                      const SizedBox(width: 4),
-                      FdbIcon(
-                        m.isReadByPeer
-                            ? FdbIconName.dialogsReceived
-                            : FdbIconName.dialogsSent,
-                        size: 14,
-                        color: m.isReadByPeer
-                            ? BrandConfig.primaryColor
-                            : fdb.subtleText,
-                      ),
-                    ],
-                  ],
-                ),
+                if (isInlineText)
+                  _buildInlineTimestampedText(m, isMine, textColor, metaColor, fdb)
+                else ...[
+                  _buildMessageContent(m, textColor, fdb),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    widthFactor: 1,
+                    child: _buildMetaRow(m, isMine, metaColor),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1596,9 +1637,13 @@ class ChatPaneState extends State<ChatPane> {
           // Emoji Reaction Pills
           if (m.reactions.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.only(top: 4),
+              padding: EdgeInsets.only(
+                top: 3,
+                left: isMine ? 0 : 10,
+                right: isMine ? 10 : 0,
+              ),
               child: Wrap(
-                spacing: 5,
+                spacing: 4,
                 runSpacing: 4,
                 children: m.reactions.entries.map((entry) {
                   final voted = entry.value.contains(myUid);
@@ -1607,31 +1652,30 @@ class ChatPaneState extends State<ChatPane> {
                     onTap: () => widget.manager.toggleReaction(m, entry.key),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 7, vertical: 2.5),
+                          horizontal: 7, vertical: 2),
                       decoration: BoxDecoration(
                         color: voted
-                            ? BrandConfig.primaryColor.withValues(alpha: 0.16)
-                            : fdb.sidebarBg.withValues(alpha: 0.92),
+                            ? fdb.accent
+                            : fdb.sidebarBg.withValues(alpha: 0.94),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: voted
-                              ? BrandConfig.primaryColor
-                              : fdb.dividerColor,
-                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.08),
+                            blurRadius: 3,
+                          ),
+                        ],
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(entry.key, style: const TextStyle(fontSize: 13)),
+                          Text(entry.key, style: const TextStyle(fontSize: 12.5)),
                           const SizedBox(width: 3),
                           Text(
                             '${entry.value.length}',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              color: voted
-                                  ? BrandConfig.primaryColor
-                                  : fdb.subtleText,
+                              color: voted ? Colors.white : fdb.subtleText,
                             ),
                           ),
                         ],
@@ -1646,11 +1690,63 @@ class ChatPaneState extends State<ChatPane> {
     );
   }
 
+  /// 1:1 Telegram inline bottom-right timestamp tucked on the same final line!
+  Widget _buildInlineTimestampedText(
+    ChatMessage m,
+    bool isMine,
+    Color textColor,
+    Color metaColor,
+    FaDianBaoColors fdb,
+  ) {
+    final spacerUnits = (isMine ? 11 : 8) + (m.isEdited ? 7 : 0);
+    final trailingSpacer = '\u00A0' * spacerUnits;
+    return Stack(
+      children: [
+        _buildRichText(m.text, textColor, fdb, trailingSpacer: trailingSpacer),
+        Positioned(
+          right: 0,
+          bottom: 0,
+          child: _buildMetaRow(m, isMine, metaColor),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMetaRow(ChatMessage m, bool isMine, Color metaColor) {
+    final timeStr = DateFormat('HH:mm').format(m.createdAt);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (m.isEdited)
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: Text(
+              '已编辑',
+              style: TextStyle(fontSize: 10.5, color: metaColor),
+            ),
+          ),
+        Text(
+          timeStr,
+          style: TextStyle(fontSize: 11, color: metaColor),
+        ),
+        if (isMine) ...[
+          const SizedBox(width: 3),
+          FdbIcon(
+            m.isReadByPeer
+                ? FdbIconName.dialogsReceived
+                : FdbIconName.dialogsSent,
+            size: 13.5,
+            color: metaColor,
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildMessageContent(
       ChatMessage m, Color textColor, FaDianBaoColors fdb) {
     final session = widget.manager.activeSession;
 
-    // Poll Bubble
     if (m.msgType == MsgTypes.poll && m.pollData != null && !m.isRedacted) {
       final poll = m.pollData!;
       final uid = session?.profile.uid ?? '';
@@ -1665,7 +1761,6 @@ class ChatPaneState extends State<ChatPane> {
       );
     }
 
-    // Merged Forward Record Card
     if (m.msgType == MsgTypes.mergedForward && !m.isRedacted) {
       final preview = m.mergedRecords.take(3).toList();
       return InkWell(
@@ -1681,8 +1776,7 @@ class ChatPaneState extends State<ChatPane> {
             children: [
               Row(
                 children: [
-                  const FdbIcon(FdbIconName.forward,
-                      size: 15, color: BrandConfig.primaryColor),
+                  FdbIcon(FdbIconName.forward, size: 15, color: fdb.accent),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
@@ -1703,7 +1797,7 @@ class ChatPaneState extends State<ChatPane> {
                 decoration: BoxDecoration(
                   border: Border(
                     left: BorderSide(
-                      color: BrandConfig.primaryColor.withValues(alpha: 0.45),
+                      color: fdb.accent.withValues(alpha: 0.55),
                       width: 2.5,
                     ),
                   ),
@@ -1729,9 +1823,9 @@ class ChatPaneState extends State<ChatPane> {
               const SizedBox(height: 5),
               Text(
                 '聊天记录 · 共 ${m.mergedRecords.length} 条（点击展开详情）',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11.5,
-                  color: BrandConfig.primaryColor,
+                  color: fdb.accent,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -1741,7 +1835,6 @@ class ChatPaneState extends State<ChatPane> {
       );
     }
 
-    // Image Message -> Click opens Zoomable ImageLightbox
     if (m.msgType == MsgTypes.image && !m.isRedacted) {
       Widget? img;
       if (m.localPath.isNotEmpty && File(m.localPath).existsSync()) {
@@ -1776,7 +1869,7 @@ class ChatPaneState extends State<ChatPane> {
           if (m.text.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 6),
-              child: _buildRichText(m.text, textColor),
+              child: _buildRichText(m.text, textColor, fdb),
             ),
         ],
       );
@@ -1792,13 +1885,15 @@ class ChatPaneState extends State<ChatPane> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              padding: const EdgeInsets.all(10),
+              width: 40,
+              height: 40,
               decoration: BoxDecoration(
-                color: BrandConfig.primaryColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(10),
+                color: fdb.accent,
+                shape: BoxShape.circle,
               ),
-              child: const FdbIcon(FdbIconName.file,
-                  size: 22, color: BrandConfig.primaryColor),
+              child: const Center(
+                child: FdbIcon(FdbIconName.file, size: 20, color: Colors.white),
+              ),
             ),
             const SizedBox(width: 10),
             Flexible(
@@ -1830,11 +1925,11 @@ class ChatPaneState extends State<ChatPane> {
           children: [
             CircleAvatar(
               radius: 17,
-              backgroundColor: BrandConfig.primaryColor,
+              backgroundColor: fdb.accent,
               child: FdbIcon(
                 playing ? FdbIconName.pause : FdbIconName.play,
                 color: Colors.white,
-                size: 17,
+                size: 16,
               ),
             ),
             const SizedBox(width: 10),
@@ -1843,12 +1938,12 @@ class ChatPaneState extends State<ChatPane> {
                 14,
                 (idx) => Container(
                   width: 3,
-                  height: 6.0 + ((idx * 7) % 16),
+                  height: 6.0 + ((idx * 7) % 15),
                   margin: const EdgeInsets.symmetric(horizontal: 1.5),
                   decoration: BoxDecoration(
                     color: playing
-                        ? BrandConfig.primaryColor
-                        : BrandConfig.primaryColor.withValues(alpha: 0.45),
+                        ? fdb.accent
+                        : fdb.accent.withValues(alpha: 0.45),
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
@@ -1858,23 +1953,27 @@ class ChatPaneState extends State<ChatPane> {
             Text('${sec}s',
                 style: TextStyle(
                     fontWeight: FontWeight.w600,
-                    fontSize: 13,
+                    fontSize: 12.5,
                     color: textColor)),
           ],
         ),
       );
     }
 
-    return _buildRichText(m.text, textColor);
+    return _buildRichText(m.text, textColor, fdb);
   }
 
-  /// Renders plain text with clickable HTTP/HTTPS URLs and highlighted @mentions.
-  Widget _buildRichText(String text, Color textColor) {
+  Widget _buildRichText(
+    String text,
+    Color textColor,
+    FaDianBaoColors fdb, {
+    String trailingSpacer = '',
+  }) {
     final matches = _urlRegex.allMatches(text).toList();
     if (matches.isEmpty) {
       return SelectableText(
-        text,
-        style: TextStyle(fontSize: 14.5, height: 1.42, color: textColor),
+        '$text$trailingSpacer',
+        style: TextStyle(fontSize: 14, height: 1.38, color: textColor),
       );
     }
     final spans = <InlineSpan>[];
@@ -1886,10 +1985,10 @@ class ChatPaneState extends State<ChatPane> {
       final url = m.group(0)!;
       spans.add(TextSpan(
         text: url,
-        style: const TextStyle(
-          color: BrandConfig.primaryColor,
+        style: TextStyle(
+          color: fdb.accent,
           decoration: TextDecoration.underline,
-          decorationColor: BrandConfig.primaryColor,
+          decorationColor: fdb.accent,
         ),
         recognizer: TapGestureRecognizer()
           ..onTap = () {
@@ -1904,9 +2003,12 @@ class ChatPaneState extends State<ChatPane> {
     if (cursor < text.length) {
       spans.add(TextSpan(text: text.substring(cursor)));
     }
+    if (trailingSpacer.isNotEmpty) {
+      spans.add(TextSpan(text: trailingSpacer));
+    }
     return SelectableText.rich(
       TextSpan(
-        style: TextStyle(fontSize: 14.5, height: 1.42, color: textColor),
+        style: TextStyle(fontSize: 14, height: 1.38, color: textColor),
         children: spans,
       ),
     );
@@ -1918,7 +2020,7 @@ class ChatPaneState extends State<ChatPane> {
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
       decoration: BoxDecoration(
-        color: fdb.sidebarBg,
+        color: fdb.composeBg,
         border: Border(top: BorderSide(color: fdb.dividerColor)),
       ),
       child: Wrap(
@@ -1926,8 +2028,7 @@ class ChatPaneState extends State<ChatPane> {
         runSpacing: 6,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Text('提及成员：',
-              style: TextStyle(fontSize: 12, color: fdb.subtleText)),
+          Text('提及成员：', style: TextStyle(fontSize: 12, color: fdb.subtleText)),
           ...candidates.map(
             (name) => ActionChip(
               visualDensity: VisualDensity.compact,
@@ -1942,18 +2043,20 @@ class ChatPaneState extends State<ChatPane> {
 
   Widget _buildReplyBar(FaDianBaoColors fdb) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
       decoration: BoxDecoration(
-        color: fdb.sidebarBg,
+        color: fdb.composeBg,
         border: Border(top: BorderSide(color: fdb.dividerColor)),
       ),
       child: Row(
         children: [
+          FdbIcon(FdbIconName.reply, size: 18, color: fdb.accent),
+          const SizedBox(width: 10),
           Container(
-            width: 3,
-            height: 30,
+            width: 2.5,
+            height: 28,
             decoration: BoxDecoration(
-              color: BrandConfig.primaryColor,
+              color: fdb.accent,
               borderRadius: BorderRadius.circular(2),
             ),
           ),
@@ -1964,10 +2067,10 @@ class ChatPaneState extends State<ChatPane> {
               children: [
                 Text(
                   '回复 ${_replyingTo!.fromName}',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: BrandConfig.primaryColor,
+                    color: fdb.accent,
                   ),
                 ),
                 Text(
@@ -1980,7 +2083,8 @@ class ChatPaneState extends State<ChatPane> {
             ),
           ),
           IconButton(
-            icon: const FdbIcon(FdbIconName.infoClose, size: 17),
+            icon: FdbIcon(FdbIconName.infoClose,
+                size: 16, color: fdb.subtleText),
             onPressed: () => setState(() => _replyingTo = null),
           ),
         ],
@@ -1992,7 +2096,7 @@ class ChatPaneState extends State<ChatPane> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: fdb.sidebarBg,
+        color: fdb.composeBg,
         border: Border(top: BorderSide(color: fdb.dividerColor)),
       ),
       child: Wrap(
@@ -2022,22 +2126,23 @@ class ChatPaneState extends State<ChatPane> {
     final chosen =
         allMsgs.where((m) => _selectedMsgIds.contains(m.messageId)).toList();
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      height: 50,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
       decoration: BoxDecoration(
-        color: fdb.sidebarBg,
+        color: fdb.composeBg,
         border: Border(top: BorderSide(color: fdb.dividerColor)),
       ),
       child: Row(
         children: [
           Text(
             '已选择 ${chosen.length} 条消息',
-            style: const TextStyle(fontWeight: FontWeight.w700),
+            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
           ),
           const Spacer(),
           FilledButton.icon(
             onPressed: chosen.isEmpty ? null : () => _forwardMessages(chosen),
             icon: const FdbIcon(FdbIconName.forward,
-                size: 16, color: Colors.white),
+                size: 15, color: Colors.white),
             label: const Text('转发 / 合并转发'),
           ),
           const SizedBox(width: 8),
@@ -2054,138 +2159,188 @@ class ChatPaneState extends State<ChatPane> {
                     });
                   },
             icon: const FdbIcon(FdbIconName.delete,
-                size: 16, color: Colors.redAccent),
-            label: const Text('本地移除'),
+                size: 15, color: Colors.redAccent),
+            label: const Text('移除'),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           TextButton(
             onPressed: () => setState(() {
               _multiSelectMode = false;
               _selectedMsgIds.clear();
             }),
-            child: const Text('取消多选'),
+            child: const Text('取消'),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildComposerBar(int pendingScheduledCount, FaDianBaoColors fdb) {
+  /// 1:1 Official Telegram Desktop `46px` flat borderless compose bar:
+  /// `[📎 menu]` | borderless `写消息...` | `[😊]` `[⏰ if queue]` `[🎤 / ➤]`
+  Widget _buildTgComposerBar(int pendingScheduledCount, FaDianBaoColors fdb) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      key: const Key('tg_compose_bar'),
+      constraints: const BoxConstraints(minHeight: 46),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
       decoration: BoxDecoration(
-        color: fdb.sidebarBg,
+        color: fdb.composeBg,
         border: Border(top: BorderSide(color: fdb.dividerColor)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          IconButton(
-            tooltip: '表情',
-            icon: FdbIcon(
-              FdbIconName.inputSmile,
-              size: 21,
-              color: _showEmoji ? BrandConfig.primaryColor : null,
-            ),
-            onPressed: () => setState(() => _showEmoji = !_showEmoji),
+          // Left Attach Popup Menu (keeps compose bar 100% pure TG!)
+          PopupMenuButton<String>(
+            tooltip: '附件 / 群投票 / 常用话术',
+            icon: FdbIcon(FdbIconName.inputAttach,
+                size: 21, color: fdb.subtleText),
+            onSelected: (v) {
+              switch (v) {
+                case 'image':
+                  _pickAndSendFile(isImage: true);
+                  break;
+                case 'file':
+                  _pickAndSendFile(isImage: false);
+                  break;
+                case 'poll':
+                  _openPollCreator();
+                  break;
+                case 'quick_reply':
+                  _showQuickReplySheet();
+                  break;
+                case 'schedule':
+                  _openScheduleAction();
+                  break;
+              }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(
+                value: 'image',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.infoMediaPhoto, size: 18),
+                  title: Text('发送图片（也支持 Ctrl+V 贴图）'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'file',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.file, size: 18),
+                  title: Text('发送文件（也支持拖拽直发）'),
+                ),
+              ),
+              if (widget.conversation.isGroup)
+                const PopupMenuItem(
+                  value: 'poll',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: FdbIcon(FdbIconName.poll, size: 18),
+                    title: Text('发起群投票'),
+                  ),
+                ),
+              const PopupMenuItem(
+                value: 'quick_reply',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.quickReply, size: 18),
+                  title: Text('插入常用话术模板'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'schedule',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: FdbIcon(FdbIconName.inputSchedule, size: 18),
+                  title: Text('定时发送 / 定时队列'),
+                ),
+              ),
+            ],
           ),
-          IconButton(
-            tooltip: '发送图片（支持 Ctrl+V 粘贴 / 拖拽）',
-            icon: const FdbIcon(FdbIconName.infoMediaPhoto, size: 20),
-            onPressed: () => _pickAndSendFile(isImage: true),
-          ),
-          IconButton(
-            tooltip: '发送文件',
-            icon: const FdbIcon(FdbIconName.inputAttach, size: 20),
-            onPressed: () => _pickAndSendFile(isImage: false),
-          ),
-          IconButton(
-            tooltip: '常用话术模板',
-            icon: const FdbIcon(FdbIconName.quickReply, size: 20),
-            onPressed: _showQuickReplySheet,
-          ),
-          if (widget.conversation.isGroup)
-            IconButton(
-              tooltip: '发起群投票',
-              icon: const FdbIcon(FdbIconName.poll, size: 20),
-              onPressed: _openPollCreator,
-            ),
-          const SizedBox(width: 2),
+
+          // Center Seamless Borderless Text Input
           Expanded(
-            child: Focus(
-              onKeyEvent: (_, event) {
-                if (event is KeyDownEvent) {
-                  if (event.logicalKey == LogicalKeyboardKey.enter &&
-                      !HardwareKeyboard.instance.isShiftPressed) {
-                    _sendText();
-                    return KeyEventResult.handled;
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Focus(
+                onKeyEvent: (_, event) {
+                  if (event is KeyDownEvent) {
+                    if (event.logicalKey == LogicalKeyboardKey.enter &&
+                        !HardwareKeyboard.instance.isShiftPressed) {
+                      _sendText();
+                      return KeyEventResult.handled;
+                    }
+                    if (event.logicalKey == LogicalKeyboardKey.escape) {
+                      setState(() {
+                        _replyingTo = null;
+                        _showEmoji = false;
+                        _showSearch = false;
+                        _mentionQuery = null;
+                        _multiSelectMode = false;
+                        _selectedMsgIds.clear();
+                      });
+                      return KeyEventResult.handled;
+                    }
+                    if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
+                        _inputCtrl.text.isEmpty) {
+                      _editLastOwnMessage();
+                      return KeyEventResult.handled;
+                    }
+                    if (event.logicalKey == LogicalKeyboardKey.keyV &&
+                        (HardwareKeyboard.instance.isControlPressed ||
+                            HardwareKeyboard.instance.isMetaPressed)) {
+                      unawaited(_handlePasteShortcut());
+                    }
                   }
-                  if (event.logicalKey == LogicalKeyboardKey.escape) {
-                    setState(() {
-                      _replyingTo = null;
-                      _showEmoji = false;
-                      _showSearch = false;
-                      _mentionQuery = null;
-                      _multiSelectMode = false;
-                      _selectedMsgIds.clear();
-                    });
-                    return KeyEventResult.handled;
-                  }
-                  if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
-                      _inputCtrl.text.isEmpty) {
-                    _editLastOwnMessage();
-                    return KeyEventResult.handled;
-                  }
-                  if (event.logicalKey == LogicalKeyboardKey.keyV &&
-                      (HardwareKeyboard.instance.isControlPressed ||
-                          HardwareKeyboard.instance.isMetaPressed)) {
-                    unawaited(_handlePasteShortcut());
-                  }
-                }
-                return KeyEventResult.ignored;
-              },
-              child: TextField(
-                controller: _inputCtrl,
-                focusNode: _inputFocus,
-                minLines: 1,
-                maxLines: 5,
-                decoration: InputDecoration(
-                  hintText: _isRecording
-                      ? '正在录音中... 点击右侧停止键发送'
-                      : '输入消息（Enter 发送，↑ 编辑上条，Ctrl+V 贴图）...',
-                  isDense: true,
+                  return KeyEventResult.ignored;
+                },
+                child: TextField(
+                  controller: _inputCtrl,
+                  focusNode: _inputFocus,
+                  minLines: 1,
+                  maxLines: 6,
+                  style: const TextStyle(fontSize: 14),
+                  decoration: InputDecoration(
+                    hintText: _isRecording ? '正在录音中... 点击右侧停止发送' : '写消息...',
+                    hintStyle: TextStyle(fontSize: 14, color: fdb.subtleText),
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    filled: false,
+                    isDense: true,
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                  ),
                 ),
               ),
             ),
           ),
-          const SizedBox(width: 4),
-          // Scheduled message button (with badge when queue has pending tasks)
-          Tooltip(
-            message: _inputCtrl.text.trim().isNotEmpty
-                ? '定时发送当前输入内容'
-                : '查看定时发送队列 ($pendingScheduledCount)',
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                IconButton(
-                  icon: FdbIcon(
-                    FdbIconName.inputSchedule,
-                    size: 20,
-                    color: pendingScheduledCount > 0
-                        ? BrandConfig.primaryColor
-                        : null,
+
+          // Right icons: Scheduled queue badge (if pending) + Emoji + Dynamic Mic/Send
+          if (pendingScheduledCount > 0)
+            Tooltip(
+              message: '查看待发定时消息 ($pendingScheduledCount)',
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  IconButton(
+                    icon: FdbIcon(FdbIconName.inputSchedule,
+                        size: 20, color: fdb.accent),
+                    onPressed: _openScheduleAction,
                   ),
-                  onPressed: _openScheduleAction,
-                ),
-                if (pendingScheduledCount > 0)
                   Positioned(
-                    right: 4,
-                    top: 4,
+                    right: 5,
+                    top: 5,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 4, vertical: 1),
+                          horizontal: 4, vertical: 0.5),
                       decoration: BoxDecoration(
-                        color: BrandConfig.primaryColor,
+                        color: fdb.accent,
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
@@ -2197,30 +2352,41 @@ class ChatPaneState extends State<ChatPane> {
                       ),
                     ),
                   ),
-              ],
+                ],
+              ),
             ),
-          ),
           IconButton(
-            tooltip: _isRecording ? '停止并发送语音' : '录制语音消息',
+            tooltip: '表情',
             icon: FdbIcon(
-              _isRecording
-                  ? FdbIconName.inputRecordFilled
-                  : FdbIconName.inputRecord,
-              size: 20,
-              color: _isRecording ? Colors.red : null,
+              FdbIconName.inputSmile,
+              size: 21,
+              color: _showEmoji ? fdb.accent : fdb.subtleText,
             ),
-            onPressed: _toggleVoiceRecord,
+            onPressed: () => setState(() => _showEmoji = !_showEmoji),
           ),
-          const SizedBox(width: 4),
-          FilledButton(
-            onPressed: _sendText,
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              minimumSize: const Size(44, 44),
+          // Dynamic Send (with right-click / long-press Schedule!) OR Mic
+          if (_hasInputText)
+            GestureDetector(
+              onSecondaryTap: _openScheduleAction,
+              onLongPress: _openScheduleAction,
+              child: IconButton(
+                tooltip: '发送消息（右键或长按可定时发送）',
+                icon: FdbIcon(FdbIconName.send, size: 22, color: fdb.accent),
+                onPressed: _sendText,
+              ),
+            )
+          else
+            IconButton(
+              tooltip: _isRecording ? '停止并发送语音' : '录制语音消息',
+              icon: FdbIcon(
+                _isRecording
+                    ? FdbIconName.inputRecordFilled
+                    : FdbIconName.inputRecord,
+                size: 21,
+                color: _isRecording ? Colors.red : fdb.subtleText,
+              ),
+              onPressed: _toggleVoiceRecord,
             ),
-            child: const FdbIcon(FdbIconName.send,
-                size: 18, color: Colors.white),
-          ),
         ],
       ),
     );

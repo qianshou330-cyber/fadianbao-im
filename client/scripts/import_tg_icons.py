@@ -79,6 +79,7 @@ ICON_MANIFEST: dict[str, str] = {
     "dialogs_pinned": "dialogs/dialogs_pinned",
     "dialogs_sent": "dialogs/dialogs_sent",
     "dialogs_received": "dialogs/dialogs_received",
+    "menu": "dialogs/dialogs_menu",
     "history_down": "history_down_arrow",
     "bubble_tail": "bubble_tail",
     # Audio / media player

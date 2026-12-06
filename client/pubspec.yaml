@@ -1,7 +1,7 @@
 name: fadianbao
-description: "发电报 (FaDianBao) v2.0.0 — 私有化多端即时通讯客户端（Windows + Android）"
+description: "发电报 (FaDianBao) v2.1.0 — 1:1 TG 风格私有化多端即时通讯客户端（Windows + Android）"
 publish_to: 'none'
-version: 2.0.0+2
+version: 2.1.0+3
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

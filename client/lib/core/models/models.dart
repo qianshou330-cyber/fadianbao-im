@@ -20,8 +20,26 @@ class ChannelTypes {
   static const int group = 2;
 }
 
+enum AppColorSchemePreset {
+  tgClassic('tg_classic', 'Telegram 经典', '官方经典蓝白 / 暗夜深海蓝'),
+  fdbEmerald('fdb_emerald', '发电报翠绿', '品牌翠绿 / 官方暗夜墨绿');
+
+  final String key;
+  final String label;
+  final String subtitle;
+  const AppColorSchemePreset(this.key, this.label, this.subtitle);
+
+  static AppColorSchemePreset fromKey(String? raw) {
+    for (final v in values) {
+      if (v.key == raw) return v;
+    }
+    return AppColorSchemePreset.tgClassic;
+  }
+}
+
 enum WallpaperPreset {
-  emeraldPattern('emerald_pattern', '翠绿斜纹', '电报风矢量纹理'),
+  tgClassicDoodle('tg_classic_doodle', 'TG 经典暗纹', '官方日间淡绿 / 夜间深蓝'),
+  emeraldPattern('emerald_pattern', '翠绿斜纹', '品牌纸飞机矢量纹理'),
   midnightAurora('midnight_aurora', '午夜极光', '深邃渐变光晕'),
   minimalDots('minimal_dots', '极简点阵', '清爽办公格点'),
   pureSolid('pure_solid', '纯净素色', '零干扰纯色画布'),
@@ -36,7 +54,7 @@ enum WallpaperPreset {
     for (final v in values) {
       if (v.key == raw) return v;
     }
-    return WallpaperPreset.emeraldPattern;
+    return WallpaperPreset.tgClassicDoodle;
   }
 }
 

@@ -3,7 +3,11 @@ import 'package:flutter/material.dart';
 import '../../brand/brand_config.dart';
 import '../../core/accounts/account_manager.dart';
 import '../../core/network/api_client.dart';
+import '../../theme/fadianbao_theme.dart';
+import '../../theme/fdb_icons.dart';
 
+/// 1:1 minimalist centered Telegram Desktop intro / login screen.
+/// Private server API/WS settings live cleanly inside the top-right gear modal.
 class LoginScreen extends StatefulWidget {
   final AccountManager accountManager;
   final bool isAddingAccount;
@@ -27,7 +31,6 @@ class _LoginScreenState extends State<LoginScreen> {
   final _inviteCtrl = TextEditingController(text: 'FDB2026');
 
   bool _isRegister = false;
-  bool _showServerSettings = false;
   bool _loading = false;
   String? _statusMsg;
   bool _statusOk = false;
@@ -50,28 +53,108 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  Future<void> _testServer() async {
-    setState(() {
-      _loading = true;
-      _statusMsg = null;
-    });
-    try {
-      final res = await ApiClient(_apiCtrl.text.trim()).checkHealth();
-      final wkReady = res['wukongim_ready'] == true;
-      setState(() {
-        _statusOk = wkReady;
-        _statusMsg = wkReady
-            ? '连接成功！私有节点与 WuKongIM 实时网关均在线'
-            : '业务接口在线，但 WuKongIM 网关未就绪';
-      });
-    } catch (e) {
-      setState(() {
-        _statusOk = false;
-        _statusMsg = '无法连接该服务器：$e';
-      });
-    } finally {
-      setState(() => _loading = false);
-    }
+  Future<void> _showServerSettingsDialog() async {
+    String? testMsg;
+    bool testOk = false;
+    bool testing = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: const Row(
+            children: [
+              FdbIcon(FdbIconName.settings, size: 20),
+              SizedBox(width: 8),
+              Text('私有服务器连接设置',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+            ],
+          ),
+          content: SizedBox(
+            width: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: _apiCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '业务 API 地址 (im-api)',
+                    hintText: 'http://your-server:8080',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _wsCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '实时长连接地址 (WuKongIM WS)',
+                    hintText: 'ws://your-server:5200',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (testMsg != null)
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: (testOk ? Colors.green : Colors.red)
+                          .withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      testMsg!,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: testOk
+                            ? Colors.green.shade700
+                            : Colors.red.shade600,
+                      ),
+                    ),
+                  ),
+                OutlinedButton(
+                  onPressed: testing
+                      ? null
+                      : () async {
+                          setS(() {
+                            testing = true;
+                            testMsg = null;
+                          });
+                          try {
+                            final res = await ApiClient(_apiCtrl.text.trim())
+                                .checkHealth();
+                            final wkReady = res['wukongim_ready'] == true;
+                            setS(() {
+                              testOk = wkReady;
+                              testMsg = wkReady
+                                  ? '连接成功！私有节点与 WuKongIM 实时网关均在线'
+                                  : '业务接口在线，但 WuKongIM 网关未就绪';
+                            });
+                          } catch (e) {
+                            setS(() {
+                              testOk = false;
+                              testMsg = '无法连接该服务器：$e';
+                            });
+                          } finally {
+                            setS(() => testing = false);
+                          }
+                        },
+                  child: Text(testing ? '正在检测连通性...' : '检测服务器连通性'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('完成'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await widget.accountManager
+        .saveLastServer(_apiCtrl.text.trim(), _wsCtrl.text.trim());
+    if (mounted) setState(() {});
   }
 
   Future<void> _submit() async {
@@ -131,329 +214,226 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isWide = MediaQuery.of(context).size.width >= 820;
+    final fdb = context.fdbColors;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
-      appBar: widget.isAddingAccount
-          ? AppBar(title: const Text('添加新账号到工作区'))
-          : null,
-      body: Row(
-        children: [
-          if (isWide)
-            Expanded(
-              flex: 5,
-              child: Container(
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      BrandConfig.gradientTop,
-                      BrandConfig.primaryColor,
-                      BrandConfig.gradientBottom,
-                    ],
+      backgroundColor: fdb.sidebarBg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            // Top bar matching Telegram Desktop Intro top actions
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  if (widget.isAddingAccount)
+                    IconButton(
+                      tooltip: '返回',
+                      icon: const FdbIcon(FdbIconName.infoBack, size: 20),
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: _showServerSettingsDialog,
+                    icon: FdbIcon(FdbIconName.settings,
+                        size: 16, color: fdb.accent),
+                    label: Text(
+                      '服务器设置',
+                      style: TextStyle(
+                        color: fdb.accent,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
                   ),
-                ),
-                padding: const EdgeInsets.all(48),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(26),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.22),
-                            blurRadius: 28,
-                            offset: const Offset(0, 12),
-                          ),
-                        ],
-                      ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(26),
-                        child: Image.asset(
-                          BrandConfig.logoAsset,
-                          width: 96,
-                          height: 96,
-                        ),
-                      ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: '切换浅色 / 夜间模式',
+                    icon: FdbIcon(
+                      FdbIconName.nightMode,
+                      size: 18,
+                      color: fdb.subtleText,
                     ),
-                    const SizedBox(height: 28),
-                    const Text(
-                      BrandConfig.appName,
-                      style: TextStyle(
-                        fontSize: 40,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                        letterSpacing: 1.5,
-                      ),
+                    onPressed: () => widget.accountManager.setThemeMode(
+                      isDark ? ThemeMode.light : ThemeMode.dark,
                     ),
-                    const SizedBox(height: 8),
-                    Text(
-                      BrandConfig.appSubtitle,
-                      style: TextStyle(
-                        fontSize: 16,
-                        color: Colors.white.withValues(alpha: 0.9),
-                      ),
-                    ),
-                    const SizedBox(height: 36),
-                    _featureRow(Icons.workspaces_outline, '多账号工作区并行保活，0 延迟切换'),
-                    const SizedBox(height: 14),
-                    _featureRow(Icons.shield_outlined, '防撤回本地永久留存 + 聊天记录多格式导出'),
-                    const SizedBox(height: 14),
-                    _featureRow(Icons.campaign_outlined, '自定义标签分组 + 变量模板快捷群发台'),
-                    const SizedBox(height: 14),
-                    _featureRow(Icons.dns_outlined, '100% 私有化独立部署，数据完全自主掌控'),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
-          Expanded(
-            flex: 6,
-            child: Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(28),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (!isWide) ...[
+
+            // Minimalist centered hero & login form
+            Expanded(
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 28, vertical: 12),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 348),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
                         Center(
                           child: ClipRRect(
-                            borderRadius: BorderRadius.circular(20),
+                            borderRadius: BorderRadius.circular(28),
                             child: Image.asset(
                               BrandConfig.logoAsset,
-                              width: 72,
-                              height: 72,
+                              width: 108,
+                              height: 108,
                             ),
                           ),
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 18),
                         const Center(
                           child: Text(
                             BrandConfig.appName,
                             style: TextStyle(
-                                fontSize: 26, fontWeight: FontWeight.w800),
-                          ),
-                        ),
-                        const SizedBox(height: 20),
-                      ],
-                      Row(
-                        children: [
-                          Text(
-                            _isRegister ? '邀请码注册新账号' : '登录私有服务器',
-                            style: const TextStyle(
-                                fontSize: 24, fontWeight: FontWeight.w700),
-                          ),
-                          const Spacer(),
-                          TextButton(
-                            onPressed: () =>
-                                setState(() => _isRegister = !_isRegister),
-                            child: Text(_isRegister ? '已有账号？去登录' : '注册新账号'),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      TextField(
-                        controller: _userCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '用户名或手机号',
-                          prefixIcon: Icon(Icons.person_outline),
-                        ),
-                      ),
-                      if (_isRegister) ...[
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _nickCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '显示昵称（选填）',
-                            prefixIcon: Icon(Icons.badge_outlined),
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: _passCtrl,
-                        obscureText: true,
-                        decoration: const InputDecoration(
-                          labelText: '密码（至少 6 位）',
-                          prefixIcon: Icon(Icons.lock_outline),
-                        ),
-                        onSubmitted: (_) => _submit(),
-                      ),
-                      if (_isRegister) ...[
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _inviteCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '邀请码（默认初始码 FDB2026）',
-                            prefixIcon: Icon(Icons.vpn_key_outlined),
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 12),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () => setState(
-                            () => _showServerSettings = !_showServerSettings),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                              vertical: 8, horizontal: 4),
-                          child: Row(
-                            children: [
-                              const Icon(Icons.dns_outlined, size: 18),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '私有服务器：${_apiCtrl.text}',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 13),
-                                ),
-                              ),
-                              Icon(_showServerSettings
-                                  ? Icons.expand_less
-                                  : Icons.expand_more),
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (_showServerSettings) ...[
-                        const SizedBox(height: 8),
-                        TextField(
-                          controller: _apiCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '业务 API 地址 (im-api)',
-                            hintText: 'http://your-server:8080',
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        TextField(
-                          controller: _wsCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '实时长连接地址 (WuKongIM WS)',
-                            hintText: 'ws://your-server:5200',
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: OutlinedButton.icon(
-                            onPressed: _loading ? null : _testServer,
-                            icon: const Icon(Icons.network_check, size: 18),
-                            label: const Text('检测服务器连通性'),
-                          ),
-                        ),
-                      ],
-                      if (_statusMsg != null) ...[
-                        const SizedBox(height: 12),
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: (_statusOk ? Colors.green : Colors.red)
-                                .withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: (_statusOk ? Colors.green : Colors.red)
-                                  .withValues(alpha: 0.4),
+                              fontSize: 28,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.5,
                             ),
                           ),
+                        ),
+                        const SizedBox(height: 6),
+                        Center(
                           child: Text(
-                            _statusMsg!,
+                            _isRegister
+                                ? '使用邀请码加入你的私有安全节点'
+                                : '安全、极速、完全自主掌控的私有即时通讯',
+                            textAlign: TextAlign.center,
                             style: TextStyle(
-                              fontSize: 13,
+                              fontSize: 13.5,
+                              color: fdb.subtleText,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 28),
+                        TextField(
+                          controller: _userCtrl,
+                          decoration: const InputDecoration(
+                            hintText: '用户名或手机号',
+                            isDense: true,
+                          ),
+                        ),
+                        if (_isRegister) ...[
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _nickCtrl,
+                            decoration: const InputDecoration(
+                              hintText: '显示昵称（选填）',
+                              isDense: true,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _passCtrl,
+                          obscureText: true,
+                          decoration: const InputDecoration(
+                            hintText: '密码（至少 6 位）',
+                            isDense: true,
+                          ),
+                          onSubmitted: (_) => _submit(),
+                        ),
+                        if (_isRegister) ...[
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _inviteCtrl,
+                            decoration: const InputDecoration(
+                              hintText: '邀请码（默认 FDB2026）',
+                              isDense: true,
+                            ),
+                          ),
+                        ],
+                        if (_statusMsg != null) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            _statusMsg!,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
                               color: _statusOk
-                                  ? Colors.green.shade800
-                                  : Colors.red.shade700,
+                                  ? Colors.green.shade600
+                                  : fdb.draftFg,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 18),
+                        SizedBox(
+                          height: 44,
+                          child: FilledButton(
+                            onPressed: _loading ? null : _submit,
+                            style: FilledButton.styleFrom(
+                              backgroundColor: fdb.accent,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                            ),
+                            child: _loading
+                                ? const SizedBox(
+                                    height: 18,
+                                    width: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : Text(
+                                    _isRegister ? '注册并开始使用' : '开始发消息',
+                                    style: const TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            TextButton(
+                              onPressed: () =>
+                                  setState(() => _isRegister = !_isRegister),
+                              child: Text(
+                                _isRegister ? '已有账号？返回登录' : '注册新账号',
+                                style: TextStyle(
+                                  color: fdb.accent,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        TextButton(
+                          onPressed: _loading ? null : _enterLocalDemo,
+                          child: Text(
+                            '暂未部署服务器？一键进入本地完整体验工作区',
+                            style: TextStyle(
+                              color: fdb.subtleText,
+                              fontSize: 13,
+                              decoration: TextDecoration.underline,
                             ),
                           ),
                         ),
                       ],
-                      const SizedBox(height: 18),
-                      FilledButton(
-                        onPressed: _loading ? null : _submit,
-                        child: _loading
-                            ? const SizedBox(
-                                height: 20,
-                                width: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : Text(
-                                _isRegister ? '注册并进入发电报' : '登录进入发电报',
-                                style: const TextStyle(
-                                    fontSize: 15, fontWeight: FontWeight.w600),
-                              ),
-                      ),
-                      const SizedBox(height: 14),
-                      const Row(
-                        children: [
-                          Expanded(child: Divider()),
-                          Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 12),
-                            child: Text('或', style: TextStyle(fontSize: 12)),
-                          ),
-                          Expanded(child: Divider()),
-                        ],
-                      ),
-                      const SizedBox(height: 14),
-                      OutlinedButton.icon(
-                        onPressed: _loading ? null : _enterLocalDemo,
-                        icon: const Icon(Icons.rocket_launch_outlined),
-                        label: const Text('暂未部署服务器？一键进入本地完整体验工作区'),
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Center(
-                        child: Text(
-                          '${BrandConfig.copyright} · v${BrandConfig.versionName}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
 
-  Widget _featureRow(IconData icon, String text) {
-    return Row(
-      children: [
-        Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.16),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Icon(icon, color: Colors.white, size: 20),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Text(
+                '${BrandConfig.appName} v${BrandConfig.versionName} · 节点 ${_apiCtrl.text}',
+                style: TextStyle(fontSize: 11.5, color: fdb.subtleText),
+              ),
+            ),
+          ],
         ),
-        const SizedBox(width: 14),
-        Expanded(
-          child: Text(
-            text,
-            style: const TextStyle(
-                color: Colors.white, fontSize: 14, fontWeight: FontWeight.w500),
-          ),
-        ),
-      ],
+      ),
     );
   }
 }
