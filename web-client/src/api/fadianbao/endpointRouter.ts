@@ -1,10 +1,11 @@
-// FaDianBao Anti-DDoS & Multi-Endpoint Router for Official Web A / Tauri v2 Client
+// FaDianBao Anti-DDoS & Multi-Endpoint Router for Commercial Web & Desktop Client
+
+declare const __FDB_DEFAULT_SERVER_URL__: string | undefined;
 
 const STORAGE_SERVER_KEY = 'fdb_server_url';
 const STORAGE_BEACONS_KEY = 'fdb_route_beacons';
 const BUILD_DEFAULT_SERVER = (
-  (import.meta as any)?.env?.VITE_DEFAULT_SERVER_URL
-  || ''
+  typeof __FDB_DEFAULT_SERVER_URL__ === 'string' ? __FDB_DEFAULT_SERVER_URL__ : ''
 ).trim();
 const DEFAULT_LOCAL_SERVER = 'http://127.0.0.1:8080';
 

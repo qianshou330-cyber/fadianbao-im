@@ -48,6 +48,11 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run build:production
+          if ($env:VITE_DEFAULT_SERVER_URL) {
+            $hit = Select-String -Path "dist\assets\*.js" -SimpleMatch -Pattern $env:VITE_DEFAULT_SERVER_URL -Quiet
+            if (-not $hit) { throw "FATAL: VITE_DEFAULT_SERVER_URL was NOT inlined into dist/assets/*.js!" }
+            Write-Host "PASS: Default production server endpoint verified inside compiled JS bundle."
+          }
 
       - name: Build Tauri v2 Windows x64 Desktop App & NSIS Installer (.exe)
         working-directory: web-client

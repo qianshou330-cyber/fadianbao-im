@@ -200,6 +200,9 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
     assetsInclude: ['**/*.tgs'],
     define: {
       APP_VERSION: JSON.stringify(APP_VERSION),
+      __FDB_DEFAULT_SERVER_URL__: JSON.stringify(
+        process.env.VITE_DEFAULT_SERVER_URL || env.VITE_DEFAULT_SERVER_URL || '',
+      ),
     },
     resolve: {
       tsconfigPaths: true,
