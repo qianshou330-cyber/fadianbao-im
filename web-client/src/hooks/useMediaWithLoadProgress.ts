@@ -4,6 +4,7 @@ import {
 
 import { ApiMediaFormat } from '../api/types';
 
+import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
 import { selectIsSynced } from '../global/selectors';
 import { IS_PROGRESSIVE_SUPPORTED } from '../util/browser/windowEnvironment';
 import * as mediaLoader from '../util/mediaLoader';
@@ -22,7 +23,10 @@ export default function useMediaWithLoadProgress(
   mediaFormat = ApiMediaFormat.BlobUrl,
   delay?: number | false,
 ) {
-  const isStreaming = IS_PROGRESSIVE_SUPPORTED && mediaFormat === ApiMediaFormat.Progressive;
+  const hasDirectStream = Boolean(
+    mediaHash && mediaFormat === ApiMediaFormat.Progressive && resolveDirectStreamUrl(mediaHash),
+  );
+  const isStreaming = hasDirectStream || (IS_PROGRESSIVE_SUPPORTED && mediaFormat === ApiMediaFormat.Progressive);
   const mediaData = mediaHash
     ? (isStreaming && !noLoad ? mediaLoader.getProgressiveUrl(mediaHash)
       : mediaLoader.getFromMemory(mediaHash)) : undefined;

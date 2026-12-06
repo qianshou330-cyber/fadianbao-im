@@ -2,6 +2,7 @@ import { useEffect } from '../lib/teact/teact';
 
 import { ApiMediaFormat } from '../api/types';
 
+import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
 import { selectIsSynced } from '../global/selectors';
 import { IS_PROGRESSIVE_SUPPORTED } from '../util/browser/windowEnvironment';
 import * as mediaLoader from '../util/mediaLoader';
@@ -15,7 +16,10 @@ const useMedia = (
   delay?: number | false,
   cacheBuster?: number,
 ) => {
-  const isStreaming = IS_PROGRESSIVE_SUPPORTED && mediaFormat === ApiMediaFormat.Progressive;
+  const hasDirectStream = Boolean(
+    mediaHash && mediaFormat === ApiMediaFormat.Progressive && resolveDirectStreamUrl(mediaHash),
+  );
+  const isStreaming = hasDirectStream || (IS_PROGRESSIVE_SUPPORTED && mediaFormat === ApiMediaFormat.Progressive);
   const mediaData = mediaHash
     ? (isStreaming ? mediaLoader.getProgressiveUrl(mediaHash)
       : mediaLoader.getFromMemory(mediaHash)) : undefined;

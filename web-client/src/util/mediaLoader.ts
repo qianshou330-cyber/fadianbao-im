@@ -50,6 +50,7 @@ export function fetch<T extends ApiMediaFormat>(
     // v3.2.0: Direct HTTP 206 Partial Content Range streaming (0 JS RAM buffering, works on HTTP & HTTPS!)
     const directUrl = resolveDirectStreamUrl(url);
     if (directUrl) {
+      memoryCache.set(url, directUrl);
       return Promise.resolve(directUrl);
     }
     return (
@@ -62,6 +63,7 @@ export function fetch<T extends ApiMediaFormat>(
   if (mediaFormat === ApiMediaFormat.DownloadUrl) {
     const directUrl = resolveDirectStreamUrl(url);
     if (directUrl) {
+      memoryCache.set(url, directUrl);
       return Promise.resolve(directUrl);
     }
     return (
@@ -159,6 +161,10 @@ export function removeCallback(url: string, callbackUniqueId: string) {
 }
 
 export function getProgressiveUrl(url: string) {
+  const directUrl = resolveDirectStreamUrl(url);
+  if (directUrl) {
+    return directUrl;
+  }
   const base = new URL(`${PROGRESSIVE_URL_PREFIX}${url}`, window.location.href);
   if (ACCOUNT_SLOT) base.searchParams.set('account', ACCOUNT_SLOT.toString());
   return base.href;
