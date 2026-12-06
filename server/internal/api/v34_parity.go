@@ -1,0 +1,1197 @@
+package api
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+)
+
+var rxGroupUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{3,31}$`)
+
+func (s *Server) mountPublicV34Routes(r chi.Router) {
+	r.Get("/api/v1/push/vapid-key", s.handleGetVAPIDPublicKey)
+}
+
+func (s *Server) mountV34Routes(pr chi.Router) {
+	// 1. Server-side Full-Text & Shared Media Search
+	pr.Get("/api/v1/messages/search", s.handleSearchMessagesV34)
+
+	// 2. User Privacy, Global Privacy, Notifications, Default TTL, Default Reaction, Birthday, Password, Wallpapers & Contact Photos
+	pr.Get("/api/v1/account/privacy", s.handleGetPrivacySettings)
+	pr.Put("/api/v1/account/privacy", s.handleSetPrivacyRule)
+	pr.Get("/api/v1/account/global-privacy", s.handleGetGlobalPrivacy)
+	pr.Patch("/api/v1/account/global-privacy", s.handleSetGlobalPrivacy)
+	pr.Get("/api/v1/account/notifications", s.handleGetNotificationSettings)
+	pr.Patch("/api/v1/account/notifications", s.handleSetNotificationSettings)
+	pr.Get("/api/v1/account/default-ttl", s.handleGetDefaultHistoryTTL)
+	pr.Put("/api/v1/account/default-ttl", s.handleSetDefaultHistoryTTL)
+	pr.Get("/api/v1/account/default-reaction", s.handleGetDefaultReaction)
+	pr.Put("/api/v1/account/default-reaction", s.handleSetDefaultReaction)
+	pr.Put("/api/v1/account/birthday", s.handleSetBirthday)
+	pr.Post("/api/v1/account/password", s.handleChangeOwnPassword)
+	pr.Get("/api/v1/account/wallpapers", s.handleListWallpapers)
+	pr.Post("/api/v1/account/wallpapers", s.handleAddWallpaper)
+	pr.Get("/api/v1/contacts/custom-photos", s.handleListContactCustomPhotos)
+	pr.Post("/api/v1/contacts/{uid}/photo", s.handleSetContactCustomPhoto)
+
+	// 3. Group Governance Complete Parity (Public @username, Pre-History, Reactions, Discussion, Dissolve, Wipe Member)
+	pr.Get("/api/v1/groups/check-username", s.handleCheckGroupUsername)
+	pr.Get("/api/v1/groups/resolve/{username}", s.handleResolveGroupUsername)
+	pr.Patch("/api/v1/groups/{groupID}/username", s.handleSetGroupUsername)
+	pr.Patch("/api/v1/groups/{groupID}/v34-settings", s.handleUpdateGroupV34Settings)
+	pr.Delete("/api/v1/groups/{groupID}", s.handleOwnerDeleteGroup)
+	pr.Delete("/api/v1/groups/{groupID}/members/{uid}/messages", s.handleDeleteParticipantHistory)
+
+	// 4. Message Reaction User Details, Real Views & Saved Messages Tags/Dialogs
+	pr.Get("/api/v1/messages/{messageID}/reactions", s.handleListMessageReactionDetails)
+	pr.Delete("/api/v1/messages/{messageID}/reactions/{uid}", s.handleDeleteParticipantReaction)
+	pr.Post("/api/v1/messages/views", s.handleFetchAndIncrementMessageViews)
+	pr.Get("/api/v1/saved/tags", s.handleListSavedReactionTags)
+	pr.Put("/api/v1/saved/tags", s.handleUpsertSavedReactionTag)
+	pr.Get("/api/v1/saved/dialogs", s.handleListSavedDialogs)
+
+	// 5. Collaborative Todo Lists (Checklists)
+	pr.Post("/api/v1/todos", s.handleCreateTodoList)
+	pr.Get("/api/v1/todos/{messageID}", s.handleGetTodoList)
+	pr.Patch("/api/v1/todos/{messageID}", s.handleUpdateTodoList)
+	pr.Post("/api/v1/todos/{messageID}/toggle", s.handleToggleTodoItem)
+
+	// 6. Shareable Chat Folder Invites
+	pr.Get("/api/v1/chatlists/invites", s.handleListChatlistInvites)
+	pr.Post("/api/v1/chatlists/invites", s.handleCreateChatlistInvite)
+	pr.Get("/api/v1/chatlists/invites/{slug}", s.handleCheckChatlistInvite)
+	pr.Post("/api/v1/chatlists/invites/{slug}/join", s.handleJoinChatlistInvite)
+	pr.Delete("/api/v1/chatlists/invites/{slug}", s.handleDeleteChatlistInvite)
+
+	// 7. Channel/Group Real Analytics Statistics (LovelyChart)
+	pr.Get("/api/v1/groups/{groupID}/statistics", s.handleGetChannelStatistics)
+	pr.Get("/api/v1/messages/{messageID}/statistics", s.handleGetMessageStatistics)
+
+	// 8. Offline Web Push Subscriptions
+	pr.Post("/api/v1/push/subscribe", s.handleSubscribeWebPush)
+	pr.Delete("/api/v1/push/subscribe", s.handleUnsubscribeWebPush)
+
+	// 9. Stories & Multi-Person Group Voice/Video Calls
+	s.mountV34StoriesAndCallsRoutes(pr)
+}
+
+// ==================== 1. Server-Side Full-Text & Shared Media Search ====================
+
+func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	targetID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	ctRaw, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	mediaFilter := strings.TrimSpace(r.URL.Query().Get("media_filter"))
+	fromUID := strings.TrimSpace(r.URL.Query().Get("from_uid"))
+	beforeID := strings.TrimSpace(r.URL.Query().Get("before_id"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+
+	filter := models.MessageSearchFilter{
+		UserUID:     claims.UID,
+		Query:       q,
+		MediaFilter: mediaFilter,
+		FromUID:     fromUID,
+		BeforeID:    beforeID,
+		Limit:       limit,
+	}
+
+	if v := strings.TrimSpace(r.URL.Query().Get("min_date")); v != "" {
+		if sec, err := strconv.ParseInt(v, 10, 64); err == nil && sec > 0 {
+			t := time.Unix(sec, 0).UTC()
+			filter.MinDate = &t
+		}
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("max_date")); v != "" {
+		if sec, err := strconv.ParseInt(v, 10, 64); err == nil && sec > 0 {
+			t := time.Unix(sec, 0).UTC()
+			filter.MaxDate = &t
+		}
+	}
+
+	if targetID != "" {
+		chType := uint8(models.ChannelTypePerson)
+		if ctRaw == models.ChannelTypeGroup {
+			chType = models.ChannelTypeGroup
+			if !s.isUserInGroup(r.Context(), targetID, claims.UID) && !models.IsAdminRole(claims.Role) {
+				writeErr(w, http.StatusForbidden, "您不在该群组中，无权检索历史消息")
+				return
+			}
+		}
+		filter.ChannelKey = auditChannelKey(claims.UID, targetID, chType)
+		filter.ChannelType = chType
+	} else {
+		// Global search restricted strictly to channels this user participates in
+		allowed := make(map[string]struct{})
+		// Saved messages
+		allowed[fmt.Sprintf("%d:%s", models.ChannelTypePerson, auditChannelKey(claims.UID, claims.UID, models.ChannelTypePerson))] = struct{}{}
+		for _, fUID := range s.userFriendUIDs(r.Context(), claims.UID) {
+			allowed[fmt.Sprintf("%d:%s", models.ChannelTypePerson, auditChannelKey(claims.UID, fUID, models.ChannelTypePerson))] = struct{}{}
+		}
+		if gids, err := s.store.ListGroupIDsForUser(r.Context(), claims.UID); err == nil {
+			for _, gid := range gids {
+				allowed[fmt.Sprintf("%d:%s", models.ChannelTypeGroup, gid)] = struct{}{}
+			}
+		}
+		filter.AllowedKeys = allowed
+	}
+
+	msgs, total, err := s.store.SearchMessagesV34(r.Context(), filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msgs == nil {
+		msgs = []models.AuditMessage{}
+	}
+	// Collect referenced senders
+	userMap := make(map[string]models.User)
+	for _, m := range msgs {
+		if m.FromUID != "" {
+			if _, ok := userMap[m.FromUID]; !ok {
+				if u, err := s.store.GetUserByUID(r.Context(), m.FromUID); err == nil && u != nil {
+					userMap[m.FromUID] = *u
+				}
+			}
+		}
+	}
+	users := make([]models.User, 0, len(userMap))
+	for _, u := range userMap {
+		users = append(users, u)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":    msgs,
+		"total_count": total,
+		"users":       users,
+	})
+}
+
+// ==================== 2. Privacy, Notifications, Default TTL, Password, Wallpapers ====================
+
+var defaultPrivacyKeys = []string{
+	"phoneNumber", "lastSeen", "profilePhoto", "forwards",
+	"chatInvite", "phoneCall", "voiceMessages", "bio", "birthday",
+}
+
+func (s *Server) handleGetPrivacySettings(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	rules, err := s.store.GetUserPrivacySettings(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, k := range defaultPrivacyKeys {
+		if _, ok := rules[k]; !ok {
+			rules[k] = models.PrivacyRule{Visibility: "everybody"}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+func (s *Server) handleSetPrivacyRule(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Key          string   `json:"key"`
+		Visibility   string   `json:"visibility"`
+		AllowUserIDs []string `json:"allow_user_ids"`
+		BlockUserIDs []string `json:"block_user_ids"`
+		AllowChatIDs []string `json:"allow_chat_ids"`
+		BlockChatIDs []string `json:"block_chat_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Key) == "" {
+		writeErr(w, http.StatusBadRequest, "key is required")
+		return
+	}
+	vis := strings.TrimSpace(req.Visibility)
+	if vis != "everybody" && vis != "contacts" && vis != "nobody" {
+		vis = "everybody"
+	}
+	rule := models.PrivacyRule{
+		Visibility:   vis,
+		AllowUserIDs: req.AllowUserIDs,
+		BlockUserIDs: req.BlockUserIDs,
+		AllowChatIDs: req.AllowChatIDs,
+		BlockChatIDs: req.BlockChatIDs,
+	}
+	if err := s.store.SetUserPrivacyRule(r.Context(), claims.UID, strings.TrimSpace(req.Key), rule); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key": req.Key, "rule": rule})
+}
+
+func (s *Server) handleGetGlobalPrivacy(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	g, err := s.store.GetUserGlobalPrivacy(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"global_privacy": g})
+}
+
+func (s *Server) handleSetGlobalPrivacy(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req models.GlobalPrivacySettings
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetUserGlobalPrivacy(r.Context(), claims.UID, req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"global_privacy": req})
+}
+
+func (s *Server) handleGetNotificationSettings(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	n, err := s.store.GetUserNotificationSettings(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"notifications": n})
+}
+
+func (s *Server) handleSetNotificationSettings(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	cur, _ := s.store.GetUserNotificationSettings(r.Context(), claims.UID)
+	var req struct {
+		Scope        string `json:"scope"` // private | group | channels
+		ShowPreviews *bool  `json:"show_previews"`
+		Silent       *bool  `json:"silent"`
+		MuteUntil    *int   `json:"mute_until"`
+		Full         *models.NotificationSettings `json:"notifications"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Full != nil {
+		cur = *req.Full
+	} else {
+		apply := func(sc *models.NotificationScopeSetting) {
+			if req.ShowPreviews != nil {
+				sc.ShowPreviews = *req.ShowPreviews
+			}
+			if req.Silent != nil {
+				sc.Silent = *req.Silent
+			}
+			if req.MuteUntil != nil {
+				sc.MuteUntil = *req.MuteUntil
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Scope)) {
+		case "private":
+			apply(&cur.Private)
+		case "group":
+			apply(&cur.Group)
+		case "channels":
+			apply(&cur.Channels)
+		}
+	}
+	if err := s.store.SetUserNotificationSettings(r.Context(), claims.UID, cur); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"notifications": cur})
+}
+
+func (s *Server) handleGetDefaultHistoryTTL(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	sec, _ := s.store.GetUserDefaultHistoryTTL(r.Context(), claims.UID)
+	writeJSON(w, http.StatusOK, map[string]any{"period": sec})
+}
+
+func (s *Server) handleSetDefaultHistoryTTL(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_auto_delete") {
+		return
+	}
+	claims := getClaims(r.Context())
+	var req struct {
+		Period int `json:"period"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetUserDefaultHistoryTTL(r.Context(), claims.UID, req.Period); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"period": req.Period})
+}
+
+func (s *Server) handleGetDefaultReaction(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	em, _ := s.store.GetUserDefaultReaction(r.Context(), claims.UID)
+	writeJSON(w, http.StatusOK, map[string]any{"emoji": em})
+}
+
+func (s *Server) handleSetDefaultReaction(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Emoji string `json:"emoji"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetUserDefaultReaction(r.Context(), claims.UID, strings.TrimSpace(req.Emoji)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"emoji": req.Emoji})
+}
+
+func (s *Server) handleSetBirthday(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Birthday string `json:"birthday"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetUserBirthday(r.Context(), claims.UID, strings.TrimSpace(req.Birthday)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"birthday": strings.TrimSpace(req.Birthday)})
+}
+
+// handleChangeOwnPassword verifies current login password and updates password hash (NO 2nd login step!).
+func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "账号不存在")
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)); err != nil {
+		writeErr(w, http.StatusUnauthorized, "当前登录密码不正确")
+		return
+	}
+	// If new_password is empty, act as check-only validation
+	if strings.TrimSpace(req.NewPassword) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"verified": true})
+		return
+	}
+	if len(req.NewPassword) < 6 {
+		writeErr(w, http.StatusBadRequest, "新密码长度至少需要 6 位")
+		return
+	}
+	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "密码加密失败")
+		return
+	}
+	if err := s.store.UpdateUserPasswordHash(r.Context(), claims.UID, string(newHash)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListWallpapers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	list, err := s.store.ListUserWallpapers(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"wallpapers": list})
+}
+
+func (s *Server) handleAddWallpaper(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Slug   string `json:"slug"`
+		URL    string `json:"url"`
+		IsDark bool   `json:"is_dark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "url is required")
+		return
+	}
+	wp := &models.UserWallpaper{
+		UserUID: claims.UID,
+		Slug:    strings.TrimSpace(req.Slug),
+		URL:     strings.TrimSpace(req.URL),
+		IsDark:  req.IsDark,
+	}
+	if wp.Slug == "" {
+		wp.Slug = "custom_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	}
+	if err := s.store.AddUserWallpaper(r.Context(), wp); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"wallpaper": wp})
+}
+
+func (s *Server) handleListContactCustomPhotos(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	m, err := s.store.ListContactCustomPhotos(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"photos": m})
+}
+
+func (s *Server) handleSetContactCustomPhoto(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	peerUID := chi.URLParam(r, "uid")
+	var req struct {
+		PhotoURL string `json:"photo_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SetContactCustomPhoto(r.Context(), claims.UID, peerUID, strings.TrimSpace(req.PhotoURL)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID, "photo_url": strings.TrimSpace(req.PhotoURL)})
+}
+
+// ==================== 3. Group Public @Username, Settings, Dissolve & Wipe Member ====================
+
+func (s *Server) handleCheckGroupUsername(w http.ResponseWriter, r *http.Request) {
+	username := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("username")), "@")
+	exclude := strings.TrimSpace(r.URL.Query().Get("group_id"))
+	if !rxGroupUsername.MatchString(username) {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "用户名需为 4-32 位字母/数字/下划线且以字母开头"})
+		return
+	}
+	ok, err := s.store.IsGroupUsernameAvailable(r.Context(), username, exclude)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"available": ok})
+}
+
+func (s *Server) handleResolveGroupUsername(w http.ResponseWriter, r *http.Request) {
+	username := strings.TrimPrefix(strings.TrimSpace(chi.URLParam(r, "username")), "@")
+	g, err := s.store.GetGroupByPublicUsername(r.Context(), username)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "未找到该公开群组或频道")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+}
+
+func (s *Server) handleSetGroupUsername(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或管理员可修改公开群链接")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	clean := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+	if clean != "" {
+		if !rxGroupUsername.MatchString(clean) {
+			writeErr(w, http.StatusBadRequest, "用户名需为 4-32 位字母/数字/下划线且以字母开头")
+			return
+		}
+		avail, _ := s.store.IsGroupUsernameAvailable(r.Context(), clean, gid)
+		if !avail {
+			writeErr(w, http.StatusConflict, "该公开群链接已被占用")
+			return
+		}
+	}
+	g, err := s.store.SetGroupPublicUsername(r.Context(), gid, clean)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "更新公开群链接失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+}
+
+func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可修改群设置")
+		return
+	}
+	var req struct {
+		PreHistoryHidden        *bool   `json:"pre_history_hidden"`
+		EnabledReactionsJSON    *string `json:"enabled_reactions_json"`
+		LinkedDiscussionGroupID *string `json:"linked_discussion_group_id"`
+		JoinToSend              *bool   `json:"join_to_send"`
+		ViewForumAsMessages     *bool   `json:"view_forum_as_messages"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	g, err := s.store.UpdateGroupV34Settings(r.Context(), gid, req.PreHistoryHidden, req.EnabledReactionsJSON, req.LinkedDiscussionGroupID, req.JoinToSend, req.ViewForumAsMessages)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+}
+
+func (s *Server) handleOwnerDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主可解散该群组")
+		return
+	}
+	if err := s.store.DeleteGroup(r.Context(), gid); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "group_id": gid})
+}
+
+func (s *Server) handleDeleteParticipantHistory(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	targetUID := chi.URLParam(r, "uid")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群管理员可清除成员发言")
+		return
+	}
+	ids, err := s.store.DeleteParticipantMessages(r.Context(), gid, targetUID, claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, msgID := range ids {
+		recallPayload, _ := json.Marshal(map[string]any{
+			"type":              models.MsgTypeRecall,
+			"target_message_id": msgID,
+			"recalled_by":       claims.UID,
+		})
+		_ = s.hub.SendMessage(r.Context(), claims.UID, gid, models.ChannelTypeGroup, recallPayload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted_count": len(ids), "message_ids": ids})
+}
+
+// ==================== 4. Reaction Peer Details, Real Views & Saved Tags ====================
+
+func (s *Server) handleListMessageReactionDetails(w http.ResponseWriter, r *http.Request) {
+	msgID := chi.URLParam(r, "messageID")
+	emoji := strings.TrimSpace(r.URL.Query().Get("emoji"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	list, err := s.store.ListMessageReactionDetails(r.Context(), msgID, emoji, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reactions": list, "count": len(list)})
+}
+
+func (s *Server) handleDeleteParticipantReaction(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	msgID := chi.URLParam(r, "messageID")
+	targetUID := chi.URLParam(r, "uid")
+	emoji := strings.TrimSpace(r.URL.Query().Get("emoji"))
+	if targetUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		msg, err := s.store.GetMessageByID(r.Context(), msgID)
+		if err != nil || msg.ChannelType != models.ChannelTypeGroup || !s.store.IsGroupAdminOrOwner(r.Context(), msg.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "无权移除他人回应")
+			return
+		}
+	}
+	if err := s.store.RemoveUserMessageReaction(r.Context(), msgID, targetUID, emoji); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleFetchAndIncrementMessageViews(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MessageIDs []string `json:"message_ids"`
+		Increment  bool     `json:"increment"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if len(req.MessageIDs) > 100 {
+		req.MessageIDs = req.MessageIDs[:100]
+	}
+	views := make(map[string]int, len(req.MessageIDs))
+	for _, id := range req.MessageIDs {
+		if req.Increment {
+			if cnt, err := s.store.IncrementMessageViews(r.Context(), id); err == nil {
+				views[id] = maxIntAPI(cnt, 1)
+				continue
+			}
+		}
+		if m, err := s.store.GetMessageByID(r.Context(), id); err == nil && m != nil {
+			views[id] = maxIntAPI(m.ViewsCount, 1)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"views": views})
+}
+
+func (s *Server) isUserInGroup(ctx context.Context, groupID, uid string) bool {
+	gids, err := s.store.ListGroupIDsForUser(ctx, uid)
+	if err != nil {
+		return false
+	}
+	for _, g := range gids {
+		if g == groupID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) groupMemberUIDs(ctx context.Context, groupID string) []string {
+	members, _, _, err := s.store.ListGroupMembersPaginated(ctx, groupID, "", "", 500)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(members))
+	for _, m := range members {
+		out = append(out, m.UID)
+	}
+	return out
+}
+
+func (s *Server) userFriendUIDs(ctx context.Context, uid string) []string {
+	contacts, _, _, err := s.store.ListContactsPaginated(ctx, uid, "", "", 500)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(contacts))
+	for _, c := range contacts {
+		out = append(out, c.UID)
+	}
+	return out
+}
+
+func (s *Server) handleListSavedReactionTags(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	tags, err := s.store.ListSavedReactionTags(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
+}
+
+func (s *Server) handleUpsertSavedReactionTag(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Emoji string `json:"emoji"`
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Emoji) == "" {
+		writeErr(w, http.StatusBadRequest, "emoji is required")
+		return
+	}
+	if err := s.store.UpsertSavedReactionTag(r.Context(), claims.UID, strings.TrimSpace(req.Emoji), strings.TrimSpace(req.Title)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListSavedDialogs(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	selfKey := auditChannelKey(claims.UID, claims.UID, models.ChannelTypePerson)
+	msgs, _, err := s.store.SearchMessagesV34(r.Context(), models.MessageSearchFilter{
+		UserUID:     claims.UID,
+		ChannelKey:  selfKey,
+		ChannelType: models.ChannelTypePerson,
+		Limit:       100,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dialogs := make([]models.SavedDialogSummary, 0)
+	if len(msgs) > 0 {
+		dialogs = append(dialogs, models.SavedDialogSummary{
+			PeerID:       claims.UID,
+			PeerType:     models.ChannelTypePerson,
+			LastMessage:  msgs[0],
+			MessageCount: len(msgs),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dialogs": dialogs})
+}
+
+// ==================== 5. Collaborative Todo Lists ====================
+
+func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_todo_lists") {
+		return
+	}
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID         string   `json:"channel_id"`
+		ChannelType       uint8    `json:"channel_type"`
+		Title             string   `json:"title"`
+		Items             []string `json:"items"`
+		OthersCanAppend   *bool    `json:"others_can_append"`
+		OthersCanComplete *bool    `json:"others_can_complete"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ChannelID) == "" || strings.TrimSpace(req.Title) == "" || len(req.Items) == 0 {
+		writeErr(w, http.StatusBadRequest, "channel_id, title and at least one item are required")
+		return
+	}
+	if req.ChannelType != models.ChannelTypeGroup {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	msgID := uuid.NewString()
+	todoItems := make([]models.TodoItem, 0, len(req.Items))
+	for i, txt := range req.Items {
+		clean := strings.TrimSpace(txt)
+		if clean == "" {
+			continue
+		}
+		todoItems = append(todoItems, models.TodoItem{
+			ItemID:    i + 1,
+			Title:     clean,
+			SortOrder: i,
+		})
+	}
+	canAppend := true
+	if req.OthersCanAppend != nil {
+		canAppend = *req.OthersCanAppend
+	}
+	canComplete := true
+	if req.OthersCanComplete != nil {
+		canComplete = *req.OthersCanComplete
+	}
+	todo := &models.TodoList{
+		MessageID:         msgID,
+		ChannelID:         req.ChannelID,
+		ChannelType:       req.ChannelType,
+		CreatorUID:        claims.UID,
+		Title:             strings.TrimSpace(req.Title),
+		OthersCanAppend:   canAppend,
+		OthersCanComplete: canComplete,
+		Items:             todoItems,
+	}
+	if err := s.store.CreateTodoList(r.Context(), todo); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	u, _ := s.store.GetUserByUID(r.Context(), claims.UID)
+	fromName := claims.Username
+	if u != nil && u.Nickname != "" {
+		fromName = u.Nickname
+	}
+	payloadMap := map[string]any{
+		"type":       models.MsgTypeTodoList,
+		"message_id": msgID,
+		"from_uid":   claims.UID,
+		"from_name":  fromName,
+		"text":       "📋 " + todo.Title,
+		"todo":       todo,
+		"sent_at":    time.Now().UTC().Format(time.RFC3339),
+	}
+	payloadBytes, _ := json.Marshal(payloadMap)
+	channelKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+		MessageID:   msgID,
+		ChannelID:   channelKey,
+		ChannelType: req.ChannelType,
+		FromUID:     claims.UID,
+		MsgType:     models.MsgTypeTodoList,
+		PayloadJSON: string(payloadBytes),
+	})
+	_ = s.hub.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, payloadBytes)
+	writeJSON(w, http.StatusCreated, map[string]any{"todo": todo, "message_id": msgID})
+}
+
+func (s *Server) handleGetTodoList(w http.ResponseWriter, r *http.Request) {
+	msgID := chi.URLParam(r, "messageID")
+	t, err := s.store.GetTodoList(r.Context(), msgID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "待办清单不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"todo": t})
+}
+
+func (s *Server) broadcastTodoUpdated(ctx context.Context, actorUID string, t *models.TodoList) {
+	// Update stored message payload JSON so history fetches also get latest todo state
+	if msg, err := s.store.GetMessageByID(ctx, t.MessageID); err == nil && msg != nil {
+		var pm map[string]any
+		if json.Unmarshal([]byte(msg.PayloadJSON), &pm) == nil {
+			pm["todo"] = t
+			pm["text"] = "📋 " + t.Title
+			if updated, err := json.Marshal(pm); err == nil {
+				_ = s.store.MarkMessageEdited(ctx, t.MessageID, string(updated), msg.EditHistoryJSON)
+			}
+		}
+	}
+	evBytes, _ := json.Marshal(map[string]any{
+		"type":       models.MsgTypeTodoUpdate,
+		"message_id": t.MessageID,
+		"todo":       t,
+	})
+	ev := wshub.Event{Type: "todo.updated", Payload: evBytes, Timestamp: time.Now().UnixMilli()}
+	if t.ChannelType == models.ChannelTypeGroup {
+		if uids := s.groupMemberUIDs(ctx, t.ChannelID); len(uids) > 0 {
+			s.hub.PushToUIDs(uids, ev)
+			return
+		}
+	}
+	s.hub.PushToUIDs([]string{actorUID, t.CreatorUID, t.ChannelID}, ev)
+}
+
+func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_todo_lists") {
+		return
+	}
+	claims := getClaims(r.Context())
+	msgID := chi.URLParam(r, "messageID")
+	cur, err := s.store.GetTodoList(r.Context(), msgID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "待办清单不存在")
+		return
+	}
+	if cur.CreatorUID != claims.UID && !cur.OthersCanAppend {
+		writeErr(w, http.StatusForbidden, "仅创建者可编辑该待办清单")
+		return
+	}
+	var req struct {
+		Title       string            `json:"title"`
+		Items       []models.TodoItem `json:"items"`
+		AppendItems []string          `json:"append_items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	nextItems := req.Items
+	if nextItems == nil && len(req.AppendItems) > 0 {
+		nextItems = append([]models.TodoItem(nil), cur.Items...)
+		maxID := 0
+		for _, it := range nextItems {
+			if it.ItemID > maxID {
+				maxID = it.ItemID
+			}
+		}
+		for _, title := range req.AppendItems {
+			clean := strings.TrimSpace(title)
+			if clean == "" {
+				continue
+			}
+			maxID++
+			nextItems = append(nextItems, models.TodoItem{
+				ItemID:    maxID,
+				Title:     clean,
+				SortOrder: len(nextItems),
+			})
+		}
+	}
+	updated, err := s.store.UpdateTodoList(r.Context(), msgID, req.Title, nextItems)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.broadcastTodoUpdated(r.Context(), claims.UID, updated)
+	writeJSON(w, http.StatusOK, map[string]any{"todo": updated})
+}
+
+func (s *Server) handleToggleTodoItem(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_todo_lists") {
+		return
+	}
+	claims := getClaims(r.Context())
+	msgID := chi.URLParam(r, "messageID")
+	cur, err := s.store.GetTodoList(r.Context(), msgID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "待办清单不存在")
+		return
+	}
+	if cur.CreatorUID != claims.UID && !cur.OthersCanComplete {
+		writeErr(w, http.StatusForbidden, "仅创建者可勾选该待办清单")
+		return
+	}
+	var req struct {
+		ItemID       int   `json:"item_id"`
+		Completed    *bool `json:"completed"`
+		CompletedIDs []int `json:"completed_ids"`
+		Incompleted  []int `json:"incompleted_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	var updated *models.TodoList = cur
+	if req.ItemID > 0 && req.Completed != nil {
+		updated, err = s.store.ToggleTodoItem(r.Context(), msgID, req.ItemID, claims.UID, *req.Completed)
+	} else {
+		for _, id := range req.CompletedIDs {
+			updated, err = s.store.ToggleTodoItem(r.Context(), msgID, id, claims.UID, true)
+		}
+		for _, id := range req.Incompleted {
+			updated, err = s.store.ToggleTodoItem(r.Context(), msgID, id, claims.UID, false)
+		}
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.broadcastTodoUpdated(r.Context(), claims.UID, updated)
+	writeJSON(w, http.StatusOK, map[string]any{"todo": updated})
+}
+
+// ==================== 6. Shareable Chat Folder Invites ====================
+
+func (s *Server) handleListChatlistInvites(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	list, err := s.store.ListChatlistInvites(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": list})
+}
+
+func (s *Server) handleCreateChatlistInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_shared_folders") {
+		return
+	}
+	claims := getClaims(r.Context())
+	var req struct {
+		FolderID string   `json:"folder_id"`
+		Title    string   `json:"title"`
+		GroupIDs []string `json:"group_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Title) == "" || len(req.GroupIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "title and group_ids are required")
+		return
+	}
+	inv := &models.ChatlistInvite{
+		OwnerUID: claims.UID,
+		FolderID: strings.TrimSpace(req.FolderID),
+		Title:    strings.TrimSpace(req.Title),
+		GroupIDs: req.GroupIDs,
+	}
+	if err := s.store.CreateChatlistInvite(r.Context(), inv); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"invite": inv})
+}
+
+func (s *Server) handleCheckChatlistInvite(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "slug")
+	inv, err := s.store.GetChatlistInvite(r.Context(), slug)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "共享文件夹链接无效或已删除")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invite": inv})
+}
+
+func (s *Server) handleJoinChatlistInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_shared_folders") {
+		return
+	}
+	claims := getClaims(r.Context())
+	slug := chi.URLParam(r, "slug")
+	inv, err := s.store.GetChatlistInvite(r.Context(), slug)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "共享文件夹链接无效")
+		return
+	}
+	joined := make([]string, 0, len(inv.GroupIDs))
+	folderItems := make([]models.FolderItem, 0, len(inv.GroupIDs))
+	for _, gid := range inv.GroupIDs {
+		if err := s.store.AddGroupMembers(r.Context(), gid, []string{claims.UID}); err == nil {
+			joined = append(joined, gid)
+			folderItems = append(folderItems, models.FolderItem{
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+			})
+		}
+	}
+	folder := &models.Folder{
+		ID:       "fld_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
+		OwnerUID: claims.UID,
+		Name:     inv.Title,
+		ColorHex: "#3390EC",
+		IconName: "folder",
+		Items:    folderItems,
+	}
+	if err := s.store.CreateFolder(r.Context(), folder); err == nil && len(folderItems) > 0 {
+		_ = s.store.SetFolderItems(r.Context(), folder.ID, claims.UID, folderItems)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"joined_groups": joined, "folder": folder})
+}
+
+func (s *Server) handleDeleteChatlistInvite(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	slug := chi.URLParam(r, "slug")
+	_ = s.store.DeleteChatlistInvite(r.Context(), claims.UID, slug)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+// ==================== 7. Channel / Group Real Statistics (LovelyChart) ====================
+
+func (s *Server) handleGetChannelStatistics(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_channel_stats") {
+		return
+	}
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或管理员可查看数据统计")
+		return
+	}
+	stats, err := s.store.GetChannelStatistics(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"statistics": stats})
+}
+
+func (s *Server) handleGetMessageStatistics(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_channel_stats") {
+		return
+	}
+	msgID := chi.URLParam(r, "messageID")
+	msg, err := s.store.GetMessageByID(r.Context(), msgID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	rxns, _ := s.store.ListMessageReactionDetails(r.Context(), msgID, "", 200)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"message_id":      msg.MessageID,
+		"views_count":     maxIntAPI(msg.ViewsCount, 1),
+		"reactions_count": len(rxns),
+		"comment_count":   msg.CommentCount,
+		"created_at":      msg.CreatedAt,
+	})
+}
+
+func maxIntAPI(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// ==================== 8. Offline Web Push (VAPID P-256 Auto-Keypair) ====================
+
+func (s *Server) ensureVAPIDPublicKey(ctx context.Context) string {
+	if pub, err := s.store.GetSystemKV(ctx, "vapid_public_key"); err == nil && pub != "" {
+		return pub
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return ""
+	}
+	// Uncompressed P-256 public key (65 bytes: 0x04 || X(32) || Y(32)) in URL-safe base64 without padding
+	pubBytes := make([]byte, 65)
+	pubBytes[0] = 0x04
+	priv.PublicKey.X.FillBytes(pubBytes[1:33])
+	priv.PublicKey.Y.FillBytes(pubBytes[33:65])
+	privBytes := make([]byte, 32)
+	priv.D.FillBytes(privBytes)
+
+	pubB64 := base64.RawURLEncoding.EncodeToString(pubBytes)
+	privB64 := base64.RawURLEncoding.EncodeToString(privBytes)
+	_ = s.store.SetSystemKV(ctx, "vapid_public_key", pubB64)
+	_ = s.store.SetSystemKV(ctx, "vapid_private_key", privB64)
+	return pubB64
+}
+
+func (s *Server) handleGetVAPIDPublicKey(w http.ResponseWriter, r *http.Request) {
+	pub := s.ensureVAPIDPublicKey(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"vapid_public_key": pub})
+}
+
+func (s *Server) handleSubscribeWebPush(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Endpoint   string `json:"endpoint"`
+		P256DH     string `json:"p256dh"`
+		AuthSecret string `json:"auth_secret"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Endpoint) == "" {
+		writeErr(w, http.StatusBadRequest, "endpoint is required")
+		return
+	}
+	sub := &models.WebPushSubscription{
+		Endpoint:   strings.TrimSpace(req.Endpoint),
+		UserUID:    claims.UID,
+		P256DH:     strings.TrimSpace(req.P256DH),
+		AuthSecret: strings.TrimSpace(req.AuthSecret),
+		UserAgent:  r.UserAgent(),
+	}
+	if err := s.store.UpsertWebPushSubscription(r.Context(), sub); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"subscribed": true})
+}
+
+func (s *Server) handleUnsubscribeWebPush(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Endpoint string `json:"endpoint"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ep := strings.TrimSpace(req.Endpoint)
+	if ep == "" {
+		ep = strings.TrimSpace(r.URL.Query().Get("endpoint"))
+	}
+	if ep != "" {
+		_ = s.store.DeleteWebPushSubscription(r.Context(), claims.UID, ep)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"unsubscribed": true})
+}

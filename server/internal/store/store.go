@@ -233,6 +233,71 @@ type Store interface {
 	ListModerationReports(ctx context.Context, status string, limit int) ([]models.ModerationReport, error)
 	GetModerationReport(ctx context.Context, reportID string) (*models.ModerationReport, error)
 	ResolveModerationReport(ctx context.Context, reportID, status, resolution, resolvedBy string) (*models.ModerationReport, error)
+
+	// v3.4.0: Full P0 + P1 Parity (Search, Privacy, Notifications, Password, Wallpapers, Group Governance, Reactions, Todos, Chatlists, Stories, Group Calls, Stats, WebPush)
+	SearchMessagesV34(ctx context.Context, f models.MessageSearchFilter) ([]models.AuditMessage, int, error)
+	GetUserPrivacySettings(ctx context.Context, uid string) (map[string]models.PrivacyRule, error)
+	SetUserPrivacyRule(ctx context.Context, uid, key string, rule models.PrivacyRule) error
+	GetUserGlobalPrivacy(ctx context.Context, uid string) (models.GlobalPrivacySettings, error)
+	SetUserGlobalPrivacy(ctx context.Context, uid string, g models.GlobalPrivacySettings) error
+	GetUserNotificationSettings(ctx context.Context, uid string) (models.NotificationSettings, error)
+	SetUserNotificationSettings(ctx context.Context, uid string, n models.NotificationSettings) error
+	GetUserDefaultHistoryTTL(ctx context.Context, uid string) (int, error)
+	SetUserDefaultHistoryTTL(ctx context.Context, uid string, sec int) error
+	GetUserDefaultReaction(ctx context.Context, uid string) (string, error)
+	SetUserDefaultReaction(ctx context.Context, uid, emoji string) error
+	SetUserBirthday(ctx context.Context, uid, birthday string) error
+	UpdateUserPasswordHash(ctx context.Context, uid, passwordHash string) error
+	AddUserWallpaper(ctx context.Context, wp *models.UserWallpaper) error
+	ListUserWallpapers(ctx context.Context, uid string) ([]models.UserWallpaper, error)
+	SetContactCustomPhoto(ctx context.Context, userUID, peerUID, photoURL string) error
+	ListContactCustomPhotos(ctx context.Context, userUID string) (map[string]string, error)
+
+	IsGroupUsernameAvailable(ctx context.Context, username, excludeGroupID string) (bool, error)
+	SetGroupPublicUsername(ctx context.Context, groupID, username string) (*models.Group, error)
+	GetGroupByPublicUsername(ctx context.Context, username string) (*models.Group, error)
+	UpdateGroupV34Settings(ctx context.Context, groupID string, preHistoryHidden *bool, enabledReactionsJSON *string, linkedDiscussionGroupID *string, joinToSend *bool, viewForumAsMessages *bool) (*models.Group, error)
+	DeleteParticipantMessages(ctx context.Context, groupID, targetUID, operatorUID string) ([]string, error)
+	ListMessageReactionDetails(ctx context.Context, messageID string, emojiFilter string, limit int) ([]models.ReactionPeerDetail, error)
+	RemoveUserMessageReaction(ctx context.Context, messageID, targetUID, emoji string) error
+
+	ListSavedReactionTags(ctx context.Context, userUID string) ([]models.SavedReactionTag, error)
+	UpsertSavedReactionTag(ctx context.Context, userUID, emoji, title string) error
+
+	CreateTodoList(ctx context.Context, todo *models.TodoList) error
+	GetTodoList(ctx context.Context, messageID string) (*models.TodoList, error)
+	UpdateTodoList(ctx context.Context, messageID, title string, items []models.TodoItem) (*models.TodoList, error)
+	ToggleTodoItem(ctx context.Context, messageID string, itemID int, actorUID string, completed bool) (*models.TodoList, error)
+
+	CreateChatlistInvite(ctx context.Context, inv *models.ChatlistInvite) error
+	ListChatlistInvites(ctx context.Context, ownerUID string) ([]models.ChatlistInvite, error)
+	GetChatlistInvite(ctx context.Context, slug string) (*models.ChatlistInvite, error)
+	DeleteChatlistInvite(ctx context.Context, ownerUID, slug string) error
+
+	CreateStory(ctx context.Context, st *models.UserStory) error
+	ListActiveStories(ctx context.Context, viewerUID string) ([]models.UserStory, error)
+	ListUserStories(ctx context.Context, targetUID, viewerUID string, includeExpired bool) ([]models.UserStory, error)
+	GetStory(ctx context.Context, storyID string) (*models.UserStory, error)
+	DeleteStory(ctx context.Context, userUID, storyID string) error
+	MarkStoryViewed(ctx context.Context, storyID, viewerUID string) error
+	ReactStory(ctx context.Context, storyID, viewerUID, reaction string) error
+	ListStoryViewers(ctx context.Context, storyID string, limit int) ([]models.StoryViewer, error)
+
+	CreateOrGetGroupCall(ctx context.Context, groupID, creatorUID, title string, isVideo bool) (*models.GroupCall, error)
+	GetActiveGroupCallByGroup(ctx context.Context, groupID string) (*models.GroupCall, error)
+	GetGroupCall(ctx context.Context, callID string) (*models.GroupCall, error)
+	JoinGroupCall(ctx context.Context, callID, uid string, isMuted, isVideoOn bool) (*models.GroupCall, error)
+	LeaveGroupCall(ctx context.Context, callID, uid string) (*models.GroupCall, error)
+	UpdateGroupCallParticipant(ctx context.Context, callID, uid string, isMuted, isHandRaised, isPresenting, isVideoOn *bool) (*models.GroupCall, error)
+	EndGroupCall(ctx context.Context, callID string) error
+
+	GetChannelStatistics(ctx context.Context, groupID string) (*models.ChannelStatistics, error)
+
+	UpsertWebPushSubscription(ctx context.Context, sub *models.WebPushSubscription) error
+	DeleteWebPushSubscription(ctx context.Context, userUID, endpoint string) error
+	ListWebPushSubscriptions(ctx context.Context, userUID string) ([]models.WebPushSubscription, error)
+	GetSystemKV(ctx context.Context, key string) (string, error)
+	SetSystemKV(ctx context.Context, key, val string) error
 }
 
 func DefaultSettings() models.SystemSettings {

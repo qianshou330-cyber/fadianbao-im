@@ -2232,14 +2232,9 @@ const Composer = ({
   });
 
   const handleTodoListCreate = useLastCallback(() => {
-    if (!isCurrentUserPremium) {
+    if (!fdbFlags.isAllowed('allow_todo_lists')) {
       showNotification({
-        message: lang('SubscribeToTelegramPremiumForCreateToDo'),
-        action: {
-          action: 'openPremiumModal',
-          payload: { initialSection: 'todo' },
-        },
-        actionText: lang('PremiumMore'),
+        message: '管理员已关闭待办清单功能',
       });
       return;
     }

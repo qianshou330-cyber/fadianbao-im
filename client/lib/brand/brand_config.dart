@@ -8,8 +8,8 @@ class BrandConfig {
   static const String appNameEn = 'FaDianBao';
   static const String appSubtitle = '安全极速即时通讯';
   static const String packageId = 'com.fadianbao.im';
-  static const String versionName = '3.3.0';
-  static const int versionCode = 8;
+  static const String versionName = '3.4.0';
+  static const int versionCode = 9;
 
   static const String defaultApiUrl = String.fromEnvironment(
     'DEFAULT_API_BASE',

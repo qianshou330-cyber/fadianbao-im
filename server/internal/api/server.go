@@ -155,6 +155,7 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
 	s.mountPublicV33Routes(r)
+	s.mountPublicV34Routes(r)
 
 	r.Group(func(authR chi.Router) {
 		if authLimiter != nil {
@@ -211,6 +212,8 @@ func (s *Server) routes() chi.Router {
 		s.mountV31Routes(pr)
 		// v3.3.0 China single-RTT bootstrap, official parity & reports routes
 		s.mountV33Routes(pr)
+		// v3.4.0 Full P0 + P1 official parity routes
+		s.mountV34Routes(pr)
 
 		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
@@ -345,7 +348,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.3.0",
+		"version":         "3.4.0",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -367,7 +370,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.TranslateAPIKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                    "发电报",
-		"version":                  "3.3.0",
+		"version":                  "3.4.0",
 		"cluster_id":               s.clusterID(),
 		"ws_url":                   s.cfg.PublicWSURL,
 		"api_url":                  s.cfg.PublicAPIURL,
@@ -375,6 +378,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"features":                 settings.Features,
 		"admin_bypass_flags":       settings.AdminBypassFlags,
 		"translate_api_configured": strings.TrimSpace(settings.TranslateAPIURL) != "",
+		"vapid_public_key":         s.ensureVAPIDPublicKey(r.Context()),
 	})
 }
 
@@ -1311,6 +1315,9 @@ func (s *Server) handleListQuickReplies(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleCreateQuickReply(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_quick_replies") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		Category string `json:"category"`

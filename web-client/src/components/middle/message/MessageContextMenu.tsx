@@ -481,19 +481,19 @@ const MessageContextMenu = ({
         )}
         dir={lang.isRtl ? 'rtl' : undefined}
       >
-        {shouldShowGiftButton
+        {false && shouldShowGiftButton
           && (
             <MenuItem icon="gift" onClick={handleGiftClick}>
               {message?.isOutgoing ? lang('SendAnotherGift')
                 : lang('ConversationContextMenuSendGiftTo', { user: userFullName })}
             </MenuItem>
           )}
-        {canDeclineOnchainOffer && (
+        {false && canDeclineOnchainOffer && (
           <MenuItem icon="close" destructive onClick={handleDeclineOnchainOfferClick}>
             {lang('GiftOnchainOfferDeclineTitle')}
           </MenuItem>
         )}
-        {canSendGram && (
+        {false && canSendGram && (
           <MenuItem icon="gram-outline" onClick={handleSendGramClick}>
             {lang('WalletSendMoney')}
           </MenuItem>

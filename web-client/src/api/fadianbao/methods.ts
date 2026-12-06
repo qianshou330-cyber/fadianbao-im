@@ -47,15 +47,18 @@ import {
 import {
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
+  mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
   mapGoPollToApiPoll,
   mapGoSessionToApiSession,
+  mapGoTodoToApiMediaTodo,
   mapGoTopicToApiTopicWithState,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
   mediaUrlRegistry,
   registerMediaUrl,
 } from './mappers';
+import { dispatchFdbV34Method } from './methodsV34';
 import {
   BUILTIN_STICKER_SETS,
   BUILTIN_STICKER_URL_BY_ID,
@@ -73,12 +76,13 @@ let defaultQuickReaction = '👍';
 let defaultHistoryTtlSec = 0;
 
 function buildDefaultAppConfig() {
+  const allowStories = fdbFeatureFlags.isAllowed('allow_stories');
   return {
-    hash: 1,
+    hash: 2,
     emojiSounds: {},
     defaultEmojiStatusesStickerSetId: '9001',
-    defaultReaction: { type: 'emoji', emoticon: '👍' },
-    seenByMaxChatMembers: 100,
+    defaultReaction: { type: 'emoji', emoticon: defaultQuickReaction },
+    seenByMaxChatMembers: 200,
     seenByExpiresAt: 604800,
     readDateExpiresAt: 604800,
     autologinDomains: [],
@@ -87,6 +91,7 @@ function buildDefaultAppConfig() {
     webAppAllowedProtocols: ['http', 'https'],
     premiumInvoiceSlug: '',
     isPremiumPurchaseBlocked: true,
+    isSponsoredDisabled: true,
     premiumBotUsername: '',
     premiumPromoOrder: [],
     isGiveawayGiftsPurchaseAvailable: false,
@@ -99,26 +104,26 @@ function buildDefaultAppConfig() {
     maxUniqueReactions: 11,
     maxUniqueReactionsDefault: 11,
     maxUniqueReactionsPremium: 11,
-    topicsPinnedLimit: 5,
-    maxUserReactionsDefault: 3,
-    maxUserReactionsPremium: 3,
-    hiddenMembersMinCount: 100,
-    canDisplayAutoarchiveSetting: false,
-    richMessageLengthLimit: 4096,
+    topicsPinnedLimit: 10,
+    maxUserReactionsDefault: 5,
+    maxUserReactionsPremium: 5,
+    hiddenMembersMinCount: 2,
+    canDisplayAutoarchiveSetting: true,
+    richMessageLengthLimit: 8192,
     richMessageMaxBlocks: 100,
     richMessageMaxDepth: 5,
     richMessageMaxMedia: 10,
     richMessageMaxTableColumns: 10,
-    storyViewersExpirePeriod: 86400,
+    storyViewersExpirePeriod: 604800,
     storyChangelogUserId: '777000',
-    storiesPosting: 'disabled',
-    storiesEntities: 'disabled',
-    storyLinksLimit: 0,
+    storiesPosting: allowStories ? 'enabled' : 'disabled',
+    storiesEntities: allowStories ? 'enabled' : 'disabled',
+    storyLinksLimit: 5,
     weatherSearchUsername: '',
-    maxPinnedStoriesCount: 3,
-    groupTranscribeLevelMin: 1,
+    maxPinnedStoriesCount: 6,
+    groupTranscribeLevelMin: 99,
     canLimitNewMessagesWithoutPremium: true,
-    starsUsdWithdrawRateX1000: 1300,
+    starsUsdWithdrawRateX1000: 0,
     channelLevelMax: 100,
     starsSuggestedPostAmountMax: 0,
     starsSuggestedPostAmountMin: 0,
@@ -146,21 +151,21 @@ function buildDefaultAppConfig() {
     diceEmojies: ['🎲', '🎯', '🏀', '⚽', '🎳', '🎰'],
     diceEmojiesSuccess: {},
     limits: {
-      uploadMaxFileparts: [4000, 8000],
-      stickersFaved: [10, 10],
-      savedGifs: [200, 400],
-      dialogFiltersChats: [100, 200],
-      dialogFilters: [10, 20],
-      dialogFolderPinned: [5, 10],
-      captionLength: [2048, 4096],
-      channels: [500, 1000],
-      channelsPublic: [10, 20],
-      aboutLength: [140, 280],
-      chatlistInvites: [3, 20],
-      chatlistJoined: [2, 20],
-      recommendedChannels: [10, 100],
-      savedDialogsPinned: [5, 100],
-      moreAccounts: [3, 6],
+      uploadMaxFileparts: [8000, 8000],
+      stickersFaved: [50, 50],
+      savedGifs: [400, 400],
+      dialogFiltersChats: [200, 200],
+      dialogFilters: [30, 30],
+      dialogFolderPinned: [20, 20],
+      captionLength: [4096, 4096],
+      channels: [1000, 1000],
+      channelsPublic: [50, 50],
+      aboutLength: [280, 280],
+      chatlistInvites: [20, 20],
+      chatlistJoined: [20, 20],
+      recommendedChannels: [100, 100],
+      savedDialogsPinned: [100, 100],
+      moreAccounts: [6, 6],
     },
   };
 }
@@ -277,6 +282,11 @@ export async function dispatchFdbMethod(
   args: any[],
   onProgress?: ApiOnProgress,
 ): Promise<any> {
+  const v34Res = await dispatchFdbV34Method(fnName, args, onProgress);
+  if (v34Res.handled) {
+    return v34Res.value;
+  }
+
   const p = args[0] ?? {};
 
   switch (fnName) {
@@ -326,18 +336,19 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: 0,
-        version: 1,
+        version: 341,
         strings: langCode === 'en' ? {} : ZH_HANS_STRINGS,
         keysToRemove: [],
       };
     }
     case 'fetchLangDifference': {
       const langCode = p?.langCode || 'zh-hans';
+      const fromV = Number(p?.fromVersion || 0);
       return {
         langCode,
-        fromVersion: p?.fromVersion || 1,
-        version: 1,
-        strings: {},
+        fromVersion: fromV,
+        version: 341,
+        strings: (langCode !== 'en' && fromV < 341) ? ZH_HANS_STRINGS : {},
         keysToRemove: [],
       };
     }
@@ -645,16 +656,25 @@ export async function dispatchFdbMethod(
       const pinnedMessageId = topPin ? goMsgIdToTgNum(chat.id, topPin.message_id) : undefined;
 
       if (peer.channelType === 2) {
-        const [gMembersRes] = await Promise.all([
+        const [gMembersRes, activeCallRes] = await Promise.all([
           fdbClient.apiFetch<{ members?: GoGroupMemberInfo[]; total?: number }>(
             `/api/v1/groups/${encodeURIComponent(peer.channelId)}/members?limit=50`,
           ).catch(() => ({ members: [], total: 0 })),
+          fdbFeatureFlags.isAllowed('allow_group_call')
+            ? fdbClient.apiFetch<{ call?: any }>(`/api/v1/groups/${encodeURIComponent(peer.channelId)}/call`).catch(() => ({ call: undefined }))
+            : Promise.resolve({ call: undefined }),
         ]);
         const g = fdbClient.groupsById.get(peer.channelId);
         if (g) {
           const { fullInfo } = mapGoGroupToApiChat(g, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
           if (pinnedMessageId) {
             (fullInfo as any).pinnedMessageId = pinnedMessageId;
+          }
+          let groupCall: any;
+          if (activeCallRes?.call?.is_active) {
+            groupCall = mapGoGroupCallToApiGroupCall(activeCallRes.call, fdbClient.currentUser?.uid);
+            fullInfo.groupCallId = groupCall.id;
+            fdbClient.emit({ '@type': 'updateGroupCall', call: groupCall });
           }
           const pageMembers = (gMembersRes?.members || []).map((m) => {
             fdbClient.usersByUid.set(m.uid, {
@@ -678,9 +698,10 @@ export async function dispatchFdbMethod(
           const totalCount = gMembersRes?.total || g.member_count || g.member_uids?.length || pageMembers.length || 1;
           return {
             fullInfo,
-            chats: [{ ...chat, membersCount: totalCount }],
+            chats: [{ ...chat, membersCount: totalCount, isCallActive: Boolean(groupCall) || undefined }],
             userStatusesById: {},
             membersCount: totalCount,
+            ...(groupCall ? { groupCall } : {}),
           };
         }
       }
@@ -804,15 +825,39 @@ export async function dispatchFdbMethod(
         globalResultIds.push(chat.id);
       }
 
-      // Also match local groups by title
+      // Also match local groups by title / public username / invite slug
       const qLower = query.toLowerCase();
+      const addedIds = new Set<string>(globalResultIds);
       fdbClient.groupsById.forEach((g) => {
-        if (g.name.toLowerCase().includes(qLower) || (g.invite_slug || '').toLowerCase().includes(qLower)) {
+        if (
+          g.name.toLowerCase().includes(qLower)
+          || (g.public_username || '').toLowerCase().includes(qLower)
+          || (g.invite_slug || '').toLowerCase().includes(qLower)
+        ) {
           const { chat } = mapGoGroupToApiChat(g, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
-          chats.push(chat);
-          accountResultIds.push(chat.id);
+          if (!addedIds.has(chat.id)) {
+            addedIds.add(chat.id);
+            chats.push(chat);
+            accountResultIds.push(chat.id);
+          }
         }
       });
+
+      // Also resolve remote public @groupname
+      if (/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(query)) {
+        const pubRes = await fdbClient.apiFetch<{ group?: GoGroup }>(
+          `/api/v1/groups/resolve/${encodeURIComponent(query)}`,
+        ).catch(() => undefined);
+        if (pubRes?.group) {
+          fdbClient.groupsById.set(pubRes.group.group_id, pubRes.group);
+          const { chat } = mapGoGroupToApiChat(pubRes.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          if (!addedIds.has(chat.id)) {
+            addedIds.add(chat.id);
+            chats.push(chat);
+            globalResultIds.push(chat.id);
+          }
+        }
+      }
 
       return { accountResultIds, globalResultIds, chats, users };
     }
@@ -824,11 +869,21 @@ export async function dispatchFdbMethod(
         `/api/v1/users/search?q=${encodeURIComponent(username)}`,
       ).catch(() => ({ users: [] }));
       const exact = (res?.users || []).find((u) => u.username.toLowerCase() === username.toLowerCase()) || res?.users?.[0];
-      if (!exact) return undefined;
-      fdbClient.usersByUid.set(exact.uid, exact);
-      const mapped = mapGoUserToApiUser(exact, fdbClient.currentUser?.uid);
-      const chat = mapGoUserToPrivateChat(exact, fdbClient.currentUser?.uid);
-      return { chat, user: mapped.user };
+      if (exact) {
+        fdbClient.usersByUid.set(exact.uid, exact);
+        const mapped = mapGoUserToApiUser(exact, fdbClient.currentUser?.uid);
+        const chat = mapGoUserToPrivateChat(exact, fdbClient.currentUser?.uid);
+        return { chat, user: mapped.user };
+      }
+      const pubGroup = await fdbClient.apiFetch<{ group?: GoGroup }>(
+        `/api/v1/groups/resolve/${encodeURIComponent(username)}`,
+      ).catch(() => undefined);
+      if (pubGroup?.group) {
+        fdbClient.groupsById.set(pubGroup.group.group_id, pubGroup.group);
+        const { chat } = mapGoGroupToApiChat(pubGroup.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+        return { chat };
+      }
+      return undefined;
     }
 
     case 'importContact':
@@ -1396,6 +1451,7 @@ export async function dispatchFdbMethod(
       const attachment = p?.attachment;
       const sticker = p?.sticker;
       const poll = p?.poll;
+      const todo = p?.todo;
       const groupedId = p?.groupedId ? String(p.groupedId) : undefined;
       const groupId = peer.channelType === 2 ? peer.channelId : undefined;
       const topicId = (groupId && p?.replyInfo?.replyToTopId)
@@ -1405,6 +1461,42 @@ export async function dispatchFdbMethod(
       const replyToGoMsgId = p?.replyInfo?.replyToMsgId
         ? tgMsgNumToGoId(chat.id, Number(p.replyInfo.replyToMsgId))
         : undefined;
+
+      // 0. Collaborative TodoList (Checklist) creation
+      if (todo) {
+        const todoObj = todo.todo || todo;
+        const todoRes = await fdbClient.apiFetch<{ todo?: any; message_id?: string }>('/api/v1/todos', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            title: todoObj?.title?.text || String(todoObj?.title || '协作待办清单'),
+            items: (todoObj?.items || []).map((it: any) => it?.title?.text || String(it?.title || '')).filter(Boolean),
+            others_can_append: Boolean(todoObj?.othersCanAppend ?? true),
+            others_can_complete: Boolean(todoObj?.othersCanComplete ?? true),
+          }),
+        });
+        if (todoRes?.todo && todoRes.message_id) {
+          const msgNum = goMsgIdToTgNum(chat.id, todoRes.message_id);
+          const apiMsg: ApiMessage = {
+            id: msgNum,
+            chatId: chat.id,
+            content: { todo: mapGoTodoToApiMediaTodo(todoRes.todo) },
+            date: Math.floor(Date.now() / 1000),
+            isOutgoing: true,
+            senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
+            areReactionsPossible: true,
+          };
+          fdbClient.rememberMessage(chat.id, apiMsg);
+          if (localMessageArg?.id) {
+            fdbClient.emit({ '@type': 'updateMessageSendSucceeded', chatId: chat.id, localId: localMessageArg.id, message: apiMsg });
+          } else {
+            fdbClient.emit({ '@type': 'newMessage', chatId: chat.id, id: apiMsg.id, message: apiMsg });
+          }
+          fdbClient.emit({ '@type': 'updateChatLastMessage', id: chat.id, lastMessage: apiMsg });
+        }
+        return undefined;
+      }
 
       // 1. Poll creation
       if (poll) {

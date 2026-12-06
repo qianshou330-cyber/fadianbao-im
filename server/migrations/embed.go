@@ -22,3 +22,6 @@ var V32SQL string
 
 //go:embed 007_v33_parity_and_moderation.sql
 var V33SQL string
+
+//go:embed 008_v34_parity_and_flagship.sql
+var V34SQL string

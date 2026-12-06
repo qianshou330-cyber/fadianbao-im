@@ -1,4 +1,4 @@
-name: Build & Verify FaDianBao v3.3 Clients (Windows EXE + Android APK)
+name: Build & Verify FaDianBao v3.4 Clients (Windows EXE + Android APK)
 
 on:
   push:
@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 3.3.0)"
+        description: "Release version (e.g. 3.4.0)"
         required: false
-        default: "3.3.0"
+        default: "3.4.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '3.3.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '3.4.0' }}
 
 jobs:
   build-windows:
@@ -194,8 +194,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 8,
-            "changelog": "v3.3.0 中国大陆专线级网络优化 · EXE 零报错自愈 · 零转圈秒开对话 · 12 项原生能力与后台治理补齐：1) 彻底根治旧版 EXE 缓存 localhost 导致的断网提示，内置 Rust reqwest 原生直连兜底绕过异常系统代理 + 多线路并发测速择优；2) 修复论坛群空白面板与对话点开无限转圈，启用单 RTT /channels/bootstrap 聚合接口 + IndexedDB 秒开本地缓存（开启全局防泄密自动清空）+ Nginx Gzip/预压缩静态资源与 RFC 7692 WS 压缩 + 中国大陆低延迟 STUN；3) 补齐 12 项原生能力（多管理员权限/群主转让、隐藏成员、频道署名、入群审批队列、多链接限时限次邀请、内置零墙动态 GIF 与云端贴纸收藏、未读 @提及/回应定位、共同群组、多头像相册、手机号查人、违规举报中心与零密钥/大模型翻译引擎）及全站 100% 简体中文化，管理后台升级至 31 项开关并新增「举报审核中心」。",
+            "version_code": 9,
+            "changelog": "v3.4.0 商业旗舰大满贯（P0 + P1 全功能补齐 · 100% 简体中文 · 0 杂质商业化）：1) 全面落地 P0 真实后端持久化：服务端真全文与共享媒体分类历史检索（文本/图片/视频/文档/链接/语音/发件人/日期）、输入框实时网页链接预览、9 维度隐私/全局隐私/通知/默认自毁/壁纸/好友备注头像持久化、账号登录密码修改（保持免二次门一键直登）与本地锁屏 PIN、公开群 @短链解析与完整群治理（新成员历史可见、回应白名单、解散群、清成员发言、讨论群关联）、点赞明细与收藏夹标签、群内协作待办清单 TodoList；2) 激活 P1 五大商业旗舰模块：内置零额外服务器 WebRTC Mesh 多人语音/视频群通话（2~8 人连麦与桌面共享，附带 deploy/livekit-sfu/ 千人扩容套件）、24 小时动态 Stories、频道/大群真实数据统计看板（驱动原生 LovelyChart 图表）、客服快捷回复与共享文件夹一键进多群、VAPID Web Push 与桌面原生系统通知；3) 全站 2,400+ 核心组件词条 100% 简体中文化，彻底隐藏全部 Telegram/TON/Stars/Premium/Boosts/广告死入口；独立管理后台升级至 37 项实时总控开关；Android Flutter 客户端同步升级至 v3.4.0+9。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -217,29 +217,32 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} — 中国大陆网络全栈加速 · EXE 零报错自愈 · 零转圈秒开 · 12 项原生能力全补齐
+          ## 发电报 (FaDianBao) ${TAG} — 商业旗舰大满贯（P0 + P1 全功能补齐 · 100% 简体中文 · 37 项后台总控）
 
-          本次 \`v3.3.0\` 全面针对中国大陆复杂网络环境、Windows 桌面端首次打开与覆盖升级体验、网页端秒开对话流畅度，以及 12 项核心即时通讯原生功能与管理后台治理能力进行深度升级。
+          本次 \`v3.4.0\` 一次性补齐全站 **P0 真实后端持久化 + P1 五大旗舰协作与媒体模块**，完成全量界面简体中文化与商业版去杂质提纯，并将独立管理后台实时总控开关升级至 **37 项**。
 
-          ### 1. Windows EXE 彻底根治「网络连接异常」
-          - **旧缓存自动自愈**：启动时自动清理历史旧版本 WebView2 目录遗留的 \`127.0.0.1\` / \`localhost\` 无效地址，直接对齐云端正式节点。
-          - **Rust 原生网络兜底（绕过故障系统代理）**：内嵌 \`reqwest (rustls-tls)\` 原生 HTTP 引擎，当 Windows WebView2 被异常代理/VPN 拦截或出现 PNA/CORS 失败时，自动无感回落原生直连，且登录失败绝不污染本地配置。
-          - **多线路智能择优**：支持 \`VITE_DEFAULT_SERVER_URLS\` 多入口并发竞速选路；仅在真实断网错误条内提供克制的「一键测速诊断」，正常界面保持纯粹商业版质感。
+          ### 1. P0 全链路真实持久化与商业提纯
+          - **真全文 & 共享媒体历史检索**：升级 \`/api/v1/messages/search\`（PostgreSQL 索引加速），支持群内/全局全文搜索及图片、视频、文档、链接、音频、语音、发件人、日期多维筛选，告别仅搜内存 20 条的限制。
+          - **实时链接预览 & 9 维度隐私/通知持久化**：输入框粘贴链接自动展示标题与简介预览；9 大隐私维度、全局防打扰、分类通知、默认自毁时长、云端壁纸与好友自定义头像全量落库。
+          - **免二次门槛的一键直登体验**：保持账号密码一键直登；设置页提供 **本地锁屏 PIN** 与 **修改账号登录密码**（校验当前密码直接更新）。
+          - **群治理与协作待办闭环**：支持公开群 \`@groupname\` 短链、新成员历史可见切换、回应表情白名单、群主解散群、一键清除成员发言、关联讨论群、点赞名单、收藏夹标签与实时同步的 **协作待办清单 (TodoList)**。
+          - **100% 简体中文 & 零生态杂质**：补齐核心组件简体中文语言包，彻底隐藏 TON 钱包、Stars、Star Gifts、Premium 付费墙、Boosts、Paid Messages、Sponsored Ads 与 Cocoon 等死入口，将全部实用能力免费解锁并交由管理后台统一治理。
 
-          ### 2. 中国大陆网络全栈加速 & 对话零转圈秒开
-          - **前端与传输减重 70%+**：启用 Nginx \`gzip\` + 预压缩 \`.gz\` 静态分发、\`upstream keepalive 64\` 复用、RFC 7692 WebSocket 帧压缩、15s 主动心跳与 6s 假死检测自动补齐断线漏收消息，并全量替换国内直连 STUN（小米/腾讯/B站），零境外不可达阻塞。
-          - **零转圈秒开体验**：修复论坛群 \`notifySettings\` 缺失导致的空白遮罩与线程未初始化死等转圈问题；新增单 RTT \`/api/v1/channels/bootstrap\` 聚合首屏 + IndexedDB \`<10ms\` 本地优先缓存（管理后台开启 \`global_protect_content\` 时自动实时禁用并清空）。
-          - **附带一键中国大陆加速中继套件**：仓库 \`deploy/china-relay/\` 提供 CN2 GIA / HTTP3 / BBR + 自建 \`coturn\` 一键脚本，随时可秒级扩容内地专线入口。
+          ### 2. P1 五大商业旗舰模块全面上线
+          - **多人语音/视频群通话（内置 WebRTC Mesh + LiveKit 扩容套件）**：开箱内置 2~8 人零额外服务器 WebRTC Mesh 群语音、摄像头视频与桌面共享（支持举手、静音、音量调节）；仓库附带 \`deploy/livekit-sfu/\` 一键 Docker 套件满足未来千人语音频道扩容。
+          - **24 小时动态 Stories（朋友圈）**：支持图文/短视频动态发布、顶部动态横条、全屏播放、浏览记录与点赞回应，实时 WS 推送。
+          - **频道/大群真实数据统计看板**：基于真实数据库聚合 30 天成员增长、日消息量与 24 小时活跃分布，原生驱动 \`LovelyChart\` 交互式图表。
+          - **客服快捷回复 & 共享文件夹一键进多群**：支持快捷短语模板库，以及通过共享文件夹链接一键加入多群并创建分组。
+          - **离线 Web Push (VAPID) + 桌面系统通知**：服务端自动持久化 ECDSA P-256 VAPID 密钥对，客户端切后台或最小化时即时弹出系统级通知。
 
-          ### 3. 12 项核心原生能力 + 管理后台 31 项开关 + 100% 简体中文
-          - **群组高阶治理**：多管理员细粒度权限与群主转让、超级群隐藏成员、频道管理员署名、入群审批队列、多链接限时/限次/可吊销邀请与加入明细。
-          - **零墙媒体与翻译**：内置纯 Go 渲染零墙动态 GIF 与收藏搜索、贴纸搜索与云端最近/收藏同步、默认零密钥内置翻译（管理后台支持配置 DeepSeek/OpenAI/LibreTranslate 上游，密钥绝不下发客户端）。
-          - **社交与审计闭环**：未读 \`@提及\` / 回应定位与一键标读、共同群组、多头像相册、手机号精准查人、高频联系人、联系人备注、消息直链，以及全新管理后台 **「举报审核中心」**（一键全端删消息/封禁踢下线/驳回）与 31 项热下发开关。
+          ### 3. 管理后台 37 项总控 + Android \`v3.4.0+9\` 同步升级
+          - **独立管理后台 (\`/admin/\`)**：新增 6 项旗舰模块总控开关（群通话、Stories、待办清单、快捷回复、共享文件夹、数据统计），累计 **37 项** 实时热下发与后端 403 硬拦截。
+          - **Android Flutter 客户端 (\`v3.4.0+9\`)**：同步接入服务端真全文历史检索、云端隐私同步、\`@公开群\` 短链直达与账号登录密码修改。
 
           ### 下载清单
           - **Windows x64 桌面端安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
           - **Windows x64 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=8\`）
+          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=9\`）
           - **校验与更新清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
@@ -248,6 +251,6 @@ jobs:
           else
             gh release create "$TAG" release_assets/* \
               -R "$REPO" \
-              --title "发电报 (FaDianBao) ${TAG} — 中国大陆极速优化 · EXE 零报错自愈 · 31 项功能总控" \
+              --title "发电报 (FaDianBao) ${TAG} — 商业旗舰大满贯（P0 + P1 全功能补齐 · 100% 简体中文 · 37 项后台总控）" \
               --notes-file release_notes.md
           fi

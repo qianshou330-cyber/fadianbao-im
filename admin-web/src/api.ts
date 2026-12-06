@@ -85,6 +85,13 @@ export interface FeatureFlags {
   allow_user_reports: boolean;
   allow_group_join_requests: boolean;
   allow_multi_invites: boolean;
+  // v3.4.0 (37 total)
+  allow_group_call: boolean;
+  allow_stories: boolean;
+  allow_todo_lists: boolean;
+  allow_quick_replies: boolean;
+  allow_shared_folders: boolean;
+  allow_channel_stats: boolean;
 }
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
@@ -119,6 +126,12 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_user_reports: true,
   allow_group_join_requests: true,
   allow_multi_invites: true,
+  allow_group_call: true,
+  allow_stories: true,
+  allow_todo_lists: true,
+  allow_quick_replies: true,
+  allow_shared_folders: true,
+  allow_channel_stats: true,
 };
 
 export interface SystemSettings {

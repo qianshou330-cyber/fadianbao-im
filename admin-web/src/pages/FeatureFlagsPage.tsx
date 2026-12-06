@@ -33,7 +33,7 @@ interface FlagMeta {
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
-  // Media & Input (9)
+  // Media & Input (11)
   { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，后端拒绝图片消息', category: 'media' },
   { key: 'allow_send_original_image', label: '原图无损发送', desc: '关闭后禁止以原图文件形式发送图片，仅保留标准压缩图', category: 'media' },
   { key: 'allow_send_file', label: '发送文档与文件', desc: '关闭后隐藏文件发送按钮，后端拦截文档类上传与投递', category: 'media' },
@@ -43,17 +43,20 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_gif_search', label: '内置零墙 GIF 动图搜索', desc: '关闭后禁止搜索与收藏动图，后端拒绝 GIF 搜索与保存', category: 'media' },
   { key: 'allow_message_translate', label: '单条消息一键翻译', desc: '关闭后禁止右键翻译消息，后端返回 403 拒绝翻译请求', category: 'media' },
   { key: 'allow_link_preview', label: '网页链接富卡片预览', desc: '关闭后不再抓取并展示外部网页标题/封面预览', category: 'media' },
+  { key: 'allow_todo_lists', label: '群内协作待办清单 (TodoList)', desc: '关闭后隐藏附件菜单待办清单入口，后端返回 403 禁止创建与勾选', category: 'media' },
+  { key: 'allow_quick_replies', label: '客服/个人快捷回复短语库', desc: '关闭后禁止新建或调用 /快捷短语模板，后端 403 拦截', category: 'media' },
 
-  // Calls & Presence (7)
+  // Calls & Presence (8)
   { key: 'allow_voice_call', label: '1v1 加密语音通话', desc: '关闭后隐藏聊天顶栏语音通话按钮，拦截语音呼叫信令', category: 'calls' },
   { key: 'allow_video_call', label: '1v1 高清视频通话', desc: '关闭后隐藏视频通话入口，拦截视频呼叫信令', category: 'calls' },
+  { key: 'allow_group_call', label: '多人语音/视频群通话 (WebRTC Mesh)', desc: '关闭后隐藏群顶栏语音房入口，后端 403 拦截群通话建房与入房', category: 'calls' },
   { key: 'allow_screen_share', label: '通话屏幕共享', desc: '关闭后隐藏通话中的共享桌面/屏幕按钮', category: 'calls' },
   { key: 'allow_typing_indicator', label: '对方正在输入提示', desc: '关闭后不再上报或推送「正在输入/录音」实时状态', category: 'calls' },
   { key: 'allow_online_presence', label: '在线状态与最后上线时间', desc: '关闭后全站隐藏绿点在线状态与最近活跃时间', category: 'calls' },
   { key: 'allow_read_receipts', label: '消息已读回执与已读名单', desc: '关闭后不再上报双勾已读状态与群消息已读人员列表', category: 'calls' },
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
-  // Social & Groups (7)
+  // Social & Groups (10)
   { key: 'allow_add_contact', label: '主动搜索并添加好友', desc: '关闭后普通用户无法自行添加好友（仅管理员可维护关系）', category: 'social' },
   { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，后端返回 403 禁止建群', category: 'social' },
   { key: 'allow_create_channel', label: '创建广播频道', desc: '关闭后隐藏新建频道入口，普通用户无法建频道', category: 'social' },
@@ -61,6 +64,9 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_forum_topics', label: '论坛模式与多话题分区', desc: '关闭后禁止新建论坛群或新增讨论话题', category: 'social' },
   { key: 'allow_group_join_requests', label: '入群审核申请队列', desc: '关闭后禁止群主开启加群需审批功能与待审入群申请', category: 'social' },
   { key: 'allow_multi_invites', label: '多链接限时限次群邀请', desc: '关闭后禁止群管理创建额外的限次/限时分渠道邀请链接', category: 'social' },
+  { key: 'allow_stories', label: '24 小时动态 (Stories 朋友圈)', desc: '关闭后隐藏顶部动态栏并禁止发布/浏览 24 小时动态', category: 'social' },
+  { key: 'allow_shared_folders', label: '共享文件夹一键进多群', desc: '关闭后禁止创建或通过共享文件夹链接批量加入多群', category: 'social' },
+  { key: 'allow_channel_stats', label: '频道/大群数据统计看板', desc: '关闭后隐藏群组与频道数据图表统计入口，后端 403 拦截', category: 'social' },
 
   // Security & Permissions (8)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
@@ -79,9 +85,9 @@ const CATEGORIES: {
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'media', title: '媒体与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸、GIF 搜索与消息翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
-  { id: 'calls', title: '音视频通话与实时状态', subtitle: '语音/视频通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
-  { id: 'social', title: '社交关系与群组能力', subtitle: '添加好友、建群、建频道、投票、论坛话题、入群审批与多邀请链接', icon: <Users className="w-4 h-4 text-emerald-400" /> },
+  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸、GIF 搜索、待办清单、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
+  { id: 'calls', title: '音视频通话与实时状态', subtitle: '1v1 通话、多人语音/视频群通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
+  { id: 'social', title: '社交关系、动态与群组能力', subtitle: '好友、群组、频道、Stories 动态、共享文件夹、数据统计与入群审批', icon: <Users className="w-4 h-4 text-emerald-400" /> },
   { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、举报、注册入口与全局防泄密保护', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 

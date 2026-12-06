@@ -41,6 +41,7 @@ class _QuickSwitcherDialogState extends State<QuickSwitcherDialog> {
   final _queryCtrl = TextEditingController();
   int _selectedIdx = 0;
   List<ChatMessage> _matchedMessages = [];
+  Map<String, dynamic>? _resolvedPublicGroup;
 
   @override
   void dispose() {
@@ -50,11 +51,24 @@ class _QuickSwitcherDialogState extends State<QuickSwitcherDialog> {
 
   Future<void> _onQueryChanged(String q) async {
     setState(() => _selectedIdx = 0);
-    if (q.trim().length >= 2) {
-      final hits = await widget.manager.searchAllMessages(q.trim());
-      if (mounted) setState(() => _matchedMessages = hits.take(6).toList());
-    } else if (_matchedMessages.isNotEmpty) {
-      setState(() => _matchedMessages = []);
+    final trimmed = q.trim();
+    if (trimmed.length >= 2) {
+      final hits = await widget.manager.searchAllMessages(trimmed);
+      Map<String, dynamic>? pubGroup;
+      if (trimmed.startsWith('@') && trimmed.length >= 5) {
+        pubGroup = await widget.manager.resolvePublicGroup(trimmed);
+      }
+      if (mounted) {
+        setState(() {
+          _matchedMessages = hits.take(6).toList();
+          _resolvedPublicGroup = pubGroup;
+        });
+      }
+    } else if (_matchedMessages.isNotEmpty || _resolvedPublicGroup != null) {
+      setState(() {
+        _matchedMessages = [];
+        _resolvedPublicGroup = null;
+      });
     }
   }
 
@@ -127,6 +141,56 @@ class _QuickSwitcherDialogState extends State<QuickSwitcherDialog> {
                 Expanded(
                   child: ListView(
                     children: [
+                      if (_resolvedPublicGroup != null) ...[
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 4),
+                          child: Text(
+                            '公开群组 (@短链直达)',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: fdb.accent,
+                            ),
+                          ),
+                        ),
+                        ListTile(
+                          dense: true,
+                          leading: CircleAvatar(
+                            radius: 17,
+                            backgroundColor:
+                                BrandConfig.primaryColor.withValues(alpha: 0.16),
+                            child: const FdbIcon(
+                              FdbIconName.groups,
+                              size: 16,
+                              color: BrandConfig.primaryColor,
+                            ),
+                          ),
+                          title: Text(
+                            (_resolvedPublicGroup!['name'] ?? '公开群组')
+                                .toString(),
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            '@${_resolvedPublicGroup!['public_username'] ?? ''} · 成员 ${_resolvedPublicGroup!['member_count'] ?? 1}',
+                          ),
+                          onTap: () {
+                            final gid =
+                                (_resolvedPublicGroup!['group_id'] ?? '')
+                                    .toString();
+                            if (gid.isEmpty) return;
+                            _openConversation(ChatConversation(
+                              channelId: gid,
+                              channelType: ChannelTypes.group,
+                              title: (_resolvedPublicGroup!['name'] ?? '公开群组')
+                                  .toString(),
+                              subtitle:
+                                  '@${_resolvedPublicGroup!['public_username'] ?? ''}',
+                              lastMessageAt: DateTime.now(),
+                            ));
+                          },
+                        ),
+                      ],
                       if (convs.isNotEmpty) ...[
                         Padding(
                           padding: const EdgeInsets.symmetric(

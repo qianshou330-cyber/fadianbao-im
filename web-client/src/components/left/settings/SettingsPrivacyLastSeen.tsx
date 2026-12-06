@@ -55,19 +55,6 @@ const SettingsPrivacyLastSeen = ({
           </IslandDescription>
         </>
       )}
-      <Island>
-        <Row
-          before={<RowIcon name="star" color="premium" />}
-          title={isCurrentUserPremium ? lang('PrivacyLastSeenPremiumForPremium') : lang('PrivacyLastSeenPremium')}
-          dividerInset={RowDividerInset.IconRegular}
-          onClick={handleOpenPremiumModal}
-        />
-      </Island>
-      <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
-        {isCurrentUserPremium
-          ? lang('PrivacyLastSeenPremiumInfoForPremium')
-          : lang('PrivacyLastSeenPremiumInfo')}
-      </IslandDescription>
     </>
   );
 };

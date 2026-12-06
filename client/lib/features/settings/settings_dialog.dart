@@ -145,6 +145,138 @@ class _SettingsDialogState extends State<SettingsDialog> {
     }
   }
 
+  Future<void> _changeOwnPassword() async {
+    final curCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改账号登录密码'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: curCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '当前登录密码'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: newCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '新登录密码（至少 6 位）'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认修改'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      try {
+        await widget.manager.changeOwnPassword(
+          currentPassword: curCtrl.text,
+          newPassword: newCtrl.text,
+        );
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('登录密码已更新，下次登录生效')));
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('修改密码失败：$e')));
+        }
+      }
+    }
+    curCtrl.dispose();
+    newCtrl.dispose();
+  }
+
+  Future<void> _configureCloudPrivacy() async {
+    Map<String, String> rules = {
+      'lastSeen': 'everybody',
+      'chatInvite': 'everybody',
+    };
+    try {
+      final fetched = await widget.manager.getPrivacyRules();
+      if (fetched.isNotEmpty) rules = {...rules, ...fetched};
+    } catch (_) {}
+    if (!mounted) return;
+    String lastSeen = rules['lastSeen'] ?? 'everybody';
+    String chatInvite = rules['chatInvite'] ?? 'everybody';
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('云端隐私设置同步'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('谁可以看到我的最后上线时间',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              DropdownButtonFormField<String>(
+                initialValue: lastSeen,
+                items: const [
+                  DropdownMenuItem(value: 'everybody', child: Text('所有人')),
+                  DropdownMenuItem(value: 'contacts', child: Text('仅联系人')),
+                  DropdownMenuItem(value: 'nobody', child: Text('没有人')),
+                ],
+                onChanged: (v) => setDlg(() => lastSeen = v ?? 'everybody'),
+              ),
+              const SizedBox(height: 12),
+              const Text('谁可以将我拉入群组/频道',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              DropdownButtonFormField<String>(
+                initialValue: chatInvite,
+                items: const [
+                  DropdownMenuItem(value: 'everybody', child: Text('所有人')),
+                  DropdownMenuItem(value: 'contacts', child: Text('仅联系人')),
+                  DropdownMenuItem(value: 'nobody', child: Text('没有人')),
+                ],
+                onChanged: (v) => setDlg(() => chatInvite = v ?? 'everybody'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存到云端'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true) {
+      try {
+        await widget.manager.updatePrivacyRule('lastSeen', lastSeen);
+        await widget.manager.updatePrivacyRule('chatInvite', chatInvite);
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('云端隐私设置已同步')));
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('同步隐私失败：$e')));
+        }
+      }
+    }
+  }
+
   Future<void> _checkUpdatesNow() async {
     await widget.manager.setUpdateMirrorPrefix(_mirrorCtrl.text);
     final res = await widget.manager.checkForUpdates(silent: false);
@@ -641,6 +773,26 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   onPressed: _configurePin,
                                   child: const Text('设置 PIN'),
                                 ),
+                        ),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.password_rounded, size: 20),
+                          title: const Text('修改账号登录密码'),
+                          subtitle: const Text('验证当前密码后更新登录密码（不增加二次登录门）'),
+                          trailing: FilledButton.tonal(
+                            onPressed: _changeOwnPassword,
+                            child: const Text('修改密码'),
+                          ),
+                        ),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.visibility_outlined, size: 20),
+                          title: const Text('云端隐私设置同步'),
+                          subtitle: const Text('同步最后上线时间与拉群邀请权限至云端'),
+                          trailing: OutlinedButton(
+                            onPressed: _configureCloudPrivacy,
+                            child: const Text('配置隐私'),
+                          ),
                         ),
                         const Divider(),
                         const Text('当前工作区账号',

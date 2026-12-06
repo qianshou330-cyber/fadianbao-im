@@ -169,9 +169,6 @@ const SettingsLanguage = ({
             <Checkbox
               label={lang('ShowTranslateChatButton')}
               checked={canTranslateChatsEnabled}
-              disabled={!isCurrentUserPremium}
-              rightIcon={!isCurrentUserPremium ? 'lock' : undefined}
-              onClickLabel={handleShouldTranslateChatsClick}
               onCheck={handleShouldTranslateChatsChange}
             />
             {(canTranslate || canTranslateChatsEnabled) && (

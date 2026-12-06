@@ -1,20 +1,24 @@
-// Maps FaDianBao Go v3.0 DTOs into official Telegram Web A Api* types
+// Maps FaDianBao Go v3.4 DTOs into official Telegram Web A Api* types
 import type {
   ApiChat,
   ApiChatFullInfo,
   ApiChatMember,
+  ApiGroupCall,
+  ApiMediaTodo,
   ApiMessage,
   ApiPhoto,
   ApiPoll,
   ApiPollResults,
   ApiSession,
   ApiSticker,
+  ApiStory,
   ApiTopicWithState,
   ApiUser,
   ApiUserFullInfo,
   ApiUserStatus,
   MediaContent,
 } from '../types';
+import type { GroupCallParticipant } from '../../lib/vibecalls/types';
 import type {
   GoAuditMessage,
   GoContact,
@@ -113,8 +117,23 @@ export function mapGoUserToApiUser(
     status = { type: 'userStatusRecently' };
   }
 
+  let birthday: ApiUserFullInfo['birthday'];
+  const rawBday = (u as GoUser).birthday;
+  if (rawBday) {
+    const parts = rawBday.split('-');
+    if (parts.length === 3) {
+      const y = Number(parts[0]);
+      const m = Number(parts[1]);
+      const d = Number(parts[2]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        birthday = { day: d, month: m, ...(y > 1900 ? { year: y } : {}) };
+      }
+    }
+  }
+
   const fullInfo: ApiUserFullInfo = {
     bio: u.bio || '',
+    ...(birthday ? { birthday } : {}),
   };
 
   return { user, status, fullInfo };
@@ -142,6 +161,27 @@ export function mapGoUserToPrivateChat(
   };
 }
 
+function parseEnabledReactions(raw?: string): ApiChatFullInfo['enabledReactions'] {
+  if (!raw || raw === 'all') return { type: 'all' };
+  if (raw === 'none') return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.type === 'all') return { type: 'all' };
+    if (parsed?.type === 'some' && Array.isArray(parsed.allowed)) return parsed;
+    if (Array.isArray(parsed)) {
+      return {
+        type: 'some',
+        allowed: parsed.map((em: any) => (
+          typeof em === 'string' ? { type: 'emoji', emoticon: em } : em
+        )),
+      };
+    }
+  } catch {
+    // default all
+  }
+  return { type: 'all' };
+}
+
 export function mapGoGroupToApiChat(
   g: GoGroup,
   currentUid?: string,
@@ -164,6 +204,7 @@ export function mapGoGroupToApiChat(
   const groupColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
 
   const membersCount = g.member_count ?? g.member_uids?.length ?? 1;
+  const pubUser = (g.public_username || '').trim();
   const chat: ApiChat = {
     id: tgId,
     type: isChannel ? 'chatTypeChannel' : 'chatTypeSuperGroup',
@@ -174,6 +215,8 @@ export function mapGoGroupToApiChat(
     membersCount,
     creationDate: isoToUnixSec(g.created_at),
     isForum: isForum || undefined,
+    isForumAsMessages: g.view_forum_as_messages || undefined,
+    isJoinToSend: g.join_to_send || undefined,
     isProtected: g.protect_content || undefined,
     isListed: true,
     isOwner: isOwner || undefined,
@@ -186,6 +229,7 @@ export function mapGoGroupToApiChat(
       inviteUsers: true,
       pinMessages: true,
       manageTopics: true,
+      manageCall: true,
     } : undefined,
     defaultBannedRights: g.is_muted_all ? {
       sendMessages: true,
@@ -196,8 +240,8 @@ export function mapGoGroupToApiChat(
       sendVoices: true,
       sendDocs: true,
     } : undefined,
-    usernames: g.invite_slug ? [{ username: g.invite_slug, isActive: true }] : undefined,
-    hasUsername: Boolean(g.invite_slug),
+    usernames: pubUser ? [{ username: pubUser, isActive: true, isEditable: isAdmin }] : undefined,
+    hasUsername: Boolean(pubUser),
   };
 
   const members: ApiChatMember[] = (g.member_uids || []).map((uid) => ({
@@ -213,9 +257,13 @@ export function mapGoGroupToApiChat(
     canViewMembers: !g.participants_hidden || isAdmin,
     areParticipantsHidden: g.participants_hidden || undefined,
     isJoinRequest: g.join_request_required || undefined,
+    isPreHistoryHidden: g.pre_history_hidden || undefined,
+    linkedChatId: g.linked_discussion_group_id ? goGroupIdToTgId(g.linked_discussion_group_id) : undefined,
+    canViewStatistics: isAdmin ? true : undefined,
+    statisticsDcId: 1,
     inviteLink: g.invite_slug ? `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${g.invite_slug}` : undefined,
     slowMode: g.slow_mode_sec ? { seconds: g.slow_mode_sec } : undefined,
-    enabledReactions: { type: 'all' },
+    enabledReactions: parseEnabledReactions(g.enabled_reactions_json),
   };
 
   return { chat, fullInfo };
@@ -308,12 +356,165 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.3.0',
+    appVersion: '3.4.0',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: s.ip_addr || '127.0.0.1',
     country: '私有节点',
     region: '',
+  };
+}
+
+export function mapGoTodoToApiMediaTodo(t: any): ApiMediaTodo {
+  const items = Array.isArray(t?.items) ? t.items : [];
+  const completions: NonNullable<ApiMediaTodo['completions']> = [];
+  const apiItems = items.map((it: any, idx: number) => {
+    const id = Number(it.item_id || it.id || idx + 1);
+    if (it.completed || it.completed_by) {
+      completions.push({
+        itemId: id,
+        completedBy: it.completed_by ? goUserIdToTgId(it.completed_by) : '',
+        completedAt: isoToUnixSec(it.completed_at),
+      });
+    }
+    return {
+      id,
+      title: { text: String(it.title || '') },
+    };
+  });
+  return {
+    mediaType: 'todo',
+    todo: {
+      title: { text: String(t?.title || '待办清单') },
+      items: apiItems,
+      othersCanAppend: Boolean(t?.others_can_append),
+      othersCanComplete: Boolean(t?.others_can_complete),
+    },
+    completions,
+  };
+}
+
+const storyGoToNum = new Map<string, number>();
+const storyNumToGo = new Map<number, string>();
+let storyNumSeq = 10000;
+
+export function goStoryIdToNum(storyId: string): number {
+  const existing = storyGoToNum.get(storyId);
+  if (existing) return existing;
+  storyNumSeq += 1;
+  storyGoToNum.set(storyId, storyNumSeq);
+  storyNumToGo.set(storyNumSeq, storyId);
+  return storyNumSeq;
+}
+
+export function numStoryIdToGo(numId: number): string | undefined {
+  return storyNumToGo.get(numId);
+}
+
+export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
+  const peerId = goUserIdToTgId(String(st.user_uid || ''));
+  const numId = goStoryIdToNum(String(st.story_id || st.id || `st_${Date.now()}`));
+  const isOut = Boolean(currentUid && st.user_uid === currentUid);
+  const date = isoToUnixSec(st.created_at);
+  const expireDate = st.expires_at ? isoToUnixSec(st.expires_at) : (date + 86400);
+  const mediaUrl = resolveMediaUrl(st.media_url || '');
+  const thumbUrl = st.thumb_url ? resolveMediaUrl(st.thumb_url) : mediaUrl;
+  const content: MediaContent = {};
+
+  if (st.media_type === 'video' && mediaUrl) {
+    const vidId = `fdbstvid_${numId}`;
+    registerMediaUrl(`document${vidId}`, mediaUrl, 'video/mp4');
+    registerMediaUrl(`document${vidId}?size=m`, thumbUrl, 'image/jpeg');
+    registerMediaUrl(`document${vidId}?size=x`, thumbUrl, 'image/jpeg');
+    registerDirectStreamUrl(`document${vidId}`, mediaUrl);
+    content.video = {
+      mediaType: 'video',
+      id: vidId,
+      mimeType: 'video/mp4',
+      duration: 15,
+      fileName: `story_${numId}.mp4`,
+      width: 720,
+      height: 1280,
+      size: 512000,
+      supportsStreaming: true,
+    };
+  } else if (mediaUrl) {
+    const photoId = `fdbstph_${numId}`;
+    registerMediaUrl(`photo${photoId}`, mediaUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=x`, mediaUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=m`, thumbUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=s`, thumbUrl, 'image/jpeg');
+    registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
+    content.photo = {
+      mediaType: 'photo',
+      id: photoId,
+      date,
+      sizes: [
+        { type: 'm', width: 480, height: 854 },
+        { type: 'x', width: 1080, height: 1920 },
+      ],
+    };
+  }
+  if (st.caption) {
+    content.text = { text: String(st.caption) };
+  }
+
+  return {
+    '@type': 'story',
+    id: numId,
+    peerId,
+    date,
+    expireDate,
+    content,
+    isOut: isOut ? true : undefined,
+    isInProfile: Boolean(st.is_pinned),
+    isPublic: st.privacy === 'everybody' || !st.privacy,
+    isForContacts: st.privacy === 'contacts',
+    isForCloseFriends: st.privacy === 'close_friends',
+    sentReaction: st.my_reaction ? { type: 'emoji', emoticon: String(st.my_reaction) } : undefined,
+    views: {
+      hasViewers: isOut ? true : undefined,
+      viewsCount: Number(st.views_count || 0),
+      reactionsCount: Number(st.reactions_count || 0),
+      forwardsCount: 0,
+    },
+  };
+}
+
+export function mapGoGroupCallToApiGroupCall(gc: any, currentUid?: string): ApiGroupCall {
+  const callId = String(gc.call_id || gc.id || '');
+  const chatId = gc.group_id ? goGroupIdToTgId(gc.group_id) : undefined;
+  const participants: Record<string, GroupCallParticipant> = {};
+  const list = Array.isArray(gc.participants) ? gc.participants : [];
+  list.forEach((p: any, idx: number) => {
+    const tgUid = goUserIdToTgId(String(p.user_uid || ''));
+    const isSelf = Boolean(currentUid && p.user_uid === currentUid);
+    const sourceNum = Math.abs(Number(tgUid.slice(-6))) + idx + 100;
+    participants[tgUid] = {
+      id: tgUid,
+      isSelf,
+      isUser: true,
+      isMuted: Boolean(p.is_muted),
+      canSelfUnmute: true,
+      isVideoJoined: Boolean(p.is_video_on),
+      raiseHandRating: p.is_hand_raised ? String(Date.now()) : undefined,
+      source: sourceNum,
+      date: new Date(p.joined_at || Date.now()),
+    };
+  });
+
+  return {
+    id: callId,
+    accessHash: callId,
+    chatId,
+    title: gc.title || '群组语音通话',
+    isLoaded: true,
+    canStartVideo: true,
+    canChangeJoinMuted: true,
+    participantsCount: list.length,
+    participants,
+    version: 1,
+    connectionState: gc.is_active === false ? 'discarded' : 'connected',
   };
 }
 
@@ -357,7 +558,10 @@ export function mapGoAuditMessageToApiMessage(
   const fileSize = Number(payload.size_bytes || payload.file_size || payload.size || 0);
   const mimeType = payload.mime_type || 'application/octet-stream';
 
-  if (msgType === 2 && (mediaUrl || mediaFileId)) {
+  if (msgType === 11 && payload.todo) {
+    // Collaborative TodoList (Checklist)
+    content.todo = mapGoTodoToApiMediaTodo(payload.todo);
+  } else if (msgType === 2 && (mediaUrl || mediaFileId)) {
     // Photo (v3.2.0 3-tier pyramid: 0ms micro Base64 -> m 480px -> x 1280px -> orig lossless)
     const photoId = `fdbp_${tgMsgId}`;
     const width = Number(payload.width || 1280);

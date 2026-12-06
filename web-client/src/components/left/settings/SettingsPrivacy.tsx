@@ -314,20 +314,6 @@ const SettingsPrivacy = ({
           onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyBirthday })}
         />
         <Row
-          title={lang('PrivacyGifts')}
-          subtitle={getVisibilityValue(privacy.gifts)}
-          subtitleDir="auto"
-          dividerInset={RowDividerInset.Edge}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyGifts })}
-        />
-        <Row
-          title={lang('PrivacyMusic')}
-          subtitle={getVisibilityValue(privacy.savedMusic)}
-          subtitleDir="auto"
-          dividerInset={RowDividerInset.Edge}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacySavedMusic })}
-        />
-        <Row
           title={lang('PrivacyForwardsTitle')}
           subtitle={getVisibilityValue(privacy.forwards)}
           subtitleDir="auto"
@@ -345,20 +331,8 @@ const SettingsPrivacy = ({
           title={lang('PrivacyVoiceMessagesTitle')}
           subtitle={getVisibilityValue(privacy.voiceMessages)}
           subtitleDir="auto"
-          after={isCurrentUserPremium && <StarIcon size="big" type="premium" />}
           dividerInset={RowDividerInset.Edge}
           onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyVoiceMessages })}
-        />
-        <Row
-          title={lang('PrivacyMessagesTitle')}
-          subtitle={shouldChargeForMessages ? lang('PrivacyPaidMessagesValue')
-            : shouldNewNonContactPeersRequirePremium
-              ? lang('PrivacyMessagesContactsAndPremium')
-              : lang('P2PEverybody')}
-          subtitleDir="auto"
-          after={isCurrentUserPremium && <StarIcon size="big" type="premium" />}
-          dividerInset={RowDividerInset.Edge}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyMessages })}
         />
         <Row
           title={lang('WhoCanAddMe')}

@@ -1,4 +1,4 @@
-// Go v3.1 Backend DTOs for FaDianBao (发电报)
+// Go v3.4 Backend DTOs for FaDianBao (发电报)
 
 export interface GoUser {
   id?: number;
@@ -8,6 +8,9 @@ export interface GoUser {
   nickname: string;
   avatar_url?: string;
   bio?: string;
+  birthday?: string;
+  default_history_ttl_sec?: number;
+  default_reaction?: string;
   role: string;
   status?: string;
   online_privacy?: string;
@@ -39,12 +42,18 @@ export interface GoGroup {
   owner_uid: string;
   announcement?: string;
   invite_slug?: string;
+  public_username?: string;
   slow_mode_sec?: number;
   is_muted_all?: boolean;
   protect_content?: boolean;
   participants_hidden?: boolean;
   signatures_enabled?: boolean;
   join_request_required?: boolean;
+  pre_history_hidden?: boolean;
+  enabled_reactions_json?: string;
+  linked_discussion_group_id?: string;
+  join_to_send?: boolean;
+  view_forum_as_messages?: boolean;
   member_count?: number;
   member_uids?: string[];
   member_titles?: Record<string, string>;

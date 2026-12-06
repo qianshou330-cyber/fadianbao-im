@@ -320,7 +320,7 @@ const AttachMenu = ({
             {effectivePolls && !editingMessage && (
               <MenuItem icon="poll" onClick={handlePollCreate}>{lang('Poll')}</MenuItem>
             )}
-            {canAttachToDoLists && !editingMessage && (
+            {canAttachToDoLists && isAllowed('allow_todo_lists') && !editingMessage && (
               <MenuItem icon="select" onClick={onTodoListCreate}>{lang('TitleToDoList')}</MenuItem>
             )}
             {canInsertDate && !editingMessage && (
@@ -329,7 +329,7 @@ const AttachMenu = ({
             {canExpandRichInput && (
               <MenuItem icon="article" onClick={onRichInputExpand}>{lang('AttachmentMenuArticle')}</MenuItem>
             )}
-            {canSendMoney && !editingMessage && (
+            {false && canSendMoney && !editingMessage && (
               <MenuItem icon="gram-outline" onClick={handleSendGram}>{lang('WalletSendMoney')}</MenuItem>
             )}
 

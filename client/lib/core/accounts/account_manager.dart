@@ -2336,7 +2336,99 @@ class AccountManager extends ChangeNotifier {
   Future<List<ChatMessage>> searchAllMessages(String query) async {
     final s = activeSession;
     if (s == null) return const [];
-    return s.db.searchAllMessages(query);
+    final localHits = await s.db.searchAllMessages(query);
+    if (s.profile.isDemo || query.trim().length < 2) {
+      return localHits;
+    }
+    try {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      final res = await api.searchMessagesV34(query: query.trim(), limit: 30);
+      final rawList = (res['messages'] as List?) ?? const [];
+      final byId = <String, ChatMessage>{
+        for (final m in localHits) m.messageId: m,
+      };
+      for (final item in rawList.whereType<Map<String, dynamic>>()) {
+        final msgId = (item['message_id'] ?? '').toString();
+        if (msgId.isEmpty || byId.containsKey(msgId)) continue;
+        Map<String, dynamic> payload = const {};
+        try {
+          final parsed = jsonDecode((item['payload_json'] ?? '{}').toString());
+          if (parsed is Map<String, dynamic>) payload = parsed;
+        } catch (_) {}
+        final rawCh = (item['channel_id'] ?? '').toString();
+        final chType = (item['channel_type'] as num?)?.toInt() ?? 1;
+        String resolvedChannel = rawCh;
+        if (chType == ChannelTypes.person && rawCh.startsWith('p:')) {
+          final parts = rawCh.split(':');
+          if (parts.length == 3) {
+            resolvedChannel = parts[1] == s.profile.uid ? parts[2] : parts[1];
+          }
+        }
+        byId[msgId] = ChatMessage(
+          messageId: msgId,
+          channelId: resolvedChannel,
+          channelType: chType,
+          fromUid: (item['from_uid'] ?? '').toString(),
+          fromName: (payload['from_name'] ?? item['from_uid'] ?? '').toString(),
+          msgType: (item['msg_type'] as num?)?.toInt() ?? MsgTypes.text,
+          text: (payload['text'] ?? '').toString(),
+          createdAt:
+              DateTime.tryParse((item['created_at'] ?? '').toString()) ??
+                  DateTime.now(),
+        );
+      }
+      final merged = byId.values.toList()
+        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      return merged;
+    } catch (_) {
+      return localHits;
+    }
+  }
+
+  Future<Map<String, String>> getPrivacyRules() async {
+    final s = activeSession;
+    if (s == null || s.profile.isDemo) {
+      return const {'lastSeen': 'everybody', 'chatInvite': 'everybody'};
+    }
+    final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+    final res = await api.getPrivacySettings();
+    final rules = (res['rules'] as Map?) ?? const {};
+    final out = <String, String>{};
+    rules.forEach((k, v) {
+      if (v is Map && v['visibility'] != null) {
+        out[k.toString()] = v['visibility'].toString();
+      }
+    });
+    return out;
+  }
+
+  Future<void> updatePrivacyRule(String key, String visibility) async {
+    final s = activeSession;
+    if (s == null || s.profile.isDemo) return;
+    final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+    await api.setPrivacyRule(key: key, visibility: visibility);
+  }
+
+  Future<Map<String, dynamic>?> resolvePublicGroup(String username) async {
+    final s = activeSession;
+    if (s == null || s.profile.isDemo) return null;
+    final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+    return api.resolveGroupByUsername(username);
+  }
+
+  Future<void> changeOwnPassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final s = activeSession;
+    if (s == null || s.profile.isDemo) {
+      throw Exception('本地演示账号不支持修改云端登录密码');
+    }
+    final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+    await api.changeOwnPassword(
+      currentPassword: currentPassword,
+      newPassword: newPassword,
+    );
   }
 
   Future<void> _syncChannelPref(

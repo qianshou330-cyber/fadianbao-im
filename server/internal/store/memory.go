@@ -69,6 +69,22 @@ type MemoryStore struct {
 	moderationReports    map[string]*models.ModerationReport         // reportID -> report
 	attentionMentionsAt  map[string]time.Time                        // "uid:type:channelKey" -> readAt
 	attentionReactionsAt map[string]time.Time                        // "uid:type:channelKey" -> readAt
+
+	// v3.4.0: Privacy, notifications, wallpapers, contact photos, saved tags, todos, chatlists, stories, group calls, web push, KV
+	userPrivacy        map[string]map[string]models.PrivacyRule          // uid -> key -> rule
+	userGlobalPrivacy  map[string]models.GlobalPrivacySettings           // uid -> global privacy
+	userNotifications  map[string]models.NotificationSettings            // uid -> notification settings
+	userWallpapers     map[string][]models.UserWallpaper                 // uid -> wallpapers
+	contactPhotos      map[string]map[string]string                      // uid -> peerUID -> url
+	savedReactionTags  map[string]map[string]string                      // uid -> emoji -> title
+	todoLists          map[string]*models.TodoList                       // msgID -> todo list
+	chatlistInvites    map[string]*models.ChatlistInvite                 // slug -> invite
+	stories            map[string]*models.UserStory                      // storyID -> story
+	storyViews         map[string]map[string]models.StoryViewer          // storyID -> viewerUID -> viewer
+	groupCalls         map[string]*models.GroupCall                      // callID -> call
+	groupCallMembers   map[string]map[string]models.GroupCallParticipant // callID -> uid -> participant
+	webPushSubs        map[string]*models.WebPushSubscription            // endpoint -> sub
+	systemKV           map[string]string                                 // key -> val
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -119,6 +135,20 @@ func NewMemoryStore() *MemoryStore {
 		moderationReports:    make(map[string]*models.ModerationReport),
 		attentionMentionsAt:  make(map[string]time.Time),
 		attentionReactionsAt: make(map[string]time.Time),
+		userPrivacy:          make(map[string]map[string]models.PrivacyRule),
+		userGlobalPrivacy:    make(map[string]models.GlobalPrivacySettings),
+		userNotifications:    make(map[string]models.NotificationSettings),
+		userWallpapers:       make(map[string][]models.UserWallpaper),
+		contactPhotos:        make(map[string]map[string]string),
+		savedReactionTags:    make(map[string]map[string]string),
+		todoLists:            make(map[string]*models.TodoList),
+		chatlistInvites:      make(map[string]*models.ChatlistInvite),
+		stories:              make(map[string]*models.UserStory),
+		storyViews:           make(map[string]map[string]models.StoryViewer),
+		groupCalls:           make(map[string]*models.GroupCall),
+		groupCallMembers:     make(map[string]map[string]models.GroupCallParticipant),
+		webPushSubs:          make(map[string]*models.WebPushSubscription),
+		systemKV:             make(map[string]string),
 	}
 }
 

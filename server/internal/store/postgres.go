@@ -63,6 +63,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V33SQL); err != nil {
 		return fmt.Errorf("init v3.3 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V34SQL); err != nil {
+		return fmt.Errorf("init v3.4 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -106,11 +109,15 @@ func (s *PostgresStore) CreateUser(ctx context.Context, u *models.User) error {
 func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login string) (*models.User, error) {
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, password_hash, role, status, created_at
+		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
+		       account_ttl_days, default_history_ttl_sec, default_reaction,
+		       disabled_reason, last_seen_at, password_hash, role, status, created_at
 		FROM users
 		WHERE LOWER(username) = LOWER($1) OR (phone <> '' AND phone = $1)
 		LIMIT 1
-	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
+		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
+		&u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -120,9 +127,13 @@ func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login stri
 func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.User, error) {
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, password_hash, role, status, created_at
+		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
+		       account_ttl_days, default_history_ttl_sec, default_reaction,
+		       disabled_reason, last_seen_at, password_hash, role, status, created_at
 		FROM users WHERE uid = $1 LIMIT 1
-	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
+		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
+		&u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -381,7 +392,10 @@ func (s *PostgresStore) AddGroupMembers(ctx context.Context, groupID string, mem
 func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) ([]models.Group, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT g.group_id, g.name, g.kind, g.description, g.avatar_url, g.owner_uid,
-		       g.announcement, g.invite_slug, g.slow_mode_sec, g.is_muted_all, g.protect_content,
+		       g.announcement, g.invite_slug, g.public_username, g.slow_mode_sec, g.is_muted_all, g.protect_content,
+		       g.participants_hidden, g.signatures_enabled, g.join_request_required,
+		       g.pre_history_hidden, g.enabled_reactions_json, g.linked_discussion_group_id,
+		       g.join_to_send, g.view_forum_as_messages,
 		       g.member_count, g.created_at
 		FROM groups g
 		JOIN group_members gm ON gm.group_id = g.group_id
@@ -396,7 +410,10 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 	for rows.Next() {
 		var g models.Group
 		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID,
-			&g.Announcement, &g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+			&g.Announcement, &g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+			&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
+			&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
+			&g.JoinToSend, &g.ViewForumAsMessages,
 			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -409,10 +426,16 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 	var g models.Group
 	err := s.pool.QueryRow(ctx, `
 		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement,
-		       invite_slug, slow_mode_sec, is_muted_all, protect_content, member_count, created_at
+		       invite_slug, public_username, slow_mode_sec, is_muted_all, protect_content,
+		       participants_hidden, signatures_enabled, join_request_required,
+		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
+		       join_to_send, view_forum_as_messages, member_count, created_at
 		FROM groups WHERE group_id = $1
 	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement,
-		&g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent, &g.MemberCount, &g.CreatedAt)
+		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+		&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
+		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
+		&g.JoinToSend, &g.ViewForumAsMessages, &g.MemberCount, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

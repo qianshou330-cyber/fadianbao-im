@@ -648,4 +648,79 @@ class ApiClient {
           headers: _headers,
         )));
   }
+
+  // ---- v3.4.0 Flagship Sync: Server Full-Text Search, Privacy, @Group Resolve & Password Change ----
+
+  Future<Map<String, dynamic>> searchMessagesV34({
+    String? channelId,
+    int? channelType,
+    String query = '',
+    String mediaFilter = '',
+    int limit = 40,
+  }) async {
+    final params = <String, String>{'limit': limit.toString()};
+    if (channelId != null && channelId.isNotEmpty) {
+      params['channel_id'] = channelId;
+      if (channelType != null) {
+        params['channel_type'] = channelType.toString();
+      }
+    }
+    if (query.trim().isNotEmpty) params['q'] = query.trim();
+    if (mediaFilter.isNotEmpty) params['media_filter'] = mediaFilter;
+    final qs = Uri(queryParameters: params).query;
+    return _handle(await _withFailover((b) => _http.get(
+          Uri.parse('$b/api/v1/messages/search?$qs'),
+          headers: _headers,
+        )));
+  }
+
+  Future<Map<String, dynamic>> getPrivacySettings() async {
+    return _handle(await _withFailover((b) => _http.get(
+          Uri.parse('$b/api/v1/account/privacy'),
+          headers: _headers,
+        )));
+  }
+
+  Future<Map<String, dynamic>> setPrivacyRule({
+    required String key,
+    required String visibility,
+  }) async {
+    return _handle(await _withFailover((b) => _http.put(
+          Uri.parse('$b/api/v1/account/privacy'),
+          headers: _headers,
+          body: jsonEncode({
+            'key': key,
+            'visibility': visibility,
+          }),
+        )));
+  }
+
+  Future<Map<String, dynamic>?> resolveGroupByUsername(String username) async {
+    final clean = username.trim().replaceFirst(RegExp(r'^@+'), '');
+    if (clean.isEmpty) return null;
+    try {
+      final res = await _handle(await _withFailover((b) => _http.get(
+            Uri.parse('$b/api/v1/groups/resolve/${Uri.encodeComponent(clean)}'),
+            headers: _headers,
+          )));
+      final g = res['group'];
+      return g is Map<String, dynamic> ? g : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> changeOwnPassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    await _handle(await _withFailover((b) => _http.post(
+          Uri.parse('$b/api/v1/account/password'),
+          headers: _headers,
+          body: jsonEncode({
+            'current_password': currentPassword,
+            'new_password': newPassword,
+          }),
+        )));
+  }
 }

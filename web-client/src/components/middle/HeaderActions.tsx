@@ -321,22 +321,6 @@ const HeaderActions = ({
           {detectedChatLanguage
             && <MenuItem icon="hand-stop" onClick={handleDoNotTranslate}>{doNotTranslateText}</MenuItem>}
           <MenuItem icon="close-circle" onClick={handleHide}>{lang('Hide')}</MenuItem>
-          <MenuSeparator />
-          <MenuItem withWrap onClick={handleCocoonClick}>
-            {lang('TranslateMenuCocoon', {
-              link: (
-                <Link isPrimary onClick={(e) => e.preventDefault()}>
-                  {lang('TranslateMenuCocoonLinkText')}
-                </Link>
-              ),
-            }, {
-              withNodes: true,
-              withMarkdown: true,
-              specialReplacement: {
-                '🥚': <CustomEmoji documentId={COCOON_EMOJI_ID} />,
-              },
-            })}
-          </MenuItem>
         </DropdownMenu>
       )}
       {!isMobile && (
@@ -402,13 +386,13 @@ const HeaderActions = ({
           canSearch={canSearch}
           canCall={canCall}
           canMute={canMute}
-          canViewStatistics={canViewStatistics}
-          canViewBoosts={canViewBoosts}
-          canViewMonetization={canViewMonetization}
-          canShowBoostModal={canShowBoostModal}
+          canViewStatistics={Boolean(canViewStatistics && fdbFlags.isAllowed('allow_channel_stats'))}
+          canViewBoosts={false}
+          canViewMonetization={false}
+          canShowBoostModal={false}
           canLeave={canLeave}
-          canEnterVoiceChat={canEnterVoiceChat}
-          canCreateVoiceChat={canCreateVoiceChat}
+          canEnterVoiceChat={Boolean(canEnterVoiceChat && fdbFlags.isAllowed('allow_group_call'))}
+          canCreateVoiceChat={Boolean(canCreateVoiceChat && fdbFlags.isAllowed('allow_group_call'))}
           pendingJoinRequests={pendingJoinRequests}
           onJoinRequestsClick={handleJoinRequestsClick}
           withForumActions={isForForum}

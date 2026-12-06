@@ -1,0 +1,2110 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+func defaultNotificationSettings() models.NotificationSettings {
+	return models.NotificationSettings{
+		Private:  models.NotificationScopeSetting{ShowPreviews: true},
+		Group:    models.NotificationScopeSetting{ShowPreviews: true},
+		Channels: models.NotificationScopeSetting{ShowPreviews: true},
+	}
+}
+
+func matchesMediaFilter(m *models.AuditMessage, filter string) bool {
+	if filter == "" {
+		return true
+	}
+	low := strings.ToLower(m.PayloadJSON)
+	switch strings.ToLower(filter) {
+	case "photo":
+		return m.MsgType == models.MsgTypeImage || (m.MsgType == models.MsgTypeAlbum && !strings.Contains(low, `"video/"`))
+	case "video":
+		return m.MsgType == models.MsgTypeVideoNote || (m.MsgType == models.MsgTypeFile && strings.Contains(low, `"video/`)) || strings.Contains(low, `"mime_type":"video/`)
+	case "media":
+		return m.MsgType == models.MsgTypeImage || m.MsgType == models.MsgTypeAlbum || m.MsgType == models.MsgTypeVideoNote || strings.Contains(low, `"mime_type":"video/`)
+	case "document", "file", "documents":
+		return m.MsgType == models.MsgTypeFile && !strings.Contains(low, `"mime_type":"video/`) && !strings.Contains(low, `"mime_type":"audio/`)
+	case "audio", "music":
+		return m.MsgType == models.MsgTypeFile && strings.Contains(low, `"mime_type":"audio/`)
+	case "voice":
+		return m.MsgType == models.MsgTypeVoice
+	case "round":
+		return m.MsgType == models.MsgTypeVideoNote
+	case "link", "links":
+		return strings.Contains(low, "http://") || strings.Contains(low, "https://") || m.LinkPreviewJSON != ""
+	default:
+		return true
+	}
+}
+
+func extractSearchablePayloadText(payloadJSON string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &m); err != nil {
+		return payloadJSON
+	}
+	var parts []string
+	for _, k := range []string{"text", "caption", "file_name", "title", "question", "url"} {
+		if v, ok := m[k].(string); ok && v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if len(parts) == 0 {
+		return payloadJSON
+	}
+	return strings.Join(parts, " ")
+}
+
+// =========================================================================
+// MemoryStore v3.4.0 Implementations
+// =========================================================================
+
+func (s *MemoryStore) SearchMessagesV34(_ context.Context, f models.MessageSearchFilter) ([]models.AuditMessage, int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	limit := f.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	qLower := strings.ToLower(strings.TrimSpace(f.Query))
+	var beforeTime *time.Time
+	if f.BeforeID != "" {
+		if bm, ok := s.messages[f.BeforeID]; ok {
+			t := bm.CreatedAt
+			beforeTime = &t
+		}
+	}
+
+	var candidates []*models.AuditMessage
+	if f.ChannelKey != "" {
+		ck := fmt.Sprintf("%d:%s", f.ChannelType, f.ChannelKey)
+		if list, ok := s.msgsByChannel[ck]; ok {
+			candidates = list
+		} else {
+			for _, id := range s.messageOrder {
+				if m := s.messages[id]; m != nil && m.ChannelID == f.ChannelKey && m.ChannelType == f.ChannelType {
+					candidates = append(candidates, m)
+				}
+			}
+		}
+	} else {
+		for _, id := range s.messageOrder {
+			if m := s.messages[id]; m != nil {
+				if f.AllowedKeys != nil {
+					if _, ok := f.AllowedKeys[fmt.Sprintf("%d:%s", m.ChannelType, m.ChannelID)]; !ok {
+						continue
+					}
+				}
+				candidates = append(candidates, m)
+			}
+		}
+	}
+
+	// Scan newest-first
+	matched := make([]models.AuditMessage, 0)
+	total := 0
+	for i := len(candidates) - 1; i >= 0; i-- {
+		m := candidates[i]
+		if m == nil || m.IsRecalled {
+			continue
+		}
+		if f.FromUID != "" && m.FromUID != f.FromUID {
+			continue
+		}
+		if f.MinDate != nil && m.CreatedAt.Before(*f.MinDate) {
+			continue
+		}
+		if f.MaxDate != nil && m.CreatedAt.After(*f.MaxDate) {
+			continue
+		}
+		if !matchesMediaFilter(m, f.MediaFilter) {
+			continue
+		}
+		if qLower != "" && !strings.Contains(strings.ToLower(extractSearchablePayloadText(m.PayloadJSON)), qLower) {
+			continue
+		}
+		total++
+		if beforeTime != nil && !m.CreatedAt.Before(*beforeTime) {
+			continue
+		}
+		if len(matched) < limit {
+			matched = append(matched, *m)
+		}
+	}
+	return matched, total, nil
+}
+
+func (s *MemoryStore) GetUserPrivacySettings(_ context.Context, uid string) (map[string]models.PrivacyRule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]models.PrivacyRule)
+	for k, v := range s.userPrivacy[uid] {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) SetUserPrivacyRule(_ context.Context, uid, key string, rule models.PrivacyRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.userPrivacy[uid] == nil {
+		s.userPrivacy[uid] = make(map[string]models.PrivacyRule)
+	}
+	s.userPrivacy[uid][key] = rule
+	if key == "lastSeen" {
+		if u, ok := s.users[uid]; ok {
+			switch rule.Visibility {
+			case "nobody":
+				u.OnlinePrivacy = "nobody"
+			case "contacts":
+				u.OnlinePrivacy = "contacts"
+			default:
+				u.OnlinePrivacy = "everyone"
+			}
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) GetUserGlobalPrivacy(_ context.Context, uid string) (models.GlobalPrivacySettings, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.userGlobalPrivacy[uid], nil
+}
+
+func (s *MemoryStore) SetUserGlobalPrivacy(_ context.Context, uid string, g models.GlobalPrivacySettings) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.userGlobalPrivacy[uid] = g
+	return nil
+}
+
+func (s *MemoryStore) GetUserNotificationSettings(_ context.Context, uid string) (models.NotificationSettings, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if n, ok := s.userNotifications[uid]; ok {
+		return n, nil
+	}
+	return defaultNotificationSettings(), nil
+}
+
+func (s *MemoryStore) SetUserNotificationSettings(_ context.Context, uid string, n models.NotificationSettings) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.userNotifications[uid] = n
+	return nil
+}
+
+func (s *MemoryStore) GetUserDefaultHistoryTTL(_ context.Context, uid string) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if u, ok := s.users[uid]; ok {
+		return u.DefaultHistoryTTLSec, nil
+	}
+	return 0, nil
+}
+
+func (s *MemoryStore) SetUserDefaultHistoryTTL(_ context.Context, uid string, sec int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sec < 0 {
+		sec = 0
+	}
+	if u, ok := s.users[uid]; ok {
+		u.DefaultHistoryTTLSec = sec
+	}
+	return nil
+}
+
+func (s *MemoryStore) GetUserDefaultReaction(_ context.Context, uid string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if u, ok := s.users[uid]; ok && u.DefaultReaction != "" {
+		return u.DefaultReaction, nil
+	}
+	return "👍", nil
+}
+
+func (s *MemoryStore) SetUserDefaultReaction(_ context.Context, uid, emoji string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if emoji == "" {
+		emoji = "👍"
+	}
+	if u, ok := s.users[uid]; ok {
+		u.DefaultReaction = emoji
+	}
+	return nil
+}
+
+func (s *MemoryStore) SetUserBirthday(_ context.Context, uid, birthday string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.users[uid]; ok {
+		u.Birthday = birthday
+	}
+	return nil
+}
+
+func (s *MemoryStore) UpdateUserPasswordHash(_ context.Context, uid, passwordHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[uid]
+	if !ok {
+		return ErrNotFound
+	}
+	u.PasswordHash = passwordHash
+	return nil
+}
+
+func (s *MemoryStore) AddUserWallpaper(_ context.Context, wp *models.UserWallpaper) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wp.ID == "" {
+		wp.ID = "wp_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	if wp.CreatedAt.IsZero() {
+		wp.CreatedAt = time.Now().UTC()
+	}
+	s.userWallpapers[wp.UserUID] = append([]models.UserWallpaper{*wp}, s.userWallpapers[wp.UserUID]...)
+	return nil
+}
+
+func (s *MemoryStore) ListUserWallpapers(_ context.Context, uid string) ([]models.UserWallpaper, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]models.UserWallpaper, len(s.userWallpapers[uid]))
+	copy(out, s.userWallpapers[uid])
+	return out, nil
+}
+
+func (s *MemoryStore) SetContactCustomPhoto(_ context.Context, userUID, peerUID, photoURL string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.contactPhotos[userUID] == nil {
+		s.contactPhotos[userUID] = make(map[string]string)
+	}
+	if photoURL == "" {
+		delete(s.contactPhotos[userUID], peerUID)
+	} else {
+		s.contactPhotos[userUID][peerUID] = photoURL
+	}
+	return nil
+}
+
+func (s *MemoryStore) ListContactCustomPhotos(_ context.Context, userUID string) (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string)
+	for k, v := range s.contactPhotos[userUID] {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) IsGroupUsernameAvailable(_ context.Context, username, excludeGroupID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	low := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	if low == "" {
+		return false, nil
+	}
+	if _, usedByUser := s.usersByUsername[low]; usedByUser {
+		return false, nil
+	}
+	for gid, g := range s.groups {
+		if gid == excludeGroupID {
+			continue
+		}
+		if strings.ToLower(g.PublicUsername) == low {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (s *MemoryStore) SetGroupPublicUsername(_ context.Context, groupID, username string) (*models.Group, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	clean := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if clean != "" {
+		low := strings.ToLower(clean)
+		for gid, other := range s.groups {
+			if gid != groupID && strings.ToLower(other.PublicUsername) == low {
+				return nil, ErrConflict
+			}
+		}
+	}
+	g.PublicUsername = clean
+	cp := *g
+	return &cp, nil
+}
+
+func (s *MemoryStore) GetGroupByPublicUsername(_ context.Context, username string) (*models.Group, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	low := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	for _, g := range s.groups {
+		if low != "" && strings.ToLower(g.PublicUsername) == low {
+			cp := *g
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (s *MemoryStore) UpdateGroupV34Settings(_ context.Context, groupID string, preHistoryHidden *bool, enabledReactionsJSON *string, linkedDiscussionGroupID *string, joinToSend *bool, viewForumAsMessages *bool) (*models.Group, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if preHistoryHidden != nil {
+		g.PreHistoryHidden = *preHistoryHidden
+	}
+	if enabledReactionsJSON != nil {
+		g.EnabledReactionsJSON = *enabledReactionsJSON
+	}
+	if linkedDiscussionGroupID != nil {
+		g.LinkedDiscussionGroupID = *linkedDiscussionGroupID
+	}
+	if joinToSend != nil {
+		g.JoinToSend = *joinToSend
+	}
+	if viewForumAsMessages != nil {
+		g.ViewForumAsMessages = *viewForumAsMessages
+	}
+	cp := *g
+	return &cp, nil
+}
+
+func (s *MemoryStore) DeleteParticipantMessages(_ context.Context, groupID, targetUID, operatorUID string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	var ids []string
+	ck := fmt.Sprintf("%d:%s", models.ChannelTypeGroup, groupID)
+	for _, m := range s.msgsByChannel[ck] {
+		if m != nil && m.FromUID == targetUID && !m.IsRecalled {
+			m.IsRecalled = true
+			m.RecalledBy = operatorUID
+			m.RecalledAt = &now
+			ids = append(ids, m.MessageID)
+		}
+	}
+	return ids, nil
+}
+
+func (s *MemoryStore) ListMessageReactionDetails(_ context.Context, messageID string, emojiFilter string, limit int) ([]models.ReactionPeerDetail, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	out := make([]models.ReactionPeerDetail, 0)
+	byEmoji := s.reactions[messageID]
+	for emoji, uids := range byEmoji {
+		if emojiFilter != "" && emoji != emojiFilter {
+			continue
+		}
+		for _, uid := range uids {
+			u := s.users[uid]
+			d := models.ReactionPeerDetail{
+				UID:       uid,
+				Emoji:     emoji,
+				ReactedAt: time.Now().UTC(),
+			}
+			if u != nil {
+				d.Username = u.Username
+				d.Nickname = u.Nickname
+				d.AvatarURL = u.AvatarURL
+			}
+			out = append(out, d)
+			if len(out) >= limit {
+				return out, nil
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) RemoveUserMessageReaction(_ context.Context, messageID, targetUID, emoji string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byEmoji := s.reactions[messageID]
+	if byEmoji == nil {
+		return nil
+	}
+	for em, uids := range byEmoji {
+		if emoji != "" && em != emoji {
+			continue
+		}
+		filtered := make([]string, 0, len(uids))
+		for _, u := range uids {
+			if u != targetUID {
+				filtered = append(filtered, u)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(byEmoji, em)
+		} else {
+			byEmoji[em] = filtered
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) ListSavedReactionTags(_ context.Context, userUID string) ([]models.SavedReactionTag, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]models.SavedReactionTag, 0)
+	for emoji, title := range s.savedReactionTags[userUID] {
+		out = append(out, models.SavedReactionTag{Emoji: emoji, Title: title, Count: 1})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Emoji < out[j].Emoji })
+	return out, nil
+}
+
+func (s *MemoryStore) UpsertSavedReactionTag(_ context.Context, userUID, emoji, title string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.savedReactionTags[userUID] == nil {
+		s.savedReactionTags[userUID] = make(map[string]string)
+	}
+	s.savedReactionTags[userUID][emoji] = title
+	return nil
+}
+
+func (s *MemoryStore) CreateTodoList(_ context.Context, todo *models.TodoList) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if todo.CreatedAt.IsZero() {
+		todo.CreatedAt = now
+	}
+	todo.UpdatedAt = now
+	cp := *todo
+	cp.Items = append([]models.TodoItem(nil), todo.Items...)
+	s.todoLists[todo.MessageID] = &cp
+	return nil
+}
+
+func (s *MemoryStore) GetTodoList(_ context.Context, messageID string) (*models.TodoList, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	t, ok := s.todoLists[messageID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *t
+	cp.Items = append([]models.TodoItem(nil), t.Items...)
+	return &cp, nil
+}
+
+func (s *MemoryStore) UpdateTodoList(_ context.Context, messageID, title string, items []models.TodoItem) (*models.TodoList, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.todoLists[messageID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if strings.TrimSpace(title) != "" {
+		t.Title = strings.TrimSpace(title)
+	}
+	if items != nil {
+		t.Items = append([]models.TodoItem(nil), items...)
+	}
+	t.UpdatedAt = time.Now().UTC()
+	cp := *t
+	cp.Items = append([]models.TodoItem(nil), t.Items...)
+	return &cp, nil
+}
+
+func (s *MemoryStore) ToggleTodoItem(_ context.Context, messageID string, itemID int, actorUID string, completed bool) (*models.TodoList, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.todoLists[messageID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	now := time.Now().UTC()
+	for i := range t.Items {
+		if t.Items[i].ItemID == itemID {
+			if completed {
+				t.Items[i].CompletedBy = actorUID
+				t.Items[i].CompletedAt = &now
+			} else {
+				t.Items[i].CompletedBy = ""
+				t.Items[i].CompletedAt = nil
+			}
+			break
+		}
+	}
+	t.UpdatedAt = now
+	cp := *t
+	cp.Items = append([]models.TodoItem(nil), t.Items...)
+	return &cp, nil
+}
+
+func (s *MemoryStore) CreateChatlistInvite(_ context.Context, inv *models.ChatlistInvite) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inv.Slug == "" {
+		inv.Slug = "cl_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	}
+	if inv.CreatedAt.IsZero() {
+		inv.CreatedAt = time.Now().UTC()
+	}
+	cp := *inv
+	cp.GroupIDs = append([]string(nil), inv.GroupIDs...)
+	s.chatlistInvites[inv.Slug] = &cp
+	return nil
+}
+
+func (s *MemoryStore) ListChatlistInvites(_ context.Context, ownerUID string) ([]models.ChatlistInvite, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]models.ChatlistInvite, 0)
+	for _, inv := range s.chatlistInvites {
+		if inv.OwnerUID == ownerUID {
+			cp := *inv
+			cp.GroupIDs = append([]string(nil), inv.GroupIDs...)
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (s *MemoryStore) GetChatlistInvite(_ context.Context, slug string) (*models.ChatlistInvite, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	inv, ok := s.chatlistInvites[slug]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *inv
+	cp.GroupIDs = append([]string(nil), inv.GroupIDs...)
+	for _, gid := range cp.GroupIDs {
+		if g, exists := s.groups[gid]; exists {
+			cp.Groups = append(cp.Groups, *g)
+		}
+	}
+	return &cp, nil
+}
+
+func (s *MemoryStore) DeleteChatlistInvite(_ context.Context, ownerUID, slug string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inv, ok := s.chatlistInvites[slug]; ok && inv.OwnerUID == ownerUID {
+		delete(s.chatlistInvites, slug)
+		}
+	return nil
+}
+
+func (s *MemoryStore) CreateStory(_ context.Context, st *models.UserStory) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if st.StoryID == "" {
+		st.StoryID = "st_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	if st.CreatedAt.IsZero() {
+		st.CreatedAt = now
+	}
+	if st.ExpiresAt.IsZero() {
+		st.ExpiresAt = now.Add(24 * time.Hour)
+	}
+	if st.Privacy == "" {
+		st.Privacy = "everybody"
+	}
+	cp := *st
+	s.stories[st.StoryID] = &cp
+	return nil
+}
+
+func (s *MemoryStore) hydrateStoryLocked(st *models.UserStory, viewerUID string) models.UserStory {
+	cp := *st
+	if u := s.users[st.UserUID]; u != nil {
+		cp.Username = u.Username
+		cp.Nickname = u.Nickname
+		cp.AvatarURL = u.AvatarURL
+	}
+	if vm := s.storyViews[st.StoryID]; vm != nil {
+		cp.ViewsCount = len(vm)
+		if v, seen := vm[viewerUID]; seen {
+			cp.ViewedByMe = true
+			cp.MyReaction = v.Reaction
+		}
+	}
+	return cp
+}
+
+func (s *MemoryStore) ListActiveStories(_ context.Context, viewerUID string) ([]models.UserStory, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	out := make([]models.UserStory, 0)
+	for _, st := range s.stories {
+		if st.ExpiresAt.Before(now) {
+			continue
+		}
+		if st.UserUID != viewerUID && st.Privacy == "contacts" {
+			if _, isFriend := s.friends[st.UserUID][viewerUID]; !isFriend {
+				continue
+			}
+		}
+		out = append(out, s.hydrateStoryLocked(st, viewerUID))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (s *MemoryStore) ListUserStories(_ context.Context, targetUID, viewerUID string, includeExpired bool) ([]models.UserStory, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	out := make([]models.UserStory, 0)
+	for _, st := range s.stories {
+		if st.UserUID != targetUID {
+			continue
+		}
+		if !includeExpired && st.ExpiresAt.Before(now) && !st.IsPinned {
+			continue
+		}
+		out = append(out, s.hydrateStoryLocked(st, viewerUID))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (s *MemoryStore) GetStory(_ context.Context, storyID string) (*models.UserStory, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.stories[storyID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *st
+	return &cp, nil
+}
+
+func (s *MemoryStore) DeleteStory(_ context.Context, userUID, storyID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.stories[storyID]; ok && (st.UserUID == userUID || userUID == "") {
+		delete(s.stories, storyID)
+		delete(s.storyViews, storyID)
+		}
+	return nil
+}
+
+func (s *MemoryStore) MarkStoryViewed(_ context.Context, storyID, viewerUID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.stories[storyID]
+	if !ok {
+		return ErrNotFound
+	}
+	if s.storyViews[storyID] == nil {
+		s.storyViews[storyID] = make(map[string]models.StoryViewer)
+	}
+	cur := s.storyViews[storyID][viewerUID]
+	if cur.UID == "" {
+		cur.UID = viewerUID
+		cur.ViewedAt = time.Now().UTC()
+		if u := s.users[viewerUID]; u != nil {
+			cur.Username = u.Username
+			cur.Nickname = u.Nickname
+			cur.AvatarURL = u.AvatarURL
+		}
+		s.storyViews[storyID][viewerUID] = cur
+		st.ViewsCount = len(s.storyViews[storyID])
+		}
+	return nil
+}
+
+func (s *MemoryStore) ReactStory(_ context.Context, storyID, viewerUID, reaction string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.stories[storyID]
+	if !ok {
+		return ErrNotFound
+	}
+	if s.storyViews[storyID] == nil {
+		s.storyViews[storyID] = make(map[string]models.StoryViewer)
+	}
+	cur := s.storyViews[storyID][viewerUID]
+	cur.UID = viewerUID
+	cur.Reaction = reaction
+	if cur.ViewedAt.IsZero() {
+		cur.ViewedAt = time.Now().UTC()
+	}
+	if u := s.users[viewerUID]; u != nil {
+		cur.Username = u.Username
+		cur.Nickname = u.Nickname
+		cur.AvatarURL = u.AvatarURL
+	}
+	s.storyViews[storyID][viewerUID] = cur
+	st.ViewsCount = len(s.storyViews[storyID])
+	return nil
+}
+
+func (s *MemoryStore) ListStoryViewers(_ context.Context, storyID string, limit int) ([]models.StoryViewer, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	out := make([]models.StoryViewer, 0)
+	for _, v := range s.storyViews[storyID] {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ViewedAt.After(out[j].ViewedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) hydrateGroupCallLocked(gc *models.GroupCall) *models.GroupCall {
+	cp := *gc
+	parts := make([]models.GroupCallParticipant, 0)
+	for _, p := range s.groupCallMembers[gc.CallID] {
+		if u := s.users[p.UID]; u != nil {
+			p.Username = u.Username
+			p.Nickname = u.Nickname
+			p.AvatarURL = u.AvatarURL
+		}
+		parts = append(parts, p)
+	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].JoinedAt.Before(parts[j].JoinedAt) })
+	cp.Participants = parts
+	cp.ParticipantCount = len(parts)
+	return &cp
+}
+
+func (s *MemoryStore) CreateOrGetGroupCall(_ context.Context, groupID, creatorUID, title string, isVideo bool) (*models.GroupCall, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, gc := range s.groupCalls {
+		if gc.GroupID == groupID && gc.IsActive {
+			return s.hydrateGroupCallLocked(gc), nil
+		}
+	}
+	now := time.Now().UTC()
+	gc := &models.GroupCall{
+		CallID:     "gc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		GroupID:    groupID,
+		CreatorUID: creatorUID,
+		Title:      title,
+		IsActive:   true,
+		IsVideo:    isVideo,
+		CreatedAt:  now,
+	}
+	s.groupCalls[gc.CallID] = gc
+	s.groupCallMembers[gc.CallID] = map[string]models.GroupCallParticipant{
+		creatorUID: {
+			CallID:    gc.CallID,
+			UID:       creatorUID,
+			IsVideoOn: isVideo,
+			JoinedAt:  now,
+		},
+	}
+	return s.hydrateGroupCallLocked(gc), nil
+}
+
+func (s *MemoryStore) GetActiveGroupCallByGroup(_ context.Context, groupID string) (*models.GroupCall, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, gc := range s.groupCalls {
+		if gc.GroupID == groupID && gc.IsActive {
+			return s.hydrateGroupCallLocked(gc), nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (s *MemoryStore) GetGroupCall(_ context.Context, callID string) (*models.GroupCall, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	gc, ok := s.groupCalls[callID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return s.hydrateGroupCallLocked(gc), nil
+}
+
+func (s *MemoryStore) JoinGroupCall(_ context.Context, callID, uid string, isMuted, isVideoOn bool) (*models.GroupCall, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gc, ok := s.groupCalls[callID]
+	if !ok || !gc.IsActive {
+		return nil, ErrNotFound
+	}
+	if s.groupCallMembers[callID] == nil {
+		s.groupCallMembers[callID] = make(map[string]models.GroupCallParticipant)
+	}
+	s.groupCallMembers[callID][uid] = models.GroupCallParticipant{
+		CallID:    callID,
+		UID:       uid,
+		IsMuted:   isMuted,
+		IsVideoOn: isVideoOn,
+		JoinedAt:  time.Now().UTC(),
+	}
+	return s.hydrateGroupCallLocked(gc), nil
+}
+
+func (s *MemoryStore) LeaveGroupCall(_ context.Context, callID, uid string) (*models.GroupCall, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gc, ok := s.groupCalls[callID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	delete(s.groupCallMembers[callID], uid)
+	if len(s.groupCallMembers[callID]) == 0 {
+		gc.IsActive = false
+		now := time.Now().UTC()
+		gc.EndedAt = &now
+	}
+	return s.hydrateGroupCallLocked(gc), nil
+}
+
+func (s *MemoryStore) UpdateGroupCallParticipant(_ context.Context, callID, uid string, isMuted, isHandRaised, isPresenting, isVideoOn *bool) (*models.GroupCall, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gc, ok := s.groupCalls[callID]
+	if !ok || !gc.IsActive {
+		return nil, ErrNotFound
+	}
+	p, exists := s.groupCallMembers[callID][uid]
+	if !exists {
+		return nil, ErrNotFound
+	}
+	if isMuted != nil {
+		p.IsMuted = *isMuted
+	}
+	if isHandRaised != nil {
+		p.IsHandRaised = *isHandRaised
+	}
+	if isPresenting != nil {
+		p.IsPresenting = *isPresenting
+	}
+	if isVideoOn != nil {
+		p.IsVideoOn = *isVideoOn
+	}
+	s.groupCallMembers[callID][uid] = p
+	return s.hydrateGroupCallLocked(gc), nil
+}
+
+func (s *MemoryStore) EndGroupCall(_ context.Context, callID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gc, ok := s.groupCalls[callID]
+	if !ok {
+		return nil
+	}
+	now := time.Now().UTC()
+	gc.IsActive = false
+	gc.EndedAt = &now
+	delete(s.groupCallMembers, callID)
+	return nil
+}
+
+func (s *MemoryStore) GetChannelStatistics(_ context.Context, groupID string) (*models.ChannelStatistics, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	now := time.Now().UTC()
+	stats := &models.ChannelStatistics{
+		GroupID:        groupID,
+		MemberCount:    g.MemberCount,
+		HourlyActivity: make([]int, 24),
+	}
+	dayMap := make(map[string]*models.ChannelStatsPoint)
+	daySenders := make(map[string]map[string]struct{})
+	for d := 13; d >= 0; d-- {
+		ds := now.AddDate(0, 0, -d).Format("2006-01-02")
+		dayMap[ds] = &models.ChannelStatsPoint{Date: ds}
+		daySenders[ds] = make(map[string]struct{})
+	}
+	senders7d := make(map[string]struct{})
+	posterCounts := make(map[string]int)
+	cutoff7d := now.AddDate(0, 0, -7)
+
+	ck := fmt.Sprintf("%d:%s", models.ChannelTypeGroup, groupID)
+	for _, m := range s.msgsByChannel[ck] {
+		if m == nil || m.IsRecalled {
+			continue
+		}
+		stats.TotalMessages++
+		stats.TotalViews += maxInt(m.ViewsCount, 1)
+		stats.HourlyActivity[m.CreatedAt.UTC().Hour()]++
+		posterCounts[m.FromUID]++
+		if m.CreatedAt.After(cutoff7d) {
+			senders7d[m.FromUID] = struct{}{}
+		}
+		ds := m.CreatedAt.UTC().Format("2006-01-02")
+		if pt, ok := dayMap[ds]; ok {
+			pt.Messages++
+			pt.Views += maxInt(m.ViewsCount, 1)
+			daySenders[ds][m.FromUID] = struct{}{}
+		}
+	}
+	stats.ActiveSenders7d = len(senders7d)
+	for d := 13; d >= 0; d-- {
+		ds := now.AddDate(0, 0, -d).Format("2006-01-02")
+		pt := dayMap[ds]
+		pt.Senders = len(daySenders[ds])
+		stats.MessagesPerDay = append(stats.MessagesPerDay, *pt)
+	}
+	for uid, cnt := range posterCounts {
+		u := s.users[uid]
+		c := models.Contact{UID: uid}
+		if u != nil {
+			c.Username = u.Username
+			c.Nickname = u.Nickname
+			c.AvatarURL = u.AvatarURL
+		}
+		stats.TopPosters = append(stats.TopPosters, models.TopPeer{User: c, Score: cnt})
+	}
+	sort.Slice(stats.TopPosters, func(i, j int) bool { return stats.TopPosters[i].Score > stats.TopPosters[j].Score })
+	if len(stats.TopPosters) > 10 {
+		stats.TopPosters = stats.TopPosters[:10]
+	}
+	return stats, nil
+}
+
+func (s *MemoryStore) UpsertWebPushSubscription(_ context.Context, sub *models.WebPushSubscription) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub.CreatedAt.IsZero() {
+		sub.CreatedAt = time.Now().UTC()
+	}
+	cp := *sub
+	s.webPushSubs[sub.Endpoint] = &cp
+	return nil
+}
+
+func (s *MemoryStore) DeleteWebPushSubscription(_ context.Context, userUID, endpoint string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub, ok := s.webPushSubs[endpoint]; ok && (userUID == "" || sub.UserUID == userUID) {
+		delete(s.webPushSubs, endpoint)
+		}
+	return nil
+}
+
+func (s *MemoryStore) ListWebPushSubscriptions(_ context.Context, userUID string) ([]models.WebPushSubscription, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]models.WebPushSubscription, 0)
+	for _, sub := range s.webPushSubs {
+		if sub.UserUID == userUID {
+			out = append(out, *sub)
+		}
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) GetSystemKV(_ context.Context, key string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.systemKV[key]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return v, nil
+}
+
+func (s *MemoryStore) SetSystemKV(_ context.Context, key, val string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.systemKV[key] = val
+	return nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// =========================================================================
+// PostgresStore v3.4.0 Implementations
+// =========================================================================
+
+func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageSearchFilter) ([]models.AuditMessage, int, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	var conds []string
+	var args []any
+	argIdx := 1
+	addArg := func(v any) string {
+		args = append(args, v)
+		p := fmt.Sprintf("$%d", argIdx)
+		argIdx++
+		return p
+	}
+
+	conds = append(conds, "is_recalled = FALSE")
+	if f.ChannelKey != "" {
+		conds = append(conds, fmt.Sprintf("channel_id = %s AND channel_type = %s", addArg(f.ChannelKey), addArg(f.ChannelType)))
+	} else if f.AllowedKeys != nil {
+		if len(f.AllowedKeys) == 0 {
+			return []models.AuditMessage{}, 0, nil
+		}
+		var pairConds []string
+		for key := range f.AllowedKeys {
+			parts := strings.SplitN(key, ":", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			ct := uint8(1)
+			if parts[0] == "2" {
+				ct = 2
+			}
+			pairConds = append(pairConds, fmt.Sprintf("(channel_type = %s AND channel_id = %s)", addArg(ct), addArg(parts[1])))
+		}
+		if len(pairConds) > 0 {
+			conds = append(conds, "("+strings.Join(pairConds, " OR ")+")")
+		}
+	}
+	if f.FromUID != "" {
+		conds = append(conds, fmt.Sprintf("from_uid = %s", addArg(f.FromUID)))
+	}
+	if f.MinDate != nil {
+		conds = append(conds, fmt.Sprintf("created_at >= %s", addArg(*f.MinDate)))
+	}
+	if f.MaxDate != nil {
+		conds = append(conds, fmt.Sprintf("created_at <= %s", addArg(*f.MaxDate)))
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		conds = append(conds, fmt.Sprintf("payload_json ILIKE %s", addArg("%"+q+"%")))
+	}
+	switch strings.ToLower(f.MediaFilter) {
+	case "photo":
+		conds = append(conds, fmt.Sprintf("(msg_type = %d OR (msg_type = %d AND payload_json NOT ILIKE '%%\"video/%%'))", models.MsgTypeImage, models.MsgTypeAlbum))
+	case "video":
+		conds = append(conds, fmt.Sprintf("(msg_type = %d OR payload_json ILIKE '%%\"mime_type\":\"video/%%' OR payload_json ILIKE '%%\"video/%%')", models.MsgTypeVideoNote))
+	case "media":
+		conds = append(conds, fmt.Sprintf("(msg_type IN (%d, %d, %d) OR payload_json ILIKE '%%\"mime_type\":\"video/%%')", models.MsgTypeImage, models.MsgTypeAlbum, models.MsgTypeVideoNote))
+	case "document", "file", "documents":
+		conds = append(conds, fmt.Sprintf("(msg_type = %d AND payload_json NOT ILIKE '%%\"mime_type\":\"video/%%' AND payload_json NOT ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
+	case "audio", "music":
+		conds = append(conds, fmt.Sprintf("(msg_type = %d AND payload_json ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
+	case "voice":
+		conds = append(conds, fmt.Sprintf("msg_type = %d", models.MsgTypeVoice))
+	case "round":
+		conds = append(conds, fmt.Sprintf("msg_type = %d", models.MsgTypeVideoNote))
+	case "link", "links":
+		conds = append(conds, "(payload_json ILIKE '%http://%' OR payload_json ILIKE '%https://%' OR link_preview_json <> '')")
+	}
+
+	whereSQL := strings.Join(conds, " AND ")
+	var total int
+	_ = s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM message_audit_logs WHERE "+whereSQL, args...).Scan(&total)
+
+	pageConds := append([]string(nil), conds...)
+	pageArgs := append([]any(nil), args...)
+	if f.BeforeID != "" {
+		pageArgs = append(pageArgs, f.BeforeID)
+		pageConds = append(pageConds, fmt.Sprintf("created_at < (SELECT created_at FROM message_audit_logs WHERE message_id = $%d LIMIT 1)", len(pageArgs)))
+	}
+	pageArgs = append(pageArgs, limit)
+	querySQL := fmt.Sprintf(`
+		SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
+		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
+		       views_count, comment_count, link_preview_json, created_at
+		FROM message_audit_logs
+		WHERE %s
+		ORDER BY created_at DESC
+		LIMIT $%d
+	`, strings.Join(pageConds, " AND "), len(pageArgs))
+
+	rows, err := s.pool.Query(ctx, querySQL, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]models.AuditMessage, 0)
+	for rows.Next() {
+		var m models.AuditMessage
+		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
+			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, m)
+	}
+	return out, total, rows.Err()
+}
+
+func (s *PostgresStore) GetUserPrivacySettings(ctx context.Context, uid string) (map[string]models.PrivacyRule, error) {
+	var raw string
+	err := s.pool.QueryRow(ctx, `SELECT privacy_settings_json FROM users WHERE uid = $1`, uid).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return map[string]models.PrivacyRule{}, nil
+		}
+		return nil, err
+	}
+	out := make(map[string]models.PrivacyRule)
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out, nil
+}
+
+func (s *PostgresStore) SetUserPrivacyRule(ctx context.Context, uid, key string, rule models.PrivacyRule) error {
+	cur, err := s.GetUserPrivacySettings(ctx, uid)
+	if err != nil {
+		cur = make(map[string]models.PrivacyRule)
+	}
+	cur[key] = rule
+	b, _ := json.Marshal(cur)
+	if key == "lastSeen" {
+		op := "everyone"
+		if rule.Visibility == "nobody" {
+			op = "nobody"
+		} else if rule.Visibility == "contacts" {
+			op = "contacts"
+		}
+		_, err = s.pool.Exec(ctx, `UPDATE users SET privacy_settings_json = $1, online_privacy = $2 WHERE uid = $3`, string(b), op, uid)
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE users SET privacy_settings_json = $1 WHERE uid = $2`, string(b), uid)
+	return err
+}
+
+func (s *PostgresStore) GetUserGlobalPrivacy(ctx context.Context, uid string) (models.GlobalPrivacySettings, error) {
+	var raw string
+	var g models.GlobalPrivacySettings
+	if err := s.pool.QueryRow(ctx, `SELECT global_privacy_json FROM users WHERE uid = $1`, uid).Scan(&raw); err == nil {
+		_ = json.Unmarshal([]byte(raw), &g)
+	}
+	return g, nil
+}
+
+func (s *PostgresStore) SetUserGlobalPrivacy(ctx context.Context, uid string, g models.GlobalPrivacySettings) error {
+	b, _ := json.Marshal(g)
+	_, err := s.pool.Exec(ctx, `UPDATE users SET global_privacy_json = $1 WHERE uid = $2`, string(b), uid)
+	return err
+}
+
+func (s *PostgresStore) GetUserNotificationSettings(ctx context.Context, uid string) (models.NotificationSettings, error) {
+	var raw string
+	n := defaultNotificationSettings()
+	if err := s.pool.QueryRow(ctx, `SELECT notification_settings_json FROM users WHERE uid = $1`, uid).Scan(&raw); err == nil && raw != "" && raw != "{}" {
+		_ = json.Unmarshal([]byte(raw), &n)
+	}
+	return n, nil
+}
+
+func (s *PostgresStore) SetUserNotificationSettings(ctx context.Context, uid string, n models.NotificationSettings) error {
+	b, _ := json.Marshal(n)
+	_, err := s.pool.Exec(ctx, `UPDATE users SET notification_settings_json = $1 WHERE uid = $2`, string(b), uid)
+	return err
+}
+
+func (s *PostgresStore) GetUserDefaultHistoryTTL(ctx context.Context, uid string) (int, error) {
+	var sec int
+	_ = s.pool.QueryRow(ctx, `SELECT default_history_ttl_sec FROM users WHERE uid = $1`, uid).Scan(&sec)
+	return sec, nil
+}
+
+func (s *PostgresStore) SetUserDefaultHistoryTTL(ctx context.Context, uid string, sec int) error {
+	if sec < 0 {
+		sec = 0
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE users SET default_history_ttl_sec = $1 WHERE uid = $2`, sec, uid)
+	return err
+}
+
+func (s *PostgresStore) GetUserDefaultReaction(ctx context.Context, uid string) (string, error) {
+	var em string
+	_ = s.pool.QueryRow(ctx, `SELECT default_reaction FROM users WHERE uid = $1`, uid).Scan(&em)
+	if em == "" {
+		return "👍", nil
+	}
+	return em, nil
+}
+
+func (s *PostgresStore) SetUserDefaultReaction(ctx context.Context, uid, emoji string) error {
+	if emoji == "" {
+		emoji = "👍"
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE users SET default_reaction = $1 WHERE uid = $2`, emoji, uid)
+	return err
+}
+
+func (s *PostgresStore) SetUserBirthday(ctx context.Context, uid, birthday string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE users SET birthday = $1 WHERE uid = $2`, birthday, uid)
+	return err
+}
+
+func (s *PostgresStore) UpdateUserPasswordHash(ctx context.Context, uid, passwordHash string) error {
+	ct, err := s.pool.Exec(ctx, `UPDATE users SET password_hash = $1 WHERE uid = $2`, passwordHash, uid)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) AddUserWallpaper(ctx context.Context, wp *models.UserWallpaper) error {
+	if wp.ID == "" {
+		wp.ID = "wp_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO user_wallpapers (id, user_uid, slug, url, is_dark)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING created_at
+	`, wp.ID, wp.UserUID, wp.Slug, wp.URL, wp.IsDark).Scan(&wp.CreatedAt)
+}
+
+func (s *PostgresStore) ListUserWallpapers(ctx context.Context, uid string) ([]models.UserWallpaper, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_uid, slug, url, is_dark, created_at
+		FROM user_wallpapers WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 50
+	`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.UserWallpaper, 0)
+	for rows.Next() {
+		var wp models.UserWallpaper
+		if err := rows.Scan(&wp.ID, &wp.UserUID, &wp.Slug, &wp.URL, &wp.IsDark, &wp.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, wp)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) SetContactCustomPhoto(ctx context.Context, userUID, peerUID, photoURL string) error {
+	if photoURL == "" {
+		_, err := s.pool.Exec(ctx, `DELETE FROM user_contact_photos WHERE user_uid = $1 AND peer_uid = $2`, userUID, peerUID)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO user_contact_photos (user_uid, peer_uid, photo_url, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (user_uid, peer_uid) DO UPDATE SET photo_url = EXCLUDED.photo_url, updated_at = NOW()
+	`, userUID, peerUID, photoURL)
+	return err
+}
+
+func (s *PostgresStore) ListContactCustomPhotos(ctx context.Context, userUID string) (map[string]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT peer_uid, photo_url FROM user_contact_photos WHERE user_uid = $1`, userUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var p, u string
+		if rows.Scan(&p, &u) == nil {
+			out[p] = u
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) IsGroupUsernameAvailable(ctx context.Context, username, excludeGroupID string) (bool, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if clean == "" {
+		return false, nil
+	}
+	var exists bool
+	_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(username) = LOWER($1))`, clean).Scan(&exists)
+	if exists {
+		return false, nil
+	}
+	_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM groups WHERE LOWER(public_username) = LOWER($1) AND group_id <> $2)`, clean, excludeGroupID).Scan(&exists)
+	return !exists, nil
+}
+
+func (s *PostgresStore) SetGroupPublicUsername(ctx context.Context, groupID, username string) (*models.Group, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	_, err := s.pool.Exec(ctx, `UPDATE groups SET public_username = $1 WHERE group_id = $2`, clean, groupID)
+	if isUniqueViolation(err) {
+		return nil, ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetGroup(ctx, groupID)
+}
+
+func (s *PostgresStore) GetGroupByPublicUsername(ctx context.Context, username string) (*models.Group, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	var gid string
+	err := s.pool.QueryRow(ctx, `SELECT group_id FROM groups WHERE LOWER(public_username) = LOWER($1) LIMIT 1`, clean).Scan(&gid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetGroup(ctx, gid)
+}
+
+func (s *PostgresStore) UpdateGroupV34Settings(ctx context.Context, groupID string, preHistoryHidden *bool, enabledReactionsJSON *string, linkedDiscussionGroupID *string, joinToSend *bool, viewForumAsMessages *bool) (*models.Group, error) {
+	var sets []string
+	var args []any
+	add := func(col string, val any) {
+		args = append(args, val)
+		sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
+	}
+	if preHistoryHidden != nil {
+		add("pre_history_hidden", *preHistoryHidden)
+	}
+	if enabledReactionsJSON != nil {
+		add("enabled_reactions_json", *enabledReactionsJSON)
+	}
+	if linkedDiscussionGroupID != nil {
+		add("linked_discussion_group_id", *linkedDiscussionGroupID)
+	}
+	if joinToSend != nil {
+		add("join_to_send", *joinToSend)
+	}
+	if viewForumAsMessages != nil {
+		add("view_forum_as_messages", *viewForumAsMessages)
+	}
+	if len(sets) > 0 {
+		args = append(args, groupID)
+		_, err := s.pool.Exec(ctx, fmt.Sprintf("UPDATE groups SET %s WHERE group_id = $%d", strings.Join(sets, ", "), len(args)), args...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.GetGroup(ctx, groupID)
+}
+
+func (s *PostgresStore) DeleteParticipantMessages(ctx context.Context, groupID, targetUID, operatorUID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		UPDATE message_audit_logs
+		SET is_recalled = TRUE, recalled_by = $1, recalled_at = NOW()
+		WHERE channel_id = $2 AND channel_type = $3 AND from_uid = $4 AND is_recalled = FALSE
+		RETURNING message_id
+	`, operatorUID, groupID, models.ChannelTypeGroup, targetUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
+func (s *PostgresStore) ListMessageReactionDetails(ctx context.Context, messageID string, emojiFilter string, limit int) ([]models.ReactionPeerDetail, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	var rows pgx.Rows
+	var err error
+	if emojiFilter != "" {
+		rows, err = s.pool.Query(ctx, `
+			SELECT r.user_uid, COALESCE(u.username, ''), COALESCE(u.nickname, ''), COALESCE(u.avatar_url, ''), r.emoji, r.created_at
+			FROM message_reactions r
+			LEFT JOIN users u ON u.uid = r.user_uid
+			WHERE r.message_id = $1 AND r.emoji = $2
+			ORDER BY r.created_at DESC LIMIT $3
+		`, messageID, emojiFilter, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT r.user_uid, COALESCE(u.username, ''), COALESCE(u.nickname, ''), COALESCE(u.avatar_url, ''), r.emoji, r.created_at
+			FROM message_reactions r
+			LEFT JOIN users u ON u.uid = r.user_uid
+			WHERE r.message_id = $1
+			ORDER BY r.created_at DESC LIMIT $2
+		`, messageID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.ReactionPeerDetail, 0)
+	for rows.Next() {
+		var d models.ReactionPeerDetail
+		if err := rows.Scan(&d.UID, &d.Username, &d.Nickname, &d.AvatarURL, &d.Emoji, &d.ReactedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) RemoveUserMessageReaction(ctx context.Context, messageID, targetUID, emoji string) error {
+	if emoji != "" {
+		_, err := s.pool.Exec(ctx, `DELETE FROM message_reactions WHERE message_id = $1 AND user_uid = $2 AND emoji = $3`, messageID, targetUID, emoji)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM message_reactions WHERE message_id = $1 AND user_uid = $2`, messageID, targetUID)
+	return err
+}
+
+func (s *PostgresStore) ListSavedReactionTags(ctx context.Context, userUID string) ([]models.SavedReactionTag, error) {
+	rows, err := s.pool.Query(ctx, `SELECT emoji, title FROM saved_reaction_tags WHERE user_uid = $1 ORDER BY updated_at DESC`, userUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.SavedReactionTag, 0)
+	for rows.Next() {
+		var t models.SavedReactionTag
+		t.Count = 1
+		if err := rows.Scan(&t.Emoji, &t.Title); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertSavedReactionTag(ctx context.Context, userUID, emoji, title string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO saved_reaction_tags (user_uid, emoji, title, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (user_uid, emoji) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()
+	`, userUID, emoji, title)
+	return err
+}
+
+func (s *PostgresStore) CreateTodoList(ctx context.Context, todo *models.TodoList) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `
+		INSERT INTO todo_lists (message_id, channel_id, channel_type, creator_uid, title, others_can_append, others_can_complete)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING created_at, updated_at
+	`, todo.MessageID, todo.ChannelID, todo.ChannelType, todo.CreatorUID, todo.Title, todo.OthersCanAppend, todo.OthersCanComplete).
+		Scan(&todo.CreatedAt, &todo.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	for idx, it := range todo.Items {
+		itemID := it.ItemID
+		if itemID <= 0 {
+			itemID = idx + 1
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO todo_items (message_id, item_id, title, completed_by, completed_at, sort_order)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, todo.MessageID, itemID, it.Title, it.CompletedBy, it.CompletedAt, idx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *PostgresStore) GetTodoList(ctx context.Context, messageID string) (*models.TodoList, error) {
+	var t models.TodoList
+	err := s.pool.QueryRow(ctx, `
+		SELECT message_id, channel_id, channel_type, creator_uid, title, others_can_append, others_can_complete, created_at, updated_at
+		FROM todo_lists WHERE message_id = $1
+	`, messageID).Scan(&t.MessageID, &t.ChannelID, &t.ChannelType, &t.CreatorUID, &t.Title, &t.OthersCanAppend, &t.OthersCanComplete, &t.CreatedAt, &t.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT item_id, title, completed_by, completed_at, sort_order
+		FROM todo_items WHERE message_id = $1 ORDER BY sort_order ASC, item_id ASC
+	`, messageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it models.TodoItem
+		if err := rows.Scan(&it.ItemID, &it.Title, &it.CompletedBy, &it.CompletedAt, &it.SortOrder); err != nil {
+			return nil, err
+		}
+		t.Items = append(t.Items, it)
+	}
+	return &t, rows.Err()
+}
+
+func (s *PostgresStore) UpdateTodoList(ctx context.Context, messageID, title string, items []models.TodoItem) (*models.TodoList, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if strings.TrimSpace(title) != "" {
+		if _, err := tx.Exec(ctx, `UPDATE todo_lists SET title = $1, updated_at = NOW() WHERE message_id = $2`, strings.TrimSpace(title), messageID); err != nil {
+			return nil, err
+		}
+	} else {
+		_, _ = tx.Exec(ctx, `UPDATE todo_lists SET updated_at = NOW() WHERE message_id = $1`, messageID)
+	}
+	if items != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM todo_items WHERE message_id = $1`, messageID); err != nil {
+			return nil, err
+		}
+		for idx, it := range items {
+			itemID := it.ItemID
+			if itemID <= 0 {
+				itemID = idx + 1
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO todo_items (message_id, item_id, title, completed_by, completed_at, sort_order)
+				VALUES ($1, $2, $3, $4, $5, $6)
+			`, messageID, itemID, it.Title, it.CompletedBy, it.CompletedAt, idx); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTodoList(ctx, messageID)
+}
+
+func (s *PostgresStore) ToggleTodoItem(ctx context.Context, messageID string, itemID int, actorUID string, completed bool) (*models.TodoList, error) {
+	if completed {
+		_, err := s.pool.Exec(ctx, `UPDATE todo_items SET completed_by = $1, completed_at = NOW() WHERE message_id = $2 AND item_id = $3`, actorUID, messageID, itemID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		_, err := s.pool.Exec(ctx, `UPDATE todo_items SET completed_by = '', completed_at = NULL WHERE message_id = $1 AND item_id = $2`, messageID, itemID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE todo_lists SET updated_at = NOW() WHERE message_id = $1`, messageID)
+	return s.GetTodoList(ctx, messageID)
+}
+
+func (s *PostgresStore) CreateChatlistInvite(ctx context.Context, inv *models.ChatlistInvite) error {
+	if inv.Slug == "" {
+		inv.Slug = "cl_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	}
+	b, _ := json.Marshal(inv.GroupIDs)
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO chatlist_invites (slug, owner_uid, folder_id, title, group_ids_json)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING created_at
+	`, inv.Slug, inv.OwnerUID, inv.FolderID, inv.Title, string(b)).Scan(&inv.CreatedAt)
+}
+
+func (s *PostgresStore) ListChatlistInvites(ctx context.Context, ownerUID string) ([]models.ChatlistInvite, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT slug, owner_uid, folder_id, title, group_ids_json, created_at
+		FROM chatlist_invites WHERE owner_uid = $1 ORDER BY created_at DESC LIMIT 50
+	`, ownerUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.ChatlistInvite, 0)
+	for rows.Next() {
+		var inv models.ChatlistInvite
+		var raw string
+		if err := rows.Scan(&inv.Slug, &inv.OwnerUID, &inv.FolderID, &inv.Title, &raw, &inv.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(raw), &inv.GroupIDs)
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) GetChatlistInvite(ctx context.Context, slug string) (*models.ChatlistInvite, error) {
+	var inv models.ChatlistInvite
+	var raw string
+	err := s.pool.QueryRow(ctx, `
+		SELECT slug, owner_uid, folder_id, title, group_ids_json, created_at
+		FROM chatlist_invites WHERE slug = $1
+	`, slug).Scan(&inv.Slug, &inv.OwnerUID, &inv.FolderID, &inv.Title, &raw, &inv.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(raw), &inv.GroupIDs)
+	for _, gid := range inv.GroupIDs {
+		if g, err := s.GetGroup(ctx, gid); err == nil {
+			inv.Groups = append(inv.Groups, *g)
+		}
+	}
+	return &inv, nil
+}
+
+func (s *PostgresStore) DeleteChatlistInvite(ctx context.Context, ownerUID, slug string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM chatlist_invites WHERE slug = $1 AND owner_uid = $2`, slug, ownerUID)
+	return err
+}
+
+func (s *PostgresStore) CreateStory(ctx context.Context, st *models.UserStory) error {
+	if st.StoryID == "" {
+		st.StoryID = "st_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	if st.ExpiresAt.IsZero() {
+		st.ExpiresAt = time.Now().UTC().Add(24 * time.Hour)
+	}
+	if st.Privacy == "" {
+		st.Privacy = "everybody"
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO user_stories (story_id, user_uid, media_url, media_type, thumb_url, caption, privacy, is_pinned, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING created_at
+	`, st.StoryID, st.UserUID, st.MediaURL, st.MediaType, st.ThumbURL, st.Caption, st.Privacy, st.IsPinned, st.ExpiresAt).Scan(&st.CreatedAt)
+}
+
+func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string) ([]models.UserStory, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT s.story_id, s.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
+		       s.media_url, s.media_type, s.thumb_url, s.caption, s.privacy, s.is_pinned, s.views_count,
+		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),
+		       s.created_at, s.expires_at
+		FROM user_stories s
+		LEFT JOIN users u ON u.uid = s.user_uid
+		LEFT JOIN story_views sv ON sv.story_id = s.story_id AND sv.viewer_uid = $1
+		WHERE s.expires_at > NOW()
+		  AND (s.user_uid = $1 OR s.privacy = 'everybody' OR EXISTS (
+		      SELECT 1 FROM friendships f WHERE f.user_uid = s.user_uid AND f.peer_uid = $1
+		  ))
+		ORDER BY s.created_at DESC
+		LIMIT 200
+	`, viewerUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.UserStory, 0)
+	for rows.Next() {
+		var st models.UserStory
+		if err := rows.Scan(&st.StoryID, &st.UserUID, &st.Username, &st.Nickname, &st.AvatarURL,
+			&st.MediaURL, &st.MediaType, &st.ThumbURL, &st.Caption, &st.Privacy, &st.IsPinned, &st.ViewsCount,
+			&st.ViewedByMe, &st.MyReaction, &st.CreatedAt, &st.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUID string, includeExpired bool) ([]models.UserStory, error) {
+	filter := "AND (s.expires_at > NOW() OR s.is_pinned = TRUE)"
+	if includeExpired {
+		filter = ""
+	}
+	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+		SELECT s.story_id, s.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
+		       s.media_url, s.media_type, s.thumb_url, s.caption, s.privacy, s.is_pinned, s.views_count,
+		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),
+		       s.created_at, s.expires_at
+		FROM user_stories s
+		LEFT JOIN users u ON u.uid = s.user_uid
+		LEFT JOIN story_views sv ON sv.story_id = s.story_id AND sv.viewer_uid = $2
+		WHERE s.user_uid = $1 %s
+		ORDER BY s.created_at DESC
+		LIMIT 100
+	`, filter), targetUID, viewerUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.UserStory, 0)
+	for rows.Next() {
+		var st models.UserStory
+		if err := rows.Scan(&st.StoryID, &st.UserUID, &st.Username, &st.Nickname, &st.AvatarURL,
+			&st.MediaURL, &st.MediaType, &st.ThumbURL, &st.Caption, &st.Privacy, &st.IsPinned, &st.ViewsCount,
+			&st.ViewedByMe, &st.MyReaction, &st.CreatedAt, &st.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) GetStory(ctx context.Context, storyID string) (*models.UserStory, error) {
+	var st models.UserStory
+	err := s.pool.QueryRow(ctx, `
+		SELECT story_id, user_uid, media_url, media_type, thumb_url, caption, privacy, is_pinned, views_count, created_at, expires_at
+		FROM user_stories WHERE story_id = $1
+	`, storyID).Scan(&st.StoryID, &st.UserUID, &st.MediaURL, &st.MediaType, &st.ThumbURL, &st.Caption, &st.Privacy, &st.IsPinned, &st.ViewsCount, &st.CreatedAt, &st.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &st, err
+}
+
+func (s *PostgresStore) DeleteStory(ctx context.Context, userUID, storyID string) error {
+	if userUID == "" {
+		_, err := s.pool.Exec(ctx, `DELETE FROM user_stories WHERE story_id = $1`, storyID)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM user_stories WHERE story_id = $1 AND user_uid = $2`, storyID, userUID)
+	return err
+}
+
+func (s *PostgresStore) MarkStoryViewed(ctx context.Context, storyID, viewerUID string) error {
+	ct, err := s.pool.Exec(ctx, `
+		INSERT INTO story_views (story_id, viewer_uid, viewed_at)
+		VALUES ($1, $2, NOW())
+		ON CONFLICT (story_id, viewer_uid) DO NOTHING
+	`, storyID, viewerUID)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() > 0 {
+		_, _ = s.pool.Exec(ctx, `UPDATE user_stories SET views_count = views_count + 1 WHERE story_id = $1`, storyID)
+	}
+	return nil
+}
+
+func (s *PostgresStore) ReactStory(ctx context.Context, storyID, viewerUID, reaction string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO story_views (story_id, viewer_uid, reaction, viewed_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (story_id, viewer_uid) DO UPDATE SET reaction = EXCLUDED.reaction
+	`, storyID, viewerUID, reaction)
+	if err != nil {
+		return err
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE user_stories SET views_count = (SELECT COUNT(*) FROM story_views WHERE story_id = $1) WHERE story_id = $1`, storyID)
+	return nil
+}
+
+func (s *PostgresStore) ListStoryViewers(ctx context.Context, storyID string, limit int) ([]models.StoryViewer, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT sv.viewer_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''), sv.reaction, sv.viewed_at
+		FROM story_views sv
+		LEFT JOIN users u ON u.uid = sv.viewer_uid
+		WHERE sv.story_id = $1
+		ORDER BY sv.viewed_at DESC LIMIT $2
+	`, storyID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.StoryViewer, 0)
+	for rows.Next() {
+		var v models.StoryViewer
+		if err := rows.Scan(&v.UID, &v.Username, &v.Nickname, &v.AvatarURL, &v.Reaction, &v.ViewedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) hydrateGroupCallPG(ctx context.Context, gc *models.GroupCall) (*models.GroupCall, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT p.call_id, p.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
+		       p.is_muted, p.is_hand_raised, p.is_presenting, p.is_video_on, p.joined_at
+		FROM group_call_participants p
+		LEFT JOIN users u ON u.uid = p.user_uid
+		WHERE p.call_id = $1
+		ORDER BY p.joined_at ASC
+	`, gc.CallID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	parts := make([]models.GroupCallParticipant, 0)
+	for rows.Next() {
+		var p models.GroupCallParticipant
+		if err := rows.Scan(&p.CallID, &p.UID, &p.Username, &p.Nickname, &p.AvatarURL,
+			&p.IsMuted, &p.IsHandRaised, &p.IsPresenting, &p.IsVideoOn, &p.JoinedAt); err != nil {
+			return nil, err
+		}
+		parts = append(parts, p)
+	}
+	gc.Participants = parts
+	gc.ParticipantCount = len(parts)
+	return gc, rows.Err()
+}
+
+func (s *PostgresStore) CreateOrGetGroupCall(ctx context.Context, groupID, creatorUID, title string, isVideo bool) (*models.GroupCall, error) {
+	if existing, err := s.GetActiveGroupCallByGroup(ctx, groupID); err == nil {
+		return existing, nil
+	}
+	gc := &models.GroupCall{
+		CallID:     "gc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		GroupID:    groupID,
+		CreatorUID: creatorUID,
+		Title:      title,
+		IsActive:   true,
+		IsVideo:    isVideo,
+	}
+	if err := s.pool.QueryRow(ctx, `
+		INSERT INTO group_calls (call_id, group_id, creator_uid, title, is_active, is_video)
+		VALUES ($1, $2, $3, $4, TRUE, $5)
+		RETURNING created_at
+	`, gc.CallID, gc.GroupID, gc.CreatorUID, gc.Title, gc.IsVideo).Scan(&gc.CreatedAt); err != nil {
+		return nil, err
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO group_call_participants (call_id, user_uid, is_muted, is_video_on)
+		VALUES ($1, $2, FALSE, $3)
+		ON CONFLICT (call_id, user_uid) DO NOTHING
+	`, gc.CallID, creatorUID, isVideo)
+	return s.hydrateGroupCallPG(ctx, gc)
+}
+
+func (s *PostgresStore) GetActiveGroupCallByGroup(ctx context.Context, groupID string) (*models.GroupCall, error) {
+	var gc models.GroupCall
+	err := s.pool.QueryRow(ctx, `
+		SELECT call_id, group_id, creator_uid, title, is_active, is_video, created_at, ended_at
+		FROM group_calls WHERE group_id = $1 AND is_active = TRUE
+		ORDER BY created_at DESC LIMIT 1
+	`, groupID).Scan(&gc.CallID, &gc.GroupID, &gc.CreatorUID, &gc.Title, &gc.IsActive, &gc.IsVideo, &gc.CreatedAt, &gc.EndedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.hydrateGroupCallPG(ctx, &gc)
+}
+
+func (s *PostgresStore) GetGroupCall(ctx context.Context, callID string) (*models.GroupCall, error) {
+	var gc models.GroupCall
+	err := s.pool.QueryRow(ctx, `
+		SELECT call_id, group_id, creator_uid, title, is_active, is_video, created_at, ended_at
+		FROM group_calls WHERE call_id = $1
+	`, callID).Scan(&gc.CallID, &gc.GroupID, &gc.CreatorUID, &gc.Title, &gc.IsActive, &gc.IsVideo, &gc.CreatedAt, &gc.EndedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.hydrateGroupCallPG(ctx, &gc)
+}
+
+func (s *PostgresStore) JoinGroupCall(ctx context.Context, callID, uid string, isMuted, isVideoOn bool) (*models.GroupCall, error) {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO group_call_participants (call_id, user_uid, is_muted, is_video_on)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (call_id, user_uid) DO UPDATE SET is_muted = EXCLUDED.is_muted, is_video_on = EXCLUDED.is_video_on
+	`, callID, uid, isMuted, isVideoOn)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetGroupCall(ctx, callID)
+}
+
+func (s *PostgresStore) LeaveGroupCall(ctx context.Context, callID, uid string) (*models.GroupCall, error) {
+	_, _ = s.pool.Exec(ctx, `DELETE FROM group_call_participants WHERE call_id = $1 AND user_uid = $2`, callID, uid)
+	var cnt int
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM group_call_participants WHERE call_id = $1`, callID).Scan(&cnt)
+	if cnt == 0 {
+		_, _ = s.pool.Exec(ctx, `UPDATE group_calls SET is_active = FALSE, ended_at = NOW() WHERE call_id = $1`, callID)
+	}
+	return s.GetGroupCall(ctx, callID)
+}
+
+func (s *PostgresStore) UpdateGroupCallParticipant(ctx context.Context, callID, uid string, isMuted, isHandRaised, isPresenting, isVideoOn *bool) (*models.GroupCall, error) {
+	var sets []string
+	var args []any
+	add := func(col string, v any) {
+		args = append(args, v)
+		sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
+	}
+	if isMuted != nil {
+		add("is_muted", *isMuted)
+	}
+	if isHandRaised != nil {
+		add("is_hand_raised", *isHandRaised)
+	}
+	if isPresenting != nil {
+		add("is_presenting", *isPresenting)
+	}
+	if isVideoOn != nil {
+		add("is_video_on", *isVideoOn)
+	}
+	if len(sets) > 0 {
+		args = append(args, callID, uid)
+		_, err := s.pool.Exec(ctx, fmt.Sprintf("UPDATE group_call_participants SET %s WHERE call_id = $%d AND user_uid = $%d", strings.Join(sets, ", "), len(args)-1, len(args)), args...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.GetGroupCall(ctx, callID)
+}
+
+func (s *PostgresStore) EndGroupCall(ctx context.Context, callID string) error {
+	_, _ = s.pool.Exec(ctx, `DELETE FROM group_call_participants WHERE call_id = $1`, callID)
+	_, err := s.pool.Exec(ctx, `UPDATE group_calls SET is_active = FALSE, ended_at = NOW() WHERE call_id = $1`, callID)
+	return err
+}
+
+func (s *PostgresStore) GetChannelStatistics(ctx context.Context, groupID string) (*models.ChannelStatistics, error) {
+	g, err := s.GetGroup(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	stats := &models.ChannelStatistics{
+		GroupID:        groupID,
+		MemberCount:    g.MemberCount,
+		HourlyActivity: make([]int, 24),
+	}
+	_ = s.pool.QueryRow(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(GREATEST(views_count, 1)), 0),
+		       COUNT(DISTINCT CASE WHEN created_at >= NOW() - INTERVAL '7 days' THEN from_uid END)
+		FROM message_audit_logs
+		WHERE channel_id = $1 AND channel_type = $2 AND is_recalled = FALSE
+	`, groupID, models.ChannelTypeGroup).Scan(&stats.TotalMessages, &stats.TotalViews, &stats.ActiveSenders7d)
+
+	now := time.Now().UTC()
+	dayMap := make(map[string]models.ChannelStatsPoint)
+	rows, err := s.pool.Query(ctx, `
+		SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d,
+		       COUNT(*), COALESCE(SUM(GREATEST(views_count, 1)), 0), COUNT(DISTINCT from_uid)
+		FROM message_audit_logs
+		WHERE channel_id = $1 AND channel_type = $2 AND is_recalled = FALSE
+		  AND created_at >= NOW() - INTERVAL '14 days'
+		GROUP BY d
+	`, groupID, models.ChannelTypeGroup)
+	if err == nil {
+		for rows.Next() {
+			var pt models.ChannelStatsPoint
+			if rows.Scan(&pt.Date, &pt.Messages, &pt.Views, &pt.Senders) == nil {
+				dayMap[pt.Date] = pt
+			}
+		}
+		rows.Close()
+	}
+	for d := 13; d >= 0; d-- {
+		ds := now.AddDate(0, 0, -d).Format("2006-01-02")
+		if pt, ok := dayMap[ds]; ok {
+			stats.MessagesPerDay = append(stats.MessagesPerDay, pt)
+		} else {
+			stats.MessagesPerDay = append(stats.MessagesPerDay, models.ChannelStatsPoint{Date: ds})
+		}
+	}
+
+	hRows, err := s.pool.Query(ctx, `
+		SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'UTC')::INT AS hr, COUNT(*)
+		FROM message_audit_logs
+		WHERE channel_id = $1 AND channel_type = $2 AND is_recalled = FALSE
+		GROUP BY hr
+	`, groupID, models.ChannelTypeGroup)
+	if err == nil {
+		for hRows.Next() {
+			var hr, cnt int
+			if hRows.Scan(&hr, &cnt) == nil && hr >= 0 && hr < 24 {
+				stats.HourlyActivity[hr] = cnt
+			}
+		}
+		hRows.Close()
+	}
+
+	pRows, err := s.pool.Query(ctx, `
+		SELECT m.from_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''), COUNT(*) AS cnt
+		FROM message_audit_logs m
+		LEFT JOIN users u ON u.uid = m.from_uid
+		WHERE m.channel_id = $1 AND m.channel_type = $2 AND m.is_recalled = FALSE
+		GROUP BY m.from_uid, u.username, u.nickname, u.avatar_url
+		ORDER BY cnt DESC LIMIT 10
+	`, groupID, models.ChannelTypeGroup)
+	if err == nil {
+		for pRows.Next() {
+			var tp models.TopPeer
+			if pRows.Scan(&tp.User.UID, &tp.User.Username, &tp.User.Nickname, &tp.User.AvatarURL, &tp.Score) == nil {
+				stats.TopPosters = append(stats.TopPosters, tp)
+			}
+		}
+		pRows.Close()
+	}
+	return stats, nil
+}
+
+func (s *PostgresStore) UpsertWebPushSubscription(ctx context.Context, sub *models.WebPushSubscription) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO web_push_subscriptions (endpoint, user_uid, p256dh, auth_secret, user_agent)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (endpoint) DO UPDATE SET user_uid = EXCLUDED.user_uid, p256dh = EXCLUDED.p256dh, auth_secret = EXCLUDED.auth_secret, user_agent = EXCLUDED.user_agent
+	`, sub.Endpoint, sub.UserUID, sub.P256DH, sub.AuthSecret, sub.UserAgent)
+	return err
+}
+
+func (s *PostgresStore) DeleteWebPushSubscription(ctx context.Context, userUID, endpoint string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM web_push_subscriptions WHERE endpoint = $1 AND ($2 = '' OR user_uid = $2)`, endpoint, userUID)
+	return err
+}
+
+func (s *PostgresStore) ListWebPushSubscriptions(ctx context.Context, userUID string) ([]models.WebPushSubscription, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT endpoint, user_uid, p256dh, auth_secret, user_agent, created_at
+		FROM web_push_subscriptions WHERE user_uid = $1
+	`, userUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.WebPushSubscription, 0)
+	for rows.Next() {
+		var sub models.WebPushSubscription
+		if err := rows.Scan(&sub.Endpoint, &sub.UserUID, &sub.P256DH, &sub.AuthSecret, &sub.UserAgent, &sub.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) GetSystemKV(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.pool.QueryRow(ctx, `SELECT value FROM system_settings WHERE key = $1`, key).Scan(&val)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return val, err
+}
+
+func (s *PostgresStore) SetSystemKV(ctx context.Context, key, val string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO system_settings (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+	`, key, val)
+	return err
+}

@@ -98,7 +98,7 @@ export default function App() {
           />
           <div>
             <div className="font-bold text-white text-sm leading-tight">发电报管理后台</div>
-            <div className="text-[11px] text-sky-400 font-medium">Enterprise Console v3.3</div>
+            <div className="text-[11px] text-sky-400 font-medium">Enterprise Console v3.4</div>
           </div>
         </div>
 

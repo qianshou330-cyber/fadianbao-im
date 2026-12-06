@@ -4,6 +4,7 @@ import { withGlobal } from '../../global';
 import type { ApiChat, ApiUser } from '../../api/types';
 import type { StoryUpload } from '../../types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { selectCanPostOwnStories, selectTabState } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
 import { compact } from '../../util/iteratees';
@@ -46,6 +47,7 @@ function StoryRibbon({
   isClosing,
 }: OwnProps & StateProps) {
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
   const peerIds = useMemo(() => mergeStoryUploadPeerIds(orderedPeerIds, storyUploads), [orderedPeerIds, storyUploads]);
   const uploadByPeerId = useMemo(() => getLastStoryUploadByPeerId(storyUploads), [storyUploads]);
   const peers = useMemo(() => {
@@ -64,6 +66,10 @@ function StoryRibbon({
   const ref = useRef<HTMLDivElement>();
 
   useHorizontalScroll(ref, getIsMobile());
+
+  if (!fdbFlags.isAllowed('allow_stories')) {
+    return undefined;
+  }
 
   return (
     <div

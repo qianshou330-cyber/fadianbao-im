@@ -1,0 +1,26 @@
+# 发电报 (FaDianBao) LiveKit SFU 千人语音频道一键扩容套件
+# 适用场景：当单个群组语音/视频通话并发人数超过 8 人（内置 WebRTC Mesh 上限）时，
+# 零侵入启动本套件即可平滑升级至百人/千人低延迟 SFU 语音频道。
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.7.2
+    container_name: fadianbao-livekit-sfu
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    command: --config /etc/livekit.yaml --node-ip ${LIVEKIT_NODE_IP:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    container_name: fadianbao-livekit-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: redis-server --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru

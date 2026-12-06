@@ -915,7 +915,7 @@ const HeaderMenuContainer = ({
             </MenuItem>
           )}
           {botButtons}
-          {canGift && (
+          {false && canGift && (
             <MenuItem
               icon="gift"
               onClick={handleGiftClick}
@@ -923,7 +923,7 @@ const HeaderMenuContainer = ({
               {lang('ProfileSendAGift')}
             </MenuItem>
           )}
-          {canSendMoney && (
+          {false && canSendMoney && (
             <MenuItem
               icon="gram-outline"
               onClick={handleSendMoneyClick}

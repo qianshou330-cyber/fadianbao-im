@@ -32,16 +32,21 @@ import {
   goGroupIdToTgId,
   goMsgIdToTgNum,
   goUserIdToTgId,
+  tgIdToGoUserId,
   tgMsgNumToGoId,
 } from './idMap';
 import {
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
+  mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
+  mapGoStoryToApiStory,
+  mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
 } from './mappers';
 import { fdbFeatureFlags } from './featureFlags';
+import { groupCallMesh } from './groupCallMesh';
 import { webrtcCallManager } from './webrtcCall';
 
 const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
@@ -90,6 +95,14 @@ class FdbClient {
 
   constructor() {
     this.restoreFromStorage();
+    const fetchIce = async () => {
+      const res = await this.apiFetch<{ ice_servers?: RTCIceServer[] }>('/api/v1/calls/ice-servers');
+      return res?.ice_servers || [
+        { urls: 'stun:stun.miwifi.com:3478' },
+        { urls: 'stun:stun.qq.com:3478' },
+        { urls: 'stun:stun.chat.bilibili.com:3478' },
+      ];
+    };
     webrtcCallManager.configure(
       async (targetUid, payload) => {
         await this.apiFetch('/api/v1/calls/signal', {
@@ -97,15 +110,19 @@ class FdbClient {
           body: JSON.stringify({ target_uid: targetUid, payload }),
         });
       },
-      async () => {
-        const res = await this.apiFetch<{ ice_servers?: RTCIceServer[] }>('/api/v1/calls/ice-servers');
-        return res?.ice_servers || [
-          { urls: 'stun:stun.miwifi.com:3478' },
-          { urls: 'stun:stun.qq.com:3478' },
-          { urls: 'stun:stun.chat.bilibili.com:3478' },
-        ];
-      },
+      fetchIce,
     );
+    groupCallMesh.configure({
+      sendSignal: async (callId, toUid, signalType, payload) => {
+        await this.apiFetch(`/api/v1/calls/group/${encodeURIComponent(callId)}/signal`, {
+          method: 'POST',
+          body: JSON.stringify({ to_uid: toUid, signal_type: signalType, payload }),
+        });
+      },
+      fetchIceServers: fetchIce,
+      tgToUid: (tgId) => tgIdToGoUserId(tgId),
+      uidToTg: (uid) => goUserIdToTgId(uid),
+    });
   }
 
   private restoreFromStorage() {
@@ -820,6 +837,90 @@ class FdbClient {
         break;
       }
 
+      case 'todo.updated': {
+        const todo = evt.payload?.todo;
+        const msgIdStr = String(evt.payload?.message_id || todo?.message_id || '');
+        if (todo && msgIdStr) {
+          const isGroup = todo.channel_type === 2;
+          const tgChatId = isGroup
+            ? goGroupIdToTgId(todo.channel_id)
+            : goUserIdToTgId(todo.channel_id === this.currentUser?.uid ? todo.creator_uid : todo.channel_id);
+          const tgMsgId = goMsgIdToTgNum(tgChatId, msgIdStr);
+          const mappedTodo = mapGoTodoToApiMediaTodo(todo);
+          const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+          if (existing) {
+            existing.content = { ...existing.content, todo: mappedTodo };
+          }
+          this.emit({
+            '@type': 'updateMessage',
+            chatId: tgChatId,
+            id: tgMsgId,
+            message: {
+              content: { todo: mappedTodo },
+            },
+          });
+        }
+        break;
+      }
+
+      case 'story.updated': {
+        const st = evt.payload?.story;
+        const action = String(evt.payload?.action || 'created');
+        if (st && st.user_uid) {
+          const peerId = goUserIdToTgId(st.user_uid);
+          const apiStory = mapGoStoryToApiStory(st, this.currentUser?.uid);
+          if (action === 'deleted') {
+            this.emit({
+              '@type': 'deleteStory',
+              peerId,
+              storyId: apiStory.id,
+            } as any);
+          } else {
+            this.emit({
+              '@type': 'updateStory',
+              peerId,
+              story: apiStory,
+            } as any);
+          }
+        }
+        break;
+      }
+
+      case 'group_call.updated':
+      case 'group_call.ended': {
+        const gc = evt.payload?.call;
+        if (gc && gc.call_id) {
+          const apiCall = mapGoGroupCallToApiGroupCall(gc, this.currentUser?.uid);
+          if (evt.type === 'group_call.ended') {
+            apiCall.connectionState = 'discarded';
+          }
+          this.emit({
+            '@type': 'updateGroupCall',
+            call: apiCall,
+          });
+          this.emit({
+            '@type': 'updateGroupCallParticipants',
+            groupCallId: apiCall.id,
+            participants: Object.values(apiCall.participants),
+          });
+          if (groupCallMesh.getActiveCallId() === apiCall.id) {
+            if (evt.type === 'group_call.ended') {
+              groupCallMesh.leave();
+            } else {
+              void groupCallMesh.syncParticipants(Object.values(apiCall.participants));
+            }
+          }
+        }
+        break;
+      }
+
+      case 'group_call.signal': {
+        if (evt.payload) {
+          void groupCallMesh.handleSignal(evt.payload);
+        }
+        break;
+      }
+
       case 'message.event': {
         this.handleIncomingMessageEvent(evt);
         break;
@@ -1013,6 +1114,22 @@ class FdbClient {
         id: tgChatId,
         lastMessage: apiMsg,
       });
+
+      // Native Web / Tauri Desktop OS Notification when tab or window is hidden/minimized
+      if (!apiMsg.isOutgoing && typeof document !== 'undefined' && document.hidden) {
+        const sender = evt.from_uid ? this.usersByUid.get(evt.from_uid) : undefined;
+        const senderTitle = sender?.nickname || payload.from_name || '发电报新消息';
+        const bodyText = apiMsg.content?.text?.text
+          || (apiMsg.content?.photo ? '[图片]' : apiMsg.content?.video ? '[视频]' : apiMsg.content?.voice ? '[语音消息]' : apiMsg.content?.todo ? `📋 ${apiMsg.content.todo.todo.title.text}` : '[新消息]');
+        try {
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            // eslint-disable-next-line no-new
+            new Notification(senderTitle, { body: bodyText.slice(0, 120), tag: `fdb_${tgChatId}` });
+          }
+        } catch {
+          // ignore notification permission errors
+        }
+      }
     }
   }
 
