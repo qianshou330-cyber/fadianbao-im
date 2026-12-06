@@ -1,0 +1,131 @@
+@use '../../../styles/mixins';
+
+.root {
+  overflow-x: hidden;
+  overflow-y: scroll;
+  padding: 1rem;
+
+  @include mixins.without-glass {
+    background-color: var(--color-background-secondary);
+  }
+}
+
+.noResults {
+  padding: 0.75rem 0 0 0;
+  font-size: 0.9375rem;
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+
+.section-header {
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+}
+
+.section {
+  padding: 1.5rem;
+}
+
+.user :global(.status) {
+  overflow: hidden;
+}
+
+.stats {
+  margin-bottom: 0;
+  padding: 0.75rem 0 0 0;
+  border: none;
+}
+
+.down {
+  margin-right: 0.5rem;
+  font-size: 1.5rem;
+}
+
+.loadMoreSpinner {
+  margin-inline-end: 1rem;
+}
+
+.prepaidIcon {
+  margin-inline-end: 1rem !important;
+}
+
+.boostBadge {
+  margin-inline-start: 0.5rem;
+}
+
+.quantity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.floatingBadge {
+  position: relative;
+  z-index: 1;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  color: var(--color-links);
+}
+
+.floatingBadgeButtonColor {
+  margin-left: 0.5rem;
+  padding: 0 0.5rem 0 0.375rem;
+  border-radius: 1rem;
+  background-color: var(--color-primary-opacity);
+}
+
+.floatingBadgeWarning {
+  color: var(--color-orange);
+  background: var(--color-light-coral);
+}
+
+.floatingBadgeButton {
+  padding: 0.125rem 0.75rem 0.125rem 0.5625rem;
+}
+
+.floatingBadgeIcon {
+  margin-right: 0.125rem;
+  font-size: 0.875rem;
+}
+
+.floatingBadgeValue {
+  font-size: 0.875rem;
+  font-weight: var(--font-weight-medium);
+}
+
+.content {
+  padding: 0.5rem 0;
+}
+
+.boostSection {
+  display: flex;
+  flex-direction: column-reverse;
+
+  // The sticky tabs blur the list scrolling under them. Over glass, a tint would stack on the card into a lighter
+  // band even when nothing scrolls under the tabs, so the mix keeps the color only at a `100%` column tint.
+  :global(.SquareTabList) {
+    background-color: #{mixins.opaque-fill(var(--color-background), var(--right-column-glass-tint))};
+    backdrop-filter: var(--glass-filter);
+
+    // The full-screen column is opaque, and so is the band
+    @media (max-width: 600px) {
+      backdrop-filter: none;
+    }
+  }
+}
+
+.primaryLink {
+  position: relative;
+  margin: 0 1rem 0.5rem;
+}
+
+.copy {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  right: 0.5rem;
+  transform: translate(0, -50%);
+}

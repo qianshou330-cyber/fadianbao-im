@@ -1,0 +1,22 @@
+@use "../../../styles/mixins";
+
+.surface {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+
+  // Shows the column glass through the gili `Surface` fill
+  @include mixins.with-glass {
+    background-color: transparent;
+  }
+}
+
+.listIsland {
+  overflow: hidden;
+  flex: 0 1 auto;
+
+  min-height: 0;
+  margin-bottom: 1rem;
+  padding: 0;
+}

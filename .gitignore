@@ -18,3 +18,11 @@ client/android/app/profile/
 client/android/app/release/
 *.jks
 *.keystore
+admin-web/node_modules/
+admin-web/dist/
+web-client/node_modules/
+web-client/dist/
+web-client/dist_release/
+web-client/.cache/
+web-client/tauri/target/
+pages_dist/

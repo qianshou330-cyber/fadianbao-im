@@ -1,0 +1,15 @@
+.root {
+  margin: 0.25rem 0;
+  border-radius: 0.0625rem;
+  background-color: var(--color-background-menu-separator);
+}
+
+.thin {
+  height: 0.0625rem;
+}
+
+// Sections part with more space around the same hairline, so no band cuts through the menu glass
+.thick {
+  height: 0.0625rem;
+  margin-block: 0.5rem;
+}

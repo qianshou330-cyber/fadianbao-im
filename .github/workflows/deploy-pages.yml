@@ -1,0 +1,70 @@
+name: Deploy FaDianBao Web Client & Admin Console to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build 1:1 Web Client (/) & Standalone Admin Console (/admin/)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build Official 1:1 FaDianBao Web Client
+        working-directory: web-client
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:production
+
+      - name: Build Standalone Admin Console (/admin/)
+        working-directory: admin-web
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm run build
+
+      - name: Assemble combined GitHub Pages site
+        run: |
+          rm -rf pages_dist
+          mkdir -p pages_dist/admin
+          cp -r web-client/dist/* pages_dist/
+          cp -r admin-web/dist/* pages_dist/admin/
+          touch pages_dist/.nojekyll
+          ls -la pages_dist pages_dist/admin
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages_dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

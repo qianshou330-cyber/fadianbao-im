@@ -1,0 +1,729 @@
+// FaDianBao Core HTTP + WebSocket Client & State Bridge for Official Telegram Web A
+import type {
+  ApiChat,
+  ApiMessage,
+  ApiUpdate,
+  ApiUser,
+  ApiUserStatus,
+  OnApiUpdate,
+} from '../types';
+import type {
+  GoAuditMessage,
+  GoContact,
+  GoGroup,
+  GoUser,
+  GoWSEvent,
+} from './types';
+
+import {
+  getPlatformTag,
+  getServerBaseUrl,
+  getWebSocketUrl,
+  setServerBaseUrl,
+} from './endpointRouter';
+import {
+  clearIdMappings,
+  goGroupIdToTgId,
+  goMsgIdToTgNum,
+  goUserIdToTgId,
+  tgMsgNumToGoId,
+} from './idMap';
+import {
+  isoToUnixSec,
+  mapGoAuditMessageToApiMessage,
+  mapGoGroupToApiChat,
+  mapGoUserToApiUser,
+  mapGoUserToPrivateChat,
+} from './mappers';
+import { webrtcCallManager } from './webrtcCall';
+
+const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
+const STORAGE_USER_KEY = 'fdb_current_user';
+const STORAGE_SESSION_ID_KEY = 'fdb_session_id';
+
+export interface AuthCredentials {
+  username: string;
+  password: string;
+  nickname?: string;
+  inviteCode?: string;
+  serverUrl?: string;
+}
+
+class FdbClient {
+  private onUpdate?: OnApiUpdate;
+  private ws?: WebSocket;
+  private reconnectTimer?: number;
+  private pingTimer?: number;
+  private reconnectAttempts = 0;
+  private closedManually = false;
+
+  public token = '';
+  public sessionId = '';
+  public currentUser?: GoUser;
+  public antiRecallPolicy = 'all_users';
+
+  // Local caches to keep entity lookup fast and consistent
+  public usersByUid = new Map<string, GoUser | GoContact>();
+  public groupsById = new Map<string, GoGroup>();
+  public messagesByChatTgId = new Map<string, Map<number, ApiMessage>>();
+  public rawMessagesByGoId = new Map<string, GoAuditMessage>();
+  public typingTimers = new Map<string, number>();
+
+  constructor() {
+    this.restoreFromStorage();
+    webrtcCallManager.configure(
+      async (targetUid, payload) => {
+        await this.apiFetch('/api/v1/calls/signal', {
+          method: 'POST',
+          body: JSON.stringify({ target_uid: targetUid, payload }),
+        });
+      },
+      async () => {
+        const res = await this.apiFetch<{ ice_servers?: RTCIceServer[] }>('/api/v1/calls/ice-servers');
+        return res?.ice_servers || [{ urls: 'stun:stun.l.google.com:19302' }];
+      },
+    );
+  }
+
+  private restoreFromStorage() {
+    try {
+      this.token = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
+      this.sessionId = localStorage.getItem(STORAGE_SESSION_ID_KEY) || '';
+      const rawUser = localStorage.getItem(STORAGE_USER_KEY);
+      if (rawUser) {
+        this.currentUser = JSON.parse(rawUser) as GoUser;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private saveAuthToStorage(token: string, user: GoUser, sessionId?: string) {
+    this.token = token;
+    this.currentUser = user;
+    if (sessionId) this.sessionId = sessionId;
+    try {
+      localStorage.setItem(STORAGE_TOKEN_KEY, token);
+      localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(user));
+      if (sessionId) localStorage.setItem(STORAGE_SESSION_ID_KEY, sessionId);
+    } catch {
+      // ignore
+    }
+  }
+
+  public clearAuthStorage() {
+    this.token = '';
+    this.sessionId = '';
+    this.currentUser = undefined;
+    this.usersByUid.clear();
+    this.groupsById.clear();
+    this.messagesByChatTgId.clear();
+    this.rawMessagesByGoId.clear();
+    clearIdMappings();
+    try {
+      localStorage.removeItem(STORAGE_TOKEN_KEY);
+      localStorage.removeItem(STORAGE_USER_KEY);
+      localStorage.removeItem(STORAGE_SESSION_ID_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  public isAuthenticated(): boolean {
+    return Boolean(this.token && this.currentUser);
+  }
+
+  public setUpdateHandler(handler: OnApiUpdate) {
+    this.onUpdate = handler;
+  }
+
+  public emit(update: ApiUpdate) {
+    if (!this.onUpdate) return;
+    try {
+      this.onUpdate(update);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[FaDianBao] Update handler error:', err);
+    }
+  }
+
+  public async apiFetch<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+    const base = getServerBaseUrl();
+    const url = path.startsWith('http') ? path : `${base}${path}`;
+    const headers = new Headers(init.headers || {});
+    if (this.token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${this.token}`);
+    }
+    if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const res = await fetch(url, { ...init, headers });
+    const text = await res.text();
+    let data: any = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { raw: text };
+      }
+    }
+
+    if (res.status === 401 && this.token && !path.includes('/auth/login') && !path.includes('/auth/register')) {
+      this.disconnectWS();
+      this.clearAuthStorage();
+      this.emit({
+        '@type': 'updateAuthorizationState',
+        authorizationState: 'authorizationStateWaitPhoneNumber',
+      });
+      throw new Error(data.error || '登录已过期，请重新登录');
+    }
+
+    if (!res.ok) {
+      throw new Error(data.error || data.message || `请求失败 (${res.status})`);
+    }
+
+    return data as T;
+  }
+
+  public async uploadFile(file: Blob, fileName: string, kind = 'file', durationMs = 0) {
+    const fd = new FormData();
+    fd.append('file', file, fileName);
+    fd.append('kind', kind);
+    if (durationMs > 0) {
+      fd.append('duration_ms', String(Math.round(durationMs)));
+    }
+    const res = await this.apiFetch<{ file: { file_id: string; url: string; file_name: string; mime_type: string; size_bytes: number } }>(
+      '/api/v1/media/upload',
+      { method: 'POST', body: fd },
+    );
+    return res.file;
+  }
+
+  public async bootstrapSession() {
+    this.emit({
+      '@type': 'updateConnectionState',
+      connectionState: 'connectionStateReady',
+    });
+
+    if (!this.token) {
+      this.emit({
+        '@type': 'updateAuthorizationState',
+        authorizationState: 'authorizationStateWaitPhoneNumber',
+      });
+      return;
+    }
+
+    try {
+      const me = await this.apiFetch<{ user: GoUser; settings?: { anti_recall_policy?: string } }>('/api/v1/auth/me');
+      if (me?.user) {
+        this.currentUser = me.user;
+        if (me.settings?.anti_recall_policy) {
+          this.antiRecallPolicy = me.settings.anti_recall_policy;
+        }
+        this.saveAuthToStorage(this.token, me.user, this.sessionId);
+        this.finishAuthenticatedBootstrap(me.user);
+        return;
+      }
+    } catch {
+      this.clearAuthStorage();
+    }
+
+    this.emit({
+      '@type': 'updateAuthorizationState',
+      authorizationState: 'authorizationStateWaitPhoneNumber',
+    });
+  }
+
+  public async login(creds: AuthCredentials): Promise<GoUser> {
+    if (creds.serverUrl) {
+      setServerBaseUrl(creds.serverUrl);
+    }
+    const res = await this.apiFetch<{
+      token: string;
+      session_id?: string;
+      user: GoUser;
+      settings?: { anti_recall_policy?: string };
+    }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        login: creds.username.trim(),
+        username: creds.username.trim(),
+        password: creds.password,
+        device_flag: 1,
+        platform: getPlatformTag(),
+        device_name: typeof window !== 'undefined' && 'tauri' in window ? '发电报 Windows 桌面端' : '发电报官方网页端',
+      }),
+    });
+
+    if (res.settings?.anti_recall_policy) {
+      this.antiRecallPolicy = res.settings.anti_recall_policy;
+    }
+    this.saveAuthToStorage(res.token, res.user, res.session_id);
+    this.finishAuthenticatedBootstrap(res.user);
+    return res.user;
+  }
+
+  public async register(creds: AuthCredentials): Promise<GoUser> {
+    if (creds.serverUrl) {
+      setServerBaseUrl(creds.serverUrl);
+    }
+    const res = await this.apiFetch<{
+      token: string;
+      session_id?: string;
+      user: GoUser;
+      settings?: { anti_recall_policy?: string };
+    }>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: creds.username.trim(),
+        password: creds.password,
+        nickname: (creds.nickname || creds.username).trim(),
+        invite_code: (creds.inviteCode || '').trim(),
+        device_flag: 1,
+      }),
+    });
+
+    if (res.settings?.anti_recall_policy) {
+      this.antiRecallPolicy = res.settings.anti_recall_policy;
+    }
+    this.saveAuthToStorage(res.token, res.user, res.session_id);
+    this.finishAuthenticatedBootstrap(res.user);
+    return res.user;
+  }
+
+  private finishAuthenticatedBootstrap(user: GoUser) {
+    this.usersByUid.set(user.uid, user);
+    const { user: apiUser, fullInfo } = mapGoUserToApiUser(user, user.uid);
+
+    this.emit({
+      '@type': 'updateConnectionState',
+      connectionState: 'connectionStateReady',
+    });
+    this.emit({
+      '@type': 'updateAuthorizationState',
+      authorizationState: 'authorizationStateReady',
+    });
+    this.emit({
+      '@type': 'updateSession',
+      sessionData: {
+        mainDcId: 1,
+        keys: { 1: this.token.slice(0, 64) },
+      },
+    });
+    this.emit({
+      '@type': 'updateCurrentUser',
+      currentUser: apiUser,
+      currentUserFullInfo: fullInfo,
+    });
+    this.emit({ '@type': 'updateApiReady' });
+
+    this.connectWS();
+  }
+
+  public connectWS() {
+    this.disconnectWS();
+    if (!this.token) return;
+    this.closedManually = false;
+
+    const wsUrl = getWebSocketUrl(this.token);
+    try {
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.reconnectAttempts = 0;
+        this.emit({
+          '@type': 'updateConnectionState',
+          connectionState: 'connectionStateReady',
+        });
+        if (this.pingTimer) window.clearInterval(this.pingTimer);
+        this.pingTimer = window.setInterval(() => {
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 25000);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const evt = JSON.parse(String(ev.data)) as GoWSEvent;
+          this.handleWSEvent(evt);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.pingTimer) {
+          window.clearInterval(this.pingTimer);
+          this.pingTimer = undefined;
+        }
+        if (this.closedManually || !this.token) return;
+        this.emit({
+          '@type': 'updateConnectionState',
+          connectionState: 'connectionStateConnecting',
+        });
+        const delay = Math.min(15000, 1200 * (2 ** Math.min(this.reconnectAttempts, 4)));
+        this.reconnectAttempts += 1;
+        this.reconnectTimer = window.setTimeout(() => this.connectWS(), delay);
+      };
+
+      ws.onerror = () => {
+        // onclose will trigger reconnect
+      };
+    } catch {
+      // ignore
+    }
+  }
+
+  public disconnectWS() {
+    this.closedManually = true;
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    if (this.pingTimer) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = undefined;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close(1000, 'client_close');
+      } catch {
+        // ignore
+      }
+      this.ws = undefined;
+    }
+  }
+
+  public sendWSJson(data: Record<string, any>) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify(data));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private resolveTgChatIdFromEvent(evt: GoWSEvent): { tgChatId: string; groupId?: string } {
+    if (evt.channel_type === 2 && evt.channel_id) {
+      return { tgChatId: goGroupIdToTgId(evt.channel_id), groupId: evt.channel_id };
+    }
+    const myUid = this.currentUser?.uid;
+    let peerUid = evt.from_uid || '';
+    if (evt.channel_id?.startsWith('p:')) {
+      const parts = evt.channel_id.split(':');
+      if (parts.length === 3) {
+        peerUid = parts[1] === myUid ? parts[2] : parts[1];
+      }
+    } else if (evt.from_uid === myUid && evt.channel_id) {
+      peerUid = evt.channel_id;
+    }
+    return { tgChatId: goUserIdToTgId(peerUid || myUid || 'u_unknown') };
+  }
+
+  private handleWSEvent(evt: GoWSEvent) {
+    if (!evt?.type) return;
+
+    switch (evt.type) {
+      case 'ws.ready': {
+        if (evt.payload?.session_id) {
+          this.sessionId = String(evt.payload.session_id);
+          try {
+            localStorage.setItem(STORAGE_SESSION_ID_KEY, this.sessionId);
+          } catch {
+            // ignore
+          }
+        }
+        break;
+      }
+
+      case 'presence.update': {
+        const uid = String(evt.payload?.uid || evt.from_uid || '');
+        if (!uid) return;
+        const tgId = goUserIdToTgId(uid);
+        const online = Boolean(evt.payload?.online);
+        const cached = this.usersByUid.get(uid);
+        if (cached) {
+          cached.online = online;
+          if (evt.payload?.last_seen_at) cached.last_seen_at = evt.payload.last_seen_at;
+        }
+        const status: ApiUserStatus = online
+          ? { type: 'userStatusOnline', expires: Math.floor(Date.now() / 1000) + 600 }
+          : { type: 'userStatusOffline', wasOnline: isoToUnixSec(evt.payload?.last_seen_at) };
+        this.emit({
+          '@type': 'updateUserStatus',
+          userId: tgId,
+          status,
+        });
+        break;
+      }
+
+      case 'typing.update': {
+        const fromUid = String(evt.from_uid || evt.payload?.from_uid || '');
+        if (!fromUid || fromUid === this.currentUser?.uid) return;
+        const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
+        const peerTgId = goUserIdToTgId(fromUid);
+        const action = String(evt.payload?.action || 'typing');
+        const isCancel = action === 'cancel';
+        this.emit({
+          '@type': 'updateChatTypingStatus',
+          id: tgChatId,
+          peerId: peerTgId,
+          typingStatus: isCancel ? undefined : {
+            type: 'typing',
+            timestamp: Date.now(),
+          },
+        });
+        const timerKey = `${tgChatId}:${peerTgId}`;
+        if (this.typingTimers.has(timerKey)) {
+          window.clearTimeout(this.typingTimers.get(timerKey));
+        }
+        if (!isCancel) {
+          const t = window.setTimeout(() => {
+            this.emit({
+              '@type': 'updateChatTypingStatus',
+              id: tgChatId,
+              peerId: peerTgId,
+              typingStatus: undefined,
+            });
+          }, 5000);
+          this.typingTimers.set(timerKey, t);
+        }
+        break;
+      }
+
+      case 'call.signal': {
+        const fromUid = String(evt.from_uid || '');
+        if (!fromUid || fromUid === this.currentUser?.uid) return;
+        const fromUser = this.usersByUid.get(fromUid);
+        webrtcCallManager.handleIncomingSignal(
+          fromUid,
+          goUserIdToTgId(fromUid),
+          fromUser?.nickname || fromUser?.username || fromUid,
+          evt.payload || {},
+        );
+        break;
+      }
+
+      case 'session.revoked': {
+        const targetSid = evt.payload?.session_id;
+        if (!targetSid || targetSid === this.sessionId) {
+          this.disconnectWS();
+          this.clearAuthStorage();
+          this.emit({
+            '@type': 'updateAuthorizationState',
+            authorizationState: 'authorizationStateWaitPhoneNumber',
+          });
+        }
+        break;
+      }
+
+      case 'message.deleted': {
+        const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
+        const ids: number[] = [];
+        const rawIds: string[] = Array.isArray(evt.payload?.message_ids)
+          ? evt.payload.message_ids
+          : (evt.payload?.message_id ? [String(evt.payload.message_id)] : []);
+        rawIds.forEach((goId) => {
+          const num = goMsgIdToTgNum(tgChatId, goId);
+          ids.push(num);
+          this.messagesByChatTgId.get(tgChatId)?.delete(num);
+        });
+        if (ids.length) {
+          this.emit({
+            '@type': 'deleteMessages',
+            chatId: tgChatId,
+            ids,
+          });
+        }
+        break;
+      }
+
+      case 'message.event': {
+        this.handleIncomingMessageEvent(evt);
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private handleIncomingMessageEvent(evt: GoWSEvent) {
+    const payload = evt.payload || {};
+    const msgType = Number(payload.type || 1);
+    const { tgChatId, groupId } = this.resolveTgChatIdFromEvent(evt);
+
+    // Ensure sender user exists in global store so name/avatar render immediately
+    if (evt.from_uid && !this.usersByUid.has(evt.from_uid)) {
+      const stub: GoUser = {
+        uid: evt.from_uid,
+        username: payload.from_username || evt.from_uid,
+        nickname: payload.from_name || evt.from_uid,
+        role: 'member',
+        online: true,
+      };
+      this.usersByUid.set(evt.from_uid, stub);
+      const { user, fullInfo } = mapGoUserToApiUser(stub, this.currentUser?.uid);
+      this.emit({ '@type': 'updateUser', id: user.id, user, fullInfo });
+      if (evt.channel_type !== 2) {
+        const chat: ApiChat = mapGoUserToPrivateChat(stub, this.currentUser?.uid);
+        this.emit({ '@type': 'updateChat', id: chat.id, chat });
+      }
+    }
+
+    if (msgType === 101) {
+      // Message Edited
+      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      const newText = String(payload.new_text || payload.text || '');
+      this.emit({
+        '@type': 'updateMessage',
+        chatId: tgChatId,
+        id: tgMsgId,
+        message: {
+          content: { text: { text: newText } },
+          isEdited: true,
+        },
+      });
+      return;
+    }
+
+    if (msgType === 102) {
+      // Anti-Recall Retained or Redacted
+      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+      const allowOriginal = this.antiRecallPolicy === 'all_users'
+        || this.currentUser?.role === 'admin'
+        || this.currentUser?.role === 'super_admin';
+      const origText = existing?.content?.text?.text || '';
+      const updatedText = allowOriginal
+        ? (origText.includes('防撤回已保留')
+          ? origText
+          : `${origText ? `${origText}\n\n` : ''}🛡️ [对方已尝试撤回 · 发电报防撤回已保留]`)
+        : '[对方已撤回一条消息]';
+      this.emit({
+        '@type': 'updateMessage',
+        chatId: tgChatId,
+        id: tgMsgId,
+        message: {
+          content: {
+            ...(allowOriginal ? existing?.content : {}),
+            text: { text: updatedText },
+          },
+        },
+      });
+      return;
+    }
+
+    if (msgType === 104) {
+      // Pin / Unpin
+      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      if (targetGoId) {
+        const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+        const isPinned = payload.action !== 'unpin';
+        this.emit({
+          '@type': 'updateMessage',
+          chatId: tgChatId,
+          id: tgMsgId,
+          message: { isPinned },
+        });
+      }
+      return;
+    }
+
+    if (msgType === 105) {
+      // Reaction update
+      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      const emoji = String(payload.emoji || '👍');
+      const count = Number(payload.count || 1);
+      if (targetGoId) {
+        const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+        this.emit({
+          '@type': 'updateMessageReactions',
+          chatId: tgChatId,
+          id: tgMsgId,
+          reactions: {
+            results: count > 0 ? [{
+              reaction: { type: 'emoji', emoticon: emoji },
+              count,
+              chosenOrder: evt.from_uid === this.currentUser?.uid ? 0 : undefined,
+            }] : [],
+          },
+        });
+      }
+      return;
+    }
+
+    if (msgType === 103 || msgType === 106) {
+      // Read receipt or poll vote - lightweight no-crash ignore/refresh
+      return;
+    }
+
+    // Normal message (1..10)
+    const goMsgId = String(payload.message_id || `ws_${evt.ts || Date.now()}`);
+    const auditMsg: GoAuditMessage = {
+      message_id: goMsgId,
+      channel_id: evt.channel_id || '',
+      channel_type: evt.channel_type || 1,
+      topic_id: payload.topic_id,
+      from_uid: evt.from_uid || payload.from_uid || '',
+      msg_type: msgType,
+      payload_json: JSON.stringify(payload),
+      created_at: payload.sent_at || new Date(evt.ts || Date.now()).toISOString(),
+    };
+    const apiMsg = mapGoAuditMessageToApiMessage(auditMsg, tgChatId, this.currentUser?.uid, groupId);
+
+    // Avoid duplicate echo of our own just-sent message if already stored
+    let chatMap = this.messagesByChatTgId.get(tgChatId);
+    if (!chatMap) {
+      chatMap = new Map<number, ApiMessage>();
+      this.messagesByChatTgId.set(tgChatId, chatMap);
+    }
+    const alreadyHad = chatMap.has(apiMsg.id);
+    chatMap.set(apiMsg.id, apiMsg);
+    this.rawMessagesByGoId.set(goMsgId, auditMsg);
+
+    if (!alreadyHad) {
+      this.emit({
+        '@type': 'newMessage',
+        chatId: tgChatId,
+        id: apiMsg.id,
+        message: apiMsg,
+        shouldForceReply: false,
+      });
+      this.emit({
+        '@type': 'updateChatLastMessage',
+        id: tgChatId,
+        lastMessage: apiMsg,
+      });
+    }
+  }
+
+  public rememberMessage(tgChatId: string, apiMsg: ApiMessage, goMsg?: GoAuditMessage) {
+    let chatMap = this.messagesByChatTgId.get(tgChatId);
+    if (!chatMap) {
+      chatMap = new Map<number, ApiMessage>();
+      this.messagesByChatTgId.set(tgChatId, chatMap);
+    }
+    chatMap.set(apiMsg.id, apiMsg);
+    if (goMsg) {
+      this.rawMessagesByGoId.set(goMsg.message_id, goMsg);
+    }
+  }
+
+  public getGoMsgId(tgChatId: string, tgMsgId: number): string | undefined {
+    return tgMsgNumToGoId(tgChatId, tgMsgId);
+  }
+
+  public getCurrentApiUser(): ApiUser | undefined {
+    if (!this.currentUser) return undefined;
+    return mapGoUserToApiUser(this.currentUser, this.currentUser.uid).user;
+  }
+}
+
+export const fdbClient = new FdbClient();

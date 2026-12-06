@@ -1,0 +1,84 @@
+@use "reactionPicker";
+
+.menu {
+  z-index: var(--z-reaction-picker) !important;
+
+  @media (max-width: 600px) {
+    right: 0 !important;
+    left: 0 !important;
+    max-width: 100%;
+  }
+}
+
+.menuContent {
+  --animation-start-scale: 0.8;
+
+  transform-origin: 9rem 4.625rem !important;
+
+  @include reactionPicker.panel;
+
+  &:global(.bubble) {
+    --offset-x: -0.75rem;
+    --offset-y: calc(100% + 0.625rem);
+
+    transform: scale(var(--animation-start-scale)) !important;
+    transition: opacity 150ms cubic-bezier(0.2, 0, 0.2, 1), transform 150ms cubic-bezier(0.2, 0, 0.2, 1) !important;
+  }
+
+  &:global(.bubble.open) {
+    transform: scale(1) !important;
+  }
+
+  @media (max-width: 600px) {
+    --animation-start-scale: 0.5;
+
+    right: auto !important;
+    left: 50% !important;
+    max-width: min(calc(100% - 1rem), 26.25rem);
+
+    &:global(.bubble) {
+      transform-origin: 0 3.5rem !important;
+      transform: scale(var(--animation-start-scale)) translateX(-50%) !important;
+    }
+
+    &:global(.bubble.open) {
+      transform: scale(1) translateX(-50%) !important;
+    }
+  }
+}
+
+.storyMenu {
+  transform-origin: 70% 100% !important;
+
+  @include reactionPicker.story-panel;
+
+  &:global(.bubble) {
+    --offset-y: calc(100% - 4.0625rem);
+  }
+
+  @media (max-width: 600px) {
+    &:global(.bubble) {
+      --offset-y: calc(var(--composer-min-bottom-reserve) + var(--composer-top-gap));
+
+      position: fixed;
+      transform-origin: 30% 100% !important;
+    }
+  }
+}
+
+.onlyReactions {
+  transform-origin: 9rem 1.75rem !important;
+  height: auto;
+
+  &:global(.bubble) {
+    --offset-y: calc(100% + 0.1875rem);
+  }
+}
+
+.hidden {
+  display: none !important;
+}
+
+.extendedPicker {
+  @include reactionPicker.extended-picker;
+}

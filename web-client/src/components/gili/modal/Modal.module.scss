@@ -1,0 +1,441 @@
+@use "../../../styles/mixins";
+
+@layer ui.modal {
+  .dialog {
+    --modal-max-width: 35rem;
+    --modal-max-height: min(92dvh, 50rem);
+    --modal-header-height: 3.5rem;
+    --modal-content-block-padding: 1rem;
+    --modal-scroll-fade-size: 0rem;
+    --modal-border-radius: var(--border-radius-modal);
+    --modal-background-color: var(--color-background-secondary);
+    // Denser glass keeps the content readable and blends in its opaque fields
+    --modal-glass-tint: max(var(--glass-tint), 90%);
+
+    user-select: none;
+
+    position: fixed;
+    inset: 0;
+
+    display: grid;
+    place-items: center;
+
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    margin: 0;
+    border: 0;
+
+    color: var(--color-text);
+
+    background: transparent;
+    outline: none;
+
+    &::backdrop {
+      background-color: rgb(0 0 0 / 30%);
+    }
+
+    // Like `#portals`, nested portals stay out of the dialog grid without covering its content
+    > :global(.Portal) {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+    }
+  }
+
+  .contained {
+    contain: content;
+  }
+
+  .open .panel {
+    animation: panelOpen 200ms ease-out;
+  }
+
+  .open:not(.noBackdrop)::backdrop {
+    animation: backdropOpen 200ms ease-out;
+  }
+
+  .closing .panel {
+    animation: panelClose 200ms ease-in forwards;
+  }
+
+  .closing:not(.noBackdrop)::backdrop,
+  .pictureInPictureFadingBackdrop:not(.noBackdrop)::backdrop {
+    animation: backdropClose 200ms ease-in forwards;
+  }
+
+  .noBackdrop::backdrop {
+    background-color: transparent;
+  }
+
+  // Full-screen panels cover the app, so they stay opaque
+  .fullscreen {
+    --_dialog-padding: 0;
+    --modal-glass-tint: 100%;
+
+    .panel {
+      border-radius: 0;
+    }
+  }
+
+  .widthSlim {
+    --modal-max-width: 26.25rem;
+  }
+
+  .widthRegular {
+    --modal-max-width: 35rem;
+  }
+
+  .widthWide {
+    --modal-max-width: 44rem;
+  }
+
+  .widthFullscreen {
+    --modal-max-width: 100dvw;
+
+    .panel {
+      width: 100%;
+      max-width: none;
+    }
+  }
+
+  .heightAuto {
+    .panel {
+      height: auto;
+    }
+
+    .content {
+      flex: 0 1 auto;
+    }
+  }
+
+  .heightRegular {
+    --modal-max-height: min(92dvh, 50rem);
+  }
+
+  .heightTall {
+    --modal-max-height: min(96dvh, 62rem);
+  }
+
+  .heightFullscreen {
+    --modal-max-height: 100dvh;
+
+    .panel {
+      height: 100%;
+      max-height: none;
+    }
+  }
+
+  .panel {
+    // Cards and row fills lie on the glass as translucent layers of it
+    --color-island: color-mix(in srgb, var(--color-background) var(--modal-glass-tint), transparent);
+    --shadow-island: var(--shadow-glass-edge), 0 1px 4px 0 #0000000D;
+
+    @include mixins.with-glass {
+      --color-chat-hover: var(--color-interactive-element-hover);
+      --color-item-active: var(--color-interactive-element-active);
+    }
+
+    position: relative;
+
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+
+    width: min(100%, var(--modal-max-width));
+    max-width: var(--modal-max-width);
+    max-height: min(100%, var(--modal-max-height));
+    border-radius: var(--modal-border-radius);
+
+    // Inline menus keep their fixed backdrops over the whole window
+    @include mixins.glass-surface(var(--modal-background-color), $tint: var(--modal-glass-tint));
+
+    box-shadow: 0 0.625rem 2rem rgb(0 0 0 / 18%);
+
+    corner-shape: squircle;
+
+    &:has(.scrollMask) {
+      --modal-scroll-fade-size: 1rem;
+    }
+
+    // Headers stay clear over the panel glass, so the content under them hides. A masking header fades it out, and an
+    // unmasked one cuts off scrolling content at its edge. Modals with an unmasked header over content that does not
+    // scroll arrange that content themselves.
+    &:has(.scrollMask) .withHeader,
+    .scrollable.withHeader {
+      mask-image:
+      linear-gradient(
+        to bottom,
+        transparent 0,
+        transparent calc(var(--modal-header-height) - var(--modal-scroll-fade-size)),
+        black calc(var(--modal-header-height) + var(--modal-scroll-fade-size)),
+        black 100%
+      );
+    }
+  }
+
+  .headerSlot {
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    right: 0;
+    left: 0;
+  }
+
+  .content {
+    flex: 1 1 auto;
+    min-height: 0;
+    border-radius: inherit;
+    background-color: transparent;
+  }
+
+  .stickyFooter {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .pictureInPicture {
+    --modal-max-width: 100dvw;
+    --modal-max-height: 100dvh;
+    --modal-border-radius: 0;
+    --modal-glass-tint: 100%;
+
+    padding: 0;
+
+    .panel {
+      width: 100%;
+      max-width: none;
+      height: 100%;
+      max-height: none;
+
+      animation: none;
+    }
+
+    .content {
+      flex: 1 1 0;
+    }
+
+    .body {
+      display: flex;
+      flex: 1 1 auto;
+      flex-direction: column;
+
+      height: 100%;
+      min-height: 0;
+    }
+  }
+
+  .dialog .pictureInPictureTransitionPanel {
+    will-change: transform, opacity, filter;
+    transform-origin: var(--modal-pip-transform-origin, 50% 50%);
+    animation: none;
+    view-transition-name: modal-picture-in-picture;
+  }
+
+  .pictureInPictureEntering {
+    visibility: hidden;
+  }
+
+  .resizeHint {
+    position: fixed;
+    z-index: var(--z-modal-menu);
+    inset: 0;
+
+    display: none;
+    place-items: center;
+
+    padding: 1rem;
+
+    color: var(--color-white);
+    text-align: center;
+
+    background-color: #202124;
+  }
+
+  .pictureInPictureTransition {
+    &::view-transition {
+      animation: pictureInPictureHold 1s linear infinite paused;
+    }
+
+    &::view-transition-group(modal-picture-in-picture),
+    &::view-transition-old(modal-picture-in-picture),
+    &::view-transition-old(root),
+    &::view-transition-new(root) {
+      animation: none;
+    }
+
+    &::view-transition-old(root) {
+      z-index: 1;
+      mix-blend-mode: normal;
+    }
+
+    &::view-transition-old(modal-picture-in-picture) {
+      will-change: transform, opacity, filter;
+      transform-origin: var(--modal-pip-transform-origin);
+    }
+  }
+
+  @keyframes pictureInPictureHold {
+    from,
+    to {
+      opacity: 1;
+    }
+  }
+
+  .withHeader {
+    scroll-padding-top: calc(var(--modal-header-height) + var(--modal-scroll-fade-size));
+  }
+
+  .body {
+    min-height: 100%;
+    padding-block: var(--modal-content-block-padding);
+  }
+
+  .withHeader .body {
+    padding-top: calc(var(--modal-header-height) + var(--modal-scroll-fade-size));
+  }
+
+  .header {
+    display: grid;
+    grid-template-columns: minmax(2.25rem, 1fr) auto minmax(2.25rem, 1fr);
+    column-gap: 0.5rem;
+    align-items: center;
+
+    min-height: var(--modal-header-height);
+    padding: 0.75rem;
+  }
+
+  .headerWithSubtitle {
+    grid-template-rows: auto auto;
+    row-gap: 0.125rem;
+  }
+
+  .title {
+    unicode-bidi: plaintext;
+    grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+
+    margin: 0;
+
+    font-size: 1.125rem;
+    font-weight: var(--font-weight-semibold);
+    line-height: 1.25;
+    text-align: center;
+  }
+
+  .headerWithSubtitle .title {
+    align-self: end;
+  }
+
+  .subtitle {
+    unicode-bidi: plaintext;
+    grid-column: 2;
+    grid-row: 2;
+    align-self: start;
+
+    font-size: 0.9375rem;
+    line-height: 1.2;
+    color: var(--color-text-secondary);
+    text-align: center;
+  }
+
+  .headerAction {
+    display: flex;
+    grid-column: 3;
+    grid-row: 1 / -1;
+    align-items: center;
+    justify-self: end;
+  }
+
+  .footerActions {
+    display: flex;
+    gap: 0.5rem;
+    justify-content: flex-end;
+    margin-top: 1rem;
+  }
+
+  .footerActionsVertical {
+    flex-direction: column;
+  }
+
+  .closeButton {
+    grid-column: 1;
+    grid-row: 1 / -1;
+    justify-self: start;
+  }
+
+  .closeButtonAbsolute {
+    position: absolute;
+    z-index: 2;
+    inset-inline-start: 0.75rem;
+    top: 0.75rem;
+  }
+
+  @keyframes panelOpen {
+    from {
+      transform: translateY(1rem) scale(0.98);
+      opacity: 0;
+    }
+
+    to {
+      transform: translateY(0) scale(1);
+      opacity: 1;
+    }
+  }
+
+  @keyframes panelClose {
+    from {
+      transform: translateY(0) scale(1);
+      opacity: 1;
+    }
+
+    to {
+      transform: translateY(1rem) scale(0.98);
+      opacity: 0;
+    }
+  }
+
+  @keyframes backdropOpen {
+    from {
+      background-color: transparent;
+    }
+
+    to {
+      background-color: rgb(0 0 0 / 30%);
+    }
+  }
+
+  @keyframes backdropClose {
+    from {
+      background-color: rgb(0 0 0 / 30%);
+    }
+
+    to {
+      background-color: transparent;
+    }
+  }
+
+  :global(body.no-page-transitions) {
+    .dialog::backdrop,
+    .panel {
+      animation: none !important;
+    }
+  }
+
+  @media (width < 12.5rem), (height < 12.5rem) {
+    .pictureInPicture .panel {
+      visibility: hidden;
+    }
+
+    .pictureInPicture > :global(.Portal) {
+      display: none;
+    }
+
+    .pictureInPicture .resizeHint {
+      display: grid;
+    }
+  }
+}

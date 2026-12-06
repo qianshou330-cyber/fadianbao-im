@@ -1,0 +1,57 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/schema.json",
+  "app": {
+    "security": {
+      "csp": null
+    }
+  },
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1234",
+    "frontendDist": "../dist",
+    "removeUnusedCommands": true
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["fdb"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "category": "SocialNetworking",
+    "copyright": "FaDianBao (GPLv3, based on Ajaxy/telegram-tt)",
+    "externalBin": [],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "longDescription": "发电报 (FaDianBao) 私有安全即时通讯桌面端",
+    "macOS": {
+      "entitlements": "entitlements.mac.plist",
+      "exceptionDomain": "",
+      "frameworks": [],
+      "providerShortName": null,
+      "signingIdentity": null
+    },
+    "resources": [],
+    "shortDescription": "发电报 (FaDianBao)",
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "installMode": "currentUser"
+      }
+    }
+  },
+  "identifier": "com.fadianbao.im",
+  "productName": "FaDianBao",
+  "version": "3.0.0"
+}

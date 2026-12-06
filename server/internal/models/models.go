@@ -17,6 +17,10 @@ const (
 	ChannelTypePerson = 1
 	ChannelTypeGroup  = 2
 
+	GroupKindGroup   = "group"
+	GroupKindChannel = "channel"
+	GroupKindForum   = "forum"
+
 	MsgTypeText          = 1
 	MsgTypeImage         = 2
 	MsgTypeFile          = 3
@@ -25,6 +29,8 @@ const (
 	MsgTypeMergedForward = 6
 	MsgTypeSticker       = 7
 	MsgTypeAlbum         = 8
+	MsgTypeVideoNote     = 9
+	MsgTypeCall          = 10
 	MsgTypeEdit          = 101
 	MsgTypeRecall        = 102
 	MsgTypeRead          = 103
@@ -38,16 +44,32 @@ func IsAdminRole(role string) bool {
 }
 
 type User struct {
-	ID           int64     `json:"id"`
-	UID          string    `json:"uid"`
-	Username     string    `json:"username"`
-	Phone        string    `json:"phone"`
-	Nickname     string    `json:"nickname"`
-	AvatarURL    string    `json:"avatar_url"`
-	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID             int64      `json:"id"`
+	UID            string     `json:"uid"`
+	Username       string     `json:"username"`
+	Phone          string     `json:"phone"`
+	Nickname       string     `json:"nickname"`
+	AvatarURL      string     `json:"avatar_url"`
+	Bio            string     `json:"bio"`
+	PasswordHash   string     `json:"-"`
+	Role           string     `json:"role"`
+	Status         string     `json:"status"` // active | disabled
+	DisabledReason string     `json:"disabled_reason,omitempty"`
+	OnlinePrivacy  string     `json:"online_privacy"` // everyone | contacts | nobody
+	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+type UserSession struct {
+	SessionID    string     `json:"session_id"`
+	UID          string     `json:"uid"`
+	DeviceName   string     `json:"device_name"`
+	Platform     string     `json:"platform"`
+	IPAddr       string     `json:"ip_addr"`
+	UserAgent    string     `json:"user_agent"`
+	CreatedAt    time.Time  `json:"created_at"`
+	LastActiveAt time.Time  `json:"last_active_at"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
 }
 
 type InviteCode struct {
@@ -67,28 +89,52 @@ type SystemSettings struct {
 }
 
 type Contact struct {
-	UID       string `json:"uid"`
-	Username  string `json:"username"`
-	Nickname  string `json:"nickname"`
-	AvatarURL string `json:"avatar_url"`
-	Role      string `json:"role"`
-	Remark    string `json:"remark"`
+	UID        string     `json:"uid"`
+	Username   string     `json:"username"`
+	Nickname   string     `json:"nickname"`
+	AvatarURL  string     `json:"avatar_url"`
+	Bio        string     `json:"bio"`
+	Role       string     `json:"role"`
+	Remark     string     `json:"remark"`
+	Online     bool       `json:"online"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 }
 
 type Group struct {
-	GroupID      string    `json:"group_id"`
-	Name         string    `json:"name"`
-	AvatarURL    string    `json:"avatar_url"`
-	OwnerUID     string    `json:"owner_uid"`
-	Announcement string    `json:"announcement"`
-	MemberUIDs   []string  `json:"member_uids"`
-	CreatedAt    time.Time `json:"created_at"`
+	GroupID      string            `json:"group_id"`
+	Name         string            `json:"name"`
+	Kind         string            `json:"kind"` // group | channel | forum
+	Description  string            `json:"description"`
+	AvatarURL    string            `json:"avatar_url"`
+	OwnerUID     string            `json:"owner_uid"`
+	Announcement string            `json:"announcement"`
+	InviteSlug   string            `json:"invite_slug"`
+	SlowModeSec  int               `json:"slow_mode_sec"`
+	IsMutedAll   bool              `json:"is_muted_all"`
+	MemberUIDs   []string          `json:"member_uids"`
+	MemberTitles map[string]string `json:"member_titles,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+}
+
+type ForumTopic struct {
+	TopicID       string    `json:"topic_id"`
+	GroupID       string    `json:"group_id"`
+	Title         string    `json:"title"`
+	IconEmoji     string    `json:"icon_emoji"`
+	IconColor     string    `json:"icon_color"`
+	CreatorUID    string    `json:"creator_uid"`
+	IsPinned      bool      `json:"is_pinned"`
+	IsClosed      bool      `json:"is_closed"`
+	MessageCount  int       `json:"message_count"`
+	LastMessageAt time.Time `json:"last_message_at"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type AuditMessage struct {
 	MessageID       string     `json:"message_id"`
 	ChannelID       string     `json:"channel_id"`
 	ChannelType     uint8      `json:"channel_type"`
+	TopicID         string     `json:"topic_id,omitempty"`
 	FromUID         string     `json:"from_uid"`
 	MsgType         int        `json:"msg_type"`
 	PayloadJSON     string     `json:"payload_json"`
@@ -97,7 +143,21 @@ type AuditMessage struct {
 	IsRecalled      bool       `json:"is_recalled"`
 	RecalledBy      string     `json:"recalled_by,omitempty"`
 	RecalledAt      *time.Time `json:"recalled_at,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	ViewsCount      int        `json:"views_count"`
+	CommentCount    int        `json:"comment_count"`
+	LinkPreviewJSON string     `json:"link_preview_json,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
+}
+
+type ChannelComment struct {
+	CommentID   string    `json:"comment_id"`
+	ChannelID   string    `json:"channel_id"`
+	PostMsgID   string    `json:"post_msg_id"`
+	FromUID     string    `json:"from_uid"`
+	FromName    string    `json:"from_name"`
+	Text        string    `json:"text"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type FolderItem struct {
@@ -190,10 +250,10 @@ type PinnedMessage struct {
 }
 
 type PollOption struct {
-	Index      int      `json:"index"`
-	Text       string   `json:"text"`
-	VoterUIDs  []string `json:"voter_uids"`
-	VoteCount  int      `json:"vote_count"`
+	Index     int      `json:"index"`
+	Text      string   `json:"text"`
+	VoterUIDs []string `json:"voter_uids"`
+	VoteCount int      `json:"vote_count"`
 }
 
 type Poll struct {
@@ -225,13 +285,16 @@ type ScheduledMessage struct {
 }
 
 type ChannelPref struct {
-	UserUID      string `json:"user_uid"`
-	ChannelID    string `json:"channel_id"`
-	ChannelType  uint8  `json:"channel_type"`
-	IsMuted      bool   `json:"is_muted"`
-	IsArchived   bool   `json:"is_archived"`
-	IsPinned     bool   `json:"is_pinned"`
-	MarkedUnread bool   `json:"marked_unread"`
+	UserUID          string     `json:"user_uid"`
+	ChannelID        string     `json:"channel_id"`
+	ChannelType      uint8      `json:"channel_type"`
+	IsMuted          bool       `json:"is_muted"`
+	MuteUntil        *time.Time `json:"mute_until,omitempty"`
+	IsArchived       bool       `json:"is_archived"`
+	IsPinned         bool       `json:"is_pinned"`
+	MarkedUnread     bool       `json:"marked_unread"`
+	AutoDeleteTTLSec int        `json:"auto_delete_ttl_sec"`
+	ProtectContent   bool       `json:"protect_content"`
 }
 
 type StickerItem struct {
@@ -251,3 +314,44 @@ type StickerPack struct {
 	CreatedAt time.Time     `json:"created_at"`
 }
 
+type LinkPreview struct {
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	SiteName    string `json:"site_name"`
+	ImageURL    string `json:"image_url,omitempty"`
+}
+
+type AdminAuditLog struct {
+	ID            int64     `json:"id"`
+	AdminUID      string    `json:"admin_uid"`
+	AdminUsername string    `json:"admin_username"`
+	Action        string    `json:"action"`
+	TargetType    string    `json:"target_type"`
+	TargetID      string    `json:"target_id"`
+	Detail        string    `json:"detail"`
+	IPAddr        string    `json:"ip_addr"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type DailyMetric struct {
+	Date     string `json:"date"`
+	Messages int    `json:"messages"`
+	Users    int    `json:"users"`
+}
+
+type DashboardStats struct {
+	TotalUsers       int           `json:"total_users"`
+	ActiveUsers      int           `json:"active_users"`
+	OnlineUsers      int           `json:"online_users"`
+	OnlineSessions   int           `json:"online_sessions"`
+	TotalGroups      int           `json:"total_groups"`
+	TotalChannels    int           `json:"total_channels"`
+	TotalMessages    int           `json:"total_messages"`
+	TodayMessages    int           `json:"today_messages"`
+	RecalledRetained int           `json:"recalled_retained"`
+	TotalMediaBytes  int64         `json:"total_media_bytes"`
+	StickerPacks     int           `json:"sticker_packs"`
+	EngineMode       string        `json:"engine_mode"` // builtin_ws | wukongim_cluster
+	DailyTrend       []DailyMetric `json:"daily_trend"`
+}

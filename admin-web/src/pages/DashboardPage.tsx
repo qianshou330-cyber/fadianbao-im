@@ -1,0 +1,219 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Users,
+  Radio,
+  MessageSquare,
+  ShieldAlert,
+  Layers,
+  HardDrive,
+  RefreshCw,
+  Sparkles,
+  Server,
+} from 'lucide-react';
+import { AdminApiClient, DashboardStats, SystemSettings } from '../api';
+
+interface Props {
+  client: AdminApiClient;
+  onJumpToUsersBatch: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
+  const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [meta, setMeta] = useState({ clusterId: '', wsUrl: '' });
+  const [loading, setLoading] = useState(true);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const res = await client.getDashboard();
+      setStats(res.stats);
+      setSettings(res.settings);
+      setMeta({ clusterId: res.cluster_id, wsUrl: res.ws_url });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, [client]);
+
+  const maxMsgs = Math.max(1, ...(stats?.daily_trend.map((d) => d.messages) || [1]));
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold text-white">运行总览仪表盘</h2>
+          <p className="text-sm text-slate-400 mt-0.5">
+            集群标识 <code className="text-emerald-400">{meta.clusterId || '-'}</code> · 实时信令{' '}
+            <code className="text-sky-400">{meta.wsUrl || '-'}</code>
+          </p>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={onJumpToUsersBatch}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition"
+          >
+            <Sparkles className="w-4 h-4" />
+            一键生成 2 个测试账号
+          </button>
+          <button
+            onClick={load}
+            disabled={loading}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+        <KpiCard
+          icon={<Radio className="w-5 h-5 text-emerald-400" />}
+          label="当前在线"
+          value={`${stats?.online_users ?? 0}`}
+          sub={`${stats?.online_sessions ?? 0} 个活跃设备连接`}
+          accent="emerald"
+        />
+        <KpiCard
+          icon={<Users className="w-5 h-5 text-sky-400" />}
+          label="注册用户"
+          value={`${stats?.total_users ?? 0}`}
+          sub={`正常启用 ${stats?.active_users ?? 0} 人`}
+          accent="sky"
+        />
+        <KpiCard
+          icon={<MessageSquare className="w-5 h-5 text-indigo-400" />}
+          label="今日消息"
+          value={`${stats?.today_messages ?? 0}`}
+          sub={`历史总计 ${stats?.total_messages ?? 0} 条`}
+          accent="indigo"
+        />
+        <KpiCard
+          icon={<ShieldAlert className="w-5 h-5 text-amber-400" />}
+          label="防撤回留存"
+          value={`${stats?.recalled_retained ?? 0}`}
+          sub={settings?.anti_recall_policy === 'all_users' ? '策略：全员可见原文' : '策略：仅管理员可见'}
+          accent="amber"
+        />
+        <KpiCard
+          icon={<Layers className="w-5 h-5 text-purple-400" />}
+          label="群组 / 频道"
+          value={`${stats?.total_groups ?? 0} / ${stats?.total_channels ?? 0}`}
+          sub={`贴纸包 ${stats?.sticker_packs ?? 0} 套`}
+          accent="purple"
+        />
+        <KpiCard
+          icon={<HardDrive className="w-5 h-5 text-teal-400" />}
+          label="媒体存储"
+          value={formatBytes(stats?.total_media_bytes ?? 0)}
+          sub={stats?.engine_mode === 'wukongim_cluster' ? 'WuKongIM 集群模式' : '内置 WS 单容器模式'}
+          accent="teal"
+        />
+      </div>
+
+      {/* 7-day trend bar chart + system posture */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <div className="lg:col-span-2 bg-slate-900/80 border border-slate-800 rounded-2xl p-5">
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-sm font-semibold text-white">近 7 日消息活跃趋势</h3>
+            <span className="text-xs text-slate-400">按自然日实时统计</span>
+          </div>
+          <div className="h-48 flex items-end justify-between gap-3 pt-4">
+            {(stats?.daily_trend ?? []).map((d) => {
+              const pct = Math.max(6, Math.round((d.messages / maxMsgs) * 100));
+              return (
+                <div key={d.date} className="flex-1 flex flex-col items-center gap-2">
+                  <span className="text-xs font-mono text-emerald-400">{d.messages}</span>
+                  <div className="w-full max-w-[44px] h-32 bg-slate-800/70 rounded-lg flex items-end overflow-hidden">
+                    <div
+                      className="w-full bg-gradient-to-t from-emerald-600 to-teal-400 rounded-t-lg transition-all duration-500"
+                      style={{ height: `${pct}%` }}
+                    />
+                  </div>
+                  <span className="text-[11px] text-slate-500">{d.date.slice(5)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-white">核心安全与网关状态</h3>
+          </div>
+          <div className="space-y-2.5 text-sm">
+            <Row label="实时通讯内核" value={stats?.engine_mode === 'wukongim_cluster' ? 'WuKongIM v3 集群' : 'Go 内置 WS Hub'} ok />
+            <Row
+              label="注册策略"
+              value={
+                settings?.registration_mode === 'open'
+                  ? '开放注册'
+                  : settings?.registration_mode === 'admin_only'
+                    ? '仅管理员开号'
+                    : '仅邀请码注册'
+              }
+              ok
+            />
+            <Row
+              label="防撤回策略"
+              value={settings?.anti_recall_policy === 'all_users' ? '全员留存可见' : '仅管理员可见'}
+              ok
+            />
+            <Row
+              label="快捷群发权限"
+              value={settings?.broadcast_policy === 'all_users' ? '全员可用' : '仅管理员可用'}
+              ok
+            />
+            <Row label="内置测试账号" value="test01 ⇄ test02 就绪" ok />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function KpiCard({
+  icon,
+  label,
+  value,
+  sub,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  sub: string;
+  accent: string;
+}) {
+  return (
+    <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-col justify-between">
+      <div className="flex items-center justify-between mb-3">
+        <span className="text-xs font-medium text-slate-400">{label}</span>
+        {icon}
+      </div>
+      <div className="text-2xl font-bold text-white tracking-tight">{value}</div>
+      <div className="text-[11px] text-slate-500 mt-1 truncate">{sub}</div>
+    </div>
+  );
+}
+
+function Row({ label, value, ok }: { label: string; value: string; ok?: boolean }) {
+  return (
+    <div className="flex items-center justify-between py-2 border-b border-slate-800/70 last:border-0">
+      <span className="text-slate-400 text-xs">{label}</span>
+      <span className={`text-xs font-medium ${ok ? 'text-emerald-400' : 'text-amber-400'}`}>{value}</span>
+    </div>
+  );
+}

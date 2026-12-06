@@ -1,0 +1,1275 @@
+@use '../../styles/mixins';
+
+.Composer {
+  --base-height: var(--composer-height);
+
+  align-items: flex-end;
+
+  .select-mode-active + .middle-column-footer & {
+    position: absolute;
+    bottom: 0;
+    padding-right: 2rem;
+
+    @media (max-width: 600px) {
+      bottom: env(safe-area-inset-bottom);
+      padding-right: 1rem;
+    }
+  }
+
+  .form-control {
+    --border-width: 0;
+  }
+
+  &.is-ai-rewriting {
+    .composer-wrapper,
+    .effect-icon {
+      pointer-events: none;
+    }
+  }
+
+  .ai-rewrite-light {
+    pointer-events: none;
+
+    position: absolute;
+    inset: 0;
+
+    overflow: hidden;
+
+    border-radius: inherit;
+
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--color-primary) 45%, transparent),
+      0 0 1.25rem 0.25rem color-mix(in srgb, var(--color-primary) 35%, transparent);
+  }
+
+  .ai-rewrite-sheen {
+    --sheen-width: 16.875rem;
+
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(
+        100deg,
+        transparent,
+        color-mix(in srgb, var(--color-primary) 30%, transparent) 81%,
+        transparent
+      ) right / var(--sheen-width) 100% no-repeat;
+    animation: ai-rewrite-sheen 1.9s linear infinite both;
+
+    &:last-child {
+      opacity: 0.6;
+      animation-delay: 0.95s;
+    }
+
+    body.no-message-composer-animations & {
+      display: none;
+    }
+  }
+
+  .ai-rewrite-layer {
+    pointer-events: none;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
+
+  .ai-rewrite-piece {
+    position: absolute;
+    margin: 0;
+    white-space: pre;
+  }
+
+  .ai-rewrite-glow {
+    color: var(--color-primary);
+  }
+
+  .ai-rewrite-hidden-text {
+    -webkit-text-fill-color: transparent;
+  }
+
+  @keyframes ai-rewrite-sheen {
+    from {
+      transform: translateX(-100%);
+    }
+
+    68%,
+    to {
+      transform: translateX(var(--sheen-width));
+    }
+  }
+
+  @keyframes ai-rewrite-comet {
+    to {
+      transform: rotate(1turn);
+    }
+  }
+
+  .effect-icon {
+    cursor: var(--custom-cursor, pointer);
+
+    position: absolute;
+    right: -0.25rem;
+    bottom: -0.25rem;
+
+    display: grid;
+    place-items: center;
+
+    width: 1.5rem;
+    height: 1.5rem;
+    border-radius: 50%;
+
+    font-size: 1rem;
+    line-height: 1;
+    color: var(--color-text);
+
+    @include mixins.glass-fill;
+
+    @include mixins.without-glass {
+      border: 1px solid var(--color-borders);
+    }
+
+    & > .emoji {
+      width: 1rem !important;
+      height: 1rem !important;
+    }
+  }
+
+  @keyframes show-send-as-button {
+    from {
+      transform: scale(0);
+      /* stylelint-disable-next-line plugin/no-low-performance-animation-properties */
+      width: 1rem;
+    }
+
+    to {
+      transform: scale(1);
+      /* stylelint-disable-next-line plugin/no-low-performance-animation-properties */
+      width: var(--base-height);
+    }
+  }
+
+  > .Button {
+    overflow: visible;
+    flex-shrink: 0;
+
+    width: var(--base-height);
+    height: var(--base-height);
+    margin-left: 0.5rem;
+
+    box-shadow: var(--shadow-footer);
+
+    &:not(.danger):not(:hover) {
+      color: var(--color-composer-button);
+    }
+
+    .icon-view-once,
+    .icon-one-filled {
+      position: absolute;
+    }
+
+    .main-button-state-icon {
+      position: absolute;
+      animation: hide-icon 0.4s forwards ease-out;
+    }
+
+    &.recording {
+      position: relative;
+      z-index: 0;
+      transition: box-shadow 0.1s;
+    }
+
+    &.send .icon-new-send,
+    &.sendOneTime .icon-new-send,
+    &.schedule .icon-schedule,
+    &.record:not(.record-video) .main-button-microphone,
+    &.record.record-video .icon-round-video,
+    &.edit .icon-check,
+    &.forward .icon-forward,
+    &.stop .icon-stop-square {
+      animation: grow-icon 0.4s ease-out;
+    }
+
+    &.view-once {
+      .icon-one-filled {
+        animation: hide-icon 0.4s forwards ease-out;
+      }
+      .icon-view-once {
+        animation: grow-icon 0.4s ease-out;
+      }
+      &.active {
+        .icon-view-once {
+          animation: hide-icon 0.4s forwards ease-out;
+        }
+        .icon-one-filled {
+          animation: grow-icon 0.4s ease-out;
+        }
+      }
+    }
+
+    &.not-ready > .icon {
+      animation-duration: 0ms !important;
+    }
+  }
+
+  &:not(.mounted) > .Button,
+  body.no-message-composer-animations & > .Button {
+    .main-button-state-icon {
+      animation-duration: 0ms !important;
+    }
+  }
+
+  .send-as-button {
+    z-index: 1;
+  }
+
+  body:not(.no-message-composer-animations) & .send-as-button.appear-animation {
+    transform-origin: right;
+    animation: 0.25s ease-in-out forwards show-send-as-button;
+  }
+
+  > .ReactionSelector {
+    --color-background-compact-menu: rgba(0, 0, 0, 0.3);
+    --color-interactive-element-hover: rgba(255, 255, 255, 0.1);
+    --color-text: #fff;
+
+    position: absolute;
+    z-index: 1;
+    top: -0.75rem;
+    right: auto;
+    left: 50%;
+    transform: translate(-50%, -100%);
+
+    @include mixins.glass-parts-fade;
+
+    .ReactionSelector__bubble-small,
+    .ReactionSelector__bubble-big {
+      display: none;
+    }
+
+    .ReactionSelector__show-more {
+      transform: scaleY(-1);
+      color: #fff;
+    }
+
+    .ReactionSelector__hint {
+      color: #fff;
+    }
+  }
+
+  .composer-action-buttons-container {
+    // The buttons slide over the glass pill
+    @include mixins.with-glass {
+      --slide-background-color: transparent;
+    }
+
+    position: relative;
+    width: auto;
+  }
+
+  .composer-action-buttons {
+    top: 0;
+    right: 0;
+    left: auto;
+
+    display: flex;
+
+    width: auto;
+    height: auto;
+  }
+}
+
+.mobile-symbol-menu-button {
+  position: relative;
+  width: 2.875rem;
+  height: 2.875rem;
+
+  .icon-smile,
+  .icon-keyboard,
+  .Spinner {
+    position: absolute;
+  }
+
+  .Spinner {
+    --spinner-size: 1.5rem;
+  }
+
+  .icon-smile {
+    animation: grow-icon 0.4s ease-out;
+  }
+
+  .icon-keyboard,
+  .Spinner {
+    animation: hide-icon 0.4s forwards ease-out;
+  }
+
+  &.not-ready > .icon {
+    animation-duration: 0ms !important;
+  }
+
+  &.is-loading {
+    .Spinner {
+      animation: grow-icon 0.4s ease-out;
+    }
+
+    .icon-keyboard,
+    .icon-smile {
+      animation: hide-icon 0.4s forwards ease-out;
+    }
+  }
+
+  &.menu-opened {
+    .icon-keyboard {
+      animation: grow-icon 0.4s ease-out;
+    }
+
+    .icon-smile,
+    .Spinner {
+      animation: hide-icon 0.4s forwards ease-out;
+    }
+  }
+}
+
+.composer-wrapper {
+  position: relative;
+  z-index: 1;
+
+  flex-grow: 1;
+
+  max-width: calc(100% - 3.5rem);
+  border-radius: var(--border-radius-messages);
+  border-bottom-right-radius: 0;
+
+  background: var(--color-background);
+  box-shadow: var(--shadow-footer);
+
+  &.rich-input-expanded {
+    --rich-editor-header-height: 2.5rem;
+    --rich-editor-toolbar-height: var(--composer-main-button-height);
+    --rich-input-header-offset: calc(0.5rem + var(--middle-header-height) + var(--middle-panel-inline-padding));
+    --rich-input-footer-offset: calc(0.5rem + var(--composer-bottom-gap));
+    --rich-input-offset: calc(var(--rich-input-header-offset) + var(--rich-input-footer-offset));
+    --rich-input-height: calc(var(--vh, 1vh) * 100 - var(--rich-input-offset));
+
+    #message-input-text {
+      --rich-editor-inline-start-gap:
+        calc(
+          var(--action-button-size) + var(--composer-row-gap) + var(--composer-pill-padding)
+        );
+      // The end side adds the emoji button and the main button gap to the same button, gap and padding
+      --rich-editor-inline-end-gap:
+        calc(
+          var(--rich-editor-inline-start-gap) + var(--action-button-size) + var(--composer-main-button-gap)
+        );
+
+      .input-scroller {
+        margin-inline-start: calc(-1 * var(--rich-editor-inline-start-gap));
+        margin-inline-end: calc(-1 * var(--rich-editor-inline-end-gap));
+        padding-inline: 0.75rem;
+      }
+
+      .input-scroller:not(.clone) {
+        --rich-editor-bottom-mask-size: 1rem;
+        --rich-editor-scroller-height: calc(var(--rich-input-height) - var(--rich-editor-toolbar-height));
+        --scrollable-hint-size: calc(var(--rich-editor-header-height) + 1rem);
+
+        contain: paint;
+        overflow-x: hidden;
+        overflow-y: auto;
+
+        height: var(--rich-editor-scroller-height) !important;
+
+        /* stylelint-disable-next-line plugin/no-low-performance-animation-properties */
+        transition: height var(--layer-transition), mask-size 200ms ease, mask-position 200ms ease !important;
+
+        // Text scrolled under the header is hidden and fades in below it, so the glass pill shows through.
+        // Each fade slides out of the box through its outset while that edge cannot scroll.
+        &.with-scrollable-hint {
+          mask-image:
+            linear-gradient(
+              to bottom,
+              transparent 0,
+              transparent var(--rich-editor-header-height),
+              #000 var(--scrollable-hint-size),
+              #000 calc(100% - var(--rich-editor-bottom-mask-size)),
+              transparent 100%
+            );
+          mask-position: 0 calc(-1 * var(--scrollable-hint-top-mask-outset));
+          mask-size:
+            100% calc(
+              100% + var(--scrollable-hint-top-mask-outset) + var(--scrollable-hint-bottom-mask-outset)
+            );
+        }
+
+        .input-scroller-content {
+          min-height: 100%;
+          padding-top: var(--rich-editor-header-height);
+        }
+
+        .form-control {
+          min-height: calc(var(--rich-editor-scroller-height) - var(--rich-editor-header-height));
+        }
+
+        .placeholder-text {
+          top: calc(var(--rich-editor-header-height) + var(--composer-input-padding-block));
+        }
+      }
+    }
+
+    .rich-editor-history {
+      z-index: 2;
+    }
+
+    @media (max-width: 600px) {
+      --rich-input-footer-offset: calc(0.5rem + var(--composer-bottom-gap-mobile));
+
+      .message-input-wrapper {
+        --action-button-size: 2rem;
+      }
+    }
+  }
+
+  @media (max-width: 600px) {
+    max-width: calc(100% - 3.375rem);
+  }
+}
+
+.Composer.is-chat-composer {
+  --base-height: var(--composer-main-button-height);
+  // Wider than `--composer-row-gap`, so the filled main button reads as far from the emoji glyph
+  // as glyph-only buttons are from each other
+  --composer-main-button-gap: 0.75rem;
+
+  @include mixins.composer-pill;
+  @include mixins.glass-surface($pseudo: after);
+
+  // `ComposerEmbeddedMessage` / `WebPagePreview` are full-width flex children that
+  // wrap into their own row above the input row
+  flex-wrap: wrap;
+  margin-bottom: 0;
+  background: none;
+
+  // The expanded rich input covers the message list, so denser glass keeps its text readable
+  &:has(> .rich-input-expanded) {
+    @include mixins.glass-surface($pseudo: after, $tint: max(var(--glass-tint), 90%));
+  }
+
+  .select-mode-active + .middle-column-footer & {
+    position: relative;
+    padding-right: var(--composer-pill-padding);
+  }
+
+  .composer-wrapper {
+    max-width: calc(100% - var(--composer-main-button-width) - var(--composer-main-button-gap));
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  .ComposerEmbeddedMessage {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
+  .message-input-wrapper {
+    --action-button-compact-fix: 0rem;
+
+    gap: var(--composer-row-gap);
+
+    // Buttons inside the slide are not direct flex children, so they need the same gap as the emoji button
+    .composer-action-buttons {
+      gap: var(--composer-row-gap);
+    }
+
+    .input-scroller {
+      --_scroller-controls-width: calc(var(--action-button-size) + var(--composer-main-button-width));
+      --_scroller-gaps-width:
+        calc(
+          var(--composer-row-gap) + var(--composer-main-button-gap) + var(--composer-pill-padding) + 0.25rem
+        );
+      --_scroller-right-gap: calc(var(--_scroller-controls-width) + var(--_scroller-gaps-width));
+    }
+
+    > .Menu {
+      display: contents;
+    }
+
+    .bot-menu {
+      --height: var(--composer-main-button-height);
+      --icon-width: var(--composer-icon-size);
+
+      margin-bottom: 0;
+      box-shadow: mixins.$glass-accent-edge;
+    }
+
+    .bot-commands {
+      width: var(--composer-main-button-height);
+      height: var(--composer-main-button-height);
+
+      color: var(--color-primary-foreground) !important;
+
+      background: var(--color-primary) !important;
+      box-shadow: mixins.$glass-accent-edge;
+
+      &.activated {
+        background: var(--color-primary-shade) !important;
+      }
+
+      @media (hover: hover) {
+        &:hover {
+          background: var(--color-primary-shade) !important;
+        }
+      }
+    }
+
+    .composer-action-button,
+    .symbol-menu-button,
+    .AttachMenu--button {
+      .icon {
+        font-size: var(--composer-icon-size);
+      }
+    }
+
+    .composer-action-button.scheduled-button .icon {
+      font-size: 1.75rem;
+    }
+
+    .rich-editor-button {
+      z-index: 2;
+      top: 0;
+      right: calc(-1 * (var(--composer-main-button-gap) + var(--composer-main-button-width) / 2 + 1.25rem));
+    }
+
+    .ai-composer-button {
+      z-index: 2;
+      top: 0;
+    }
+  }
+
+  #message-input-text .form-control {
+    padding-inline: 0;
+  }
+
+  #message-input-text .placeholder-text {
+    left: 0;
+  }
+
+  .composer-wrapper,
+  .message-input-wrapper,
+  #message-input-text {
+    min-width: 0;
+  }
+
+  > .Button.main-button {
+    --paid-stars-padding: 0.625rem;
+
+    @include mixins.composer-action-button-pill;
+
+    z-index: 2;
+    overflow: hidden;
+    margin-left: var(--composer-main-button-gap);
+    box-shadow: mixins.$glass-accent-edge;
+
+    .icon {
+      color: var(--color-primary-foreground);
+    }
+
+    .icon-new-send {
+      font-size: 1.75rem;
+    }
+
+    &.has-paid-stars .icon-new-send {
+      display: none;
+    }
+
+    .ai-rewrite-comet {
+      pointer-events: none;
+
+      position: absolute;
+      inset: 0.0625rem;
+
+      border-radius: 50%;
+
+      background:
+        conic-gradient(
+          transparent 0deg 238deg,
+          color-mix(in srgb, var(--color-primary-foreground) 20%, transparent) 280deg,
+          color-mix(in srgb, var(--color-primary-foreground) 50%, transparent) 320deg,
+          color-mix(in srgb, var(--color-primary-foreground) 85%, transparent) 350deg,
+          var(--color-primary-foreground) 360deg
+        );
+
+      mask: radial-gradient(farthest-side, transparent calc(100% - 0.125rem), #000 calc(100% - 0.125rem));
+
+      animation: ai-rewrite-comet 1.25s linear infinite;
+
+      body.no-message-composer-animations & {
+        animation: none;
+      }
+    }
+
+    // Same approach as `.bot-menu`: explicit width from a measured CSS variable, animated by CSS
+    &.paid {
+      width: calc(var(--paid-stars-width, 0px) + 2 * var(--paid-stars-padding));
+      min-width: var(--composer-main-button-width);
+    }
+
+    .paidStars {
+      display: flex;
+      flex-shrink: 0;
+      gap: 0.125rem;
+      align-items: center;
+
+      font-family: var(--font-family-monospace);
+      font-size: 1rem;
+      font-weight: var(--font-weight-semibold);
+      color: var(--color-primary-foreground);
+
+      .icon {
+        font-size: 1.25rem;
+      }
+    }
+
+    @media (hover: hover) {
+      &:hover {
+        background-color: var(--color-primary-shade);
+      }
+    }
+  }
+}
+
+.Composer.is-story-composer {
+  --base-height: var(--composer-main-button-height);
+
+  @include mixins.composer-pill;
+
+  .composer-wrapper {
+    max-width: calc(100% - var(--composer-main-button-width) - var(--composer-row-gap));
+    background: none;
+    box-shadow: none;
+  }
+
+  .composer-wrapper,
+  .message-input-wrapper,
+  #story-input-text {
+    min-width: 0;
+  }
+
+  .message-input-wrapper {
+    --action-button-compact-fix: 0rem;
+
+    flex-grow: 1;
+    gap: var(--composer-row-gap);
+
+    .input-scroller {
+      --_scroller-controls-width: calc(var(--action-button-size) + var(--composer-main-button-width));
+      --_scroller-gaps-width: calc(2 * var(--composer-row-gap) + var(--composer-pill-padding));
+      --_scroller-right-gap: calc(var(--_scroller-controls-width) + var(--_scroller-gaps-width));
+
+      @include mixins.adapt-padding-to-scrollbar(var(--_scroller-right-gap), var(--composer-row-gap));
+    }
+
+    > .Menu {
+      display: contents;
+    }
+  }
+
+  .story-reaction-button {
+    --custom-emoji-size: 1.5rem;
+
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    overflow: visible;
+
+    .icon-heart {
+      transition: color 0.2s ease-out;
+    }
+
+    .story-reaction-heart {
+      color: var(--color-heart);
+    }
+  }
+
+  .story-reaction-button,
+  .symbol-menu-button,
+  .mobile-symbol-menu-button {
+    transition: opacity 150ms ease-out, transform 150ms ease-out, visibility 150ms;
+
+    body.no-message-composer-animations & {
+      transition: none;
+    }
+  }
+
+  &:not(.is-story-composer-focused) {
+    .symbol-menu-button,
+    .mobile-symbol-menu-button {
+      transform: scale(0.75);
+      visibility: hidden;
+      opacity: 0;
+    }
+  }
+
+  &.is-story-composer-focused .story-reaction-button {
+    transform: scale(0.75);
+    visibility: hidden;
+    opacity: 0;
+  }
+
+  > .Button.main-button {
+    // The input scroller spans the whole pill and `.composer-wrapper` is stacked above the flow,
+    // so the button has to outrank it to stay clickable
+    z-index: 2;
+    margin-left: var(--composer-row-gap);
+    border-radius: var(--composer-control-radius);
+    box-shadow: none;
+
+    .icon-new-send {
+      font-size: 1.625rem;
+    }
+  }
+}
+
+.message-input-wrapper {
+  --action-button-size: var(--base-height, 3rem);
+  --action-button-compact-fix: -0.75rem;
+
+  position: relative;
+  display: flex;
+
+  .rich-editor-button,
+  .ai-composer-button {
+    position: absolute;
+    z-index: 1;
+    top: 0.4375rem;
+    right: 0.625rem;
+
+    color: var(--color-composer-button);
+
+    transition:
+      opacity 150ms ease-out,
+      background-color var(--message-color-transition-duration, 150ms) ease-out;
+  }
+
+  .ai-composer-button {
+    right: auto;
+    left: 0;
+  }
+
+  &.is-voice-recording > :not(.voice-record-bar) {
+    visibility: hidden;
+  }
+
+  .rich-editor-button-hidden,
+  .ai-composer-button-hidden {
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms ease-out;
+  }
+
+  .ai-composer-button-hidden {
+    visibility: hidden;
+  }
+
+  .rich-editor-history {
+    pointer-events: none;
+
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    left: 0.25rem;
+    transform: translateY(-125%);
+
+    display: flex;
+
+    opacity: 0;
+
+    transition: transform 200ms ease-in, opacity 200ms ease-in;
+
+    &.rich-editor-history-open {
+      pointer-events: auto;
+      transform: translateY(0);
+      opacity: 1;
+      transition-timing-function: ease-out;
+    }
+
+    body.no-message-composer-animations & {
+      transition: none;
+    }
+  }
+
+  .input-scroller {
+    --_scroller-right-gap: calc(var(--action-button-size) + var(--action-button-compact-fix) - 0.125rem);
+
+    scrollbar-gutter: stable;
+    margin-right: calc(-1 * var(--_scroller-right-gap));
+    padding-right: var(--_scroller-right-gap);
+  }
+
+  .rich-editor-toolbar-viewport {
+    pointer-events: none;
+    overflow: hidden;
+    height: 0;
+
+    /* stylelint-disable-next-line plugin/no-low-performance-animation-properties */
+    transition: height var(--layer-transition);
+
+    .rich-input-expanded & {
+      pointer-events: auto;
+      height: var(--rich-editor-toolbar-height, var(--composer-main-button-height));
+    }
+
+    body.no-message-composer-animations & {
+      transition: none !important;
+    }
+  }
+
+  .rich-editor-toolbar {
+    transform: translateY(100%);
+
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.5rem;
+    align-items: center;
+    justify-content: space-evenly;
+
+    height: var(--rich-editor-toolbar-height, var(--composer-main-button-height));
+    padding: 0 0.75rem;
+
+    /* stylelint-disable plugin/no-low-performance-animation-properties */
+    transition: transform var(--layer-transition);
+    /* stylelint-enable plugin/no-low-performance-animation-properties */
+
+    .rich-input-expanded & {
+      transform: translateY(0);
+    }
+
+    body.no-message-composer-animations & {
+      transition: none !important;
+    }
+
+    .Button {
+      width: var(--composer-main-button-width);
+      height: var(--composer-main-button-height);
+      border-radius: 50%;
+      font-size: 1.5rem;
+    }
+
+    @media (max-width: 600px) {
+      gap: 0;
+      justify-content: space-around;
+      padding-inline: 0;
+
+      .Button {
+        width: 2rem;
+        height: 2rem;
+        font-size: var(--composer-icon-size);
+      }
+    }
+  }
+
+  .rich-editor-toolbar-menu {
+    flex-shrink: 0;
+  }
+
+  > .Spinner {
+    --spinner-size: 1.5rem;
+
+    align-self: center;
+    margin-right: 0.5rem;
+  }
+
+  .composer-action-button {
+    flex-shrink: 0;
+    align-self: flex-end;
+
+    width: var(--action-button-size);
+    height: var(--action-button-size);
+    margin: 0;
+    padding: 0;
+
+    background: none !important;
+
+    &:not(.activated) {
+      color: var(--color-composer-button);
+    }
+
+    + .composer-action-button {
+      margin-left: var(--action-button-compact-fix);
+    }
+
+    &.bot-menu {
+      --height: 2rem;
+      --icon-width: 1.25rem;
+      --icon-gap: 0.25rem;
+      --padding-sides: calc((var(--height) - var(--icon-width)) / 2);
+
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-start;
+
+      width: var(--height);
+      max-width: clamp(0px, 12rem, 25vw);
+      height: var(--height);
+      padding: 0 var(--padding-sides);
+      border-radius: calc(var(--height) / 2);
+
+      color: var(--color-primary-foreground) !important;
+      text-transform: none;
+
+      background: var(--color-primary) !important;
+      /* stylelint-disable-next-line plugin/no-low-performance-animation-properties */
+      transition: width 0.25s ease-out, background-color var(--message-color-transition-duration, 0.15s);
+
+      &.open {
+        width: calc(var(--icon-width) + var(--icon-gap) + var(--bot-menu-text-width) + var(--padding-sides) * 2);
+      }
+
+      @media (hover: hover) {
+        &:hover {
+          background-color: var(--color-primary-shade) !important;
+        }
+      }
+    }
+
+    .bot-menu-icon {
+      margin-right: var(--icon-gap);
+      font-size: var(--icon-width);
+    }
+
+    .bot-menu-text {
+      --emoji-size: 1rem;
+
+      overflow: hidden;
+
+      font-size: 0.875rem;
+      font-weight: var(--font-weight-medium);
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    &.bot-commands {
+      color: var(--color-primary) !important;
+    }
+  }
+}
+
+.symbol-menu-trigger {
+  position: absolute;
+  bottom: 0;
+  left: -1rem;
+}
+
+.symbol-menu-slot {
+  --slide-transition: var(--app-slide-transition);
+
+  position: relative;
+  z-index: var(--z-symbol-menu-mobile);
+
+  flex-shrink: 0;
+
+  width: calc(100% + 2 * var(--footer-side-inset));
+  margin-inline: calc(-1 * var(--footer-side-inset));
+
+  transition: opacity var(--layer-transition);
+
+  &.keyboard-open {
+    opacity: 0;
+  }
+
+  body.no-message-composer-animations & {
+    transition: none;
+  }
+}
+
+.input-scroller {
+  overflow: hidden;
+  min-height: var(--base-height, 3rem);
+  max-height: 10rem;
+
+  /* stylelint-disable-next-line plugin/no-low-performance-animation-properties */
+  transition: height 100ms ease;
+
+  &.with-scrollable-hint {
+    /* stylelint-disable plugin/no-low-performance-animation-properties */
+    transition:
+      height 100ms ease,
+      scrollbar-color 0.3s ease,
+      mask-size 200ms ease,
+      mask-position 200ms ease;
+    /* stylelint-enable plugin/no-low-performance-animation-properties */
+  }
+
+  &.overflown {
+    overflow-y: auto;
+  }
+
+  &.rich-only-preview {
+    cursor: pointer;
+    overflow: hidden !important;
+
+    .ProseMirror {
+      pointer-events: none !important;
+    }
+  }
+
+  & > .input-scroller-content {
+    position: relative;
+    // The custom emoji canvas inside, while resized after the text, must not add to the scrolled height
+    overflow: clip;
+    // The one-line placeholder stays whole while the editor has no line yet, as in `MessageInputAsync`
+    min-height: var(--base-height, 3rem);
+  }
+
+  body.no-message-composer-animations & {
+    transition: none !important;
+  }
+
+  @media (max-width: 600px) {
+    max-height: 10rem;
+  }
+}
+
+#message-input-text,
+#story-input-text,
+#caption-input-text,
+#gift-purchase-input-text,
+#story-caption-input-text {
+  --composer-input-line-height: 1.375;
+  --composer-input-padding-block:
+    calc(
+      (var(--base-height, 3rem) - var(--composer-text-size, 1rem) * var(--composer-input-line-height)) / 2
+    );
+
+  position: relative;
+  flex-grow: 1;
+
+  .form-control {
+    unicode-bidi: plaintext;
+    overflow: hidden;
+
+    height: auto;
+    padding: var(--composer-input-padding-block) 0.875rem;
+    border: none !important;
+    border-radius: 0 !important;
+
+    font-family: var(--font-family);
+    font-size: var(--composer-text-size, 1rem);
+    line-height: var(--composer-input-line-height);
+    text-align: initial;
+    white-space: pre-wrap;
+
+    background: transparent !important;
+    box-shadow: none !important;
+
+    &.touched {
+      & ~ .placeholder-text {
+        transform: translateX(1rem);
+        opacity: 0;
+      }
+    }
+
+    &.focus-disabled {
+      pointer-events: none;
+    }
+  }
+
+  .placeholder-star-icon {
+    margin-inline-start: 0.25rem;
+    margin-inline-end: 0.0625rem;
+    line-height: 1;
+  }
+  .placeholder-text {
+    pointer-events: none;
+
+    position: absolute;
+    top: var(--composer-input-padding-block);
+    bottom: auto;
+
+    unicode-bidi: plaintext;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+
+    max-width: 100%;
+
+    font-size: var(--composer-text-size, 1rem);
+    line-height: var(--composer-input-line-height);
+    color: var(--color-placeholders);
+    text-align: initial;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    transition: opacity 200ms ease-out, transform 200ms ease-out;
+
+    &.with-icon {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .placeholder-icon {
+      margin-inline-end: 0.25rem;
+    }
+
+    @media (min-width: 600px) {
+      left: 0.5rem;
+    }
+  }
+
+  // Zero-size anchor at the caret, the absolute child keeps the editor layout intact and gets clipped by it
+  .inline-bot-help {
+    pointer-events: none;
+    position: relative;
+
+    &-text {
+      position: absolute;
+      color: var(--color-placeholders);
+      white-space: pre;
+    }
+  }
+
+  &[dir="rtl"] {
+    .placeholder-text {
+      right: 0;
+    }
+
+    .touched ~ .placeholder-text {
+      transform: translateX(-1rem);
+    }
+  }
+
+  .clone {
+    pointer-events: none;
+
+    position: absolute;
+    z-index: -10;
+    top: 0;
+    right: 0;
+    left: 0;
+
+    unicode-bidi: plaintext;
+
+    text-align: initial;
+
+    opacity: 0;
+  }
+
+  .input-scroller.clone .form-control {
+    position: static;
+  }
+}
+
+#message-input-text {
+  --composer-input-line-height: 1.3125;
+
+  > .input-scroller {
+    box-sizing: content-box;
+    margin-top: calc(-1 * var(--composer-pill-padding));
+    margin-bottom: calc(-1 * var(--composer-pill-padding));
+    padding-top: var(--composer-pill-padding);
+    padding-bottom: var(--composer-pill-padding);
+
+    &:not(.clone) {
+      /* stylelint-disable plugin/no-low-performance-animation-properties */
+      transition:
+        height var(--composer-input-grow-duration) ease,
+        margin-top var(--composer-embedded-message-duration) ease-out,
+        padding-top var(--composer-embedded-message-duration) ease-out;
+      /* stylelint-enable plugin/no-low-performance-animation-properties */
+    }
+
+    &.clone {
+      padding-top: 0;
+      padding-bottom: 0;
+    }
+  }
+
+  .form-control {
+    height: auto;
+    margin-bottom: 0;
+    padding-inline: 0;
+  }
+
+  .Composer.with-embedded & > .input-scroller:not(.clone) {
+    margin-top: calc(-1 * var(--composer-embedded-message-gap));
+    padding-top: var(--composer-embedded-message-gap);
+  }
+
+  &:not(:only-child) {
+    .form-control {
+      padding-right: 0;
+      padding-left: 0;
+
+      @media (min-width: 600px) {
+        padding-left: 0.5rem;
+      }
+    }
+  }
+
+  .input-scroller {
+    // `MessageInput` clamps the normal height; an unrestricted maximum preserves the collapse transition
+    max-height: none;
+  }
+}
+
+#story-input-text,
+#caption-input-text,
+#story-caption-input-text {
+  .input-scroller {
+    min-height: var(--base-height, 3rem);
+    max-height: 10rem;
+
+    &:has(.form-control:focus) {
+      border-color: var(--color-primary);
+    }
+  }
+
+  .placeholder-text {
+    left: 0.875rem;
+  }
+
+  .unlock-button {
+    width: auto;
+    height: auto;
+    margin-left: 0.4375rem;
+    padding-top: 0.125rem;
+    padding-right: 0.4375rem;
+    padding-bottom: 0.125rem;
+    padding-left: 0.4375rem;
+
+    color: var(--color-text);
+    text-transform: lowercase;
+    &:hover,
+    &.active {
+      background: var(--color-chat-hover);
+    }
+  }
+}
+
+#story-input-text,
+#story-caption-input-text {
+  .form-control {
+    padding-inline: var(--composer-row-gap);
+  }
+
+  .placeholder-text {
+    left: var(--composer-row-gap);
+  }
+}
+
+#caption-input-text {
+  --margin-for-scrollbar: 2rem;
+
+  .input-scroller {
+    margin-right: calc((var(--margin-for-scrollbar) + 1rem) * -1);
+  }
+
+  .input-scroller-content {
+    margin-right: calc(var(--margin-for-scrollbar) + 0.5rem);
+  }
+}
+
+#story-input-text .placeholder-text {
+  &.is-need-premium {
+    pointer-events: auto;
+  }
+}

@@ -1,0 +1,38 @@
+.DropArea {
+  // Targets start a gap below the middle header and its panes island
+  --drop-area-header-bottom:
+ calc(
+    var(--middle-header-player-height, 0px) + var(--middle-panel-inline-padding) + var(--middle-header-height)
+  );
+  --drop-area-targets-top:
+ calc(
+    var(--drop-area-header-bottom) + var(--middle-header-panes-height) + var(--middle-header-gap) * 2
+  );
+
+  pointer-events: none;
+
+  position: absolute;
+  z-index: var(--z-drop-area);
+  top: 0;
+  right: 0;
+  left: 0;
+
+  display: flex;
+  flex-direction: column;
+
+  height: 100vh;
+  padding: calc(var(--call-header-height, 0rem) + var(--drop-area-targets-top)) 1.25rem 1.25rem;
+
+  #Main.right-column-open & {
+    max-width: calc(100% - var(--right-column-width));
+  }
+
+  // The targets fade instead of the area, which would leave their glass nothing to blur while translucent
+  &.opacity-transition.not-open {
+    opacity: 1;
+  }
+
+  &.not-open .DropTarget {
+    opacity: 0;
+  }
+}

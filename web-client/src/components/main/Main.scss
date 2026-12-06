@@ -1,0 +1,390 @@
+@use "../../styles/mixins";
+
+// A transition slide being shown or coming in
+$shown-slide: ":is(.Transition_slide-active, .Transition_slide-to)";
+
+#Main {
+  isolation: isolate;
+  position: relative;
+
+  overflow: hidden;
+
+  height: 100%;
+
+  text-align: left;
+
+  &.folders-sidebar-visible {
+    grid-template-columns: auto auto 1fr;
+  }
+
+  @media (min-width: 1276px) {
+    position: relative;
+  }
+
+  @media (max-width: 600px) {
+    // iOS reveal-scrolls the document when the keyboard opens; a `--vh`-based height races that scroll and
+    // leaves a bare strip below the wallpaper. Pin `#Main` to the layout viewport so it always covers the
+    // visible area regardless of timing. (Ported from scroll-fixes-after-composer-redesign.)
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+  }
+
+  @media (min-width: 926px) {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    grid-template-rows: 100%;
+  }
+}
+
+.tauri-drag-region {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  left: 0;
+
+  height: 1rem;
+}
+
+.has-call-header {
+  --call-header-height: 2rem;
+
+  #FoldersSidebar {
+    height: calc(100% - var(--call-header-height) - 2rem);
+    margin-top: calc(var(--call-header-height) + 1rem);
+  }
+
+  #LeftColumn {
+    height: calc(100% - var(--call-header-height) - 2rem);
+    margin-top: calc(var(--call-header-height) + 1rem);
+  }
+
+  #MiddleColumn {
+    height: calc(100% - var(--call-header-height));
+    margin-top: var(--call-header-height);
+  }
+
+  #RightColumn-wrapper {
+    height: calc(100% - var(--call-header-height));
+    margin-top: var(--call-header-height);
+  }
+}
+
+#FoldersSidebar {
+  grid-area: 1 / 1;
+  align-self: stretch;
+}
+
+#LeftColumn {
+  --left-column-min-width: 16rem;
+  --left-column-max-width: 26.5rem;
+  // Screens are transparent on glass, so it takes the surface color of the shown screen
+  --left-column-surface-color: var(--color-background);
+  // Tint of the column glass, also for the bands and sheets on it that must turn opaque with it
+  --left-column-glass-tint: var(--glass-tint);
+  // Cards lie on the glass as a lighter layer of it, with its lit edges. Their fill equals the chat list glass on
+  // every screen, so the skeleton snapshot records it for the chat list that page loads open.
+  --color-island: color-mix(in srgb, var(--color-background) var(--left-column-glass-tint), transparent);
+  --shadow-island: var(--shadow-glass-edge), 0 1px 4px 0 #0000000D;
+
+  position: relative;
+
+  overflow: hidden;
+  grid-area: 1 / 1;
+
+  width: 33vw;
+  min-width: var(--left-column-min-width);
+  max-width: var(--left-column-max-width);
+  height: auto;
+  margin: 1rem;
+  margin-inline-end: 0;
+  border-radius: var(--border-radius-island);
+
+  @include mixins.glass-surface(var(--left-column-surface-color), $tint: var(--left-column-glass-tint));
+
+  corner-shape: squircle;
+
+  &::before {
+    @include mixins.with-glass {
+      transition: background-color 0.25s ease-in-out;
+    }
+  }
+
+  // Settings and search lay their cards on the secondary surface, which follows the slides being shown, not the ones
+  // leaving or kept under another screen
+  &:has(
+    > #{$shown-slide} > #Settings,
+    > #LeftColumn-main#{$shown-slide} > .Transition > #{$shown-slide} > .LeftSearch
+  ) {
+    @include mixins.with-glass {
+      --left-column-surface-color: var(--color-background-secondary);
+    }
+  }
+
+  // Screens are transparent on glass, so sliding screens, including the nested ones, cover each other with the surface
+  // they lie on once the column turns opaque. Settings keep theirs while they leave. Over glass the slides stay clear.
+  &,
+  #NewChat {
+    @include mixins.with-glass {
+      --slide-background-color: #{mixins.opaque-fill(var(--left-column-surface-color), var(--left-column-glass-tint))};
+    }
+  }
+
+  > .Transition_slide:has(> #Settings),
+  #Settings {
+    @include mixins.with-glass {
+      --slide-background-color: #{mixins.opaque-fill(var(--color-background-secondary), var(--left-column-glass-tint))};
+    }
+  }
+
+  // The screen an iOS slide covers fades out on glass instead of dimming over black
+  &,
+  #Settings,
+  #NewChat {
+    @media (min-width: 601px) {
+      &.Transition-slideLayers,
+      &.Transition-slideLayersBackwards {
+        @include mixins.with-glass {
+          background: none !important;
+
+          > .Transition_slide {
+            --layer-blackout-opacity: 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Without glass, screens paint their own surfaces and dim over the black of iOS slides, which the column fill would
+  // hide
+  @include mixins.without-glass {
+    --slide-background-color: transparent;
+
+    &.Transition-slideLayers::before,
+    &.Transition-slideLayersBackwards::before {
+      content: none;
+    }
+  }
+
+  @media (min-width: 926px) {
+    --left-column-max-width: 40vw;
+
+    // Keeps the fixed backdrops of non-portaled menus stacked above `#MiddleColumn`
+    isolation: auto;
+
+    .folders-sidebar-visible & {
+      --left-column-max-width: calc(40vw - var(--folders-sidebar-width));
+
+      grid-column: 2;
+      margin-left: 0.5rem;
+    }
+  }
+
+  @media (min-width: 1276px) {
+    --left-column-max-width: 33vw;
+
+    width: 25vw;
+
+    .folders-sidebar-visible & {
+      --left-column-max-width: calc(33vw - var(--folders-sidebar-width));
+    }
+  }
+
+  @media (max-width: 925px) {
+    position: fixed;
+    top: 1rem;
+    left: 1rem;
+    // Hidden past the reach of its shadow, which would edge the chat otherwise
+    transform: translate3d(calc(-100% - 1rem - #{mixins.$glass-shadow-reach}), 0, 0);
+
+    width: 26.5rem !important;
+    height: calc(var(--vh, 1vh) * 100 - 2rem);
+    margin: 0;
+
+    &::after {
+      pointer-events: none;
+      content: '';
+
+      position: absolute;
+      z-index: 1;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
+
+      display: block;
+
+      opacity: 0;
+      background: black;
+
+      transition: opacity var(--layer-transition);
+
+      body.no-page-transitions & {
+        transition: none;
+      }
+
+      // @optimization
+      body.is-android & {
+        display: none;
+      }
+
+      body.is-android #Main.left-column-animating &,
+      body.is-android #Main:not(.left-column-open) & {
+        display: block;
+      }
+
+      body:not(.is-android) #Main:not(.left-column-open) &,
+      body.android-left-blackout-open & {
+        opacity: var(--layer-blackout-opacity);
+      }
+    }
+
+    #Main.left-column-animating & {
+      transition: transform var(--layer-transition);
+    }
+
+    body.no-page-transitions & {
+      transition: none;
+    }
+
+    #Main.left-column-open & {
+      transform: translate3d(0, 0, 0);
+    }
+
+    #Main.history-animation-disabled & {
+      transition: none;
+
+      &:after {
+        transition: none;
+      }
+    }
+  }
+
+  @media (max-width: 600px) {
+    --left-column-max-width: calc(100vw - env(safe-area-inset-left));
+    // The full-screen column stays opaque
+    --left-column-glass-tint: 100%;
+
+    top: 0;
+    bottom: 0;
+    left: env(safe-area-inset-left) !important;
+    transform: translate3d(-100%, 0, 0);
+
+    width: calc(100vw - env(safe-area-inset-left)) !important;
+    max-width: none;
+    height: auto;
+    border-radius: 0;
+
+    box-shadow: none;
+
+    // An opaque surface needs no blur, and it has no edge for the rim
+    &::before {
+      backdrop-filter: none;
+      box-shadow: none;
+    }
+
+    // Fix: when opening the SymbolMenu, the chat list flashes in the background
+    body.is-symbol-menu-open &::before {
+      z-index: 1;
+    }
+  }
+}
+
+#RightColumn {
+
+  #Main.history-animation-disabled & {
+    transition: none;
+
+    .overlay-backdrop {
+      transition: none;
+    }
+  }
+
+  @media (max-width: 600px) {
+    height: auto;
+  }
+}
+
+#Main.history-animation-disabled .overlay-backdrop {
+  transition: none;
+}
+
+#MiddleColumn {
+  grid-area: 1 / 2;
+
+  .folders-sidebar-visible & {
+    grid-column: 3;
+  }
+
+  #Main.history-animation-disabled & {
+    transition: none;
+
+    &:after {
+      transition: none;
+    }
+  }
+
+  @media (max-width: 925px) {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    transform: translate3d(0, 0, 0);
+
+    max-width: none;
+
+    #Main.left-column-animating & {
+      transition: transform var(--layer-transition);
+    }
+
+    #Main.left-column-open & {
+      transform: translate3d(calc(var(--folders-sidebar-width) + 28.5rem), 0, 0);
+    }
+
+    body.no-right-column-animations #Main.right-column-open &,
+    body.no-right-column-animations #Main.right-column-shown & {
+      transition: none;
+    }
+  }
+
+  @media (max-width: 600px) {
+    border-left: none;
+
+    #Main.left-column-open & {
+      transform: translate3d(100vw, 0, 0);
+    }
+
+    #Main.right-column-open & {
+      transform: translate3d(-20vw, 0, 0);
+    }
+  }
+}
+
+@media (max-width: 925px) {
+  .folders-sidebar-visible {
+    #FoldersSidebar {
+      position: fixed;
+      transform: translate3d(calc(-100% - 2rem), 0, 0);
+      height: calc(var(--vh, 1vh) * 100 - 2rem);
+      transition: transform var(--layer-transition);
+    }
+
+    #LeftColumn {
+      left: 1rem !important;
+    }
+
+    &.left-column-open {
+      #FoldersSidebar {
+        transform: translate3d(0, 0, 0);
+      }
+
+      #LeftColumn {
+        left: calc(var(--folders-sidebar-width) + 1.5rem) !important;
+      }
+    }
+  }
+}

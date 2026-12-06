@@ -1,0 +1,396 @@
+@use '../../../styles/mixins';
+
+$header-title-scale: 0.75;
+$content-padding-bottom: 1rem;
+$withdraw-fade-duration: 0.15s;
+$withdraw-fade-in-delay: 0.3s;
+
+// The header and tab strips paint the panel color, so the panel stays opaque
+.dialog {
+  --modal-content-block-padding: 0;
+  --modal-glass-tint: 100%;
+}
+
+.header {
+  isolation: isolate;
+  position: relative;
+  background-color: transparent;
+
+  &::before {
+    pointer-events: none;
+    content: "";
+
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+
+    opacity: var(--header-strip-opacity, 0);
+    background-image:
+      linear-gradient(
+        to bottom,
+        var(--modal-background-color) calc(100% - 1rem),
+        transparent 100%
+      );
+  }
+}
+
+.heroTitle {
+  transform: scale(calc(1 - #{1 - $header-title-scale} * var(--hero-title-progress, 0)));
+}
+
+.heroTitleHidden,
+.withdrawHidden {
+  opacity: 0;
+}
+
+// Set at the size of the `ParticlesHeader` title and scaled down: the system font draws a smaller size with other
+// glyph metrics, which would jump when one title replaces the other
+.headerTitle {
+  transform: scale($header-title-scale);
+
+  display: inline-block;
+
+  font-size: 1.5rem;
+  font-weight: var(--font-weight-medium);
+
+  opacity: 0;
+}
+
+.headerCollapsed .headerTitle {
+  opacity: 1;
+}
+
+.headerBalance {
+  margin-block: -0.1875rem;
+}
+
+// Without `overflow-anchor: none`, the browser scrolls back to the old offset when a switched tab's list grows
+.main {
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+
+  isolation: isolate;
+
+  overflow-y: auto;
+
+  max-height: var(--modal-max-height);
+  margin-top: calc(-1 * var(--modal-header-height));
+}
+
+.fixedHeight {
+  --_height: min(calc(40rem + var(--modal-header-height)), var(--modal-max-height));
+
+  height: var(--_height);
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+
+  @include mixins.scrollable-padding(var(--modal-header-height), $bottom: $content-padding-bottom);
+}
+
+.intro {
+  display: flex;
+  flex-direction: column;
+}
+
+.particlesHeader {
+  position: relative;
+  margin-top: -1rem;
+}
+
+.giftButton {
+  margin-top: 0.5rem;
+}
+
+// Fills the scroller below the header, so the tabs stay stuck when a shorter or still loading list is shown
+.history {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-height: calc(var(--_height) - var(--modal-header-height) - $content-padding-bottom);
+}
+
+.historyIsland {
+  flex: 1;
+}
+
+.tabs {
+  --fade-mask-color: var(--color-background-secondary);
+  --fade-mask-height: calc(50% + 1rem);
+
+  position: sticky;
+  z-index: 2;
+  top: var(--modal-header-height);
+
+  &::before {
+    pointer-events: none;
+    content: "";
+
+    position: absolute;
+    z-index: 9;
+    inset-inline: 0;
+    top: -1rem;
+
+    height: calc(50% + 1rem);
+
+    background-color: var(--color-background-secondary);
+  }
+}
+
+.tabList {
+  box-shadow: var(--shadow-chat-list-panel);
+}
+
+:global(html.theme-dark) .tabList {
+  border: 1px solid var(--color-borders);
+  box-shadow: none;
+}
+
+.transition {
+  overflow: hidden;
+}
+
+.tonBalance {
+  unicode-bidi: plaintext;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  font-size: 1.75rem;
+  font-weight: var(--font-weight-medium);
+}
+
+.tonIconBalance {
+  margin-right: 0.25rem;
+}
+
+.tonInUsd {
+  font-size: 1rem;
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+
+.tonBalanceIsland {
+  padding: 1rem;
+}
+
+.withdrawReveal {
+  display: grid;
+  grid-template-rows: 0fr;
+
+  visibility: hidden;
+  opacity: 0;
+
+  transition:
+    opacity $withdraw-fade-duration ease,
+    visibility $withdraw-fade-duration,
+    grid-template-rows var(--slide-transition) $withdraw-fade-duration;
+}
+
+.withdrawRevealOpen {
+  grid-template-rows: 1fr;
+  visibility: visible;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--slide-transition),
+    opacity $withdraw-fade-duration ease $withdraw-fade-in-delay,
+    visibility $withdraw-fade-duration;
+}
+
+.withdrawClip {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.withdrawButton {
+  margin-top: 1rem;
+}
+
+.withdrawLabel {
+  transition: opacity 0.15s ease;
+}
+
+.withdrawSpinner {
+  --spinner-size: 1.5rem;
+
+  position: absolute;
+  inset: 0;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  transition: opacity 0.15s ease;
+}
+
+.tonIconLogo {
+  padding-top: 1.5rem;
+  padding-bottom: 1rem;
+  font-size: 5rem;
+  color: var(--color-primary);
+}
+
+.description {
+  margin-bottom: 1rem;
+  margin-inline: 0.5rem;
+
+  line-height: 1.375;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.botItem {
+  margin-bottom: 0.75rem;
+}
+
+.addStarsButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.0625rem;
+  padding: 0;
+  border-radius: 50%;
+
+  opacity: 1;
+
+  transition: opacity 0.15s;
+
+  &:hover,
+  &:active {
+    opacity: 0.75;
+  }
+}
+
+.addStarsIcon {
+  font-size: 0.75rem !important;
+}
+
+.balanceBlock {
+  display: flex;
+  align-items: center;
+}
+
+.balanceInfo {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1;
+}
+
+.smallerText {
+  font-size: 0.875rem;
+}
+
+.balanceBottom {
+  display: flex;
+  gap: 0.25rem;
+  align-items: center;
+
+  font-weight: var(--font-weight-medium);
+  line-height: 1.5;
+}
+
+.modalBalance {
+  position: absolute;
+  z-index: 3;
+  top: 0.75rem;
+  right: 1.25rem;
+}
+
+.paymentContent {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.paymentImages {
+  position: relative;
+
+  display: grid;
+  grid-auto-columns: 3.5rem;
+  grid-auto-flow: column;
+  place-items: center;
+
+  margin-bottom: 1rem;
+}
+
+.paymentPhoto {
+  z-index: 1;
+  outline: 0.25rem solid var(--color-background);
+}
+
+.avatarStar {
+  position: absolute;
+  z-index: 1;
+  right: -1rem;
+  bottom: 0;
+
+  font-size: 2rem;
+
+  @include mixins.filter-outline(1px, var(--color-background));
+}
+
+.paymentImageBackground {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+
+  height: 7rem;
+}
+
+.paymentButton {
+  display: flex;
+  align-items: center;
+  margin-top: 1rem;
+}
+
+.transactions {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.transactionItem {
+  animation: transaction-item-in 0.2s ease-out;
+}
+
+:global(body.no-page-transitions) .transactionItem {
+  animation: none;
+}
+
+@keyframes transaction-item-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.disclaimer {
+  margin-top: 0.5rem;
+  color: var(--color-text-secondary);
+}
+
+.amountBadge {
+  background-image: var(--stars-gradient);
+}
+
+.loadMore {
+  gap: 0.75rem;
+  justify-content: flex-start;
+}
+
+.loadMoreIcon {
+  display: grid;
+  place-items: center;
+
+  width: 2.75rem;
+  height: 2.75rem;
+
+  font-size: 1.5rem;
+}

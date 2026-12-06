@@ -1,0 +1,57 @@
+@use "../../../styles/mixins";
+
+.root {
+  min-width: 3rem;
+  max-width: fit-content;
+}
+
+.itemsWrapper {
+  display: flex;
+  flex-direction: column;
+
+  width: 100%;
+  height: 100%;
+  padding: 0.1875rem 0;
+  border-radius: var(--border-radius-default);
+
+  @include mixins.glass-menu(blur(25px));
+}
+
+.item {
+  cursor: var(--custom-cursor, pointer);
+
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+
+  margin-block: 0.0625rem;
+  margin-inline: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 0.5rem;
+
+  font-size: 0.9375rem;
+  white-space: nowrap;
+
+  transition: background-color 0.15s ease;
+
+  &:hover {
+    background: var(--color-interactive-element-hover);
+
+    @include mixins.without-glass {
+      background: var(--color-background-compact-menu-hover);
+    }
+  }
+
+  &.selected {
+    background-color: var(--color-item-active);
+  }
+}
+
+.neutralEmoji {
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.title {
+  color: var(--color-text);
+}

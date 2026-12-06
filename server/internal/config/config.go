@@ -3,23 +3,29 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 type Config struct {
-	Port              string
-	ClusterID         string
-	DatabaseURL       string
-	WuKongAPIURL      string
-	PublicWSURL       string
-	PublicAPIURL      string
-	SignedRoutesFile  string
-	TrustedProxyCIDRs string
-	RateLimitEnabled  bool
-	JWTSecret         string
-	AdminUsername     string
-	AdminPassword     string
-	MediaDir          string
-	MaxUploadMB       int64
+	Port                string
+	ClusterID           string
+	DatabaseURL         string
+	DataFile            string
+	WuKongAPIURL        string
+	PublicWSURL         string
+	PublicAPIURL        string
+	SignedRoutesFile    string
+	TrustedProxyCIDRs   string
+	RateLimitEnabled    bool
+	JWTSecret           string
+	AdminUsername       string
+	AdminPassword       string
+	SeedTestAccounts    bool
+	TestAccountPassword string
+	MediaDir            string
+	MaxUploadMB         int64
+	ICEServersJSON      string
+	AdminDistDir        string
 }
 
 func Load() Config {
@@ -29,21 +35,36 @@ func Load() Config {
 	}
 	rlRaw := getEnv("RATE_LIMIT_ENABLED", "true")
 	rlEnabled := rlRaw != "false" && rlRaw != "0"
+
+	seedRaw := strings.ToLower(getEnv("SEED_TEST_ACCOUNTS", "true"))
+	seedTests := seedRaw != "false" && seedRaw != "0"
+
+	// When WUKONG_API_URL is unset or set to "builtin", run purely on the built-in Go WebSocket Hub.
+	wkURL := strings.TrimSpace(os.Getenv("WUKONG_API_URL"))
+	if strings.EqualFold(wkURL, "builtin") || strings.EqualFold(wkURL, "none") {
+		wkURL = ""
+	}
+
 	return Config{
-		Port:              getEnv("PORT", "8080"),
-		ClusterID:         getEnv("CLUSTER_ID", "fdb-cluster-main"),
-		DatabaseURL:       getEnv("DATABASE_URL", ""),
-		WuKongAPIURL:      getEnv("WUKONG_API_URL", "http://127.0.0.1:5001"),
-		PublicWSURL:       getEnv("PUBLIC_WS_URL", "ws://127.0.0.1:5200"),
-		PublicAPIURL:      getEnv("PUBLIC_API_URL", "http://127.0.0.1:8080"),
-		SignedRoutesFile:  getEnv("SIGNED_ROUTES_FILE", ""),
-		TrustedProxyCIDRs: getEnv("TRUSTED_PROXY_CIDRS", ""),
-		RateLimitEnabled:  rlEnabled,
-		JWTSecret:         getEnv("JWT_SECRET", "fadianbao-dev-secret-change-in-production"),
-		AdminUsername:     getEnv("ADMIN_USERNAME", "admin"),
-		AdminPassword:     getEnv("ADMIN_PASSWORD", "Admin123456!"),
-		MediaDir:          getEnv("MEDIA_DIR", "./media"),
-		MaxUploadMB:       maxMB,
+		Port:                getEnv("PORT", "8080"),
+		ClusterID:           getEnv("CLUSTER_ID", "fdb-cluster-main"),
+		DatabaseURL:         strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		DataFile:            strings.TrimSpace(os.Getenv("DATA_FILE")),
+		WuKongAPIURL:        wkURL,
+		PublicWSURL:         strings.TrimSpace(os.Getenv("PUBLIC_WS_URL")),
+		PublicAPIURL:        strings.TrimSpace(os.Getenv("PUBLIC_API_URL")),
+		SignedRoutesFile:    strings.TrimSpace(os.Getenv("SIGNED_ROUTES_FILE")),
+		TrustedProxyCIDRs:   strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS")),
+		RateLimitEnabled:    rlEnabled,
+		JWTSecret:           getEnv("JWT_SECRET", "fadianbao-dev-secret-change-in-production"),
+		AdminUsername:       getEnv("ADMIN_USERNAME", "admin"),
+		AdminPassword:       getEnv("ADMIN_PASSWORD", "Admin123456!"),
+		SeedTestAccounts:    seedTests,
+		TestAccountPassword: getEnv("TEST_ACCOUNT_PASSWORD", "Test123456!"),
+		MediaDir:            getEnv("MEDIA_DIR", "./media"),
+		MaxUploadMB:         maxMB,
+		ICEServersJSON:      getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.l.google.com:19302","stun:stun1.l.google.com:19302"]}]`),
+		AdminDistDir:        strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
 	}
 }
 

@@ -31,34 +31,46 @@ type MemoryStore struct {
 	polls          map[string]*models.Poll
 	pollVotes      map[string]map[string][]int
 	scheduled      map[string]*models.ScheduledMessage
-	channelPrefs   map[string]models.ChannelPref
-	stickerPacks   map[string]*models.StickerPack
+	channelPrefs    map[string]models.ChannelPref
+	stickerPacks    map[string]*models.StickerPack
+	sessions        map[string]*models.UserSession
+	forumTopics     map[string]*models.ForumTopic
+	multiPins       map[string][]models.PinnedMessage // "type:channelID" -> pins
+	channelComments map[string][]models.ChannelComment // postMsgID -> comments
+	auditLogs       []models.AdminAuditLog
+	snapshotPath    string
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		nextID:         1,
-		users:          make(map[string]*models.User),
-		invites:        make(map[string]*models.InviteCode),
-		settings:       DefaultSettings(),
-		friends:        make(map[string]map[string]string),
-		groups:         make(map[string]*models.Group),
-		messages:       make(map[string]*models.AuditMessage),
-		folders:        make(map[string]*models.Folder),
-		quickReplies:   make(map[string]*models.QuickReply),
-		broadcastTasks: make(map[string]*models.BroadcastTask),
-		mediaFiles:     make(map[string]*models.MediaFile),
-		pinned:         make(map[string]*models.PinnedMessage),
-		reactions:      make(map[string]map[string][]string),
-		polls:          make(map[string]*models.Poll),
-		pollVotes:      make(map[string]map[string][]int),
-		scheduled:      make(map[string]*models.ScheduledMessage),
-		channelPrefs:   make(map[string]models.ChannelPref),
-		stickerPacks:   make(map[string]*models.StickerPack),
+		nextID:          1,
+		users:           make(map[string]*models.User),
+		invites:         make(map[string]*models.InviteCode),
+		settings:        DefaultSettings(),
+		friends:         make(map[string]map[string]string),
+		groups:          make(map[string]*models.Group),
+		messages:        make(map[string]*models.AuditMessage),
+		folders:         make(map[string]*models.Folder),
+		quickReplies:    make(map[string]*models.QuickReply),
+		broadcastTasks:  make(map[string]*models.BroadcastTask),
+		mediaFiles:      make(map[string]*models.MediaFile),
+		pinned:          make(map[string]*models.PinnedMessage),
+		reactions:       make(map[string]map[string][]string),
+		polls:           make(map[string]*models.Poll),
+		pollVotes:       make(map[string]map[string][]int),
+		scheduled:       make(map[string]*models.ScheduledMessage),
+		channelPrefs:    make(map[string]models.ChannelPref),
+		stickerPacks:    make(map[string]*models.StickerPack),
+		sessions:        make(map[string]*models.UserSession),
+		forumTopics:     make(map[string]*models.ForumTopic),
+		multiPins:       make(map[string][]models.PinnedMessage),
+		channelComments: make(map[string][]models.ChannelComment),
 	}
 }
 
-func (m *MemoryStore) Close()                             {}
+func (m *MemoryStore) Close() {
+	m.saveSnapshot()
+}
 func (m *MemoryStore) InitSchema(_ context.Context) error { return nil }
 
 func (m *MemoryStore) CreateUser(_ context.Context, u *models.User) error {

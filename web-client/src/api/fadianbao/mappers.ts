@@ -1,0 +1,462 @@
+// Maps FaDianBao Go v3.0 DTOs into official Telegram Web A Api* types
+import type {
+  ApiChat,
+  ApiChatFullInfo,
+  ApiChatMember,
+  ApiMessage,
+  ApiPhoto,
+  ApiPoll,
+  ApiPollResults,
+  ApiSession,
+  ApiSticker,
+  ApiTopicWithState,
+  ApiUser,
+  ApiUserFullInfo,
+  ApiUserStatus,
+  MediaContent,
+} from '../types';
+import type {
+  GoAuditMessage,
+  GoContact,
+  GoForumTopic,
+  GoGroup,
+  GoPoll,
+  GoUser,
+  GoUserSession,
+} from './types';
+
+import { resolveMediaUrl } from './endpointRouter';
+import {
+  goGroupIdToTgId,
+  goMsgIdToTgNum,
+  goTopicIdToTgId,
+  goUserIdToTgId,
+} from './idMap';
+import { BUILTIN_STICKER_BY_ID } from './stickers';
+
+export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
+
+export function registerMediaUrl(key: string, url: string, mimeType?: string) {
+  if (!key || !url) return;
+  mediaUrlRegistry.set(key, { url, mimeType });
+}
+
+export function isoToUnixSec(iso?: string): number {
+  if (!iso) return Math.floor(Date.now() / 1000);
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? Math.floor(Date.now() / 1000) : Math.floor(ms / 1000);
+}
+
+export function mapGoUserToApiUser(
+  u: GoUser | GoContact,
+  currentUid?: string,
+): { user: ApiUser; status: ApiUserStatus; fullInfo: ApiUserFullInfo } {
+  const tgId = goUserIdToTgId(u.uid);
+  const isSelf = Boolean(currentUid && u.uid === currentUid);
+  const fullName = (u.nickname || u.username || u.uid).trim();
+  const avatarPhotoId = u.avatar_url ? `av_${tgId}` : undefined;
+  if (avatarPhotoId && u.avatar_url) {
+    const resolved = resolveMediaUrl(u.avatar_url);
+    registerMediaUrl(`avatar${tgId}`, resolved, 'image/jpeg');
+    registerMediaUrl(`avatar${tgId}?size=big`, resolved, 'image/jpeg');
+    registerMediaUrl(`profile${tgId}`, resolved, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}`, resolved, 'image/jpeg');
+  }
+
+  const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
+
+  const user: ApiUser = {
+    id: tgId,
+    isMin: false,
+    isSelf: isSelf ? true : undefined,
+    isContact: isSelf ? undefined : true,
+    isVerified: (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
+    type: 'userTypeRegular',
+    firstName: fullName,
+    lastName: '',
+    usernames: u.username ? [{ username: u.username, isActive: true, isEditable: isSelf }] : undefined,
+    hasUsername: Boolean(u.username),
+    phoneNumber: (u as GoUser).phone || '',
+    accessHash: tgId,
+    avatarPhotoId,
+    color: { type: 'regular', color: peerColorIdx },
+  };
+
+  let status: ApiUserStatus;
+  if (u.online || isSelf) {
+    status = {
+      type: 'userStatusOnline',
+      expires: Math.floor(Date.now() / 1000) + 600,
+    };
+  } else if (u.last_seen_at) {
+    status = {
+      type: 'userStatusOffline',
+      wasOnline: isoToUnixSec(u.last_seen_at),
+    };
+  } else {
+    status = { type: 'userStatusRecently' };
+  }
+
+  const fullInfo: ApiUserFullInfo = {
+    bio: u.bio || '',
+  };
+
+  return { user, status, fullInfo };
+}
+
+export function mapGoUserToPrivateChat(
+  u: GoUser | GoContact,
+  currentUid?: string,
+): ApiChat {
+  const tgId = goUserIdToTgId(u.uid);
+  const isSelf = Boolean(currentUid && u.uid === currentUid);
+  const avatarPhotoId = u.avatar_url ? `av_${tgId}` : undefined;
+  const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
+  return {
+    id: tgId,
+    type: 'chatTypePrivate',
+    title: isSelf ? '收藏夹' : ((u as GoContact).remark || u.nickname || u.username || u.uid),
+    isVerified: (u as GoUser).role === 'super_admin' ? true : undefined,
+    usernames: u.username ? [{ username: u.username, isActive: true }] : undefined,
+    hasUsername: Boolean(u.username),
+    accessHash: tgId,
+    avatarPhotoId,
+    color: { type: 'regular', color: peerColorIdx },
+    isListed: true,
+  };
+}
+
+export function mapGoGroupToApiChat(
+  g: GoGroup,
+  currentUid?: string,
+  currentUserRole?: string,
+): { chat: ApiChat; fullInfo: ApiChatFullInfo } {
+  const tgId = goGroupIdToTgId(g.group_id);
+  const isOwner = Boolean(currentUid && g.owner_uid === currentUid);
+  const isAdmin = isOwner || currentUserRole === 'admin' || currentUserRole === 'super_admin';
+  const kind = g.kind || 'group';
+  const isChannel = kind === 'channel';
+  const isForum = kind === 'forum';
+  const avatarPhotoId = g.avatar_url ? `gav_${tgId}` : undefined;
+  if (avatarPhotoId && g.avatar_url) {
+    const resolved = resolveMediaUrl(g.avatar_url);
+    registerMediaUrl(`avatar${tgId}`, resolved, 'image/jpeg');
+    registerMediaUrl(`avatar${tgId}?size=big`, resolved, 'image/jpeg');
+    registerMediaUrl(`profile${tgId}`, resolved, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}`, resolved, 'image/jpeg');
+  }
+  const groupColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
+
+  const chat: ApiChat = {
+    id: tgId,
+    type: isChannel ? 'chatTypeChannel' : 'chatTypeSuperGroup',
+    title: g.name || '未命名群组',
+    accessHash: tgId,
+    avatarPhotoId,
+    color: { type: 'regular', color: groupColorIdx },
+    membersCount: g.member_uids?.length || 1,
+    creationDate: isoToUnixSec(g.created_at),
+    isForum: isForum || undefined,
+    isListed: true,
+    isOwner: isOwner || undefined,
+    adminRights: isAdmin ? {
+      changeInfo: true,
+      postMessages: true,
+      editMessages: true,
+      deleteMessages: true,
+      banUsers: true,
+      inviteUsers: true,
+      pinMessages: true,
+      manageTopics: true,
+    } : undefined,
+    defaultBannedRights: g.is_muted_all ? {
+      sendMessages: true,
+      sendMedia: true,
+      sendStickers: true,
+      sendPhotos: true,
+      sendVideos: true,
+      sendVoices: true,
+      sendDocs: true,
+    } : undefined,
+    usernames: g.invite_slug ? [{ username: g.invite_slug, isActive: true }] : undefined,
+    hasUsername: Boolean(g.invite_slug),
+  };
+
+  const members: ApiChatMember[] = (g.member_uids || []).map((uid) => ({
+    userId: goUserIdToTgId(uid),
+    isOwner: uid === g.owner_uid ? true : undefined,
+    isAdmin: uid === g.owner_uid ? true : undefined,
+    rank: g.member_titles?.[uid],
+  }));
+
+  const fullInfo: ApiChatFullInfo = {
+    about: [g.description, g.announcement ? `公告：${g.announcement}` : ''].filter(Boolean).join('\n'),
+    members,
+    canViewMembers: true,
+    inviteLink: g.invite_slug ? `https://fadianbao.im/join/${g.invite_slug}` : undefined,
+    slowMode: g.slow_mode_sec ? { seconds: g.slow_mode_sec } : undefined,
+    enabledReactions: { type: 'all' },
+  };
+
+  return { chat, fullInfo };
+}
+
+export function mapGoTopicToApiTopicWithState(
+  groupId: string,
+  t: GoForumTopic,
+  lastMsgId?: number,
+): ApiTopicWithState {
+  const tgTopicId = goTopicIdToTgId(groupId, t.topic_id);
+  const colorInt = t.icon_color
+    ? parseInt(t.icon_color.replace('#', ''), 16) || 0x6FB9F0
+    : 0x6FB9F0;
+  return {
+    topic: {
+      id: tgTopicId,
+      title: t.title || '综合讨论',
+      iconColor: colorInt,
+      isPinned: t.is_pinned || undefined,
+      isClosed: t.is_closed || undefined,
+      isOwner: false,
+      date: isoToUnixSec(t.created_at),
+      fromId: t.creator_uid ? goUserIdToTgId(t.creator_uid) : undefined,
+    },
+    readState: {
+      unreadCount: 0,
+      unreadMentionsCount: 0,
+      unreadReactionsCount: 0,
+    },
+    lastMessageId: lastMsgId || tgTopicId,
+  };
+}
+
+export function mapGoPollToApiPoll(
+  p: GoPoll,
+  currentUid?: string,
+): { summary: ApiPoll; results: ApiPollResults } {
+  let totalVoters = 0;
+  const resultByOption: NonNullable<ApiPollResults['resultByOption']> = {};
+  const answers = (p.options || []).map((opt) => {
+    const key = String(opt.index);
+    const voters = opt.voter_uids || [];
+    const count = Math.max(opt.vote_count || 0, voters.length);
+    totalVoters += count;
+    const isChosen = Boolean(currentUid && voters.includes(currentUid));
+    resultByOption[key] = {
+      option: key,
+      votersCount: count,
+      isChosen: isChosen ? true : undefined,
+    };
+    return {
+      option: key,
+      text: { text: opt.text || '' },
+    };
+  });
+
+  return {
+    summary: {
+      id: p.poll_id,
+      hash: '0',
+      question: { text: p.question || '' },
+      answers,
+      isClosed: p.closed ? true : undefined,
+      isPublic: p.anonymous ? undefined : true,
+      isMultipleChoice: p.multi_select ? true : undefined,
+    },
+    results: {
+      totalVoters,
+      resultByOption,
+    },
+  };
+}
+
+export function mapGoSessionToApiSession(
+  s: GoUserSession,
+  currentSessionId?: string,
+): ApiSession {
+  const isCurrent = Boolean(currentSessionId && s.session_id === currentSessionId);
+  return {
+    hash: isCurrent ? '0' : s.session_id,
+    isCurrent: isCurrent || undefined,
+    isOfficialApp: true,
+    isPasswordPending: false,
+    deviceModel: s.device_name || '发电报客户端',
+    platform: s.platform || 'Web',
+    systemVersion: s.platform || 'Desktop',
+    appName: '发电报',
+    appVersion: '3.0.0',
+    dateCreated: isoToUnixSec(s.created_at),
+    dateActive: isoToUnixSec(s.last_active_at),
+    ip: s.ip_addr || '127.0.0.1',
+    country: '私有节点',
+    region: '',
+  };
+}
+
+export function mapGoAuditMessageToApiMessage(
+  msg: GoAuditMessage,
+  tgChatId: string,
+  currentUid?: string,
+  groupId?: string,
+): ApiMessage {
+  let payload: Record<string, any> = {};
+  try {
+    payload = JSON.parse(msg.payload_json || '{}') || {};
+  } catch {
+    payload = { text: msg.payload_json || '' };
+  }
+
+  const tgMsgId = goMsgIdToTgNum(tgChatId, msg.message_id, msg.created_at || payload.sent_at);
+  const senderTgId = msg.from_uid ? goUserIdToTgId(msg.from_uid) : undefined;
+  const isOutgoing = Boolean(currentUid && msg.from_uid === currentUid);
+  const date = isoToUnixSec(msg.created_at || payload.sent_at);
+  const msgType = Number(payload.type || msg.msg_type || 1);
+
+  const content: MediaContent = {};
+  let rawText = typeof payload.text === 'string' ? payload.text : '';
+
+  // Anti-Recall Retained Banner: visibly mark recalled-but-preserved messages inside the official bubble
+  if (msg.is_recalled && !payload.redacted) {
+    const marker = '🛡️ [对方已尝试撤回 · 发电报防撤回已保留]';
+    rawText = rawText ? `${rawText}\n\n${marker}` : marker;
+  }
+
+  const mediaFileId = payload.file_id || payload.media_id || '';
+  const mediaUrl = resolveMediaUrl(payload.url || mediaFileId);
+  const fileName = payload.file_name || payload.filename || 'file';
+  const fileSize = Number(payload.size_bytes || payload.file_size || payload.size || 0);
+  const mimeType = payload.mime_type || 'application/octet-stream';
+
+  if (msgType === 2 && (mediaUrl || mediaFileId)) {
+    // Photo (0px full-bleed official photo bubble!)
+    const photoId = `fdbp_${tgMsgId}`;
+    const width = Number(payload.width || 1280);
+    const height = Number(payload.height || 960);
+    registerMediaUrl(`photo${photoId}`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=x`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=y`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=m`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=s`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'image/jpeg');
+    const photo: ApiPhoto = {
+      mediaType: 'photo',
+      id: photoId,
+      date,
+      sizes: [
+        { type: 'm', width: Math.min(width, 320), height: Math.min(height, 320) },
+        { type: 'x', width, height },
+      ],
+    };
+    content.photo = photo;
+    if (rawText) content.text = { text: rawText };
+  } else if (msgType === 3 && (mediaUrl || mediaFileId)) {
+    // Uncompressed Original File / Document
+    const docId = `fdbd_${tgMsgId}`;
+    registerMediaUrl(`document${docId}`, mediaUrl, mimeType);
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType);
+    content.document = {
+      mediaType: 'document',
+      id: docId,
+      fileName,
+      size: fileSize || 1024,
+      mimeType,
+      timestamp: date,
+    };
+    if (rawText) content.text = { text: rawText };
+  } else if (msgType === 4 && (mediaUrl || mediaFileId)) {
+    // Voice message (supports official 1x / 1.5x / 2x speed playback!)
+    const voiceId = `fdbv_${tgMsgId}`;
+    registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg');
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg');
+    content.voice = {
+      mediaType: 'voice',
+      id: voiceId,
+      duration: Math.max(1, Math.round(Number(payload.duration_ms || 3000) / 1000)),
+      size: fileSize || 4096,
+      waveform: Array.isArray(payload.waveform)
+        ? payload.waveform
+        : [4, 12, 22, 16, 28, 19, 10, 24, 30, 18, 14, 22, 26, 15, 9, 18, 25, 19, 12, 8],
+    };
+    if (rawText) content.text = { text: rawText };
+  } else if (msgType === 7) {
+    // Animated .tgs or custom sticker
+    const sid = String(payload.sticker_id || payload.file_id || '900101');
+    const builtin = BUILTIN_STICKER_BY_ID.get(sid);
+    if (builtin) {
+      content.sticker = builtin;
+    } else {
+      const stickerId = `fdbs_${tgMsgId}`;
+      const isLottie = String(payload.mime_type || payload.file_name || '').includes('tgs')
+        || String(payload.mime_type || '').includes('tgsticker');
+      if (mediaUrl) {
+        registerMediaUrl(`sticker${stickerId}`, mediaUrl, isLottie ? 'application/x-tgsticker' : (mimeType || 'image/webp'));
+      }
+      const sticker: ApiSticker = {
+        mediaType: 'sticker',
+        id: stickerId,
+        stickerSetInfo: { shortName: 'fdb_official_tgs' },
+        emoji: payload.emoji || '✨',
+        isLottie,
+        isVideo: false,
+        width: 512,
+        height: 512,
+        isFree: true,
+      };
+      content.sticker = sticker;
+    }
+  } else if (msgType === 9 && (mediaUrl || mediaFileId)) {
+    // Video / Video Note
+    const vidId = `fdbvid_${tgMsgId}`;
+    registerMediaUrl(`document${vidId}`, mediaUrl, mimeType || 'video/mp4');
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'video/mp4');
+    content.video = {
+      mediaType: 'video',
+      id: vidId,
+      mimeType: mimeType || 'video/mp4',
+      duration: Math.max(1, Math.round(Number(payload.duration_ms || 5000) / 1000)),
+      fileName: fileName || 'video.mp4',
+      width: Number(payload.width || 640),
+      height: Number(payload.height || 360),
+      size: fileSize || 102400,
+      isRound: Boolean(payload.is_round),
+      supportsStreaming: true,
+    };
+    if (rawText) content.text = { text: rawText };
+  } else {
+    content.text = { text: rawText || (payload.call_summary ? `📞 ${payload.call_summary}` : '') };
+  }
+
+  let replyInfo: ApiMessage['replyInfo'];
+  if (payload.reply_to_msg_id) {
+    const replyNum = goMsgIdToTgNum(tgChatId, String(payload.reply_to_msg_id));
+    replyInfo = {
+      type: 'message',
+      replyToMsgId: replyNum,
+      replyToTopId: msg.topic_id && groupId ? goTopicIdToTgId(groupId, msg.topic_id) : undefined,
+      isForumTopic: msg.topic_id ? true : undefined,
+    };
+  } else if (msg.topic_id && groupId) {
+    replyInfo = {
+      type: 'message',
+      replyToTopId: goTopicIdToTgId(groupId, msg.topic_id),
+      isForumTopic: true,
+    };
+  }
+
+  const apiMessage: ApiMessage = {
+    id: tgMsgId,
+    chatId: tgChatId,
+    content,
+    date,
+    isOutgoing,
+    senderId: senderTgId,
+    isEdited: msg.is_edited || undefined,
+    viewsCount: msg.views_count || undefined,
+    replyInfo,
+    groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,
+    isInAlbum: Boolean(payload.grouped_id) || undefined,
+    areReactionsPossible: true,
+  };
+
+  return apiMessage;
+}

@@ -1,0 +1,271 @@
+.FdbAuth {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 100vh;
+  padding: 2rem 1.25rem;
+  overflow-y: auto;
+  background: var(--color-background, #ffffff);
+  color: var(--color-text, #000000);
+}
+
+.FdbAuth__card {
+  width: 100%;
+  max-width: 24.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.FdbAuth__logoWrap {
+  width: 7.5rem;
+  height: 7.5rem;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #34d399 0%, #10b981 55%, #059669 100%);
+  box-shadow: 0 14px 36px rgba(16, 185, 129, 0.28);
+  margin-bottom: 1.5rem;
+  overflow: hidden;
+}
+
+.FdbAuth__logoImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.FdbAuth__title {
+  font-size: 1.85rem;
+  font-weight: 600;
+  margin: 0 0 0.4rem;
+  letter-spacing: -0.02em;
+  text-align: center;
+}
+
+.FdbAuth__subtitle {
+  font-size: 0.9375rem;
+  color: var(--color-text-secondary, #707579);
+  text-align: center;
+  margin: 0 0 1.5rem;
+  line-height: 1.45;
+}
+
+.FdbAuth__tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+  background: var(--color-chat-hover, #f4f4f5);
+  border-radius: 0.75rem;
+  padding: 0.25rem;
+  margin-bottom: 1.25rem;
+}
+
+.FdbAuth__tab {
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary, #707579);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.55rem;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.FdbAuth__tab--active {
+  background: var(--color-background, #ffffff);
+  color: var(--color-primary, #3390ec);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+.FdbAuth__form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.FdbAuth__field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.FdbAuth__label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-text-secondary, #707579);
+  padding-left: 0.15rem;
+}
+
+.FdbAuth__input {
+  width: 100%;
+  height: 3.1rem;
+  padding: 0 0.95rem;
+  border: 1.5px solid var(--color-borders-input, #dadce0);
+  border-radius: 0.75rem;
+  background: var(--color-background, #ffffff);
+  color: var(--color-text, #000000);
+  font-size: 0.975rem;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.FdbAuth__input:focus {
+  border-color: var(--color-primary, #3390ec);
+  box-shadow: 0 0 0 3px rgba(51, 144, 236, 0.14);
+}
+
+.FdbAuth__error {
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.65rem;
+  background: rgba(229, 57, 53, 0.1);
+  color: #d32f2f;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.FdbAuth__submit {
+  width: 100%;
+  height: 3.15rem;
+  border: none;
+  border-radius: 0.75rem;
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #ffffff;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 0.25rem;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.FdbAuth__submit:hover:not(:disabled) {
+  opacity: 0.94;
+}
+
+.FdbAuth__submit:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.FdbAuth__submit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.FdbAuth__serverBox {
+  width: 100%;
+  margin-top: 1.15rem;
+  padding: 0.85rem;
+  border-radius: 0.75rem;
+  background: var(--color-chat-hover, #f4f4f5);
+  border: 1px solid var(--color-borders, #e5e7eb);
+}
+
+.FdbAuth__serverHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary, #707579);
+  margin-bottom: 0.5rem;
+}
+
+.FdbAuth__statusBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+}
+
+.FdbAuth__statusBadge--ok {
+  background: rgba(16, 185, 129, 0.15);
+  color: #059669;
+}
+
+.FdbAuth__statusBadge--fail {
+  background: rgba(239, 68, 68, 0.13);
+  color: #dc2626;
+}
+
+.FdbAuth__serverRow {
+  display: flex;
+  gap: 0.45rem;
+}
+
+.FdbAuth__serverInput {
+  flex: 1;
+  height: 2.35rem;
+  padding: 0 0.7rem;
+  border: 1px solid var(--color-borders-input, #dadce0);
+  border-radius: 0.55rem;
+  background: var(--color-background, #ffffff);
+  color: var(--color-text, #000000);
+  font-size: 0.83rem;
+}
+
+.FdbAuth__smallBtn {
+  height: 2.35rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--color-borders-input, #dadce0);
+  border-radius: 0.55rem;
+  background: var(--color-background, #ffffff);
+  color: var(--color-text, #111827);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.FdbAuth__smallBtn:hover {
+  border-color: var(--color-primary, #3390ec);
+  color: var(--color-primary, #3390ec);
+}
+
+.FdbAuth__quickTest {
+  width: 100%;
+  margin-top: 0.9rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary, #707579);
+}
+
+.FdbAuth__quickBtns {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.FdbAuth__footer {
+  width: 100%;
+  margin-top: 1rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.8125rem;
+}
+
+.FdbAuth__link {
+  background: none;
+  border: none;
+  color: var(--color-primary, #3390ec);
+  cursor: pointer;
+  padding: 0;
+  font-size: 0.8125rem;
+  text-decoration: none;
+}
+
+.FdbAuth__link:hover {
+  text-decoration: underline;
+}

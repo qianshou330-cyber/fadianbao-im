@@ -1,0 +1,317 @@
+export interface AdminUser {
+  id: number;
+  uid: string;
+  username: string;
+  phone: string;
+  nickname: string;
+  avatar_url: string;
+  bio: string;
+  role: string;
+  status: string;
+  disabled_reason?: string;
+  last_seen_at?: string;
+  created_at: string;
+}
+
+export interface AdminGroup {
+  group_id: string;
+  name: string;
+  kind: string;
+  description: string;
+  owner_uid: string;
+  announcement: string;
+  invite_slug: string;
+  slow_mode_sec: number;
+  is_muted_all: boolean;
+  member_uids: string[];
+  created_at: string;
+}
+
+export interface AuditMessage {
+  message_id: string;
+  channel_id: string;
+  channel_type: number;
+  from_uid: string;
+  msg_type: number;
+  payload_json: string;
+  is_edited: boolean;
+  is_recalled: boolean;
+  recalled_by?: string;
+  recalled_at?: string;
+  created_at: string;
+}
+
+export interface InviteCode {
+  code: string;
+  created_by: string;
+  max_uses: number;
+  used_count: number;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface SystemSettings {
+  registration_mode: string;
+  anti_recall_policy: string;
+  broadcast_policy: string;
+}
+
+export interface DailyMetric {
+  date: string;
+  messages: number;
+  users: number;
+}
+
+export interface DashboardStats {
+  total_users: number;
+  active_users: number;
+  online_users: number;
+  online_sessions: number;
+  total_groups: number;
+  total_channels: number;
+  total_messages: number;
+  today_messages: number;
+  recalled_retained: number;
+  total_media_bytes: number;
+  sticker_packs: number;
+  engine_mode: string;
+  daily_trend: DailyMetric[];
+}
+
+export interface StickerPack {
+  pack_id: string;
+  owner_uid: string;
+  title: string;
+  is_public: boolean;
+  items: { id: string; emoji: string; format: string; media_url: string; file_name?: string }[];
+  created_at: string;
+}
+
+export interface AppRelease {
+  id: number;
+  platform: string;
+  version_name: string;
+  version_code: number;
+  download_url: string;
+  sha256: string;
+  changelog: string;
+  force_update: boolean;
+  published_at: string;
+}
+
+export interface AdminAuditLog {
+  id: number;
+  admin_uid: string;
+  admin_username: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  detail: string;
+  ip_addr: string;
+  created_at: string;
+}
+
+export interface BatchCreatedAccount {
+  uid: string;
+  username: string;
+  nickname: string;
+  password: string;
+  role: string;
+}
+
+const STORAGE_KEY = 'fdb_admin_session_v3';
+
+export interface StoredAdminSession {
+  apiBase: string;
+  token: string;
+  user: AdminUser;
+}
+
+export function loadAdminSession(): StoredAdminSession | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as StoredAdminSession) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAdminSession(s: StoredAdminSession | null): void {
+  if (!s) {
+    localStorage.removeItem(STORAGE_KEY);
+  } else {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+  }
+}
+
+export function defaultApiBase(): string {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = params.get('server') || params.get('api');
+  if (fromQuery) return fromQuery.replace(/\/+$/, '');
+  if (window.location.hostname.endsWith('github.io')) {
+    return localStorage.getItem('fdb_admin_last_api') || '';
+  }
+  return window.location.origin;
+}
+
+export class AdminApiClient {
+  constructor(
+    public apiBase: string,
+    public token: string,
+  ) {}
+
+  private url(path: string): string {
+    const base = this.apiBase.replace(/\/+$/, '');
+    return `${base}${path}`;
+  }
+
+  async req<T = Record<string, unknown>>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const res = await fetch(this.url(path), {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data as T;
+  }
+
+  static async login(apiBase: string, username: string, password: string): Promise<StoredAdminSession> {
+    const cleanBase = apiBase.replace(/\/+$/, '');
+    const res = await fetch(`${cleanBase}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username,
+        password,
+        device_name: '发电报独立管理后台',
+        platform: 'admin_web',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `登录失败 (${res.status})`);
+    if (data.user?.role !== 'super_admin' && data.user?.role !== 'admin') {
+      throw new Error('该账号为普通成员，无权登录独立管理员后台');
+    }
+    localStorage.setItem('fdb_admin_last_api', cleanBase);
+    return { apiBase: cleanBase, token: data.token, user: data.user };
+  }
+
+  getDashboard() {
+    return this.req<{ stats: DashboardStats; settings: SystemSettings; cluster_id: string; ws_url: string }>(
+      'GET',
+      '/api/v1/admin/dashboard',
+    );
+  }
+
+  listUsers(q = '') {
+    return this.req<{ users: AdminUser[] }>('GET', `/api/v1/admin/users?q=${encodeURIComponent(q)}`);
+  }
+
+  createUser(payload: { username: string; nickname: string; password: string; role: string }) {
+    return this.req<{ user: AdminUser }>('POST', '/api/v1/admin/users', payload);
+  }
+
+  batchTestUsers(payload: {
+    count: number;
+    prefix: string;
+    password?: string;
+    make_mutual_friends: boolean;
+    create_shared_group: boolean;
+    group_name?: string;
+  }) {
+    return this.req<{ accounts: BatchCreatedAccount[]; shared_group?: AdminGroup; ws_url: string }>(
+      'POST',
+      '/api/v1/admin/users/batch-test',
+      payload,
+    );
+  }
+
+  updateUser(uid: string, payload: Record<string, unknown>) {
+    return this.req<{ user: AdminUser }>('PATCH', `/api/v1/admin/users/${uid}`, payload);
+  }
+
+  kickUser(uid: string) {
+    return this.req<{ kicked_sessions: number }>('POST', `/api/v1/admin/users/${uid}/kick`);
+  }
+
+  listGroups(q = '') {
+    return this.req<{ groups: AdminGroup[] }>('GET', `/api/v1/admin/groups?q=${encodeURIComponent(q)}`);
+  }
+
+  updateGroup(groupId: string, payload: Record<string, unknown>) {
+    return this.req<{ group: AdminGroup }>('PATCH', `/api/v1/admin/groups/${groupId}`, payload);
+  }
+
+  deleteGroup(groupId: string) {
+    return this.req('DELETE', `/api/v1/admin/groups/${groupId}`);
+  }
+
+  sendAnnouncement(payload: { group_id?: string; text: string }) {
+    return this.req<{ sent_groups: number }>('POST', '/api/v1/admin/announcements', payload);
+  }
+
+  listRecalledAudit(limit = 200) {
+    return this.req<{ messages: AuditMessage[] }>('GET', `/api/v1/admin/audit/recalled?limit=${limit}`);
+  }
+
+  searchMessages(q = '', fromUid = '') {
+    return this.req<{ messages: AuditMessage[] }>(
+      'GET',
+      `/api/v1/admin/messages/search?q=${encodeURIComponent(q)}&from_uid=${encodeURIComponent(fromUid)}&limit=200`,
+    );
+  }
+
+  listInvites() {
+    return this.req<{ invites: InviteCode[] }>('GET', '/api/v1/admin/invites');
+  }
+
+  createInvite(maxUses: number) {
+    return this.req<{ invite: InviteCode }>('POST', '/api/v1/admin/invites', { max_uses: maxUses });
+  }
+
+  toggleInvite(code: string, enabled: boolean) {
+    return this.req('PATCH', `/api/v1/admin/invites/${encodeURIComponent(code)}`, { enabled });
+  }
+
+  getSettings() {
+    return this.req<{ settings: SystemSettings }>('GET', '/api/v1/admin/settings');
+  }
+
+  updateSettings(settings: SystemSettings) {
+    return this.req<{ settings: SystemSettings }>('PATCH', '/api/v1/admin/settings', settings);
+  }
+
+  listStickers() {
+    return this.req<{ packs: StickerPack[] }>('GET', '/api/v1/admin/stickers');
+  }
+
+  upsertStickerPack(pack: Partial<StickerPack>) {
+    return this.req<{ pack: StickerPack }>('POST', '/api/v1/admin/stickers', pack);
+  }
+
+  deleteStickerPack(packId: string) {
+    return this.req('DELETE', `/api/v1/admin/stickers/${encodeURIComponent(packId)}`);
+  }
+
+  listReleases() {
+    return this.req<{ releases: AppRelease[] }>('GET', '/api/v1/admin/releases');
+  }
+
+  createRelease(payload: Partial<AppRelease>) {
+    return this.req<{ release: AppRelease }>('POST', '/api/v1/admin/releases', payload);
+  }
+
+  getClusterRoutes() {
+    return this.req<Record<string, unknown>>('GET', '/api/v1/cluster/routes');
+  }
+
+  listAuditLogs(limit = 150) {
+    return this.req<{ logs: AdminAuditLog[] }>('GET', `/api/v1/admin/audit/logs?limit=${limit}`);
+  }
+}

@@ -1,0 +1,87 @@
+// Drop-in replacement for `src/api/gramjs/worker/connector.ts`
+// Routes ALL official Telegram Web A `initApi` / `callApi` calls directly to FaDianBao Go v3.0 backend
+// with zero MTProto worker and zero external connection to telegram.org.
+import type { ApiInitialArgs, ApiOnProgress, OnApiUpdate } from '../types';
+import type { LocalDb } from '../gramjs/localDb';
+import type { MethodArgs, MethodResponse, Methods } from '../gramjs/methods/types';
+
+import { fdbClient } from './client';
+import { dispatchFdbMethod } from './methods';
+
+type EnsurePromise<T> = Promise<Awaited<T>>;
+
+let isInited = false;
+let updateCallback: OnApiUpdate | undefined;
+
+export function initApi(onUpdate: OnApiUpdate, _initialArgs: ApiInitialArgs) {
+  updateCallback = onUpdate;
+  fdbClient.setUpdateHandler(onUpdate);
+  isInited = true;
+  return fdbClient.bootstrapSession();
+}
+
+export async function closeApi(shouldClearLocalDb: boolean) {
+  fdbClient.disconnectWS();
+  if (shouldClearLocalDb) {
+    fdbClient.clearAuthStorage();
+  }
+  isInited = false;
+  return true;
+}
+
+export async function reconnectApi() {
+  if (fdbClient.isAuthenticated()) {
+    fdbClient.connectWS();
+  } else {
+    updateCallback?.({ '@type': 'requestReconnectApi' });
+  }
+}
+
+export function callApi<T extends keyof Methods>(
+  fnName: T,
+  ...args: MethodArgs<T>
+): EnsurePromise<MethodResponse<T>> {
+  let onProgress: ApiOnProgress | undefined;
+  const callArgs: any[] = [...args];
+  if (typeof callArgs[callArgs.length - 1] === 'function') {
+    onProgress = callArgs.pop() as ApiOnProgress;
+  }
+
+  return dispatchFdbMethod(String(fnName), callArgs, onProgress) as EnsurePromise<MethodResponse<T>>;
+}
+
+export function callApiLocal<T extends keyof Methods>(
+  fnName: T,
+  ...args: MethodArgs<T>
+): EnsurePromise<MethodResponse<T>> {
+  return callApi(fnName, ...args);
+}
+
+export function cancelApiProgress(progressCallback: ApiOnProgress) {
+  progressCallback.isCanceled = true;
+  progressCallback.abortController?.abort();
+}
+
+export function cancelApiProgressMaster(_messageId: string) {
+  // no-op in direct connector
+}
+
+export function handleMethodResponse(_data: any) {
+  // no-op in direct connector
+}
+
+export function handleMethodCallback(_data: any) {
+  // no-op in direct connector
+}
+
+export function updateLocalDb(_name: keyof LocalDb, _prop: string, _value: any) {
+  // no-op in direct connector
+}
+
+export function updateFullLocalDb(_initial: LocalDb) {
+  // no-op in direct connector
+}
+
+export function setShouldEnableDebugLog(_value: boolean) {
+  return Promise.resolve(isInited);
+}

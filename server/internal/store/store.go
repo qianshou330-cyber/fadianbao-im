@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"fadianbao/server/internal/models"
 )
@@ -99,6 +100,46 @@ type Store interface {
 	UpsertStickerPack(ctx context.Context, pack *models.StickerPack) error
 	ListStickerPacks(ctx context.Context, userUID string) ([]models.StickerPack, error)
 	DeleteStickerPack(ctx context.Context, ownerUID, packID string) error
+
+	// v3.0.0: User Profile, Presence, Multi-Device Sessions, Channels, Forum Topics,
+	// Multi-Pins, Auto-Delete Expiry, Channel Comments, Admin Console & Audit Logs
+	UpdateUserProfile(ctx context.Context, uid, nickname, bio, avatarURL, onlinePrivacy string) (*models.User, error)
+	AdminUpdateUser(ctx context.Context, uid string, nickname, role, status, disabledReason, newPasswordHash *string) (*models.User, error)
+	UpdateUserLastSeen(ctx context.Context, uid string, ts time.Time) error
+
+	CreateSession(ctx context.Context, sess *models.UserSession) error
+	ListSessions(ctx context.Context, uid string) ([]models.UserSession, error)
+	TouchSession(ctx context.Context, sessionID string) error
+	RevokeSession(ctx context.Context, uid, sessionID string) error
+	RevokeOtherSessions(ctx context.Context, uid, keepSessionID string) error
+	RevokeAllUserSessions(ctx context.Context, uid string) error
+	IsSessionRevoked(ctx context.Context, sessionID string) (bool, error)
+
+	ListAllGroups(ctx context.Context, query string, limit int) ([]models.Group, error)
+	GetGroupByInviteSlug(ctx context.Context, slug string) (*models.Group, error)
+	UpdateGroupSettings(ctx context.Context, groupID string, name, desc, announcement, inviteSlug *string, slowModeSec *int, isMutedAll *bool) (*models.Group, error)
+	RemoveGroupMember(ctx context.Context, groupID, uid string) error
+	DeleteGroup(ctx context.Context, groupID string) error
+
+	CreateForumTopic(ctx context.Context, topic *models.ForumTopic) error
+	ListForumTopics(ctx context.Context, groupID string) ([]models.ForumTopic, error)
+	UpdateForumTopic(ctx context.Context, groupID, topicID string, title *string, isPinned, isClosed *bool) (*models.ForumTopic, error)
+
+	AddChannelPin(ctx context.Context, pin *models.PinnedMessage) error
+	RemoveChannelPin(ctx context.Context, channelID string, channelType uint8, messageID string) error
+	ListChannelPins(ctx context.Context, channelID string, channelType uint8) ([]models.PinnedMessage, error)
+
+	DeleteExpiredMessages(ctx context.Context, now time.Time) ([]models.AuditMessage, error)
+	IncrementMessageViews(ctx context.Context, messageID string) (int, error)
+	AddChannelComment(ctx context.Context, c *models.ChannelComment) error
+	ListChannelComments(ctx context.Context, postMsgID string, limit int) ([]models.ChannelComment, error)
+
+	SearchAllMessages(ctx context.Context, query, fromUID, channelID string, limit int) ([]models.AuditMessage, error)
+	ListReleases(ctx context.Context, limit int) ([]models.AppRelease, error)
+	SetInviteEnabled(ctx context.Context, code string, enabled bool) error
+	AppendAdminAuditLog(ctx context.Context, entry *models.AdminAuditLog) error
+	ListAdminAuditLogs(ctx context.Context, limit int) ([]models.AdminAuditLog, error)
+	GetDashboardStats(ctx context.Context) (models.DashboardStats, error)
 }
 
 func DefaultSettings() models.SystemSettings {

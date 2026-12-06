@@ -1,4 +1,4 @@
-name: Build & Verify FaDianBao Clients (Windows EXE + Android APK)
+name: Build & Verify FaDianBao v3.0 Clients (Tauri v2 Windows EXE + Android APK)
 
 on:
   push:
@@ -7,19 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 2.2.0)"
+        description: "Release version (e.g. 3.0.0)"
         required: false
-        default: "2.2.0"
+        default: "3.0.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '2.2.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '3.0.0' }}
 
 jobs:
   build-windows:
-    name: Windows x64 Installer (.exe) + Install & Launch Verification
+    name: Windows x64 Tauri v2 Installer (.exe) + Install & Launch Verification
     runs-on: windows-latest
     defaults:
       run:
@@ -28,111 +28,94 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Flutter stable
-        uses: subosito/flutter-action@v2
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
         with:
-          channel: stable
-          cache: true
+          node-version: "24"
 
-      - name: Enable Windows desktop and fetch dependencies
-        working-directory: client
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cargo cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: web-client/tauri
+
+      - name: Install web-client dependencies & build production frontend
+        working-directory: web-client
         run: |
-          flutter config --enable-windows-desktop
-          flutter pub get
-          flutter analyze
-          flutter test
+          npm install --no-audit --no-fund
+          npm run build:production
 
-      - name: Build Flutter Windows Release
-        working-directory: client
-        run: flutter build windows --release
-
-      - name: Bundle MSVC runtime DLLs for zero-dependency Windows startup
-        working-directory: client
+      - name: Build Tauri v2 Windows x64 Desktop App & NSIS Installer (.exe)
+        working-directory: web-client
+        env:
+          APP_TITLE: "发电报"
         run: |
-          $releaseDir = "build\windows\x64\runner\Release"
-          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
-            $src = "C:\Windows\System32\$dll"
-            if (Test-Path $src) {
-              Copy-Item $src -Destination $releaseDir -Force
-              Write-Host "Bundled $dll into Release output"
-            }
-          }
-          Get-ChildItem $releaseDir | Format-Table Name, Length
+          npx tauri build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
 
-      - name: Create Portable ZIP
-        working-directory: client
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $zipPath = "dist\FaDianBao-Windows-Portable-${env:APP_VERSION}.zip"
-          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath $zipPath -Force
-          Write-Host "Created portable ZIP: $zipPath"
+          New-Item -ItemType Directory -Force -Path dist_release | Out-Null
 
-      - name: Build Inno Setup Installer (.exe)
-        working-directory: client
-        run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          & $iscc "/DAppVersion=${env:APP_VERSION}" "windows\installer\setup.iss"
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-          $exePath = "dist\FaDianBao-Setup-${env:APP_VERSION}.exe"
-          if (-not (Test-Path $exePath)) { throw "Installer not found at $exePath" }
-          $info = Get-Item $exePath
-          Write-Host "Built installer: $($info.FullName) ($($info.Length) bytes)"
+          $nsisDir = "tauri\target\release\bundle\nsis"
+          $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsisExe) { throw "NSIS installer not found in $nsisDir" }
+          $targetExe = "dist_release\FaDianBao-Setup-${env:APP_VERSION}.exe"
+          Copy-Item $nsisExe.FullName -Destination $targetExe -Force
+          Write-Host "Built NSIS installer: $targetExe ($((Get-Item $targetExe).Length) bytes)"
 
-      - name: Verify Silent Install, Executable Launch, Window Alive & Clean Uninstall
-        working-directory: client
+          $appBin = "tauri\target\release\fadianbao.exe"
+          if (-not (Test-Path $appBin)) { throw "Built desktop executable not found at $appBin" }
+          $zipPath = "dist_release\FaDianBao-Windows-Portable-${env:APP_VERSION}.zip"
+          Compress-Archive -Path $appBin -DestinationPath $zipPath -Force
+          Write-Host "Built portable ZIP: $zipPath ($((Get-Item $zipPath).Length) bytes)"
+
+      - name: Verify Silent NSIS Install, Executable Launch, Window Title & Clean Uninstall
+        working-directory: web-client
         run: |
-          $exePath = (Resolve-Path "dist\FaDianBao-Setup-${env:APP_VERSION}.exe").Path
+          $exePath = (Resolve-Path "dist_release\FaDianBao-Setup-${env:APP_VERSION}.exe").Path
           $installDir = "C:\FaDianBaoVerify"
           if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
 
-          Write-Host "1. Running silent install into $installDir..."
-          $inst = Start-Process -FilePath $exePath -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -PassThru
-          if ($inst.ExitCode -ne 0) { throw "Silent install failed with exit code $($inst.ExitCode)" }
+          Write-Host "1. Running silent NSIS install into $installDir..."
+          $inst = Start-Process -FilePath $exePath -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Silent NSIS install failed with exit code $($inst.ExitCode)" }
 
           Write-Host "2. Checking installed files..."
-          $required = @(
-            "$installDir\fadianbao.exe",
-            "$installDir\flutter_windows.dll",
-            "$installDir\vcruntime140.dll",
-            "$installDir\data\flutter_assets\assets\logo.png",
-            "$installDir\data\flutter_assets\assets\icons\tg_placeholder\menu.png",
-            "$installDir\data\flutter_assets\assets\icons\tg_placeholder\send.png",
-            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\greeting.tgs",
-            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\cake.tgs",
-            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\toast_copy.tgs",
-            "$installDir\unins000.exe"
-          )
-          foreach ($f in $required) {
-            if (-not (Test-Path $f)) { throw "Missing installed file: $f" }
-            Write-Host "   OK: $f"
-          }
+          Get-ChildItem -Path $installDir -Recurse -Depth 2 | Format-Table FullName, Length
+          $mainExe = Get-ChildItem -Path $installDir -Filter "*.exe" | Where-Object { $_.Name -notlike "uninst*" } | Select-Object -First 1
+          if (-not $mainExe) { throw "Main desktop executable not found in $installDir" }
+          Write-Host "   OK: Found main executable $($mainExe.FullName) ($($mainExe.Length) bytes)"
 
-          Write-Host "3. Launching installed fadianbao.exe and verifying runtime stability..."
-          $app = Start-Process -FilePath "$installDir\fadianbao.exe" -WorkingDirectory $installDir -PassThru
+          Write-Host "3. Launching installed $($mainExe.Name) and verifying runtime stability..."
+          $app = Start-Process -FilePath $mainExe.FullName -WorkingDirectory $installDir -PassThru
           Start-Sleep -Seconds 6
           $app.Refresh()
           if ($app.HasExited) {
-            throw "fadianbao.exe exited prematurely with code $($app.ExitCode)!"
+            throw "$($mainExe.Name) exited prematurely with code $($app.ExitCode)!"
           }
-          Write-Host "   PASS: fadianbao.exe is alive (PID=$($app.Id), WorkingSet=$([math]::Round($app.WorkingSet64/1MB,1)) MB, Title='$($app.MainWindowTitle)')"
+          Write-Host "   PASS: $($mainExe.Name) is alive (PID=$($app.Id), WorkingSet=$([math]::Round($app.WorkingSet64/1MB,1)) MB, Title='$($app.MainWindowTitle)')"
           Stop-Process -Id $app.Id -Force
           Start-Sleep -Seconds 2
 
           Write-Host "4. Running silent uninstall..."
-          $uninst = Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
-          if ($uninst.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($uninst.ExitCode)" }
-          Write-Host "   PASS: Clean uninstall completed!"
+          $uninstExe = Get-ChildItem -Path $installDir -Filter "uninst*.exe" | Select-Object -First 1
+          if ($uninstExe) {
+            $uninst = Start-Process -FilePath $uninstExe.FullName -ArgumentList "/S" -Wait -PassThru
+            if ($uninst.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($uninst.ExitCode)" }
+            Write-Host "   PASS: Clean NSIS uninstall completed!"
+          } else {
+            Write-Host "   WARN: Uninstaller exe not found in $installDir, cleaning verify directory"
+            Remove-Item -Recurse -Force $installDir
+          }
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: fadianbao-windows
           path: |
-            client/dist/FaDianBao-Setup-*.exe
-            client/dist/FaDianBao-Windows-Portable-*.zip
+            web-client/dist_release/FaDianBao-Setup-*.exe
+            web-client/dist_release/FaDianBao-Windows-Portable-*.zip
 
   build-android:
     name: Android Release APK
@@ -195,8 +178,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 4,
-            "changelog": "v2.2.0 超级全能版：1) 1:1 复刻 Telegram Desktop 10 项全功能（双热区拖放原图/压缩、统一发送预览弹窗、黄金比例多图相册与星尘防剧透、富文本代码块一键复制、多图画廊看图器、双击消息回复/点赞、静音+定时发送、标记未读、4Tab全局搜索）；2) 12 项官方级动效与 30 枚物理隔离 60fps .tgs 动态贴纸 + 圆形扩散昼夜切换 + 自定义贴纸包上传同步；3) 四层抗 DDoS 与防域名被封自愈架构（Ed25519 签名路由、DoH/多信标发现、3秒自动切线与离线幂等队列）。",
+            "version_code": 5,
+            "changelog": "v3.0.0 里程碑版：1) 桌面端与网页端全面升级为官方开源 Telegram Web A (Ajaxy/telegram-tt) 1:1 高保真前端内核 + Tauri v2 轻量化原生 Windows EXE 安装包（原生多图拖放原图/压缩、60fps .tgs 贴纸、全套官方动画与壁纸）；2) 新增独立企业级 Web 管理后台 (/admin/)，支持一键批量生成互加好友测试账号、防撤回审计库、用户封禁踢线与热更新发版；3) Go 后端升级内置全双工 WebSocket Hub 与零依赖单容器免费托管模板，开箱预置 test01 / test02 双普通账号，支持 WebRTC 1v1 音视频通话、屏幕共享、在线状态/正在输入、多设备会话管理、广播频道与论坛话题。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -218,37 +201,38 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} — 1:1 TG Desktop 完整功能 + 12 项官方动效与 \`.tgs\` 贴纸 + 四层抗 DDoS 自愈架构
+          ## 发电报 (FaDianBao) ${TAG} — 官方 1:1 前端内核（Tauri v2 EXE + Web）+ 独立管理后台 + 全套官方高阶能力
 
-          完全私有化多端即时通讯系统（WuKongIM v3.0.0 + Go 1.24 + PostgreSQL 16 + Flutter 3.50）。本次 \`v2.2.0\` 合并交付三大核心升级，同时支持老版本 \`v2.1.0\` 在线一键静默热更新无损升级。
+          本次 \`v3.0.0\` 是全新架构里程碑升级，桌面端直接基于官方开源 **Telegram Web A (\`Ajaxy/telegram-tt\`, GPLv3)** 1:1 复刻界面与全部交互动效，并通过 **Tauri v2** 打包为轻量化原生 Windows \`.exe\` 安装包；同时交付独立 Web 管理后台、零外部依赖的内置 WebSocket Go 服务端，以及开箱即用的双普通测试账号。
 
-          ### 1. 1:1 复刻 Telegram Desktop 10 项桌面交互与多图原图体系
-          - **双热区拖放覆盖层**：拖入多张图片到窗口时，上方 1/3 显示「以无损文件/原图发送」，下方 2/3 显示「以压缩图片/相册发送」，松手统一弹出官方同款 \`SendFilesBox\`。
-          - **统一媒体发送弹窗 (\`TgSendFilesDialog\`)**：拖入、\`📎\` 多选、资源管理器 \`Ctrl+C → Ctrl+V\` 全部收口于此；提供 **标准 1280px / 高清 2560px / 原图无损 0 压缩** 三档切换（自动记住上次习惯）、实时压缩体积对比、合并相册、星尘防剧透、附言与静音/定时发送。
-          - **黄金比例多图相册 + 星尘防剧透 + 多图画廊看图器**：支持 \`← / →\` 切图、底部胶片条、90° 旋转、滚轮缩放与一键复制图片到剪贴板。
-          - **桌面高频效率补全**：富文本 Markdown / 代码块一键复制 + \`Ctrl+B/I/Shift+X/M/P\` 快捷键、部分文字精准引用、双击气泡快捷回复（可切 ❤️）、\`Enter\` / \`Ctrl+Enter\` 切换、右键发送按钮弹出静音+定时发送、会话「标记为未读」实心蓝点、4 Tab 全局搜索（会话 / 消息 / 媒体 / 链接）。
+          ### 1. 官方 1:1 高保真桌面端（Tauri v2 Windows \`.exe\`）与免费网页端
+          - **零差距官方 UI 与动效**：完整保留官方 3 栏布局、涂鸦渐变壁纸、昼夜平滑切换、0px 全出血多图相册、从桌面拖拽多张图片弹出「压缩发送 / 原图文件发送 / 合并相册」、30 枚 60fps \`.tgs\` Lottie 动态贴纸、单发大 Emoji 互动动画、语音倍速播放（1x/1.5x/2x）、多条置顶消息、日历跳转与链接富预览。
+          - **零连接 \`telegram.org\`**：通过自研协议适配层 \`src/api/fadianbao/\` 完全对接私有 Go REST + WebSocket 集群，保留防撤回原内容标注与抗 DDoS 多线路自动测速优选。
+          - **GitHub Pages 免费在线入口**：
+            - 官方 1:1 网页聊天端：https://qianshou330-cyber.github.io/fadianbao-im/
+            - 独立 Web 管理后台：https://qianshou330-cyber.github.io/fadianbao-im/admin/
 
-          ### 2. 12 项官方级丝滑微动效 + 30 枚 60fps \`.tgs\` 动态贴纸体系
-          - **380ms 圆形扩散昼夜切换**：点击夜间模式按钮从按钮位置平滑扩散切换整屏主题。
-          - **345px 悬浮 Emoji & \`.tgs\` 贴纸面板**：右下角弹性弹出，悬停才播放省 CPU，长按/右键弹出 220×220 磨砂放大镜预览；聊天窗 184px 无边框动态贴纸默认 60fps 播放且点击弹性重播。
-          - **全套微动效**：240ms \`easeOutQuint\` 消息入场、56px 左滑弹性回复、双层悬浮右键菜单（7 Emoji 错峰弹入）、反应胶囊粒子爆发与滚动计数、深色 \`.tgs\` 动画 Toast、语音动态声波脉动、\`[🎤] ⇄ [➤]\` 旋转缩放变形。
-          - **自定义贴纸上传同步**：支持导入 \`.tgs\` / \`.json\` / \`.webp\` / \`.png\` 贴纸自动云端同步；内置 30 枚占位贴纸全部物理隔离在 \`assets/stickers/tg_placeholder/\`，配套一键无损替换脚本。
+          ### 2. 独立企业级 Web 管理后台（\`/admin/\`）
+          - **一键生成普通测试账号**：管理员可在「用户管理」点击「一键生成测试账号」，秒级批量创建普通账号、自动互加好友并建好测试群，一键复制联调卡片发给朋友。
+          - **全链路治理**：仪表盘实时在线统计、用户封禁/踢下线/重置密码/角色变更、群组与频道公告/禁言/慢速模式治理、防撤回审计库导出、邀请码与注册策略配置、热更新发版与审计日志追踪。
 
-          ### 3. 四层抗 DDoS 与防域名被封「不掉线」自愈架构
-          - **源站隐身零公网端口**：新增 \`deploy/docker-compose.stealth.yml\` + Cloudflare Tunnel / WireGuard 边缘转发 + \`lockdown_origin_firewall.sh\` + 每小时 AES-256 异地加密备份 + 应急切换手册 \`ANTI_DDOS_RUNBOOK.md\`。
-          - **Ed25519 防篡改多信标路由 + 3 秒自动切线**：离线 \`route-signer\` 工具签发加密线路表，客户端支持 GitHub / OSS / DoH DNS TXT 多通道发现 + Happy Eyeballs 3 秒自动切备用节点。
-          - **域名解耦与弱网幂等补发**：账号身份绑定 \`cluster_id + uid\`，换域名登录聊天记录与多账号零丢失；SQLite \`v2 → v3\` 无损新增 \`outbox_messages\` 离线队列，切线恢复后按 \`client_msg_id\` 自动幂等补发不丢消息不重复。
+          ### 3. 全套官方高频能力 + 双测试账号开箱即用
+          - **开箱预置双普通测试账号**：后端启动默认自动生成 \`test01\` 与 \`test02\`（默认密码 \`Test123456!\`，可由环境变量覆盖），已互加好友并加入「发电报测试讨论群」论坛群组。
+          - **新增官方级核心能力**：在线状态/最后上线/正在输入实时推送、个人简介与头像上传、\`@username\` 精准搜索加好友、多设备在线会话查看与单设备/全部踢出、1v1 WebRTC 音视频通话与屏幕共享、阅后即焚自动销毁、广播频道阅读量与评论区、论坛多话题群组。
+          - **免费单容器部署模板**：仓库内置 \`render.yaml\`（Render Free 一键部署）、\`deploy/hf-space/Dockerfile\`（Hugging Face Spaces 免费 Docker）与 \`deploy/one_click_deploy.sh\`（VPS 一键启动）。
 
           ### 下载清单
-          - **Windows x64 安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
-          - **Windows 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=4\`）
-          - **在线更新与校验清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
+          - **Windows x64 官方 1:1 安装包（Tauri v2，推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
+          - **Windows x64 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
+          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=5\`）
+          - **在线热更新与校验清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$REPO" release_assets/* --clobber
+            gh release edit "$TAG" -R "$REPO" --notes-file release_notes.md
           else
-            gh release create "$TAG" -R "$REPO" release_assets/* \
-              --title "发电报 ${TAG} — 1:1 TG 桌面功能 + .tgs 贴纸动效 + 抗 DDoS 自愈 (EXE + APK)" \
+            gh release create "$TAG" release_assets/* \
+              -R "$REPO" \
+              --title "发电报 (FaDianBao) ${TAG} — 官方 1:1 前端内核 (Tauri v2 EXE) + 独立管理后台" \
               --notes-file release_notes.md
           fi

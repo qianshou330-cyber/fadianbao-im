@@ -1,0 +1,748 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+)
+
+type memorySnapshot struct {
+	NextID          int64                               `json:"next_id"`
+	Users           map[string]*models.User             `json:"users"`
+	Invites         map[string]*models.InviteCode       `json:"invites"`
+	Settings        models.SystemSettings               `json:"settings"`
+	Friends         map[string]map[string]string        `json:"friends"`
+	Groups          map[string]*models.Group            `json:"groups"`
+	Messages        map[string]*models.AuditMessage     `json:"messages"`
+	MessageOrder    []string                            `json:"message_order"`
+	Folders         map[string]*models.Folder           `json:"folders"`
+	QuickReplies    map[string]*models.QuickReply       `json:"quick_replies"`
+	MediaFiles      map[string]*models.MediaFile        `json:"media_files"`
+	Releases        []models.AppRelease                 `json:"releases"`
+	Pinned          map[string]*models.PinnedMessage    `json:"pinned"`
+	Reactions       map[string]map[string][]string      `json:"reactions"`
+	Polls           map[string]*models.Poll             `json:"polls"`
+	Scheduled       map[string]*models.ScheduledMessage `json:"scheduled"`
+	ChannelPrefs    map[string]models.ChannelPref       `json:"channel_prefs"`
+	StickerPacks    map[string]*models.StickerPack      `json:"sticker_packs"`
+	Sessions        map[string]*models.UserSession      `json:"sessions"`
+	ForumTopics     map[string]*models.ForumTopic       `json:"forum_topics"`
+	MultiPins       map[string][]models.PinnedMessage   `json:"multi_pins"`
+	ChannelComments map[string][]models.ChannelComment  `json:"channel_comments"`
+	AuditLogs       []models.AdminAuditLog              `json:"audit_logs"`
+}
+
+// EnableSnapshot configures optional atomic JSON snapshot persistence so single-container
+// free cloud hosts (Render / HuggingFace Spaces) retain state cleanly without external DBs.
+func (m *MemoryStore) EnableSnapshot(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshotPath = path
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var snap memorySnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	if snap.NextID > 0 {
+		m.nextID = snap.NextID
+	}
+	if snap.Users != nil {
+		m.users = snap.Users
+	}
+	if snap.Invites != nil {
+		m.invites = snap.Invites
+	}
+	if snap.Settings.RegistrationMode != "" {
+		m.settings = snap.Settings
+	}
+	if snap.Friends != nil {
+		m.friends = snap.Friends
+	}
+	if snap.Groups != nil {
+		m.groups = snap.Groups
+	}
+	if snap.Messages != nil {
+		m.messages = snap.Messages
+	}
+	if snap.MessageOrder != nil {
+		m.messageOrder = snap.MessageOrder
+	}
+	if snap.Folders != nil {
+		m.folders = snap.Folders
+	}
+	if snap.QuickReplies != nil {
+		m.quickReplies = snap.QuickReplies
+	}
+	if snap.MediaFiles != nil {
+		m.mediaFiles = snap.MediaFiles
+	}
+	if snap.Releases != nil {
+		m.releases = snap.Releases
+	}
+	if snap.Pinned != nil {
+		m.pinned = snap.Pinned
+	}
+	if snap.Reactions != nil {
+		m.reactions = snap.Reactions
+	}
+	if snap.Polls != nil {
+		m.polls = snap.Polls
+	}
+	if snap.Scheduled != nil {
+		m.scheduled = snap.Scheduled
+	}
+	if snap.ChannelPrefs != nil {
+		m.channelPrefs = snap.ChannelPrefs
+	}
+	if snap.StickerPacks != nil {
+		m.stickerPacks = snap.StickerPacks
+	}
+	if snap.Sessions != nil {
+		m.sessions = snap.Sessions
+	}
+	if snap.ForumTopics != nil {
+		m.forumTopics = snap.ForumTopics
+	}
+	if snap.MultiPins != nil {
+		m.multiPins = snap.MultiPins
+	}
+	if snap.ChannelComments != nil {
+		m.channelComments = snap.ChannelComments
+	}
+	if snap.AuditLogs != nil {
+		m.auditLogs = snap.AuditLogs
+	}
+	return nil
+}
+
+func (m *MemoryStore) StartSnapshotLoop(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.saveSnapshot()
+			return
+		case <-ticker.C:
+			m.saveSnapshot()
+		}
+	}
+}
+
+func (m *MemoryStore) saveSnapshot() {
+	m.mu.RLock()
+	path := m.snapshotPath
+	if path == "" {
+		m.mu.RUnlock()
+		return
+	}
+	snap := memorySnapshot{
+		NextID:          m.nextID,
+		Users:           m.users,
+		Invites:         m.invites,
+		Settings:        m.settings,
+		Friends:         m.friends,
+		Groups:          m.groups,
+		Messages:        m.messages,
+		MessageOrder:    m.messageOrder,
+		Folders:         m.folders,
+		QuickReplies:    m.quickReplies,
+		MediaFiles:      m.mediaFiles,
+		Releases:        m.releases,
+		Pinned:          m.pinned,
+		Reactions:       m.reactions,
+		Polls:           m.polls,
+		Scheduled:       m.scheduled,
+		ChannelPrefs:    m.channelPrefs,
+		StickerPacks:    m.stickerPacks,
+		Sessions:        m.sessions,
+		ForumTopics:     m.forumTopics,
+		MultiPins:       m.multiPins,
+		ChannelComments: m.channelComments,
+		AuditLogs:       m.auditLogs,
+	}
+	raw, err := json.Marshal(snap)
+	m.mu.RUnlock()
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+// --- v3.0.0 Users, Profile & Sessions ---
+
+func (m *MemoryStore) UpdateUserProfile(_ context.Context, uid, nickname, bio, avatarURL, onlinePrivacy string) (*models.User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[uid]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if nickname != "" {
+		u.Nickname = nickname
+	}
+	u.Bio = bio
+	if avatarURL != "" {
+		u.AvatarURL = avatarURL
+	}
+	if onlinePrivacy != "" {
+		u.OnlinePrivacy = onlinePrivacy
+	}
+	cp := *u
+	return &cp, nil
+}
+
+func (m *MemoryStore) AdminUpdateUser(_ context.Context, uid string, nickname, role, status, disabledReason, newPasswordHash *string) (*models.User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[uid]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if nickname != nil && strings.TrimSpace(*nickname) != "" {
+		u.Nickname = strings.TrimSpace(*nickname)
+	}
+	if role != nil && *role != "" {
+		u.Role = *role
+	}
+	if status != nil && *status != "" {
+		u.Status = *status
+	}
+	if disabledReason != nil {
+		u.DisabledReason = *disabledReason
+	}
+	if newPasswordHash != nil && *newPasswordHash != "" {
+		u.PasswordHash = *newPasswordHash
+	}
+	cp := *u
+	return &cp, nil
+}
+
+func (m *MemoryStore) UpdateUserLastSeen(_ context.Context, uid string, ts time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if u, ok := m.users[uid]; ok {
+		t := ts
+		u.LastSeenAt = &t
+	}
+	return nil
+}
+
+func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = now
+	}
+	if sess.LastActiveAt.IsZero() {
+		sess.LastActiveAt = now
+	}
+	cp := *sess
+	m.sessions[sess.SessionID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) ListSessions(_ context.Context, uid string) ([]models.UserSession, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []models.UserSession
+	for _, s := range m.sessions {
+		if s.UID == uid && s.RevokedAt == nil {
+			out = append(out, *s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastActiveAt.After(out[j].LastActiveAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) TouchSession(_ context.Context, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.sessions[sessionID]; ok {
+		s.LastActiveAt = time.Now()
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokeSession(_ context.Context, uid, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || (uid != "" && s.UID != uid) {
+		return ErrNotFound
+	}
+	now := time.Now()
+	s.RevokedAt = &now
+	return nil
+}
+
+func (m *MemoryStore) RevokeOtherSessions(_ context.Context, uid, keepSessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for _, s := range m.sessions {
+		if s.UID == uid && s.SessionID != keepSessionID && s.RevokedAt == nil {
+			t := now
+			s.RevokedAt = &t
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokeAllUserSessions(_ context.Context, uid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for _, s := range m.sessions {
+		if s.UID == uid && s.RevokedAt == nil {
+			t := now
+			s.RevokedAt = &t
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) IsSessionRevoked(_ context.Context, sessionID string) (bool, error) {
+	if sessionID == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return false, nil
+	}
+	return s.RevokedAt != nil, nil
+}
+
+// --- Groups, Channels & Forum Topics ---
+
+func (m *MemoryStore) ListAllGroups(_ context.Context, query string, limit int) ([]models.Group, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 200
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []models.Group
+	for _, g := range m.groups {
+		if q != "" && !strings.Contains(strings.ToLower(g.Name), q) && !strings.Contains(strings.ToLower(g.GroupID), q) {
+			continue
+		}
+		cp := *g
+		cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+		out = append(out, cp)
+		if len(out) >= limit {
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) GetGroupByInviteSlug(_ context.Context, slug string) (*models.Group, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, g := range m.groups {
+		if g.InviteSlug != "" && strings.EqualFold(g.InviteSlug, slug) {
+			cp := *g
+			cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) UpdateGroupSettings(_ context.Context, groupID string, name, desc, announcement, inviteSlug *string, slowModeSec *int, isMutedAll *bool) (*models.Group, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if name != nil && strings.TrimSpace(*name) != "" {
+		g.Name = strings.TrimSpace(*name)
+	}
+	if desc != nil {
+		g.Description = *desc
+	}
+	if announcement != nil {
+		g.Announcement = *announcement
+	}
+	if inviteSlug != nil {
+		g.InviteSlug = strings.TrimSpace(*inviteSlug)
+	}
+	if slowModeSec != nil && *slowModeSec >= 0 {
+		g.SlowModeSec = *slowModeSec
+	}
+	if isMutedAll != nil {
+		g.IsMutedAll = *isMutedAll
+	}
+	cp := *g
+	cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	return &cp, nil
+}
+
+func (m *MemoryStore) RemoveGroupMember(_ context.Context, groupID, uid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.groups[groupID]
+	if !ok {
+		return ErrNotFound
+	}
+	filtered := make([]string, 0, len(g.MemberUIDs))
+	for _, u := range g.MemberUIDs {
+		if u != uid {
+			filtered = append(filtered, u)
+		}
+	}
+	g.MemberUIDs = filtered
+	return nil
+}
+
+func (m *MemoryStore) DeleteGroup(_ context.Context, groupID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.groups[groupID]; !ok {
+		return ErrNotFound
+	}
+	delete(m.groups, groupID)
+	for tid, t := range m.forumTopics {
+		if t.GroupID == groupID {
+			delete(m.forumTopics, tid)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) CreateForumTopic(_ context.Context, topic *models.ForumTopic) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	if topic.CreatedAt.IsZero() {
+		topic.CreatedAt = now
+	}
+	if topic.LastMessageAt.IsZero() {
+		topic.LastMessageAt = now
+	}
+	cp := *topic
+	m.forumTopics[topic.TopicID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) ListForumTopics(_ context.Context, groupID string) ([]models.ForumTopic, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []models.ForumTopic
+	for _, t := range m.forumTopics {
+		if t.GroupID == groupID {
+			out = append(out, *t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsPinned != out[j].IsPinned {
+			return out[i].IsPinned
+		}
+		return out[i].LastMessageAt.After(out[j].LastMessageAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateForumTopic(_ context.Context, groupID, topicID string, title *string, isPinned, isClosed *bool) (*models.ForumTopic, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.forumTopics[topicID]
+	if !ok || t.GroupID != groupID {
+		return nil, ErrNotFound
+	}
+	if title != nil && strings.TrimSpace(*title) != "" {
+		t.Title = strings.TrimSpace(*title)
+	}
+	if isPinned != nil {
+		t.IsPinned = *isPinned
+	}
+	if isClosed != nil {
+		t.IsClosed = *isClosed
+	}
+	cp := *t
+	return &cp, nil
+}
+
+// --- Multi-Pinned Messages ---
+
+func (m *MemoryStore) AddChannelPin(_ context.Context, pin *models.PinnedMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pin.PinnedAt.IsZero() {
+		pin.PinnedAt = time.Now()
+	}
+	key := fmt.Sprintf("%d:%s", pin.ChannelType, pin.ChannelID)
+	list := m.multiPins[key]
+	replaced := false
+	for i := range list {
+		if list[i].MessageID == pin.MessageID {
+			list[i] = *pin
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, *pin)
+	}
+	m.multiPins[key] = list
+	cp := *pin
+	m.pinned[key] = &cp
+	return nil
+}
+
+func (m *MemoryStore) RemoveChannelPin(_ context.Context, channelID string, channelType uint8, messageID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%d:%s", channelType, channelID)
+	list := m.multiPins[key]
+	out := make([]models.PinnedMessage, 0, len(list))
+	for _, p := range list {
+		if p.MessageID != messageID {
+			out = append(out, p)
+		}
+	}
+	m.multiPins[key] = out
+	if len(out) > 0 {
+		last := out[len(out)-1]
+		m.pinned[key] = &last
+	} else {
+		delete(m.pinned, key)
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListChannelPins(_ context.Context, channelID string, channelType uint8) ([]models.PinnedMessage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	key := fmt.Sprintf("%d:%s", channelType, channelID)
+	list := m.multiPins[key]
+	out := make([]models.PinnedMessage, len(list))
+	copy(out, list)
+	sort.Slice(out, func(i, j int) bool { return out[i].PinnedAt.After(out[j].PinnedAt) })
+	return out, nil
+}
+
+// --- Auto-Delete Expiry, Channel Views & Comments ---
+
+func (m *MemoryStore) DeleteExpiredMessages(_ context.Context, now time.Time) ([]models.AuditMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var expired []models.AuditMessage
+	for id, msg := range m.messages {
+		if msg.ExpiresAt != nil && !msg.ExpiresAt.After(now) {
+			expired = append(expired, *msg)
+			delete(m.messages, id)
+		}
+	}
+	if len(expired) > 0 {
+		newOrder := make([]string, 0, len(m.messageOrder))
+		for _, id := range m.messageOrder {
+			if _, ok := m.messages[id]; ok {
+				newOrder = append(newOrder, id)
+			}
+		}
+		m.messageOrder = newOrder
+	}
+	return expired, nil
+}
+
+func (m *MemoryStore) IncrementMessageViews(_ context.Context, messageID string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msg, ok := m.messages[messageID]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	msg.ViewsCount++
+	return msg.ViewsCount, nil
+}
+
+func (m *MemoryStore) AddChannelComment(_ context.Context, c *models.ChannelComment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = time.Now()
+	}
+	m.channelComments[c.PostMsgID] = append(m.channelComments[c.PostMsgID], *c)
+	if msg, ok := m.messages[c.PostMsgID]; ok {
+		msg.CommentCount = len(m.channelComments[c.PostMsgID])
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListChannelComments(_ context.Context, postMsgID string, limit int) ([]models.ChannelComment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	list := m.channelComments[postMsgID]
+	if limit <= 0 || limit > len(list) {
+		limit = len(list)
+	}
+	out := make([]models.ChannelComment, limit)
+	copy(out, list[len(list)-limit:])
+	return out, nil
+}
+
+// --- Admin Console Search, Releases, Invites, Audit Logs & Dashboard ---
+
+func (m *MemoryStore) SearchAllMessages(_ context.Context, query, fromUID, channelID string, limit int) ([]models.AuditMessage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []models.AuditMessage
+	for i := len(m.messageOrder) - 1; i >= 0 && len(out) < limit; i-- {
+		msg, ok := m.messages[m.messageOrder[i]]
+		if !ok {
+			continue
+		}
+		if fromUID != "" && msg.FromUID != fromUID {
+			continue
+		}
+		if channelID != "" && msg.ChannelID != channelID {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(msg.PayloadJSON), q) {
+			continue
+		}
+		out = append(out, *msg)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListReleases(_ context.Context, limit int) ([]models.AppRelease, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	out := make([]models.AppRelease, len(m.releases))
+	copy(out, m.releases)
+	sort.Slice(out, func(i, j int) bool { return out[i].PublishedAt.After(out[j].PublishedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) SetInviteEnabled(_ context.Context, code string, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inv, ok := m.invites[code]
+	if !ok {
+		return ErrNotFound
+	}
+	inv.Enabled = enabled
+	return nil
+}
+
+func (m *MemoryStore) AppendAdminAuditLog(_ context.Context, entry *models.AdminAuditLog) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry.ID = m.nextID
+	m.nextID++
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now()
+	}
+	m.auditLogs = append(m.auditLogs, *entry)
+	if len(m.auditLogs) > 2000 {
+		m.auditLogs = m.auditLogs[len(m.auditLogs)-2000:]
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListAdminAuditLogs(_ context.Context, limit int) ([]models.AdminAuditLog, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	n := len(m.auditLogs)
+	if n == 0 {
+		return []models.AdminAuditLog{}, nil
+	}
+	out := make([]models.AdminAuditLog, 0, min(limit, n))
+	for i := n - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, m.auditLogs[i])
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) GetDashboardStats(_ context.Context) (models.DashboardStats, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	now := time.Now()
+	todayStr := now.Format("2006-01-02")
+
+	stats := models.DashboardStats{
+		TotalUsers:   len(m.users),
+		StickerPacks: len(m.stickerPacks),
+	}
+	for _, u := range m.users {
+		if u.Status == "active" {
+			stats.ActiveUsers++
+		}
+	}
+	for _, g := range m.groups {
+		if g.Kind == models.GroupKindChannel {
+			stats.TotalChannels++
+		} else {
+			stats.TotalGroups++
+		}
+	}
+	for _, mf := range m.mediaFiles {
+		stats.TotalMediaBytes += mf.SizeBytes
+	}
+
+	dayMsgs := make(map[string]int)
+	dayUsers := make(map[string]int)
+	for _, u := range m.users {
+		dayUsers[u.CreatedAt.Format("2006-01-02")]++
+	}
+	for _, msg := range m.messages {
+		stats.TotalMessages++
+		d := msg.CreatedAt.Format("2006-01-02")
+		dayMsgs[d]++
+		if d == todayStr {
+			stats.TodayMessages++
+		}
+		if msg.IsRecalled {
+			stats.RecalledRetained++
+		}
+	}
+	trend := make([]models.DailyMetric, 0, 7)
+	for i := 6; i >= 0; i-- {
+		d := now.AddDate(0, 0, -i).Format("2006-01-02")
+		trend = append(trend, models.DailyMetric{
+			Date:     d,
+			Messages: dayMsgs[d],
+			Users:    dayUsers[d],
+		})
+	}
+	stats.DailyTrend = trend
+	return stats, nil
+}

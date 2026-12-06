@@ -8,8 +8,8 @@ class BrandConfig {
   static const String appNameEn = 'FaDianBao';
   static const String appSubtitle = '私有化多端即时通讯工作台';
   static const String packageId = 'com.fadianbao.im';
-  static const String versionName = '2.2.0';
-  static const int versionCode = 4;
+  static const String versionName = '3.0.0';
+  static const int versionCode = 5;
 
   static const String defaultApiUrl = 'http://127.0.0.1:8080';
   static const String defaultWsUrl = 'ws://127.0.0.1:5200';

@@ -10,3 +10,6 @@ var V2SQL string
 
 //go:embed 003_v22_features.sql
 var V22SQL string
+
+//go:embed 004_v30_telegram_full.sql
+var V30SQL string

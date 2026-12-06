@@ -1,0 +1,156 @@
+// Deterministic bijective ID mapping between FaDianBao string IDs (u_*, g_*, msg_*)
+// and Telegram Web A numeric-string peer IDs / int32 message IDs.
+import { CHANNEL_ID_BASE } from '../../config';
+
+const USER_ID_BASE = 100_000_000;
+const CHANNEL_RAW_BASE = 100_000;
+const EPOCH_BASE_SEC = 1_700_000_000;
+const MAX_MSG_ID = 2_147_000_000;
+
+const goUserToTg = new Map<string, string>();
+const tgToGoUser = new Map<string, string>();
+
+const goGroupToTg = new Map<string, string>();
+const tgToGoGroup = new Map<string, string>();
+
+const goTopicToTg = new Map<string, number>();
+const tgToGoTopic = new Map<string, string>(); // key: `${groupId}:${tgTopicId}` -> goTopicId
+
+const goMsgToTg = new Map<string, number>();
+const tgToGoMsg = new Map<string, string>(); // key: `${tgChatId}:${tgMsgId}` -> goMsgId
+
+let monotonicMsgSeed = 1000;
+
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % 900_000_000;
+}
+
+export function goUserIdToTgId(uid: string): string {
+  if (!uid) return '100000001';
+  const existing = goUserToTg.get(uid);
+  if (existing) return existing;
+
+  // Keep numeric positive IDs if already strictly numeric
+  let tgId: string;
+  if (/^[1-9]\d{4,12}$/.test(uid)) {
+    tgId = uid;
+  } else {
+    let candidate = USER_ID_BASE + fnv1a32(uid);
+    while (tgToGoUser.has(String(candidate)) && tgToGoUser.get(String(candidate)) !== uid) {
+      candidate += 1;
+    }
+    tgId = String(candidate);
+  }
+
+  goUserToTg.set(uid, tgId);
+  tgToGoUser.set(tgId, uid);
+  return tgId;
+}
+
+export function tgIdToGoUserId(tgId: string): string | undefined {
+  return tgToGoUser.get(tgId);
+}
+
+export function goGroupIdToTgId(groupId: string): string {
+  if (!groupId) return String(-CHANNEL_ID_BASE - 100001n);
+  const existing = goGroupToTg.get(groupId);
+  if (existing) return existing;
+
+  let offset = BigInt(CHANNEL_RAW_BASE + fnv1a32(groupId));
+  let tgId = String(-CHANNEL_ID_BASE - offset);
+  while (tgToGoGroup.has(tgId) && tgToGoGroup.get(tgId) !== groupId) {
+    offset += 1n;
+    tgId = String(-CHANNEL_ID_BASE - offset);
+  }
+
+  goGroupToTg.set(groupId, tgId);
+  tgToGoGroup.set(tgId, groupId);
+  return tgId;
+}
+
+export function tgIdToGoGroupId(tgId: string): string | undefined {
+  return tgToGoGroup.get(tgId);
+}
+
+export function resolveGoPeer(tgChatId: string): { channelId: string; channelType: 1 | 2 } | undefined {
+  const groupId = tgToGoGroup.get(tgChatId);
+  if (groupId) {
+    return { channelId: groupId, channelType: 2 };
+  }
+  const userId = tgToGoUser.get(tgChatId);
+  if (userId) {
+    return { channelId: userId, channelType: 1 };
+  }
+  return undefined;
+}
+
+export function goTopicIdToTgId(groupId: string, topicId: string): number {
+  if (!topicId || topicId === 'general') return 1;
+  const key = `${groupId}:${topicId}`;
+  const existing = goTopicToTg.get(key);
+  if (existing) return existing;
+
+  let num = 10 + (fnv1a32(key) % 900_000);
+  while (tgToGoTopic.has(`${groupId}:${num}`) && tgToGoTopic.get(`${groupId}:${num}`) !== topicId) {
+    num += 1;
+  }
+  goTopicToTg.set(key, num);
+  tgToGoTopic.set(`${groupId}:${num}`, topicId);
+  return num;
+}
+
+export function tgTopicIdToGoId(groupId: string, tgTopicId?: number): string | undefined {
+  if (!tgTopicId || tgTopicId <= 1) return undefined;
+  return tgToGoTopic.get(`${groupId}:${tgTopicId}`);
+}
+
+export function goMsgIdToTgNum(tgChatId: string, goMsgId: string, createdAtIso?: string): number {
+  const existing = goMsgToTg.get(goMsgId);
+  if (existing) {
+    tgToGoMsg.set(`${tgChatId}:${existing}`, goMsgId);
+    return existing;
+  }
+
+  let base: number;
+  if (createdAtIso) {
+    const ms = Date.parse(createdAtIso);
+    if (!Number.isNaN(ms)) {
+      const secDelta = Math.max(1, Math.floor(ms / 1000) - EPOCH_BASE_SEC);
+      base = Math.min(MAX_MSG_ID - 10000, secDelta * 10 + (Math.floor(ms % 1000) % 10));
+    } else {
+      base = ++monotonicMsgSeed;
+    }
+  } else {
+    const secDelta = Math.max(1, Math.floor(Date.now() / 1000) - EPOCH_BASE_SEC);
+    base = Math.min(MAX_MSG_ID - 10000, secDelta * 10);
+  }
+
+  let candidate = Math.max(100, base);
+  while (tgToGoMsg.has(`${tgChatId}:${candidate}`) && tgToGoMsg.get(`${tgChatId}:${candidate}`) !== goMsgId) {
+    candidate += 1;
+  }
+
+  goMsgToTg.set(goMsgId, candidate);
+  tgToGoMsg.set(`${tgChatId}:${candidate}`, goMsgId);
+  return candidate;
+}
+
+export function tgMsgNumToGoId(tgChatId: string, tgMsgNum: number): string | undefined {
+  return tgToGoMsg.get(`${tgChatId}:${tgMsgNum}`);
+}
+
+export function clearIdMappings() {
+  goUserToTg.clear();
+  tgToGoUser.clear();
+  goGroupToTg.clear();
+  tgToGoGroup.clear();
+  goTopicToTg.clear();
+  tgToGoTopic.clear();
+  goMsgToTg.clear();
+  tgToGoMsg.clear();
+}

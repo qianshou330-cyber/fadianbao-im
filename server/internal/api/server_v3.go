@@ -1,0 +1,907 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func (s *Server) mountV3Routes(pr chi.Router) {
+	// Account Profile & Multi-Device Session Management
+	pr.Patch("/api/v1/account/profile", s.handleUpdateProfile)
+	pr.Get("/api/v1/account/sessions", s.handleListSessions)
+	pr.Delete("/api/v1/account/sessions/{sessionID}", s.handleRevokeSession)
+	pr.Post("/api/v1/account/sessions/revoke-others", s.handleRevokeOtherSessions)
+
+	// Online Presence & Typing Indicators
+	pr.Get("/api/v1/presence", s.handleGetPresence)
+	pr.Post("/api/v1/presence/typing", s.handleTypingStatus)
+
+	// Multi-Pinned Messages & Auto-Delete Timer
+	pr.Get("/api/v1/channels/pins", s.handleListChannelPins)
+	pr.Post("/api/v1/channels/pins", s.handleAddChannelPin)
+	pr.Delete("/api/v1/channels/pins/{messageID}", s.handleRemoveChannelPin)
+	pr.Post("/api/v1/channels/auto-delete", s.handleSetAutoDelete)
+
+	// Link Rich Preview (SSRF-protected)
+	pr.Get("/api/v1/links/preview", s.handleLinkPreview)
+
+	// Groups, Channels, Invite Links & Forum Topics
+	pr.Patch("/api/v1/groups/{groupID}/settings", s.handleUpdateGroupSettings)
+	pr.Post("/api/v1/groups/join/{inviteSlug}", s.handleJoinGroupByInvite)
+	pr.Delete("/api/v1/groups/{groupID}/members/{uid}", s.handleRemoveGroupMember)
+	pr.Get("/api/v1/groups/{groupID}/topics", s.handleListForumTopics)
+	pr.Post("/api/v1/groups/{groupID}/topics", s.handleCreateForumTopic)
+	pr.Patch("/api/v1/groups/{groupID}/topics/{topicID}", s.handleUpdateForumTopic)
+
+	// Broadcast Channels Views & Post Comments
+	pr.Post("/api/v1/channels/views", s.handleIncrementViews)
+	pr.Get("/api/v1/channels/{channelID}/posts/{postMsgID}/comments", s.handleListChannelComments)
+	pr.Post("/api/v1/channels/{channelID}/posts/{postMsgID}/comments", s.handleAddChannelComment)
+
+	// WebRTC 1v1 Audio/Video Calls & Screen Share Signaling
+	pr.Get("/api/v1/calls/ice-servers", s.handleGetICEServers)
+	pr.Post("/api/v1/calls/signal", s.handleCallSignal)
+}
+
+// EnsureTestAccounts seeds two ordinary friend accounts (test01 & test02) plus
+// a shared test group when SEED_TEST_ACCOUNTS=true so users can immediately test
+// real-time two-device online chat out of the box.
+func (s *Server) EnsureTestAccounts(ctx context.Context) error {
+	if !s.cfg.SeedTestAccounts {
+		return nil
+	}
+	pass := s.cfg.TestAccountPassword
+	if len(pass) < 6 {
+		pass = "Test123456!"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+
+	seeds := []struct {
+		uid      string
+		username string
+		nickname string
+		bio      string
+	}{
+		{"u_test01", "test01", "测试一号", "发电报测试账号 #1（普通用户）"},
+		{"u_test02", "test02", "测试二号", "发电报测试账号 #2（普通用户）"},
+	}
+
+	var uids []string
+	for _, seed := range seeds {
+		ex, err := s.store.GetUserByUsernameOrPhone(ctx, seed.username)
+		if err == nil {
+			uids = append(uids, ex.UID)
+			continue
+		}
+		u := &models.User{
+			UID:           seed.uid,
+			Username:      seed.username,
+			Nickname:      seed.nickname,
+			Bio:           seed.bio,
+			PasswordHash:  string(hash),
+			Role:          models.RoleMember,
+			Status:        "active",
+			OnlinePrivacy: "everyone",
+		}
+		if err := s.store.CreateUser(ctx, u); err != nil && !errors.Is(err, store.ErrConflict) {
+			return err
+		}
+		uids = append(uids, u.UID)
+	}
+
+	if len(uids) == 2 {
+		_ = s.store.AddFriend(ctx, uids[0], uids[1], "")
+		_ = s.store.AddFriend(ctx, uids[1], uids[0], "")
+
+		const testGroupID = "g_fdb_test_room"
+		if _, err := s.store.GetGroup(ctx, testGroupID); err != nil {
+			g := &models.Group{
+				GroupID:      testGroupID,
+				Name:         "发电报在线测试群",
+				Kind:         models.GroupKindForum,
+				Description:  "用于 test01 与 test02 实测在线群聊、多图原图、动态贴纸与音视频通话",
+				OwnerUID:     uids[0],
+				Announcement: "欢迎使用发电报 v3.0！可以直接拖拽原图、发 .tgs 贴纸或发起音视频通话。",
+				InviteSlug:   "fdb-test-room",
+				MemberUIDs:   uids,
+			}
+			_ = s.store.CreateGroup(ctx, g)
+			_ = s.hub.UpsertChannel(ctx, testGroupID, models.ChannelTypeGroup, uids)
+			_ = s.store.CreateForumTopic(ctx, &models.ForumTopic{
+				TopicID:    "t_general",
+				GroupID:    testGroupID,
+				Title:      "综合大厅",
+				IconEmoji:  "💬",
+				IconColor:  "#40A7E3",
+				CreatorUID: uids[0],
+				IsPinned:   true,
+			})
+			_ = s.store.CreateForumTopic(ctx, &models.ForumTopic{
+				TopicID:    "t_media",
+				GroupID:    testGroupID,
+				Title:      "原图与文件联调",
+				IconEmoji:  "🖼️",
+				IconColor:  "#22C55E",
+				CreatorUID: uids[0],
+			})
+		}
+		log.Printf("Seeded 2 ready-to-chat ordinary accounts: test01 & test02 (mutual friends + group %s)", testGroupID)
+	}
+	return nil
+}
+
+// StartExpirySweeper periodically deletes auto-delete messages past their ExpiresAt
+// and notifies online clients via WebSocket.
+func (s *Server) StartExpirySweeper(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			expired, err := s.store.DeleteExpiredMessages(ctx, time.Now())
+			if err != nil || len(expired) == 0 {
+				continue
+			}
+			for _, m := range expired {
+				payload, _ := json.Marshal(map[string]any{
+					"message_id":   m.MessageID,
+					"channel_id":   m.ChannelID,
+					"channel_type": m.ChannelType,
+					"reason":       "auto_delete_expired",
+				})
+				s.hub.BroadcastAll(wshub.Event{
+					Type:        "message.deleted",
+					ChannelID:   m.ChannelID,
+					ChannelType: m.ChannelType,
+					Payload:     payload,
+					Timestamp:   time.Now().UnixMilli(),
+				})
+			}
+		}
+	}
+}
+
+// handleWebSocket upgrades `/ws?token=<jwt>` to a live full-duplex IM & WebRTC signaling channel.
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	rawToken := strings.TrimSpace(r.URL.Query().Get("token"))
+	if rawToken == "" {
+		hdr := r.Header.Get("Authorization")
+		if strings.HasPrefix(hdr, "Bearer ") {
+			rawToken = strings.TrimPrefix(hdr, "Bearer ")
+		}
+	}
+	if rawToken == "" {
+		writeErr(w, http.StatusUnauthorized, "missing ws token")
+		return
+	}
+	claims := &Claims{}
+	tok, err := jwt.ParseWithClaims(rawToken, claims, func(token *jwt.Token) (any, error) {
+		return []byte(s.cfg.JWTSecret), nil
+	})
+	if err != nil || !tok.Valid {
+		writeErr(w, http.StatusUnauthorized, "invalid ws token")
+		return
+	}
+	if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+		writeErr(w, http.StatusUnauthorized, "session revoked")
+		return
+	}
+	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil || u.Status != "active" {
+		writeErr(w, http.StatusForbidden, "account disabled")
+		return
+	}
+
+	// Ensure hub knows all groups this user belongs to so group messages route immediately
+	if groups, err := s.store.ListGroupsForUser(r.Context(), claims.UID); err == nil {
+		for _, g := range groups {
+			_ = s.hub.UpsertChannel(r.Context(), g.GroupID, models.ChannelTypeGroup, g.MemberUIDs)
+		}
+	}
+
+	sid := claims.SessionID
+	if sid == "" {
+		sid = "ws_" + randomHex(6)
+	}
+	platform := strings.TrimSpace(r.URL.Query().Get("platform"))
+	if platform == "" {
+		platform = "web"
+	}
+
+	s.hub.ServeWS(w, r, claims.UID, sid, platform, s.handleWSClientFrame)
+}
+
+func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
+	var frame struct {
+		Type        string          `json:"type"`
+		ChannelID   string          `json:"channel_id"`
+		ChannelType uint8           `json:"channel_type"`
+		TargetUID   string          `json:"target_uid"`
+		Action      string          `json:"action"`
+		Payload     json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		return
+	}
+	switch frame.Type {
+	case "ping":
+		_ = s.store.TouchSession(context.Background(), sessionID)
+		s.hub.PushToUIDs([]string{uid}, wshub.Event{
+			Type:      "pong",
+			TargetUID: uid,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	case "typing":
+		s.broadcastTyping(uid, frame.ChannelID, frame.ChannelType, frame.Action)
+	case "call.signal":
+		if frame.TargetUID != "" {
+			s.hub.PushToUIDs([]string{frame.TargetUID}, wshub.Event{
+				Type:      "call.signal",
+				FromUID:   uid,
+				TargetUID: frame.TargetUID,
+				Payload:   frame.Payload,
+				Timestamp: time.Now().UnixMilli(),
+			})
+		}
+	}
+}
+
+func (s *Server) broadcastTyping(fromUID, channelID string, channelType uint8, action string) {
+	if channelID == "" {
+		return
+	}
+	if action == "" {
+		action = "typing"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"from_uid":     fromUID,
+		"channel_id":   channelID,
+		"channel_type": channelType,
+		"action":       action,
+	})
+	evt := wshub.Event{
+		Type:        "typing.update",
+		ChannelID:   channelID,
+		ChannelType: channelType,
+		FromUID:     fromUID,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	}
+	if channelType == models.ChannelTypePerson {
+		s.hub.PushToUIDs([]string{channelID}, evt)
+		return
+	}
+	if g, err := s.store.GetGroup(context.Background(), channelID); err == nil {
+		var peers []string
+		for _, m := range g.MemberUIDs {
+			if m != fromUID {
+				peers = append(peers, m)
+			}
+		}
+		s.hub.PushToUIDs(peers, evt)
+	}
+}
+
+func (s *Server) resolvedWSURL(r *http.Request) string {
+	if s.cfg.PublicWSURL != "" {
+		return s.cfg.PublicWSURL
+	}
+	scheme := "ws"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "wss"
+	}
+	host := r.Host
+	if host == "" {
+		host = "127.0.0.1:" + s.cfg.Port
+	}
+	return scheme + "://" + host + "/ws"
+}
+
+// --- Profile & Multi-Device Session Handlers ---
+
+func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Nickname      string `json:"nickname"`
+		Bio           string `json:"bio"`
+		AvatarURL     string `json:"avatar_url"`
+		OnlinePrivacy string `json:"online_privacy"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	u, err := s.store.UpdateUserProfile(r.Context(), claims.UID,
+		strings.TrimSpace(req.Nickname), strings.TrimSpace(req.Bio),
+		strings.TrimSpace(req.AvatarURL), strings.TrimSpace(req.OnlinePrivacy))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	sessions, err := s.store.ListSessions(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"current_session_id": claims.SessionID,
+		"sessions":           sessions,
+	})
+}
+
+func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	sid := chi.URLParam(r, "sessionID")
+	if err := s.store.RevokeSession(r.Context(), claims.UID, sid); err != nil {
+		writeErr(w, http.StatusNotFound, "session not found")
+		return
+	}
+	s.hub.KickSession(claims.UID, sid, "revoked_by_user")
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": sid})
+}
+
+func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	sessions, _ := s.store.ListSessions(r.Context(), claims.UID)
+	if err := s.store.RevokeOtherSessions(r.Context(), claims.UID, claims.SessionID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	kicked := 0
+	for _, sess := range sessions {
+		if sess.SessionID != claims.SessionID {
+			if s.hub.KickSession(claims.UID, sess.SessionID, "revoked_other_sessions") {
+				kicked++
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "kicked_live": kicked})
+}
+
+// --- Presence & Typing Handlers ---
+
+func (s *Server) handleGetPresence(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.URL.Query().Get("uids"))
+	if raw == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"presence": map[string]any{}})
+		return
+	}
+	res := make(map[string]any)
+	for _, uid := range strings.Split(raw, ",") {
+		uid = strings.TrimSpace(uid)
+		if uid == "" {
+			continue
+		}
+		u, err := s.store.GetUserByUID(r.Context(), uid)
+		if err != nil {
+			continue
+		}
+		online := s.hub.IsOnline(uid)
+		if u.OnlinePrivacy == "nobody" {
+			online = false
+		}
+		var lastSeen string
+		if u.LastSeenAt != nil && u.OnlinePrivacy != "nobody" {
+			lastSeen = u.LastSeenAt.UTC().Format(time.RFC3339)
+		}
+		res[uid] = map[string]any{
+			"online":       online,
+			"last_seen_at": lastSeen,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"presence": res})
+}
+
+func (s *Server) handleTypingStatus(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		Action      string `json:"action"` // typing | recording_voice | uploading_photo | cancel
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	s.broadcastTyping(claims.UID, req.ChannelID, req.ChannelType, req.Action)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Multi-Pins & Auto-Delete Timer Handlers ---
+
+func (s *Server) handleListChannelPins(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	chID := r.URL.Query().Get("channel_id")
+	chType := uint8(1)
+	if v, err := strconv.Atoi(r.URL.Query().Get("channel_type")); err == nil && v > 0 {
+		chType = uint8(v)
+	}
+	key := auditChannelKey(claims.UID, chID, chType)
+	pins, err := s.store.ListChannelPins(r.Context(), key, chType)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pins": pins})
+}
+
+func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		MessageID   string `json:"message_id"`
+		PreviewText string `json:"preview_text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	pin := &models.PinnedMessage{
+		ChannelID:   key,
+		ChannelType: req.ChannelType,
+		MessageID:   req.MessageID,
+		PreviewText: req.PreviewText,
+		PinnedBy:    claims.UID,
+		PinnedAt:    time.Now(),
+	}
+	if err := s.store.AddChannelPin(r.Context(), pin); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pins, _ := s.store.ListChannelPins(r.Context(), key, req.ChannelType)
+	writeJSON(w, http.StatusOK, map[string]any{"pin": pin, "pins": pins})
+}
+
+func (s *Server) handleRemoveChannelPin(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	msgID := chi.URLParam(r, "messageID")
+	chID := r.URL.Query().Get("channel_id")
+	chType := uint8(1)
+	if v, err := strconv.Atoi(r.URL.Query().Get("channel_type")); err == nil && v > 0 {
+		chType = uint8(v)
+	}
+	key := auditChannelKey(claims.UID, chID, chType)
+	_ = s.store.RemoveChannelPin(r.Context(), key, chType, msgID)
+	pins, _ := s.store.ListChannelPins(r.Context(), key, chType)
+	writeJSON(w, http.StatusOK, map[string]any{"pins": pins})
+}
+
+func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID        string `json:"channel_id"`
+		ChannelType      uint8  `json:"channel_type"`
+		AutoDeleteTTLSec int    `json:"auto_delete_ttl_sec"`
+		ProtectContent   bool   `json:"protect_content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.AutoDeleteTTLSec < 0 {
+		req.AutoDeleteTTLSec = 0
+	}
+	pref := models.ChannelPref{
+		UserUID:          claims.UID,
+		ChannelID:        req.ChannelID,
+		ChannelType:      req.ChannelType,
+		AutoDeleteTTLSec: req.AutoDeleteTTLSec,
+		ProtectContent:   req.ProtectContent,
+	}
+	if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pref": pref})
+}
+
+// --- SSRF-Safe Link Rich Preview ---
+
+var (
+	rxTitle   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	rxOgTitle = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']`)
+	rxOgDesc  = regexp.MustCompile(`(?is)<meta[^>]+(?:property=["']og:description["']|name=["']description["'])[^>]+content=["']([^"']+)["']`)
+	rxOgImage = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']`)
+	rxOgSite  = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']`)
+)
+
+func isPrivateOrBlockedHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	}
+	ips, err := net.LookupIP(h)
+	if err != nil {
+		return true
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		writeErr(w, http.StatusBadRequest, "invalid url")
+		return
+	}
+	if isPrivateOrBlockedHost(u.Hostname()) {
+		writeErr(w, http.StatusForbidden, "private or loopback host blocked")
+		return
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	req.Header.Set("User-Agent", "FaDianBaoLinkPreview/3.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "fetch preview failed")
+		return
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	htmlStr := string(bodyBytes)
+
+	preview := models.LinkPreview{
+		URL:      u.String(),
+		SiteName: u.Hostname(),
+	}
+	if m := rxOgTitle.FindStringSubmatch(htmlStr); len(m) > 1 {
+		preview.Title = strings.TrimSpace(m[1])
+	} else if m := rxTitle.FindStringSubmatch(htmlStr); len(m) > 1 {
+		preview.Title = strings.TrimSpace(m[1])
+	}
+	if m := rxOgDesc.FindStringSubmatch(htmlStr); len(m) > 1 {
+		preview.Description = strings.TrimSpace(m[1])
+	}
+	if m := rxOgImage.FindStringSubmatch(htmlStr); len(m) > 1 {
+		preview.ImageURL = strings.TrimSpace(m[1])
+	}
+	if m := rxOgSite.FindStringSubmatch(htmlStr); len(m) > 1 {
+		preview.SiteName = strings.TrimSpace(m[1])
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"preview": preview})
+}
+
+// --- Groups, Invite Slugs, Slow Mode, Forum Topics & Channel Comments ---
+
+func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "group not found")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
+		return
+	}
+	var req struct {
+		Name         *string `json:"name"`
+		Description  *string `json:"description"`
+		Announcement *string `json:"announcement"`
+		InviteSlug   *string `json:"invite_slug"`
+		SlowModeSec  *int    `json:"slow_mode_sec"`
+		IsMutedAll   *bool   `json:"is_muted_all"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	updated, err := s.store.UpdateGroupSettings(r.Context(), gid, req.Name, req.Description, req.Announcement, req.InviteSlug, req.SlowModeSec, req.IsMutedAll)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
+}
+
+func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	slug := chi.URLParam(r, "inviteSlug")
+	g, err := s.store.GetGroupByInviteSlug(r.Context(), slug)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "邀请链接无效或已失效")
+		return
+	}
+	if err := s.store.AddGroupMembers(r.Context(), g.GroupID, []string{claims.UID}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.hub.AddSubscribers(r.Context(), g.GroupID, models.ChannelTypeGroup, []string{claims.UID})
+	updated, _ := s.store.GetGroup(r.Context(), g.GroupID)
+	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
+}
+
+func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	targetUID := chi.URLParam(r, "uid")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "group not found")
+		return
+	}
+	if g.OwnerUID != claims.UID && claims.UID != targetUID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)
+	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListForumTopics(w http.ResponseWriter, r *http.Request) {
+	gid := chi.URLParam(r, "groupID")
+	topics, err := s.store.ListForumTopics(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"topics": topics})
+}
+
+func (s *Server) handleCreateForumTopic(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	var req struct {
+		Title     string `json:"title"`
+		IconEmoji string `json:"icon_emoji"`
+		IconColor string `json:"icon_color"`
+		IsPinned  bool   `json:"is_pinned"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Title = strings.TrimSpace(req.Title)
+	if req.Title == "" {
+		writeErr(w, http.StatusBadRequest, "话题标题不能为空")
+		return
+	}
+	if req.IconEmoji == "" {
+		req.IconEmoji = "💬"
+	}
+	if req.IconColor == "" {
+		req.IconColor = "#40A7E3"
+	}
+	topic := &models.ForumTopic{
+		TopicID:    "t_" + randomHex(6),
+		GroupID:    gid,
+		Title:      req.Title,
+		IconEmoji:  req.IconEmoji,
+		IconColor:  req.IconColor,
+		CreatorUID: claims.UID,
+		IsPinned:   req.IsPinned,
+	}
+	if err := s.store.CreateForumTopic(r.Context(), topic); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if g, err := s.store.GetGroup(r.Context(), gid); err == nil {
+		payload, _ := json.Marshal(topic)
+		s.hub.PushToUIDs(g.MemberUIDs, wshub.Event{
+			Type:        "topic.updated",
+			ChannelID:   gid,
+			ChannelType: models.ChannelTypeGroup,
+			Payload:     payload,
+			Timestamp:   time.Now().UnixMilli(),
+		})
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"topic": topic})
+}
+
+func (s *Server) handleUpdateForumTopic(w http.ResponseWriter, r *http.Request) {
+	gid := chi.URLParam(r, "groupID")
+	tid := chi.URLParam(r, "topicID")
+	var req struct {
+		Title    *string `json:"title"`
+		IsPinned *bool   `json:"is_pinned"`
+		IsClosed *bool   `json:"is_closed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	updated, err := s.store.UpdateForumTopic(r.Context(), gid, tid, req.Title, req.IsPinned, req.IsClosed)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "topic not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"topic": updated})
+}
+
+func (s *Server) handleIncrementViews(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MessageIDs []string `json:"message_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	counts := make(map[string]int, len(req.MessageIDs))
+	for _, id := range req.MessageIDs {
+		if v, err := s.store.IncrementMessageViews(r.Context(), id); err == nil {
+			counts[id] = v
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"views": counts})
+}
+
+func (s *Server) handleListChannelComments(w http.ResponseWriter, r *http.Request) {
+	postID := chi.URLParam(r, "postMsgID")
+	comments, err := s.store.ListChannelComments(r.Context(), postID, 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"comments": comments})
+}
+
+func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	chID := chi.URLParam(r, "channelID")
+	postID := chi.URLParam(r, "postMsgID")
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+		writeErr(w, http.StatusBadRequest, "评论内容不能为空")
+		return
+	}
+	u, _ := s.store.GetUserByUID(r.Context(), claims.UID)
+	fromName := claims.Username
+	if u != nil && u.Nickname != "" {
+		fromName = u.Nickname
+	}
+	c := &models.ChannelComment{
+		CommentID: "cmt_" + randomHex(6),
+		ChannelID: chID,
+		PostMsgID: postID,
+		FromUID:   claims.UID,
+		FromName:  fromName,
+		Text:      strings.TrimSpace(req.Text),
+	}
+	if err := s.store.AddChannelComment(r.Context(), c); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"comment": c})
+}
+
+// --- WebRTC 1v1 Audio/Video Call & Screen Share Signaling ---
+
+func (s *Server) handleGetICEServers(w http.ResponseWriter, _ *http.Request) {
+	var parsed any
+	if err := json.Unmarshal([]byte(s.cfg.ICEServersJSON), &parsed); err != nil {
+		parsed = []map[string]any{
+			{"urls": []string{"stun:stun.l.google.com:19302"}},
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ice_servers": parsed})
+}
+
+func (s *Server) handleCallSignal(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		CallID      string          `json:"call_id"`
+		TargetUID   string          `json:"target_uid"`
+		SignalType  string          `json:"signal_type"` // offer | answer | ice | ringing | accept | reject | hangup
+		IsVideo     bool            `json:"is_video"`
+		ScreenShare bool            `json:"screen_share"`
+		SDP         string          `json:"sdp,omitempty"`
+		Candidate   json.RawMessage `json:"candidate,omitempty"`
+		Reason      string          `json:"reason,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.TargetUID == "" || req.SignalType == "" {
+		writeErr(w, http.StatusBadRequest, "target_uid and signal_type required")
+		return
+	}
+	if req.CallID == "" {
+		req.CallID = "call_" + randomHex(6)
+	}
+	u, _ := s.store.GetUserByUID(r.Context(), claims.UID)
+	callerName := claims.Username
+	if u != nil && u.Nickname != "" {
+		callerName = u.Nickname
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"call_id":      req.CallID,
+		"from_uid":     claims.UID,
+		"from_name":    callerName,
+		"target_uid":   req.TargetUID,
+		"signal_type":  req.SignalType,
+		"is_video":     req.IsVideo,
+		"screen_share": req.ScreenShare,
+		"sdp":          req.SDP,
+		"candidate":    req.Candidate,
+		"reason":       req.Reason,
+	})
+	s.hub.PushToUIDs([]string{req.TargetUID}, wshub.Event{
+		Type:      "call.signal",
+		FromUID:   claims.UID,
+		TargetUID: req.TargetUID,
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"call_id":     req.CallID,
+		"peer_online": s.hub.IsOnline(req.TargetUID),
+	})
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		return strings.TrimSpace(parts[0])
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func formatAuditDetail(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
+}

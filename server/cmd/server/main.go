@@ -20,15 +20,27 @@ func main() {
 	defer stop()
 
 	var st store.Store
+	var memStore *store.MemoryStore
 	if cfg.DatabaseURL != "" {
 		pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL)
 		if err != nil {
 			log.Fatalf("connect postgres failed: %v", err)
 		}
 		st = pg
+		log.Println("Connected to PostgreSQL storage")
 	} else {
-		log.Println("DATABASE_URL not set; running with in-memory store (dev mode)")
-		st = store.NewMemoryStore()
+		memStore = store.NewMemoryStore()
+		if cfg.DataFile != "" {
+			if err := memStore.EnableSnapshot(cfg.DataFile); err != nil {
+				log.Printf("warn: load snapshot %s failed: %v", cfg.DataFile, err)
+			} else {
+				log.Printf("Using atomic snapshot persistence at %s", cfg.DataFile)
+			}
+			go memStore.StartSnapshotLoop(ctx)
+		} else {
+			log.Println("DATABASE_URL/DATA_FILE not set; running in-memory store")
+		}
+		st = memStore
 	}
 	defer st.Close()
 
@@ -36,10 +48,16 @@ func main() {
 		log.Fatalf("init schema failed: %v", err)
 	}
 
-	wk := wukong.NewClient(cfg.WuKongAPIURL)
+	var wk wukong.Messenger
+	if cfg.WuKongAPIURL != "" {
+		wk = wukong.NewClient(cfg.WuKongAPIURL)
+	}
 	srv := api.NewServer(cfg, st, wk)
 	if err := srv.EnsureDefaultAdmin(ctx); err != nil {
 		log.Fatalf("ensure default admin failed: %v", err)
+	}
+	if err := srv.EnsureTestAccounts(ctx); err != nil {
+		log.Fatalf("ensure test accounts failed: %v", err)
 	}
 
 	httpSrv := &http.Server{
@@ -53,10 +71,15 @@ func main() {
 	}
 
 	go srv.StartScheduler(ctx)
+	go srv.StartExpirySweeper(ctx)
 
 	go func() {
-		log.Printf("发电报 im-api v2.2.0 listening on :%s (Cluster=%s WuKongIM=%s RateLimit=%v)",
-			cfg.Port, cfg.ClusterID, cfg.WuKongAPIURL, cfg.RateLimitEnabled)
+		engine := "builtin-ws"
+		if cfg.WuKongAPIURL != "" {
+			engine = "wukongim:" + cfg.WuKongAPIURL
+		}
+		log.Printf("发电报 im-api v3.0.0 listening on :%s (Cluster=%s Engine=%s AdminUI=/admin/ WS=/ws SeedTests=%v)",
+			cfg.Port, cfg.ClusterID, engine, cfg.SeedTestAccounts)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

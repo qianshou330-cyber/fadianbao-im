@@ -1,0 +1,77 @@
+.list {
+  position: sticky;
+  z-index: 1;
+  top: 3.5rem;
+
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+  align-items: center;
+  justify-content: center;
+
+  // The list spans the scroller padding, so the first item is never partially obscured and the pinned bar reaches
+  // both edges of the glass
+  margin-inline: -0.5rem calc(-1 * max(0.5rem - var(--scrollbar-width), 0px));
+  padding-block: 0.25rem;
+  padding-inline: 0.5rem max(0.5rem - var(--scrollbar-width), 0px);
+  border-bottom: 0.0625rem solid transparent;
+
+  font-size: 0.875rem;
+
+  transition: border-color 0.2s ease;
+
+  // The list covers the gifts with the bar color only while pinned under the header, and stays clear on the glass.
+  // The color comes at once, as a fading one would let the gifts show through.
+  &.pinned {
+    border-bottom-color: var(--color-borders);
+    background-color: var(--color-background);
+  }
+}
+
+.item-selected,
+.item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  width: auto;
+  padding: 0.375rem 0.75rem;
+  border-radius: 1rem;
+
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+
+  transition: background-color 0.15s;
+
+  &:hover {
+    cursor: pointer;
+    background-color: var(--color-background-secondary-accent);
+  }
+}
+
+.selected-item {
+  color: var(--color-text-secondary);
+  background-color: var(--color-background-secondary);
+}
+
+:global(html.theme-dark) {
+
+  .item-selected,
+  .item {
+    &:hover {
+      background-color: rgba(255, 255, 255, 0.05);
+    }
+  }
+
+  .selected-item {
+    background-color: rgba(255, 255, 255, 0.1);
+  }
+}
+
+.star {
+  margin-right: 0.1875rem;
+}

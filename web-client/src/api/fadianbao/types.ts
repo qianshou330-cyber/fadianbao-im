@@ -1,0 +1,164 @@
+// Go v3.0 Backend DTOs for FaDianBao (发电报)
+
+export interface GoUser {
+  id?: number;
+  uid: string;
+  username: string;
+  phone?: string;
+  nickname: string;
+  avatar_url?: string;
+  bio?: string;
+  role: string;
+  status?: string;
+  online_privacy?: string;
+  online?: boolean;
+  last_seen_at?: string;
+  created_at?: string;
+}
+
+export interface GoContact {
+  uid: string;
+  username: string;
+  nickname: string;
+  avatar_url?: string;
+  bio?: string;
+  role?: string;
+  remark?: string;
+  online?: boolean;
+  last_seen_at?: string;
+}
+
+export interface GoGroup {
+  group_id: string;
+  name: string;
+  kind?: 'group' | 'channel' | 'forum' | string;
+  description?: string;
+  avatar_url?: string;
+  owner_uid: string;
+  announcement?: string;
+  invite_slug?: string;
+  slow_mode_sec?: number;
+  is_muted_all?: boolean;
+  member_uids: string[];
+  member_titles?: Record<string, string>;
+  created_at?: string;
+}
+
+export interface GoForumTopic {
+  topic_id: string;
+  group_id: string;
+  title: string;
+  icon_emoji?: string;
+  icon_color?: string;
+  creator_uid?: string;
+  is_pinned?: boolean;
+  is_closed?: boolean;
+  message_count?: number;
+  last_message_at?: string;
+  created_at?: string;
+}
+
+export interface GoAuditMessage {
+  message_id: string;
+  channel_id: string;
+  channel_type: number;
+  topic_id?: string;
+  from_uid: string;
+  msg_type: number;
+  payload_json: string;
+  is_edited?: boolean;
+  edit_history_json?: string;
+  is_recalled?: boolean;
+  recalled_by?: string;
+  recalled_at?: string;
+  expires_at?: string;
+  views_count?: number;
+  comment_count?: number;
+  link_preview_json?: string;
+  created_at?: string;
+}
+
+export interface GoFolderItem {
+  channel_id: string;
+  channel_type: number;
+}
+
+export interface GoFolder {
+  id: string;
+  owner_uid: string;
+  name: string;
+  color_hex?: string;
+  icon_name?: string;
+  sort_order: number;
+  items: GoFolderItem[];
+  created_at?: string;
+}
+
+export interface GoUserSession {
+  session_id: string;
+  uid: string;
+  device_name: string;
+  platform: string;
+  ip_addr: string;
+  user_agent: string;
+  created_at: string;
+  last_active_at: string;
+  revoked_at?: string;
+}
+
+export interface GoPinnedMessage {
+  channel_id: string;
+  channel_type: number;
+  message_id: string;
+  preview_text?: string;
+  pinned_by?: string;
+  pinned_at?: string;
+}
+
+export interface GoPollOption {
+  index: number;
+  text: string;
+  voter_uids?: string[];
+  vote_count: number;
+}
+
+export interface GoPoll {
+  poll_id: string;
+  channel_id: string;
+  channel_type: number;
+  creator_uid: string;
+  question: string;
+  options: GoPollOption[];
+  multi_select?: boolean;
+  anonymous?: boolean;
+  closed?: boolean;
+  created_at?: string;
+}
+
+export interface GoChannelComment {
+  comment_id: string;
+  channel_id: string;
+  post_msg_id: string;
+  from_uid: string;
+  from_name: string;
+  text: string;
+  created_at: string;
+}
+
+export interface GoLinkPreview {
+  url: string;
+  title?: string;
+  description?: string;
+  site_name?: string;
+  image_url?: string;
+}
+
+export interface GoWSEvent {
+  type: string;
+  channel_id?: string;
+  channel_type?: number;
+  from_uid?: string;
+  target_uid?: string;
+  payload?: any;
+  ts?: number;
+}

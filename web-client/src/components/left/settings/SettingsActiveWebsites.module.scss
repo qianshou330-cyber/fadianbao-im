@@ -1,0 +1,34 @@
+.avatar {
+  width: 2rem;
+  height: 2rem;
+  margin-inline-end: 1.5rem;
+  border-radius: 0.5rem;
+  :global(.avatar-media) {
+    border-radius: 0.5rem;
+  }
+}
+
+.clear-help {
+  margin-top: 0.5rem !important;
+  margin-bottom: 0 !important;
+}
+
+.subtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.infoRow {
+  display: block;
+  color: var(--color-text);
+}
+
+.placeRow {
+  display: block;
+  margin-top: 0.125rem;
+}
+
+.botName {
+  overflow: hidden;
+}

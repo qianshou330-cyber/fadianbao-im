@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: fadianbao-im-server
+    runtime: docker
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    plan: free
+    region: singapore
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: HTTP_ADDR
+        value: ":8080"
+      - key: PORT
+        value: "8080"
+      - key: WUKONG_API_URL
+        value: ""
+      - key: DATA_FILE
+        value: "/data/state.json"
+      - key: MEDIA_DIR
+        value: "/data/media"
+      - key: SEED_TEST_ACCOUNTS
+        value: "true"
+      - key: TEST_ACCOUNT_PASSWORD
+        value: "Test123456!"
+      - key: ADMIN_USERNAME
+        value: "admin"
+      - key: ADMIN_PASSWORD
+        value: "Admin123456!"
+      - key: REGISTER_REQUIRE_INVITE
+        value: "false"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: "*"

@@ -1,0 +1,67 @@
+@use "../../../styles/mixins";
+
+.CustomSendMenu {
+  position: relative;
+  bottom: 3rem;
+
+  .is-pointer-env & {
+    > .backdrop {
+      position: absolute;
+      top: -0.5rem;
+      right: 0;
+      left: auto;
+
+      width: 3.5rem;
+    }
+  }
+
+  .media-disabled > button {
+    white-space: normal;
+  }
+
+  .bubble {
+    width: 16rem;
+  }
+
+  &.with-effects .bubble {
+    overflow: initial;
+    background: none !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+
+    @include mixins.glass-parts-fade(".ReactionSelector");
+
+    // For the effect picker, the bar hides through its parts as well
+    > .ReactionSelector-hidden {
+      transition: 300ms opacity;
+
+      > * {
+        opacity: 0;
+      }
+    }
+  }
+
+  &.with-effects &_items {
+    padding: 0.25rem 0;
+    border-radius: var(--border-radius-menu);
+
+    corner-shape: squircle;
+
+    @include mixins.glass-menu;
+
+    &-hidden {
+      opacity: 0;
+      transition: 300ms opacity;
+    }
+
+    @media (min-width: 600px) {
+      margin-inline-end: 2.75rem;
+    }
+  }
+
+  .ReactionSelector {
+    position: absolute;
+    top: 0;
+    transform: translateY(calc(-100% - 0.5rem));
+  }
+}

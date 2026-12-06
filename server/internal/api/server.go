@@ -21,6 +21,7 @@ import (
 	"fadianbao/server/internal/config"
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
 	"fadianbao/server/internal/wukong"
 
 	"github.com/go-chi/chi/v5"
@@ -35,9 +36,10 @@ type ctxKey string
 const ctxClaimsKey ctxKey = "claims"
 
 type Claims struct {
-	UID      string `json:"uid"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
+	UID       string `json:"uid"`
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	SessionID string `json:"sid,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -45,17 +47,34 @@ type Server struct {
 	cfg       config.Config
 	store     store.Store
 	messenger wukong.Messenger
+	hub       *wshub.Hub
 	router    chi.Router
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
+	var hub *wshub.Hub
+	if existing, ok := msg.(*wshub.Hub); ok && existing != nil {
+		hub = existing
+	} else {
+		hub = wshub.NewHub(msg)
+	}
+	hub.SetPresenceHook(func(uid string, online bool) {
+		if !online {
+			_ = st.UpdateUserLastSeen(context.Background(), uid, time.Now())
+		}
+	})
 	s := &Server{
 		cfg:       cfg,
 		store:     st,
-		messenger: msg,
+		messenger: hub,
+		hub:       hub,
 	}
 	s.router = s.routes()
 	return s
+}
+
+func (s *Server) Hub() *wshub.Hub {
+	return s.hub
 }
 
 func (s *Server) Handler() http.Handler {
@@ -71,12 +90,14 @@ func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
 		return err
 	}
 	u := &models.User{
-		UID:          "u_admin",
-		Username:     s.cfg.AdminUsername,
-		Nickname:     "超级管理员",
-		PasswordHash: string(hash),
-		Role:         models.RoleSuperAdmin,
-		Status:       "active",
+		UID:           "u_admin",
+		Username:      s.cfg.AdminUsername,
+		Nickname:      "超级管理员",
+		Bio:           "发电报系统超级管理员",
+		PasswordHash:  string(hash),
+		Role:          models.RoleSuperAdmin,
+		Status:        "active",
+		OnlinePrivacy: "everyone",
 	}
 	if err := s.store.CreateUser(ctx, u); err != nil && !errors.Is(err, store.ErrConflict) {
 		return err
@@ -103,7 +124,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeadersMiddleware)
 	r.Use(corsMiddleware)
-	r.Use(maxBodyBytesMiddleware(4 << 20))
+	r.Use(maxBodyBytesMiddleware(16 << 20))
 
 	var authLimiter *IPRateLimiter
 	if s.cfg.RateLimitEnabled {
@@ -111,6 +132,12 @@ func (s *Server) routes() chi.Router {
 		r.Use(genLimiter.Middleware("api"))
 		authLimiter = NewIPRateLimiter(0.5, 20, s.cfg.TrustedProxyCIDRs)
 	}
+
+	// Standalone Admin Console Web UI at /admin/
+	s.mountAdminConsoleStatic(r)
+
+	// Built-in full-duplex WebSocket endpoint (works on single-port free cloud hosts!)
+	r.Get("/ws", s.handleWebSocket)
 
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
@@ -165,10 +192,12 @@ func (s *Server) routes() chi.Router {
 		// Media upload
 		pr.Post("/api/v1/media/upload", s.handleMediaUpload)
 
-		// v2.0.0 feature routes (pin, reactions, forward, polls, scheduled, prefs)
+		// v2.0.0 & v2.2.0 feature routes
 		s.mountV2Routes(pr)
+		// v3.0.0 official Telegram parity routes (presence, sessions, topics, channels, WebRTC, auto-delete, multi-pins, link preview)
+		s.mountV3Routes(pr)
 
-		// Admin Panel routes
+		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
 			ar.Use(s.adminMiddleware)
 			ar.Get("/api/v1/admin/users", s.handleAdminListUsers)
@@ -179,6 +208,7 @@ func (s *Server) routes() chi.Router {
 			ar.Patch("/api/v1/admin/settings", s.handleAdminUpdateSettings)
 			ar.Get("/api/v1/admin/audit/recalled", s.handleAdminRecalledAudit)
 			ar.Post("/api/v1/admin/releases", s.handleAdminCreateRelease)
+			s.mountAdminV3Routes(ar)
 		})
 	})
 
@@ -214,6 +244,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
+		if claims.SessionID != "" {
+			if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+				writeErr(w, http.StatusUnauthorized, "当前设备登录已被踢出，请重新登录")
+				return
+			}
+		}
+		if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil && u.Status != "active" {
+			writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
+			return
+		}
 		ctx := context.WithValue(r.Context(), ctxClaimsKey, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -235,13 +275,14 @@ func getClaims(ctx context.Context) *Claims {
 	return c
 }
 
-func (s *Server) signJWT(u *models.User) (string, error) {
+func (s *Server) signJWTWithSession(u *models.User, sessionID string) (string, error) {
 	claims := Claims{
-		UID:      u.UID,
-		Username: u.Username,
-		Role:     u.Role,
+		UID:       u.UID,
+		Username:  u.Username,
+		Role:      u.Role,
+		SessionID: sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(7 * 24 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(14 * 24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
@@ -276,15 +317,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			wkErr = err.Error()
 		}
 	}
+	engineMode := "builtin_ws"
+	if s.hub.HasExternalCluster() {
+		engineMode = "wukongim_cluster"
+	}
+	onlineUsers, onlineSessions := s.hub.OnlineStats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"brand":          "发电报",
-		"version":        "2.2.0",
-		"cluster_id":     s.clusterID(),
-		"server_time":    time.Now().UTC().Format(time.RFC3339),
-		"wukongim_ready": wkOK,
-		"wukongim_error": wkErr,
-		"ws_url":         s.cfg.PublicWSURL,
+		"status":          "ok",
+		"brand":           "发电报",
+		"version":         "3.0.0",
+		"cluster_id":      s.clusterID(),
+		"engine_mode":     engineMode,
+		"online_users":    onlineUsers,
+		"online_sessions": onlineSessions,
+		"server_time":     time.Now().UTC().Format(time.RFC3339),
+		"wukongim_ready":  wkOK,
+		"wukongim_error":  wkErr,
+		"ws_url":          s.resolvedWSURL(r),
 	})
 }
 
@@ -400,6 +449,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username   string `json:"username"`
 		Password   string `json:"password"`
 		DeviceFlag uint8  `json:"device_flag"`
+		DeviceName string `json:"device_name"`
+		Platform   string `json:"platform"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -414,15 +465,48 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 		return
 	}
+	if u.Status != "active" {
+		msg := "账号已被管理员禁用"
+		if u.DisabledReason != "" {
+			msg += "：" + u.DisabledReason
+		}
+		writeErr(w, http.StatusForbidden, msg)
+		return
+	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)) != nil {
 		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 		return
 	}
-	s.finishAuthResponse(w, r, u, req.DeviceFlag)
+	s.finishAuthResponseWithDevice(w, r, u, req.DeviceFlag, req.DeviceName, req.Platform)
 }
 
 func (s *Server) finishAuthResponse(w http.ResponseWriter, r *http.Request, u *models.User, deviceFlag uint8) {
-	jwtToken, err := s.signJWT(u)
+	s.finishAuthResponseWithDevice(w, r, u, deviceFlag, "", "")
+}
+
+func (s *Server) finishAuthResponseWithDevice(w http.ResponseWriter, r *http.Request, u *models.User, deviceFlag uint8, deviceName, platform string) {
+	sid := "sess_" + randomHex(8)
+	if strings.TrimSpace(platform) == "" {
+		platform = "web"
+		if deviceFlag == 1 {
+			platform = "desktop"
+		} else if deviceFlag == 2 {
+			platform = "mobile"
+		}
+	}
+	if strings.TrimSpace(deviceName) == "" {
+		deviceName = "发电报客户端 (" + platform + ")"
+	}
+	_ = s.store.CreateSession(r.Context(), &models.UserSession{
+		SessionID:  sid,
+		UID:        u.UID,
+		DeviceName: deviceName,
+		Platform:   platform,
+		IPAddr:     clientIP(r),
+		UserAgent:  r.UserAgent(),
+	})
+
+	jwtToken, err := s.signJWTWithSession(u, sid)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to sign jwt")
 		return
@@ -436,9 +520,10 @@ func (s *Server) finishAuthResponse(w http.ResponseWriter, r *http.Request, u *m
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      jwtToken,
+		"session_id": sid,
 		"im_token":   imToken,
 		"cluster_id": s.clusterID(),
-		"ws_url":     s.cfg.PublicWSURL,
+		"ws_url":     s.resolvedWSURL(r),
 		"user":       u,
 		"settings":   settings,
 	})
@@ -453,9 +538,10 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":     u,
-		"settings": settings,
-		"ws_url":   s.cfg.PublicWSURL,
+		"user":       u,
+		"session_id": claims.SessionID,
+		"settings":   settings,
+		"ws_url":     s.resolvedWSURL(r),
 	})
 }
 
@@ -475,6 +561,17 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range contacts {
+		contacts[i].Online = s.hub.IsOnline(contacts[i].UID)
+		if u, err := s.store.GetUserByUID(r.Context(), contacts[i].UID); err == nil {
+			contacts[i].Bio = u.Bio
+			contacts[i].LastSeenAt = u.LastSeenAt
+			if u.OnlinePrivacy == "nobody" {
+				contacts[i].Online = false
+				contacts[i].LastSeenAt = nil
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"contacts": contacts})
 }
@@ -509,14 +606,17 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.store.AddFriend(r.Context(), peer.UID, claims.UID, "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"contact": models.Contact{
 			UID:       peer.UID,
 			Username:  peer.Username,
 			Nickname:  peer.Nickname,
 			AvatarURL: peer.AvatarURL,
+			Bio:       peer.Bio,
 			Role:      peer.Role,
 			Remark:    strings.TrimSpace(req.Remark),
+			Online:    s.hub.IsOnline(peer.UID),
 		},
 	})
 }
@@ -535,6 +635,9 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
 		Name         string   `json:"name"`
+		Kind         string   `json:"kind"` // group | channel | forum
+		Description  string   `json:"description"`
+		InviteSlug   string   `json:"invite_slug"`
 		MemberUIDs   []string `json:"member_uids"`
 		Announcement string   `json:"announcement"`
 	}
@@ -547,18 +650,40 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "群名称不能为空")
 		return
 	}
+	kind := strings.TrimSpace(req.Kind)
+	if kind != models.GroupKindChannel && kind != models.GroupKindForum {
+		kind = models.GroupKindGroup
+	}
+	slug := strings.TrimSpace(req.InviteSlug)
+	if slug == "" {
+		slug = "join-" + randomHex(4)
+	}
 	members := append([]string{claims.UID}, req.MemberUIDs...)
 	unique := dedupStrings(members)
 	g := &models.Group{
 		GroupID:      "g_" + randomHex(6),
 		Name:         req.Name,
+		Kind:         kind,
+		Description:  strings.TrimSpace(req.Description),
 		OwnerUID:     claims.UID,
 		Announcement: req.Announcement,
+		InviteSlug:   slug,
 		MemberUIDs:   unique,
 	}
 	if err := s.store.CreateGroup(r.Context(), g); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if kind == models.GroupKindForum {
+		_ = s.store.CreateForumTopic(r.Context(), &models.ForumTopic{
+			TopicID:    "t_general_" + randomHex(3),
+			GroupID:    g.GroupID,
+			Title:      "综合讨论",
+			IconEmoji:  "💬",
+			IconColor:  "#40A7E3",
+			CreatorUID: claims.UID,
+			IsPinned:   true,
+		})
 	}
 	if s.messenger != nil {
 		if err := s.messenger.UpsertChannel(r.Context(), g.GroupID, models.ChannelTypeGroup, unique); err != nil {
@@ -598,6 +723,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		MessageID   string         `json:"message_id"`
 		ChannelID   string         `json:"channel_id"`
 		ChannelType uint8          `json:"channel_type"`
+		TopicID     string         `json:"topic_id"`
+		TTLSec      int            `json:"ttl_sec"`
 		Payload     map[string]any `json:"payload"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -611,6 +738,19 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if g, err := s.store.GetGroup(r.Context(), req.ChannelID); err == nil {
+			if g.IsMutedAll && g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+				writeErr(w, http.StatusForbidden, "当前群组已开启全员禁言")
+				return
+			}
+			if g.Kind == models.GroupKindChannel && g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+				writeErr(w, http.StatusForbidden, "仅频道管理员可发布频道帖")
+				return
+			}
+			_ = s.hub.UpsertChannel(r.Context(), g.GroupID, models.ChannelTypeGroup, g.MemberUIDs)
+		}
+	}
 	if req.MessageID == "" {
 		req.MessageID = uuid.NewString()
 	} else if existing, err := s.store.GetAuditMessage(r.Context(), req.MessageID); err == nil && existing != nil && existing.FromUID == claims.UID {
@@ -620,9 +760,24 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if _, hasFromName := req.Payload["from_name"]; !hasFromName {
+		if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil {
+			req.Payload["from_name"] = u.Nickname
+		}
+	}
 	req.Payload["message_id"] = req.MessageID
 	req.Payload["from_uid"] = claims.UID
 	req.Payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+	if req.TopicID != "" {
+		req.Payload["topic_id"] = req.TopicID
+	}
+
+	var expiresAt *time.Time
+	if req.TTLSec > 0 {
+		exp := time.Now().Add(time.Duration(req.TTLSec) * time.Second)
+		expiresAt = &exp
+		req.Payload["expires_at"] = exp.UTC().Format(time.RFC3339)
+	}
 
 	msgType := models.MsgTypeText
 	if t, ok := req.Payload["type"].(float64); ok {
@@ -634,9 +789,11 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		MessageID:   req.MessageID,
 		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
 		ChannelType: req.ChannelType,
+		TopicID:     req.TopicID,
 		FromUID:     claims.UID,
 		MsgType:     msgType,
 		PayloadJSON: string(payloadBytes),
+		ExpiresAt:   expiresAt,
 	}
 	if err := s.store.SaveAuditMessage(r.Context(), audit); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

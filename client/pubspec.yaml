@@ -1,7 +1,7 @@
 name: fadianbao
-description: "发电报 (FaDianBao) v2.2.0 — 1:1 TG 桌面/手机前端 + 12 项动效 & .tgs 贴纸 + 防攻击永不断线自愈客户端"
+description: "发电报 (FaDianBao) v3.0.0 — 官方 1:1 前端内核 + 独立管理后台 + 全套官方高频能力"
 publish_to: 'none'
-version: 2.2.0+4
+version: 3.0.0+5
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

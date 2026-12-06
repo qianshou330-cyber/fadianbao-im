@@ -1,0 +1,81 @@
+@use '../../styles/mixins';
+
+.root {
+  pointer-events: auto;
+  user-select: none;
+
+  position: relative;
+
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+
+  transition: opacity 0.2s ease;
+
+  &:not(:first-child) {
+    margin-top: 0.5rem;
+
+    @media (max-width: 600px) {
+      margin-top: 1rem;
+    }
+  }
+}
+
+.button {
+  color: var(--color-composer-button);
+
+  @include mixins.glass-fill;
+
+  &:hover, &:active, &:focus {
+    color: revert-layer;
+  }
+
+  // Hovered and pressed buttons keep the accent fill of the layered `secondary` color
+  &:active, &:focus {
+    background-color: revert-layer;
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      background-color: revert-layer;
+    }
+  }
+
+  @media (max-width: 600px) {
+    width: 2.875rem;
+    height: 2.875rem;
+  }
+}
+
+.icon {
+  font-size: 1.75rem;
+}
+
+.unread-count {
+  pointer-events: none;
+
+  position: absolute;
+  top: -0.3125rem;
+  right: -0.3125rem;
+
+  min-width: 1.5rem;
+  height: 1.5rem;
+  padding: 0 0.4375rem;
+  // The ring takes the glass tint of the button it cuts into
+  border: 1px solid color-mix(in srgb, var(--color-background) var(--glass-tint), transparent);
+  border-radius: 0.75rem;
+
+  font-size: 0.875rem;
+  font-weight: var(--font-weight-medium);
+  line-height: 1.5rem;
+  color: white;
+  text-align: center;
+
+  background-color: var(--color-active);
+  background-clip: padding-box;
+
+  @media (max-width: 600px) {
+    top: -0.6875rem;
+    right: auto;
+  }
+}

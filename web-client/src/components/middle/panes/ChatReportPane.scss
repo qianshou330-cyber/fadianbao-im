@@ -1,0 +1,45 @@
+@use "../../../styles/mixins";
+
+.ChatReportPane {
+  @include mixins.middle-header-pane-content;
+
+  display: flex;
+  align-items: stretch;
+  height: auto;
+
+  body.no-page-transitions & {
+    .ripple-container {
+      display: none;
+    }
+  }
+
+  &--botInvite {
+    flex-wrap: wrap;
+
+    .ChatReportPane--Button {
+      flex-basis: 0;
+    }
+  }
+
+  &--Text {
+    flex: 0 0 100%;
+
+    padding: 0.25rem 0.75rem 0.5rem;
+
+    font-size: 0.875rem;
+    color: var(--color-text-secondary);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  &--Button {
+    flex: 1 1 50%;
+    height: auto;
+    border-radius: var(--pane-content-radius);
+    white-space: nowrap;
+  }
+
+  &--Checkbox {
+    margin-top: -1rem !important;
+  }
+}

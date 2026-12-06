@@ -1,31 +1,42 @@
-# 发电报 (FaDianBao) — 私有化多端即时通讯系统
+# 发电报 (FaDianBao) v3.0 — 官方 1:1 前端内核 + 独立管理后台 + 私有高可用即时通讯系统
 
-**发电报** 是一套完全自主可控、脱离 Telegram 官方生态的私有化即时通讯系统，涵盖：
-- **私有化后端**：`WuKongIM v3.0.0`（单 Go 二进制零中间件高并发消息引擎）+ 自有 Go 1.24 业务 API（`server/`）+ `PostgreSQL 16` + Docker Compose 一键部署（`deploy/`）。
-- **双端统一客户端**：`Flutter 3.50` 一套代码输出 **Windows 桌面端（`.exe` 安装包 + 绿色版）** 与 **Android 手机端（`.apk`）**。
+**发电报 (FaDianBao)** 是一套完全自主可控、零连接 Telegram 官方服务器的私有化多端即时通讯系统：
 
-## 核心定制能力
-- **品牌独立化与一键换标**：修改 `client/brand/brand.yaml` 与 `client/brand/logo_source.png`，执行 `python3 scripts/generate_icons.py && dart run scripts/apply_brand.dart`。
-- **多账号工作区**：基于 `WuKongEasySDK.createInstance()` 物理隔离本地 SQLite 与长连接；Windows 左侧账号轨并行保活实时显示红点，Android 独立库秒切且支持开关全活。
-- **防撤回与本地永久留存**：服务端 PostgreSQL 永久审计留痕；客户端拦截撤回保留原文并标注「已撤回 · 本地留存」，支持后台切换「全员可见 / 仅管理员可见」，支持会话记录导出为 HTML / TXT / JSON。
-- **标签分组与快捷群发台**：自定义分组/标签云同步；群发支持同时勾选私聊与群聊、插入 `{nickname}` 变量、套用常用话术模板、附带图文/文件、可调发送节流与进度追踪。
-- **独立自更新与本地锁屏**：内置 SHA-256 校验的 Windows `.exe` / Android `.apk` 自更新流程，以及本地 PIN 密码锁屏与闲置自动锁。
-- **开箱即用本地体验模式**：安装客户端后即便暂未部署服务器，点击登录页「一键进入本地完整体验工作区」即可体验全部双账号、防撤回、分组与群发功能。
+- **官方 1:1 桌面端 & 网页端 (`web-client/`)**：基于官方开源 **Telegram Web A (`Ajaxy/telegram-tt`, GPLv3)** 打造 1:1 像素与动效复刻（涂鸦壁纸、昼夜切换、桌面拖拽多图原图/压缩/相册发送、30 枚 60fps `.tgs` 动态贴纸、单发大 Emoji 动画、语音倍速、多条置顶、日历跳转、链接富预览），并通过 **Tauri v2** 打包为轻量化原生 **Windows x64 `.exe` 安装包**。
+- **独立企业级 Web 管理后台 (`admin-web/`)**：React 19 + TypeScript + Tailwind v4 独立控制台（同时内嵌于后端 `/admin/` 与 GitHub Pages `/admin/`），支持仪表盘实时在线监控、**一键生成互加好友普通测试账号**、用户封禁/踢下线/重置密码、群组与频道公告治理、防撤回审计库导出、邀请码与策略配置、公共贴纸包与热更新发版。
+- **全功能单容器私有后端 (`server/`)**：Go 1.24 + **内置全双工 WebSocket Hub (`/ws`)** + 原子 JSON 快照 / PostgreSQL 16 双引擎（可选挂载 WuKongIM v3 集群），开箱预置 `test01` / `test02` 双普通测试账号（已互加好友并加入测试论坛群），支持 1v1 WebRTC 音视频通话与屏幕共享、在线状态/正在输入、多设备会话管理、阅后即焚、广播频道评论与论坛话题。
+- **Android 手机端 (`client/`)**：Flutter 3.50 独立打包 `com.fadianbao.im`（`.apk`），内置抗 DDoS Ed25519 多信标自动优选切线与离线幂等补发队列。
 
-## 一键部署私有后端
+## 免费在线入口与安装包下载
 
+- **官方 1:1 网页聊天端（GitHub Pages）**：https://qianshou330-cyber.github.io/fadianbao-im/
+- **独立 Web 管理后台（GitHub Pages）**：https://qianshou330-cyber.github.io/fadianbao-im/admin/
+- **Windows x64 安装包（`.exe`）& Android APK 下载**：https://github.com/qianshou330-cyber/fadianbao-im/releases/latest
+
+> 支持分享带节点参数的快捷链接给朋友：`https://qianshou330-cyber.github.io/fadianbao-im/?server=https://你的后端地址`，打开自动填入节点地址，零配置登录聊天！
+
+## 开箱预置账号（默认可由环境变量修改）
+
+| 角色 | 用户名 | 默认密码 | 说明 |
+| --- | --- | --- | --- |
+| 普通测试号 A | `test01` | `Test123456!` | 与 `test02` 已互加好友，同在「发电报在线测试群」 |
+| 普通测试号 B | `test02` | `Test123456!` | 与 `test01` 可立即体验实时私聊、群聊、贴纸与音视频通话 |
+| 超级管理员 | `admin` | `Admin123456!` | 登录 `/admin/` 独立后台，支持「一键生成测试账号」 |
+
+## 三种部署私有后端方式（含 $0 免费方案）
+
+### 方式 1：Render 免费云托管一键部署（推荐，零成本）
+仓库根目录已内置 [`render.yaml`](render.yaml)，在 [Render](https://render.com) 导入本仓库即可自动构建单容器 HTTPS/WSS 后端（内含 `/ws` 与 `/admin/`）。
+
+### 方式 2：Hugging Face Spaces 免费 Docker（2 vCPU / 16 GB RAM）
+仓库内置 [`deploy/hf-space/Dockerfile`](deploy/hf-space/Dockerfile)（监听 7860 端口），创建 Docker Space 上传即可免费运行。
+
+### 方式 3：自有 VPS 一键 Docker 启动
 ```bash
-cd deploy
-cp .env.example .env
-# 按需修改 .env 中的 PUBLIC_API_URL / PUBLIC_WS_URL / JWT_SECRET / 管理员密码
-docker compose up -d --build
+chmod +x deploy/one_click_deploy.sh
+./deploy/one_click_deploy.sh
 ```
+完整高并发 WuKongIM + PostgreSQL + 反 DDoS 隐身源站部署请参见 [`deploy/ANTI_DDOS_RUNBOOK.md`](deploy/ANTI_DDOS_RUNBOOK.md)。
 
-默认服务端口：
-- `8080`：`im-api` 业务 REST 接口与媒体/更新下载（健康检查 `/api/v1/health`）
-- `5200`：`WuKongIM v3` WebSocket 实时长连接网关
-- `5100`：`WuKongIM v3` TCP 网关
-- 初始超级管理员：`admin` / `Admin123456!`（可通过 `.env` 覆盖），初始邀请码：`FDB2026`
-
-## 生产 HTTPS/WSS 部署
-参考 `deploy/Caddyfile.example` 配置域名自动签发 TLS 证书，客户端填入 `https://your-domain` 与 `wss://your-domain/ws` 即可。
+## 开源许可说明
+- `web-client/` 基于 [`Ajaxy/telegram-tt`](https://github.com/Ajaxy/telegram-tt) 修改，完整保留 GPL-3.0-or-later 许可协议与原作者版权声明（详见 `web-client/LICENSE`）。

@@ -1,0 +1,72 @@
+@layer ui.layout {
+  .island {
+    padding: 0.5rem;
+    border-radius: var(--border-radius-island);
+
+    background-color: var(--color-island, var(--color-background));
+    box-shadow: var(--shadow-island);
+
+    corner-shape: squircle;
+
+    // A floated label stands out of its field, so a labeled field opening the island keeps clear of its edge
+    > :global(.input-group):has(> label):first-child {
+      margin-top: 0.5rem;
+    }
+  }
+
+  .description {
+    display: block;
+
+    padding: 0.5rem 1rem;
+
+    font-size: 0.875rem;
+    line-height: 1rem;
+    color: var(--color-text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .title {
+    display: block;
+
+    padding: 0 1rem;
+
+    font-size: 0.875rem;
+    font-weight: var(--font-weight-medium);
+    line-height: 1.25rem;
+    color: var(--color-text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .text {
+    display: block;
+    padding: 0.5rem 1rem;
+    line-height: 1.25rem;
+    overflow-wrap: anywhere;
+  }
+
+  .island + .island {
+    margin-top: 1rem;
+  }
+
+  .island + .description {
+    margin-top: 0.5rem;
+  }
+
+  .description + .island {
+    margin-top: 1rem;
+  }
+
+  .title + .island {
+    margin-top: 0.5rem;
+  }
+
+  .description + .title,
+  .island + .title {
+    margin-top: 1rem;
+  }
+}
+
+.outside {
+  padding-bottom: 0.5rem;
+  padding-inline: 0.5rem;
+}

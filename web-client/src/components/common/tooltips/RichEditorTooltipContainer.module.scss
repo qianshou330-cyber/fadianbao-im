@@ -1,0 +1,78 @@
+@use "../../../styles/mixins";
+
+:global(.rich-editor-tooltips-host) {
+  z-index: 3;
+}
+
+:global(.rich-editor-tooltips-host.is-suggestion),
+:global(.rich-editor-tooltips-host.is-formatter) {
+  position: absolute;
+  inset-inline: 0.5rem;
+}
+
+.root,
+.emojiStack {
+  pointer-events: auto;
+
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+
+  width: 100%;
+}
+
+.raised {
+  margin-bottom: 0.5rem;
+}
+
+.compact {
+  width: calc(100% - 4rem);
+  max-width: 25rem;
+
+  @media (max-width: 600px) {
+    width: calc(100% - 3rem);
+  }
+}
+
+.command {
+  max-width: 26rem;
+}
+
+.formatter {
+  position: relative;
+  left: var(--text-formatter-left, 0);
+  width: max-content;
+  max-width: 100%;
+}
+
+.fade {
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+// Chat composer suggestions match its glass pill. The glass is on the panel: a pseudo-element on the scroller inside
+// would scroll away, and a backdrop filter on it would confine the fixed backdrops of sticker and GIF context menus.
+:global(.Composer.is-chat-composer) :is(.root, .emojiStack) > .fade {
+  position: relative;
+  border-radius: var(--border-radius-messages);
+
+  @include mixins.glass-surface;
+}
+
+// The formatter has no fixed-position descendants, so its glass lies on the panel itself and stays blurred while
+// the panel fades
+:global(.Composer.is-chat-composer) .formatter > .fade {
+  border-radius: var(--border-radius-messages);
+
+  @include mixins.glass-fill;
+}
+
+.fade.open {
+  pointer-events: auto;
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+}

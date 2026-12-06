@@ -1,0 +1,114 @@
+@use "../../styles/mixins";
+
+.modal :global(.modal-dialog) {
+  // The dialog glass takes the secondary surface, so the cards on it stand out
+  --modal-surface-color: var(--color-background-secondary);
+
+  max-width: 28rem;
+}
+
+.modal :global(.modal-content) {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+
+  height: min(var(--story-settings-height, 38rem), 90vh);
+  padding: 0;
+
+  color: var(--color-text);
+}
+
+.header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  padding: 1rem 1rem 0.75rem;
+}
+
+.closeButton {
+  margin-inline-end: 1rem;
+}
+
+.headerTitle {
+  display: flex;
+  align-items: center;
+
+  height: 100%;
+  margin-bottom: 0;
+
+  line-height: 1;
+}
+
+.content {
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+  border-radius: 0 0 var(--border-radius-default) var(--border-radius-default);
+}
+
+// Each screen scrolls on its own, so opening a list never inherits the scroll of the screen before it
+.screen {
+  --scrollable-hint-size: 1.5rem;
+
+  scrollbar-gutter: stable;
+  overflow-y: auto;
+  height: 100%;
+  padding-inline: 1rem;
+
+  @include mixins.adapt-padding-to-scrollbar(1rem);
+}
+
+// Only the top edge fades: the bottom one is covered by the sticky button
+.modal .screen:global(.with-scrollable-hint) {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--scrollable-hint-mask-size));
+  mask-position: 0 calc(var(--scrollable-hint-top-mask-outset) * -1);
+  mask-size: 100% calc(100% + var(--scrollable-hint-top-mask-outset));
+}
+
+.screenContent {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.listScreen {
+  position: relative;
+  height: 100%;
+  padding: 0 1rem 1rem;
+}
+
+.listScreenWithSave {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
+.listScreenList {
+  flex: 1;
+  min-height: 0;
+}
+
+.submit {
+  // The fade takes the color of the dialog glass
+  --_fade-color: color-mix(in srgb, var(--color-background-secondary) var(--modal-glass-tint), transparent);
+
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+
+  margin-top: auto;
+  padding-block: 1rem;
+
+  background:
+    linear-gradient(
+      to top,
+      var(--_fade-color) 0%,
+      var(--_fade-color) 70%,
+      transparent 100%
+    );
+}
+
+.submitButton {
+  border-radius: 1.5rem;
+  font-weight: var(--font-weight-semibold);
+}
