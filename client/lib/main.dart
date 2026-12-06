@@ -11,6 +11,7 @@ import 'features/auth/login_screen.dart';
 import 'features/lock/pin_lock_screen.dart';
 import 'features/shell/workspace_shell.dart';
 import 'theme/fadianbao_theme.dart';
+import 'theme/tg_theme_reveal.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -120,6 +121,10 @@ class _FaDianBaoAppState extends State<FaDianBaoApp> {
             theme: FaDianBaoTheme.lightTheme(colorPreset),
             darkTheme: FaDianBaoTheme.darkTheme(colorPreset),
             themeMode: widget.accountManager.themeMode,
+            builder: (ctx, child) => TgCircularRevealScope(
+              enabled: widget.accountManager.animationsEnabled,
+              child: child ?? const SizedBox.shrink(),
+            ),
             home: home,
           ),
         );

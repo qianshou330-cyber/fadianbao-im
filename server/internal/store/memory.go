@@ -32,6 +32,7 @@ type MemoryStore struct {
 	pollVotes      map[string]map[string][]int
 	scheduled      map[string]*models.ScheduledMessage
 	channelPrefs   map[string]models.ChannelPref
+	stickerPacks   map[string]*models.StickerPack
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -53,6 +54,7 @@ func NewMemoryStore() *MemoryStore {
 		pollVotes:      make(map[string]map[string][]int),
 		scheduled:      make(map[string]*models.ScheduledMessage),
 		channelPrefs:   make(map[string]models.ChannelPref),
+		stickerPacks:   make(map[string]*models.StickerPack),
 	}
 }
 

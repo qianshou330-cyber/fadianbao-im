@@ -259,3 +259,41 @@ func (m *MemoryStore) ListChannelPrefs(_ context.Context, userUID string) ([]mod
 	}
 	return out, nil
 }
+
+func (m *MemoryStore) UpsertStickerPack(_ context.Context, pack *models.StickerPack) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pack.CreatedAt.IsZero() {
+		pack.CreatedAt = time.Now()
+	}
+	cp := *pack
+	cp.Items = append([]models.StickerItem(nil), pack.Items...)
+	m.stickerPacks[pack.PackID] = &cp
+	return nil
+}
+
+func (m *MemoryStore) ListStickerPacks(_ context.Context, userUID string) ([]models.StickerPack, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.StickerPack, 0)
+	for _, p := range m.stickerPacks {
+		if p.IsPublic || p.OwnerUID == userUID {
+			cp := *p
+			cp.Items = append([]models.StickerItem(nil), p.Items...)
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteStickerPack(_ context.Context, ownerUID, packID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.stickerPacks[packID]
+	if !ok || (ownerUID != "" && p.OwnerUID != ownerUID) {
+		return ErrNotFound
+	}
+	delete(m.stickerPacks, packID)
+	return nil
+}

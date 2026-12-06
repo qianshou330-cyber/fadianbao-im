@@ -5,6 +5,7 @@ import '../../core/accounts/account_manager.dart';
 import '../../core/storage/app_lock_service.dart';
 import '../../theme/fadianbao_theme.dart';
 import '../../theme/fdb_icons.dart';
+import '../../theme/tg_theme_reveal.dart';
 import 'tg_peer_avatar.dart';
 
 /// 1:1 replica of official Telegram Desktop `274px` slide-out Main Menu Drawer
@@ -306,41 +307,62 @@ class _TgMainDrawerState extends State<TgMainDrawer> {
                       fdb: fdb,
                     ),
                   Divider(height: 12, color: fdb.dividerColor),
-                  // Night Mode row with live switch (1:1 TG Desktop)
-                  InkWell(
-                    onTap: () {
-                      widget.manager.setThemeMode(
-                          isDark ? ThemeMode.light : ThemeMode.dark);
-                    },
-                    child: SizedBox(
-                      height: 44,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 18),
-                        child: Row(
-                          children: [
-                            FdbIcon(FdbIconName.nightMode,
-                                size: 20, color: fdb.subtleText),
-                            const SizedBox(width: 20),
-                            const Expanded(
-                              child: Text(
-                                '夜间模式',
-                                style: TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w500),
-                              ),
+                  // Night Mode row with live switch + 380ms circular reveal (1:1 TG Desktop)
+                  Builder(
+                    builder: (rowCtx) {
+                      void toggleNight() {
+                        final box = rowCtx.findRenderObject() as RenderBox?;
+                        final origin = box != null
+                            ? box.localToGlobal(
+                                Offset(box.size.width - 36, box.size.height / 2),
+                              )
+                            : const Offset(220, 420);
+                        final nextMode =
+                            isDark ? ThemeMode.light : ThemeMode.dark;
+                        final reveal = TgCircularRevealScope.maybeOf(context);
+                        if (reveal != null) {
+                          reveal.triggerThemeReveal(
+                            globalOrigin: origin,
+                            onSwitchTheme: () =>
+                                widget.manager.setThemeMode(nextMode),
+                          );
+                        } else {
+                          widget.manager.setThemeMode(nextMode);
+                        }
+                      }
+
+                      return InkWell(
+                        onTap: toggleNight,
+                        child: SizedBox(
+                          height: 44,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 18),
+                            child: Row(
+                              children: [
+                                FdbIcon(FdbIconName.nightMode,
+                                    size: 20, color: fdb.subtleText),
+                                const SizedBox(width: 20),
+                                const Expanded(
+                                  child: Text(
+                                    '夜间模式',
+                                    style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w500),
+                                  ),
+                                ),
+                                Transform.scale(
+                                  scale: 0.78,
+                                  child: Switch(
+                                    value: isDark,
+                                    onChanged: (_) => toggleNight(),
+                                  ),
+                                ),
+                              ],
                             ),
-                            Transform.scale(
-                              scale: 0.78,
-                              child: Switch(
-                                value: isDark,
-                                onChanged: (v) => widget.manager.setThemeMode(
-                                    v ? ThemeMode.dark : ThemeMode.light),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
                   _drawerItem(
                     icon: FdbIconName.settings,

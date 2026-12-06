@@ -7,6 +7,8 @@ class MsgTypes {
   static const int voice = 4;
   static const int poll = 5;
   static const int mergedForward = 6;
+  static const int sticker = 7;
+  static const int album = 8;
   static const int editCmd = 101;
   static const int recallCmd = 102;
   static const int readCmd = 103;
@@ -18,6 +20,40 @@ class MsgTypes {
 class ChannelTypes {
   static const int person = 1;
   static const int group = 2;
+}
+
+enum SendImageQuality {
+  standard1280('standard_1280', '标准压缩 (1280px)', '省流极速发送'),
+  hd2560('hd_2560', '高清图片 (2560px)', '兼顾清晰度与体积'),
+  originalFile('original_file', '原图 / 文件 (0 压缩)', '100% 原始无损画质');
+
+  final String key;
+  final String label;
+  final String subtitle;
+  const SendImageQuality(this.key, this.label, this.subtitle);
+
+  static SendImageQuality fromKey(String? raw) {
+    for (final v in values) {
+      if (v.key == raw) return v;
+    }
+    return SendImageQuality.standard1280;
+  }
+}
+
+enum DoubleClickBubbleAction {
+  reply('reply', '快捷回复'),
+  reactHeart('react_heart', '快速点 ❤️ 表态');
+
+  final String key;
+  final String label;
+  const DoubleClickBubbleAction(this.key, this.label);
+
+  static DoubleClickBubbleAction fromKey(String? raw) {
+    for (final v in values) {
+      if (v.key == raw) return v;
+    }
+    return DoubleClickBubbleAction.reply;
+  }
 }
 
 enum AppColorSchemePreset {
@@ -338,6 +374,9 @@ class AccountProfile {
   final String antiRecallPolicy;
   final String broadcastPolicy;
   final String registrationMode;
+  // v2.2.0: domain-decoupled cluster identity + cached failover edges
+  final String clusterId;
+  final List<RouteEndpoint> backupEndpoints;
 
   const AccountProfile({
     required this.accountId,
@@ -353,6 +392,8 @@ class AccountProfile {
     this.antiRecallPolicy = 'all_users',
     this.broadcastPolicy = 'all_users',
     this.registrationMode = 'invite_only',
+    this.clusterId = '',
+    this.backupEndpoints = const [],
   });
 
   bool get isAdmin => role == 'super_admin' || role == 'admin';
@@ -365,11 +406,15 @@ class AccountProfile {
   AccountProfile copyWith({
     String? nickname,
     String? role,
+    String? apiUrl,
+    String? wsUrl,
     String? jwtToken,
     String? imToken,
     String? antiRecallPolicy,
     String? broadcastPolicy,
     String? registrationMode,
+    String? clusterId,
+    List<RouteEndpoint>? backupEndpoints,
   }) {
     return AccountProfile(
       accountId: accountId,
@@ -377,14 +422,16 @@ class AccountProfile {
       username: username,
       nickname: nickname ?? this.nickname,
       role: role ?? this.role,
-      apiUrl: apiUrl,
-      wsUrl: wsUrl,
+      apiUrl: apiUrl ?? this.apiUrl,
+      wsUrl: wsUrl ?? this.wsUrl,
       jwtToken: jwtToken ?? this.jwtToken,
       imToken: imToken ?? this.imToken,
       isDemo: isDemo,
       antiRecallPolicy: antiRecallPolicy ?? this.antiRecallPolicy,
       broadcastPolicy: broadcastPolicy ?? this.broadcastPolicy,
       registrationMode: registrationMode ?? this.registrationMode,
+      clusterId: clusterId ?? this.clusterId,
+      backupEndpoints: backupEndpoints ?? this.backupEndpoints,
     );
   }
 
@@ -402,6 +449,8 @@ class AccountProfile {
         'anti_recall_policy': antiRecallPolicy,
         'broadcast_policy': broadcastPolicy,
         'registration_mode': registrationMode,
+        'cluster_id': clusterId,
+        'backup_endpoints': backupEndpoints.map((e) => e.toJson()).toList(),
       };
 
   factory AccountProfile.fromJson(Map<String, dynamic> j) => AccountProfile(
@@ -418,6 +467,11 @@ class AccountProfile {
         antiRecallPolicy: (j['anti_recall_policy'] as String?) ?? 'all_users',
         broadcastPolicy: (j['broadcast_policy'] as String?) ?? 'all_users',
         registrationMode: (j['registration_mode'] as String?) ?? 'invite_only',
+        clusterId: (j['cluster_id'] as String?) ?? '',
+        backupEndpoints: ((j['backup_endpoints'] as List?) ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(RouteEndpoint.fromJson)
+            .toList(),
       );
 }
 
@@ -440,6 +494,8 @@ class ChatConversation {
   final String pinnedMessageId;
   final String pinnedPreview;
   final bool isSavedMessages;
+  // v2.2.0 field
+  final bool markedUnread;
 
   const ChatConversation({
     required this.channelId,
@@ -459,6 +515,7 @@ class ChatConversation {
     this.pinnedMessageId = '',
     this.pinnedPreview = '',
     this.isSavedMessages = false,
+    this.markedUnread = false,
   });
 
   String get channelKey => '$channelType:$channelId';
@@ -482,6 +539,7 @@ class ChatConversation {
     String? pinnedMessageId,
     String? pinnedPreview,
     bool? isSavedMessages,
+    bool? markedUnread,
   }) {
     return ChatConversation(
       channelId: channelId,
@@ -501,6 +559,7 @@ class ChatConversation {
       pinnedMessageId: pinnedMessageId ?? this.pinnedMessageId,
       pinnedPreview: pinnedPreview ?? this.pinnedPreview,
       isSavedMessages: isSavedMessages ?? this.isSavedMessages,
+      markedUnread: markedUnread ?? this.markedUnread,
     );
   }
 
@@ -522,6 +581,7 @@ class ChatConversation {
         'pinned_message_id': pinnedMessageId,
         'pinned_preview': pinnedPreview,
         'is_saved_messages': isSavedMessages ? 1 : 0,
+        'marked_unread': markedUnread ? 1 : 0,
       };
 
   factory ChatConversation.fromDbMap(Map<String, Object?> m) => ChatConversation(
@@ -544,6 +604,7 @@ class ChatConversation {
         pinnedMessageId: (m['pinned_message_id'] as String?) ?? '',
         pinnedPreview: (m['pinned_preview'] as String?) ?? '',
         isSavedMessages: ((m['is_saved_messages'] as int?) ?? 0) == 1,
+        markedUnread: ((m['marked_unread'] as int?) ?? 0) == 1,
       );
 }
 
@@ -575,6 +636,13 @@ class ChatMessage {
   final String forwardedFrom;
   final List<MergedForwardRecord> mergedRecords;
   final PollModel? pollData;
+  // v2.2.0 fields (stored seamlessly in SQLite `extra_json`)
+  final bool hasSpoiler;
+  final bool isSilent;
+  final String quotedSnippet;
+  final Map<String, dynamic>? stickerMeta;
+  final List<AlbumMediaItem> albumItems;
+  final bool isPendingSend;
 
   const ChatMessage({
     required this.messageId,
@@ -603,6 +671,12 @@ class ChatMessage {
     this.forwardedFrom = '',
     this.mergedRecords = const [],
     this.pollData,
+    this.hasSpoiler = false,
+    this.isSilent = false,
+    this.quotedSnippet = '',
+    this.stickerMeta,
+    this.albumItems = const [],
+    this.isPendingSend = false,
   });
 
   String get previewText {
@@ -620,6 +694,12 @@ class ChatMessage {
         return '$prefix[投票] ${pollData?.question ?? text}';
       case MsgTypes.mergedForward:
         return '$prefix[聊天记录] ${text.isNotEmpty ? text : '合并转发 (${mergedRecords.length} 条)'}';
+      case MsgTypes.sticker:
+        final em = (stickerMeta?['emoji'] as String?) ?? '';
+        return '$prefix[贴纸] ${em.isNotEmpty ? em : text}'.trim();
+      case MsgTypes.album:
+        final count = albumItems.length;
+        return '$prefix[相册 · $count 张图片] ${text.isNotEmpty ? text : ''}'.trim();
       default:
         return '$prefix$text';
     }
@@ -638,6 +718,12 @@ class ChatMessage {
     String? forwardedFrom,
     List<MergedForwardRecord>? mergedRecords,
     PollModel? pollData,
+    bool? hasSpoiler,
+    bool? isSilent,
+    String? quotedSnippet,
+    Map<String, dynamic>? stickerMeta,
+    List<AlbumMediaItem>? albumItems,
+    bool? isPendingSend,
   }) {
     return ChatMessage(
       messageId: messageId,
@@ -666,7 +752,28 @@ class ChatMessage {
       forwardedFrom: forwardedFrom ?? this.forwardedFrom,
       mergedRecords: mergedRecords ?? this.mergedRecords,
       pollData: pollData ?? this.pollData,
+      hasSpoiler: hasSpoiler ?? this.hasSpoiler,
+      isSilent: isSilent ?? this.isSilent,
+      quotedSnippet: quotedSnippet ?? this.quotedSnippet,
+      stickerMeta: stickerMeta ?? this.stickerMeta,
+      albumItems: albumItems ?? this.albumItems,
+      isPendingSend: isPendingSend ?? this.isPendingSend,
     );
+  }
+
+  Map<String, dynamic> _buildExtraMap() {
+    final map = <String, dynamic>{};
+    if (hasSpoiler) map['has_spoiler'] = true;
+    if (isSilent) map['is_silent'] = true;
+    if (quotedSnippet.isNotEmpty) map['quoted_snippet'] = quotedSnippet;
+    if (stickerMeta != null && stickerMeta!.isNotEmpty) {
+      map['sticker_meta'] = stickerMeta;
+    }
+    if (albumItems.isNotEmpty) {
+      map['album_items'] = albumItems.map((e) => e.toJson()).toList();
+    }
+    if (isPendingSend) map['is_pending_send'] = true;
+    return map;
   }
 
   Map<String, Object?> toDbMap() => {
@@ -697,6 +804,7 @@ class ChatMessage {
         'merged_records_json':
             jsonEncode(mergedRecords.map((r) => r.toJson()).toList()),
         'poll_json': pollData != null ? jsonEncode(pollData!.toJson()) : '',
+        'extra_json': jsonEncode(_buildExtraMap()),
       };
 
   static Map<String, List<String>> parseReactionsMap(dynamic raw) {
@@ -749,6 +857,33 @@ class ChatMessage {
       } catch (_) {}
     }
 
+    bool hasSpoiler = false;
+    bool isSilent = false;
+    String quotedSnippet = '';
+    Map<String, dynamic>? stickerMeta;
+    List<AlbumMediaItem> albumItems = [];
+    bool isPendingSend = false;
+
+    final rawExtra = m['extra_json'] as String?;
+    if (rawExtra != null && rawExtra.isNotEmpty && rawExtra != '{}') {
+      try {
+        final ex = jsonDecode(rawExtra) as Map<String, dynamic>;
+        hasSpoiler = (ex['has_spoiler'] as bool?) ?? false;
+        isSilent = (ex['is_silent'] as bool?) ?? false;
+        quotedSnippet = (ex['quoted_snippet'] as String?) ?? '';
+        if (ex['sticker_meta'] is Map) {
+          stickerMeta = Map<String, dynamic>.from(ex['sticker_meta'] as Map);
+        }
+        if (ex['album_items'] is List) {
+          albumItems = (ex['album_items'] as List)
+              .whereType<Map<String, dynamic>>()
+              .map(AlbumMediaItem.fromJson)
+              .toList();
+        }
+        isPendingSend = (ex['is_pending_send'] as bool?) ?? false;
+      } catch (_) {}
+    }
+
     return ChatMessage(
       messageId: m['message_id'] as String,
       channelId: m['channel_id'] as String,
@@ -780,6 +915,12 @@ class ChatMessage {
       forwardedFrom: (m['forwarded_from'] as String?) ?? '',
       mergedRecords: merged,
       pollData: poll,
+      hasSpoiler: hasSpoiler,
+      isSilent: isSilent,
+      quotedSnippet: quotedSnippet,
+      stickerMeta: stickerMeta,
+      albumItems: albumItems,
+      isPendingSend: isPendingSend,
     );
   }
 }
@@ -910,11 +1051,248 @@ class AppReleaseInfo {
 
   factory AppReleaseInfo.fromJson(Map<String, dynamic> j) => AppReleaseInfo(
         platform: (j['platform'] as String?) ?? 'windows',
-        versionName: (j['version_name'] as String?) ?? '2.0.0',
-        versionCode: (j['version_code'] as int?) ?? 2,
+        versionName: (j['version_name'] as String?) ?? '2.2.0',
+        versionCode: (j['version_code'] as int?) ?? 4,
         downloadUrl: (j['download_url'] as String?) ?? '',
         sha256: (j['sha256'] as String?) ?? '',
         changelog: (j['changelog'] as String?) ?? '',
         forceUpdate: (j['force_update'] as bool?) ?? false,
+      );
+}
+
+class RouteEndpoint {
+  final String id;
+  final String name;
+  final String apiUrl;
+  final String wsUrl;
+  final int priority;
+  final String region;
+  final int lastLatencyMs;
+  final bool healthy;
+
+  const RouteEndpoint({
+    required this.id,
+    required this.name,
+    required this.apiUrl,
+    required this.wsUrl,
+    this.priority = 10,
+    this.region = '',
+    this.lastLatencyMs = -1,
+    this.healthy = true,
+  });
+
+  RouteEndpoint copyWith({
+    String? name,
+    String? apiUrl,
+    String? wsUrl,
+    int? priority,
+    String? region,
+    int? lastLatencyMs,
+    bool? healthy,
+  }) =>
+      RouteEndpoint(
+        id: id,
+        name: name ?? this.name,
+        apiUrl: apiUrl ?? this.apiUrl,
+        wsUrl: wsUrl ?? this.wsUrl,
+        priority: priority ?? this.priority,
+        region: region ?? this.region,
+        lastLatencyMs: lastLatencyMs ?? this.lastLatencyMs,
+        healthy: healthy ?? this.healthy,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'api_url': apiUrl,
+        'ws_url': wsUrl,
+        'priority': priority,
+        'region': region,
+      };
+
+  factory RouteEndpoint.fromJson(Map<String, dynamic> j) => RouteEndpoint(
+        id: (j['id'] as String?) ?? (j['api_url'] as String? ?? 'ep'),
+        name: (j['name'] as String?) ?? '线路节点',
+        apiUrl: (j['api_url'] as String?) ?? '',
+        wsUrl: (j['ws_url'] as String?) ?? '',
+        priority: (j['priority'] as int?) ?? 10,
+        region: (j['region'] as String?) ?? '',
+      );
+}
+
+class StickerItem {
+  final String id;
+  final String packId;
+  final String emoji;
+  final String format; // 'tgs' | 'lottie_json' | 'webp' | 'png'
+  final String assetPath;
+  final String mediaUrl;
+  final String localPath;
+  final String fileName;
+  final String label;
+
+  const StickerItem({
+    required this.id,
+    required this.packId,
+    required this.emoji,
+    this.format = 'tgs',
+    this.assetPath = '',
+    this.mediaUrl = '',
+    this.localPath = '',
+    this.fileName = '',
+    this.label = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'pack_id': packId,
+        'emoji': emoji,
+        'format': format,
+        'asset_path': assetPath,
+        'media_url': mediaUrl,
+        'local_path': localPath,
+        'file_name': fileName,
+        'label': label,
+      };
+
+  factory StickerItem.fromJson(Map<String, dynamic> j,
+          {String fallbackPackId = ''}) =>
+      StickerItem(
+        id: (j['id'] as String?) ?? (j['sticker_id'] as String? ?? ''),
+        packId: (j['pack_id'] as String?) ?? fallbackPackId,
+        emoji: (j['emoji'] as String?) ?? '✨',
+        format: (j['format'] as String?) ?? 'tgs',
+        assetPath: (j['asset_path'] as String?) ?? '',
+        mediaUrl: (j['media_url'] as String?) ?? '',
+        localPath: (j['local_path'] as String?) ?? '',
+        fileName: (j['file_name'] as String?) ?? '',
+        label: (j['label'] as String?) ?? '',
+      );
+}
+
+class StickerPack {
+  final String packId;
+  final String title;
+  final String iconEmoji;
+  final bool isBuiltIn;
+  final bool isPublic;
+  final List<StickerItem> items;
+
+  const StickerPack({
+    required this.packId,
+    required this.title,
+    this.iconEmoji = '✨',
+    this.isBuiltIn = false,
+    this.isPublic = true,
+    required this.items,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'pack_id': packId,
+        'title': title,
+        'icon_emoji': iconEmoji,
+        'is_built_in': isBuiltIn,
+        'is_public': isPublic,
+        'items': items.map((e) => e.toJson()).toList(),
+      };
+
+  factory StickerPack.fromJson(Map<String, dynamic> j) {
+    final pid = (j['pack_id'] as String?) ?? '';
+    return StickerPack(
+      packId: pid,
+      title: (j['title'] as String?) ?? '自定义贴纸包',
+      iconEmoji: (j['icon_emoji'] as String?) ?? '🎨',
+      isBuiltIn: (j['is_built_in'] as bool?) ?? false,
+      isPublic: (j['is_public'] as bool?) ?? true,
+      items: ((j['items'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map((e) => StickerItem.fromJson(e, fallbackPackId: pid))
+          .toList(),
+    );
+  }
+}
+
+class AlbumMediaItem {
+  final String mediaUrl;
+  final String localPath;
+  final String fileName;
+  final int fileSize;
+  final int width;
+  final int height;
+  final bool hasSpoiler;
+  final bool isOriginal;
+
+  const AlbumMediaItem({
+    this.mediaUrl = '',
+    this.localPath = '',
+    this.fileName = '',
+    this.fileSize = 0,
+    this.width = 0,
+    this.height = 0,
+    this.hasSpoiler = false,
+    this.isOriginal = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'media_url': mediaUrl,
+        'local_path': localPath,
+        'file_name': fileName,
+        'file_size': fileSize,
+        'width': width,
+        'height': height,
+        'has_spoiler': hasSpoiler,
+        'is_original': isOriginal,
+      };
+
+  factory AlbumMediaItem.fromJson(Map<String, dynamic> j) => AlbumMediaItem(
+        mediaUrl: (j['media_url'] as String?) ?? '',
+        localPath: (j['local_path'] as String?) ?? '',
+        fileName: (j['file_name'] as String?) ?? '',
+        fileSize: (j['file_size'] as int?) ?? 0,
+        width: (j['width'] as int?) ?? 0,
+        height: (j['height'] as int?) ?? 0,
+        hasSpoiler: (j['has_spoiler'] as bool?) ?? false,
+        isOriginal: (j['is_original'] as bool?) ?? false,
+      );
+}
+
+class OutboxMessage {
+  final String messageId;
+  final String channelId;
+  final int channelType;
+  final String payloadJson;
+  final int retryCount;
+  final String status; // 'pending' | 'delivered' | 'failed'
+  final DateTime createdAt;
+
+  const OutboxMessage({
+    required this.messageId,
+    required this.channelId,
+    required this.channelType,
+    required this.payloadJson,
+    this.retryCount = 0,
+    this.status = 'pending',
+    required this.createdAt,
+  });
+
+  Map<String, Object?> toDbMap() => {
+        'message_id': messageId,
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'payload_json': payloadJson,
+        'retry_count': retryCount,
+        'status': status,
+        'created_at': createdAt.millisecondsSinceEpoch,
+      };
+
+  factory OutboxMessage.fromDbMap(Map<String, Object?> m) => OutboxMessage(
+        messageId: m['message_id'] as String,
+        channelId: m['channel_id'] as String,
+        channelType: m['channel_type'] as int,
+        payloadJson: (m['payload_json'] as String?) ?? '{}',
+        retryCount: (m['retry_count'] as int?) ?? 0,
+        status: (m['status'] as String?) ?? 'pending',
+        createdAt:
+            DateTime.fromMillisecondsSinceEpoch((m['created_at'] as int?) ?? 0),
       );
 }

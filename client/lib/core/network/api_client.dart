@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import '../models/models.dart';
+import 'endpoint_router.dart';
 
 class ApiException implements Exception {
   final int statusCode;
@@ -17,17 +19,71 @@ class ApiClient {
   final String baseUrl;
   final String? jwtToken;
   final http.Client _http;
+  final EndpointRouter? router;
 
-  ApiClient(this.baseUrl, {this.jwtToken, http.Client? client})
-      : _http = client ?? http.Client();
+  ApiClient(
+    this.baseUrl, {
+    this.jwtToken,
+    http.Client? client,
+    this.router,
+  }) : _http = client ?? http.Client();
 
-  String get _cleanBase => baseUrl.replaceAll(RegExp(r'/+$'), '');
+  String get _cleanBase {
+    final routed = router?.activeEndpoint?.apiUrl;
+    final active = (routed != null && routed.isNotEmpty) ? routed : baseUrl;
+    return active.replaceAll(RegExp(r'/+$'), '');
+  }
 
   Map<String, String> get _headers => {
         'Content-Type': 'application/json',
         if (jwtToken != null && jwtToken!.isNotEmpty)
           'Authorization': 'Bearer $jwtToken',
       };
+
+  static bool _isRetryableStatus(int code) =>
+      code == 502 || code == 503 || code == 504;
+
+  /// Executes an HTTP call with automatic transparent EndpointRouter failover
+  /// (1 retry on the newly elected healthy backup edge) when network/5xx fails.
+  Future<http.Response> _withFailover(
+    Future<http.Response> Function(String base) call,
+  ) async {
+    final firstBase = _cleanBase;
+    try {
+      final resp = await call(firstBase);
+      if (router != null && _isRetryableStatus(resp.statusCode)) {
+        final next = await router!.reportFailureAndSwitch();
+        if (next != null && next.apiUrl.isNotEmpty) {
+          return await call(next.apiUrl.replaceAll(RegExp(r'/+$'), ''));
+        }
+      }
+      return resp;
+    } on SocketException {
+      if (router != null) {
+        final next = await router!.reportFailureAndSwitch();
+        if (next != null && next.apiUrl.isNotEmpty) {
+          return await call(next.apiUrl.replaceAll(RegExp(r'/+$'), ''));
+        }
+      }
+      rethrow;
+    } on TimeoutException {
+      if (router != null) {
+        final next = await router!.reportFailureAndSwitch();
+        if (next != null && next.apiUrl.isNotEmpty) {
+          return await call(next.apiUrl.replaceAll(RegExp(r'/+$'), ''));
+        }
+      }
+      rethrow;
+    } on http.ClientException {
+      if (router != null) {
+        final next = await router!.reportFailureAndSwitch();
+        if (next != null && next.apiUrl.isNotEmpty) {
+          return await call(next.apiUrl.replaceAll(RegExp(r'/+$'), ''));
+        }
+      }
+      rethrow;
+    }
+  }
 
   Future<Map<String, dynamic>> _handle(http.Response resp) async {
     final text = utf8.decode(resp.bodyBytes);
@@ -44,16 +100,23 @@ class ApiClient {
   }
 
   Future<Map<String, dynamic>> checkHealth() async {
-    final resp = await _http
-        .get(Uri.parse('$_cleanBase/api/v1/health'))
-        .timeout(const Duration(seconds: 5));
+    final resp = await _withFailover((b) => _http
+        .get(Uri.parse('$b/api/v1/health'))
+        .timeout(const Duration(seconds: 5)));
     return _handle(resp);
   }
 
   Future<Map<String, dynamic>> getPublicConfig() async {
-    final resp = await _http
-        .get(Uri.parse('$_cleanBase/api/v1/config/public'))
-        .timeout(const Duration(seconds: 5));
+    final resp = await _withFailover((b) => _http
+        .get(Uri.parse('$b/api/v1/config/public'))
+        .timeout(const Duration(seconds: 5)));
+    return _handle(resp);
+  }
+
+  Future<Map<String, dynamic>> fetchClusterRoutes() async {
+    final resp = await _withFailover((b) => _http
+        .get(Uri.parse('$b/api/v1/cluster/routes'))
+        .timeout(const Duration(seconds: 5)));
     return _handle(resp);
   }
 
@@ -62,9 +125,9 @@ class ApiClient {
     required String password,
     int deviceFlag = 1,
   }) async {
-    final resp = await _http
+    final resp = await _withFailover((b) => _http
         .post(
-          Uri.parse('$_cleanBase/api/v1/auth/login'),
+          Uri.parse('$b/api/v1/auth/login'),
           headers: _headers,
           body: jsonEncode({
             'login': login,
@@ -72,7 +135,7 @@ class ApiClient {
             'device_flag': deviceFlag,
           }),
         )
-        .timeout(const Duration(seconds: 8));
+        .timeout(const Duration(seconds: 8)));
     return _handle(resp);
   }
 
@@ -84,9 +147,9 @@ class ApiClient {
     String inviteCode = '',
     int deviceFlag = 1,
   }) async {
-    final resp = await _http
+    final resp = await _withFailover((b) => _http
         .post(
-          Uri.parse('$_cleanBase/api/v1/auth/register'),
+          Uri.parse('$b/api/v1/auth/register'),
           headers: _headers,
           body: jsonEncode({
             'username': username,
@@ -97,42 +160,42 @@ class ApiClient {
             'device_flag': deviceFlag,
           }),
         )
-        .timeout(const Duration(seconds: 8));
+        .timeout(const Duration(seconds: 8)));
     return _handle(resp);
   }
 
   Future<List<Map<String, dynamic>>> listContacts() async {
-    final data = await _handle(await _http.get(
-      Uri.parse('$_cleanBase/api/v1/contacts'),
-      headers: _headers,
-    ));
+    final data = await _handle(await _withFailover((b) => _http.get(
+          Uri.parse('$b/api/v1/contacts'),
+          headers: _headers,
+        )));
     return ((data['contacts'] as List?) ?? []).cast<Map<String, dynamic>>();
   }
 
   Future<Map<String, dynamic>> addContact(String username,
       {String remark = ''}) async {
-    return _handle(await _http.post(
-      Uri.parse('$_cleanBase/api/v1/contacts/add'),
-      headers: _headers,
-      body: jsonEncode({'username': username, 'remark': remark}),
-    ));
+    return _handle(await _withFailover((b) => _http.post(
+          Uri.parse('$b/api/v1/contacts/add'),
+          headers: _headers,
+          body: jsonEncode({'username': username, 'remark': remark}),
+        )));
   }
 
   Future<List<Map<String, dynamic>>> listGroups() async {
-    final data = await _handle(await _http.get(
-      Uri.parse('$_cleanBase/api/v1/groups'),
-      headers: _headers,
-    ));
+    final data = await _handle(await _withFailover((b) => _http.get(
+          Uri.parse('$b/api/v1/groups'),
+          headers: _headers,
+        )));
     return ((data['groups'] as List?) ?? []).cast<Map<String, dynamic>>();
   }
 
   Future<Map<String, dynamic>> createGroup(
       String name, List<String> memberUids) async {
-    return _handle(await _http.post(
-      Uri.parse('$_cleanBase/api/v1/groups'),
-      headers: _headers,
-      body: jsonEncode({'name': name, 'member_uids': memberUids}),
-    ));
+    return _handle(await _withFailover((b) => _http.post(
+          Uri.parse('$b/api/v1/groups'),
+          headers: _headers,
+          body: jsonEncode({'name': name, 'member_uids': memberUids}),
+        )));
   }
 
   Future<Map<String, dynamic>> sendMessage({
@@ -141,16 +204,16 @@ class ApiClient {
     required int channelType,
     required Map<String, dynamic> payload,
   }) async {
-    return _handle(await _http.post(
-      Uri.parse('$_cleanBase/api/v1/messages/send'),
-      headers: _headers,
-      body: jsonEncode({
-        'message_id': messageId,
-        'channel_id': channelId,
-        'channel_type': channelType,
-        'payload': payload,
-      }),
-    ));
+    return _handle(await _withFailover((b) => _http.post(
+          Uri.parse('$b/api/v1/messages/send'),
+          headers: _headers,
+          body: jsonEncode({
+            'message_id': messageId,
+            'channel_id': channelId,
+            'channel_type': channelType,
+            'payload': payload,
+          }),
+        )));
   }
 
   Future<void> editMessage({
@@ -530,25 +593,59 @@ class ApiClient {
     required bool isMuted,
     required bool isArchived,
     required bool isPinned,
+    bool markedUnread = false,
   }) async {
-    await _handle(await _http.put(
-      Uri.parse('$_cleanBase/api/v1/channels/prefs'),
-      headers: _headers,
-      body: jsonEncode({
-        'channel_id': channelId,
-        'channel_type': channelType,
-        'is_muted': isMuted,
-        'is_archived': isArchived,
-        'is_pinned': isPinned,
-      }),
-    ));
+    await _handle(await _withFailover((b) => _http.put(
+          Uri.parse('$b/api/v1/channels/prefs'),
+          headers: _headers,
+          body: jsonEncode({
+            'channel_id': channelId,
+            'channel_type': channelType,
+            'is_muted': isMuted,
+            'is_archived': isArchived,
+            'is_pinned': isPinned,
+            'marked_unread': markedUnread,
+          }),
+        )));
   }
 
   Future<List<Map<String, dynamic>>> listChannelPrefs() async {
-    final res = await _handle(await _http.get(
-      Uri.parse('$_cleanBase/api/v1/channels/prefs'),
-      headers: _headers,
-    ));
+    final res = await _handle(await _withFailover((b) => _http.get(
+          Uri.parse('$b/api/v1/channels/prefs'),
+          headers: _headers,
+        )));
     return ((res['prefs'] as List?) ?? []).cast<Map<String, dynamic>>();
+  }
+
+  Future<List<StickerPack>> listStickerPacks() async {
+    final res = await _handle(await _withFailover((b) => _http.get(
+          Uri.parse('$b/api/v1/stickers/packs'),
+          headers: _headers,
+        )));
+    return ((res['packs'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(StickerPack.fromJson)
+        .toList();
+  }
+
+  Future<StickerPack> upsertStickerPack(StickerPack pack) async {
+    final res = await _handle(await _withFailover((b) => _http.post(
+          Uri.parse('$b/api/v1/stickers/packs'),
+          headers: _headers,
+          body: jsonEncode({
+            'pack_id': pack.packId,
+            'title': pack.title,
+            'is_public': pack.isPublic,
+            'items': pack.items.map((e) => e.toJson()).toList(),
+          }),
+        )));
+    return StickerPack.fromJson(res['pack'] as Map<String, dynamic>);
+  }
+
+  Future<void> deleteStickerPack(String packId) async {
+    await _handle(await _withFailover((b) => _http.delete(
+          Uri.parse('$b/api/v1/stickers/packs/$packId'),
+          headers: _headers,
+        )));
   }
 }

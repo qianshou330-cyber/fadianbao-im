@@ -28,18 +28,69 @@ class SettingsDialog extends StatefulWidget {
 
 class _SettingsDialogState extends State<SettingsDialog> {
   late final TextEditingController _mirrorCtrl;
+  late final TextEditingController _pubKeyCtrl;
+  late final TextEditingController _beaconsCtrl;
+  bool _probingRoutes = false;
+  String? _routeActionHint;
 
   @override
   void initState() {
     super.initState();
     _mirrorCtrl =
         TextEditingController(text: widget.manager.updateMirrorPrefix);
+    _pubKeyCtrl = TextEditingController(text: widget.manager.routePublicKeyB64);
+    _beaconsCtrl =
+        TextEditingController(text: widget.manager.customBeaconUrls.join('\n'));
   }
 
   @override
   void dispose() {
     _mirrorCtrl.dispose();
+    _pubKeyCtrl.dispose();
+    _beaconsCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _probeRoutes() async {
+    setState(() {
+      _probingRoutes = true;
+      _routeActionHint = '正在并发竞速探测所有边缘线路...';
+    });
+    try {
+      final best = await widget.manager.probeRoutesNow();
+      if (mounted) {
+        setState(() {
+          _routeActionHint = best != null
+              ? '已选最优线路：${best.name} (${best.lastLatencyMs}ms)'
+              : '暂无可达线路，可尝试拉取最新 Ed25519 签名信标';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _probingRoutes = false);
+    }
+  }
+
+  Future<void> _refreshBeacons() async {
+    setState(() {
+      _probingRoutes = true;
+      _routeActionHint = '正在从多信标源拉取并验签路由表...';
+    });
+    try {
+      await widget.manager.saveRouteConfig(
+        publicKeyB64: _pubKeyCtrl.text,
+        customBeacons: _beaconsCtrl.text.split(RegExp(r'[\n,]')),
+      );
+      final ok = await widget.manager.refreshSignedRoutesNow();
+      if (mounted) {
+        setState(() {
+          _routeActionHint = ok
+              ? '已通过 Ed25519 验签更新至 Revision #${widget.manager.routeEngine.cachedRevision}'
+              : '未拉取到更新的合法签名路由（请确认已填写正确公钥与信标地址）';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _probingRoutes = false);
+    }
   }
 
   Future<void> _pickCustomWallpaper() async {
@@ -355,6 +406,185 @@ class _SettingsDialogState extends State<SettingsDialog> {
                             isDense: true,
                           ),
                           onSubmitted: widget.manager.setUpdateMirrorPrefix,
+                        ),
+                        const SizedBox(height: 14),
+                        const Divider(),
+                        Row(
+                          children: [
+                            FdbIcon(FdbIconName.shield,
+                                size: 18, color: fdb.accent),
+                            const SizedBox(width: 6),
+                            const Text('网络线路与防攻击容灾诊断',
+                                style: TextStyle(fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '当前状态：${widget.manager.routeEngine.healthState.label}'
+                          '${widget.manager.routeEngine.statusDetail.isNotEmpty ? ' · ${widget.manager.routeEngine.statusDetail}' : ''}'
+                          '（集群 ${widget.manager.routeEngine.clusterId.isNotEmpty ? widget.manager.routeEngine.clusterId : '自动识别'}）',
+                          style: TextStyle(fontSize: 12, color: fdb.subtleText),
+                        ),
+                        const SizedBox(height: 8),
+                        ...widget.manager.routeEngine.endpoints.map((ep) {
+                          final active =
+                              widget.manager.routeEngine.activeEndpoint?.id ==
+                                  ep.id;
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              ep.healthy
+                                  ? Icons.check_circle_rounded
+                                  : Icons.error_outline_rounded,
+                              size: 18,
+                              color: ep.healthy
+                                  ? const Color(0xFF22C55E)
+                                  : Colors.orange.shade700,
+                            ),
+                            title: Text(
+                              '${ep.name}${active ? '（当前使用）' : ''}',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: active
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            subtitle: Text(
+                              ep.lastLatencyMs >= 0
+                                  ? '延迟 ${ep.lastLatencyMs} ms · 优先级 ${ep.priority}'
+                                  : '待测速 · 优先级 ${ep.priority}',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            trailing: active
+                                ? null
+                                : TextButton(
+                                    onPressed: () => widget.manager
+                                        .selectRouteEndpoint(ep.id),
+                                    child: const Text('切换'),
+                                  ),
+                          );
+                        }),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            FilledButton.tonal(
+                              onPressed: _probingRoutes ? null : _probeRoutes,
+                              child: const Text('立即并发测速切优'),
+                            ),
+                            OutlinedButton(
+                              onPressed:
+                                  _probingRoutes ? null : _refreshBeacons,
+                              child: const Text('拉取 Ed25519 签名信标'),
+                            ),
+                          ],
+                        ),
+                        if (_routeActionHint != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              _routeActionHint!,
+                              style:
+                                  TextStyle(fontSize: 12, color: fdb.accent),
+                            ),
+                          ),
+                        const SizedBox(height: 8),
+                        ExpansionTile(
+                          tilePadding: EdgeInsets.zero,
+                          title: const Text('管理员高级配置：Ed25519 验签公钥与自定义信标',
+                              style: TextStyle(fontSize: 12.5)),
+                          children: [
+                            TextField(
+                              controller: _pubKeyCtrl,
+                              decoration: const InputDecoration(
+                                labelText: 'Ed25519 路由验签公钥 (Base64)',
+                                isDense: true,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            TextField(
+                              controller: _beaconsCtrl,
+                              maxLines: 2,
+                              decoration: const InputDecoration(
+                                labelText: '备用静态信标 URL（每行一个，如 R2/OSS 地址）',
+                                isDense: true,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton(
+                                onPressed: () async {
+                                  await widget.manager.saveRouteConfig(
+                                    publicKeyB64: _pubKeyCtrl.text,
+                                    customBeacons: _beaconsCtrl.text
+                                        .split(RegExp(r'[\n,]')),
+                                  );
+                                  if (mounted) {
+                                    setState(() =>
+                                        _routeActionHint = '已保存容灾路由验签配置');
+                                  }
+                                },
+                                child: const Text('保存容灾配置'),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        const Divider(),
+                        Row(
+                          children: [
+                            FdbIcon(FdbIconName.settingsPalette,
+                                size: 18, color: fdb.accent),
+                            const SizedBox(width: 6),
+                            const Text('动效、贴纸与桌面互动习惯',
+                                style: TextStyle(fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('启用 1:1 官方互动动效（圆形切换/粒子/弹性）'),
+                          subtitle: const Text('低配设备可关闭以进入极速省电模式'),
+                          value: widget.manager.animationsEnabled,
+                          onChanged: widget.manager.setAnimationsEnabled,
+                        ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('聊天区 .tgs 动态贴纸自动循环播放'),
+                          subtitle: const Text('贴纸面板默认悬停播放以节省 CPU'),
+                          value: widget.manager.loopAnimatedStickers,
+                          onChanged: widget.manager.setLoopAnimatedStickers,
+                        ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('使用 Ctrl+Enter 发送消息（Enter 换行）'),
+                          subtitle: const Text('关闭时默认 Enter 发送、Shift+Enter 换行'),
+                          value: widget.manager.sendWithCtrlEnter,
+                          onChanged: widget.manager.setSendWithCtrlEnter,
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text('双击消息气泡动作',
+                                  style: TextStyle(fontSize: 13.5)),
+                            ),
+                            SegmentedButton<DoubleClickBubbleAction>(
+                              segments: DoubleClickBubbleAction.values
+                                  .map((a) => ButtonSegment(
+                                        value: a,
+                                        label: Text(a.label,
+                                            style:
+                                                const TextStyle(fontSize: 12)),
+                                      ))
+                                  .toList(),
+                              selected: {widget.manager.doubleClickAction},
+                              onSelectionChanged: (s) => widget.manager
+                                  .setDoubleClickAction(s.first),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 14),
                         const Divider(),

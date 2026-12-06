@@ -38,9 +38,14 @@ func (s *Server) mountV2Routes(pr chi.Router) {
 	pr.Get("/api/v1/scheduled", s.handleListScheduledMessages)
 	pr.Delete("/api/v1/scheduled/{id}", s.handleCancelScheduledMessage)
 
-	// Channel Mute / Archive / Pin preferences
+	// Channel Mute / Archive / Pin / MarkedUnread preferences
 	pr.Put("/api/v1/channels/prefs", s.handleUpsertChannelPref)
 	pr.Get("/api/v1/channels/prefs", s.handleListChannelPrefs)
+
+	// v2.2.0: Custom Sticker Packs cross-device sync
+	pr.Get("/api/v1/stickers/packs", s.handleListStickerPacks)
+	pr.Post("/api/v1/stickers/packs", s.handleUpsertStickerPack)
+	pr.Delete("/api/v1/stickers/packs/{packID}", s.handleDeleteStickerPack)
 }
 
 // StartScheduler polls pending scheduled messages every 5 seconds and dispatches
@@ -513,11 +518,12 @@ func (s *Server) handleCancelScheduledMessage(w http.ResponseWriter, r *http.Req
 func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID   string `json:"channel_id"`
-		ChannelType uint8  `json:"channel_type"`
-		IsMuted     bool   `json:"is_muted"`
-		IsArchived  bool   `json:"is_archived"`
-		IsPinned    bool   `json:"is_pinned"`
+		ChannelID    string `json:"channel_id"`
+		ChannelType  uint8  `json:"channel_type"`
+		IsMuted      bool   `json:"is_muted"`
+		IsArchived   bool   `json:"is_archived"`
+		IsPinned     bool   `json:"is_pinned"`
+		MarkedUnread bool   `json:"marked_unread"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -527,12 +533,13 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 		req.ChannelType = models.ChannelTypePerson
 	}
 	pref := models.ChannelPref{
-		UserUID:     claims.UID,
-		ChannelID:   req.ChannelID,
-		ChannelType: req.ChannelType,
-		IsMuted:     req.IsMuted,
-		IsArchived:  req.IsArchived,
-		IsPinned:    req.IsPinned,
+		UserUID:      claims.UID,
+		ChannelID:    req.ChannelID,
+		ChannelType:  req.ChannelType,
+		IsMuted:      req.IsMuted,
+		IsArchived:   req.IsArchived,
+		IsPinned:     req.IsPinned,
+		MarkedUnread: req.MarkedUnread,
 	}
 	if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -549,4 +556,69 @@ func (s *Server) handleListChannelPrefs(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"prefs": prefs})
+}
+
+func (s *Server) handleListStickerPacks(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	packs, err := s.store.ListStickerPacks(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"packs": packs})
+}
+
+func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		PackID   string               `json:"pack_id"`
+		Title    string               `json:"title"`
+		IsPublic *bool                `json:"is_public"`
+		Items    []models.StickerItem `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Title = strings.TrimSpace(req.Title)
+	if req.Title == "" {
+		req.Title = "自定义贴纸包"
+	}
+	packID := strings.TrimSpace(req.PackID)
+	if packID == "" {
+		packID = "sp_" + uuid.NewString()[:8]
+	}
+	isPub := true
+	if req.IsPublic != nil {
+		isPub = *req.IsPublic
+	}
+	if !models.IsAdminRole(claims.Role) && req.IsPublic == nil {
+		isPub = false
+	}
+	pack := &models.StickerPack{
+		PackID:   packID,
+		OwnerUID: claims.UID,
+		Title:    req.Title,
+		IsPublic: isPub,
+		Items:    req.Items,
+	}
+	if err := s.store.UpsertStickerPack(r.Context(), pack); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack})
+}
+
+func (s *Server) handleDeleteStickerPack(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	packID := chi.URLParam(r, "packID")
+	ownerScope := claims.UID
+	if models.IsAdminRole(claims.Role) {
+		ownerScope = ""
+	}
+	if err := s.store.DeleteStickerPack(r.Context(), ownerScope, packID); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }

@@ -91,18 +91,40 @@ func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) clusterID() string {
+	if strings.TrimSpace(s.cfg.ClusterID) != "" {
+		return strings.TrimSpace(s.cfg.ClusterID)
+	}
+	return "fdb-cluster-main"
+}
+
 func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeadersMiddleware)
 	r.Use(corsMiddleware)
+	r.Use(maxBodyBytesMiddleware(4 << 20))
+
+	var authLimiter *IPRateLimiter
+	if s.cfg.RateLimitEnabled {
+		genLimiter := NewIPRateLimiter(30, 120, s.cfg.TrustedProxyCIDRs)
+		r.Use(genLimiter.Middleware("api"))
+		authLimiter = NewIPRateLimiter(0.5, 20, s.cfg.TrustedProxyCIDRs)
+	}
 
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
+	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 
-	r.Post("/api/v1/auth/register", s.handleRegister)
-	r.Post("/api/v1/auth/login", s.handleLogin)
+	r.Group(func(authR chi.Router) {
+		if authLimiter != nil {
+			authR.Use(authLimiter.Middleware("auth"))
+		}
+		authR.Post("/api/v1/auth/register", s.handleRegister)
+		authR.Post("/api/v1/auth/login", s.handleLogin)
+	})
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.authMiddleware)
@@ -257,6 +279,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
 		"brand":          "发电报",
+		"version":        "2.2.0",
+		"cluster_id":     s.clusterID(),
+		"server_time":    time.Now().UTC().Format(time.RFC3339),
 		"wukongim_ready": wkOK,
 		"wukongim_error": wkErr,
 		"ws_url":         s.cfg.PublicWSURL,
@@ -270,10 +295,35 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"brand":    "发电报",
-		"ws_url":   s.cfg.PublicWSURL,
-		"api_url":  s.cfg.PublicAPIURL,
-		"settings": settings,
+		"brand":      "发电报",
+		"cluster_id": s.clusterID(),
+		"ws_url":     s.cfg.PublicWSURL,
+		"api_url":    s.cfg.PublicAPIURL,
+		"settings":   settings,
+	})
+}
+
+func (s *Server) handleClusterRoutes(w http.ResponseWriter, r *http.Request) {
+	if p := strings.TrimSpace(s.cfg.SignedRoutesFile); p != "" {
+		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"signed":     false,
+		"cluster_id": s.clusterID(),
+		"endpoints": []map[string]any{
+			{
+				"id":       "self",
+				"name":     "当前主节点",
+				"api_url":  s.cfg.PublicAPIURL,
+				"ws_url":   s.cfg.PublicWSURL,
+				"priority": 10,
+			},
+		},
 	})
 }
 
@@ -385,11 +435,12 @@ func (s *Server) finishAuthResponse(w http.ResponseWriter, r *http.Request, u *m
 	}
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":    jwtToken,
-		"im_token": imToken,
-		"ws_url":   s.cfg.PublicWSURL,
-		"user":     u,
-		"settings": settings,
+		"token":      jwtToken,
+		"im_token":   imToken,
+		"cluster_id": s.clusterID(),
+		"ws_url":     s.cfg.PublicWSURL,
+		"user":       u,
+		"settings":   settings,
 	})
 }
 
@@ -562,6 +613,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MessageID == "" {
 		req.MessageID = uuid.NewString()
+	} else if existing, err := s.store.GetAuditMessage(r.Context(), req.MessageID); err == nil && existing != nil && existing.FromUID == claims.UID {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"message":    existing,
+			"idempotent": true,
+		})
+		return
 	}
 	req.Payload["message_id"] = req.MessageID
 	req.Payload["from_uid"] = claims.UID

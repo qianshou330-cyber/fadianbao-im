@@ -1,44 +1,70 @@
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
+import 'package:flutter/services.dart';
+import 'package:pasteboard/pasteboard.dart';
 
-import '../../brand/brand_config.dart';
+import '../../theme/fadianbao_theme.dart';
 import '../../theme/fdb_icons.dart';
-import '../updater/update_service.dart';
+import 'image_compressor.dart';
 
-/// Fullscreen zoomable image viewer (Lightbox) matching Telegram Desktop UX.
-class ImageLightboxDialog extends StatefulWidget {
-  final String? localPath;
-  final String? imageUrl;
+class LightboxMediaEntry {
+  final String localPath;
+  final String imageUrl;
   final String title;
   final String caption;
+  final int fileSize;
+
+  const LightboxMediaEntry({
+    this.localPath = '',
+    this.imageUrl = '',
+    this.title = '图片预览',
+    this.caption = '',
+    this.fileSize = 0,
+  });
+}
+
+/// 1:1 Telegram Desktop Media Viewer (`ImageLightboxDialog`):
+/// - Multi-image / album gallery navigation (`← / →` keys + overlay arrows + filmstrip)
+/// - Pinch / wheel zoom + reset + 90° rotation
+/// - 1-click Copy Image to Clipboard (`Pasteboard.writeImage`)
+/// - Save As local file + `Esc` to close
+class ImageLightboxDialog extends StatefulWidget {
+  final List<LightboxMediaEntry> items;
+  final int initialIndex;
 
   const ImageLightboxDialog({
     super.key,
-    this.localPath,
-    this.imageUrl,
-    this.title = '图片预览',
-    this.caption = '',
+    required this.items,
+    this.initialIndex = 0,
   });
 
   static Future<void> show(
     BuildContext context, {
-    String? localPath,
-    String? imageUrl,
+    String localPath = '',
+    String imageUrl = '',
     String title = '图片预览',
     String caption = '',
+    List<LightboxMediaEntry>? gallery,
+    int initialIndex = 0,
   }) {
+    final entries = (gallery != null && gallery.isNotEmpty)
+        ? gallery
+        : [
+            LightboxMediaEntry(
+              localPath: localPath,
+              imageUrl: imageUrl,
+              title: title,
+              caption: caption,
+            ),
+          ];
     return showDialog<void>(
       context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.88),
+      barrierColor: Colors.black.withValues(alpha: 0.90),
       builder: (_) => ImageLightboxDialog(
-        localPath: localPath,
-        imageUrl: imageUrl,
-        title: title,
-        caption: caption,
+        items: entries,
+        initialIndex: initialIndex.clamp(0, entries.length - 1),
       ),
     );
   }
@@ -49,7 +75,14 @@ class ImageLightboxDialog extends StatefulWidget {
 
 class _ImageLightboxDialogState extends State<ImageLightboxDialog> {
   final _transformCtrl = TransformationController();
-  double _zoom = 1.0;
+  late int _index;
+  int _quarterTurns = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _index = widget.initialIndex;
+  }
 
   @override
   void dispose() {
@@ -57,37 +90,64 @@ class _ImageLightboxDialogState extends State<ImageLightboxDialog> {
     super.dispose();
   }
 
-  void _setZoom(double next) {
-    final clamped = next.clamp(0.5, 4.0);
+  LightboxMediaEntry get _current => widget.items[_index];
+
+  void _step(int delta) {
+    final next = _index + delta;
+    if (next < 0 || next >= widget.items.length) return;
     setState(() {
-      _zoom = clamped;
-      _transformCtrl.value = Matrix4.identity()..scale(clamped);
+      _index = next;
+      _quarterTurns = 0;
+      _transformCtrl.value = Matrix4.identity();
     });
   }
 
-  Future<void> _saveLocalCopy() async {
+  Future<void> _copyToClipboard() async {
     try {
-      if (widget.localPath != null && File(widget.localPath!).existsSync()) {
-        final docs = await getApplicationDocumentsDirectory();
-        final base = p.basename(widget.localPath!);
-        final dest = p.join(
-            docs.path, 'FaDianBao_${DateTime.now().millisecondsSinceEpoch}_$base');
-        await File(widget.localPath!).copy(dest);
+      if (_current.localPath.isNotEmpty &&
+          File(_current.localPath).existsSync()) {
+        final bytes = await File(_current.localPath).readAsBytes();
+        await Pasteboard.writeImage(bytes);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('图片已另存至：$dest'),
-              action: SnackBarAction(
-                label: '打开',
-                onPressed: () => UpdateService.openLocalFile(dest),
-              ),
-            ),
+            const SnackBar(content: Text('已复制图片到剪贴板')),
           );
         }
-      } else if (mounted) {
+        return;
+      }
+      if (_current.imageUrl.isNotEmpty) {
+        await Clipboard.setData(ClipboardData(text: _current.imageUrl));
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已复制图片链接到剪贴板')),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('当前为远程图片链接，可直接右键另存或下载')),
+          SnackBar(content: Text('复制失败：$e')),
         );
+      }
+    }
+  }
+
+  Future<void> _saveCopy() async {
+    try {
+      if (_current.localPath.isEmpty ||
+          !File(_current.localPath).existsSync()) {
+        return;
+      }
+      final bytes = await File(_current.localPath).readAsBytes();
+      final saveUri = await FilePicker.saveFile(
+        dialogTitle: '另存图片',
+        fileName: _current.title.isNotEmpty ? _current.title : 'image.png',
+        bytes: bytes,
+      );
+      if (saveUri == null) return;
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('已保存至 ${saveUri.toFilePath()}')));
       }
     } catch (e) {
       if (mounted) {
@@ -99,150 +159,260 @@ class _ImageLightboxDialogState extends State<ImageLightboxDialog> {
 
   @override
   Widget build(BuildContext context) {
-    Widget content;
-    if (widget.localPath != null &&
-        widget.localPath!.isNotEmpty &&
-        File(widget.localPath!).existsSync()) {
-      content = Image.file(File(widget.localPath!), fit: BoxFit.contain);
-    } else if (widget.imageUrl != null && widget.imageUrl!.isNotEmpty) {
-      content = Image.network(widget.imageUrl!, fit: BoxFit.contain);
-    } else {
-      content = const Center(
-        child: Text('无法加载图片资源', style: TextStyle(color: Colors.white70)),
-      );
-    }
+    final hasLocal =
+        _current.localPath.isNotEmpty && File(_current.localPath).existsSync();
+    final hasMulti = widget.items.length > 1;
 
-    return Dialog.fullscreen(
-      backgroundColor: Colors.transparent,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              onTap: () => Navigator.pop(context),
-              child: const ColoredBox(color: Colors.transparent),
-            ),
-          ),
-          Center(
-            child: InteractiveViewer(
-              transformationController: _transformCtrl,
-              minScale: 0.5,
-              maxScale: 5.0,
-              onInteractionEnd: (_) {
-                setState(() {
-                  _zoom = _transformCtrl.value.getMaxScaleOnAxis();
-                });
-              },
-              child: content,
-            ),
-          ),
-          // Top toolbar
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              color: Colors.black54,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      widget.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): () =>
+            Navigator.pop(context),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _step(-1),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _step(1),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: SafeArea(
+            child: Column(
+              children: [
+                // Top toolbar
+                Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              hasMulti
+                                  ? '${_current.title}  (${_index + 1}/${widget.items.length})'
+                                  : _current.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (_current.fileSize > 0)
+                              Text(
+                                ImageCompressor.formatBytes(_current.fileSize),
+                                style: const TextStyle(
+                                    color: Colors.white60, fontSize: 11.5),
+                              ),
+                          ],
+                        ),
                       ),
+                      IconButton(
+                        tooltip: '旋转 90°',
+                        icon: const Icon(Icons.rotate_right,
+                            color: Colors.white, size: 21),
+                        onPressed: () =>
+                            setState(() => _quarterTurns = (_quarterTurns + 1) % 4),
+                      ),
+                      IconButton(
+                        tooltip: '复制图片',
+                        icon: const FdbIcon(FdbIconName.copy,
+                            size: 19, color: Colors.white),
+                        onPressed: _copyToClipboard,
+                      ),
+                      IconButton(
+                        tooltip: '重置缩放',
+                        icon: const Icon(Icons.center_focus_strong,
+                            color: Colors.white, size: 20),
+                        onPressed: () =>
+                            _transformCtrl.value = Matrix4.identity(),
+                      ),
+                      if (hasLocal)
+                        IconButton(
+                          tooltip: '另存为',
+                          icon: const FdbIcon(FdbIconName.download,
+                              size: 20, color: Colors.white),
+                          onPressed: _saveCopy,
+                        ),
+                      IconButton(
+                        tooltip: '关闭 (Esc)',
+                        icon: const FdbIcon(FdbIconName.infoClose,
+                            size: 20, color: Colors.white),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Main interactive canvas + left/right gallery arrows
+                Expanded(
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      GestureDetector(
+                        onTap: () => Navigator.pop(context),
+                        child: InteractiveViewer(
+                          transformationController: _transformCtrl,
+                          minScale: 0.4,
+                          maxScale: 5.0,
+                          child: GestureDetector(
+                            onTap: () {},
+                            child: RotatedBox(
+                              quarterTurns: _quarterTurns,
+                              child: hasLocal
+                                  ? Image.file(
+                                      File(_current.localPath),
+                                      fit: BoxFit.contain,
+                                    )
+                                  : (_current.imageUrl.isNotEmpty
+                                      ? Image.network(
+                                          _current.imageUrl,
+                                          fit: BoxFit.contain,
+                                        )
+                                      : const Text(
+                                          '图片暂不可用',
+                                          style:
+                                              TextStyle(color: Colors.white70),
+                                        )),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (hasMulti && _index > 0)
+                        Positioned(
+                          left: 16,
+                          child: _galleryArrow(
+                            icon: Icons.chevron_left,
+                            onTap: () => _step(-1),
+                          ),
+                        ),
+                      if (hasMulti && _index < widget.items.length - 1)
+                        Positioned(
+                          right: 16,
+                          child: _galleryArrow(
+                            icon: Icons.chevron_right,
+                            onTap: () => _step(1),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+
+                if (_current.caption.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 6, 24, 6),
+                    child: Text(
+                      _current.caption,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white, fontSize: 14),
                     ),
                   ),
-                  IconButton(
-                    tooltip: '缩小',
-                    icon: const Icon(Icons.zoom_out, color: Colors.white),
-                    onPressed: () => _setZoom(_zoom - 0.35),
+
+                // Bottom thumbnail filmstrip for multi-image albums
+                if (hasMulti)
+                  SizedBox(
+                    height: 62,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 20, vertical: 8),
+                      itemCount: widget.items.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (ctx, i) {
+                        final it = widget.items[i];
+                        final active = i == _index;
+                        return GestureDetector(
+                          onTap: () => setState(() {
+                            _index = i;
+                            _quarterTurns = 0;
+                            _transformCtrl.value = Matrix4.identity();
+                          }),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 140),
+                            width: 46,
+                            height: 46,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: active
+                                    ? context.fdbColors.accent
+                                    : Colors.white24,
+                                width: active ? 2.2 : 1,
+                              ),
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(4),
+                              child: it.localPath.isNotEmpty &&
+                                      File(it.localPath).existsSync()
+                                  ? Image.file(File(it.localPath),
+                                      fit: BoxFit.cover)
+                                  : (it.imageUrl.isNotEmpty
+                                      ? Image.network(it.imageUrl,
+                                          fit: BoxFit.cover)
+                                      : const Icon(Icons.image,
+                                          color: Colors.white54)),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ),
-                  Text(
-                    '${(_zoom * 100).round()}%',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                  IconButton(
-                    tooltip: '放大',
-                    icon: const Icon(Icons.zoom_in, color: Colors.white),
-                    onPressed: () => _setZoom(_zoom + 0.35),
-                  ),
-                  IconButton(
-                    tooltip: '重置大小',
-                    icon: const Icon(Icons.fit_screen, color: Colors.white),
-                    onPressed: () => _setZoom(1.0),
-                  ),
-                  IconButton(
-                    tooltip: '另存为图片',
-                    icon: const FdbIcon(FdbIconName.saveImage,
-                        size: 20, color: Colors.white),
-                    onPressed: _saveLocalCopy,
-                  ),
-                  IconButton(
-                    tooltip: '关闭 (Esc)',
-                    icon: const FdbIcon(FdbIconName.infoClose,
-                        size: 20, color: Colors.white),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                ],
-              ),
+              ],
             ),
           ),
-          if (widget.caption.isNotEmpty)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                color: Colors.black54,
-                child: Text(
-                  widget.caption,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white, fontSize: 14),
-                ),
-              ),
-            ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _galleryArrow({
+    required IconData icon,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.45),
+      shape: const CircleBorder(),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: SizedBox(
+          width: 44,
+          height: 44,
+          child: Icon(icon, color: Colors.white, size: 28),
+        ),
       ),
     );
   }
 }
 
-/// Preview & Caption confirmation modal used for Ctrl+V clipboard image paste
-/// and Drag & Drop image sending.
+/// Legacy single-image preview dialog preserved for backwards compatibility.
 class SendImagePreviewDialog extends StatefulWidget {
-  final Uint8List? memoryBytes;
   final File? file;
+  final Uint8List? memoryBytes;
   final String fileName;
   final String targetTitle;
 
   const SendImagePreviewDialog({
     super.key,
-    this.memoryBytes,
     this.file,
+    this.memoryBytes,
     required this.fileName,
     required this.targetTitle,
   });
 
-  /// Returns caption text if user confirmed sending, or `null` if cancelled.
   static Future<String?> show(
     BuildContext context, {
-    Uint8List? memoryBytes,
     File? file,
+    Uint8List? memoryBytes,
     required String fileName,
     required String targetTitle,
   }) {
     return showDialog<String>(
       context: context,
       builder: (_) => SendImagePreviewDialog(
-        memoryBytes: memoryBytes,
         file: file,
+        memoryBytes: memoryBytes,
         fileName: fileName,
         targetTitle: targetTitle,
       ),
@@ -264,36 +434,23 @@ class _SendImagePreviewDialogState extends State<SendImagePreviewDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final fdb = context.fdbColors;
     return AlertDialog(
-      title: Row(
-        children: [
-          const FdbIcon(FdbIconName.infoMediaPhoto,
-              size: 20, color: BrandConfig.primaryColor),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '发送图片给 ${widget.targetTitle}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-            ),
-          ),
-        ],
-      ),
+      title: Text('发送图片给 ${widget.targetTitle}'),
       content: SizedBox(
-        width: 420,
+        width: 400,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(12),
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 280),
+                constraints: const BoxConstraints(maxHeight: 260),
                 child: widget.memoryBytes != null
                     ? Image.memory(widget.memoryBytes!, fit: BoxFit.contain)
                     : (widget.file != null
                         ? Image.file(widget.file!, fit: BoxFit.contain)
-                        : const SizedBox(height: 120)),
+                        : const SizedBox.shrink()),
               ),
             ),
             const SizedBox(height: 12),
@@ -301,11 +458,16 @@ class _SendImagePreviewDialogState extends State<SendImagePreviewDialog> {
               controller: _captionCtrl,
               autofocus: true,
               decoration: InputDecoration(
-                labelText: '添加图片说明（选填）',
+                labelText: '图片说明（可选）',
                 hintText: widget.fileName,
-                isDense: true,
+                filled: true,
+                fillColor: fdb.searchBg,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide.none,
+                ),
               ),
-              onSubmitted: (v) => Navigator.pop(context, v.trim()),
+              onSubmitted: (_) => Navigator.pop(context, _captionCtrl.text),
             ),
           ],
         ),
@@ -315,10 +477,10 @@ class _SendImagePreviewDialogState extends State<SendImagePreviewDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
         ),
-        FilledButton.icon(
-          onPressed: () => Navigator.pop(context, _captionCtrl.text.trim()),
-          icon: const FdbIcon(FdbIconName.send, size: 16, color: Colors.white),
-          label: const Text('确认发送'),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _captionCtrl.text),
+          style: FilledButton.styleFrom(backgroundColor: fdb.accent),
+          child: const Text('立即发送'),
         ),
       ],
     );

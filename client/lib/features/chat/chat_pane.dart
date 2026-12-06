@@ -5,7 +5,6 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -13,28 +12,38 @@ import 'package:pasteboard/pasteboard.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/accounts/account_manager.dart';
 import '../../core/models/models.dart';
+import '../../core/network/endpoint_router.dart';
 import '../../core/storage/account_database.dart';
 import '../../theme/fadianbao_theme.dart';
 import '../../theme/fdb_icons.dart';
 import '../shell/tg_peer_avatar.dart';
+import '../stickers/sticker_registry.dart';
+import '../stickers/tg_emoji_sticker_panel.dart';
+import '../stickers/tgs_sticker_view.dart';
 import '../updater/update_service.dart';
 import 'chat_wallpaper.dart';
 import 'forward_dialog.dart';
+import 'image_compressor.dart';
 import 'image_lightbox.dart';
 import 'poll_widgets.dart';
 import 'scheduled_dialog.dart';
+import 'tg_album_bubble.dart';
+import 'tg_animations.dart';
 import 'tg_bubble_shape.dart';
+import 'tg_drag_drop_overlay.dart';
+import 'tg_rich_text.dart';
+import 'tg_send_files_dialog.dart';
+import 'tg_spoiler_overlay.dart';
 
-/// 1:1 Telegram Desktop & Android Chat Pane:
-/// - 54px minimalist top bar (Search / Info Drawer / ⋮ More)
-/// - Authentic curved-tail bubbles (`TgBubbleContainer`) with inline bottom-right
-///   timestamp + double-tick on text messages
-/// - 46px flat borderless compose bar (Attach menu + borderless input + Emoji +
-///   dynamic Mic / Send with right-click/long-press Schedule Send)
+/// 1:1 Telegram Desktop & Android Chat Pane (v2.2.0):
+/// - 54px minimalist top bar + live route failover indicator
+/// - Dual-zone drag-and-drop overlay (Original File vs Compressed Album)
+/// - Unified SendFilesBox + golden-ratio photo album + stardust spoiler
+/// - 345px floating Emoji & `.tgs` animated sticker panel + bubbleless 192px stickers
+/// - 12 official Telegram interactive animations + rich markdown/code blocks
 class ChatPane extends StatefulWidget {
   final AccountManager manager;
   final ChatConversation conversation;
@@ -60,18 +69,22 @@ class ChatPaneState extends State<ChatPane> {
   final _searchCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
   final _inputFocus = FocusNode();
+  final _chatStackKey = GlobalKey();
   final Map<String, GlobalKey> _messageKeys = {};
 
   AudioPlayer? _audioPlayer;
   AudioRecorder? _audioRecorder;
 
   ChatMessage? _replyingTo;
+  String _quotedSnippet = '';
   bool _showSearch = false;
   bool _showEmoji = false;
   bool _isRecording = false;
   bool _isDraggingFile = false;
+  TgDropZone _activeDropZone = TgDropZone.photoCompressed;
   bool _showScrollToBottom = false;
   bool _hasInputText = false;
+  bool _hasInputSelection = false;
   DateTime? _recordStart;
   String? _playingMsgId;
   String? _hoveredMsgId;
@@ -86,15 +99,7 @@ class ChatPaneState extends State<ChatPane> {
   // @ Mention autocomplete
   String? _mentionQuery;
 
-  static const _quickEmojis = [
-    '😀', '😂', '🥰', '👍', '🎉', '🔥', '🚀', '✅',
-    '⚡', '🙏', '🤝', '💡', '📌', '🛡️', '📦', '✨',
-  ];
-
   static const _reactionEmojis = ['👍', '❤️', '🔥', '😂', '🎉', '🙏', '👀'];
-
-  static final _urlRegex = RegExp(r'https?://[^\s<>"]+', caseSensitive: false);
-  static final _imgExts = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'};
 
   bool get _isDesktop =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
@@ -169,8 +174,13 @@ class ChatPaneState extends State<ChatPane> {
   void _onInputChanged() {
     final currentText = _inputCtrl.text;
     final nonEmpty = currentText.trim().isNotEmpty;
-    if (nonEmpty != _hasInputText) {
-      setState(() => _hasInputText = nonEmpty);
+    final hasSel = _inputCtrl.selection.isValid &&
+        !_inputCtrl.selection.isCollapsed;
+    if (nonEmpty != _hasInputText || hasSel != _hasInputSelection) {
+      setState(() {
+        _hasInputText = nonEmpty;
+        _hasInputSelection = hasSel;
+      });
     }
 
     _draftTimer?.cancel();
@@ -228,21 +238,26 @@ class ChatPaneState extends State<ChatPane> {
     super.dispose();
   }
 
-  Future<void> _sendText() async {
+  Future<void> _sendText({bool isSilent = false}) async {
     final text = _inputCtrl.text.trim();
     if (text.isEmpty) return;
     _draftTimer?.cancel();
     _inputCtrl.clear();
     final reply = _replyingTo;
+    final quote = _quotedSnippet;
     setState(() {
       _replyingTo = null;
+      _quotedSnippet = '';
       _mentionQuery = null;
       _hasInputText = false;
+      _hasInputSelection = false;
     });
     await widget.manager.sendMessage(
       conv: widget.conversation,
       text: text,
       replyTo: reply,
+      quotedSnippet: quote,
+      isSilent: isSilent,
     );
     _scrollToBottom();
   }
@@ -251,7 +266,7 @@ class ChatPaneState extends State<ChatPane> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollCtrl.hasClients) {
         _scrollCtrl.animateTo(
-          _scrollCtrl.position.maxScrollExtent + 140,
+          _scrollCtrl.position.maxScrollExtent + 180,
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOut,
         );
@@ -259,94 +274,120 @@ class ChatPaneState extends State<ChatPane> {
     });
   }
 
+  Future<void> _openUnifiedSendFilesDialog(
+    List<File> files, {
+    required SendImageQuality initialQuality,
+  }) async {
+    final existing = files.where((f) => f.existsSync()).toList();
+    if (existing.isEmpty || !mounted) return;
+
+    final result = await TgSendFilesDialog.show(
+      context,
+      files: existing,
+      targetTitle: widget.conversation.title,
+      initialQuality: initialQuality,
+      initialGroupAlbum: widget.manager.preferredGroupAlbum,
+    );
+    if (result == null || !mounted) return;
+
+    await widget.manager.sendMediaBatch(
+      conv: widget.conversation,
+      result: result,
+    );
+    _scrollToBottom();
+    if (mounted) {
+      final modeLabel = result.quality == SendImageQuality.originalFile
+          ? '已按原图/无损文件发送 ${result.entries.length} 项'
+          : (result.groupAsAlbum
+              ? '已合并发送 ${result.entries.length} 张相册图片'
+              : '已发送 ${result.entries.length} 项媒体');
+      TgAnimatedToast.show(
+        context,
+        modeLabel,
+        tgsAsset: StickerRegistry.toastForward,
+        animate: widget.manager.animationsEnabled,
+      );
+    }
+  }
+
   Future<void> _handlePasteShortcut() async {
     try {
+      // 1. Explorer Ctrl+C multiple files / images -> Ctrl+V opens TgSendFilesDialog!
+      final copiedPaths = await Pasteboard.files();
+      if (copiedPaths.isNotEmpty && mounted) {
+        final files = copiedPaths.map(File.new).where((f) => f.existsSync()).toList();
+        if (files.isNotEmpty) {
+          await _openUnifiedSendFilesDialog(
+            files,
+            initialQuality: widget.manager.preferredImageQuality,
+          );
+          return;
+        }
+      }
+
+      // 2. Screenshot bitmap in clipboard -> opens TgSendFilesDialog!
       final imgBytes = await Pasteboard.image;
       if (imgBytes != null && imgBytes.isNotEmpty && mounted) {
-        final caption = await SendImagePreviewDialog.show(
-          context,
-          memoryBytes: imgBytes,
-          fileName: 'clipboard_image.png',
-          targetTitle: widget.conversation.title,
-        );
-        if (caption == null) return;
         final dir = await getTemporaryDirectory();
         final file = File(p.join(
             dir.path, 'fdb_paste_${DateTime.now().millisecondsSinceEpoch}.png'));
         await file.writeAsBytes(imgBytes);
-        await widget.manager.sendMediaFile(
-          conv: widget.conversation,
-          file: file,
-          msgType: MsgTypes.image,
-          caption: caption,
+        await _openUnifiedSendFilesDialog(
+          [file],
+          initialQuality: widget.manager.preferredImageQuality,
         );
-        _scrollToBottom();
       }
     } catch (_) {}
   }
 
-  Future<void> _handleDroppedFiles(List<DropItem> files) async {
-    for (final item in files) {
-      final path = item.path;
-      if (path.isEmpty) continue;
-      final file = File(path);
-      if (!file.existsSync()) continue;
-      final ext = p.extension(path).toLowerCase();
-      final isImg = _imgExts.contains(ext);
-      if (isImg && mounted) {
-        final caption = await SendImagePreviewDialog.show(
-          context,
-          file: file,
-          fileName: p.basename(path),
-          targetTitle: widget.conversation.title,
-        );
-        if (caption == null) continue;
-        await widget.manager.sendMediaFile(
-          conv: widget.conversation,
-          file: file,
-          msgType: MsgTypes.image,
-          caption: caption,
-        );
-      } else {
-        await widget.manager.sendMediaFile(
-          conv: widget.conversation,
-          file: file,
-          msgType: MsgTypes.file,
-        );
-      }
+  Future<void> _handleDroppedFiles(
+    List<DropItem> items, {
+    required TgDropZone zone,
+  }) async {
+    final files = <File>[];
+    for (final item in items) {
+      if (item.path.isEmpty) continue;
+      final f = File(item.path);
+      if (f.existsSync()) files.add(f);
     }
-    _scrollToBottom();
+    if (files.isEmpty) return;
+
+    final hasImages = files.any((f) => ImageCompressor.isImagePath(f.path));
+    final initialQuality = (!hasImages || zone == TgDropZone.fileOriginal)
+        ? SendImageQuality.originalFile
+        : (widget.manager.preferredImageQuality == SendImageQuality.originalFile
+            ? SendImageQuality.standard1280
+            : widget.manager.preferredImageQuality);
+
+    await _openUnifiedSendFilesDialog(files, initialQuality: initialQuality);
   }
 
   Future<void> _pickAndSendFile({required bool isImage}) async {
     try {
-      final picked = await FilePicker.pickFile(
+      final picked = await FilePicker.pickFiles(
         type: isImage ? FileType.image : FileType.any,
       );
-      if (picked == null || picked.path == null) return;
-      final file = File(picked.path!);
-      var caption = '';
-      if (isImage && mounted) {
-        final c = await SendImagePreviewDialog.show(
-          context,
-          file: file,
-          fileName: p.basename(file.path),
-          targetTitle: widget.conversation.title,
-        );
-        if (c == null) return;
-        caption = c;
-      }
-      await widget.manager.sendMediaFile(
-        conv: widget.conversation,
-        file: file,
-        msgType: isImage ? MsgTypes.image : MsgTypes.file,
-        caption: caption,
+      if (picked.isEmpty) return;
+      final files = picked
+          .where((pf) => pf.path != null)
+          .map((pf) => File(pf.path!))
+          .where((f) => f.existsSync())
+          .toList();
+      if (files.isEmpty) return;
+
+      await _openUnifiedSendFilesDialog(
+        files,
+        initialQuality: isImage
+            ? widget.manager.preferredImageQuality
+            : SendImageQuality.originalFile,
       );
-      _scrollToBottom();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('发送附件失败：$e')));
+        TgAnimatedToast.show(
+          context,
+          '选择附件失败：$e',
+          animate: widget.manager.animationsEnabled,
+        );
       }
     }
   }
@@ -584,130 +625,120 @@ class ChatPaneState extends State<ChatPane> {
     }
   }
 
+  Future<void> _promptPartialQuote(ChatMessage msg) async {
+    final ctrl = TextEditingController(
+      text: msg.text.length > 60 ? msg.text.substring(0, 60) : msg.text,
+    );
+    final snippet = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('引用局部消息片段'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: '编辑或保留要精准引用的片段文字',
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('引用回复'),
+          ),
+        ],
+      ),
+    );
+    if (snippet != null && snippet.isNotEmpty && mounted) {
+      setState(() {
+        _replyingTo = msg;
+        _quotedSnippet = snippet;
+      });
+      _inputFocus.requestFocus();
+    }
+  }
+
   Future<void> _showMessageMenu(ChatMessage msg, Offset? globalPos) async {
     final session = widget.manager.activeSession;
     if (session == null) return;
     final isMine = msg.fromUid == session.profile.uid;
     final canRecall = isMine || session.profile.isAdmin;
 
-    final items = <PopupMenuEntry<String>>[
-      PopupMenuItem<String>(
-        enabled: false,
-        height: 40,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: _reactionEmojis
-              .map(
-                (emoji) => InkWell(
-                  borderRadius: BorderRadius.circular(14),
-                  onTap: () => Navigator.pop(context, 'react:$emoji'),
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                    child: Text(emoji, style: const TextStyle(fontSize: 19)),
-                  ),
-                ),
-              )
-              .toList(),
-        ),
-      ),
-      const PopupMenuDivider(),
-      const PopupMenuItem(
-        value: 'reply',
-        child: ListTile(
-          dense: true,
-          leading: FdbIcon(FdbIconName.reply, size: 17),
-          title: Text('引用回复'),
-        ),
-      ),
-      const PopupMenuItem(
-        value: 'forward',
-        child: ListTile(
-          dense: true,
-          leading: FdbIcon(FdbIconName.forward, size: 17),
-          title: Text('转发消息'),
-        ),
-      ),
-      const PopupMenuItem(
-        value: 'pin',
-        child: ListTile(
-          dense: true,
-          leading: FdbIcon(FdbIconName.pin, size: 17),
-          title: Text('置顶到会话顶部'),
-        ),
-      ),
-      const PopupMenuItem(
-        value: 'multiselect',
-        child: ListTile(
-          dense: true,
-          leading: FdbIcon(FdbIconName.select, size: 17),
-          title: Text('多选消息（批量转发/整理）'),
-        ),
-      ),
-      const PopupMenuItem(
-        value: 'copy',
-        child: ListTile(
-          dense: true,
-          leading: FdbIcon(FdbIconName.copy, size: 17),
-          title: Text('复制文本'),
-        ),
-      ),
+    final menuItems = <TgContextMenuItem>[
+      const TgContextMenuItem(
+          value: 'reply', label: '引用回复', icon: FdbIconName.reply),
+      if (msg.msgType == MsgTypes.text && msg.text.isNotEmpty && !msg.isRedacted)
+        const TgContextMenuItem(
+            value: 'quote', label: '引用局部片段', icon: FdbIconName.quickReply),
+      const TgContextMenuItem(
+          value: 'forward', label: '转发消息', icon: FdbIconName.forward),
+      const TgContextMenuItem(
+          value: 'pin', label: '置顶到会话顶部', icon: FdbIconName.pin),
+      const TgContextMenuItem(
+          value: 'multiselect', label: '多选消息', icon: FdbIconName.select),
+      const TgContextMenuItem(
+          value: 'copy', label: '复制文本', icon: FdbIconName.copy),
       if (isMine && msg.msgType == MsgTypes.text && !msg.isRecalled)
-        const PopupMenuItem(
-          value: 'edit',
-          child: ListTile(
-            dense: true,
-            leading: FdbIcon(FdbIconName.edit, size: 17),
-            title: Text('编辑消息'),
-          ),
-        ),
+        const TgContextMenuItem(
+            value: 'edit', label: '编辑消息', icon: FdbIconName.edit),
       if (canRecall && !msg.isRecalled)
-        const PopupMenuItem(
+        const TgContextMenuItem(
           value: 'recall',
-          child: ListTile(
-            dense: true,
-            leading:
-                FdbIcon(FdbIconName.shield, size: 17, color: Colors.orange),
-            title: Text('撤回（触发防撤回留存）'),
-          ),
+          label: '撤回（触发防撤回留存）',
+          icon: FdbIconName.shield,
+          color: Colors.orange,
         ),
-      const PopupMenuItem(
+      const TgContextMenuItem(
         value: 'delete_local',
-        child: ListTile(
-          dense: true,
-          leading:
-              FdbIcon(FdbIconName.delete, size: 17, color: Colors.redAccent),
-          title: Text('仅从本地移除'),
-        ),
+        label: '仅从本地移除',
+        icon: FdbIconName.delete,
+        color: Colors.redAccent,
       ),
     ];
 
     final box = Overlay.of(context).context.findRenderObject() as RenderBox;
     final pos = globalPos ?? box.size.center(Offset.zero);
-    final action = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromRect(
-        Rect.fromLTWH(pos.dx, pos.dy, 1, 1),
-        Offset.zero & box.size,
-      ),
-      items: items,
+    final action = await TgContextMenuOverlay.show(
+      context,
+      globalPosition: pos,
+      reactionEmojis: _reactionEmojis,
+      items: menuItems,
     );
     if (!mounted || action == null) return;
     if (action.startsWith('react:')) {
-      await widget.manager.toggleReaction(msg, action.substring(6));
+      final emoji = action.substring(6);
+      if (widget.manager.animationsEnabled) {
+        TgReactionBurstOverlay.show(context, origin: pos, emoji: emoji);
+      }
+      await widget.manager.toggleReaction(msg, emoji);
       return;
     }
     switch (action) {
       case 'reply':
-        setState(() => _replyingTo = msg);
+        setState(() {
+          _replyingTo = msg;
+          _quotedSnippet = '';
+        });
         _inputFocus.requestFocus();
+        break;
+      case 'quote':
+        await _promptPartialQuote(msg);
         break;
       case 'forward':
         await _forwardMessages([msg]);
         break;
       case 'pin':
         await widget.manager.pinMessage(widget.conversation, msg);
+        if (mounted) {
+          TgAnimatedToast.show(
+            context,
+            '已置顶消息到会话顶部',
+            tgsAsset: StickerRegistry.toastPin,
+            animate: widget.manager.animationsEnabled,
+          );
+        }
         break;
       case 'multiselect':
         setState(() {
@@ -721,8 +752,12 @@ class ChatPaneState extends State<ChatPane> {
         await Clipboard.setData(ClipboardData(
             text: msg.text.isNotEmpty ? msg.text : msg.previewText));
         if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('已复制到剪贴板')));
+          TgAnimatedToast.show(
+            context,
+            '已复制到剪贴板',
+            tgsAsset: StickerRegistry.toastCopy,
+            animate: widget.manager.animationsEnabled,
+          );
         }
         break;
       case 'edit':
@@ -731,15 +766,24 @@ class ChatPaneState extends State<ChatPane> {
       case 'recall':
         await widget.manager.recallMessage(msg);
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('已执行撤回：根据防撤回策略，本地已保留原文并标注留存徽标'),
-            ),
+          TgAnimatedToast.show(
+            context,
+            '已撤回：根据防撤回策略，本地已留存原文',
+            tgsAsset: StickerRegistry.toastDelete,
+            animate: widget.manager.animationsEnabled,
           );
         }
         break;
       case 'delete_local':
         await widget.manager.deleteMessageLocally(msg);
+        if (mounted) {
+          TgAnimatedToast.show(
+            context,
+            '已从本地移除该消息',
+            tgsAsset: StickerRegistry.toastDelete,
+            animate: widget.manager.animationsEnabled,
+          );
+        }
         break;
     }
   }
@@ -847,9 +891,57 @@ class ChatPaneState extends State<ChatPane> {
     final pendingScheduled =
         widget.manager.pendingScheduledFor(widget.conversation);
 
+    final routeState = widget.manager.routeEngine.healthState;
+    final animOn = widget.manager.animationsEnabled;
+
     Widget body = Column(
       children: [
         _buildTgHeader(fdb),
+        // Live Anti-DDoS / Failover slim banner (only visible while switching/reconnecting)
+        AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          child: routeState == RouteHealthState.healthy
+              ? const SizedBox.shrink()
+              : Container(
+                  key: const Key('tg_route_status_bar'),
+                  height: 30,
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  color: routeState == RouteHealthState.offline
+                      ? Colors.red.shade700
+                      : fdb.accent,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          valueColor:
+                              AlwaysStoppedAnimation<Color>(Colors.white),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          widget.manager.routeEngine.statusDetail.isNotEmpty
+                              ? widget.manager.routeEngine.statusDetail
+                              : routeState.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+        ),
         if (widget.manager.recalledOnlyFilter)
           Container(
             height: 32,
@@ -881,79 +973,125 @@ class ChatPaneState extends State<ChatPane> {
               ],
             ),
           ),
-        if (_showSearch)
-          Container(
-            height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            decoration: BoxDecoration(
-              color: fdb.sidebarBg,
-              border: Border(bottom: BorderSide(color: fdb.dividerColor)),
-            ),
-            child: Row(
-              children: [
-                FdbIcon(FdbIconName.search, size: 17, color: fdb.subtleText),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _searchCtrl,
-                    autofocus: true,
-                    style: const TextStyle(fontSize: 13.5),
-                    decoration: InputDecoration(
-                      hintText: '搜索当前会话内的消息或文件名...',
-                      hintStyle: TextStyle(color: fdb.subtleText),
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      filled: false,
-                      isDense: true,
-                    ),
-                    onChanged: (_) => setState(() {}),
+        AnimatedSize(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          child: !_showSearch
+              ? const SizedBox.shrink()
+              : Container(
+                  height: 44,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  decoration: BoxDecoration(
+                    color: fdb.sidebarBg,
+                    border:
+                        Border(bottom: BorderSide(color: fdb.dividerColor)),
+                  ),
+                  child: Row(
+                    children: [
+                      FdbIcon(FdbIconName.search,
+                          size: 17, color: fdb.subtleText),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          controller: _searchCtrl,
+                          autofocus: true,
+                          style: const TextStyle(fontSize: 13.5),
+                          decoration: InputDecoration(
+                            hintText: '搜索当前会话内的消息或文件名...',
+                            hintStyle: TextStyle(color: fdb.subtleText),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            filled: false,
+                            isDense: true,
+                          ),
+                          onChanged: (_) => setState(() {}),
+                        ),
+                      ),
+                      IconButton(
+                        icon: FdbIcon(FdbIconName.clear,
+                            size: 16, color: fdb.subtleText),
+                        onPressed: () {
+                          setState(() {
+                            _searchCtrl.clear();
+                            _showSearch = false;
+                          });
+                        },
+                      ),
+                    ],
                   ),
                 ),
-                IconButton(
-                  icon: FdbIcon(FdbIconName.clear,
-                      size: 16, color: fdb.subtleText),
-                  onPressed: () {
-                    setState(() {
-                      _searchCtrl.clear();
-                      _showSearch = false;
-                    });
-                  },
-                ),
-              ],
-            ),
-          ),
+        ),
 
         // Pinned Message Banner
         if (widget.conversation.hasPinnedMessage) _buildPinnedBanner(fdb),
 
-        // Message List with ChatWallpaper + Floating Scroll-to-Bottom FAB
+        // Message List + Wallpaper + Scroll FAB + Floating 345px Sticker Panel + Dual-Zone Drag Overlay
         Expanded(
           child: ChatWallpaper(
             preset: widget.manager.wallpaperPreset,
             customImagePath: widget.manager.customWallpaperPath,
             child: Stack(
+              key: _chatStackKey,
               children: [
                 msgs.isEmpty
                     ? Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 16, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: fdb.servicePillBg,
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          child: Text(
-                            widget.manager.recalledOnlyFilter
-                                ? '本会话暂无已撤回留存的消息'
-                                : '暂无消息，发送第一条安全消息吧',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
+                        child: widget.manager.recalledOnlyFilter
+                            ? Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16, vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: fdb.servicePillBg,
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                                child: const Text(
+                                  '本会话暂无已撤回留存的消息',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              )
+                            : InkWell(
+                                borderRadius: BorderRadius.circular(16),
+                                onTap: () async {
+                                  await widget.manager.sendSticker(
+                                    conv: widget.conversation,
+                                    sticker: StickerRegistry.dailyPack.items.first,
+                                  );
+                                  _scrollToBottom();
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 22, vertical: 16),
+                                  decoration: BoxDecoration(
+                                    color: fdb.servicePillBg,
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      TgsStickerView(
+                                        assetPath: StickerRegistry.greetingTgs,
+                                        size: 120,
+                                        animate: animOn &&
+                                            widget.manager.loopAnimatedStickers,
+                                        fallbackEmoji: '👋',
+                                      ),
+                                      const SizedBox(height: 8),
+                                      const Text(
+                                        '暂无消息 · 点击发送打招呼动态贴纸 👋',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                       )
                     : ListView.builder(
                         controller: _scrollCtrl,
@@ -981,11 +1119,11 @@ class ChatPaneState extends State<ChatPane> {
                               !m.isRecalled &&
                               !next.isRecalled;
 
-                          final msgKey = _messageKeys.putIfAbsent(
+                          final itemKey = _messageKeys.putIfAbsent(
                               m.messageId, () => GlobalKey());
 
                           return Column(
-                            key: msgKey,
+                            key: itemKey,
                             children: [
                               if (showDateHeader)
                                 _buildDatePill(m.createdAt, fdb),
@@ -1001,66 +1139,113 @@ class ChatPaneState extends State<ChatPane> {
                         },
                       ),
 
-                // Floating Scroll-to-Bottom Button (exact TG circular 40px button)
-                if (_showScrollToBottom)
-                  Positioned(
-                    right: 16,
-                    bottom: 14,
-                    child: Material(
-                      elevation: 3,
-                      shape: const CircleBorder(),
-                      color: fdb.sidebarBg,
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: _scrollToBottom,
-                        child: SizedBox(
-                          width: 40,
-                          height: 40,
-                          child: Center(
-                            child: FdbIcon(
-                              FdbIconName.historyDown,
-                              size: 19,
-                              color: fdb.subtleText,
+                // Animated Floating Scroll-to-Bottom Button (exact TG circular 40px button)
+                Positioned(
+                  right: 16,
+                  bottom: 14,
+                  child: IgnorePointer(
+                    ignoring: !_showScrollToBottom,
+                    child: AnimatedScale(
+                      scale: _showScrollToBottom ? 1.0 : 0.72,
+                      duration: const Duration(milliseconds: 180),
+                      curve: Curves.easeOutCubic,
+                      child: AnimatedOpacity(
+                        opacity: _showScrollToBottom ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 180),
+                        child: Material(
+                          elevation: 3,
+                          shape: const CircleBorder(),
+                          color: fdb.sidebarBg,
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: _scrollToBottom,
+                            child: SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: Center(
+                                child: FdbIcon(
+                                  FdbIconName.historyDown,
+                                  size: 19,
+                                  color: fdb.subtleText,
+                                ),
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
                   ),
+                ),
 
-                // Drag & Drop Overlay
-                if (_isDraggingFile)
-                  Positioned.fill(
-                    child: Container(
-                      color: fdb.accent.withValues(alpha: 0.14),
-                      child: Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 28, vertical: 20),
-                          decoration: BoxDecoration(
-                            color: fdb.sidebarBg,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: fdb.accent, width: 2),
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FdbIcon(FdbIconName.inputAttach,
-                                  size: 34, color: fdb.accent),
-                              const SizedBox(height: 10),
-                              Text(
-                                '松开鼠标，立即发送文件或图片到当前会话',
-                                style: TextStyle(
-                                  fontSize: 14.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: fdb.accent,
-                                ),
-                              ),
-                            ],
-                          ),
+                // 1:1 Official 345px Floating Emoji & `.tgs` Animated Sticker Panel (200ms bottom-right scale!)
+                if (_showEmoji)
+                  Positioned(
+                    right: 10,
+                    bottom: 8,
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(begin: 0.0, end: 1.0),
+                      duration: Duration(milliseconds: animOn ? 200 : 1),
+                      curve: Curves.easeOutCubic,
+                      builder: (ctx, t, child) => Opacity(
+                        opacity: t,
+                        child: Transform.scale(
+                          alignment: Alignment.bottomRight,
+                          scale: 0.88 + 0.12 * t,
+                          child: child,
                         ),
                       ),
+                      child: TgEmojiStickerPanel(
+                        customPacks: widget.manager.customStickerPacks,
+                        recentStickerIds: widget.manager.recentStickerIds,
+                        favoriteStickerIds: widget.manager.favoriteStickerIds,
+                        animationsEnabled: animOn,
+                        onClose: () => setState(() => _showEmoji = false),
+                        onSelectEmoji: (e) {
+                          _inputCtrl.text = '${_inputCtrl.text}$e';
+                          _inputCtrl.selection = TextSelection.collapsed(
+                              offset: _inputCtrl.text.length);
+                        },
+                        onSelectSticker: (st) async {
+                          setState(() => _showEmoji = false);
+                          await widget.manager.sendSticker(
+                            conv: widget.conversation,
+                            sticker: st,
+                          );
+                          _scrollToBottom();
+                        },
+                        onToggleFavorite: (st) async {
+                          await widget.manager.toggleFavoriteSticker(st);
+                          if (context.mounted) {
+                            TgAnimatedToast.show(
+                              context,
+                              widget.manager.favoriteStickerIds.contains(st.id)
+                                  ? '已收藏该动态贴纸'
+                                  : '已取消收藏贴纸',
+                              tgsAsset: StickerRegistry.toastSaved,
+                              animate: animOn,
+                            );
+                          }
+                        },
+                        onImportCustomSticker: (file, emoji) async {
+                          final imported = await widget.manager
+                              .importCustomSticker(file, emoji: emoji);
+                          if (imported != null && context.mounted) {
+                            TgAnimatedToast.show(
+                              context,
+                              '已导入自定义贴纸 ${imported.fileName}',
+                              tgsAsset: StickerRegistry.toastSaved,
+                              animate: animOn,
+                            );
+                          }
+                        },
+                      ),
                     ),
+                  ),
+
+                // 1:1 Official Dual-Zone Drag & Drop Overlay (Original File vs Compressed Album!)
+                if (_isDraggingFile)
+                  Positioned.fill(
+                    child: TgDragDropOverlay(activeZone: _activeDropZone),
                   ),
               ],
             ),
@@ -1071,11 +1256,17 @@ class ChatPaneState extends State<ChatPane> {
         if (_mentionQuery != null && widget.conversation.isGroup)
           _buildMentionBar(_mentionCandidates(allMsgs), fdb),
 
-        // Reply Bar
-        if (_replyingTo != null) _buildReplyBar(fdb),
+        // Smooth Animated Reply / Partial Quote Bar
+        AnimatedSize(
+          duration: const Duration(milliseconds: 170),
+          curve: Curves.easeOutCubic,
+          child: _replyingTo == null
+              ? const SizedBox.shrink()
+              : _buildReplyBar(fdb),
+        ),
 
-        // Quick Emoji Bar
-        if (_showEmoji) _buildEmojiBar(fdb),
+        // Floating Rich Text Format Toolbar when text is selected in compose box
+        if (_hasInputSelection && !_multiSelectMode) _buildFormatBar(fdb),
 
         // Multi-Select Batch Bar OR 1:1 46px Flat Borderless Telegram Compose Bar
         if (_multiSelectMode)
@@ -1087,11 +1278,31 @@ class ChatPaneState extends State<ChatPane> {
 
     if (_isDesktop) {
       body = DropTarget(
-        onDragEntered: (_) => setState(() => _isDraggingFile = true),
+        onDragEntered: (d) {
+          final box =
+              _chatStackKey.currentContext?.findRenderObject() as RenderBox?;
+          final h = box?.size.height ?? 600.0;
+          setState(() {
+            _isDraggingFile = true;
+            _activeDropZone =
+                TgDragDropOverlay.zoneForPosition(d.localPosition.dy, h);
+          });
+        },
+        onDragUpdated: (d) {
+          final box =
+              _chatStackKey.currentContext?.findRenderObject() as RenderBox?;
+          final h = box?.size.height ?? 600.0;
+          final nextZone =
+              TgDragDropOverlay.zoneForPosition(d.localPosition.dy, h);
+          if (nextZone != _activeDropZone) {
+            setState(() => _activeDropZone = nextZone);
+          }
+        },
         onDragExited: (_) => setState(() => _isDraggingFile = false),
         onDragDone: (details) {
+          final dropZone = _activeDropZone;
           setState(() => _isDraggingFile = false);
-          unawaited(_handleDroppedFiles(details.files));
+          unawaited(_handleDroppedFiles(details.files, zone: dropZone));
         },
         child: body,
       );
@@ -1351,6 +1562,63 @@ class ChatPaneState extends State<ChatPane> {
     );
   }
 
+  void _handleDoubleTapBubble(ChatMessage m) {
+    if (m.isRecalled && m.isRedacted) return;
+    if (widget.manager.doubleClickAction == DoubleClickBubbleAction.reply) {
+      setState(() {
+        _replyingTo = m;
+        _quotedSnippet = '';
+      });
+      _inputFocus.requestFocus();
+    } else {
+      unawaited(widget.manager.toggleReaction(m, '❤️'));
+    }
+  }
+
+  void _openChatGalleryAt(ChatMessage clickedMsg, {int albumIndex = 0}) {
+    final allMsgs = widget.manager.activeMessages;
+    final entries = <LightboxMediaEntry>[];
+    var targetIdx = 0;
+
+    for (final msg in allMsgs) {
+      if (msg.isRedacted) continue;
+      if (msg.msgType == MsgTypes.image &&
+          (msg.localPath.isNotEmpty || msg.mediaUrl.isNotEmpty)) {
+        if (msg.messageId == clickedMsg.messageId) {
+          targetIdx = entries.length;
+        }
+        entries.add(LightboxMediaEntry(
+          localPath: msg.localPath,
+          imageUrl: msg.mediaUrl,
+          title: msg.fileName.isNotEmpty ? msg.fileName : '图片预览',
+          caption: msg.text,
+          fileSize: msg.fileSize,
+        ));
+      } else if (msg.msgType == MsgTypes.album && msg.albumItems.isNotEmpty) {
+        for (var i = 0; i < msg.albumItems.length; i++) {
+          final item = msg.albumItems[i];
+          if (msg.messageId == clickedMsg.messageId && i == albumIndex) {
+            targetIdx = entries.length;
+          }
+          entries.add(LightboxMediaEntry(
+            localPath: item.localPath,
+            imageUrl: item.mediaUrl,
+            title: item.fileName.isNotEmpty ? item.fileName : '相册图片 ${i + 1}',
+            caption: msg.text,
+            fileSize: item.fileSize,
+          ));
+        }
+      }
+    }
+
+    if (entries.isEmpty) return;
+    unawaited(ImageLightboxDialog.show(
+      context,
+      gallery: entries,
+      initialIndex: targetIdx,
+    ));
+  }
+
   Widget _buildMessageRow(
     ChatMessage m, {
     required bool isMine,
@@ -1361,6 +1629,9 @@ class ChatPaneState extends State<ChatPane> {
     final isSelected = _selectedMsgIds.contains(m.messageId);
     final isHighlighted = _highlightedMsgId == m.messageId;
     final isHovered = _hoveredMsgId == m.messageId && !_multiSelectMode;
+    final animOn = widget.manager.animationsEnabled;
+    final isFreshMessage =
+        DateTime.now().difference(m.createdAt).inSeconds.abs() <= 2;
 
     Widget rowContent = Row(
       mainAxisAlignment:
@@ -1432,18 +1703,35 @@ class ChatPaneState extends State<ChatPane> {
           child: rowContent,
         ),
       );
+    } else {
+      rowContent = TgSwipeToReply(
+        enabled: animOn,
+        onReply: () {
+          setState(() {
+            _replyingTo = m;
+            _quotedSnippet = '';
+          });
+          _inputFocus.requestFocus();
+        },
+        child: rowContent,
+      );
     }
 
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hoveredMsgId = m.messageId),
-      onExit: (_) {
-        if (_hoveredMsgId == m.messageId) {
-          setState(() => _hoveredMsgId = null);
-        }
-      },
-      child: Padding(
-        padding: EdgeInsets.only(bottom: isLastInGroup ? 8 : 2.5),
-        child: rowContent,
+    return TgMessageEntrance(
+      key: ValueKey('entrance_${m.messageId}'),
+      animate: animOn && isFreshMessage,
+      isMine: isMine,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hoveredMsgId = m.messageId),
+        onExit: (_) {
+          if (_hoveredMsgId == m.messageId) {
+            setState(() => _hoveredMsgId = null);
+          }
+        },
+        child: Padding(
+          padding: EdgeInsets.only(bottom: isLastInGroup ? 8 : 2.5),
+          child: rowContent,
+        ),
       ),
     );
   }
@@ -1474,7 +1762,10 @@ class ChatPaneState extends State<ChatPane> {
           _hoverActionBtn(
             tooltip: '回复',
             onTap: () {
-              setState(() => _replyingTo = m);
+              setState(() {
+                _replyingTo = m;
+                _quotedSnippet = '';
+              });
               _inputFocus.requestFocus();
             },
             child: FdbIcon(FdbIconName.reply, size: 14, color: fdb.subtleText),
@@ -1508,6 +1799,73 @@ class ChatPaneState extends State<ChatPane> {
     );
   }
 
+  Widget _buildStickerBubble(
+    ChatMessage m, {
+    required bool isMine,
+    required bool isHighlighted,
+    required FaDianBaoColors fdb,
+  }) {
+    final animOn = widget.manager.animationsEnabled;
+    final loopStickers = widget.manager.loopAnimatedStickers;
+    final meta = m.stickerMeta;
+    final st = meta != null ? StickerItem.fromJson(meta) : null;
+    final registryMatch = st != null ? StickerRegistry.findById(st.id) : null;
+    final resolvedAsset = (st?.assetPath.isNotEmpty ?? false)
+        ? st!.assetPath
+        : (registryMatch?.assetPath ?? '');
+    final resolvedLocal = (st?.localPath.isNotEmpty ?? false)
+        ? st!.localPath
+        : m.localPath;
+    final resolvedUrl = (st?.mediaUrl.isNotEmpty ?? false)
+        ? st!.mediaUrl
+        : m.mediaUrl;
+    final resolvedFormat = st?.format ?? 'tgs';
+    final resolvedEmoji = st?.emoji ?? '✨';
+
+    return Container(
+      key: ValueKey('sticker_bubble_${m.messageId}'),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: isHighlighted
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: fdb.accent, width: 1.8),
+            )
+          : null,
+      child: Stack(
+        alignment: isMine ? Alignment.bottomRight : Alignment.bottomLeft,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: TgsStickerView(
+              assetPath: resolvedAsset,
+              localPath: resolvedLocal,
+              mediaUrl: resolvedUrl,
+              format: resolvedFormat,
+              fallbackEmoji: resolvedEmoji,
+              size: 184,
+              animate: animOn && loopStickers,
+              repeat: loopStickers,
+              playOnceOnTap: true,
+            ),
+          ),
+          // 1:1 Official translucent dark pill timestamp on bubbleless sticker
+          Positioned(
+            right: 4,
+            bottom: 2,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.44),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: _buildMetaRow(m, isMine, Colors.white),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildBubble(
     ChatMessage m, {
     required bool isMine,
@@ -1522,119 +1880,149 @@ class ChatPaneState extends State<ChatPane> {
     final textColor = isMine ? fdb.outgoingBubbleText : fdb.incomingBubbleText;
     final metaColor = isMine ? fdb.outgoingMetaFg : fdb.incomingMetaFg;
     final myUid = widget.manager.activeSession?.profile.uid ?? '';
-    final isInlineText = m.msgType == MsgTypes.text && !m.isRedacted;
+    final animOn = widget.manager.animationsEnabled;
+    final isSticker =
+        m.msgType == MsgTypes.sticker && !m.isRedacted && !m.isRecalled;
+    final isInlineText = m.msgType == MsgTypes.text &&
+        !m.isRedacted &&
+        !m.text.contains('```');
 
     return GestureDetector(
+      onDoubleTap: _multiSelectMode ? null : () => _handleDoubleTapBubble(m),
       onSecondaryTapDown: (d) => _showMessageMenu(m, d.globalPosition),
       onLongPressStart: (d) => _showMessageMenu(m, d.globalPosition),
       child: Column(
         crossAxisAlignment:
             isMine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
         children: [
-          TgBubbleContainer(
-            color: bg,
-            isMine: isMine,
-            isFirstInGroup: isFirstInGroup,
-            isLastInGroup: isLastInGroup,
-            highlightBorderColor: isHighlighted
-                ? fdb.accent
-                : (m.isRecalled ? fdb.recalledBannerBorder : null),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (!isMine && widget.conversation.isGroup && isFirstInGroup)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 3),
-                    child: Text(
-                      m.fromName.isNotEmpty ? m.fromName : m.fromUid,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: fdb.accent,
-                      ),
-                    ),
-                  ),
-                if (m.forwardedFrom.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 3),
-                    child: Text(
-                      '转发自 ${m.forwardedFrom}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: fdb.accent,
-                      ),
-                    ),
-                  ),
-                if (m.isRecalled)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 5),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                    decoration: BoxDecoration(
-                      color: fdb.recalledBannerBorder.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        FdbIcon(FdbIconName.shield,
-                            size: 12.5, color: fdb.recalledBannerText),
-                        const SizedBox(width: 4),
-                        Text(
-                          m.isRedacted
-                              ? '对方已撤回（仅管理员可见原文）'
-                              : '对方已撤回 · 防撤回已留存原文',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: fdb.recalledBannerText,
-                          ),
+          if (isSticker)
+            _buildStickerBubble(
+              m,
+              isMine: isMine,
+              isHighlighted: isHighlighted,
+              fdb: fdb,
+            )
+          else
+            TgBubbleContainer(
+              color: bg,
+              isMine: isMine,
+              isFirstInGroup: isFirstInGroup,
+              isLastInGroup: isLastInGroup,
+              highlightBorderColor: isHighlighted
+                  ? fdb.accent
+                  : (m.isRecalled ? fdb.recalledBannerBorder : null),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!isMine && widget.conversation.isGroup && isFirstInGroup)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 3),
+                      child: Text(
+                        m.fromName.isNotEmpty ? m.fromName : m.fromUid,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: fdb.accent,
                         ),
-                      ],
+                      ),
                     ),
-                  ),
-                if (m.replyPreview.isNotEmpty)
-                  InkWell(
-                    onTap: m.replyToId.isNotEmpty
-                        ? () => jumpToMessage(m.replyToId)
-                        : null,
-                    child: Container(
+                  if (m.forwardedFrom.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 3),
+                      child: Text(
+                        '转发自 ${m.forwardedFrom}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: fdb.accent,
+                        ),
+                      ),
+                    ),
+                  if (m.isRecalled)
+                    Container(
                       margin: const EdgeInsets.only(bottom: 5),
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
+                          horizontal: 7, vertical: 2.5),
                       decoration: BoxDecoration(
-                        color: fdb.accent.withValues(alpha: 0.10),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border(
-                          left: BorderSide(color: fdb.accent, width: 2.5),
-                        ),
+                        color: fdb.recalledBannerBorder.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(5),
                       ),
-                      child: Text(
-                        m.replyPreview,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, color: fdb.subtleText),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          FdbIcon(FdbIconName.shield,
+                              size: 12.5, color: fdb.recalledBannerText),
+                          const SizedBox(width: 4),
+                          Text(
+                            m.isRedacted
+                                ? '对方已撤回（仅管理员可见原文）'
+                                : '对方已撤回 · 防撤回已留存原文',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: fdb.recalledBannerText,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-                if (isInlineText)
-                  _buildInlineTimestampedText(m, isMine, textColor, metaColor, fdb)
-                else ...[
-                  _buildMessageContent(m, textColor, fdb),
-                  const SizedBox(height: 4),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    widthFactor: 1,
-                    child: _buildMetaRow(m, isMine, metaColor),
-                  ),
+                  if (m.replyPreview.isNotEmpty)
+                    InkWell(
+                      onTap: m.replyToId.isNotEmpty
+                          ? () => jumpToMessage(m.replyToId)
+                          : null,
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 5),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: fdb.accent.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border(
+                            left: BorderSide(color: fdb.accent, width: 2.5),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (m.quotedSnippet.isNotEmpty) ...[
+                              Icon(Icons.format_quote_rounded,
+                                  size: 13, color: fdb.accent),
+                              const SizedBox(width: 3),
+                            ],
+                            Flexible(
+                              child: Text(
+                                m.quotedSnippet.isNotEmpty
+                                    ? '「${m.quotedSnippet}」'
+                                    : m.replyPreview,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 12, color: fdb.subtleText),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  if (isInlineText)
+                    _buildInlineTimestampedText(
+                        m, isMine, textColor, metaColor, fdb)
+                  else ...[
+                    _buildMessageContent(m, textColor, fdb),
+                    const SizedBox(height: 4),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      widthFactor: 1,
+                      child: _buildMetaRow(m, isMine, metaColor),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
-          ),
 
-          // Emoji Reaction Pills
+          // Animated Telegram Emoji Reaction Pills (spring pop + burst + rolling counter!)
           if (m.reactions.isNotEmpty)
             Padding(
               padding: EdgeInsets.only(
@@ -1647,40 +2035,12 @@ class ChatPaneState extends State<ChatPane> {
                 runSpacing: 4,
                 children: m.reactions.entries.map((entry) {
                   final voted = entry.value.contains(myUid);
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(12),
+                  return TgReactionPill(
+                    emoji: entry.key,
+                    count: entry.value.length,
+                    reactedByMe: voted,
+                    animate: animOn,
                     onTap: () => widget.manager.toggleReaction(m, entry.key),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 7, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: voted
-                            ? fdb.accent
-                            : fdb.sidebarBg.withValues(alpha: 0.94),
-                        borderRadius: BorderRadius.circular(12),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.08),
-                            blurRadius: 3,
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(entry.key, style: const TextStyle(fontSize: 12.5)),
-                          const SizedBox(width: 3),
-                          Text(
-                            '${entry.value.length}',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: voted ? Colors.white : fdb.subtleText,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
                   );
                 }).toList(),
               ),
@@ -1698,7 +2058,9 @@ class ChatPaneState extends State<ChatPane> {
     Color metaColor,
     FaDianBaoColors fdb,
   ) {
-    final spacerUnits = (isMine ? 11 : 8) + (m.isEdited ? 7 : 0);
+    final spacerUnits = (isMine ? 11 : 8) +
+        (m.isEdited ? 7 : 0) +
+        (m.isSilent ? 3 : 0);
     final trailingSpacer = '\u00A0' * spacerUnits;
     return Stack(
       children: [
@@ -1717,6 +2079,15 @@ class ChatPaneState extends State<ChatPane> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (m.isSilent)
+          Padding(
+            padding: const EdgeInsets.only(right: 3),
+            child: Tooltip(
+              message: '静音发送',
+              child: Icon(Icons.notifications_off_outlined,
+                  size: 11.5, color: metaColor),
+            ),
+          ),
         if (m.isEdited)
           Padding(
             padding: const EdgeInsets.only(right: 4),
@@ -1731,13 +2102,19 @@ class ChatPaneState extends State<ChatPane> {
         ),
         if (isMine) ...[
           const SizedBox(width: 3),
-          FdbIcon(
-            m.isReadByPeer
-                ? FdbIconName.dialogsReceived
-                : FdbIconName.dialogsSent,
-            size: 13.5,
-            color: metaColor,
-          ),
+          if (m.isPendingSend)
+            Tooltip(
+              message: '弱网/切线排队中，恢复后自动补发',
+              child: Icon(Icons.schedule_rounded, size: 12.5, color: metaColor),
+            )
+          else
+            FdbIcon(
+              m.isReadByPeer
+                  ? FdbIconName.dialogsReceived
+                  : FdbIconName.dialogsSent,
+              size: 13.5,
+              color: metaColor,
+            ),
         ],
       ],
     );
@@ -1746,6 +2123,7 @@ class ChatPaneState extends State<ChatPane> {
   Widget _buildMessageContent(
       ChatMessage m, Color textColor, FaDianBaoColors fdb) {
     final session = widget.manager.activeSession;
+    final animOn = widget.manager.animationsEnabled;
 
     if (m.msgType == MsgTypes.poll && m.pollData != null && !m.isRedacted) {
       final poll = m.pollData!;
@@ -1835,27 +2213,49 @@ class ChatPaneState extends State<ChatPane> {
       );
     }
 
+    if (m.msgType == MsgTypes.album &&
+        m.albumItems.isNotEmpty &&
+        !m.isRedacted) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TgAlbumBubble(
+            items: m.albumItems,
+            hasSpoiler: m.hasSpoiler,
+            animateSpoiler: animOn,
+            onTapItem: (idx) => _openChatGalleryAt(m, albumIndex: idx),
+          ),
+          if (m.text.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: _buildRichText(m.text, textColor, fdb),
+            ),
+        ],
+      );
+    }
+
     if (m.msgType == MsgTypes.image && !m.isRedacted) {
       Widget? img;
       if (m.localPath.isNotEmpty && File(m.localPath).existsSync()) {
-        img = Image.file(File(m.localPath), width: 250, fit: BoxFit.cover);
+        img = Image.file(File(m.localPath), width: 260, fit: BoxFit.cover);
       } else if (m.mediaUrl.isNotEmpty) {
-        img = Image.network(m.mediaUrl, width: 250, fit: BoxFit.cover);
+        img = Image.network(m.mediaUrl, width: 260, fit: BoxFit.cover);
       }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (img != null)
-            InkWell(
-              onTap: () => ImageLightboxDialog.show(
-                context,
-                localPath: m.localPath,
-                imageUrl: m.mediaUrl,
-                title: m.fileName.isNotEmpty ? m.fileName : '图片预览',
-                caption: m.text,
+            TgSpoilerOverlay(
+              initiallyHidden: m.hasSpoiler,
+              animate: animOn,
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                onTap: () => _openChatGalleryAt(m),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: img,
+                ),
               ),
-              child:
-                  ClipRRect(borderRadius: BorderRadius.circular(10), child: img),
             )
           else
             Row(
@@ -1876,7 +2276,7 @@ class ChatPaneState extends State<ChatPane> {
     }
 
     if (m.msgType == MsgTypes.file && !m.isRedacted) {
-      final kb = (m.fileSize / 1024).toStringAsFixed(1);
+      final sizeLabel = ImageCompressor.formatBytes(m.fileSize);
       return InkWell(
         onTap: m.localPath.isNotEmpty
             ? () => UpdateService.openLocalFile(m.localPath)
@@ -1905,7 +2305,7 @@ class ChatPaneState extends State<ChatPane> {
                     style: TextStyle(
                         fontWeight: FontWeight.w600, color: textColor),
                   ),
-                  Text('$kb KB · 点击打开',
+                  Text('$sizeLabel · 原文件无损 · 点击打开',
                       style: TextStyle(fontSize: 12, color: fdb.subtleText)),
                 ],
               ),
@@ -1969,48 +2369,19 @@ class ChatPaneState extends State<ChatPane> {
     FaDianBaoColors fdb, {
     String trailingSpacer = '',
   }) {
-    final matches = _urlRegex.allMatches(text).toList();
-    if (matches.isEmpty) {
-      return SelectableText(
-        '$text$trailingSpacer',
-        style: TextStyle(fontSize: 14, height: 1.38, color: textColor),
-      );
-    }
-    final spans = <InlineSpan>[];
-    var cursor = 0;
-    for (final m in matches) {
-      if (m.start > cursor) {
-        spans.add(TextSpan(text: text.substring(cursor, m.start)));
-      }
-      final url = m.group(0)!;
-      spans.add(TextSpan(
-        text: url,
-        style: TextStyle(
-          color: fdb.accent,
-          decoration: TextDecoration.underline,
-          decorationColor: fdb.accent,
-        ),
-        recognizer: TapGestureRecognizer()
-          ..onTap = () {
-            final uri = Uri.tryParse(url);
-            if (uri != null) {
-              unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
-            }
-          },
-      ));
-      cursor = m.end;
-    }
-    if (cursor < text.length) {
-      spans.add(TextSpan(text: text.substring(cursor)));
-    }
-    if (trailingSpacer.isNotEmpty) {
-      spans.add(TextSpan(text: trailingSpacer));
-    }
-    return SelectableText.rich(
-      TextSpan(
-        style: TextStyle(fontSize: 14, height: 1.38, color: textColor),
-        children: spans,
-      ),
+    return TgRichText(
+      text: '$text$trailingSpacer',
+      baseStyle: TextStyle(fontSize: 14, height: 1.38, color: textColor),
+      accentColor: fdb.accent,
+      onCopied: (msg) {
+        if (!mounted) return;
+        TgAnimatedToast.show(
+          context,
+          msg,
+          tgsAsset: StickerRegistry.toastCopy,
+          animate: widget.manager.animationsEnabled,
+        );
+      },
     );
   }
 
@@ -2074,7 +2445,9 @@ class ChatPaneState extends State<ChatPane> {
                   ),
                 ),
                 Text(
-                  _replyingTo!.previewText,
+                  _quotedSnippet.isNotEmpty
+                      ? '「$_quotedSnippet」'
+                      : _replyingTo!.previewText,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 12, color: fdb.subtleText),
@@ -2085,39 +2458,53 @@ class ChatPaneState extends State<ChatPane> {
           IconButton(
             icon: FdbIcon(FdbIconName.infoClose,
                 size: 16, color: fdb.subtleText),
-            onPressed: () => setState(() => _replyingTo = null),
+            onPressed: () => setState(() {
+              _replyingTo = null;
+              _quotedSnippet = '';
+            }),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildEmojiBar(FaDianBaoColors fdb) {
+  /// Floating Telegram formatting bar shown automatically when selecting text
+  Widget _buildFormatBar(FaDianBaoColors fdb) {
+    Widget fmtBtn(String label, String tip, String pre, String suf) => Tooltip(
+          message: tip,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => TgRichText.wrapSelection(_inputCtrl, pre, suf),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: fdb.accent,
+                ),
+              ),
+            ),
+          ),
+        );
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
         color: fdb.composeBg,
         border: Border(top: BorderSide(color: fdb.dividerColor)),
       ),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        children: _quickEmojis
-            .map(
-              (e) => InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () {
-                  _inputCtrl.text = '${_inputCtrl.text}$e';
-                  _inputCtrl.selection =
-                      TextSelection.collapsed(offset: _inputCtrl.text.length);
-                },
-                child: Padding(
-                  padding: const EdgeInsets.all(6),
-                  child: Text(e, style: const TextStyle(fontSize: 22)),
-                ),
-              ),
-            )
-            .toList(),
+      child: Row(
+        children: [
+          Text('格式：', style: TextStyle(fontSize: 11.5, color: fdb.subtleText)),
+          fmtBtn('B', '粗体 (Ctrl+B)', '**', '**'),
+          fmtBtn('I', '斜体 (Ctrl+I)', '__', '__'),
+          fmtBtn('S', '删除线 (Ctrl+Shift+X)', '~~', '~~'),
+          fmtBtn('</>', '等宽代码 (Ctrl+Shift+M)', '`', '`'),
+          fmtBtn('||密文||', '防剧透 (Ctrl+Shift+P)', '||', '||'),
+        ],
       ),
     );
   }
@@ -2175,9 +2562,50 @@ class ChatPaneState extends State<ChatPane> {
     );
   }
 
+  Future<void> _showSendButtonMenu(Offset globalPos) async {
+    final choice = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        globalPos.dx - 160,
+        globalPos.dy - 98,
+        globalPos.dx,
+        globalPos.dy,
+      ),
+      items: const [
+        PopupMenuItem(
+          value: 'silent',
+          child: Row(
+            children: [
+              Icon(Icons.notifications_off_outlined, size: 17),
+              SizedBox(width: 8),
+              Text('静音发送（对方不响铃）'),
+            ],
+          ),
+        ),
+        PopupMenuItem(
+          value: 'schedule',
+          child: Row(
+            children: [
+              Icon(Icons.schedule_send_outlined, size: 17),
+              SizedBox(width: 8),
+              Text('定时发送'),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (choice == 'silent') {
+      await _sendText(isSilent: true);
+    } else if (choice == 'schedule') {
+      await _openScheduleAction();
+    }
+  }
+
   /// 1:1 Official Telegram Desktop `46px` flat borderless compose bar:
-  /// `[📎 menu]` | borderless `写消息...` | `[😊]` `[⏰ if queue]` `[🎤 / ➤]`
+  /// `[📎 menu]` | borderless `写消息...` (or live voice pulse) | `[😊]` `[⏰]` `[🎤 ⇄ ➤]`
   Widget _buildTgComposerBar(int pendingScheduledCount, FaDianBaoColors fdb) {
+    final useCtrlEnter = widget.manager.sendWithCtrlEnter;
+
     return Container(
       key: const Key('tg_compose_bar'),
       constraints: const BoxConstraints(minHeight: 46),
@@ -2191,7 +2619,7 @@ class ChatPaneState extends State<ChatPane> {
         children: [
           // Left Attach Popup Menu (keeps compose bar 100% pure TG!)
           PopupMenuButton<String>(
-            tooltip: '附件 / 群投票 / 常用话术',
+            tooltip: '附件 / 多图相册 / 群投票 / 话术',
             icon: FdbIcon(FdbIconName.inputAttach,
                 size: 21, color: fdb.subtleText),
             onSelected: (v) {
@@ -2220,7 +2648,7 @@ class ChatPaneState extends State<ChatPane> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   leading: FdbIcon(FdbIconName.infoMediaPhoto, size: 18),
-                  title: Text('发送图片（也支持 Ctrl+V 贴图）'),
+                  title: Text('发送图片 / 多图相册（支持原图/压缩）'),
                 ),
               ),
               const PopupMenuItem(
@@ -2229,7 +2657,7 @@ class ChatPaneState extends State<ChatPane> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   leading: FdbIcon(FdbIconName.file, size: 18),
-                  title: Text('发送文件（也支持拖拽直发）'),
+                  title: Text('发送文件（支持多选与双热区拖拽）'),
                 ),
               ),
               if (widget.conversation.isGroup)
@@ -2263,65 +2691,124 @@ class ChatPaneState extends State<ChatPane> {
             ],
           ),
 
-          // Center Seamless Borderless Text Input
+          // Center Seamless Borderless Text Input (or Live Voice Recording Pulse)
           Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Focus(
-                onKeyEvent: (_, event) {
-                  if (event is KeyDownEvent) {
-                    if (event.logicalKey == LogicalKeyboardKey.enter &&
-                        !HardwareKeyboard.instance.isShiftPressed) {
-                      _sendText();
-                      return KeyEventResult.handled;
-                    }
-                    if (event.logicalKey == LogicalKeyboardKey.escape) {
-                      setState(() {
-                        _replyingTo = null;
-                        _showEmoji = false;
-                        _showSearch = false;
-                        _mentionQuery = null;
-                        _multiSelectMode = false;
-                        _selectedMsgIds.clear();
-                      });
-                      return KeyEventResult.handled;
-                    }
-                    if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
-                        _inputCtrl.text.isEmpty) {
-                      _editLastOwnMessage();
-                      return KeyEventResult.handled;
-                    }
-                    if (event.logicalKey == LogicalKeyboardKey.keyV &&
-                        (HardwareKeyboard.instance.isControlPressed ||
-                            HardwareKeyboard.instance.isMetaPressed)) {
-                      unawaited(_handlePasteShortcut());
-                    }
-                  }
-                  return KeyEventResult.ignored;
-                },
-                child: TextField(
-                  controller: _inputCtrl,
-                  focusNode: _inputFocus,
-                  minLines: 1,
-                  maxLines: 6,
-                  style: const TextStyle(fontSize: 14),
-                  decoration: InputDecoration(
-                    hintText: _isRecording ? '正在录音中... 点击右侧停止发送' : '写消息...',
-                    hintStyle: TextStyle(fontSize: 14, color: fdb.subtleText),
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    filled: false,
-                    isDense: true,
-                    contentPadding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+            child: _isRecording
+                ? Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                    child: Row(
+                      children: [
+                        TgVoiceRecordPulse(
+                          color: Colors.redAccent,
+                          animate: widget.manager.animationsEnabled,
+                        ),
+                        const SizedBox(width: 10),
+                        const Expanded(
+                          child: Text(
+                            '正在录制语音... 点击右侧红色按钮停止并发送',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: Colors.redAccent,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Focus(
+                      onKeyEvent: (_, event) {
+                        if (event is KeyDownEvent) {
+                          final ctrl = HardwareKeyboard.instance.isControlPressed ||
+                              HardwareKeyboard.instance.isMetaPressed;
+                          final shift = HardwareKeyboard.instance.isShiftPressed;
+
+                          if (event.logicalKey == LogicalKeyboardKey.enter) {
+                            if (useCtrlEnter ? ctrl : !shift) {
+                              _sendText();
+                              return KeyEventResult.handled;
+                            }
+                          }
+                          if (ctrl && event.logicalKey == LogicalKeyboardKey.keyB) {
+                            TgRichText.wrapSelection(_inputCtrl, '**', '**');
+                            return KeyEventResult.handled;
+                          }
+                          if (ctrl && event.logicalKey == LogicalKeyboardKey.keyI) {
+                            TgRichText.wrapSelection(_inputCtrl, '__', '__');
+                            return KeyEventResult.handled;
+                          }
+                          if (ctrl &&
+                              shift &&
+                              event.logicalKey == LogicalKeyboardKey.keyX) {
+                            TgRichText.wrapSelection(_inputCtrl, '~~', '~~');
+                            return KeyEventResult.handled;
+                          }
+                          if (ctrl &&
+                              shift &&
+                              event.logicalKey == LogicalKeyboardKey.keyM) {
+                            TgRichText.wrapSelection(_inputCtrl, '`', '`');
+                            return KeyEventResult.handled;
+                          }
+                          if (ctrl &&
+                              shift &&
+                              event.logicalKey == LogicalKeyboardKey.keyP) {
+                            TgRichText.wrapSelection(_inputCtrl, '||', '||');
+                            return KeyEventResult.handled;
+                          }
+                          if (event.logicalKey == LogicalKeyboardKey.escape) {
+                            setState(() {
+                              _replyingTo = null;
+                              _quotedSnippet = '';
+                              _showEmoji = false;
+                              _showSearch = false;
+                              _mentionQuery = null;
+                              _multiSelectMode = false;
+                              _selectedMsgIds.clear();
+                            });
+                            return KeyEventResult.handled;
+                          }
+                          if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
+                              _inputCtrl.text.isEmpty) {
+                            _editLastOwnMessage();
+                            return KeyEventResult.handled;
+                          }
+                          if (ctrl && event.logicalKey == LogicalKeyboardKey.keyV) {
+                            unawaited(_handlePasteShortcut());
+                          }
+                        }
+                        return KeyEventResult.ignored;
+                      },
+                      child: TextField(
+                        controller: _inputCtrl,
+                        focusNode: _inputFocus,
+                        minLines: 1,
+                        maxLines: 6,
+                        style: const TextStyle(fontSize: 14),
+                        decoration: InputDecoration(
+                          hintText: useCtrlEnter
+                              ? '写消息...（Ctrl+Enter 发送）'
+                              : '写消息...',
+                          hintStyle:
+                              TextStyle(fontSize: 14, color: fdb.subtleText),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          filled: false,
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 10),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            ),
           ),
 
-          // Right icons: Scheduled queue badge (if pending) + Emoji + Dynamic Mic/Send
+          // Right icons: Scheduled queue badge + Emoji/Stickers + Animated Mic ⇄ Send
           if (pendingScheduledCount > 0)
             Tooltip(
               message: '查看待发定时消息 ($pendingScheduledCount)',
@@ -2356,7 +2843,8 @@ class ChatPaneState extends State<ChatPane> {
               ),
             ),
           IconButton(
-            tooltip: '表情',
+            key: const Key('tg_emoji_sticker_btn'),
+            tooltip: '表情与 .tgs 动态贴纸',
             icon: FdbIcon(
               FdbIconName.inputSmile,
               size: 21,
@@ -2364,29 +2852,41 @@ class ChatPaneState extends State<ChatPane> {
             ),
             onPressed: () => setState(() => _showEmoji = !_showEmoji),
           ),
-          // Dynamic Send (with right-click / long-press Schedule!) OR Mic
-          if (_hasInputText)
-            GestureDetector(
-              onSecondaryTap: _openScheduleAction,
-              onLongPress: _openScheduleAction,
-              child: IconButton(
-                tooltip: '发送消息（右键或长按可定时发送）',
-                icon: FdbIcon(FdbIconName.send, size: 22, color: fdb.accent),
-                onPressed: _sendText,
-              ),
-            )
-          else
-            IconButton(
-              tooltip: _isRecording ? '停止并发送语音' : '录制语音消息',
-              icon: FdbIcon(
-                _isRecording
-                    ? FdbIconName.inputRecordFilled
-                    : FdbIconName.inputRecord,
-                size: 21,
-                color: _isRecording ? Colors.red : fdb.subtleText,
-              ),
-              onPressed: _toggleVoiceRecord,
+          // 1:1 Animated Morphing `[🎤] ⇄ [➤]` with Silent/Schedule right-click menu!
+          AnimatedSwitcher(
+            duration: Duration(
+                milliseconds: widget.manager.animationsEnabled ? 180 : 1),
+            transitionBuilder: (child, anim) => RotationTransition(
+              turns: Tween<double>(begin: 0.88, end: 1.0).animate(anim),
+              child: ScaleTransition(scale: anim, child: child),
             ),
+            child: _hasInputText
+                ? GestureDetector(
+                    key: const ValueKey('send_btn'),
+                    onSecondaryTapUp: (d) =>
+                        _showSendButtonMenu(d.globalPosition),
+                    onLongPressStart: (d) =>
+                        _showSendButtonMenu(d.globalPosition),
+                    child: IconButton(
+                      tooltip: '发送消息（右键或长按可静音 / 定时发送）',
+                      icon:
+                          FdbIcon(FdbIconName.send, size: 22, color: fdb.accent),
+                      onPressed: _sendText,
+                    ),
+                  )
+                : IconButton(
+                    key: const ValueKey('mic_btn'),
+                    tooltip: _isRecording ? '停止并发送语音' : '录制语音消息',
+                    icon: FdbIcon(
+                      _isRecording
+                          ? FdbIconName.inputRecordFilled
+                          : FdbIconName.inputRecord,
+                      size: 21,
+                      color: _isRecording ? Colors.red : fdb.subtleText,
+                    ),
+                    onPressed: _toggleVoiceRecord,
+                  ),
+          ),
         ],
       ),
     );

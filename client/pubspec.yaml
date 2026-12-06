@@ -1,7 +1,7 @@
 name: fadianbao
-description: "发电报 (FaDianBao) v2.1.0 — 1:1 TG 风格私有化多端即时通讯客户端（Windows + Android）"
+description: "发电报 (FaDianBao) v2.2.0 — 1:1 TG 桌面/手机前端 + 12 项动效 & .tgs 贴纸 + 防攻击永不断线自愈客户端"
 publish_to: 'none'
-version: 2.1.0+3
+version: 2.2.0+4
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -19,6 +19,9 @@ dependencies:
   path: ^1.9.0
   shared_preferences: ^2.3.3
   crypto: ^3.0.6
+  cryptography: ^2.7.0
+  lottie: ^3.8.0
+  image: ^4.5.4
   uuid: ^4.5.1
   intl: ^0.20.2
   file_picker: ^13.4.1
@@ -42,6 +45,7 @@ flutter:
     - assets/logo.png
     - assets/logo_rounded.png
     - assets/icons/tg_placeholder/
+    - assets/stickers/tg_placeholder/
 
 hooks:
   user_defines:

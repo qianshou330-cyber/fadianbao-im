@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -288,20 +289,21 @@ func (s *PostgresStore) MarkScheduledMessageResult(ctx context.Context, id, stat
 
 func (s *PostgresStore) UpsertChannelPref(ctx context.Context, pref models.ChannelPref) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO user_channel_prefs (user_uid, channel_id, channel_type, is_muted, is_archived, is_pinned, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW())
+		INSERT INTO user_channel_prefs (user_uid, channel_id, channel_type, is_muted, is_archived, is_pinned, marked_unread, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
 		ON CONFLICT (user_uid, channel_id, channel_type) DO UPDATE
 		SET is_muted = EXCLUDED.is_muted,
 		    is_archived = EXCLUDED.is_archived,
 		    is_pinned = EXCLUDED.is_pinned,
+		    marked_unread = EXCLUDED.marked_unread,
 		    updated_at = NOW()
-	`, pref.UserUID, pref.ChannelID, pref.ChannelType, pref.IsMuted, pref.IsArchived, pref.IsPinned)
+	`, pref.UserUID, pref.ChannelID, pref.ChannelType, pref.IsMuted, pref.IsArchived, pref.IsPinned, pref.MarkedUnread)
 	return err
 }
 
 func (s *PostgresStore) ListChannelPrefs(ctx context.Context, userUID string) ([]models.ChannelPref, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT user_uid, channel_id, channel_type, is_muted, is_archived, is_pinned
+		SELECT user_uid, channel_id, channel_type, is_muted, is_archived, is_pinned, marked_unread
 		FROM user_channel_prefs WHERE user_uid = $1
 	`, userUID)
 	if err != nil {
@@ -311,10 +313,67 @@ func (s *PostgresStore) ListChannelPrefs(ctx context.Context, userUID string) ([
 	out := make([]models.ChannelPref, 0)
 	for rows.Next() {
 		var p models.ChannelPref
-		if err := rows.Scan(&p.UserUID, &p.ChannelID, &p.ChannelType, &p.IsMuted, &p.IsArchived, &p.IsPinned); err != nil {
+		if err := rows.Scan(&p.UserUID, &p.ChannelID, &p.ChannelType, &p.IsMuted, &p.IsArchived, &p.IsPinned, &p.MarkedUnread); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertStickerPack(ctx context.Context, pack *models.StickerPack) error {
+	raw, _ := json.Marshal(pack.Items)
+	if pack.CreatedAt.IsZero() {
+		pack.CreatedAt = time.Now()
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO sticker_packs (pack_id, owner_uid, title, is_public, items_json, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (pack_id) DO UPDATE
+		SET title = EXCLUDED.title,
+		    is_public = EXCLUDED.is_public,
+		    items_json = EXCLUDED.items_json
+	`, pack.PackID, pack.OwnerUID, pack.Title, pack.IsPublic, string(raw), pack.CreatedAt)
+	return err
+}
+
+func (s *PostgresStore) ListStickerPacks(ctx context.Context, userUID string) ([]models.StickerPack, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT pack_id, owner_uid, title, is_public, items_json, created_at
+		FROM sticker_packs
+		WHERE is_public = TRUE OR owner_uid = $1
+		ORDER BY created_at ASC
+	`, userUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.StickerPack, 0)
+	for rows.Next() {
+		var p models.StickerPack
+		var itemsRaw string
+		if err := rows.Scan(&p.PackID, &p.OwnerUID, &p.Title, &p.IsPublic, &itemsRaw, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(itemsRaw), &p.Items)
+		if p.Items == nil {
+			p.Items = []models.StickerItem{}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteStickerPack(ctx context.Context, ownerUID, packID string) error {
+	var err error
+	if ownerUID == "" {
+		_, err = s.pool.Exec(ctx, `DELETE FROM sticker_packs WHERE pack_id = $1`, packID)
+	} else {
+		tag, e := s.pool.Exec(ctx, `DELETE FROM sticker_packs WHERE pack_id = $1 AND owner_uid = $2`, packID, ownerUID)
+		err = e
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+	}
+	return err
 }

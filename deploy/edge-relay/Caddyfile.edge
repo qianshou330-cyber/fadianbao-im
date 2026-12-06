@@ -1,0 +1,19 @@
+# 边缘肉盾转发机 Caddyfile（部署在 30元/月 香港/日本/国内高防轻量机上）
+# 将 edge-hk.example.org 替换为你的备用域名，将 10.66.0.1 替换为源站的 WireGuard/Tailscale 内网 IP。
+# 就算这台边缘转发机被打进黑洞或 IP 被封，真实源站和数据库纹丝不动，换一台 5 分钟上线！
+
+edge-hk.example.org {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        -Server
+    }
+
+    reverse_proxy http://10.66.0.1:18080 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        flush_interval -1
+    }
+}

@@ -4,10 +4,12 @@ app_name: "发电报"
 app_name_en: "FaDianBao"
 app_subtitle: "私有化多端即时通讯工作台"
 package_id: "com.fadianbao.im"
-version_name: "2.1.0"
-version_code: 3
+version_name: "2.2.0"
+version_code: 4
 default_api_url: "http://127.0.0.1:8080"
 default_ws_url: "ws://127.0.0.1:5200"
+# 生产部署前用 `go run ./cmd/route-signer keygen` 生成专属密钥对并将公钥填入此处
+route_public_key_b64: ""
 primary_color_hex: "#16A34A"
 accent_color_hex: "#22C55E"
 copyright: "Copyright (c) 2026 发电报 (FaDianBao). All rights reserved."

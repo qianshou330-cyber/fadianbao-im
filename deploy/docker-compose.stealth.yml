@@ -1,0 +1,105 @@
+# 发电报 (FaDianBao) v2.2.0 源站 100% 隐身生产编排 (Zero-Origin-Exposure)
+# 特点：
+# 1. 不向公网暴露任何业务端口（5100/5200/8080/80/443 全封闭），真实源站 IP 永不泄露；
+# 2. 通过 cloudflared 主动向外建立加密隧道直连全球 Anycast 边缘节点，天然免疫 Tbps 级 DDoS；
+# 3. 内部 Caddy 统一负责 /ws* -> wukongim:5200 与其余 -> im-api:8080 分流。
+#
+# 使用方式：
+#   1) 在 Cloudflare Zero Trust -> Networks -> Tunnels 创建隧道并复制 TUNNEL_TOKEN
+#   2) 配置 Public Hostname 指向 http://caddy-internal:80（开启 WebSocket，支持多域名同时绑定）
+#   3) docker compose -f docker-compose.stealth.yml up -d --build
+
+services:
+  wukongim:
+    image: ${WUKONGIM_IMAGE:-ghcr.io/wukongim/wukongim:3.0.0}
+    container_name: fadianbao-wukongim
+    restart: unless-stopped
+    user: "0:0"
+    volumes:
+      - ./wukongim.toml:/etc/wukongim/wukongim.toml:ro
+      - wukongim_data:/var/lib/wukongim
+    # 零公网映射！仅允许 Docker 内网访问
+    expose:
+      - "5001"
+      - "5100"
+      - "5200"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/readyz | grep -q ready || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: fadianbao-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fadianbao}
+      POSTGRES_USER: ${POSTGRES_USER:-fadianbao}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先在 .env 中设置强密码 POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fadianbao} -d ${POSTGRES_DB:-fadianbao}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  im-api:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    container_name: fadianbao-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      wukongim:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      CLUSTER_ID: "${CLUSTER_ID:-fdb-prod-main}"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-fadianbao}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fadianbao}?sslmode=disable"
+      WUKONG_API_URL: "http://wukongim:5001"
+      PUBLIC_API_URL: "${PUBLIC_API_URL:?请填写边缘入口域名如 https://im1.example.com}"
+      PUBLIC_WS_URL: "${PUBLIC_WS_URL:?请填写边缘WS域名如 wss://im1.example.com/ws}"
+      SIGNED_ROUTES_FILE: "/etc/fadianbao/routes.signed.json"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      RATE_LIMIT_ENABLED: "true"
+      JWT_SECRET: "${JWT_SECRET:?请设置至少32位随机 JWT_SECRET}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?请设置强密码 ADMIN_PASSWORD}"
+      MEDIA_DIR: "/data/media"
+    volumes:
+      - media_data:/data/media
+      - ./routes.signed.json:/etc/fadianbao/routes.signed.json:ro
+    expose:
+      - "8080"
+
+  caddy-internal:
+    image: caddy:2-alpine
+    container_name: fadianbao-caddy-internal
+    restart: unless-stopped
+    depends_on:
+      - im-api
+      - wukongim
+    volumes:
+      - ./Caddyfile.stealth:/etc/caddy/Caddyfile:ro
+    # 仅绑定本机回环或 WireGuard 私网接口，绝不对公网 0.0.0.0 暴露！
+    ports:
+      - "${ORIGIN_INTERNAL_BIND:-127.0.0.1}:18080:80"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: fadianbao-cloudflared
+    restart: unless-stopped
+    depends_on:
+      - caddy-internal
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?请填写 Cloudflare Tunnel Token}"
+
+volumes:
+  wukongim_data:
+  postgres_data:
+  media_data:

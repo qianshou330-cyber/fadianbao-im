@@ -46,12 +46,17 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go srv.StartScheduler(ctx)
 
 	go func() {
-		log.Printf("发电报 im-api v2.0.0 listening on :%s (WuKongIM=%s)", cfg.Port, cfg.WuKongAPIURL)
+		log.Printf("发电报 im-api v2.2.0 listening on :%s (Cluster=%s WuKongIM=%s RateLimit=%v)",
+			cfg.Port, cfg.ClusterID, cfg.WuKongAPIURL, cfg.RateLimitEnabled)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

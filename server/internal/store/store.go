@@ -94,6 +94,11 @@ type Store interface {
 
 	UpsertChannelPref(ctx context.Context, pref models.ChannelPref) error
 	ListChannelPrefs(ctx context.Context, userUID string) ([]models.ChannelPref, error)
+
+	// v2.2.0: Custom Sticker Packs cross-device sync
+	UpsertStickerPack(ctx context.Context, pack *models.StickerPack) error
+	ListStickerPacks(ctx context.Context, userUID string) ([]models.StickerPack, error)
+	DeleteStickerPack(ctx context.Context, ownerUID, packID string) error
 }
 
 func DefaultSettings() models.SystemSettings {

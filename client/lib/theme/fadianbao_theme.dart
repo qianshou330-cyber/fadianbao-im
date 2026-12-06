@@ -64,6 +64,9 @@ class FaDianBaoColors extends ThemeExtension<FaDianBaoColors> {
     required this.subtleText,
   });
 
+  /// Alias for [filterInputBg] used by search bars, media preview chips, and sticker grids.
+  Color get searchBg => filterInputBg;
+
   /// Official Telegram Desktop Day Classic (`day-custom-base.tdesktop-theme`)
   static const tgClassicLight = FaDianBaoColors(
     accent: Color(0xFF40A7E3),

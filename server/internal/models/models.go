@@ -23,6 +23,8 @@ const (
 	MsgTypeVoice         = 4
 	MsgTypePoll          = 5
 	MsgTypeMergedForward = 6
+	MsgTypeSticker       = 7
+	MsgTypeAlbum         = 8
 	MsgTypeEdit          = 101
 	MsgTypeRecall        = 102
 	MsgTypeRead          = 103
@@ -223,11 +225,29 @@ type ScheduledMessage struct {
 }
 
 type ChannelPref struct {
-	UserUID     string `json:"user_uid"`
-	ChannelID   string `json:"channel_id"`
-	ChannelType uint8  `json:"channel_type"`
-	IsMuted     bool   `json:"is_muted"`
-	IsArchived  bool   `json:"is_archived"`
-	IsPinned    bool   `json:"is_pinned"`
+	UserUID      string `json:"user_uid"`
+	ChannelID    string `json:"channel_id"`
+	ChannelType  uint8  `json:"channel_type"`
+	IsMuted      bool   `json:"is_muted"`
+	IsArchived   bool   `json:"is_archived"`
+	IsPinned     bool   `json:"is_pinned"`
+	MarkedUnread bool   `json:"marked_unread"`
+}
+
+type StickerItem struct {
+	ID       string `json:"id"`
+	Emoji    string `json:"emoji"`
+	Format   string `json:"format"` // tgs | lottie_json | webp | png
+	MediaURL string `json:"media_url"`
+	FileName string `json:"file_name,omitempty"`
+}
+
+type StickerPack struct {
+	PackID    string        `json:"pack_id"`
+	OwnerUID  string        `json:"owner_uid"`
+	Title     string        `json:"title"`
+	IsPublic  bool          `json:"is_public"`
+	Items     []StickerItem `json:"items"`
+	CreatedAt time.Time     `json:"created_at"`
 }
 

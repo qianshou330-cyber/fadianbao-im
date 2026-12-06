@@ -5,6 +5,7 @@ import '../../core/accounts/account_manager.dart';
 import '../../core/network/api_client.dart';
 import '../../theme/fadianbao_theme.dart';
 import '../../theme/fdb_icons.dart';
+import '../../theme/tg_theme_reveal.dart';
 
 /// 1:1 minimalist centered Telegram Desktop intro / login screen.
 /// Private server API/WS settings live cleanly inside the top-right gear modal.
@@ -239,7 +240,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     icon: FdbIcon(FdbIconName.settings,
                         size: 16, color: fdb.accent),
                     label: Text(
-                      '服务器设置',
+                      '智能线路设置',
                       style: TextStyle(
                         color: fdb.accent,
                         fontSize: 13,
@@ -248,15 +249,32 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  IconButton(
-                    tooltip: '切换浅色 / 夜间模式',
-                    icon: FdbIcon(
-                      FdbIconName.nightMode,
-                      size: 18,
-                      color: fdb.subtleText,
-                    ),
-                    onPressed: () => widget.accountManager.setThemeMode(
-                      isDark ? ThemeMode.light : ThemeMode.dark,
+                  Builder(
+                    builder: (btnCtx) => IconButton(
+                      tooltip: '切换浅色 / 夜间模式',
+                      icon: FdbIcon(
+                        FdbIconName.nightMode,
+                        size: 18,
+                        color: fdb.subtleText,
+                      ),
+                      onPressed: () {
+                        final box = btnCtx.findRenderObject() as RenderBox?;
+                        final origin = box != null
+                            ? box.localToGlobal(box.size.center(Offset.zero))
+                            : const Offset(360, 24);
+                        final nextMode =
+                            isDark ? ThemeMode.light : ThemeMode.dark;
+                        final reveal = TgCircularRevealScope.maybeOf(context);
+                        if (reveal != null) {
+                          reveal.triggerThemeReveal(
+                            globalOrigin: origin,
+                            onSwitchTheme: () =>
+                                widget.accountManager.setThemeMode(nextMode),
+                          );
+                        } else {
+                          widget.accountManager.setThemeMode(nextMode);
+                        }
+                      },
                     ),
                   ),
                 ],

@@ -13,16 +13,19 @@ import '../auth/login_screen.dart';
 import '../broadcast/broadcast_workbench.dart';
 import '../chat/chat_pane.dart';
 import '../chat/info_media_drawer.dart';
+import '../chat/tg_animations.dart';
 import '../folders/folders_dialog.dart';
 import '../settings/settings_dialog.dart';
+import '../stickers/sticker_registry.dart';
 import 'quick_switcher_dialog.dart';
 import 'tg_main_drawer.dart';
 import 'tg_peer_avatar.dart';
 
 /// 1:1 Telegram Desktop (`>= 840px`) and Telegram Android (`< 840px`) main shell:
 /// - Desktop: 72px vertical folder rail + 274px slide-out drawer + resizable
-///   320px conversation column (54px pill search, 62px solid-active rows,
-///   bottom-left auto-update banner) + ChatPane + collapsible 300px InfoDrawer.
+///   320px conversation column (54px pill search + 4-tab global search, 62px
+///   solid-active rows + mark-unread dot, bottom-left auto-update banner) +
+///   ChatPane + collapsible 300px InfoDrawer.
 /// - Mobile: TG solid AppBar + underlined horizontal Folder TabBar + 62px list +
 ///   bottom-right circular Compose FAB.
 class WorkspaceShell extends StatefulWidget {
@@ -49,11 +52,30 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   bool _desktopDrawerOpen = false;
   double _sidebarWidth = 320.0;
   String? _hoveredChannelKey;
+  // v2.2.0: 4-tab global search ('chats' | 'messages' | 'media' | 'links')
+  String _searchCategory = 'chats';
+  List<ChatMessage> _globalSearchResults = const [];
 
   @override
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _runGlobalSearch() async {
+    if (_searchCategory == 'chats') {
+      if (_globalSearchResults.isNotEmpty) {
+        setState(() => _globalSearchResults = const []);
+      }
+      return;
+    }
+    final res = await widget.manager.searchGlobalMessages(
+      _searchCtrl.text,
+      category: _searchCategory,
+    );
+    if (mounted) {
+      setState(() => _globalSearchResults = res);
+    }
   }
 
   Future<void> _showNewChatDialog({bool defaultGroup = false}) async {
@@ -138,6 +160,21 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           ),
         ),
         PopupMenuItem(
+          value: 'mark_unread',
+          child: ListTile(
+            dense: true,
+            leading: Icon(
+              (c.markedUnread || c.unreadCount > 0)
+                  ? Icons.mark_chat_read_outlined
+                  : Icons.mark_chat_unread_outlined,
+              size: 18,
+            ),
+            title: Text(
+              (c.markedUnread || c.unreadCount > 0) ? '标为已读' : '标记为未读',
+            ),
+          ),
+        ),
+        PopupMenuItem(
           value: 'mute',
           child: ListTile(
             dense: true,
@@ -163,12 +200,43 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     switch (action) {
       case 'pin':
         await widget.manager.togglePinConversation(c);
+        if (mounted) {
+          TgAnimatedToast.show(
+            context,
+            c.isPinned ? '已取消置顶会话' : '已置顶会话',
+            tgsAsset: c.isPinned
+                ? StickerRegistry.toastUnpin
+                : StickerRegistry.toastPin,
+            animate: widget.manager.animationsEnabled,
+          );
+        }
+        break;
+      case 'mark_unread':
+        await widget.manager.toggleMarkConversationUnread(c);
         break;
       case 'mute':
         await widget.manager.toggleMuteConversation(c);
+        if (mounted) {
+          TgAnimatedToast.show(
+            context,
+            c.isMuted ? '已恢复会话提醒' : '已静音此会话',
+            tgsAsset: c.isMuted
+                ? StickerRegistry.toastUnmute
+                : StickerRegistry.toastMute,
+            animate: widget.manager.animationsEnabled,
+          );
+        }
         break;
       case 'archive':
         await widget.manager.toggleArchiveConversation(c);
+        if (mounted) {
+          TgAnimatedToast.show(
+            context,
+            c.isArchived ? '已移出归档' : '会话已归档',
+            tgsAsset: StickerRegistry.toastArchived,
+            animate: widget.manager.animationsEnabled,
+          );
+        }
         break;
     }
   }
@@ -797,7 +865,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                           isDense: true,
                           contentPadding: EdgeInsets.zero,
                         ),
-                        onChanged: (_) => setState(() {}),
+                        onChanged: (_) {
+                          setState(() {});
+                          _runGlobalSearch();
+                        },
                       ),
                     ),
                     if (_searchCtrl.text.isNotEmpty)
@@ -809,13 +880,64 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                             size: 14, color: fdb.subtleText),
                         onPressed: () {
                           _searchCtrl.clear();
-                          setState(() {});
+                          setState(() {
+                            _searchCategory = 'chats';
+                            _globalSearchResults = const [];
+                          });
                         },
                       )
                     else
                       const SizedBox(width: 10),
                   ],
                 ),
+              ),
+            ),
+
+          // v2.2.0: 4-Tab Categorized Global Search Strip when query is active
+          if (query.trim().isNotEmpty)
+            Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: fdb.dividerColor)),
+              ),
+              child: Row(
+                children: const [
+                  ('chats', '会话'),
+                  ('messages', '消息'),
+                  ('media', '媒体'),
+                  ('links', '链接'),
+                ].map((tab) {
+                  final active = _searchCategory == tab.$1;
+                  return Expanded(
+                    child: InkWell(
+                      onTap: () {
+                        setState(() => _searchCategory = tab.$1);
+                        _runGlobalSearch();
+                      },
+                      child: Container(
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: active ? fdb.accent : Colors.transparent,
+                              width: 2.2,
+                            ),
+                          ),
+                        ),
+                        child: Text(
+                          tab.$2,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight:
+                                active ? FontWeight.w700 : FontWeight.w500,
+                            color: active ? fdb.accent : fdb.subtleText,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
               ),
             ),
 
@@ -898,24 +1020,85 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               ],
             ),
 
-          // Main 62px High-Density Conversation List
+          // Main 62px Conversation List OR Categorized Global Search Results
           Expanded(
-            child: convs.isEmpty
-                ? Center(
-                    child: Text(
-                      '暂无会话，点击左上角 ☰ 添加好友或建群',
-                      style: TextStyle(color: fdb.subtleText, fontSize: 13),
-                    ),
-                  )
-                : ListView.builder(
-                    itemCount: convs.length,
-                    itemBuilder: (ctx, i) {
-                      final c = convs[i];
-                      final selected = isDesktop &&
-                          widget.manager.selectedChannelKey == c.channelKey;
-                      return _buildConvTile(c, selected, isDesktop, fdb);
-                    },
-                  ),
+            child: (query.trim().isNotEmpty && _searchCategory != 'chats')
+                ? (_globalSearchResults.isEmpty
+                    ? Center(
+                        child: Text(
+                          '未找到匹配结果',
+                          style:
+                              TextStyle(color: fdb.subtleText, fontSize: 13),
+                        ),
+                      )
+                    : ListView.separated(
+                        itemCount: _globalSearchResults.length,
+                        separatorBuilder: (_, __) =>
+                            Divider(height: 1, color: fdb.dividerColor),
+                        itemBuilder: (ctx, i) {
+                          final m = _globalSearchResults[i];
+                          final key = '${m.channelType}:${m.channelId}';
+                          final convMatch = session.conversations
+                              .where((c) => c.channelKey == key);
+                          final convTitle = convMatch.isNotEmpty
+                              ? convMatch.first.title
+                              : m.fromName;
+                          return ListTile(
+                            dense: true,
+                            title: Text(
+                              convTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: Text(
+                              m.previewText,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: 12, color: fdb.subtleText),
+                            ),
+                            trailing: Text(
+                              DateFormat('MM/dd').format(m.createdAt),
+                              style: TextStyle(
+                                  fontSize: 11, color: fdb.subtleText),
+                            ),
+                            onTap: () async {
+                              if (convMatch.isNotEmpty) {
+                                await widget.manager
+                                    .selectConversation(convMatch.first);
+                                if (!isDesktop && mounted) {
+                                  setState(() => _mobileInChat = true);
+                                }
+                                WidgetsBinding.instance
+                                    .addPostFrameCallback((_) {
+                                  _chatPaneKey.currentState
+                                      ?.jumpToMessage(m.messageId);
+                                });
+                              }
+                            },
+                          );
+                        },
+                      ))
+                : (convs.isEmpty
+                    ? Center(
+                        child: Text(
+                          '暂无会话，点击左上角 ☰ 添加好友或建群',
+                          style:
+                              TextStyle(color: fdb.subtleText, fontSize: 13),
+                        ),
+                      )
+                    : ListView.builder(
+                        itemCount: convs.length,
+                        itemBuilder: (ctx, i) {
+                          final c = convs[i];
+                          final selected = isDesktop &&
+                              widget.manager.selectedChannelKey ==
+                                  c.channelKey;
+                          return _buildConvTile(c, selected, isDesktop, fdb);
+                        },
+                      )),
           ),
 
           // Iconic Telegram Desktop bottom-left "UPDATE" solid pill banner!
@@ -1161,6 +1344,21 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w700,
                                     ),
+                                  ),
+                                )
+                              else if (c.markedUnread)
+                                Container(
+                                  key: Key('marked_unread_dot_${c.channelKey}'),
+                                  margin: const EdgeInsets.only(left: 6),
+                                  width: 11,
+                                  height: 11,
+                                  decoration: BoxDecoration(
+                                    color: selected
+                                        ? Colors.white
+                                        : (c.isMuted
+                                            ? fdb.unreadMutedBg
+                                            : fdb.unreadBg),
+                                    shape: BoxShape.circle,
                                   ),
                                 )
                               else if (c.isPinned)

@@ -1,0 +1,21 @@
+# 隐藏源站内部反代配置（仅由 cloudflared 隧道或 WireGuard 边缘转发机访问）
+:80 {
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    # WuKongIM WebSocket 网关
+    handle_path /ws* {
+        reverse_proxy wukongim:5200 {
+            flush_interval -1
+        }
+    }
+
+    # 发电报 Go 业务 API、防撤回审计、媒体与签名路由接口
+    handle {
+        reverse_proxy im-api:8080
+    }
+}

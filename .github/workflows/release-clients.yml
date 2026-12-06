@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 2.1.0)"
+        description: "Release version (e.g. 2.2.0)"
         required: false
-        default: "2.1.0"
+        default: "2.2.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '2.1.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '2.2.0' }}
 
 jobs:
   build-windows:
@@ -100,6 +100,8 @@ jobs:
             "$installDir\data\flutter_assets\assets\logo.png",
             "$installDir\data\flutter_assets\assets\icons\tg_placeholder\menu.png",
             "$installDir\data\flutter_assets\assets\icons\tg_placeholder\send.png",
+            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\greeting.tgs",
+            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\pack_daily_01.tgs",
             "$installDir\unins000.exe"
           )
           foreach ($f in $required) {
@@ -192,8 +194,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 3,
-            "changelog": "1:1 像素级复刻 Telegram Desktop 与 Android 官方前端界面（72px 纵向文件夹轨、274px 左滑抽屉、62px 整行高亮会话项、弧形尾角气泡与行内时间双勾、46px 无框底栏）；全面支持公开仓库零配置在线一键静默覆盖更新。",
+            "version_code": 4,
+            "changelog": "v2.2.0 超级全能版：1) 1:1 复刻 Telegram Desktop 10 项全功能（双热区拖放原图/压缩、统一发送预览弹窗、黄金比例多图相册与星尘防剧透、富文本代码块一键复制、多图画廊看图器、双击消息回复/点赞、静音+定时发送、标记未读、4Tab全局搜索）；2) 12 项官方级动效与 30 枚物理隔离 60fps .tgs 动态贴纸 + 圆形扩散昼夜切换 + 自定义贴纸包上传同步；3) 四层抗 DDoS 与防域名被封自愈架构（Ed25519 签名路由、DoH/多信标发现、3秒自动切线与离线幂等队列）。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -215,31 +217,37 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} — 1:1 复刻 Telegram 官方前端 + 公开仓一键在线热更新
+          ## 发电报 (FaDianBao) ${TAG} — 1:1 TG Desktop 完整功能 + 12 项官方动效与 \`.tgs\` 贴纸 + 四层抗 DDoS 自愈架构
 
-          完全私有化多端即时通讯系统（WuKongIM v3.0.0 + Go 1.24 + PostgreSQL 16 + Flutter 3.50），严格按照官方 \`telegramdesktop/tdesktop\` 源码色表与布局尺寸 1:1 重构 Windows 与 Android 双端界面，保留「发电报」专属翠绿纸飞机品牌 Logo，并正式启用公开仓免重装在线自动更新。
+          完全私有化多端即时通讯系统（WuKongIM v3.0.0 + Go 1.24 + PostgreSQL 16 + Flutter 3.50）。本次 \`v2.2.0\` 合并交付三大核心升级，同时支持老版本 \`v2.1.0\` 在线一键静默热更新无损升级。
 
-          ### v2.1.0 核心升级
-          - **1:1 复刻 Telegram Desktop 官方视觉与骨架**：
-            - 默认提供官方经典蓝白日间（\`#419FD9\` 整行高亮 + \`#EFFDDE\` 己方浅绿气泡 + \`#293A4C\` 文件夹竖栏）与官方暗夜深海蓝（\`#17212B\` + \`#2B5278\`），设置内一键切换「发电报翠绿」与「暗夜墨绿」。
-            - **72px 纵向文件夹轨** + **274px 左滑抽屉**（内嵌折叠式多账号切换、收藏夹、快捷群发台、管理后台与实时夜间模式开关）。
-            - **320px 可拖拽调宽会话列** + **62px 高密度会话行** + **7 套官方双色渐变头像** + **选中会话整行实心高亮白字**。
-            - **54px 极简聊天顶栏** + **CustomPainter 真实弧形气泡尾角 + 末行右下角内联时间双勾** + **46px 纯平无边框输入底栏**（左 \`📎\` 菜单收纳图片/文件/群投票/话术，右动态 \`🎤/➤\` 右键或长按定时发送）。
-            - **极简居中 TG 引导/登录页**（服务器地址收进右上角齿轮弹窗）与 **1:1 Telegram Android 手机端**（下划线文件夹 Tab + 右下角浮动新建按钮）。
-          - **公开仓库免重装一键在线热更新**：
-            - 客户端启动后自动后台静默检测公开仓 \`update-manifest.json\`，有新版本时左下角弹出官方同款 **「更新发电报」** 按钮；
-            - 点击后应用内下载 + SHA-256 校验，Windows 端自动静默关闭覆盖安装并自动重启新版（聊天记录与多账号零丢失），支持设置自定义加速镜像兜底。
+          ### 1. 1:1 复刻 Telegram Desktop 10 项桌面交互与多图原图体系
+          - **双热区拖放覆盖层**：拖入多张图片到窗口时，上方 1/3 显示「以无损文件/原图发送」，下方 2/3 显示「以压缩图片/相册发送」，松手统一弹出官方同款 \`SendFilesBox\`。
+          - **统一媒体发送弹窗 (\`TgSendFilesDialog\`)**：拖入、\`📎\` 多选、资源管理器 \`Ctrl+C → Ctrl+V\` 全部收口于此；提供 **标准 1280px / 高清 2560px / 原图无损 0 压缩** 三档切换（自动记住上次习惯）、实时压缩体积对比、合并相册、星尘防剧透、附言与静音/定时发送。
+          - **黄金比例多图相册 + 星尘防剧透 + 多图画廊看图器**：支持 \`← / →\` 切图、底部胶片条、90° 旋转、滚轮缩放与一键复制图片到剪贴板。
+          - **桌面高频效率补全**：富文本 Markdown / 代码块一键复制 + \`Ctrl+B/I/Shift+X/M/P\` 快捷键、部分文字精准引用、双击气泡快捷回复（可切 ❤️）、\`Enter\` / \`Ctrl+Enter\` 切换、右键发送按钮弹出静音+定时发送、会话「标记为未读」实心蓝点、4 Tab 全局搜索（会话 / 消息 / 媒体 / 链接）。
+
+          ### 2. 12 项官方级丝滑微动效 + 30 枚 60fps \`.tgs\` 动态贴纸体系
+          - **380ms 圆形扩散昼夜切换**：点击夜间模式按钮从按钮位置平滑扩散切换整屏主题。
+          - **345px 悬浮 Emoji & \`.tgs\` 贴纸面板**：右下角弹性弹出，悬停才播放省 CPU，长按/右键弹出 220×220 磨砂放大镜预览；聊天窗 184px 无边框动态贴纸默认 60fps 播放且点击弹性重播。
+          - **全套微动效**：240ms \`easeOutQuint\` 消息入场、56px 左滑弹性回复、双层悬浮右键菜单（7 Emoji 错峰弹入）、反应胶囊粒子爆发与滚动计数、深色 \`.tgs\` 动画 Toast、语音动态声波脉动、\`[🎤] ⇄ [➤]\` 旋转缩放变形。
+          - **自定义贴纸上传同步**：支持导入 \`.tgs\` / \`.json\` / \`.webp\` / \`.png\` 贴纸自动云端同步；内置 30 枚占位贴纸全部物理隔离在 \`assets/stickers/tg_placeholder/\`，配套一键无损替换脚本。
+
+          ### 3. 四层抗 DDoS 与防域名被封「不掉线」自愈架构
+          - **源站隐身零公网端口**：新增 \`deploy/docker-compose.stealth.yml\` + Cloudflare Tunnel / WireGuard 边缘转发 + \`lockdown_origin_firewall.sh\` + 每小时 AES-256 异地加密备份 + 应急切换手册 \`ANTI_DDOS_RUNBOOK.md\`。
+          - **Ed25519 防篡改多信标路由 + 3 秒自动切线**：离线 \`route-signer\` 工具签发加密线路表，客户端支持 GitHub / OSS / DoH DNS TXT 多通道发现 + Happy Eyeballs 3 秒自动切备用节点。
+          - **域名解耦与弱网幂等补发**：账号身份绑定 \`cluster_id + uid\`，换域名登录聊天记录与多账号零丢失；SQLite \`v2 → v3\` 无损新增 \`outbox_messages\` 离线队列，切线恢复后按 \`client_msg_id\` 自动幂等补发不丢消息不重复。
 
           ### 下载清单
           - **Windows x64 安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
           - **Windows 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=3\`）
+          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=4\`）
           - **在线更新与校验清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$REPO" release_assets/* --clobber
           else
             gh release create "$TAG" -R "$REPO" release_assets/* \
-              --title "发电报 ${TAG} — 1:1 TG 前端 + 在线热更新 (EXE + APK)" \
+              --title "发电报 ${TAG} — 1:1 TG 桌面功能 + .tgs 贴纸动效 + 抗 DDoS 自愈 (EXE + APK)" \
               --notes-file release_notes.md
           fi

@@ -43,7 +43,7 @@ class AccountDatabase {
     }
     _db = await openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE conversations (
@@ -64,6 +64,7 @@ class AccountDatabase {
             pinned_message_id TEXT NOT NULL DEFAULT '',
             pinned_preview TEXT NOT NULL DEFAULT '',
             is_saved_messages INTEGER NOT NULL DEFAULT 0,
+            marked_unread INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (channel_id, channel_type)
           )
         ''');
@@ -94,7 +95,8 @@ class AccountDatabase {
             reactions_json TEXT NOT NULL DEFAULT '{}',
             forwarded_from TEXT NOT NULL DEFAULT '',
             merged_records_json TEXT NOT NULL DEFAULT '[]',
-            poll_json TEXT NOT NULL DEFAULT ''
+            poll_json TEXT NOT NULL DEFAULT '',
+            extra_json TEXT NOT NULL DEFAULT '{}'
           )
         ''');
         await db.execute(
@@ -125,6 +127,7 @@ class AccountDatabase {
           )
         ''');
         await _createScheduledTable(db);
+        await _createV3Tables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -154,6 +157,13 @@ class AccountDatabase {
 
           await _createScheduledTable(db);
         }
+        if (oldVersion < 3) {
+          await _addColumnIfMissing(db, 'conversations', 'marked_unread',
+              'INTEGER NOT NULL DEFAULT 0');
+          await _addColumnIfMissing(
+              db, 'messages', 'extra_json', "TEXT NOT NULL DEFAULT '{}'");
+          await _createV3Tables(db);
+        }
       },
     );
   }
@@ -170,6 +180,30 @@ class AccountDatabase {
         status TEXT NOT NULL DEFAULT 'pending',
         error_message TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  static Future<void> _createV3Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS outbox_messages (
+        message_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        channel_type INTEGER NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS custom_stickers (
+        pack_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        icon_emoji TEXT NOT NULL DEFAULT '🎨',
+        is_public INTEGER NOT NULL DEFAULT 1,
+        items_json TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER NOT NULL
       )
     ''');
   }
@@ -219,10 +253,157 @@ class AccountDatabase {
   Future<void> markConversationRead(String channelId, int channelType) async {
     await _requireDb.update(
       'conversations',
-      {'unread_count': 0, 'has_unread_mention': 0},
+      {'unread_count': 0, 'has_unread_mention': 0, 'marked_unread': 0},
       where: 'channel_id = ? AND channel_type = ?',
       whereArgs: [channelId, channelType],
     );
+  }
+
+  Future<void> setMarkedUnread(
+      String channelId, int channelType, bool unread) async {
+    await _requireDb.update(
+      'conversations',
+      {'marked_unread': unread ? 1 : 0},
+      where: 'channel_id = ? AND channel_type = ?',
+      whereArgs: [channelId, channelType],
+    );
+  }
+
+  Future<void> enqueueOutbox(OutboxMessage item) async {
+    await _requireDb.insert(
+      'outbox_messages',
+      item.toDbMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<OutboxMessage>> listPendingOutbox() async {
+    final rows = await _requireDb.query(
+      'outbox_messages',
+      where: "status = 'pending'",
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(OutboxMessage.fromDbMap).toList();
+  }
+
+  Future<void> markOutboxDelivered(String messageId) async {
+    await _requireDb.update(
+      'outbox_messages',
+      {'status': 'delivered'},
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+    final rows = await _requireDb.query(
+      'messages',
+      columns: ['extra_json'],
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      final raw = (rows.first['extra_json'] as String?) ?? '{}';
+      try {
+        final ex = jsonDecode(raw) as Map<String, dynamic>;
+        ex.remove('is_pending_send');
+        await _requireDb.update(
+          'messages',
+          {'extra_json': jsonEncode(ex)},
+          where: 'message_id = ?',
+          whereArgs: [messageId],
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> incrementOutboxRetry(String messageId) async {
+    await _requireDb.rawUpdate(
+      'UPDATE outbox_messages SET retry_count = retry_count + 1 WHERE message_id = ?',
+      [messageId],
+    );
+  }
+
+  Future<void> upsertCustomStickerPack(StickerPack pack) async {
+    await _requireDb.insert(
+      'custom_stickers',
+      {
+        'pack_id': pack.packId,
+        'title': pack.title,
+        'icon_emoji': pack.iconEmoji,
+        'is_public': pack.isPublic ? 1 : 0,
+        'items_json': jsonEncode(pack.items.map((e) => e.toJson()).toList()),
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<StickerPack>> listCustomStickerPacks() async {
+    final rows = await _requireDb.query(
+      'custom_stickers',
+      orderBy: 'updated_at ASC',
+    );
+    return rows.map((r) {
+      final pid = r['pack_id'] as String;
+      List<StickerItem> items = [];
+      try {
+        items = (jsonDecode((r['items_json'] as String?) ?? '[]') as List)
+            .whereType<Map<String, dynamic>>()
+            .map((e) => StickerItem.fromJson(e, fallbackPackId: pid))
+            .toList();
+      } catch (_) {}
+      return StickerPack(
+        packId: pid,
+        title: (r['title'] as String?) ?? '自定义贴纸包',
+        iconEmoji: (r['icon_emoji'] as String?) ?? '🎨',
+        isBuiltIn: false,
+        isPublic: ((r['is_public'] as int?) ?? 1) == 1,
+        items: items,
+      );
+    }).toList();
+  }
+
+  Future<void> deleteCustomStickerPack(String packId) async {
+    await _requireDb.delete(
+      'custom_stickers',
+      where: 'pack_id = ?',
+      whereArgs: [packId],
+    );
+  }
+
+  Future<List<ChatMessage>> searchMessagesGlobal(
+    String query, {
+    String category = 'messages', // messages | media | links
+    int limit = 80,
+  }) async {
+    final q = query.trim().toLowerCase();
+    final rows = await _requireDb.query(
+      'messages',
+      orderBy: 'created_at DESC',
+      limit: 500,
+    );
+    final all = rows.map(ChatMessage.fromDbMap);
+    final urlRx = RegExp(r'https?://', caseSensitive: false);
+    final out = <ChatMessage>[];
+    for (final m in all) {
+      if (category == 'media') {
+        if (m.msgType != MsgTypes.image &&
+            m.msgType != MsgTypes.album &&
+            m.msgType != MsgTypes.file &&
+            m.msgType != MsgTypes.voice) {
+          continue;
+        }
+      } else if (category == 'links') {
+        if (!urlRx.hasMatch(m.text)) continue;
+      }
+      if (q.isEmpty ||
+          m.text.toLowerCase().contains(q) ||
+          m.fileName.toLowerCase().contains(q) ||
+          m.fromName.toLowerCase().contains(q)) {
+        out.add(m);
+        if (out.length >= limit) break;
+      }
+    }
+    return out;
   }
 
   Future<void> togglePinConversation(

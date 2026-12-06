@@ -4,14 +4,18 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:wukong_easy_sdk/wukong_easy_sdk.dart';
 
 import '../../brand/brand_config.dart';
+import '../../features/chat/image_compressor.dart';
+import '../../features/chat/tg_send_files_dialog.dart';
 import '../../features/updater/update_service.dart';
 import '../models/models.dart';
 import '../network/api_client.dart';
+import '../network/endpoint_router.dart';
 import '../storage/account_database.dart';
 
 class AccountSession {
@@ -19,11 +23,14 @@ class AccountSession {
   final AccountDatabase db;
   WuKongEasySDK? sdk;
   bool connected;
+  Timer? reconnectTimer;
+  int reconnectAttempts;
   List<ChatConversation> conversations;
   List<ChatFolder> folders;
   List<QuickReplyTemplate> quickReplies;
   List<BroadcastTaskRecord> broadcastTasks;
   List<ScheduledMessageItem> scheduledMessages;
+  List<StickerPack> customStickerPacks;
   Map<String, List<ChatMessage>> messageCache;
 
   AccountSession({
@@ -31,22 +38,30 @@ class AccountSession {
     required this.db,
     this.sdk,
     this.connected = false,
+    this.reconnectTimer,
+    this.reconnectAttempts = 0,
     List<ChatConversation>? conversations,
     List<ChatFolder>? folders,
     List<QuickReplyTemplate>? quickReplies,
     List<BroadcastTaskRecord>? broadcastTasks,
     List<ScheduledMessageItem>? scheduledMessages,
+    List<StickerPack>? customStickerPacks,
     Map<String, List<ChatMessage>>? messageCache,
   })  : conversations = conversations ?? [],
         folders = folders ?? [],
         quickReplies = quickReplies ?? [],
         broadcastTasks = broadcastTasks ?? [],
         scheduledMessages = scheduledMessages ?? [],
+        customStickerPacks = customStickerPacks ?? [],
         messageCache = messageCache ?? {};
 
   int get totalUnread => conversations
       .where((c) => !c.isArchived)
-      .fold<int>(0, (sum, c) => sum + c.unreadCount);
+      .fold<int>(
+        0,
+        (sum, c) =>
+            sum + (c.unreadCount > 0 ? c.unreadCount : (c.markedUnread ? 1 : 0)),
+      );
 
   int get archivedUnread => conversations
       .where((c) => c.isArchived)
@@ -65,10 +80,26 @@ class AccountManager extends ChangeNotifier {
   static const _kMinimizeToTray = 'fdb_minimize_to_tray_v2';
   static const _kColorSchemePreset = 'fdb_color_scheme_v21';
   static const _kUpdateMirrorPrefix = 'fdb_update_mirror_v21';
+  // v2.2.0 preferences
+  static const _kAnimationsEnabled = 'fdb_animations_enabled_v22';
+  static const _kLoopAnimatedStickers = 'fdb_loop_stickers_v22';
+  static const _kSendWithCtrlEnter = 'fdb_send_ctrl_enter_v22';
+  static const _kDoubleClickAction = 'fdb_double_click_action_v22';
+  static const _kPreferredImageQuality = 'fdb_pref_img_quality_v22';
+  static const _kPreferredGroupAlbum = 'fdb_pref_group_album_v22';
+  static const _kFavoriteStickers = 'fdb_fav_stickers_v22';
+  static const _kRecentStickers = 'fdb_recent_stickers_v22';
+  static const _kCustomBeacons = 'fdb_custom_beacons_v22';
+  static const _kRoutePublicKey = 'fdb_route_pubkey_v22';
 
   final Map<String, AccountSession> _sessions = {};
   final _uuid = const Uuid();
   Timer? _demoSchedulerTimer;
+
+  late final EndpointRouter routeEngine = EndpointRouter(
+    beaconUrls: const [BrandConfig.publicRouteManifestUrl],
+    publicKeyB64: BrandConfig.routePublicKeyB64,
+  )..addListener(_emitChanges);
 
   String? _activeAccountId;
   String? _selectedChannelKey;
@@ -84,6 +115,21 @@ class AccountManager extends ChangeNotifier {
   String _lastWsUrl = BrandConfig.defaultWsUrl;
   String _updateMirrorPrefix = '';
   bool _initialized = false;
+
+  // v2.2.0 UX & performance preferences
+  bool _animationsEnabled = true;
+  bool _loopAnimatedStickers = true;
+  bool _sendWithCtrlEnter = false;
+  DoubleClickBubbleAction _doubleClickAction = DoubleClickBubbleAction.reply;
+  SendImageQuality _preferredImageQuality = SendImageQuality.standard1280;
+  bool _preferredGroupAlbum = true;
+  List<String> _favoriteStickerIds = [];
+  List<String> _recentStickerIds = [];
+  List<String> _customBeaconUrls = [];
+  String _routePublicKeyB64 = BrandConfig.routePublicKeyB64;
+
+  // Track newly-inserted message IDs for 1:1 entrance animations
+  final Set<String> _recentlyAddedMsgIds = {};
 
   // In-app auto-updater state
   AppReleaseInfo? _availableUpdate;
@@ -139,6 +185,23 @@ class AccountManager extends ChangeNotifier {
   bool get isDownloadingUpdate => _isDownloadingUpdate;
   String? get updateStatusMessage => _updateStatusMessage;
 
+  // v2.2.0 getters
+  bool get animationsEnabled => _animationsEnabled;
+  bool get loopAnimatedStickers => _loopAnimatedStickers;
+  bool get sendWithCtrlEnter => _sendWithCtrlEnter;
+  DoubleClickBubbleAction get doubleClickAction => _doubleClickAction;
+  SendImageQuality get preferredImageQuality => _preferredImageQuality;
+  bool get preferredGroupAlbum => _preferredGroupAlbum;
+  List<String> get favoriteStickerIds => List.unmodifiable(_favoriteStickerIds);
+  List<String> get recentStickerIds => List.unmodifiable(_recentStickerIds);
+  List<String> get customBeaconUrls => List.unmodifiable(_customBeaconUrls);
+  String get routePublicKeyB64 => _routePublicKeyB64;
+  List<StickerPack> get customStickerPacks =>
+      activeSession?.customStickerPacks ?? const [];
+
+  bool consumeRecentEntrance(String messageId) =>
+      _recentlyAddedMsgIds.remove(messageId);
+
   int get grandTotalUnread =>
       _sessions.values.fold<int>(0, (sum, s) => sum + s.totalUnread);
 
@@ -151,7 +214,12 @@ class AccountManager extends ChangeNotifier {
     final keys = found.first.channelKeys;
     return s.conversations
         .where((c) => !c.isArchived && keys.contains(c.channelKey))
-        .fold<int>(0, (sum, c) => sum + c.unreadCount);
+        .fold<int>(
+          0,
+          (sum, c) =>
+              sum +
+              (c.unreadCount > 0 ? c.unreadCount : (c.markedUnread ? 1 : 0)),
+        );
   }
 
   bool get _isDesktop =>
@@ -161,7 +229,11 @@ class AccountManager extends ChangeNotifier {
   void dispose() {
     _demoSchedulerTimer?.cancel();
     _demoSchedulerTimer = null;
+    routeEngine.removeListener(_emitChanges);
+    routeEngine.dispose();
     for (final s in _sessions.values) {
+      s.reconnectTimer?.cancel();
+      s.reconnectTimer = null;
       _disconnectSdk(s);
     }
     super.dispose();
@@ -253,6 +325,37 @@ class AccountManager extends ChangeNotifier {
     _lastApiUrl = prefs.getString(_kLastServerApi) ?? BrandConfig.defaultApiUrl;
     _lastWsUrl = prefs.getString(_kLastServerWs) ?? BrandConfig.defaultWsUrl;
     _updateMirrorPrefix = prefs.getString(_kUpdateMirrorPrefix) ?? '';
+    _animationsEnabled = prefs.getBool(_kAnimationsEnabled) ?? true;
+    _loopAnimatedStickers = prefs.getBool(_kLoopAnimatedStickers) ?? true;
+    _sendWithCtrlEnter = prefs.getBool(_kSendWithCtrlEnter) ?? false;
+    _doubleClickAction = DoubleClickBubbleAction.fromKey(
+        prefs.getString(_kDoubleClickAction));
+    _preferredImageQuality = SendImageQuality.fromKey(
+        prefs.getString(_kPreferredImageQuality));
+    _preferredGroupAlbum = prefs.getBool(_kPreferredGroupAlbum) ?? true;
+    _favoriteStickerIds = prefs.getStringList(_kFavoriteStickers) ?? [];
+    _recentStickerIds = prefs.getStringList(_kRecentStickers) ?? [];
+    _customBeaconUrls = prefs.getStringList(_kCustomBeacons) ?? [];
+    _routePublicKeyB64 =
+        prefs.getString(_kRoutePublicKey) ?? BrandConfig.routePublicKeyB64;
+
+    routeEngine.configure(
+      endpoints: [
+        RouteEndpoint(
+          id: 'primary',
+          name: '默认主线路',
+          apiUrl: _lastApiUrl,
+          wsUrl: _lastWsUrl,
+          priority: 10,
+        ),
+      ],
+      beaconUrls: [
+        BrandConfig.publicRouteManifestUrl,
+        ..._customBeaconUrls,
+      ],
+      publicKeyB64: _routePublicKeyB64,
+      mirrorPrefix: _updateMirrorPrefix,
+    );
 
     final rawAccounts = prefs.getString(_kSavedAccounts);
     final savedActive = prefs.getString(_kActiveAccount);
@@ -272,6 +375,12 @@ class AccountManager extends ChangeNotifier {
           ? savedActive
           : _sessions.keys.first;
       final active = activeSession!;
+      if (active.profile.backupEndpoints.isNotEmpty) {
+        routeEngine.configure(
+          endpoints: active.profile.backupEndpoints,
+          clusterId: active.profile.clusterId,
+        );
+      }
       if (!active.connected && !active.profile.isDemo) {
         unawaited(_connectSdk(active));
       }
@@ -307,8 +416,107 @@ class AccountManager extends ChangeNotifier {
 
   Future<void> setUpdateMirrorPrefix(String prefix) async {
     _updateMirrorPrefix = prefix.trim();
+    routeEngine.configure(mirrorPrefix: _updateMirrorPrefix);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kUpdateMirrorPrefix, _updateMirrorPrefix);
+    _emitChanges();
+  }
+
+  Future<void> setAnimationsEnabled(bool enabled) async {
+    _animationsEnabled = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kAnimationsEnabled, enabled);
+    _emitChanges();
+  }
+
+  Future<void> setLoopAnimatedStickers(bool loop) async {
+    _loopAnimatedStickers = loop;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kLoopAnimatedStickers, loop);
+    _emitChanges();
+  }
+
+  Future<void> setSendWithCtrlEnter(bool useCtrlEnter) async {
+    _sendWithCtrlEnter = useCtrlEnter;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kSendWithCtrlEnter, useCtrlEnter);
+    _emitChanges();
+  }
+
+  Future<void> setDoubleClickAction(DoubleClickBubbleAction action) async {
+    _doubleClickAction = action;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kDoubleClickAction, action.key);
+    _emitChanges();
+  }
+
+  Future<void> setPreferredImageSendOptions({
+    required SendImageQuality quality,
+    required bool groupAlbum,
+  }) async {
+    _preferredImageQuality = quality;
+    _preferredGroupAlbum = groupAlbum;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kPreferredImageQuality, quality.key);
+    await prefs.setBool(_kPreferredGroupAlbum, groupAlbum);
+    _emitChanges();
+  }
+
+  Future<void> saveRouteConfig({
+    required String publicKeyB64,
+    required List<String> customBeacons,
+  }) async {
+    _routePublicKeyB64 = publicKeyB64.trim();
+    _customBeaconUrls =
+        customBeacons.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    routeEngine.configure(
+      publicKeyB64: _routePublicKeyB64,
+      beaconUrls: [
+        BrandConfig.publicRouteManifestUrl,
+        ..._customBeaconUrls,
+      ],
+    );
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kRoutePublicKey, _routePublicKeyB64);
+    await prefs.setStringList(_kCustomBeacons, _customBeaconUrls);
+    _emitChanges();
+  }
+
+  Future<RouteEndpoint?> probeRoutesNow() async {
+    final best = await routeEngine.probeAndSelectBest(ignoreCooldown: true);
+    if (best != null) {
+      await _applyActiveRouteToSession(best);
+    }
+    return best;
+  }
+
+  Future<bool> refreshSignedRoutesNow() async {
+    final ok = await routeEngine.refreshFromBeacons();
+    if (ok && routeEngine.activeEndpoint != null) {
+      await _applyActiveRouteToSession(routeEngine.activeEndpoint!);
+    }
+    return ok;
+  }
+
+  Future<void> selectRouteEndpoint(String endpointId) async {
+    routeEngine.selectEndpointById(endpointId);
+    final ep = routeEngine.activeEndpoint;
+    if (ep != null) {
+      await _applyActiveRouteToSession(ep);
+    }
+  }
+
+  Future<void> _applyActiveRouteToSession(RouteEndpoint ep) async {
+    final s = activeSession;
+    if (s == null || s.profile.isDemo) return;
+    if (s.profile.apiUrl == ep.apiUrl && s.profile.wsUrl == ep.wsUrl) return;
+    s.profile = s.profile.copyWith(
+      apiUrl: ep.apiUrl,
+      wsUrl: ep.wsUrl,
+      backupEndpoints: routeEngine.endpoints,
+    );
+    await _persistAccounts();
+    unawaited(_connectSdk(s));
     _emitChanges();
   }
 
@@ -448,6 +656,7 @@ class AccountManager extends ChangeNotifier {
     final folders = await db.listFolders();
     final qrs = await db.listQuickReplies();
     final scheduled = await db.listScheduledMessages();
+    final customStickers = await db.listCustomStickerPacks();
     final session = AccountSession(
       profile: profile,
       db: db,
@@ -456,6 +665,7 @@ class AccountManager extends ChangeNotifier {
       folders: folders,
       quickReplies: qrs,
       scheduledMessages: scheduled,
+      customStickerPacks: customStickers,
     );
     _sessions[profile.accountId] = session;
     await _ensureSavedMessagesChannel(session);
@@ -509,22 +719,32 @@ class AccountManager extends ChangeNotifier {
       _emitChanges();
       return;
     }
+    session.reconnectTimer?.cancel();
+    session.reconnectTimer = null;
     try {
       session.sdk?.dispose();
       final sdk = WuKongEasySDK.createInstance();
       final flag = _isDesktop ? WuKongDeviceFlag.pc : WuKongDeviceFlag.app;
+      final activeWs =
+          routeEngine.activeEndpoint?.wsUrl.isNotEmpty == true
+              ? routeEngine.activeEndpoint!.wsUrl
+              : session.profile.wsUrl;
       await sdk.init(WuKongConfig(
-        serverUrl: session.profile.wsUrl,
+        serverUrl: activeWs,
         uid: session.profile.uid,
         token: session.profile.imToken,
         deviceFlag: flag,
       ));
       sdk.addEventListener<ConnectResult>(WuKongEvent.connect, (_) {
         session.connected = true;
+        session.reconnectAttempts = 0;
+        routeEngine.setHealthState(RouteHealthState.healthy, '实时通道已连接');
+        unawaited(flushOutbox(session));
         _emitChanges();
       });
       sdk.addEventListener<DisconnectInfo>(WuKongEvent.disconnect, (_) {
         session.connected = false;
+        _scheduleSdkReconnect(session);
         _emitChanges();
       });
       sdk.addEventListener<Message>(WuKongEvent.message, (Message msg) {
@@ -533,11 +753,43 @@ class AccountManager extends ChangeNotifier {
       session.sdk = sdk;
       await sdk.connect();
       session.connected = true;
+      session.reconnectAttempts = 0;
+      unawaited(flushOutbox(session));
       _emitChanges();
     } catch (_) {
       session.connected = false;
+      _scheduleSdkReconnect(session);
       _emitChanges();
     }
+  }
+
+  void _scheduleSdkReconnect(AccountSession session) {
+    if (session.profile.isDemo) return;
+    if (!_sessions.containsKey(session.profile.accountId)) return;
+    session.reconnectTimer?.cancel();
+    session.reconnectAttempts += 1;
+    final delaySec = (session.reconnectAttempts <= 2) ? 2 : 5;
+    routeEngine.setHealthState(
+      session.reconnectAttempts >= 2
+          ? RouteHealthState.switchingRoute
+          : RouteHealthState.reconnecting,
+      session.reconnectAttempts >= 2 ? '正在自动切换至备用线路...' : '网络波动，正在重连...',
+    );
+    session.reconnectTimer = Timer(Duration(seconds: delaySec), () async {
+      if (!_sessions.containsKey(session.profile.accountId)) return;
+      if (session.reconnectAttempts >= 2 && routeEngine.endpoints.isNotEmpty) {
+        final switched = await routeEngine.reportFailureAndSwitch();
+        if (switched != null) {
+          session.profile = session.profile.copyWith(
+            apiUrl: switched.apiUrl,
+            wsUrl: switched.wsUrl,
+            backupEndpoints: routeEngine.endpoints,
+          );
+          unawaited(_persistAccounts());
+        }
+      }
+      await _connectSdk(session);
+    });
   }
 
   void _disconnectSdk(AccountSession session) {
@@ -761,6 +1013,23 @@ class AccountManager extends ChangeNotifier {
     await _finishServerAuth(apiUrl, wsUrl, data);
   }
 
+  /// Computes a domain-decoupled stable accountId bound to `cluster_id + uid`
+  /// so switching domains/edge IPs during an attack preserves all local SQLite
+  /// history seamlessly without creating duplicate databases!
+  static String stableAccountId({
+    required String uid,
+    required String clusterId,
+    required String fallbackApiUrl,
+  }) {
+    final cleanCluster = clusterId.trim();
+    if (cleanCluster.isNotEmpty) {
+      final safeCluster =
+          cleanCluster.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
+      return 'srv_${uid}_c_$safeCluster';
+    }
+    return 'srv_${uid}_${fallbackApiUrl.hashCode.abs()}';
+  }
+
   Future<void> _finishServerAuth(
       String apiUrl, String wsUrl, Map<String, dynamic> data) async {
     final user = data['user'] as Map<String, dynamic>;
@@ -768,7 +1037,35 @@ class AccountManager extends ChangeNotifier {
     final resolvedWs =
         wsUrl.isNotEmpty ? wsUrl : ((data['ws_url'] as String?) ?? _lastWsUrl);
     final uid = user['uid'] as String;
-    final accountId = 'srv_${uid}_${apiUrl.hashCode.abs()}';
+    final clusterId = (data['cluster_id'] as String?) ?? routeEngine.clusterId;
+
+    // Reuse existing legacy session for same uid if present so upgrades keep old DB
+    String accountId = stableAccountId(
+      uid: uid,
+      clusterId: clusterId,
+      fallbackApiUrl: apiUrl,
+    );
+    for (final existing in _sessions.values) {
+      if (!existing.profile.isDemo &&
+          existing.profile.uid == uid &&
+          (existing.profile.clusterId == clusterId ||
+              existing.profile.clusterId.isEmpty)) {
+        accountId = existing.profile.accountId;
+        break;
+      }
+    }
+
+    final initialEps = routeEngine.endpoints.isNotEmpty
+        ? routeEngine.endpoints
+        : [
+            RouteEndpoint(
+              id: 'primary',
+              name: '当前主线路',
+              apiUrl: apiUrl,
+              wsUrl: resolvedWs,
+              priority: 10,
+            ),
+          ];
 
     final profile = AccountProfile(
       accountId: accountId,
@@ -786,6 +1083,8 @@ class AccountManager extends ChangeNotifier {
       broadcastPolicy: (settings['broadcast_policy'] as String?) ?? 'all_users',
       registrationMode:
           (settings['registration_mode'] as String?) ?? 'invite_only',
+      clusterId: clusterId,
+      backupEndpoints: initialEps,
     );
 
     final session = await _mountSession(profile, connectNow: true);
@@ -1365,14 +1664,24 @@ class AccountManager extends ChangeNotifier {
     int fileSize = 0,
     int durationMs = 0,
     ChatMessage? replyTo,
+    String quotedSnippet = '',
     String forwardedFrom = '',
     List<MergedForwardRecord> mergedRecords = const [],
     PollModel? pollData,
+    bool hasSpoiler = false,
+    bool isSilent = false,
+    Map<String, dynamic>? stickerMeta,
+    List<AlbumMediaItem> albumItems = const [],
   }) async {
     final s = activeSession;
     if (s == null) return;
     final msgId = _uuid.v4();
     final now = DateTime.now();
+    _recentlyAddedMsgIds.add(msgId);
+
+    final effectiveReplyPreview = quotedSnippet.isNotEmpty
+        ? '「$quotedSnippet」'
+        : (replyTo?.previewText ?? '');
 
     final msg = ChatMessage(
       messageId: msgId,
@@ -1388,10 +1697,16 @@ class AccountManager extends ChangeNotifier {
       fileSize: fileSize,
       durationMs: durationMs,
       replyToId: replyTo?.messageId ?? '',
-      replyPreview: replyTo?.previewText ?? '',
+      replyPreview: effectiveReplyPreview,
       forwardedFrom: forwardedFrom,
       mergedRecords: mergedRecords,
       pollData: pollData,
+      hasSpoiler: hasSpoiler,
+      isSilent: isSilent,
+      quotedSnippet: quotedSnippet,
+      stickerMeta: stickerMeta,
+      albumItems: albumItems,
+      isPendingSend: !s.profile.isDemo && !s.connected,
       createdAt: now,
     );
 
@@ -1400,33 +1715,105 @@ class AccountManager extends ChangeNotifier {
       lastMessage: msg.previewText,
       lastMessageAt: now,
       unreadCount: 0,
+      markedUnread: false,
       draftText: '',
     ));
     await _refreshSessionView(s, conv.channelId, conv.channelType);
 
     if (!s.profile.isDemo) {
-      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
-      await api.sendMessage(
-        messageId: msgId,
-        channelId: conv.channelId,
-        channelType: conv.channelType,
-        payload: {
-          'type': msgType,
-          'text': text,
-          'from_name': s.profile.nickname,
-          if (mediaUrl.isNotEmpty) 'url': mediaUrl,
-          if (fileName.isNotEmpty) 'file_name': fileName,
-          if (fileSize > 0) 'file_size': fileSize,
-          if (durationMs > 0) 'duration_ms': durationMs,
-          if (replyTo != null) 'reply_to_id': replyTo.messageId,
-          if (replyTo != null) 'reply_preview': replyTo.previewText,
-          if (forwardedFrom.isNotEmpty) 'forwarded_from': forwardedFrom,
-          if (mergedRecords.isNotEmpty)
-            'merged_records': mergedRecords.map((r) => r.toJson()).toList(),
-          if (pollData != null) 'poll': pollData.toJson(),
-        },
+      final payload = <String, dynamic>{
+        'type': msgType,
+        'text': text,
+        'from_name': s.profile.nickname,
+        if (mediaUrl.isNotEmpty) 'url': mediaUrl,
+        if (fileName.isNotEmpty) 'file_name': fileName,
+        if (fileSize > 0) 'file_size': fileSize,
+        if (durationMs > 0) 'duration_ms': durationMs,
+        if (replyTo != null) 'reply_to_id': replyTo.messageId,
+        if (effectiveReplyPreview.isNotEmpty)
+          'reply_preview': effectiveReplyPreview,
+        if (quotedSnippet.isNotEmpty) 'quoted_snippet': quotedSnippet,
+        if (forwardedFrom.isNotEmpty) 'forwarded_from': forwardedFrom,
+        if (mergedRecords.isNotEmpty)
+          'merged_records': mergedRecords.map((r) => r.toJson()).toList(),
+        if (pollData != null) 'poll': pollData.toJson(),
+        if (hasSpoiler) 'has_spoiler': true,
+        if (isSilent) 'is_silent': true,
+        if (stickerMeta != null && stickerMeta.isNotEmpty)
+          'sticker_meta': stickerMeta,
+        if (albumItems.isNotEmpty)
+          'album_items': albumItems.map((e) => e.toJson()).toList(),
+      };
+      final api = ApiClient(
+        s.profile.apiUrl,
+        jwtToken: s.profile.jwtToken,
+        router: routeEngine,
       );
+      try {
+        await api.sendMessage(
+          messageId: msgId,
+          channelId: conv.channelId,
+          channelType: conv.channelType,
+          payload: payload,
+        );
+        if (msg.isPendingSend) {
+          await s.db.markOutboxDelivered(msgId);
+          await _refreshSessionView(s, conv.channelId, conv.channelType);
+        }
+      } catch (_) {
+        // Offline / mid-failover: persist to SQLite Outbox for idempotent auto-retry!
+        await s.db.insertMessage(msg.copyWith(isPendingSend: true));
+        await s.db.enqueueOutbox(OutboxMessage(
+          messageId: msgId,
+          channelId: conv.channelId,
+          channelType: conv.channelType,
+          payloadJson: jsonEncode(payload),
+          createdAt: now,
+        ));
+        await _refreshSessionView(s, conv.channelId, conv.channelType);
+      }
     }
+  }
+
+  /// Flushes pending offline Outbox messages idempotently when connection
+  /// recovers or after EndpointRouter fails over to a healthy edge.
+  Future<int> flushOutbox(AccountSession session, {ApiClient? apiOverride}) async {
+    if (session.profile.isDemo && apiOverride == null) return 0;
+    final pending = await session.db.listPendingOutbox();
+    if (pending.isEmpty) return 0;
+    final api = apiOverride ??
+        ApiClient(
+          session.profile.apiUrl,
+          jwtToken: session.profile.jwtToken,
+          router: routeEngine,
+        );
+    var delivered = 0;
+    for (final item in pending) {
+      try {
+        final payload =
+            jsonDecode(item.payloadJson) as Map<String, dynamic>;
+        await api.sendMessage(
+          messageId: item.messageId,
+          channelId: item.channelId,
+          channelType: item.channelType,
+          payload: payload,
+        );
+        await session.db.markOutboxDelivered(item.messageId);
+        delivered++;
+      } catch (_) {
+        await session.db.incrementOutboxRetry(item.messageId);
+      }
+    }
+    if (delivered > 0) {
+      for (final c in session.conversations) {
+        if (session.messageCache.containsKey(c.channelKey)) {
+          session.messageCache[c.channelKey] =
+              await session.db.listMessages(c.channelId, c.channelType);
+        }
+      }
+      _emitChanges();
+    }
+    return delivered;
   }
 
   Future<void> sendMediaFile({
@@ -2234,5 +2621,271 @@ class AccountManager extends ChangeNotifier {
       await _persistAccounts();
     }
     _emitChanges();
+  }
+
+  /// Sends an authentic `.tgs` / Lottie / WebP / PNG sticker (`MsgTypes.sticker = 7`)
+  /// and records it in recent stickers.
+  Future<void> sendSticker({
+    required ChatConversation conv,
+    required StickerItem sticker,
+    bool isSilent = false,
+  }) async {
+    _recentStickerIds = [
+      sticker.id,
+      ..._recentStickerIds.where((id) => id != sticker.id),
+    ].take(20).toList();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_kRecentStickers, _recentStickerIds);
+
+    await sendMessage(
+      conv: conv,
+      text: '[贴纸] ${sticker.emoji}',
+      msgType: MsgTypes.sticker,
+      mediaUrl: sticker.mediaUrl,
+      localPath: sticker.localPath,
+      fileName: sticker.fileName,
+      isSilent: isSilent,
+      stickerMeta: sticker.toJson(),
+    );
+  }
+
+  Future<void> toggleFavoriteSticker(StickerItem sticker) async {
+    if (_favoriteStickerIds.contains(sticker.id)) {
+      _favoriteStickerIds =
+          _favoriteStickerIds.where((id) => id != sticker.id).toList();
+    } else {
+      _favoriteStickerIds = [sticker.id, ..._favoriteStickerIds];
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_kFavoriteStickers, _favoriteStickerIds);
+    _emitChanges();
+  }
+
+  Future<StickerItem?> importCustomSticker(
+    File file, {
+    String emoji = '🎨',
+  }) async {
+    final s = activeSession;
+    if (s == null || !file.existsSync()) return null;
+
+    final ext = p.extension(file.path).toLowerCase();
+    final fmt = ext == '.tgs'
+        ? 'tgs'
+        : (ext == '.json'
+            ? 'lottie_json'
+            : (ext == '.webp' ? 'webp' : 'png'));
+    var mediaUrl = '';
+    if (!s.profile.isDemo) {
+      try {
+        final api = ApiClient(
+          s.profile.apiUrl,
+          jwtToken: s.profile.jwtToken,
+          router: routeEngine,
+        );
+        final res = await api.uploadMedia(file, kind: 'sticker');
+        mediaUrl =
+            ((res['file'] as Map<String, dynamic>?)?['url'] as String?) ?? '';
+      } catch (_) {}
+    }
+
+    const packId = 'custom_local_pack';
+    final item = StickerItem(
+      id: 'cst_${_uuid.v4().substring(0, 8)}',
+      packId: packId,
+      emoji: emoji,
+      format: fmt,
+      localPath: file.path,
+      mediaUrl: mediaUrl,
+      fileName: p.basename(file.path),
+      label: p.basenameWithoutExtension(file.path),
+    );
+
+    final existingIdx =
+        s.customStickerPacks.indexWhere((pk) => pk.packId == packId);
+    final updatedPack = existingIdx >= 0
+        ? StickerPack(
+            packId: packId,
+            title: s.customStickerPacks[existingIdx].title,
+            iconEmoji: '🎨',
+            isBuiltIn: false,
+            isPublic: true,
+            items: [...s.customStickerPacks[existingIdx].items, item],
+          )
+        : StickerPack(
+            packId: packId,
+            title: '我的自定义贴纸',
+            iconEmoji: '🎨',
+            isBuiltIn: false,
+            isPublic: true,
+            items: [item],
+          );
+
+    await s.db.upsertCustomStickerPack(updatedPack);
+    s.customStickerPacks = await s.db.listCustomStickerPacks();
+    if (!s.profile.isDemo) {
+      try {
+        final api = ApiClient(
+          s.profile.apiUrl,
+          jwtToken: s.profile.jwtToken,
+          router: routeEngine,
+        );
+        await api.upsertStickerPack(updatedPack);
+      } catch (_) {}
+    }
+    _emitChanges();
+    return item;
+  }
+
+  /// Sends 1..N dropped / multi-picked / pasted files via 1:1 `TgSendFilesDialog`:
+  /// - Remembers user's last quality (Standard 1280 / HD 2560 / Original 0-loss File)
+  /// - Compresses in background Isolate or sends 0-loss original file
+  /// - Groups multiple compressed photos into a single golden-ratio Album (`MsgTypes.album = 8`)
+  Future<void> sendMediaBatch({
+    required ChatConversation conv,
+    required SendFilesResult result,
+  }) async {
+    final s = activeSession;
+    if (s == null || result.entries.isEmpty) return;
+
+    await setPreferredImageSendOptions(
+      quality: result.quality,
+      groupAlbum: result.groupAsAlbum,
+    );
+
+    final isOriginalFileMode = result.quality == SendImageQuality.originalFile;
+    final photoEntries = result.entries.where((e) => e.isImage).toList();
+    final otherEntries = result.entries.where((e) => !e.isImage).toList();
+
+    // 1. Grouped Photo Album (`MsgTypes.album = 8`) when 2+ compressed photos grouped
+    if (!isOriginalFileMode &&
+        result.groupAsAlbum &&
+        photoEntries.length >= 2) {
+      final albumItems = <AlbumMediaItem>[];
+      for (final entry in photoEntries) {
+        final prepared = await ImageCompressor.prepareFile(
+          entry.file,
+          quality: result.quality,
+        );
+        var url = '';
+        if (!s.profile.isDemo) {
+          final api = ApiClient(
+            s.profile.apiUrl,
+            jwtToken: s.profile.jwtToken,
+            router: routeEngine,
+          );
+          final res = await api.uploadMedia(prepared.file, kind: 'image');
+          url = ((res['file'] as Map<String, dynamic>?)?['url'] as String?) ??
+              '';
+        }
+        albumItems.add(AlbumMediaItem(
+          mediaUrl: url,
+          localPath: prepared.file.path,
+          fileName: prepared.fileName,
+          fileSize: prepared.finalBytes,
+          width: prepared.width,
+          height: prepared.height,
+          hasSpoiler: entry.hasSpoiler || result.spoilerAll,
+          isOriginal: prepared.isOriginal,
+        ));
+      }
+
+      await sendMessage(
+        conv: conv,
+        text: result.caption,
+        msgType: MsgTypes.album,
+        hasSpoiler: result.spoilerAll ||
+            photoEntries.every((e) => e.hasSpoiler),
+        isSilent: result.isSilent,
+        albumItems: albumItems,
+      );
+
+      // Send any non-image files in the same drop as individual files
+      for (final doc in otherEntries) {
+        await sendMediaFile(
+          conv: conv,
+          file: doc.file,
+          msgType: MsgTypes.file,
+        );
+      }
+      return;
+    }
+
+    // 2. Individual files (Original 0-loss File OR ungrouped photos)
+    for (var i = 0; i < result.entries.length; i++) {
+      final entry = result.entries[i];
+      final prepared = await ImageCompressor.prepareFile(
+        entry.file,
+        quality: entry.isImage
+            ? result.quality
+            : SendImageQuality.originalFile,
+      );
+      final targetType =
+          (!isOriginalFileMode && entry.isImage) ? MsgTypes.image : MsgTypes.file;
+      var mediaUrl = '';
+      if (!s.profile.isDemo) {
+        final api = ApiClient(
+          s.profile.apiUrl,
+          jwtToken: s.profile.jwtToken,
+          router: routeEngine,
+        );
+        final res = await api.uploadMedia(
+          prepared.file,
+          kind: targetType == MsgTypes.image ? 'image' : 'file',
+        );
+        mediaUrl =
+            ((res['file'] as Map<String, dynamic>?)?['url'] as String?) ?? '';
+      }
+      await sendMessage(
+        conv: conv,
+        text: i == result.entries.length - 1 ? result.caption : '',
+        msgType: targetType,
+        mediaUrl: mediaUrl,
+        localPath: prepared.file.path,
+        fileName: prepared.fileName,
+        fileSize: prepared.finalBytes,
+        hasSpoiler:
+            targetType == MsgTypes.image && (entry.hasSpoiler || result.spoilerAll),
+        isSilent: result.isSilent,
+      );
+    }
+  }
+
+  Future<void> toggleMarkConversationUnread(ChatConversation conv) async {
+    final s = activeSession;
+    if (s == null) return;
+    final nextUnread = !(conv.markedUnread || conv.unreadCount > 0);
+    if (nextUnread) {
+      await s.db.setMarkedUnread(conv.channelId, conv.channelType, true);
+    } else {
+      await s.db.markConversationRead(conv.channelId, conv.channelType);
+    }
+    s.conversations = await s.db.listConversations();
+    if (!s.profile.isDemo) {
+      final api = ApiClient(
+        s.profile.apiUrl,
+        jwtToken: s.profile.jwtToken,
+        router: routeEngine,
+      );
+      unawaited(api
+          .upsertChannelPref(
+            channelId: conv.channelId,
+            channelType: conv.channelType,
+            isMuted: conv.isMuted,
+            isArchived: conv.isArchived,
+            isPinned: conv.isPinned,
+            markedUnread: nextUnread,
+          )
+          .catchError((_) {}));
+    }
+    _emitChanges();
+  }
+
+  Future<List<ChatMessage>> searchGlobalMessages(
+    String query, {
+    String category = 'messages',
+  }) async {
+    final s = activeSession;
+    if (s == null) return const [];
+    return s.db.searchMessagesGlobal(query, category: category);
   }
 }
