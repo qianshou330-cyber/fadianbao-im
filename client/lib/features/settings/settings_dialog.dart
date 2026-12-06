@@ -1,8 +1,15 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../brand/brand_config.dart';
 import '../../core/accounts/account_manager.dart';
+import '../../core/models/models.dart';
 import '../../core/storage/app_lock_service.dart';
+import '../../theme/fdb_icons.dart';
+import '../chat/chat_wallpaper.dart';
 import '../updater/update_service.dart';
 
 class SettingsDialog extends StatefulWidget {
@@ -23,6 +30,23 @@ class _SettingsDialogState extends State<SettingsDialog> {
   bool _checkingUpdate = false;
   double? _downloadProgress;
   String? _updateMessage;
+
+  Future<void> _pickCustomWallpaper() async {
+    try {
+      final picked = await FilePicker.pickFile(type: FileType.image);
+      if (picked != null && picked.path != null) {
+        await widget.manager.setWallpaper(
+          WallpaperPreset.customImage,
+          customPath: picked.path!,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('选择自定义壁纸失败：$e')));
+      }
+    }
+  }
 
   Future<void> _configurePin() async {
     final ctrl = TextEditingController();
@@ -60,8 +84,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   Future<void> _checkUpdates() async {
-    final apiUrl =
-        widget.manager.activeSession?.profile.apiUrl ?? BrandConfig.defaultApiUrl;
+    final apiUrl = widget.manager.activeSession?.profile.apiUrl ??
+        BrandConfig.defaultApiUrl;
     setState(() {
       _checkingUpdate = true;
       _updateMessage = null;
@@ -125,13 +149,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final isWindows = !kIsWeb && Platform.isWindows;
     return AnimatedBuilder(
       animation: Listenable.merge([widget.manager, widget.lockService]),
       builder: (context, _) {
         final session = widget.manager.activeSession;
         return Dialog(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 540, maxHeight: 620),
+            constraints: const BoxConstraints(maxWidth: 580, maxHeight: 680),
             child: Padding(
               padding: const EdgeInsets.all(20),
               child: Column(
@@ -150,7 +175,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               fontSize: 18, fontWeight: FontWeight.w700)),
                       const Spacer(),
                       IconButton(
-                          icon: const Icon(Icons.close),
+                          icon: const FdbIcon(FdbIconName.infoClose, size: 18),
                           onPressed: () => Navigator.pop(context)),
                     ],
                   ),
@@ -158,8 +183,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   Expanded(
                     child: ListView(
                       children: [
-                        const Text('外观主题',
-                            style: TextStyle(fontWeight: FontWeight.w700)),
+                        const Row(
+                          children: [
+                            FdbIcon(FdbIconName.settingsPalette,
+                                size: 18, color: BrandConfig.primaryColor),
+                            SizedBox(width: 6),
+                            Text('外观主题与聊天背景壁纸',
+                                style: TextStyle(fontWeight: FontWeight.w700)),
+                          ],
+                        ),
                         const SizedBox(height: 8),
                         SegmentedButton<ThemeMode>(
                           segments: const [
@@ -169,7 +201,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 label: Text('清爽浅绿')),
                             ButtonSegment(
                                 value: ThemeMode.dark,
-                                icon: Icon(Icons.dark_mode_outlined),
+                                icon: FdbIcon(FdbIconName.nightMode, size: 16),
                                 label: Text('午夜深绿')),
                             ButtonSegment(
                                 value: ThemeMode.system,
@@ -180,9 +212,105 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           onSelectionChanged: (s) =>
                               widget.manager.setThemeMode(s.first),
                         ),
-                        const SizedBox(height: 18),
-                        const Text('多账号与连接策略',
-                            style: TextStyle(fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 12),
+                        // 4 built-in procedural wallpapers + custom local image
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ...[
+                              WallpaperPreset.emeraldPattern,
+                              WallpaperPreset.midnightAurora,
+                              WallpaperPreset.minimalDots,
+                              WallpaperPreset.pureSolid,
+                            ].map((preset) {
+                              final selected =
+                                  widget.manager.wallpaperPreset == preset;
+                              return InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () => widget.manager.setWallpaper(preset),
+                                child: Container(
+                                  width: 122,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: selected
+                                          ? BrandConfig.primaryColor
+                                          : Theme.of(context).dividerColor,
+                                      width: selected ? 2.2 : 1,
+                                    ),
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius: const BorderRadius.vertical(
+                                            top: Radius.circular(10)),
+                                        child: SizedBox(
+                                          height: 54,
+                                          width: double.infinity,
+                                          child: ChatWallpaper(
+                                            preset: preset,
+                                            child: Center(
+                                              child: selected
+                                                  ? const Icon(
+                                                      Icons.check_circle,
+                                                      color: BrandConfig
+                                                          .primaryColor,
+                                                      size: 20)
+                                                  : const SizedBox.shrink(),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            vertical: 5, horizontal: 6),
+                                        child: Text(
+                                          preset.label,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: selected
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            }),
+                            OutlinedButton.icon(
+                              onPressed: _pickCustomWallpaper,
+                              icon: const FdbIcon(FdbIconName.infoMediaPhoto,
+                                  size: 16),
+                              label: Text(widget.manager.wallpaperPreset ==
+                                      WallpaperPreset.customImage
+                                  ? '更换自定义图片壁纸 ✓'
+                                  : '自定义本地壁纸'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        const Divider(),
+                        const Row(
+                          children: [
+                            FdbIcon(FdbIconName.settingsNotifications,
+                                size: 18, color: BrandConfig.primaryColor),
+                            SizedBox(width: 6),
+                            Text('桌面窗口与多账号保活',
+                                style: TextStyle(fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('关闭窗口时最小化到「发电报」系统托盘'),
+                          subtitle: Text(isWindows
+                              ? '开启后点击右上角 × 将隐藏至任务栏右下角托盘继续接收消息；可在托盘右键彻底退出'
+                              : '此选项在 Windows 桌面端生效'),
+                          value: widget.manager.minimizeToTrayOnClose,
+                          onChanged: widget.manager.setMinimizeToTrayOnClose,
+                        ),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           title: const Text('移动端多账号同时保活'),
@@ -192,11 +320,19 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           onChanged: widget.manager.setMobileAllAlive,
                         ),
                         const Divider(),
-                        const Text('本地隐私与锁屏',
-                            style: TextStyle(fontWeight: FontWeight.w700)),
+                        const Row(
+                          children: [
+                            FdbIcon(FdbIconName.lock,
+                                size: 18, color: BrandConfig.primaryColor),
+                            SizedBox(width: 6),
+                            Text('本地隐私与锁屏',
+                                style: TextStyle(fontWeight: FontWeight.w700)),
+                          ],
+                        ),
                         ListTile(
                           contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.lock_outline),
+                          leading: const FdbIcon(FdbIconName.dialogsLockOn,
+                              size: 20),
                           title: Text(widget.lockService.isEnabled
                               ? '本地 PIN 锁屏已启用（闲置 ${widget.lockService.autoLockMinutes} 分钟自动锁）'
                               : '本地 PIN 锁屏未开启'),
@@ -216,7 +352,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                             style: TextStyle(fontWeight: FontWeight.w700)),
                         ListTile(
                           contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.system_update_outlined),
+                          leading:
+                              const FdbIcon(FdbIconName.download, size: 20),
                           title: const Text(
                               '${BrandConfig.appName} v${BrandConfig.versionName} (${BrandConfig.packageId})'),
                           subtitle: Text(_updateMessage ??

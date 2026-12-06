@@ -2,7 +2,7 @@
 ; 由 GitHub Actions windows-latest 自动调用 iscc 编译
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "2.0.0"
 #endif
 
 #define AppName "发电报"

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'brand/brand_config.dart';
 import 'core/accounts/account_manager.dart';
+import 'core/desktop/desktop_integration_service.dart';
 import 'core/storage/account_database.dart';
 import 'core/storage/app_lock_service.dart';
 import 'features/auth/login_screen.dart';
@@ -17,15 +18,46 @@ Future<void> main() async {
 
   final accountManager = AccountManager();
   final lockService = AppLockService();
+  final desktopService = DesktopIntegrationService();
+
   await Future.wait([
     accountManager.initialize(),
     lockService.load(),
   ]);
 
+  // Wire Windows-native window bounds, system tray, and toast notifications.
+  // Safely no-ops on Android / Linux / macOS or headless environments.
+  accountManager.onMinimizeToTrayChanged = (enabled) {
+    desktopService.minimizeToTrayOnClose = enabled;
+  };
+  accountManager.onUnreadChanged = desktopService.updateUnreadBadge;
+  accountManager.onDesktopNotify = (title, body) {
+    unawaited(desktopService.showIncomingNotification(
+      title: title,
+      body: body,
+    ));
+  };
   runApp(FaDianBaoApp(
     accountManager: accountManager,
     lockService: lockService,
   ));
+
+  // Initialize Windows-native window bounds, system tray, and toast notifications
+  // after first frame so the Win32 HWND is already created and visible.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(desktopService
+        .initialize(
+      minimizeToTray: accountManager.minimizeToTrayOnClose,
+      onLock: () {
+        if (lockService.isEnabled) {
+          lockService.lockNow();
+        }
+      },
+    )
+        .then((_) {
+      desktopService.updateUnreadBadge(accountManager.grandTotalUnread);
+    }));
+  });
 }
 
 class FaDianBaoApp extends StatefulWidget {

@@ -48,8 +48,10 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	go srv.StartScheduler(ctx)
+
 	go func() {
-		log.Printf("发电报 im-api listening on :%s (WuKongIM=%s)", cfg.Port, cfg.WuKongAPIURL)
+		log.Printf("发电报 im-api v2.0.0 listening on :%s (WuKongIM=%s)", cfg.Port, cfg.WuKongAPIURL)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 import '../../brand/brand_config.dart';
 import '../../core/accounts/account_manager.dart';
 import '../../core/models/models.dart';
+import '../../theme/fdb_icons.dart';
 
 class BroadcastWorkbenchScreen extends StatefulWidget {
   final AccountManager manager;
@@ -155,7 +156,7 @@ class _BroadcastWorkbenchScreenState extends State<BroadcastWorkbenchScreen> {
             actions: [
               TextButton.icon(
                 onPressed: _addQuickReplyDialog,
-                icon: const Icon(Icons.bookmark_add_outlined),
+                icon: const FdbIcon(FdbIconName.inputSave, size: 17),
                 label: const Text('存为话术模板'),
               ),
               const SizedBox(width: 8),
@@ -199,8 +200,9 @@ class _BroadcastWorkbenchScreenState extends State<BroadcastWorkbenchScreen> {
                                 setState(() => _selectedKeys.clear()),
                           ),
                           ...folders.map((f) => ActionChip(
-                                avatar: const Icon(Icons.folder_outlined,
-                                    size: 16),
+                                avatar: FdbIcon(
+                                    FdbIconName.folderFromKey(f.iconName),
+                                    size: 15),
                                 label: Text('按分组：${f.name}'),
                                 onPressed: () => _selectByFolder(f),
                               )),
@@ -214,9 +216,13 @@ class _BroadcastWorkbenchScreenState extends State<BroadcastWorkbenchScreen> {
                           final sel = _selectedKeys.contains(c.channelKey);
                           return FilterChip(
                             selected: sel,
-                            avatar: Icon(
-                              c.isGroup ? Icons.groups : Icons.person,
-                              size: 16,
+                            avatar: FdbIcon(
+                              c.isSavedMessages
+                                  ? FdbIconName.savedMessages
+                                  : (c.isGroup
+                                      ? FdbIconName.groups
+                                      : FdbIconName.profile),
+                              size: 15,
                             ),
                             label: Text(c.title),
                             onSelected: (v) {

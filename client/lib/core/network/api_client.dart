@@ -223,12 +223,18 @@ class ApiClient {
   Future<Map<String, dynamic>> createFolder({
     required String name,
     required String colorHex,
+    String iconName = 'folder_custom',
     required List<Map<String, dynamic>> items,
   }) async {
     return _handle(await _http.post(
       Uri.parse('$_cleanBase/api/v1/folders'),
       headers: _headers,
-      body: jsonEncode({'name': name, 'color_hex': colorHex, 'items': items}),
+      body: jsonEncode({
+        'name': name,
+        'color_hex': colorHex,
+        'icon_name': iconName,
+        'items': items,
+      }),
     ));
   }
 
@@ -362,5 +368,187 @@ class ApiClient {
         'force_update': rel.forceUpdate,
       }),
     ));
+  }
+
+  // ---- v2.0.0 Collaborative & Telegram-Grade APIs ----
+
+  Future<Map<String, dynamic>> pinMessage({
+    required String channelId,
+    required int channelType,
+    required String messageId,
+    required String previewText,
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/pin'),
+      headers: _headers,
+      body: jsonEncode({
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'message_id': messageId,
+        'preview_text': previewText,
+      }),
+    ));
+  }
+
+  Future<void> unpinMessage(String channelId, int channelType) async {
+    await _handle(await _http.delete(
+      Uri.parse(
+          '$_cleanBase/api/v1/messages/pin?channel_id=$channelId&channel_type=$channelType'),
+      headers: _headers,
+    ));
+  }
+
+  Future<Map<String, dynamic>?> getPinnedMessage(
+      String channelId, int channelType) async {
+    final res = await _handle(await _http.get(
+      Uri.parse(
+          '$_cleanBase/api/v1/messages/pin?channel_id=$channelId&channel_type=$channelType'),
+      headers: _headers,
+    ));
+    return res['pinned'] as Map<String, dynamic>?;
+  }
+
+  Future<Map<String, List<String>>> toggleReaction({
+    required String messageId,
+    required String channelId,
+    required int channelType,
+    required String emoji,
+  }) async {
+    final res = await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/react'),
+      headers: _headers,
+      body: jsonEncode({
+        'message_id': messageId,
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'emoji': emoji,
+      }),
+    ));
+    return ChatMessage.parseReactionsMap(res['reactions']);
+  }
+
+  Future<Map<String, dynamic>> forwardMessages({
+    required List<Map<String, dynamic>> targets,
+    required List<Map<String, dynamic>> messages,
+    required bool hideSender,
+    required bool mergeCard,
+    required String sourceTitle,
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/messages/forward'),
+      headers: _headers,
+      body: jsonEncode({
+        'targets': targets,
+        'messages': messages,
+        'hide_sender': hideSender,
+        'merge_card': mergeCard,
+        'source_title': sourceTitle,
+      }),
+    ));
+  }
+
+  Future<Map<String, dynamic>> createPoll({
+    required String channelId,
+    required int channelType,
+    required String question,
+    required List<String> options,
+    bool allowMultiple = false,
+    bool isAnonymous = false,
+  }) async {
+    return _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/polls'),
+      headers: _headers,
+      body: jsonEncode({
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'question': question,
+        'options': options,
+        'allow_multiple': allowMultiple,
+        'is_anonymous': isAnonymous,
+      }),
+    ));
+  }
+
+  Future<PollModel> votePoll(String pollId, List<int> optionIndices) async {
+    final res = await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/polls/$pollId/vote'),
+      headers: _headers,
+      body: jsonEncode({'option_indices': optionIndices}),
+    ));
+    return PollModel.fromJson(res['poll'] as Map<String, dynamic>);
+  }
+
+  Future<PollModel> closePoll(String pollId) async {
+    final res = await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/polls/$pollId/close'),
+      headers: _headers,
+    ));
+    return PollModel.fromJson(res['poll'] as Map<String, dynamic>);
+  }
+
+  Future<ScheduledMessageItem> createScheduledMessage({
+    required String channelId,
+    required int channelType,
+    required Map<String, dynamic> payload,
+    required DateTime sendAt,
+  }) async {
+    final res = await _handle(await _http.post(
+      Uri.parse('$_cleanBase/api/v1/scheduled'),
+      headers: _headers,
+      body: jsonEncode({
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'payload': payload,
+        'send_at': sendAt.toUtc().toIso8601String(),
+      }),
+    ));
+    return ScheduledMessageItem.fromServerJson(
+        res['scheduled'] as Map<String, dynamic>);
+  }
+
+  Future<List<ScheduledMessageItem>> listScheduledMessages() async {
+    final res = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/scheduled'),
+      headers: _headers,
+    ));
+    return ((res['scheduled_messages'] as List?) ?? [])
+        .map((e) =>
+            ScheduledMessageItem.fromServerJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> cancelScheduledMessage(String id) async {
+    await _handle(await _http.delete(
+      Uri.parse('$_cleanBase/api/v1/scheduled/$id'),
+      headers: _headers,
+    ));
+  }
+
+  Future<void> upsertChannelPref({
+    required String channelId,
+    required int channelType,
+    required bool isMuted,
+    required bool isArchived,
+    required bool isPinned,
+  }) async {
+    await _handle(await _http.put(
+      Uri.parse('$_cleanBase/api/v1/channels/prefs'),
+      headers: _headers,
+      body: jsonEncode({
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'is_muted': isMuted,
+        'is_archived': isArchived,
+        'is_pinned': isPinned,
+      }),
+    ));
+  }
+
+  Future<List<Map<String, dynamic>>> listChannelPrefs() async {
+    final res = await _handle(await _http.get(
+      Uri.parse('$_cleanBase/api/v1/channels/prefs'),
+      headers: _headers,
+    ));
+    return ((res['prefs'] as List?) ?? []).cast<Map<String, dynamic>>();
   }
 }

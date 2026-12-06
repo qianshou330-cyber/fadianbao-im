@@ -3,6 +3,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/accounts/account_manager.dart';
 import '../../core/network/api_client.dart';
+import '../../theme/fdb_icons.dart';
 
 class AdminPanelScreen extends StatefulWidget {
   final AccountManager manager;
@@ -222,7 +223,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                                 const Spacer(),
                                 FilledButton.icon(
                                   onPressed: _createInvite,
-                                  icon: const Icon(Icons.add, size: 18),
+                                  icon: const FdbIcon(FdbIconName.add,
+                                      size: 17, color: Colors.white),
                                   label: const Text('生成新邀请码'),
                                 ),
                               ],
@@ -230,7 +232,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                             const SizedBox(height: 10),
                             ..._invites.map((inv) => ListTile(
                                   dense: true,
-                                  leading: const Icon(Icons.vpn_key_outlined),
+                                  leading:
+                                      const FdbIcon(FdbIconName.lock, size: 18),
                                   title: SelectableText(
                                     inv['code'].toString(),
                                     style: const TextStyle(
@@ -306,8 +309,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                             else
                               ..._auditRecalled.map((r) => ListTile(
                                     dense: true,
-                                    leading: const Icon(Icons.shield_outlined,
-                                        color: Colors.amber),
+                                    leading: const FdbIcon(FdbIconName.shield,
+                                        size: 18, color: Colors.amber),
                                     title: Text(r['payload_json'].toString()),
                                     subtitle: Text(
                                         '发送者：${r['from_uid']} · 撤回操作人：${r['recalled_by']}'),

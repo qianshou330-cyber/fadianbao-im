@@ -5,14 +5,305 @@ class MsgTypes {
   static const int image = 2;
   static const int file = 3;
   static const int voice = 4;
+  static const int poll = 5;
+  static const int mergedForward = 6;
   static const int editCmd = 101;
   static const int recallCmd = 102;
   static const int readCmd = 103;
+  static const int pinCmd = 104;
+  static const int reactionCmd = 105;
+  static const int pollVoteCmd = 106;
 }
 
 class ChannelTypes {
   static const int person = 1;
   static const int group = 2;
+}
+
+enum WallpaperPreset {
+  emeraldPattern('emerald_pattern', '翠绿斜纹', '电报风矢量纹理'),
+  midnightAurora('midnight_aurora', '午夜极光', '深邃渐变光晕'),
+  minimalDots('minimal_dots', '极简点阵', '清爽办公格点'),
+  pureSolid('pure_solid', '纯净素色', '零干扰纯色画布'),
+  customImage('custom_image', '自定义图片', '使用本地图片壁纸');
+
+  final String key;
+  final String label;
+  final String subtitle;
+  const WallpaperPreset(this.key, this.label, this.subtitle);
+
+  static WallpaperPreset fromKey(String? raw) {
+    for (final v in values) {
+      if (v.key == raw) return v;
+    }
+    return WallpaperPreset.emeraldPattern;
+  }
+}
+
+class PollOptionModel {
+  final int index;
+  final String text;
+  final List<String> voterUids;
+  final int? serverVoteCount;
+
+  const PollOptionModel({
+    required this.index,
+    required this.text,
+    this.voterUids = const [],
+    this.serverVoteCount,
+  });
+
+  int get voteCount =>
+      voterUids.length >= (serverVoteCount ?? 0)
+          ? voterUids.length
+          : (serverVoteCount ?? 0);
+
+  PollOptionModel copyWith({List<String>? voterUids, int? serverVoteCount}) =>
+      PollOptionModel(
+        index: index,
+        text: text,
+        voterUids: voterUids ?? this.voterUids,
+        serverVoteCount: serverVoteCount ?? this.serverVoteCount,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'index': index,
+        'text': text,
+        'voter_uids': voterUids,
+        'vote_count': voteCount,
+      };
+
+  factory PollOptionModel.fromJson(Map<String, dynamic> j) => PollOptionModel(
+        index: (j['index'] as int?) ?? 0,
+        text: (j['text'] as String?) ?? '',
+        voterUids: ((j['voter_uids'] as List?) ?? [])
+            .map((e) => e.toString())
+            .toList(),
+        serverVoteCount: j['vote_count'] as int?,
+      );
+}
+
+class PollModel {
+  final String pollId;
+  final String messageId;
+  final String channelId;
+  final int channelType;
+  final String creatorUid;
+  final String question;
+  final bool allowMultiple;
+  final bool isAnonymous;
+  final bool isClosed;
+  final int? serverTotalVoters;
+  final List<PollOptionModel> options;
+
+  const PollModel({
+    required this.pollId,
+    required this.messageId,
+    required this.channelId,
+    required this.channelType,
+    required this.creatorUid,
+    required this.question,
+    this.allowMultiple = false,
+    this.isAnonymous = false,
+    this.isClosed = false,
+    this.serverTotalVoters,
+    required this.options,
+  });
+
+  int get totalVotes {
+    var count = 0;
+    for (final o in options) {
+      count += o.voteCount;
+    }
+    return count;
+  }
+
+  int get uniqueVoterCount {
+    final voters = <String>{};
+    for (final o in options) {
+      voters.addAll(o.voterUids);
+    }
+    final local = voters.length;
+    final srv = serverTotalVoters ?? 0;
+    return local >= srv ? local : srv;
+  }
+
+  Set<int> selectedIndicesBy(String uid) {
+    final res = <int>{};
+    for (final o in options) {
+      if (o.voterUids.contains(uid)) res.add(o.index);
+    }
+    return res;
+  }
+
+  PollModel copyWith({
+    bool? isClosed,
+    int? serverTotalVoters,
+    List<PollOptionModel>? options,
+  }) =>
+      PollModel(
+        pollId: pollId,
+        messageId: messageId,
+        channelId: channelId,
+        channelType: channelType,
+        creatorUid: creatorUid,
+        question: question,
+        allowMultiple: allowMultiple,
+        isAnonymous: isAnonymous,
+        isClosed: isClosed ?? this.isClosed,
+        serverTotalVoters: serverTotalVoters ?? this.serverTotalVoters,
+        options: options ?? this.options,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'poll_id': pollId,
+        'message_id': messageId,
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'creator_uid': creatorUid,
+        'question': question,
+        'allow_multiple': allowMultiple,
+        'is_anonymous': isAnonymous,
+        'is_closed': isClosed,
+        'total_voters': uniqueVoterCount,
+        'options': options.map((o) => o.toJson()).toList(),
+      };
+
+  factory PollModel.fromJson(Map<String, dynamic> j) => PollModel(
+        pollId: (j['poll_id'] as String?) ?? '',
+        messageId: (j['message_id'] as String?) ?? '',
+        channelId: (j['channel_id'] as String?) ?? '',
+        channelType: (j['channel_type'] as int?) ?? ChannelTypes.group,
+        creatorUid: (j['creator_uid'] as String?) ?? '',
+        question: (j['question'] as String?) ?? '',
+        allowMultiple: (j['allow_multiple'] as bool?) ?? false,
+        isAnonymous: (j['is_anonymous'] as bool?) ?? false,
+        isClosed: (j['is_closed'] as bool?) ?? false,
+        serverTotalVoters: j['total_voters'] as int?,
+        options: ((j['options'] as List?) ?? [])
+            .map((e) => PollOptionModel.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+}
+
+class MergedForwardRecord {
+  final String fromName;
+  final String text;
+  final int msgType;
+
+  const MergedForwardRecord({
+    required this.fromName,
+    required this.text,
+    this.msgType = MsgTypes.text,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'from_name': fromName,
+        'text': text,
+        'msg_type': msgType,
+      };
+
+  factory MergedForwardRecord.fromJson(Map<String, dynamic> j) =>
+      MergedForwardRecord(
+        fromName: (j['from_name'] as String?) ?? '',
+        text: (j['text'] as String?) ?? '',
+        msgType: (j['msg_type'] as int?) ?? MsgTypes.text,
+      );
+}
+
+class ScheduledMessageItem {
+  final String id;
+  final String channelId;
+  final int channelType;
+  final String text;
+  final int msgType;
+  final DateTime sendAt;
+  final String status; // pending, sent, cancelled, failed
+  final String errorMessage;
+  final DateTime createdAt;
+
+  const ScheduledMessageItem({
+    required this.id,
+    required this.channelId,
+    required this.channelType,
+    required this.text,
+    this.msgType = MsgTypes.text,
+    required this.sendAt,
+    this.status = 'pending',
+    this.errorMessage = '',
+    required this.createdAt,
+  });
+
+  String get channelKey => '$channelType:$channelId';
+
+  ScheduledMessageItem copyWith({
+    String? status,
+    String? errorMessage,
+  }) =>
+      ScheduledMessageItem(
+        id: id,
+        channelId: channelId,
+        channelType: channelType,
+        text: text,
+        msgType: msgType,
+        sendAt: sendAt,
+        status: status ?? this.status,
+        errorMessage: errorMessage ?? this.errorMessage,
+        createdAt: createdAt,
+      );
+
+  Map<String, Object?> toDbMap() => {
+        'id': id,
+        'channel_id': channelId,
+        'channel_type': channelType,
+        'text': text,
+        'msg_type': msgType,
+        'send_at': sendAt.millisecondsSinceEpoch,
+        'status': status,
+        'error_message': errorMessage,
+        'created_at': createdAt.millisecondsSinceEpoch,
+      };
+
+  factory ScheduledMessageItem.fromDbMap(Map<String, Object?> m) =>
+      ScheduledMessageItem(
+        id: m['id'] as String,
+        channelId: m['channel_id'] as String,
+        channelType: m['channel_type'] as int,
+        text: (m['text'] as String?) ?? '',
+        msgType: (m['msg_type'] as int?) ?? MsgTypes.text,
+        sendAt: DateTime.fromMillisecondsSinceEpoch((m['send_at'] as int?) ?? 0),
+        status: (m['status'] as String?) ?? 'pending',
+        errorMessage: (m['error_message'] as String?) ?? '',
+        createdAt:
+            DateTime.fromMillisecondsSinceEpoch((m['created_at'] as int?) ?? 0),
+      );
+
+  factory ScheduledMessageItem.fromServerJson(Map<String, dynamic> j) {
+    var txt = '';
+    var mt = MsgTypes.text;
+    final rawPayload = (j['payload_json'] as String?) ?? '';
+    if (rawPayload.isNotEmpty) {
+      try {
+        final p = jsonDecode(rawPayload) as Map<String, dynamic>;
+        txt = (p['text'] as String?) ?? '';
+        mt = (p['type'] as int?) ?? MsgTypes.text;
+      } catch (_) {}
+    }
+    return ScheduledMessageItem(
+      id: (j['id'] as String?) ?? '',
+      channelId: (j['channel_id'] as String?) ?? '',
+      channelType: (j['channel_type'] as int?) ?? ChannelTypes.person,
+      text: txt,
+      msgType: mt,
+      sendAt: DateTime.tryParse((j['send_at'] as String?) ?? '')?.toLocal() ??
+          DateTime.now(),
+      status: (j['status'] as String?) ?? 'pending',
+      errorMessage: (j['error_msg'] as String?) ?? '',
+      createdAt:
+          DateTime.tryParse((j['created_at'] as String?) ?? '')?.toLocal() ??
+              DateTime.now(),
+    );
+  }
 }
 
 class AccountProfile {
@@ -123,6 +414,14 @@ class ChatConversation {
   final bool isPinned;
   final bool hasRecalled;
   final int memberCount;
+  // v2.0.0 fields
+  final String draftText;
+  final bool isMuted;
+  final bool isArchived;
+  final bool hasUnreadMention;
+  final String pinnedMessageId;
+  final String pinnedPreview;
+  final bool isSavedMessages;
 
   const ChatConversation({
     required this.channelId,
@@ -135,10 +434,19 @@ class ChatConversation {
     this.isPinned = false,
     this.hasRecalled = false,
     this.memberCount = 2,
+    this.draftText = '',
+    this.isMuted = false,
+    this.isArchived = false,
+    this.hasUnreadMention = false,
+    this.pinnedMessageId = '',
+    this.pinnedPreview = '',
+    this.isSavedMessages = false,
   });
 
   String get channelKey => '$channelType:$channelId';
   bool get isGroup => channelType == ChannelTypes.group;
+  bool get hasDraft => draftText.trim().isNotEmpty;
+  bool get hasPinnedMessage => pinnedMessageId.isNotEmpty;
 
   ChatConversation copyWith({
     String? title,
@@ -149,6 +457,13 @@ class ChatConversation {
     bool? isPinned,
     bool? hasRecalled,
     int? memberCount,
+    String? draftText,
+    bool? isMuted,
+    bool? isArchived,
+    bool? hasUnreadMention,
+    String? pinnedMessageId,
+    String? pinnedPreview,
+    bool? isSavedMessages,
   }) {
     return ChatConversation(
       channelId: channelId,
@@ -161,6 +476,13 @@ class ChatConversation {
       isPinned: isPinned ?? this.isPinned,
       hasRecalled: hasRecalled ?? this.hasRecalled,
       memberCount: memberCount ?? this.memberCount,
+      draftText: draftText ?? this.draftText,
+      isMuted: isMuted ?? this.isMuted,
+      isArchived: isArchived ?? this.isArchived,
+      hasUnreadMention: hasUnreadMention ?? this.hasUnreadMention,
+      pinnedMessageId: pinnedMessageId ?? this.pinnedMessageId,
+      pinnedPreview: pinnedPreview ?? this.pinnedPreview,
+      isSavedMessages: isSavedMessages ?? this.isSavedMessages,
     );
   }
 
@@ -175,6 +497,13 @@ class ChatConversation {
         'is_pinned': isPinned ? 1 : 0,
         'has_recalled': hasRecalled ? 1 : 0,
         'member_count': memberCount,
+        'draft_text': draftText,
+        'is_muted': isMuted ? 1 : 0,
+        'is_archived': isArchived ? 1 : 0,
+        'has_unread_mention': hasUnreadMention ? 1 : 0,
+        'pinned_message_id': pinnedMessageId,
+        'pinned_preview': pinnedPreview,
+        'is_saved_messages': isSavedMessages ? 1 : 0,
       };
 
   factory ChatConversation.fromDbMap(Map<String, Object?> m) => ChatConversation(
@@ -190,6 +519,13 @@ class ChatConversation {
         isPinned: ((m['is_pinned'] as int?) ?? 0) == 1,
         hasRecalled: ((m['has_recalled'] as int?) ?? 0) == 1,
         memberCount: (m['member_count'] as int?) ?? 2,
+        draftText: (m['draft_text'] as String?) ?? '',
+        isMuted: ((m['is_muted'] as int?) ?? 0) == 1,
+        isArchived: ((m['is_archived'] as int?) ?? 0) == 1,
+        hasUnreadMention: ((m['has_unread_mention'] as int?) ?? 0) == 1,
+        pinnedMessageId: (m['pinned_message_id'] as String?) ?? '',
+        pinnedPreview: (m['pinned_preview'] as String?) ?? '',
+        isSavedMessages: ((m['is_saved_messages'] as int?) ?? 0) == 1,
       );
 }
 
@@ -216,6 +552,11 @@ class ChatMessage {
   final bool isReadByPeer;
   final bool isRedacted;
   final DateTime createdAt;
+  // v2.0.0 fields
+  final Map<String, List<String>> reactions;
+  final String forwardedFrom;
+  final List<MergedForwardRecord> mergedRecords;
+  final PollModel? pollData;
 
   const ChatMessage({
     required this.messageId,
@@ -240,6 +581,10 @@ class ChatMessage {
     this.isReadByPeer = false,
     this.isRedacted = false,
     required this.createdAt,
+    this.reactions = const {},
+    this.forwardedFrom = '',
+    this.mergedRecords = const [],
+    this.pollData,
   });
 
   String get previewText {
@@ -253,6 +598,10 @@ class ChatMessage {
       case MsgTypes.voice:
         final sec = (durationMs / 1000).ceil().clamp(1, 300);
         return '$prefix[语音 ${sec}s]';
+      case MsgTypes.poll:
+        return '$prefix[投票] ${pollData?.question ?? text}';
+      case MsgTypes.mergedForward:
+        return '$prefix[聊天记录] ${text.isNotEmpty ? text : '合并转发 (${mergedRecords.length} 条)'}';
       default:
         return '$prefix$text';
     }
@@ -267,6 +616,10 @@ class ChatMessage {
     DateTime? recalledAt,
     bool? isReadByPeer,
     bool? isRedacted,
+    Map<String, List<String>>? reactions,
+    String? forwardedFrom,
+    List<MergedForwardRecord>? mergedRecords,
+    PollModel? pollData,
   }) {
     return ChatMessage(
       messageId: messageId,
@@ -291,6 +644,10 @@ class ChatMessage {
       isReadByPeer: isReadByPeer ?? this.isReadByPeer,
       isRedacted: isRedacted ?? this.isRedacted,
       createdAt: createdAt,
+      reactions: reactions ?? this.reactions,
+      forwardedFrom: forwardedFrom ?? this.forwardedFrom,
+      mergedRecords: mergedRecords ?? this.mergedRecords,
+      pollData: pollData ?? this.pollData,
     );
   }
 
@@ -317,7 +674,27 @@ class ChatMessage {
         'is_read_by_peer': isReadByPeer ? 1 : 0,
         'is_redacted': isRedacted ? 1 : 0,
         'created_at': createdAt.millisecondsSinceEpoch,
+        'reactions_json': jsonEncode(reactions),
+        'forwarded_from': forwardedFrom,
+        'merged_records_json':
+            jsonEncode(mergedRecords.map((r) => r.toJson()).toList()),
+        'poll_json': pollData != null ? jsonEncode(pollData!.toJson()) : '',
       };
+
+  static Map<String, List<String>> parseReactionsMap(dynamic raw) {
+    final result = <String, List<String>>{};
+    if (raw is Map) {
+      raw.forEach((key, value) {
+        if (value is List) {
+          final uids = value.map((e) => e.toString()).toList();
+          if (uids.isNotEmpty) {
+            result[key.toString()] = uids;
+          }
+        }
+      });
+    }
+    return result;
+  }
 
   factory ChatMessage.fromDbMap(Map<String, Object?> m) {
     List<String> hist = [];
@@ -327,6 +704,33 @@ class ChatMessage {
         hist = (jsonDecode(rawHist) as List).map((e) => e.toString()).toList();
       } catch (_) {}
     }
+
+    Map<String, List<String>> reactions = {};
+    final rawReact = m['reactions_json'] as String?;
+    if (rawReact != null && rawReact.isNotEmpty && rawReact != '{}') {
+      try {
+        reactions = parseReactionsMap(jsonDecode(rawReact));
+      } catch (_) {}
+    }
+
+    List<MergedForwardRecord> merged = [];
+    final rawMerged = m['merged_records_json'] as String?;
+    if (rawMerged != null && rawMerged.isNotEmpty && rawMerged != '[]') {
+      try {
+        merged = (jsonDecode(rawMerged) as List)
+            .map((e) => MergedForwardRecord.fromJson(e as Map<String, dynamic>))
+            .toList();
+      } catch (_) {}
+    }
+
+    PollModel? poll;
+    final rawPoll = m['poll_json'] as String?;
+    if (rawPoll != null && rawPoll.isNotEmpty) {
+      try {
+        poll = PollModel.fromJson(jsonDecode(rawPoll) as Map<String, dynamic>);
+      } catch (_) {}
+    }
+
     return ChatMessage(
       messageId: m['message_id'] as String,
       channelId: m['channel_id'] as String,
@@ -354,6 +758,10 @@ class ChatMessage {
       createdAt: DateTime.fromMillisecondsSinceEpoch(
         (m['created_at'] as int?) ?? 0,
       ),
+      reactions: reactions,
+      forwardedFrom: (m['forwarded_from'] as String?) ?? '',
+      mergedRecords: merged,
+      pollData: poll,
     );
   }
 }
@@ -370,7 +778,7 @@ class ChatFolder {
     required this.id,
     required this.name,
     this.colorHex = '#16A34A',
-    this.iconName = 'folder',
+    this.iconName = 'folder_custom',
     this.sortOrder = 0,
     this.channelKeys = const {},
   });
@@ -484,8 +892,8 @@ class AppReleaseInfo {
 
   factory AppReleaseInfo.fromJson(Map<String, dynamic> j) => AppReleaseInfo(
         platform: (j['platform'] as String?) ?? 'windows',
-        versionName: (j['version_name'] as String?) ?? '1.0.0',
-        versionCode: (j['version_code'] as int?) ?? 1,
+        versionName: (j['version_name'] as String?) ?? '2.0.0',
+        versionCode: (j['version_code'] as int?) ?? 2,
         downloadUrl: (j['download_url'] as String?) ?? '',
         sha256: (j['sha256'] as String?) ?? '',
         changelog: (j['changelog'] as String?) ?? '',

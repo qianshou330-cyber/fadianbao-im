@@ -72,6 +72,28 @@ type Store interface {
 	// App Releases
 	CreateRelease(ctx context.Context, rel *models.AppRelease) error
 	GetLatestRelease(ctx context.Context, platform string) (*models.AppRelease, error)
+
+	// v2.0.0: Pinned Messages, Reactions, Polls, Scheduled Messages & Channel Prefs
+	SetPinnedMessage(ctx context.Context, pin *models.PinnedMessage) error
+	ClearPinnedMessage(ctx context.Context, channelID string, channelType uint8) error
+	GetPinnedMessage(ctx context.Context, channelID string, channelType uint8) (*models.PinnedMessage, error)
+
+	ToggleReaction(ctx context.Context, messageID, userUID, emoji string) (map[string][]string, error)
+	GetReactions(ctx context.Context, messageID string) (map[string][]string, error)
+
+	CreatePoll(ctx context.Context, poll *models.Poll) error
+	GetPoll(ctx context.Context, pollID string) (*models.Poll, error)
+	VotePoll(ctx context.Context, pollID, userUID string, optionIndices []int) (*models.Poll, error)
+	ClosePoll(ctx context.Context, pollID, operatorUID string) (*models.Poll, error)
+
+	CreateScheduledMessage(ctx context.Context, sm *models.ScheduledMessage) error
+	ListScheduledMessages(ctx context.Context, ownerUID string) ([]models.ScheduledMessage, error)
+	CancelScheduledMessage(ctx context.Context, ownerUID, id string) error
+	ListDueScheduledMessages(ctx context.Context, limit int) ([]models.ScheduledMessage, error)
+	MarkScheduledMessageResult(ctx context.Context, id, status, errMsg string) error
+
+	UpsertChannelPref(ctx context.Context, pref models.ChannelPref) error
+	ListChannelPrefs(ctx context.Context, userUID string) ([]models.ChannelPref, error)
 }
 
 func DefaultSettings() models.SystemSettings {

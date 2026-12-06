@@ -8,8 +8,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../models/models.dart';
 
-/// Physically isolated per-account SQLite database.
-/// Designed with a clean open hook for future SQLCipher AES-256 upgrade.
+/// Physically isolated per-account SQLite database (v2.0.0 schema).
+/// Includes seamless v1 -> v2 migration preserving all existing data.
 class AccountDatabase {
   final String accountId;
   Database? _db;
@@ -43,7 +43,7 @@ class AccountDatabase {
     }
     _db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE conversations (
@@ -57,6 +57,13 @@ class AccountDatabase {
             is_pinned INTEGER NOT NULL DEFAULT 0,
             has_recalled INTEGER NOT NULL DEFAULT 0,
             member_count INTEGER NOT NULL DEFAULT 2,
+            draft_text TEXT NOT NULL DEFAULT '',
+            is_muted INTEGER NOT NULL DEFAULT 0,
+            is_archived INTEGER NOT NULL DEFAULT 0,
+            has_unread_mention INTEGER NOT NULL DEFAULT 0,
+            pinned_message_id TEXT NOT NULL DEFAULT '',
+            pinned_preview TEXT NOT NULL DEFAULT '',
+            is_saved_messages INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (channel_id, channel_type)
           )
         ''');
@@ -83,7 +90,11 @@ class AccountDatabase {
             recalled_at INTEGER,
             is_read_by_peer INTEGER NOT NULL DEFAULT 0,
             is_redacted INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            reactions_json TEXT NOT NULL DEFAULT '{}',
+            forwarded_from TEXT NOT NULL DEFAULT '',
+            merged_records_json TEXT NOT NULL DEFAULT '[]',
+            poll_json TEXT NOT NULL DEFAULT ''
           )
         ''');
         await db.execute(
@@ -113,8 +124,67 @@ class AccountDatabase {
             content TEXT NOT NULL
           )
         ''');
+        await _createScheduledTable(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _addColumnIfMissing(
+              db, 'conversations', 'draft_text', "TEXT NOT NULL DEFAULT ''");
+          await _addColumnIfMissing(
+              db, 'conversations', 'is_muted', 'INTEGER NOT NULL DEFAULT 0');
+          await _addColumnIfMissing(
+              db, 'conversations', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+          await _addColumnIfMissing(db, 'conversations', 'has_unread_mention',
+              'INTEGER NOT NULL DEFAULT 0');
+          await _addColumnIfMissing(db, 'conversations', 'pinned_message_id',
+              "TEXT NOT NULL DEFAULT ''");
+          await _addColumnIfMissing(db, 'conversations', 'pinned_preview',
+              "TEXT NOT NULL DEFAULT ''");
+          await _addColumnIfMissing(db, 'conversations', 'is_saved_messages',
+              'INTEGER NOT NULL DEFAULT 0');
+
+          await _addColumnIfMissing(
+              db, 'messages', 'reactions_json', "TEXT NOT NULL DEFAULT '{}'");
+          await _addColumnIfMissing(
+              db, 'messages', 'forwarded_from', "TEXT NOT NULL DEFAULT ''");
+          await _addColumnIfMissing(db, 'messages', 'merged_records_json',
+              "TEXT NOT NULL DEFAULT '[]'");
+          await _addColumnIfMissing(
+              db, 'messages', 'poll_json', "TEXT NOT NULL DEFAULT ''");
+
+          await _createScheduledTable(db);
+        }
       },
     );
+  }
+
+  static Future<void> _createScheduledTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS scheduled_messages (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        channel_type INTEGER NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        msg_type INTEGER NOT NULL DEFAULT 1,
+        send_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        error_message TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  static Future<void> _addColumnIfMissing(
+    Database db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final info = await db.rawQuery('PRAGMA table_info($table)');
+    final exists = info.any((row) => row['name'] == column);
+    if (!exists) {
+      await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
+    }
   }
 
   Database get _requireDb {
@@ -141,7 +211,7 @@ class AccountDatabase {
   Future<List<ChatConversation>> listConversations() async {
     final rows = await _requireDb.query(
       'conversations',
-      orderBy: 'is_pinned DESC, last_message_at DESC',
+      orderBy: 'is_saved_messages DESC, is_pinned DESC, last_message_at DESC',
     );
     return rows.map(ChatConversation.fromDbMap).toList();
   }
@@ -149,7 +219,7 @@ class AccountDatabase {
   Future<void> markConversationRead(String channelId, int channelType) async {
     await _requireDb.update(
       'conversations',
-      {'unread_count': 0},
+      {'unread_count': 0, 'has_unread_mention': 0},
       where: 'channel_id = ? AND channel_type = ?',
       whereArgs: [channelId, channelType],
     );
@@ -163,6 +233,61 @@ class AccountDatabase {
       where: 'channel_id = ? AND channel_type = ?',
       whereArgs: [channelId, channelType],
     );
+  }
+
+  Future<void> updateDraft(
+      String channelId, int channelType, String draftText) async {
+    await _requireDb.update(
+      'conversations',
+      {'draft_text': draftText},
+      where: 'channel_id = ? AND channel_type = ?',
+      whereArgs: [channelId, channelType],
+    );
+  }
+
+  Future<void> updateChannelPrefs(
+    String channelId,
+    int channelType, {
+    bool? isMuted,
+    bool? isArchived,
+    bool? isPinned,
+    bool? hasUnreadMention,
+  }) async {
+    final updates = <String, Object?>{};
+    if (isMuted != null) updates['is_muted'] = isMuted ? 1 : 0;
+    if (isArchived != null) updates['is_archived'] = isArchived ? 1 : 0;
+    if (isPinned != null) updates['is_pinned'] = isPinned ? 1 : 0;
+    if (hasUnreadMention != null) {
+      updates['has_unread_mention'] = hasUnreadMention ? 1 : 0;
+    }
+    if (updates.isEmpty) return;
+    await _requireDb.update(
+      'conversations',
+      updates,
+      where: 'channel_id = ? AND channel_type = ?',
+      whereArgs: [channelId, channelType],
+    );
+  }
+
+  Future<void> setPinnedMessage(
+    String channelId,
+    int channelType,
+    String messageId,
+    String previewText,
+  ) async {
+    await _requireDb.update(
+      'conversations',
+      {
+        'pinned_message_id': messageId,
+        'pinned_preview': previewText,
+      },
+      where: 'channel_id = ? AND channel_type = ?',
+      whereArgs: [channelId, channelType],
+    );
+  }
+
+  Future<void> clearPinnedMessage(String channelId, int channelType) async {
+    await setPinnedMessage(channelId, channelType, '', '');
   }
 
   Future<void> insertMessage(ChatMessage msg) async {
@@ -195,6 +320,45 @@ class AccountDatabase {
       where: whereParts.join(' AND '),
       whereArgs: args,
       orderBy: 'created_at ASC',
+    );
+    return rows.map(ChatMessage.fromDbMap).toList();
+  }
+
+  /// Queries categorized shared media for the right-side Info & Media Drawer:
+  /// category in {'photos', 'files', 'voice', 'links', 'recalled'}.
+  Future<List<ChatMessage>> listSharedMedia(
+    String channelId,
+    int channelType, {
+    required String category,
+  }) async {
+    final whereParts = <String>['channel_id = ?', 'channel_type = ?'];
+    final args = <Object?>[channelId, channelType];
+    switch (category) {
+      case 'photos':
+        whereParts.add('msg_type = ?');
+        args.add(MsgTypes.image);
+        break;
+      case 'files':
+        whereParts.add('msg_type = ?');
+        args.add(MsgTypes.file);
+        break;
+      case 'voice':
+        whereParts.add('msg_type = ?');
+        args.add(MsgTypes.voice);
+        break;
+      case 'links':
+        whereParts.add("(text LIKE '%http://%' OR text LIKE '%https://%')");
+        break;
+      case 'recalled':
+        whereParts.add('is_recalled = 1');
+        break;
+    }
+    final rows = await _requireDb.query(
+      'messages',
+      where: whereParts.join(' AND '),
+      whereArgs: args,
+      orderBy: 'created_at DESC',
+      limit: 200,
     );
     return rows.map(ChatMessage.fromDbMap).toList();
   }
@@ -232,6 +396,82 @@ class AccountDatabase {
       where: 'message_id = ?',
       whereArgs: [messageId],
     );
+  }
+
+  Future<void> setMessageReactions(
+    String messageId,
+    Map<String, List<String>> reactions,
+  ) async {
+    await _requireDb.update(
+      'messages',
+      {'reactions_json': jsonEncode(reactions)},
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+  }
+
+  Future<Map<String, List<String>>> toggleLocalReaction(
+    String messageId,
+    String uid,
+    String emoji,
+  ) async {
+    final rows = await _requireDb.query(
+      'messages',
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return {};
+    final msg = ChatMessage.fromDbMap(rows.first);
+    final updated = <String, List<String>>{};
+    msg.reactions.forEach((k, v) => updated[k] = List<String>.from(v));
+
+    final list = updated[emoji] ?? <String>[];
+    if (list.contains(uid)) {
+      list.remove(uid);
+      if (list.isEmpty) {
+        updated.remove(emoji);
+      } else {
+        updated[emoji] = list;
+      }
+    } else {
+      list.add(uid);
+      updated[emoji] = list;
+    }
+
+    await setMessageReactions(messageId, updated);
+    return updated;
+  }
+
+  Future<void> updatePollData(PollModel poll) async {
+    final encoded = jsonEncode(poll.toJson());
+    if (poll.messageId.isNotEmpty) {
+      final count = await _requireDb.update(
+        'messages',
+        {'poll_json': encoded},
+        where: 'message_id = ?',
+        whereArgs: [poll.messageId],
+      );
+      if (count > 0) return;
+    }
+    // Fallback: match by poll_id inside poll_json
+    final rows = await _requireDb.query(
+      'messages',
+      where: 'msg_type = ?',
+      whereArgs: [MsgTypes.poll],
+    );
+    for (final r in rows) {
+      final m = ChatMessage.fromDbMap(r);
+      if (m.pollData?.pollId == poll.pollId) {
+        await _requireDb.update(
+          'messages',
+          {'poll_json': encoded},
+          where: 'message_id = ?',
+          whereArgs: [m.messageId],
+        );
+        return;
+      }
+    }
   }
 
   /// Anti-recall retention handler:
@@ -297,6 +537,60 @@ class AccountDatabase {
       'messages',
       where: 'message_id = ?',
       whereArgs: [messageId],
+    );
+  }
+
+  // Scheduled Messages
+  Future<void> upsertScheduledMessage(ScheduledMessageItem item) async {
+    await _requireDb.insert(
+      'scheduled_messages',
+      item.toDbMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<ScheduledMessageItem>> listScheduledMessages({
+    String? channelId,
+    int? channelType,
+    bool pendingOnly = false,
+  }) async {
+    final whereParts = <String>[];
+    final args = <Object?>[];
+    if (channelId != null && channelType != null) {
+      whereParts.add('channel_id = ? AND channel_type = ?');
+      args.add(channelId);
+      args.add(channelType);
+    }
+    if (pendingOnly) {
+      whereParts.add("status = 'pending'");
+    }
+    final rows = await _requireDb.query(
+      'scheduled_messages',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessageItem.fromDbMap).toList();
+  }
+
+  Future<void> updateScheduledStatus(
+    String id,
+    String status, {
+    String errorMessage = '',
+  }) async {
+    await _requireDb.update(
+      'scheduled_messages',
+      {'status': status, 'error_message': errorMessage},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> deleteScheduledMessage(String id) async {
+    await _requireDb.delete(
+      'scheduled_messages',
+      where: 'id = ?',
+      whereArgs: [id],
     );
   }
 
@@ -408,6 +702,8 @@ class AccountDatabase {
                     'type': m.msgType,
                     'text': m.text,
                     'file_name': m.fileName,
+                    'forwarded_from': m.forwardedFrom,
+                    'reactions': m.reactions,
                     'is_edited': m.isEdited,
                     'is_recalled': m.isRecalled,
                     'recalled_by': m.recalledBy,

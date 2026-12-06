@@ -1,0 +1,552 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+)
+
+func (s *Server) mountV2Routes(pr chi.Router) {
+	// Pinned messages
+	pr.Post("/api/v1/messages/pin", s.handlePinMessage)
+	pr.Delete("/api/v1/messages/pin", s.handleUnpinMessage)
+	pr.Get("/api/v1/messages/pin", s.handleGetPinnedMessage)
+
+	// Reactions
+	pr.Post("/api/v1/messages/react", s.handleToggleReaction)
+
+	// Forward (single or merged record card)
+	pr.Post("/api/v1/messages/forward", s.handleForwardMessages)
+
+	// Group Polls
+	pr.Post("/api/v1/polls", s.handleCreatePoll)
+	pr.Get("/api/v1/polls/{pollID}", s.handleGetPoll)
+	pr.Post("/api/v1/polls/{pollID}/vote", s.handleVotePoll)
+	pr.Post("/api/v1/polls/{pollID}/close", s.handleClosePoll)
+
+	// Server-side Scheduled Messages
+	pr.Post("/api/v1/scheduled", s.handleCreateScheduledMessage)
+	pr.Get("/api/v1/scheduled", s.handleListScheduledMessages)
+	pr.Delete("/api/v1/scheduled/{id}", s.handleCancelScheduledMessage)
+
+	// Channel Mute / Archive / Pin preferences
+	pr.Put("/api/v1/channels/prefs", s.handleUpsertChannelPref)
+	pr.Get("/api/v1/channels/prefs", s.handleListChannelPrefs)
+}
+
+// StartScheduler polls pending scheduled messages every 5 seconds and dispatches
+// due messages even when the sender's desktop/mobile client is offline.
+func (s *Server) StartScheduler(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.DispatchDueScheduled(ctx)
+		}
+	}
+}
+
+// DispatchDueScheduled delivers all scheduled messages whose send_at <= now.
+func (s *Server) DispatchDueScheduled(ctx context.Context) int {
+	due, err := s.store.ListDueScheduledMessages(ctx, 50)
+	if err != nil {
+		log.Printf("scheduler query error: %v", err)
+		return 0
+	}
+	dispatched := 0
+	for _, sm := range due {
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(sm.PayloadJSON), &payload)
+		if payload == nil {
+			payload = map[string]any{"type": models.MsgTypeText, "text": ""}
+		}
+		msgID := uuid.NewString()
+		payload["message_id"] = msgID
+		payload["from_uid"] = sm.OwnerUID
+		payload["scheduled_id"] = sm.ID
+		payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+
+		rawBytes, _ := json.Marshal(payload)
+		var sendErr error
+		if s.messenger != nil {
+			sendErr = s.messenger.SendMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, rawBytes)
+		}
+		if sendErr != nil {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", sendErr.Error())
+			continue
+		}
+		msgType := models.MsgTypeText
+		if t, ok := payload["type"].(float64); ok {
+			msgType = int(t)
+		}
+		_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
+			MessageID:   msgID,
+			ChannelID:   auditChannelKey(sm.OwnerUID, sm.ChannelID, sm.ChannelType),
+			ChannelType: sm.ChannelType,
+			FromUID:     sm.OwnerUID,
+			MsgType:     msgType,
+			PayloadJSON: string(rawBytes),
+		})
+		_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "sent", "")
+		dispatched++
+	}
+	return dispatched
+}
+
+func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		MessageID   string `json:"message_id"`
+		PreviewText string `json:"preview_text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelID == "" || req.MessageID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id and message_id required")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	pin := &models.PinnedMessage{
+		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
+		ChannelType: req.ChannelType,
+		MessageID:   req.MessageID,
+		PreviewText: req.PreviewText,
+		PinnedBy:    claims.UID,
+	}
+	if err := s.store.SetPinnedMessage(r.Context(), pin); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cmd, _ := json.Marshal(map[string]any{
+		"type":          models.MsgTypePin,
+		"action":        "pin",
+		"target_msg_id": req.MessageID,
+		"preview_text":  req.PreviewText,
+		"operator_uid":  claims.UID,
+	})
+	if s.messenger != nil {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmd)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pinned": pin})
+}
+
+func (s *Server) handleUnpinMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	chID := r.URL.Query().Get("channel_id")
+	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if chTypeInt == 0 {
+		chTypeInt = models.ChannelTypePerson
+	}
+	if err := s.store.ClearPinnedMessage(r.Context(), auditChannelKey(claims.UID, chID, uint8(chTypeInt)), uint8(chTypeInt)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cmd, _ := json.Marshal(map[string]any{
+		"type":         models.MsgTypePin,
+		"action":       "unpin",
+		"operator_uid": claims.UID,
+	})
+	if s.messenger != nil && chID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, chID, uint8(chTypeInt), cmd)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "unpinned"})
+}
+
+func (s *Server) handleGetPinnedMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	chID := r.URL.Query().Get("channel_id")
+	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if chTypeInt == 0 {
+		chTypeInt = models.ChannelTypePerson
+	}
+	pin, err := s.store.GetPinnedMessage(r.Context(), auditChannelKey(claims.UID, chID, uint8(chTypeInt)), uint8(chTypeInt))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"pinned": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pinned": pin})
+}
+
+func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		MessageID   string `json:"message_id"`
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		Emoji       string `json:"emoji"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.MessageID == "" || strings.TrimSpace(req.Emoji) == "" {
+		writeErr(w, http.StatusBadRequest, "message_id and emoji required")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	reactions, err := s.store.ToggleReaction(r.Context(), req.MessageID, claims.UID, strings.TrimSpace(req.Emoji))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cmd, _ := json.Marshal(map[string]any{
+		"type":          models.MsgTypeReaction,
+		"target_msg_id": req.MessageID,
+		"reactions":     reactions,
+		"operator_uid":  claims.UID,
+	})
+	if s.messenger != nil && req.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmd)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reactions": reactions})
+}
+
+func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Targets []struct {
+			ChannelID   string `json:"channel_id"`
+			ChannelType uint8  `json:"channel_type"`
+		} `json:"targets"`
+		Messages []struct {
+			FromName string `json:"from_name"`
+			Text     string `json:"text"`
+			MsgType  int    `json:"msg_type"`
+			MediaURL string `json:"media_url"`
+			FileName string `json:"file_name"`
+		} `json:"messages"`
+		HideSender  bool   `json:"hide_sender"`
+		MergeCard   bool   `json:"merge_card"`
+		SourceTitle string `json:"source_title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if len(req.Targets) == 0 || len(req.Messages) == 0 {
+		writeErr(w, http.StatusBadRequest, "targets and messages required")
+		return
+	}
+
+	sentIDs := make([]string, 0)
+	for _, tg := range req.Targets {
+		chType := tg.ChannelType
+		if chType == 0 {
+			chType = models.ChannelTypePerson
+		}
+		if req.MergeCard {
+			msgID := uuid.NewString()
+			records := make([]map[string]any, 0, len(req.Messages))
+			for _, m := range req.Messages {
+				sender := m.FromName
+				if req.HideSender {
+					sender = "匿名成员"
+				}
+				records = append(records, map[string]any{
+					"from_name": sender,
+					"text":      m.Text,
+					"msg_type":  m.MsgType,
+				})
+			}
+			title := req.SourceTitle
+			if title == "" {
+				title = "聊天记录"
+			}
+			payload := map[string]any{
+				"type":           models.MsgTypeMergedForward,
+				"message_id":     msgID,
+				"from_uid":       claims.UID,
+				"text":           title + "的聊天记录",
+				"merged_records": records,
+				"sent_at":        time.Now().UTC().Format(time.RFC3339),
+			}
+			raw, _ := json.Marshal(payload)
+			_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+				MessageID:   msgID,
+				ChannelID:   auditChannelKey(claims.UID, tg.ChannelID, chType),
+				ChannelType: chType,
+				FromUID:     claims.UID,
+				MsgType:     models.MsgTypeMergedForward,
+				PayloadJSON: string(raw),
+			})
+			if s.messenger != nil {
+				_ = s.messenger.SendMessage(r.Context(), claims.UID, tg.ChannelID, chType, raw)
+			}
+			sentIDs = append(sentIDs, msgID)
+			continue
+		}
+
+		for _, m := range req.Messages {
+			msgID := uuid.NewString()
+			mType := m.MsgType
+			if mType == 0 {
+				mType = models.MsgTypeText
+			}
+			payload := map[string]any{
+				"type":       mType,
+				"message_id": msgID,
+				"from_uid":   claims.UID,
+				"text":       m.Text,
+				"url":        m.MediaURL,
+				"file_name":  m.FileName,
+				"sent_at":    time.Now().UTC().Format(time.RFC3339),
+			}
+			if !req.HideSender && m.FromName != "" {
+				payload["forwarded_from"] = m.FromName
+			}
+			raw, _ := json.Marshal(payload)
+			_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+				MessageID:   msgID,
+				ChannelID:   auditChannelKey(claims.UID, tg.ChannelID, chType),
+				ChannelType: chType,
+				FromUID:     claims.UID,
+				MsgType:     mType,
+				PayloadJSON: string(raw),
+			})
+			if s.messenger != nil {
+				_ = s.messenger.SendMessage(r.Context(), claims.UID, tg.ChannelID, chType, raw)
+			}
+			sentIDs = append(sentIDs, msgID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"forwarded_ids": sentIDs})
+}
+
+func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID     string   `json:"channel_id"`
+		ChannelType   uint8    `json:"channel_type"`
+		Question      string   `json:"question"`
+		Options       []string `json:"options"`
+		AllowMultiple bool     `json:"allow_multiple"`
+		IsAnonymous   bool     `json:"is_anonymous"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.Question) == "" || len(req.Options) < 2 {
+		writeErr(w, http.StatusBadRequest, "投票主题不能为空且至少包含 2 个选项")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypeGroup
+	}
+	msgID := uuid.NewString()
+	pollID := "poll_" + randomHex(6)
+	opts := make([]models.PollOption, 0, len(req.Options))
+	for i, text := range req.Options {
+		t := strings.TrimSpace(text)
+		if t != "" {
+			opts = append(opts, models.PollOption{Index: i, Text: t, VoterUIDs: []string{}})
+		}
+	}
+	poll := &models.Poll{
+		PollID:        pollID,
+		MessageID:     msgID,
+		ChannelID:     req.ChannelID,
+		ChannelType:   req.ChannelType,
+		CreatorUID:    claims.UID,
+		Question:      strings.TrimSpace(req.Question),
+		AllowMultiple: req.AllowMultiple,
+		IsAnonymous:   req.IsAnonymous,
+		Options:       opts,
+	}
+	if err := s.store.CreatePoll(r.Context(), poll); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	payload := map[string]any{
+		"type":       models.MsgTypePoll,
+		"message_id": msgID,
+		"from_uid":   claims.UID,
+		"text":       "[投票] " + poll.Question,
+		"poll":       poll,
+		"sent_at":    time.Now().UTC().Format(time.RFC3339),
+	}
+	raw, _ := json.Marshal(payload)
+	_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+		MessageID:   msgID,
+		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
+		ChannelType: req.ChannelType,
+		FromUID:     claims.UID,
+		MsgType:     models.MsgTypePoll,
+		PayloadJSON: string(raw),
+	})
+	if s.messenger != nil && req.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, raw)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"poll": poll, "message_id": msgID})
+}
+
+func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
+	pollID := chi.URLParam(r, "pollID")
+	poll, err := s.store.GetPoll(r.Context(), pollID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "poll not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
+}
+
+func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	pollID := chi.URLParam(r, "pollID")
+	var req struct {
+		OptionIndices []int `json:"option_indices"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	poll, err := s.store.VotePoll(r.Context(), pollID, claims.UID, req.OptionIndices)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	cmd, _ := json.Marshal(map[string]any{
+		"type": models.MsgTypePollVote,
+		"poll": poll,
+	})
+	if s.messenger != nil && poll.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, poll.ChannelID, poll.ChannelType, cmd)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
+}
+
+func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	pollID := chi.URLParam(r, "pollID")
+	poll, err := s.store.ClosePoll(r.Context(), pollID, claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	cmd, _ := json.Marshal(map[string]any{
+		"type": models.MsgTypePollVote,
+		"poll": poll,
+	})
+	if s.messenger != nil && poll.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, poll.ChannelID, poll.ChannelType, cmd)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
+}
+
+func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string         `json:"channel_id"`
+		ChannelType uint8          `json:"channel_type"`
+		Payload     map[string]any `json:"payload"`
+		SendAt      string         `json:"send_at"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	sendAt, err := time.Parse(time.RFC3339, req.SendAt)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid send_at RFC3339 timestamp")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	raw, _ := json.Marshal(req.Payload)
+	sm := &models.ScheduledMessage{
+		ID:          "sch_" + randomHex(6),
+		OwnerUID:    claims.UID,
+		ChannelID:   req.ChannelID,
+		ChannelType: req.ChannelType,
+		PayloadJSON: string(raw),
+		SendAt:      sendAt,
+		Status:      "pending",
+	}
+	if err := s.store.CreateScheduledMessage(r.Context(), sm); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"scheduled": sm})
+}
+
+func (s *Server) handleListScheduledMessages(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	list, err := s.store.ListScheduledMessages(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scheduled_messages": list})
+}
+
+func (s *Server) handleCancelScheduledMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	if err := s.store.CancelScheduledMessage(r.Context(), claims.UID, id); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled"})
+}
+
+func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+		IsMuted     bool   `json:"is_muted"`
+		IsArchived  bool   `json:"is_archived"`
+		IsPinned    bool   `json:"is_pinned"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	pref := models.ChannelPref{
+		UserUID:     claims.UID,
+		ChannelID:   req.ChannelID,
+		ChannelType: req.ChannelType,
+		IsMuted:     req.IsMuted,
+		IsArchived:  req.IsArchived,
+		IsPinned:    req.IsPinned,
+	}
+	if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pref": pref})
+}
+
+func (s *Server) handleListChannelPrefs(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	prefs, err := s.store.ListChannelPrefs(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"prefs": prefs})
+}

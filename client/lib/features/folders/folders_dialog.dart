@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../brand/brand_config.dart';
 import '../../core/accounts/account_manager.dart';
 import '../../core/models/models.dart';
+import '../../theme/fdb_icons.dart';
 
 class FoldersDialog extends StatefulWidget {
   final AccountManager manager;
@@ -17,6 +19,7 @@ class _FoldersDialogState extends State<FoldersDialog> {
   final _nameCtrl = TextEditingController();
   final _selectedKeys = <String>{};
   String _selectedColor = '#16A34A';
+  String _selectedIconKey = FdbIconName.folderCustom.key;
   String? _editingId;
 
   static const _palette = [
@@ -39,6 +42,7 @@ class _FoldersDialogState extends State<FoldersDialog> {
       _editingId = f.id;
       _nameCtrl.text = f.name;
       _selectedColor = f.colorHex;
+      _selectedIconKey = FdbIconName.folderFromKey(f.iconName).key;
       _selectedKeys
         ..clear()
         ..addAll(f.channelKeys);
@@ -52,6 +56,7 @@ class _FoldersDialogState extends State<FoldersDialog> {
       id: _editingId ?? 'fld_${const Uuid().v4().substring(0, 6)}',
       name: name,
       colorHex: _selectedColor,
+      iconName: _selectedIconKey,
       sortOrder: (widget.manager.activeSession?.folders.length ?? 0) + 1,
       channelKeys: Set<String>.from(_selectedKeys),
     );
@@ -60,6 +65,7 @@ class _FoldersDialogState extends State<FoldersDialog> {
       _editingId = null;
       _nameCtrl.clear();
       _selectedKeys.clear();
+      _selectedIconKey = FdbIconName.folderCustom.key;
     });
   }
 
@@ -71,7 +77,7 @@ class _FoldersDialogState extends State<FoldersDialog> {
 
     return Dialog(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 640, maxHeight: 580),
+        constraints: const BoxConstraints(maxWidth: 680, maxHeight: 620),
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: Column(
@@ -79,14 +85,15 @@ class _FoldersDialogState extends State<FoldersDialog> {
             children: [
               Row(
                 children: [
-                  const Icon(Icons.folder_special_outlined),
+                  const FdbIcon(FdbIconName.settingsFolders,
+                      size: 22, color: BrandConfig.primaryColor),
                   const SizedBox(width: 8),
                   const Text('自定义标签分组管理',
                       style:
                           TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
                   const Spacer(),
                   IconButton(
-                    icon: const Icon(Icons.close),
+                    icon: const FdbIcon(FdbIconName.infoClose, size: 18),
                     onPressed: () => Navigator.pop(context),
                   ),
                 ],
@@ -111,16 +118,22 @@ class _FoldersDialogState extends State<FoldersDialog> {
                             ...folders.map((f) => ListTile(
                                   dense: true,
                                   leading: CircleAvatar(
-                                    radius: 10,
-                                    backgroundColor: _parseColor(f.colorHex),
+                                    radius: 15,
+                                    backgroundColor: _parseColor(f.colorHex)
+                                        .withValues(alpha: 0.16),
+                                    child: FdbIcon(
+                                      FdbIconName.folderFromKey(f.iconName),
+                                      size: 16,
+                                      color: _parseColor(f.colorHex),
+                                    ),
                                   ),
                                   title: Text(f.name),
                                   subtitle:
                                       Text('${f.channelKeys.length} 个会话'),
                                   onTap: () => _startEdit(f),
                                   trailing: IconButton(
-                                    icon: const Icon(Icons.delete_outline,
-                                        size: 18),
+                                    icon: const FdbIcon(FdbIconName.delete,
+                                        size: 17),
                                     onPressed: () async {
                                       await widget.manager.deleteFolder(f.id);
                                       setState(() {});
@@ -149,6 +162,47 @@ class _FoldersDialogState extends State<FoldersDialog> {
                             ),
                           ),
                           const SizedBox(height: 10),
+                          const Text('选择分组图标：',
+                              style: TextStyle(fontSize: 12.5)),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: FdbIconName.folderCatalog.map((icon) {
+                              final selected = _selectedIconKey == icon.key;
+                              return InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () => setState(
+                                    () => _selectedIconKey = icon.key),
+                                child: Container(
+                                  width: 34,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(8),
+                                    color: selected
+                                        ? _parseColor(_selectedColor)
+                                            .withValues(alpha: 0.18)
+                                        : Colors.transparent,
+                                    border: Border.all(
+                                      color: selected
+                                          ? _parseColor(_selectedColor)
+                                          : Theme.of(context).dividerColor,
+                                    ),
+                                  ),
+                                  child: Center(
+                                    child: FdbIcon(
+                                      icon,
+                                      size: 18,
+                                      color: selected
+                                          ? _parseColor(_selectedColor)
+                                          : null,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 10),
                           Wrap(
                             spacing: 8,
                             children: _palette
@@ -156,8 +210,8 @@ class _FoldersDialogState extends State<FoldersDialog> {
                                       onTap: () =>
                                           setState(() => _selectedColor = hex),
                                       child: Container(
-                                        width: 26,
-                                        height: 26,
+                                        width: 24,
+                                        height: 24,
                                         decoration: BoxDecoration(
                                           color: _parseColor(hex),
                                           shape: BoxShape.circle,
@@ -171,10 +225,10 @@ class _FoldersDialogState extends State<FoldersDialog> {
                                     ))
                                 .toList(),
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 10),
                           const Text('勾选包含的联系人与群聊：',
                               style: TextStyle(fontSize: 13)),
-                          const SizedBox(height: 6),
+                          const SizedBox(height: 4),
                           Expanded(
                             child: ListView(
                               children: convs.map((c) {

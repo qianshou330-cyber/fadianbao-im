@@ -26,6 +26,12 @@ type MemoryStore struct {
 	broadcastTasks map[string]*models.BroadcastTask
 	mediaFiles     map[string]*models.MediaFile
 	releases       []models.AppRelease
+	pinned         map[string]*models.PinnedMessage
+	reactions      map[string]map[string][]string
+	polls          map[string]*models.Poll
+	pollVotes      map[string]map[string][]int
+	scheduled      map[string]*models.ScheduledMessage
+	channelPrefs   map[string]models.ChannelPref
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -41,6 +47,12 @@ func NewMemoryStore() *MemoryStore {
 		quickReplies:   make(map[string]*models.QuickReply),
 		broadcastTasks: make(map[string]*models.BroadcastTask),
 		mediaFiles:     make(map[string]*models.MediaFile),
+		pinned:         make(map[string]*models.PinnedMessage),
+		reactions:      make(map[string]map[string][]string),
+		polls:          make(map[string]*models.Poll),
+		pollVotes:      make(map[string]map[string][]int),
+		scheduled:      make(map[string]*models.ScheduledMessage),
+		channelPrefs:   make(map[string]models.ChannelPref),
 	}
 }
 

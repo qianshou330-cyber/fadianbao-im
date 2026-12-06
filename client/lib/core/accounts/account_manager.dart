@@ -22,6 +22,7 @@ class AccountSession {
   List<ChatFolder> folders;
   List<QuickReplyTemplate> quickReplies;
   List<BroadcastTaskRecord> broadcastTasks;
+  List<ScheduledMessageItem> scheduledMessages;
   Map<String, List<ChatMessage>> messageCache;
 
   AccountSession({
@@ -33,15 +34,22 @@ class AccountSession {
     List<ChatFolder>? folders,
     List<QuickReplyTemplate>? quickReplies,
     List<BroadcastTaskRecord>? broadcastTasks,
+    List<ScheduledMessageItem>? scheduledMessages,
     Map<String, List<ChatMessage>>? messageCache,
   })  : conversations = conversations ?? [],
         folders = folders ?? [],
         quickReplies = quickReplies ?? [],
         broadcastTasks = broadcastTasks ?? [],
+        scheduledMessages = scheduledMessages ?? [],
         messageCache = messageCache ?? {};
 
-  int get totalUnread =>
-      conversations.fold<int>(0, (sum, c) => sum + c.unreadCount);
+  int get totalUnread => conversations
+      .where((c) => !c.isArchived)
+      .fold<int>(0, (sum, c) => sum + c.unreadCount);
+
+  int get archivedUnread => conversations
+      .where((c) => c.isArchived)
+      .fold<int>(0, (sum, c) => sum + c.unreadCount);
 }
 
 class AccountManager extends ChangeNotifier {
@@ -51,19 +59,31 @@ class AccountManager extends ChangeNotifier {
   static const _kMobileAllAlive = 'fdb_mobile_all_alive_v1';
   static const _kLastServerApi = 'fdb_last_server_api_v1';
   static const _kLastServerWs = 'fdb_last_server_ws_v1';
+  static const _kWallpaperPreset = 'fdb_wallpaper_preset_v2';
+  static const _kCustomWallpaperPath = 'fdb_custom_wallpaper_path_v2';
+  static const _kMinimizeToTray = 'fdb_minimize_to_tray_v2';
 
   final Map<String, AccountSession> _sessions = {};
   final _uuid = const Uuid();
+  Timer? _demoSchedulerTimer;
 
   String? _activeAccountId;
   String? _selectedChannelKey;
   String? _selectedFolderId;
   bool _recalledOnlyFilter = false;
   ThemeMode _themeMode = ThemeMode.light;
+  WallpaperPreset _wallpaperPreset = WallpaperPreset.emeraldPattern;
+  String _customWallpaperPath = '';
+  bool _minimizeToTrayOnClose = true;
   bool _mobileAllAlive = false;
   String _lastApiUrl = BrandConfig.defaultApiUrl;
   String _lastWsUrl = BrandConfig.defaultWsUrl;
   bool _initialized = false;
+
+  /// Optional desktop integration hooks (wired in main.dart on Windows).
+  void Function(String title, String body)? onDesktopNotify;
+  void Function(int totalUnread)? onUnreadChanged;
+  void Function(bool minimizeToTray)? onMinimizeToTrayChanged;
 
   // Demo-mode simulated admin state
   final List<Map<String, dynamic>> demoInvites = [
@@ -93,12 +113,33 @@ class AccountManager extends ChangeNotifier {
   String? get selectedFolderId => _selectedFolderId;
   bool get recalledOnlyFilter => _recalledOnlyFilter;
   ThemeMode get themeMode => _themeMode;
+  WallpaperPreset get wallpaperPreset => _wallpaperPreset;
+  String get customWallpaperPath => _customWallpaperPath;
+  bool get minimizeToTrayOnClose => _minimizeToTrayOnClose;
   bool get mobileAllAlive => _mobileAllAlive;
   String get lastApiUrl => _lastApiUrl;
   String get lastWsUrl => _lastWsUrl;
 
+  int get grandTotalUnread =>
+      _sessions.values.fold<int>(0, (sum, s) => sum + s.totalUnread);
+
   bool get _isDesktop =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+
+  @override
+  void dispose() {
+    _demoSchedulerTimer?.cancel();
+    _demoSchedulerTimer = null;
+    for (final s in _sessions.values) {
+      _disconnectSdk(s);
+    }
+    super.dispose();
+  }
+
+  void _emitChanges() {
+    onUnreadChanged?.call(grandTotalUnread);
+    notifyListeners();
+  }
 
   ChatConversation? get selectedConversation {
     final s = activeSession;
@@ -118,10 +159,23 @@ class AccountManager extends ChangeNotifier {
     return all.where((m) => m.isRecalled).toList();
   }
 
-  List<ChatConversation> filteredConversations(String searchQuery) {
+  List<ChatConversation> get archivedConversations {
     final s = activeSession;
     if (s == null) return const [];
+    return s.conversations.where((c) => c.isArchived).toList();
+  }
+
+  List<ChatConversation> filteredConversations(
+    String searchQuery, {
+    bool includeArchived = false,
+  }) {
+    final s = activeSession;
+    if (s == null) return const [];
+    final q = searchQuery.trim().toLowerCase();
     Iterable<ChatConversation> list = s.conversations;
+    if (q.isEmpty && !includeArchived) {
+      list = list.where((c) => !c.isArchived);
+    }
     if (_selectedFolderId != null) {
       final folder = s.folders.where((f) => f.id == _selectedFolderId);
       if (folder.isNotEmpty) {
@@ -129,14 +183,23 @@ class AccountManager extends ChangeNotifier {
         list = list.where((c) => keys.contains(c.channelKey));
       }
     }
-    final q = searchQuery.trim().toLowerCase();
     if (q.isNotEmpty) {
       list = list.where((c) =>
           c.title.toLowerCase().contains(q) ||
           c.lastMessage.toLowerCase().contains(q) ||
-          c.subtitle.toLowerCase().contains(q));
+          c.subtitle.toLowerCase().contains(q) ||
+          c.draftText.toLowerCase().contains(q));
     }
     return list.toList();
+  }
+
+  List<ScheduledMessageItem> pendingScheduledFor(ChatConversation conv) {
+    final s = activeSession;
+    if (s == null) return const [];
+    return s.scheduledMessages
+        .where((m) =>
+            m.channelKey == conv.channelKey && m.status == 'pending')
+        .toList();
   }
 
   Future<void> initialize() async {
@@ -149,6 +212,10 @@ class AccountManager extends ChangeNotifier {
     } else {
       _themeMode = ThemeMode.light;
     }
+    _wallpaperPreset =
+        WallpaperPreset.fromKey(prefs.getString(_kWallpaperPreset));
+    _customWallpaperPath = prefs.getString(_kCustomWallpaperPath) ?? '';
+    _minimizeToTrayOnClose = prefs.getBool(_kMinimizeToTray) ?? true;
     _mobileAllAlive = prefs.getBool(_kMobileAllAlive) ?? false;
     _lastApiUrl = prefs.getString(_kLastServerApi) ?? BrandConfig.defaultApiUrl;
     _lastWsUrl = prefs.getString(_kLastServerWs) ?? BrandConfig.defaultWsUrl;
@@ -174,14 +241,15 @@ class AccountManager extends ChangeNotifier {
       if (!active.connected && !active.profile.isDemo) {
         unawaited(_connectSdk(active));
       }
-      if (active.conversations.isNotEmpty) {
-        _selectedChannelKey = active.conversations.first.channelKey;
-        await _loadMessagesFor(active, active.conversations.first);
+      final visible = active.conversations.where((c) => !c.isArchived).toList();
+      if (visible.isNotEmpty) {
+        _selectedChannelKey = visible.first.channelKey;
+        await _loadMessagesFor(active, visible.first);
       }
     }
 
     _initialized = true;
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
@@ -193,7 +261,28 @@ class AccountManager extends ChangeNotifier {
           ? 'dark'
           : (mode == ThemeMode.system ? 'system' : 'light'),
     );
-    notifyListeners();
+    _emitChanges();
+  }
+
+  Future<void> setWallpaper(WallpaperPreset preset, {String? customPath}) async {
+    _wallpaperPreset = preset;
+    if (customPath != null) {
+      _customWallpaperPath = customPath;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kWallpaperPreset, preset.key);
+    if (customPath != null) {
+      await prefs.setString(_kCustomWallpaperPath, customPath);
+    }
+    _emitChanges();
+  }
+
+  Future<void> setMinimizeToTrayOnClose(bool enabled) async {
+    _minimizeToTrayOnClose = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kMinimizeToTray, enabled);
+    onMinimizeToTrayChanged?.call(enabled);
+    _emitChanges();
   }
 
   Future<void> setMobileAllAlive(bool enabled) async {
@@ -213,7 +302,7 @@ class AccountManager extends ChangeNotifier {
         }
       }
     }
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> saveLastServer(String apiUrl, String wsUrl) async {
@@ -245,6 +334,7 @@ class AccountManager extends ChangeNotifier {
     final convs = await db.listConversations();
     final folders = await db.listFolders();
     final qrs = await db.listQuickReplies();
+    final scheduled = await db.listScheduledMessages();
     final session = AccountSession(
       profile: profile,
       db: db,
@@ -252,18 +342,58 @@ class AccountManager extends ChangeNotifier {
       conversations: convs,
       folders: folders,
       quickReplies: qrs,
+      scheduledMessages: scheduled,
     );
     _sessions[profile.accountId] = session;
+    await _ensureSavedMessagesChannel(session);
     if (connectNow && !profile.isDemo) {
       unawaited(_connectSdk(session));
     }
     return session;
   }
 
+  Future<ChatConversation> _ensureSavedMessagesChannel(
+      AccountSession session) async {
+    final savedKey = '${ChannelTypes.person}:${session.profile.uid}';
+    final idx =
+        session.conversations.indexWhere((c) => c.channelKey == savedKey);
+    if (idx >= 0) {
+      final existing = session.conversations[idx];
+      if (!existing.isSavedMessages) {
+        final updated = existing.copyWith(isSavedMessages: true, isPinned: true);
+        await session.db.upsertConversation(updated);
+        session.conversations = await session.db.listConversations();
+        return updated;
+      }
+      return existing;
+    }
+    final saved = ChatConversation(
+      channelId: session.profile.uid,
+      channelType: ChannelTypes.person,
+      title: '收藏夹（Saved Messages）',
+      subtitle: '私有云笔记 · 跨端随手备忘',
+      lastMessage: '把重要文件、链接、备忘发给自己随时查阅',
+      lastMessageAt: DateTime.now(),
+      isPinned: true,
+      isSavedMessages: true,
+      memberCount: 1,
+    );
+    await session.db.upsertConversation(saved);
+    session.conversations = await session.db.listConversations();
+    return saved;
+  }
+
+  Future<void> openSavedMessages() async {
+    final s = activeSession;
+    if (s == null) return;
+    final saved = await _ensureSavedMessagesChannel(s);
+    await selectConversation(saved);
+  }
+
   Future<void> _connectSdk(AccountSession session) async {
     if (session.profile.isDemo) {
       session.connected = true;
-      notifyListeners();
+      _emitChanges();
       return;
     }
     try {
@@ -278,11 +408,11 @@ class AccountManager extends ChangeNotifier {
       ));
       sdk.addEventListener<ConnectResult>(WuKongEvent.connect, (_) {
         session.connected = true;
-        notifyListeners();
+        _emitChanges();
       });
       sdk.addEventListener<DisconnectInfo>(WuKongEvent.disconnect, (_) {
         session.connected = false;
-        notifyListeners();
+        _emitChanges();
       });
       sdk.addEventListener<Message>(WuKongEvent.message, (Message msg) {
         unawaited(_handleIncomingWuKongMessage(session, msg));
@@ -290,10 +420,10 @@ class AccountManager extends ChangeNotifier {
       session.sdk = sdk;
       await sdk.connect();
       session.connected = true;
-      notifyListeners();
+      _emitChanges();
     } catch (_) {
       session.connected = false;
-      notifyListeners();
+      _emitChanges();
     }
   }
 
@@ -321,7 +451,6 @@ class AccountManager extends ChangeNotifier {
     }
     final type = (payload['type'] as int?) ?? MsgTypes.text;
     final chType = raw.channelType.value;
-    // For 1v1 incoming from peer, peer channelId is fromUid
     final effectiveChannelId =
         (chType == ChannelTypes.person && raw.fromUid != session.profile.uid)
             ? raw.fromUid
@@ -332,8 +461,7 @@ class AccountManager extends ChangeNotifier {
       final opUid = (payload['operator_uid'] as String?) ?? raw.fromUid;
       final policy = (payload['anti_recall_policy'] as String?) ??
           session.profile.antiRecallPolicy;
-      final retain =
-          policy == 'all_users' || session.profile.isAdmin;
+      final retain = policy == 'all_users' || session.profile.isAdmin;
       await session.db.applyRecallSignal(
         messageId: targetId,
         recalledBy: opUid,
@@ -361,8 +489,56 @@ class AccountManager extends ChangeNotifier {
       return;
     }
 
+    if (type == MsgTypes.pinCmd) {
+      final action = (payload['action'] as String?) ?? 'pin';
+      if (action == 'unpin') {
+        await session.db.clearPinnedMessage(effectiveChannelId, chType);
+      } else {
+        await session.db.setPinnedMessage(
+          effectiveChannelId,
+          chType,
+          (payload['target_msg_id'] as String?) ?? '',
+          (payload['preview_text'] as String?) ?? '',
+        );
+      }
+      await _refreshSessionView(session, effectiveChannelId, chType);
+      return;
+    }
+
+    if (type == MsgTypes.reactionCmd) {
+      final targetId = (payload['target_msg_id'] as String?) ?? '';
+      final reactions = ChatMessage.parseReactionsMap(payload['reactions']);
+      await session.db.setMessageReactions(targetId, reactions);
+      await _refreshSessionView(session, effectiveChannelId, chType);
+      return;
+    }
+
+    if (type == MsgTypes.pollVoteCmd) {
+      final rawPoll = payload['poll'];
+      if (rawPoll is Map<String, dynamic>) {
+        final poll = PollModel.fromJson(rawPoll);
+        await session.db.updatePollData(poll);
+        await _refreshSessionView(session, effectiveChannelId, chType);
+      }
+      return;
+    }
+
+    // Parse regular / v2 content message
     final msgId = (payload['message_id'] as String?) ??
         (raw.messageId.isNotEmpty ? raw.messageId : _uuid.v4());
+    PollModel? pollData;
+    if (payload['poll'] is Map<String, dynamic>) {
+      pollData = PollModel.fromJson(payload['poll'] as Map<String, dynamic>);
+    }
+    List<MergedForwardRecord> merged = [];
+    if (payload['merged_records'] is List) {
+      merged = (payload['merged_records'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(MergedForwardRecord.fromJson)
+          .toList();
+    }
+
+    final text = (payload['text'] as String?) ?? '';
     final chatMsg = ChatMessage(
       messageId: msgId,
       channelId: effectiveChannelId,
@@ -370,13 +546,16 @@ class AccountManager extends ChangeNotifier {
       fromUid: raw.fromUid,
       fromName: (payload['from_name'] as String?) ?? raw.fromUid,
       msgType: type,
-      text: (payload['text'] as String?) ?? '',
+      text: text,
       mediaUrl: (payload['url'] as String?) ?? '',
       fileName: (payload['file_name'] as String?) ?? '',
       fileSize: (payload['file_size'] as int?) ?? 0,
       durationMs: (payload['duration_ms'] as int?) ?? 0,
       replyToId: (payload['reply_to_id'] as String?) ?? '',
       replyPreview: (payload['reply_preview'] as String?) ?? '',
+      forwardedFrom: (payload['forwarded_from'] as String?) ?? '',
+      mergedRecords: merged,
+      pollData: pollData,
       createdAt: raw.timestamp > 0
           ? DateTime.fromMillisecondsSinceEpoch(raw.timestamp * 1000)
           : DateTime.now(),
@@ -391,20 +570,37 @@ class AccountManager extends ChangeNotifier {
     final existingIdx =
         session.conversations.indexWhere((c) => c.channelKey == key);
     final prev = existingIdx >= 0 ? session.conversations[existingIdx] : null;
-    final updatedConv = ChatConversation(
-      channelId: effectiveChannelId,
-      channelType: chType,
-      title: prev?.title ?? effectiveChannelId,
-      subtitle: prev?.subtitle ?? (chType == ChannelTypes.group ? '私有群聊' : '在线'),
+    final mentionsMe = raw.fromUid != session.profile.uid &&
+        (text.contains('@${session.profile.username}') ||
+            text.contains('@${session.profile.nickname}') ||
+            text.contains('@所有人'));
+
+    final updatedConv = (prev ??
+            ChatConversation(
+              channelId: effectiveChannelId,
+              channelType: chType,
+              title: effectiveChannelId,
+              subtitle: chType == ChannelTypes.group ? '私有群聊' : '在线',
+              lastMessageAt: chatMsg.createdAt,
+            ))
+        .copyWith(
       lastMessage: chatMsg.previewText,
       lastMessageAt: chatMsg.createdAt,
       unreadCount: isCurrentFocused ? 0 : ((prev?.unreadCount ?? 0) + 1),
-      isPinned: prev?.isPinned ?? false,
-      hasRecalled: prev?.hasRecalled ?? false,
-      memberCount: prev?.memberCount ?? 2,
+      hasUnreadMention: isCurrentFocused
+          ? false
+          : ((prev?.hasUnreadMention ?? false) || mentionsMe),
     );
     await session.db.upsertConversation(updatedConv);
     await _refreshSessionView(session, effectiveChannelId, chType);
+
+    // Desktop toast notification (respect mute setting)
+    if (raw.fromUid != session.profile.uid && !updatedConv.isMuted) {
+      onDesktopNotify?.call(
+        updatedConv.title,
+        '${chatMsg.fromName}: ${chatMsg.previewText}',
+      );
+    }
   }
 
   Future<void> _refreshSessionView(
@@ -413,7 +609,8 @@ class AccountManager extends ChangeNotifier {
     final key = '$channelType:$channelId';
     session.messageCache[key] =
         await session.db.listMessages(channelId, channelType);
-    notifyListeners();
+    session.scheduledMessages = await session.db.listScheduledMessages();
+    _emitChanges();
   }
 
   Future<void> loginToServer({
@@ -483,12 +680,13 @@ class AccountManager extends ChangeNotifier {
     _selectedFolderId = null;
     await _syncRemoteAccountData(session);
     await _persistAccounts();
-    if (session.conversations.isNotEmpty) {
-      await selectConversation(session.conversations.first);
+    final visible = session.conversations.where((c) => !c.isArchived).toList();
+    if (visible.isNotEmpty) {
+      await selectConversation(visible.first);
     } else {
       _selectedChannelKey = null;
     }
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> _syncRemoteAccountData(AccountSession session) async {
@@ -535,18 +733,37 @@ class AccountManager extends ChangeNotifier {
           id: rf['id'] as String,
           name: rf['name'] as String,
           colorHex: (rf['color_hex'] as String?) ?? '#16A34A',
-          iconName: (rf['icon_name'] as String?) ?? 'folder',
+          iconName: (rf['icon_name'] as String?) ?? 'folder_custom',
           sortOrder: (rf['sort_order'] as int?) ?? 0,
           channelKeys: items,
         ));
       }
+      // Sync channel prefs (mute / archive / pin)
+      final prefs = await api.listChannelPrefs();
+      for (final pf in prefs) {
+        await session.db.updateChannelPrefs(
+          pf['channel_id'] as String,
+          (pf['channel_type'] as int?) ?? ChannelTypes.person,
+          isMuted: (pf['is_muted'] as bool?) ?? false,
+          isArchived: (pf['is_archived'] as bool?) ?? false,
+          isPinned: (pf['is_pinned'] as bool?) ?? false,
+        );
+      }
+      // Sync server-side scheduled messages
+      final remoteScheduled = await api.listScheduledMessages();
+      for (final sm in remoteScheduled) {
+        await session.db.upsertScheduledMessage(sm);
+      }
+
+      await _ensureSavedMessagesChannel(session);
       session.conversations = await session.db.listConversations();
       session.folders = await session.db.listFolders();
+      session.scheduledMessages = await session.db.listScheduledMessages();
     } catch (_) {}
   }
 
-  /// Launches a full interactive 2-account local workspace so users can test
-  /// every single FaDianBao feature immediately after installing the .exe/.apk.
+  /// Launches a full interactive 2-account local workspace showcasing every
+  /// v2.0.0 feature immediately offline.
   Future<void> startLocalDemoWorkspace({bool useInMemoryDb = false}) async {
     final now = DateTime.now();
 
@@ -592,10 +809,10 @@ class AccountManager extends ChangeNotifier {
       customDbPath: useInMemoryDb ? ':memory:' : null,
     );
 
-    if (mainSession.conversations.isEmpty) {
+    if (mainSession.conversations.length <= 1) {
       await _seedMainDemoAccount(mainSession, now);
     }
-    if (subSession.conversations.isEmpty) {
+    if (subSession.conversations.length <= 1) {
       await _seedSubDemoAccount(subSession, now);
     }
 
@@ -604,13 +821,17 @@ class AccountManager extends ChangeNotifier {
     if (!useInMemoryDb) {
       await _persistAccounts();
     }
-    if (mainSession.conversations.isNotEmpty) {
-      await selectConversation(mainSession.conversations.first);
-    }
-    notifyListeners();
+    // Prefer opening VIP client demo chat first so users see pinned msg + reactions + anti-recall immediately
+    final firstChat = mainSession.conversations.firstWhere(
+      (c) => c.channelId == 'u_chenan',
+      orElse: () => mainSession.conversations.first,
+    );
+    await selectConversation(firstChat);
+    _emitChanges();
   }
 
   Future<void> _seedMainDemoAccount(AccountSession s, DateTime now) async {
+    final saved = await _ensureSavedMessagesChannel(s);
     final c1 = ChatConversation(
       channelId: 'u_chenan',
       channelType: ChannelTypes.person,
@@ -621,15 +842,18 @@ class AccountManager extends ChangeNotifier {
       unreadCount: 0,
       isPinned: true,
       hasRecalled: true,
+      pinnedMessageId: 'demo_m2',
+      pinnedPreview: '所有消息都走咱们自己部署的私有节点，数据完全留存在自己手里。',
     );
     final c2 = ChatConversation(
       channelId: 'g_core_ops',
       channelType: ChannelTypes.group,
       title: '发电报核心研发群',
       subtitle: '18 位成员 · 6 人在线',
-      lastMessage: '周工：Windows 安装包和 Android APK 都已打通！',
-      lastMessageAt: now.subtract(const Duration(minutes: 14)),
+      lastMessage: '[投票] v2.0.0 上线后最先体验哪个新功能？',
+      lastMessageAt: now.subtract(const Duration(minutes: 10)),
       unreadCount: 3,
+      hasUnreadMention: true,
       isPinned: true,
       memberCount: 18,
     );
@@ -641,30 +865,74 @@ class AccountManager extends ChangeNotifier {
       lastMessage: '好的，明天上午把私有部署清单同步给团队。',
       lastMessageAt: now.subtract(const Duration(hours: 1)),
       unreadCount: 1,
+      draftText: '收到，我稍后把 v2.0.0 更新清单发你',
     );
     final c4 = ChatConversation(
       channelId: 'g_vip_channel',
       channelType: ChannelTypes.group,
       title: '重点客户通知群',
       subtitle: '42 位成员',
-      lastMessage: '欢迎使用发电报私有化多端工作台！',
+      lastMessage: '欢迎使用发电报 v2.0.0 私有化多端工作台！',
       lastMessageAt: now.subtract(const Duration(hours: 3)),
+      isMuted: true,
       memberCount: 42,
     );
+    final cArchived = ChatConversation(
+      channelId: 'g_archive_2025',
+      channelType: ChannelTypes.group,
+      title: '历史归档项目群',
+      subtitle: '12 位成员 · 已归档',
+      lastMessage: '项目验收材料已全部归档留存。',
+      lastMessageAt: now.subtract(const Duration(days: 2)),
+      isArchived: true,
+      memberCount: 12,
+    );
 
-    for (final c in [c1, c2, c3, c4]) {
+    for (final c in [c1, c2, c3, c4, cArchived]) {
       await s.db.upsertConversation(c);
     }
 
+    const demoPoll = PollModel(
+      pollId: 'poll_demo_v2',
+      messageId: 'demo_g_poll',
+      channelId: 'g_core_ops',
+      channelType: ChannelTypes.group,
+      creatorUid: 'u_zhou',
+      question: 'v2.0.0 上线后最先体验哪个新功能？',
+      allowMultiple: false,
+      isAnonymous: false,
+      options: [
+        PollOptionModel(
+            index: 0, text: '系统托盘驻留 + Ctrl+K 极速切换', voterUids: ['u_zhou', 'u_li']),
+        PollOptionModel(
+            index: 1, text: '群投票 + 服务端定时发送', voterUids: ['u_wang']),
+        PollOptionModel(
+            index: 2, text: '防撤回留存 + 合并转发卡片', voterUids: ['u_zhao', 'u_qian', 'u_sun']),
+      ],
+    );
+
     final seedMsgs = [
+      ChatMessage(
+        messageId: 'demo_saved_1',
+        channelId: saved.channelId,
+        channelType: saved.channelType,
+        fromUid: s.profile.uid,
+        fromName: s.profile.nickname,
+        text: '这里是你的专属「收藏夹（Saved Messages）」，支持随手保存备忘、截图、文件和跨会话转发消息。',
+        createdAt: now.subtract(const Duration(hours: 4)),
+      ),
       ChatMessage(
         messageId: 'demo_m1',
         channelId: 'u_chenan',
         channelType: ChannelTypes.person,
         fromUid: 'u_chenan',
         fromName: '陈安（VIP 客户）',
-        text: '林总，发电报客户端桌面端和手机端装好了，消息速度非常快！',
-        createdAt: now.subtract(const Duration(minutes: 18)),
+        text: '林总，发电报客户端桌面端和手机端装好了，消息速度非常快！官网文档 https://github.com/qianshou330-cyber/fadianbao-im 也看过了。',
+        reactions: const {
+          '👍': ['u_demo_main', 'u_chenan'],
+          '🔥': ['u_demo_main'],
+        },
+        createdAt: now.subtract(const Duration(days: 1, minutes: 18)),
       ),
       ChatMessage(
         messageId: 'demo_m2',
@@ -705,8 +973,19 @@ class AccountManager extends ChangeNotifier {
         channelType: ChannelTypes.group,
         fromUid: 'u_zhou',
         fromName: '周工',
-        text: 'Windows 安装包和 Android APK 都已打通！右键任意消息可测试「撤回 → 防撤回本地留存原文」。',
+        text: '@linmo Windows 安装包和 Android APK 都已升级到 v2.0.0！支持右侧共享媒体抽屉、合并转发、群投票和定时消息。',
         createdAt: now.subtract(const Duration(minutes: 14)),
+      ),
+      ChatMessage(
+        messageId: 'demo_g_poll',
+        channelId: 'g_core_ops',
+        channelType: ChannelTypes.group,
+        fromUid: 'u_zhou',
+        fromName: '周工',
+        msgType: MsgTypes.poll,
+        text: '[投票] ${demoPoll.question}',
+        pollData: demoPoll,
+        createdAt: now.subtract(const Duration(minutes: 10)),
       ),
       ChatMessage(
         messageId: 'demo_s1',
@@ -723,9 +1002,18 @@ class AccountManager extends ChangeNotifier {
         channelType: ChannelTypes.group,
         fromUid: s.profile.uid,
         fromName: s.profile.nickname,
-        text: '欢迎使用发电报私有化多端工作台！',
+        text: '欢迎使用发电报 v2.0.0 私有化多端工作台！',
         isReadByPeer: true,
         createdAt: now.subtract(const Duration(hours: 3)),
+      ),
+      ChatMessage(
+        messageId: 'demo_arc_1',
+        channelId: 'g_archive_2025',
+        channelType: ChannelTypes.group,
+        fromUid: 'u_zhou',
+        fromName: '周工',
+        text: '项目验收材料已全部归档留存。',
+        createdAt: now.subtract(const Duration(days: 2)),
       ),
     ];
     for (final m in seedMsgs) {
@@ -736,7 +1024,7 @@ class AccountManager extends ChangeNotifier {
       id: 'fld_vip',
       name: 'VIP 客户',
       colorHex: '#16A34A',
-      iconName: 'star',
+      iconName: 'folder_favorite',
       sortOrder: 1,
       channelKeys: {c1.channelKey, c3.channelKey},
     ));
@@ -744,7 +1032,7 @@ class AccountManager extends ChangeNotifier {
       id: 'fld_groups',
       name: '核心群组',
       colorHex: '#0EA5E9',
-      iconName: 'groups',
+      iconName: 'folder_group',
       sortOrder: 2,
       channelKeys: {c2.channelKey, c4.channelKey},
     ));
@@ -753,7 +1041,7 @@ class AccountManager extends ChangeNotifier {
       id: 'qr_1',
       category: '客户问候',
       title: '节日问候模板',
-      content: '你好 {nickname}，感谢一直以来对我们的支持，发电报新版本已发布，欢迎体验！',
+      content: '你好 {nickname}，感谢一直以来对我们的支持，发电报 v2.0.0 新版本已发布，欢迎体验！',
     ));
     await s.db.saveQuickReply(const QuickReplyTemplate(
       id: 'qr_2',
@@ -765,9 +1053,11 @@ class AccountManager extends ChangeNotifier {
     s.conversations = await s.db.listConversations();
     s.folders = await s.db.listFolders();
     s.quickReplies = await s.db.listQuickReplies();
+    s.scheduledMessages = await s.db.listScheduledMessages();
   }
 
   Future<void> _seedSubDemoAccount(AccountSession s, DateTime now) async {
+    await _ensureSavedMessagesChannel(s);
     final c = ChatConversation(
       channelId: 'u_guest_09',
       channelType: ChannelTypes.person,
@@ -805,13 +1095,16 @@ class AccountManager extends ChangeNotifier {
     if (!next.profile.isDemo && !next.connected) {
       unawaited(_connectSdk(next));
     }
-    if (next.conversations.isNotEmpty) {
+    final visible = next.conversations.where((c) => !c.isArchived).toList();
+    if (visible.isNotEmpty) {
+      await selectConversation(visible.first);
+    } else if (next.conversations.isNotEmpty) {
       await selectConversation(next.conversations.first);
     } else {
       _selectedChannelKey = null;
     }
     await _persistAccounts();
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> removeAccount(String accountId) async {
@@ -829,17 +1122,17 @@ class AccountManager extends ChangeNotifier {
       }
     }
     await _persistAccounts();
-    notifyListeners();
+    _emitChanges();
   }
 
   void selectFolder(String? folderId) {
     _selectedFolderId = folderId;
-    notifyListeners();
+    _emitChanges();
   }
 
   void toggleRecalledOnlyFilter() {
     _recalledOnlyFilter = !_recalledOnlyFilter;
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> selectConversation(ChatConversation conv) async {
@@ -860,8 +1153,23 @@ class AccountManager extends ChangeNotifier {
             lastMsgId: lastId,
           )
           .catchError((_) {}));
+      // Fetch latest pinned message from server
+      unawaited(api
+          .getPinnedMessage(conv.channelId, conv.channelType)
+          .then((pin) async {
+        if (pin != null && (pin['message_id'] as String?)?.isNotEmpty == true) {
+          await s.db.setPinnedMessage(
+            conv.channelId,
+            conv.channelType,
+            pin['message_id'] as String,
+            (pin['preview_text'] as String?) ?? '',
+          );
+          s.conversations = await s.db.listConversations();
+          _emitChanges();
+        }
+      }).catchError((_) {}));
     }
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> _loadMessagesFor(
@@ -871,13 +1179,25 @@ class AccountManager extends ChangeNotifier {
         final api = ApiClient(session.profile.apiUrl,
             jwtToken: session.profile.jwtToken);
         final resp = await api.fetchHistory(conv.channelId, conv.channelType);
-        final list = ((resp['messages'] as List?) ?? []).cast<Map<String, dynamic>>();
+        final list =
+            ((resp['messages'] as List?) ?? []).cast<Map<String, dynamic>>();
         for (final raw in list) {
           Map<String, dynamic> p = {};
           try {
             p = jsonDecode((raw['payload_json'] as String?) ?? '{}')
                 as Map<String, dynamic>;
           } catch (_) {}
+          PollModel? pollData;
+          if (p['poll'] is Map<String, dynamic>) {
+            pollData = PollModel.fromJson(p['poll'] as Map<String, dynamic>);
+          }
+          List<MergedForwardRecord> merged = [];
+          if (p['merged_records'] is List) {
+            merged = (p['merged_records'] as List)
+                .whereType<Map<String, dynamic>>()
+                .map(MergedForwardRecord.fromJson)
+                .toList();
+          }
           final msg = ChatMessage(
             messageId: raw['message_id'] as String,
             channelId: conv.channelId,
@@ -899,6 +1219,9 @@ class AccountManager extends ChangeNotifier {
                 ? DateTime.tryParse(raw['recalled_at'] as String)
                 : null,
             isRedacted: (p['redacted'] as bool?) ?? false,
+            forwardedFrom: (p['forwarded_from'] as String?) ?? '',
+            mergedRecords: merged,
+            pollData: pollData,
             createdAt: DateTime.tryParse((raw['created_at'] as String?) ?? '') ??
                 DateTime.now(),
           );
@@ -908,6 +1231,15 @@ class AccountManager extends ChangeNotifier {
     }
     session.messageCache[conv.channelKey] =
         await session.db.listMessages(conv.channelId, conv.channelType);
+  }
+
+  Future<void> saveDraft(ChatConversation conv, String draftText) async {
+    final s = activeSession;
+    if (s == null) return;
+    if (conv.draftText == draftText) return;
+    await s.db.updateDraft(conv.channelId, conv.channelType, draftText);
+    s.conversations = await s.db.listConversations();
+    notifyListeners();
   }
 
   Future<void> sendMessage({
@@ -920,6 +1252,9 @@ class AccountManager extends ChangeNotifier {
     int fileSize = 0,
     int durationMs = 0,
     ChatMessage? replyTo,
+    String forwardedFrom = '',
+    List<MergedForwardRecord> mergedRecords = const [],
+    PollModel? pollData,
   }) async {
     final s = activeSession;
     if (s == null) return;
@@ -941,6 +1276,9 @@ class AccountManager extends ChangeNotifier {
       durationMs: durationMs,
       replyToId: replyTo?.messageId ?? '',
       replyPreview: replyTo?.previewText ?? '',
+      forwardedFrom: forwardedFrom,
+      mergedRecords: mergedRecords,
+      pollData: pollData,
       createdAt: now,
     );
 
@@ -949,6 +1287,7 @@ class AccountManager extends ChangeNotifier {
       lastMessage: msg.previewText,
       lastMessageAt: now,
       unreadCount: 0,
+      draftText: '',
     ));
     await _refreshSessionView(s, conv.channelId, conv.channelType);
 
@@ -968,6 +1307,10 @@ class AccountManager extends ChangeNotifier {
           if (durationMs > 0) 'duration_ms': durationMs,
           if (replyTo != null) 'reply_to_id': replyTo.messageId,
           if (replyTo != null) 'reply_preview': replyTo.previewText,
+          if (forwardedFrom.isNotEmpty) 'forwarded_from': forwardedFrom,
+          if (mergedRecords.isNotEmpty)
+            'merged_records': mergedRecords.map((r) => r.toJson()).toList(),
+          if (pollData != null) 'poll': pollData.toJson(),
         },
       );
     }
@@ -977,6 +1320,7 @@ class AccountManager extends ChangeNotifier {
     required ChatConversation conv,
     required File file,
     required int msgType,
+    String caption = '',
     int durationMs = 0,
   }) async {
     final s = activeSession;
@@ -996,7 +1340,9 @@ class AccountManager extends ChangeNotifier {
     }
     await sendMessage(
       conv: conv,
-      text: msgType == MsgTypes.voice ? '语音消息' : '',
+      text: caption.isNotEmpty
+          ? caption
+          : (msgType == MsgTypes.voice ? '语音消息' : ''),
       msgType: msgType,
       mediaUrl: mediaUrl,
       localPath: file.path,
@@ -1049,13 +1395,510 @@ class AccountManager extends ChangeNotifier {
     await _refreshSessionView(s, msg.channelId, msg.channelType);
   }
 
+  // ---- v2.0.0 Pin / Reactions / Forward / Polls / Scheduled / Channel Prefs ----
+
+  Future<void> pinMessage(ChatConversation conv, ChatMessage msg) async {
+    final s = activeSession;
+    if (s == null) return;
+    await s.db.setPinnedMessage(
+      conv.channelId,
+      conv.channelType,
+      msg.messageId,
+      msg.previewText,
+    );
+    s.conversations = await s.db.listConversations();
+    _emitChanges();
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      unawaited(api
+          .pinMessage(
+            channelId: conv.channelId,
+            channelType: conv.channelType,
+            messageId: msg.messageId,
+            previewText: msg.previewText,
+          )
+          .catchError((_) => <String, dynamic>{}));
+    }
+  }
+
+  Future<void> unpinMessage(ChatConversation conv) async {
+    final s = activeSession;
+    if (s == null) return;
+    await s.db.clearPinnedMessage(conv.channelId, conv.channelType);
+    s.conversations = await s.db.listConversations();
+    _emitChanges();
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      unawaited(api
+          .unpinMessage(conv.channelId, conv.channelType)
+          .catchError((_) {}));
+    }
+  }
+
+  Future<void> toggleReaction(ChatMessage msg, String emoji) async {
+    final s = activeSession;
+    if (s == null) return;
+    await s.db.toggleLocalReaction(msg.messageId, s.profile.uid, emoji);
+    await _refreshSessionView(s, msg.channelId, msg.channelType);
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      try {
+        final serverReactions = await api.toggleReaction(
+          messageId: msg.messageId,
+          channelId: msg.channelId,
+          channelType: msg.channelType,
+          emoji: emoji,
+        );
+        await s.db.setMessageReactions(msg.messageId, serverReactions);
+        await _refreshSessionView(s, msg.channelId, msg.channelType);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> forwardMessages({
+    required List<ChatMessage> messages,
+    required List<ChatConversation> targets,
+    required bool hideSender,
+    required bool mergeCard,
+    required String sourceTitle,
+  }) async {
+    final s = activeSession;
+    if (s == null || messages.isEmpty || targets.isEmpty) return;
+
+    final sorted = List<ChatMessage>.from(messages)
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      await api.forwardMessages(
+        targets: targets
+            .map((t) => {
+                  'channel_id': t.channelId,
+                  'channel_type': t.channelType,
+                })
+            .toList(),
+        messages: sorted
+            .map((m) => {
+                  'from_name': m.fromName.isNotEmpty ? m.fromName : m.fromUid,
+                  'text': m.text.isNotEmpty ? m.text : m.previewText,
+                  'msg_type': m.msgType,
+                  'media_url': m.mediaUrl,
+                  'file_name': m.fileName,
+                })
+            .toList(),
+        hideSender: hideSender,
+        mergeCard: mergeCard,
+        sourceTitle: sourceTitle,
+      );
+    }
+
+    // Mirror locally immediately in SQLite for both demo & live sessions
+    for (final target in targets) {
+      if (mergeCard) {
+        final records = sorted
+            .map((m) => MergedForwardRecord(
+                  fromName: hideSender
+                      ? '匿名成员'
+                      : (m.fromName.isNotEmpty ? m.fromName : m.fromUid),
+                  text: m.text.isNotEmpty ? m.text : m.previewText,
+                  msgType: m.msgType,
+                ))
+            .toList();
+        final msg = ChatMessage(
+          messageId: _uuid.v4(),
+          channelId: target.channelId,
+          channelType: target.channelType,
+          fromUid: s.profile.uid,
+          fromName: s.profile.nickname,
+          msgType: MsgTypes.mergedForward,
+          text: '${sourceTitle.isNotEmpty ? sourceTitle : '会话'}的聊天记录',
+          mergedRecords: records,
+          createdAt: DateTime.now(),
+        );
+        await s.db.insertMessage(msg);
+        await s.db.upsertConversation(target.copyWith(
+          lastMessage: msg.previewText,
+          lastMessageAt: msg.createdAt,
+        ));
+        await _refreshSessionView(s, target.channelId, target.channelType);
+      } else {
+        for (final orig in sorted) {
+          final fwdName = hideSender
+              ? ''
+              : (orig.fromName.isNotEmpty ? orig.fromName : orig.fromUid);
+          final msg = ChatMessage(
+            messageId: _uuid.v4(),
+            channelId: target.channelId,
+            channelType: target.channelType,
+            fromUid: s.profile.uid,
+            fromName: s.profile.nickname,
+            msgType: orig.msgType == MsgTypes.poll
+                ? MsgTypes.text
+                : orig.msgType,
+            text: orig.text.isNotEmpty ? orig.text : orig.previewText,
+            mediaUrl: orig.mediaUrl,
+            localPath: orig.localPath,
+            fileName: orig.fileName,
+            fileSize: orig.fileSize,
+            durationMs: orig.durationMs,
+            forwardedFrom: fwdName,
+            createdAt: DateTime.now(),
+          );
+          await s.db.insertMessage(msg);
+          await s.db.upsertConversation(target.copyWith(
+            lastMessage: msg.previewText,
+            lastMessageAt: msg.createdAt,
+          ));
+        }
+        await _refreshSessionView(s, target.channelId, target.channelType);
+      }
+    }
+  }
+
+  Future<void> createPoll({
+    required ChatConversation conv,
+    required String question,
+    required List<String> options,
+    bool allowMultiple = false,
+    bool isAnonymous = false,
+  }) async {
+    final s = activeSession;
+    if (s == null) return;
+    final cleanOpts =
+        options.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    if (question.trim().isEmpty || cleanOpts.length < 2) return;
+
+    PollModel poll;
+    String msgId;
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      final res = await api.createPoll(
+        channelId: conv.channelId,
+        channelType: conv.channelType,
+        question: question.trim(),
+        options: cleanOpts,
+        allowMultiple: allowMultiple,
+        isAnonymous: isAnonymous,
+      );
+      poll = PollModel.fromJson(res['poll'] as Map<String, dynamic>);
+      msgId = (res['message_id'] as String?) ?? poll.messageId;
+    } else {
+      msgId = _uuid.v4();
+      poll = PollModel(
+        pollId: 'poll_${_uuid.v4().substring(0, 8)}',
+        messageId: msgId,
+        channelId: conv.channelId,
+        channelType: conv.channelType,
+        creatorUid: s.profile.uid,
+        question: question.trim(),
+        allowMultiple: allowMultiple,
+        isAnonymous: isAnonymous,
+        options: [
+          for (var i = 0; i < cleanOpts.length; i++)
+            PollOptionModel(index: i, text: cleanOpts[i]),
+        ],
+      );
+    }
+
+    final msg = ChatMessage(
+      messageId: msgId,
+      channelId: conv.channelId,
+      channelType: conv.channelType,
+      fromUid: s.profile.uid,
+      fromName: s.profile.nickname,
+      msgType: MsgTypes.poll,
+      text: '[投票] ${poll.question}',
+      pollData: poll,
+      createdAt: DateTime.now(),
+    );
+    await s.db.insertMessage(msg);
+    await s.db.upsertConversation(conv.copyWith(
+      lastMessage: msg.previewText,
+      lastMessageAt: msg.createdAt,
+    ));
+    await _refreshSessionView(s, conv.channelId, conv.channelType);
+  }
+
+  Future<void> votePoll(ChatMessage msg, List<int> optionIndices) async {
+    final s = activeSession;
+    final poll = msg.pollData;
+    if (s == null || poll == null || poll.isClosed) return;
+
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      final updated = await api.votePoll(poll.pollId, optionIndices);
+      await s.db.updatePollData(updated);
+      await _refreshSessionView(s, msg.channelId, msg.channelType);
+      return;
+    }
+
+    final uid = s.profile.uid;
+    final selected = poll.allowMultiple
+        ? optionIndices.toSet()
+        : (optionIndices.isNotEmpty ? {optionIndices.first} : <int>{});
+    final updatedOpts = poll.options.map((o) {
+      final voters = List<String>.from(o.voterUids)..remove(uid);
+      if (selected.contains(o.index)) {
+        voters.add(uid);
+      }
+      return o.copyWith(voterUids: voters);
+    }).toList();
+    final updatedPoll = poll.copyWith(options: updatedOpts);
+    await s.db.updatePollData(updatedPoll);
+    await _refreshSessionView(s, msg.channelId, msg.channelType);
+  }
+
+  Future<void> closePoll(ChatMessage msg) async {
+    final s = activeSession;
+    final poll = msg.pollData;
+    if (s == null || poll == null || poll.isClosed) return;
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      final updated = await api.closePoll(poll.pollId);
+      await s.db.updatePollData(updated);
+    } else {
+      await s.db.updatePollData(poll.copyWith(isClosed: true));
+    }
+    await _refreshSessionView(s, msg.channelId, msg.channelType);
+  }
+
+  Future<ScheduledMessageItem?> scheduleMessage({
+    required ChatConversation conv,
+    required String text,
+    required DateTime sendAt,
+  }) async {
+    final s = activeSession;
+    if (s == null || text.trim().isEmpty) return null;
+
+    ScheduledMessageItem item;
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      item = await api.createScheduledMessage(
+        channelId: conv.channelId,
+        channelType: conv.channelType,
+        payload: {
+          'type': MsgTypes.text,
+          'text': text.trim(),
+          'from_name': s.profile.nickname,
+        },
+        sendAt: sendAt,
+      );
+    } else {
+      item = ScheduledMessageItem(
+        id: 'sch_${_uuid.v4().substring(0, 8)}',
+        channelId: conv.channelId,
+        channelType: conv.channelType,
+        text: text.trim(),
+        sendAt: sendAt,
+        status: 'pending',
+        createdAt: DateTime.now(),
+      );
+    }
+
+    await s.db.upsertScheduledMessage(item);
+    s.scheduledMessages = await s.db.listScheduledMessages();
+    if (s.profile.isDemo) {
+      _ensureDemoSchedulerRunning();
+    }
+    _emitChanges();
+    return item;
+  }
+
+  Future<void> cancelScheduledMessage(String id) async {
+    final s = activeSession;
+    if (s == null) return;
+    if (!s.profile.isDemo) {
+      final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+      unawaited(api.cancelScheduledMessage(id).catchError((_) {}));
+    }
+    await s.db.updateScheduledStatus(id, 'cancelled');
+    s.scheduledMessages = await s.db.listScheduledMessages();
+    _emitChanges();
+  }
+
+  Future<void> sendScheduledNow(ScheduledMessageItem item) async {
+    final s = activeSession;
+    if (s == null) return;
+    final conv = s.conversations.firstWhere(
+      (c) => c.channelKey == item.channelKey,
+      orElse: () => ChatConversation(
+        channelId: item.channelId,
+        channelType: item.channelType,
+        title: item.channelId,
+        lastMessageAt: DateTime.now(),
+      ),
+    );
+    await cancelScheduledMessage(item.id);
+    await sendMessage(conv: conv, text: item.text, msgType: item.msgType);
+  }
+
+  void _ensureDemoSchedulerRunning() {
+    if (_demoSchedulerTimer != null && _demoSchedulerTimer!.isActive) return;
+    _demoSchedulerTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_tickDemoScheduler()),
+    );
+  }
+
+  Future<void> _tickDemoScheduler() async {
+    final now = DateTime.now();
+    var hasPendingAny = false;
+    for (final s in _sessions.values) {
+      if (!s.profile.isDemo) continue;
+      final pending = await s.db.listScheduledMessages(pendingOnly: true);
+      for (final item in pending) {
+        if (!item.sendAt.isAfter(now)) {
+          await s.db.updateScheduledStatus(item.id, 'sent');
+          final conv = s.conversations.firstWhere(
+            (c) => c.channelKey == item.channelKey,
+            orElse: () => ChatConversation(
+              channelId: item.channelId,
+              channelType: item.channelType,
+              title: item.channelId,
+              lastMessageAt: now,
+            ),
+          );
+          final msg = ChatMessage(
+            messageId: _uuid.v4(),
+            channelId: conv.channelId,
+            channelType: conv.channelType,
+            fromUid: s.profile.uid,
+            fromName: s.profile.nickname,
+            msgType: item.msgType,
+            text: item.text,
+            createdAt: now,
+          );
+          await s.db.insertMessage(msg);
+          await s.db.upsertConversation(conv.copyWith(
+            lastMessage: msg.previewText,
+            lastMessageAt: now,
+          ));
+          await _refreshSessionView(s, conv.channelId, conv.channelType);
+        } else {
+          hasPendingAny = true;
+        }
+      }
+    }
+    if (!hasPendingAny) {
+      _demoSchedulerTimer?.cancel();
+      _demoSchedulerTimer = null;
+    }
+  }
+
+  Future<List<ChatMessage>> listSharedMedia(
+    ChatConversation conv,
+    String category,
+  ) async {
+    final s = activeSession;
+    if (s == null) return const [];
+    return s.db.listSharedMedia(
+      conv.channelId,
+      conv.channelType,
+      category: category,
+    );
+  }
+
+  /// Synchronous in-memory view of shared media for instant, zero-flicker
+  /// rendering inside InfoMediaDrawer.
+  List<ChatMessage> sharedMediaCached(
+    ChatConversation conv,
+    String category,
+  ) {
+    final s = activeSession;
+    if (s == null) return const [];
+    final all = (s.messageCache[conv.channelKey] ?? const []).reversed;
+    switch (category) {
+      case 'photos':
+        return all.where((m) => m.msgType == MsgTypes.image).toList();
+      case 'files':
+        return all.where((m) => m.msgType == MsgTypes.file).toList();
+      case 'voice':
+        return all.where((m) => m.msgType == MsgTypes.voice).toList();
+      case 'links':
+        return all
+            .where((m) =>
+                m.text.contains('http://') || m.text.contains('https://'))
+            .toList();
+      case 'recalled':
+        return all.where((m) => m.isRecalled).toList();
+      default:
+        return const [];
+    }
+  }
+
+  Future<List<ChatMessage>> searchAllMessages(String query) async {
+    final s = activeSession;
+    if (s == null) return const [];
+    return s.db.searchAllMessages(query);
+  }
+
+  Future<void> _syncChannelPref(
+    AccountSession s,
+    ChatConversation updated,
+  ) async {
+    if (s.profile.isDemo) return;
+    final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
+    unawaited(api
+        .upsertChannelPref(
+          channelId: updated.channelId,
+          channelType: updated.channelType,
+          isMuted: updated.isMuted,
+          isArchived: updated.isArchived,
+          isPinned: updated.isPinned,
+        )
+        .catchError((_) {}));
+  }
+
   Future<void> togglePinConversation(ChatConversation conv) async {
     final s = activeSession;
     if (s == null) return;
+    final nextPinned = !conv.isPinned;
     await s.db
-        .togglePinConversation(conv.channelId, conv.channelType, !conv.isPinned);
+        .togglePinConversation(conv.channelId, conv.channelType, nextPinned);
     s.conversations = await s.db.listConversations();
-    notifyListeners();
+    await _syncChannelPref(s, conv.copyWith(isPinned: nextPinned));
+    _emitChanges();
+  }
+
+  Future<void> toggleMuteConversation(ChatConversation conv) async {
+    final s = activeSession;
+    if (s == null) return;
+    final nextMuted = !conv.isMuted;
+    await s.db.updateChannelPrefs(
+      conv.channelId,
+      conv.channelType,
+      isMuted: nextMuted,
+    );
+    s.conversations = await s.db.listConversations();
+    await _syncChannelPref(s, conv.copyWith(isMuted: nextMuted));
+    _emitChanges();
+  }
+
+  Future<void> toggleArchiveConversation(ChatConversation conv) async {
+    final s = activeSession;
+    if (s == null || conv.isSavedMessages) return;
+    final nextArchived = !conv.isArchived;
+    await s.db.updateChannelPrefs(
+      conv.channelId,
+      conv.channelType,
+      isArchived: nextArchived,
+    );
+    s.conversations = await s.db.listConversations();
+    await _syncChannelPref(s, conv.copyWith(isArchived: nextArchived));
+    _emitChanges();
+  }
+
+  Future<void> toggleConversationInFolder(
+    ChatFolder folder,
+    ChatConversation conv,
+  ) async {
+    final keys = Set<String>.from(folder.channelKeys);
+    if (keys.contains(conv.channelKey)) {
+      keys.remove(conv.channelKey);
+    } else {
+      keys.add(conv.channelKey);
+    }
+    await saveFolder(folder.copyWith(channelKeys: keys));
   }
 
   Future<void> addContactOrGroup({
@@ -1124,6 +1967,7 @@ class AccountManager extends ChangeNotifier {
           .createFolder(
             name: folder.name,
             colorHex: folder.colorHex,
+            iconName: folder.iconName,
             items: folder.channelKeys.map((k) {
               final parts = k.split(':');
               return {
@@ -1134,7 +1978,7 @@ class AccountManager extends ChangeNotifier {
           )
           .catchError((_) => <String, dynamic>{}));
     }
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> deleteFolder(String folderId) async {
@@ -1147,7 +1991,7 @@ class AccountManager extends ChangeNotifier {
       final api = ApiClient(s.profile.apiUrl, jwtToken: s.profile.jwtToken);
       unawaited(api.deleteFolder(folderId).catchError((_) {}));
     }
-    notifyListeners();
+    _emitChanges();
   }
 
   // Quick Replies CRUD
@@ -1156,7 +2000,7 @@ class AccountManager extends ChangeNotifier {
     if (s == null) return;
     await s.db.saveQuickReply(qr);
     s.quickReplies = await s.db.listQuickReplies();
-    notifyListeners();
+    _emitChanges();
   }
 
   Future<void> deleteQuickReply(String id) async {
@@ -1164,7 +2008,7 @@ class AccountManager extends ChangeNotifier {
     if (s == null) return;
     await s.db.deleteQuickReply(id);
     s.quickReplies = await s.db.listQuickReplies();
-    notifyListeners();
+    _emitChanges();
   }
 
   /// Throttled Batch Broadcast with `{nickname}` / `{昵称}` template substitution.
@@ -1202,7 +2046,7 @@ class AccountManager extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     s.broadcastTasks = [task, ...s.broadcastTasks];
-    notifyListeners();
+    _emitChanges();
 
     final updatedTargets = List<BroadcastTargetItem>.from(items);
     for (var i = 0; i < targets.length; i++) {
@@ -1248,7 +2092,7 @@ class AccountManager extends ChangeNotifier {
         task,
         ...s.broadcastTasks.where((t) => t.id != task.id),
       ];
-      notifyListeners();
+      _emitChanges();
     }
     return task;
   }
@@ -1276,6 +2120,6 @@ class AccountManager extends ChangeNotifier {
     if (!s.profile.isDemo) {
       await _persistAccounts();
     }
-    notifyListeners();
+    _emitChanges();
   }
 }

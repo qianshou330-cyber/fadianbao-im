@@ -43,6 +43,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.InitSQL); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V2SQL); err != nil {
+		return fmt.Errorf("init v2 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	pairs := map[string]string{
 		"registration_mode":  defaults.RegistrationMode,

@@ -17,13 +17,18 @@ const (
 	ChannelTypePerson = 1
 	ChannelTypeGroup  = 2
 
-	MsgTypeText   = 1
-	MsgTypeImage  = 2
-	MsgTypeFile   = 3
-	MsgTypeVoice  = 4
-	MsgTypeEdit   = 101
-	MsgTypeRecall = 102
-	MsgTypeRead   = 103
+	MsgTypeText          = 1
+	MsgTypeImage         = 2
+	MsgTypeFile          = 3
+	MsgTypeVoice         = 4
+	MsgTypePoll          = 5
+	MsgTypeMergedForward = 6
+	MsgTypeEdit          = 101
+	MsgTypeRecall        = 102
+	MsgTypeRead          = 103
+	MsgTypePin           = 104
+	MsgTypeReaction      = 105
+	MsgTypePollVote      = 106
 )
 
 func IsAdminRole(role string) bool {
@@ -172,3 +177,57 @@ type AppRelease struct {
 	ForceUpdate bool      `json:"force_update"`
 	PublishedAt time.Time `json:"published_at"`
 }
+
+type PinnedMessage struct {
+	ChannelID   string    `json:"channel_id"`
+	ChannelType uint8     `json:"channel_type"`
+	MessageID   string    `json:"message_id"`
+	PreviewText string    `json:"preview_text"`
+	PinnedBy    string    `json:"pinned_by"`
+	PinnedAt    time.Time `json:"pinned_at"`
+}
+
+type PollOption struct {
+	Index      int      `json:"index"`
+	Text       string   `json:"text"`
+	VoterUIDs  []string `json:"voter_uids"`
+	VoteCount  int      `json:"vote_count"`
+}
+
+type Poll struct {
+	PollID        string       `json:"poll_id"`
+	MessageID     string       `json:"message_id"`
+	ChannelID     string       `json:"channel_id"`
+	ChannelType   uint8        `json:"channel_type"`
+	CreatorUID    string       `json:"creator_uid"`
+	Question      string       `json:"question"`
+	AllowMultiple bool         `json:"allow_multiple"`
+	IsAnonymous   bool         `json:"is_anonymous"`
+	IsClosed      bool         `json:"is_closed"`
+	Options       []PollOption `json:"options"`
+	TotalVoters   int          `json:"total_voters"`
+	CreatedAt     time.Time    `json:"created_at"`
+}
+
+type ScheduledMessage struct {
+	ID           string     `json:"id"`
+	OwnerUID     string     `json:"owner_uid"`
+	ChannelID    string     `json:"channel_id"`
+	ChannelType  uint8      `json:"channel_type"`
+	PayloadJSON  string     `json:"payload_json"`
+	SendAt       time.Time  `json:"send_at"`
+	Status       string     `json:"status"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	SentAt       *time.Time `json:"sent_at,omitempty"`
+}
+
+type ChannelPref struct {
+	UserUID     string `json:"user_uid"`
+	ChannelID   string `json:"channel_id"`
+	ChannelType uint8  `json:"channel_type"`
+	IsMuted     bool   `json:"is_muted"`
+	IsArchived  bool   `json:"is_archived"`
+	IsPinned    bool   `json:"is_pinned"`
+}
+

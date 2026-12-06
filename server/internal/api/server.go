@@ -143,6 +143,9 @@ func (s *Server) routes() chi.Router {
 		// Media upload
 		pr.Post("/api/v1/media/upload", s.handleMediaUpload)
 
+		// v2.0.0 feature routes (pin, reactions, forward, polls, scheduled, prefs)
+		s.mountV2Routes(pr)
+
 		// Admin Panel routes
 		pr.Group(func(ar chi.Router) {
 			ar.Use(s.adminMiddleware)
