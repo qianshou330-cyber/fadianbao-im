@@ -245,15 +245,6 @@ const LeftSideMenuItems = ({
       >
         {lang('MenuSettings')}
       </MenuItem>
-      <MenuItem
-        icon="admin"
-        onClick={() => {
-          window.open(getAdminConsoleUrl(), '_blank', 'noopener,noreferrer');
-        }}
-        testId="main-menu-admin-console"
-      >
-        管理后台
-      </MenuItem>
       <NestedMenuItem
         icon="more"
         footer={footer}
@@ -278,44 +269,16 @@ const LeftSideMenuItems = ({
               <span className="menu-item-name capitalize">{lang('MenuUIFeaturesSwitch')}</span>
               <Toggle value={animationLevelValue} />
             </MenuItem>
-            <MenuSeparator />
-            <MenuItem
-              icon="help"
-              onClick={handleOpenTipsChat}
-            >
-              {lang('MenuTelegramFeatures')}
-            </MenuItem>
-            <MenuItem
-              icon="bug"
-              onClick={handleBugReportClick}
-            >
-              {lang('MenuReportBug')}
-            </MenuItem>
-            {IS_BETA && (
-              <MenuItem
-                icon="permissions"
-                onClick={handleChangelogClick}
-              >
-                {lang('MenuBetaChangelog')}
-              </MenuItem>
-            )}
-            {withOtherVersions && (
-              <MenuItem
-                icon="K"
-                isCharIcon
-                href={`${WEB_VERSION_BASE}k`}
-                onClick={handleSwitchToWebK}
-              >
-                {lang('MenuSwitchToK')}
-              </MenuItem>
-            )}
             {canInstall && (
-              <MenuItem
-                icon="install"
-                onClick={getPromptInstall()}
-              >
-                {lang('MenuInstallApp')}
-              </MenuItem>
+              <>
+                <MenuSeparator />
+                <MenuItem
+                  icon="install"
+                  onClick={getPromptInstall()}
+                >
+                  {lang('MenuInstallApp')}
+                </MenuItem>
+              </>
             )}
           </>
         )}

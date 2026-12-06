@@ -1,4 +1,4 @@
-name: Build & Verify FaDianBao v3.0 Clients (Tauri v2 Windows EXE + Android APK)
+name: Build & Verify FaDianBao v3.1 Clients (Windows EXE + Android APK)
 
 on:
   push:
@@ -7,19 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 3.0.0)"
+        description: "Release version (e.g. 3.1.0)"
         required: false
-        default: "3.0.0"
+        default: "3.1.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '3.0.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '3.1.0' }}
 
 jobs:
   build-windows:
-    name: Windows x64 Tauri v2 Installer (.exe) + Install & Launch Verification
+    name: Windows x64 Desktop Installer (.exe) + Install & Launch Verification
     runs-on: windows-latest
     defaults:
       run:
@@ -43,6 +43,8 @@ jobs:
 
       - name: Install web-client dependencies & build production frontend
         working-directory: web-client
+        env:
+          VITE_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
         run: |
           npm install --no-audit --no-fund
           npm run build:production
@@ -51,6 +53,7 @@ jobs:
         working-directory: web-client
         env:
           APP_TITLE: "发电报"
+          VITE_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
         run: |
           npx tauri build --bundles nsis
           if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
@@ -138,11 +141,17 @@ jobs:
 
       - name: Build Android Release APK
         working-directory: client
+        env:
+          FDB_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
         run: |
           flutter pub get
           flutter analyze
           flutter test
-          flutter build apk --release
+          if [ -n "$FDB_DEFAULT_SERVER_URL" ]; then
+            flutter build apk --release --dart-define="DEFAULT_API_BASE=${FDB_DEFAULT_SERVER_URL}"
+          else
+            flutter build apk --release
+          fi
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-release.apk "dist/FaDianBao-Android-${APP_VERSION}.apk"
           ls -lh "dist/FaDianBao-Android-${APP_VERSION}.apk"
@@ -178,8 +187,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 5,
-            "changelog": "v3.0.0 里程碑版：1) 桌面端与网页端全面升级为官方开源 Telegram Web A (Ajaxy/telegram-tt) 1:1 高保真前端内核 + Tauri v2 轻量化原生 Windows EXE 安装包（原生多图拖放原图/压缩、60fps .tgs 贴纸、全套官方动画与壁纸）；2) 新增独立企业级 Web 管理后台 (/admin/)，支持一键批量生成互加好友测试账号、防撤回审计库、用户封禁踢线与热更新发版；3) Go 后端升级内置全双工 WebSocket Hub 与零依赖单容器免费托管模板，开箱预置 test01 / test02 双普通账号，支持 WebRTC 1v1 音视频通话、屏幕共享、在线状态/正在输入、多设备会话管理、广播频道与论坛话题。",
+            "version_code": 6,
+            "changelog": "v3.1.0 商业旗舰版：1) 全面换装全新曜石黑纯白立体纸飞机品牌视觉（覆盖 Windows/Web/Android/管理后台）；2) 全新极简商业版登录体验，默认直连在线生产集群，输入账号密码即登即聊；3) 独立管理后台新增 26 项前后端双向生效功能总控开关（WebSocket 毫秒热下发 + 接口 403 硬拦截 + 管理员特权豁免）；4) 全量打通云端草稿同步、置顶/归档/静音/标未读、定时消息、日历跳转、已读回执与群已读名单、无损原图转发、群权限禁言头衔与邀请链接治理、黑名单、话题增删改等 18 项原生高频能力，并扩充 550+ 条简体中文界面词条；5) 底层全面升级至 50,000 好友 / 50,000 成员大群 / 百万消息 60fps 丝滑架构（分页会话、分页群成员、Keyset 游标分页、16 分片零拷贝在线广播与视口按需在线订阅）。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -201,31 +210,31 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} — 官方 1:1 前端内核（Tauri v2 EXE + Web）+ 独立管理后台 + 全套官方高阶能力
+          ## 发电报 (FaDianBao) ${TAG} — 商业旗舰版：全新品牌视觉 · 26 项功能总控 · 5 万人大群 60fps 架构
 
-          本次 \`v3.0.0\` 是全新架构里程碑升级，桌面端直接基于官方开源 **Telegram Web A (\`Ajaxy/telegram-tt\`, GPLv3)** 1:1 复刻界面与全部交互动效，并通过 **Tauri v2** 打包为轻量化原生 Windows \`.exe\` 安装包；同时交付独立 Web 管理后台、零外部依赖的内置 WebSocket Go 服务端，以及开箱即用的双普通测试账号。
+          本次 \`v3.1.0\` 为全链路商业化旗舰升级，桌面端（Windows \`.exe\`）、网页端、Android 客户端与独立企业级管理后台全面焕新，开箱直连云端生产节点，输入账号密码即可即时开聊。
 
-          ### 1. 官方 1:1 高保真桌面端（Tauri v2 Windows \`.exe\`）与免费网页端
-          - **零差距官方 UI 与动效**：完整保留官方 3 栏布局、涂鸦渐变壁纸、昼夜平滑切换、0px 全出血多图相册、从桌面拖拽多张图片弹出「压缩发送 / 原图文件发送 / 合并相册」、30 枚 60fps \`.tgs\` Lottie 动态贴纸、单发大 Emoji 互动动画、语音倍速播放（1x/1.5x/2x）、多条置顶消息、日历跳转与链接富预览。
-          - **零连接 \`telegram.org\`**：通过自研协议适配层 \`src/api/fadianbao/\` 完全对接私有 Go REST + WebSocket 集群，保留防撤回原内容标注与抗 DDoS 多线路自动测速优选。
-          - **GitHub Pages 免费在线入口**：
-            - 官方 1:1 网页聊天端：https://qianshou330-cyber.github.io/fadianbao-im/
-            - 独立 Web 管理后台：https://qianshou330-cyber.github.io/fadianbao-im/admin/
+          ### 1. 全新曜石黑立体纸飞机品牌视觉 + 极简商业版界面
+          - **全端统一换标**：Windows 安装包与任务栏图标、桌面端、网页端 Favicon、Android 自适应启动图标及管理后台全面更新为曜石黑纯白立体纸飞机 Logo。
+          - **极简纯净登录页**：去除了所有开发调试信息、服务器地址暴露框与管理后台外链，打开即输入账号密码秒登；点击版本号 5 次可呼出隐藏的网络线路高级设置。
+          - **550+ 条简体中文化**：全界面覆盖聊天、群治理、投票、定时消息、黑名单、设置与提示词条。
 
-          ### 2. 独立企业级 Web 管理后台（\`/admin/\`）
-          - **一键生成普通测试账号**：管理员可在「用户管理」点击「一键生成测试账号」，秒级批量创建普通账号、自动互加好友并建好测试群，一键复制联调卡片发给朋友。
-          - **全链路治理**：仪表盘实时在线统计、用户封禁/踢下线/重置密码/角色变更、群组与频道公告/禁言/慢速模式治理、防撤回审计库导出、邀请码与注册策略配置、热更新发版与审计日志追踪。
+          ### 2. 管理后台 26 项全功能实时总控（前后端双向硬拦截）
+          - 独立管理后台新增「功能总控开关」面板，涵盖发送图片、原图无损发送、文件、语音、视频、贴纸动图、链接预览、音视频通话、屏幕共享、正在输入、在线状态、已读回执、表情回应、加好友、建群、建频道、投票、话题、编辑消息、撤回、转发、阅后即焚、开放注册、全局防转发防保存及多账号切换共 **26 项开关**。
+          - 开关保存后通过 WebSocket \`config.updated\` 实时推送，在线客户端 1 秒内动态隐藏/恢复入口，服务端同步执行 HTTP \`403\` 拦截，并支持管理员豁免开关。
 
-          ### 3. 全套官方高频能力 + 双测试账号开箱即用
-          - **开箱预置双普通测试账号**：后端启动默认自动生成 \`test01\` 与 \`test02\`（默认密码 \`Test123456!\`，可由环境变量覆盖），已互加好友并加入「发电报测试讨论群」论坛群组。
-          - **新增官方级核心能力**：在线状态/最后上线/正在输入实时推送、个人简介与头像上传、\`@username\` 精准搜索加好友、多设备在线会话查看与单设备/全部踢出、1v1 WebRTC 音视频通话与屏幕共享、阅后即焚自动销毁、广播频道阅读量与评论区、论坛多话题群组。
-          - **免费单容器部署模板**：仓库内置 \`render.yaml\`（Render Free 一键部署）、\`deploy/hf-space/Dockerfile\`（Hugging Face Spaces 免费 Docker）与 \`deploy/one_click_deploy.sh\`（VPS 一键启动）。
+          ### 3. 50,000+ 好友与 50,000+ 成员大群 60fps 高并发架构
+          - 会话列表升级为 \`GET /api/v1/dialogs\` 游标分页，群成员升级为 \`GET /api/v1/groups/{id}/members\` 分页检索，消息历史升级为 \`before_ts\` Keyset 索引分页。
+          - WebSocket Hub 升级为 16 分片零拷贝在线成员定向扇出与视口按需 \`presence.subscribe\`，配合前端 16ms RAF 合帧调度与 LRU 缓存上限，彻底消除万人大群卡顿与内存膨胀。
+
+          ### 4. 18 项原生高阶能力全链路贯通
+          - 全面贯通云端草稿多端同步、会话置顶/归档/静音/标未读、定时消息增删改与立即发送、按日期跳转、群消息已读名单（Seen By）、原媒体转发、一键取消全部置顶、表情回应详情、结束投票、群头像与群禁言/头衔/解散/防保存、邀请链接预览与重置、话题编辑与删除、频道评论区、黑名单拦截、联系人备注与删除、用户名查重修改以及自定义壁纸上传。
 
           ### 下载清单
-          - **Windows x64 官方 1:1 安装包（Tauri v2，推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
+          - **Windows x64 桌面端安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
           - **Windows x64 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 手机端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=5\`）
-          - **在线热更新与校验清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
+          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=6\`）
+          - **校验与更新清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$REPO" release_assets/* --clobber
@@ -233,6 +242,6 @@ jobs:
           else
             gh release create "$TAG" release_assets/* \
               -R "$REPO" \
-              --title "发电报 (FaDianBao) ${TAG} — 官方 1:1 前端内核 (Tauri v2 EXE) + 独立管理后台" \
+              --title "发电报 (FaDianBao) ${TAG} — 商业旗舰版 · 26 项功能总控 · 5 万人大群架构" \
               --notes-file release_notes.md
           fi

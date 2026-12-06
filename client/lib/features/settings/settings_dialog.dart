@@ -545,7 +545,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         ),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
-                          title: const Text('启用 1:1 官方互动动效（圆形切换/粒子/弹性）'),
+                          title: const Text('启用流畅互动动效（圆形切换 / 粒子 / 弹性）'),
                           subtitle: const Text('低配设备可关闭以进入极速省电模式'),
                           value: widget.manager.animationsEnabled,
                           onChanged: widget.manager.setAnimationsEnabled,

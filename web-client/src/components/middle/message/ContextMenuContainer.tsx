@@ -26,6 +26,7 @@ import type {
 import type { ClipboardTextFormat, MessageCopyRequest } from '../../../types/messageCopy';
 import { MAIN_THREAD_ID } from '../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { PREVIEW_AVATAR_COUNT } from '../../../config';
 import {
   areReactionsEmpty,
@@ -271,6 +272,7 @@ const ContextMenuContainer = ({
   onClose,
   onCloseAnimationEnd,
 }: OwnProps & StateProps) => {
+  const fdbFlags = useFdbFeatureFlags();
   const {
     openThread,
     updateDraftReplyInfo,
@@ -834,7 +836,7 @@ const ContextMenuContainer = ({
   return (
     <div ref={containerRef} className={buildClassName('ContextMenuContainer', className)}>
       <MessageContextMenu
-        isReactionPickerOpen={isReactionPickerOpen}
+        isReactionPickerOpen={isReactionPickerOpen && fdbFlags.isAllowed('allow_reactions')}
         availableReactions={availableReactions}
         topReactions={topReactions}
         defaultTagReactions={defaultTagReactions}
@@ -846,47 +848,47 @@ const ContextMenuContainer = ({
         isCurrentUserPremium={isCurrentUserPremium}
         canBuyPremium={canBuyPremium}
         isOpen={isMenuOpen}
-        enabledReactions={enabledReactions}
+        enabledReactions={fdbFlags.isAllowed('allow_reactions') ? enabledReactions : undefined}
         reactionsLimit={reactionsLimit}
         anchor={anchor}
         targetHref={targetHref}
         chat={chat}
-        canShowReactionsCount={canShowReactionsCount}
-        canShowReactionList={canShowReactionList}
+        canShowReactionsCount={canShowReactionsCount && fdbFlags.isAllowed('allow_reactions')}
+        canShowReactionList={canShowReactionList && fdbFlags.isAllowed('allow_reactions')}
         canSendNow={canSendNow}
         canReschedule={canReschedule}
         canReply={canReply}
-        canQuote={selectionQuoteOffset !== UNQUOTABLE_OFFSET}
-        canDelete={canDelete}
+        canQuote={selectionQuoteOffset !== UNQUOTABLE_OFFSET && !fdbFlags.isAllowed('global_protect_content')}
+        canDelete={canDelete && fdbFlags.isAllowed('allow_message_recall')}
         canPin={canPin}
         canReport={canReport}
         repliesThreadInfo={repliesThreadInfo}
         canUnpin={canUnpin}
-        canEdit={canEdit}
+        canEdit={canEdit && fdbFlags.isAllowed('allow_message_edit')}
         canAppendTodoList={canAppendTodoList}
-        canForward={canForward}
-        canRepostToStory={canRepostToStory}
+        canForward={canForward && fdbFlags.isAllowed('allow_forward_messages') && !fdbFlags.isAllowed('global_protect_content')}
+        canRepostToStory={canRepostToStory && !fdbFlags.isAllowed('global_protect_content')}
         canFaveSticker={canFaveSticker}
         canUnfaveSticker={canUnfaveSticker}
-        canCopy={canCopy}
+        canCopy={canCopy && !fdbFlags.isAllowed('global_protect_content')}
         canCopyLink={canCopyLink}
         canSelect={canSelect}
-        canDownload={canDownload}
-        canSaveGif={canSaveGif}
+        canDownload={canDownload && !fdbFlags.isAllowed('global_protect_content')}
+        canSaveGif={canSaveGif && !fdbFlags.isAllowed('global_protect_content')}
         canManageMusicInProfile={canManageMusicInProfile}
         isMusicProfileStatusLoaded={isMusicProfileStatusLoaded}
         isMusicProfileActionLoading={isSavedMusicLoading}
         isMusicSaved={isMusicSaved}
         canRevote={canRevote}
         canClosePoll={canClosePoll}
-        canShowSeenBy={canShowSeenBy}
+        canShowSeenBy={canShowSeenBy && fdbFlags.isAllowed('allow_read_receipts')}
         canTranslate={canTranslate}
         canShowOriginal={canShowOriginal}
         canSelectLanguage={canSelectLanguage}
         currentTranslationTone={currentTranslationTone}
         canPlayAnimatedEmojis={canPlayAnimatedEmojis}
         shouldRenderShowWhen={shouldRenderShowWhen}
-        canLoadReadDate={canLoadReadDate}
+        canLoadReadDate={canLoadReadDate && fdbFlags.isAllowed('allow_read_receipts')}
         hasCustomEmoji={hasCustomEmoji}
         customEmojiSets={customEmojiSets}
         isDownloading={isDownloading}

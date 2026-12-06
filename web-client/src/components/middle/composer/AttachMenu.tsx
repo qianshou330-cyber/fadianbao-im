@@ -8,6 +8,7 @@ import type { ApiAttachMenuPeerType, ApiFormattedText, ApiMessage } from '../../
 import type { GlobalState } from '../../../global/types';
 import type { MessageListType, ThemeKey, ThreadId } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   CONTENT_TYPES_WITH_PREVIEW, DEBUG_LOG_FILENAME, SUPPORTED_AUDIO_CONTENT_TYPES,
   SUPPORTED_PHOTO_CONTENT_TYPES,
@@ -119,8 +120,13 @@ const AttachMenu = ({
   const [handleMouseEnter, handleMouseLeave, markMouseInside] = useMouseInside(isAttachMenuOpen, closeAttachMenu);
   const [isDateModalOpen, openDateModal, closeDateModal] = useFlag();
 
-  const canSendVideoAndPhoto = canSendPhotos && canSendVideos;
-  const canSendVideoOrPhoto = canSendPhotos || canSendVideos;
+  const { isAllowed } = useFdbFeatureFlags();
+  const effectivePhotos = canSendPhotos && isAllowed('allow_send_image');
+  const effectiveVideos = canSendVideos && isAllowed('allow_send_video');
+  const effectiveDocuments = canSendDocuments && isAllowed('allow_send_file');
+  const effectivePolls = canAttachPolls && isAllowed('allow_create_poll');
+  const canSendVideoAndPhoto = effectivePhotos && effectiveVideos;
+  const canSendVideoOrPhoto = effectivePhotos || effectiveVideos;
 
   const [isAttachmentBotMenuOpen, markAttachmentBotMenuOpen, unmarkAttachmentBotMenuOpen] = useFlag();
   const isMenuOpen = isAttachMenuOpen || isAttachmentBotMenuOpen;
@@ -292,26 +298,26 @@ const AttachMenu = ({
                 {canSendVideoOrPhoto && !isFile && (
                   <MenuItem icon="media" onClick={handleQuickSelect} testId="attach-media">
                     {lang(canSendVideoAndPhoto ? 'AttachmentMenuPhotoOrVideo'
-                      : (canSendPhotos ? 'AttachPhoto' : 'AttachVideo'))}
+                      : (effectivePhotos ? 'AttachPhoto' : 'AttachVideo'))}
                   </MenuItem>
                 )}
-                {((canSendDocuments || canSendAudios) && !isPhotoOrVideo)
+                {((effectiveDocuments || canSendAudios) && !isPhotoOrVideo)
                   && (
                     <MenuItem icon="document" onClick={handleDocumentSelect} testId="attach-document">
-                      {lang(!canSendDocuments && canSendAudios ? 'InputAttachPopoverMusic' : 'AttachDocument')}
+                      {lang(!effectiveDocuments && canSendAudios ? 'InputAttachPopoverMusic' : 'AttachDocument')}
                     </MenuItem>
                   )}
                 {canSendAudios && !editingMessage && (
                   <MenuItem icon="music" onClick={handleMusicSelect}>{lang('AttachMusic')}</MenuItem>
                 )}
-                {canSendDocuments && shouldCollectDebugLogs && (
+                {effectiveDocuments && shouldCollectDebugLogs && (
                   <MenuItem icon="bug" onClick={handleSendLogs}>
                     {lang('DebugSendLogs')}
                   </MenuItem>
                 )}
               </>
             )}
-            {canAttachPolls && !editingMessage && (
+            {effectivePolls && !editingMessage && (
               <MenuItem icon="poll" onClick={handlePollCreate}>{lang('Poll')}</MenuItem>
             )}
             {canAttachToDoLists && !editingMessage && (

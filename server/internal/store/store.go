@@ -140,6 +140,39 @@ type Store interface {
 	AppendAdminAuditLog(ctx context.Context, entry *models.AdminAuditLog) error
 	ListAdminAuditLogs(ctx context.Context, limit int) ([]models.AdminAuditLog, error)
 	GetDashboardStats(ctx context.Context) (models.DashboardStats, error)
+
+	// v3.1.0: 50K Scale Pagination, Cloud Drafts, User Blocks, Read Receipts & Extended Group/User Ops
+	ListDialogs(ctx context.Context, userUID string, archived bool, cursor string, limit int) ([]models.DialogSummary, string, error)
+	ListContactsPaginated(ctx context.Context, userUID, query, cursor string, limit int) ([]models.Contact, string, int, error)
+	UpdateContactRemark(ctx context.Context, userUID, peerUID, remark string) error
+	DeleteContact(ctx context.Context, userUID, peerUID string) error
+
+	ListGroupIDsForUser(ctx context.Context, userUID string) ([]string, error)
+	ListGroupMembersPaginated(ctx context.Context, groupID, query, cursor string, limit int) ([]models.GroupMemberInfo, string, int, error)
+	UpdateGroupMember(ctx context.Context, groupID, uid string, customTitle *string, isMuted *bool) error
+	UpdateGroupExtra(ctx context.Context, groupID string, avatarURL, kind *string, protectContent *bool) (*models.Group, error)
+	IsGroupMemberMuted(ctx context.Context, groupID, uid string) bool
+
+	ListChannelMessagesKeyset(ctx context.Context, channelID string, channelType uint8, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error)
+	FindFirstMessageAfterDate(ctx context.Context, channelID string, channelType uint8, after time.Time) (*models.AuditMessage, error)
+	ClearChannelHistory(ctx context.Context, channelID string, channelType uint8) error
+	ClearAllChannelPins(ctx context.Context, channelID string, channelType uint8) error
+
+	UpsertDraft(ctx context.Context, d models.UserDraft) error
+	ListDrafts(ctx context.Context, userUID string) ([]models.UserDraft, error)
+
+	BlockUser(ctx context.Context, userUID, targetUID string) error
+	UnblockUser(ctx context.Context, userUID, targetUID string) error
+	ListBlockedUsers(ctx context.Context, userUID string) ([]models.User, error)
+	IsBlocked(ctx context.Context, userUID, targetUID string) bool
+
+	RecordMessageRead(ctx context.Context, messageID, channelID string, channelType uint8, readerUID string) error
+	ListMessageSeenBy(ctx context.Context, messageID string, limit int) ([]models.MessageSeenBy, error)
+
+	UpdateUsername(ctx context.Context, uid, newUsername string) (*models.User, error)
+	IsUsernameAvailable(ctx context.Context, username string) (bool, error)
+	DeleteForumTopic(ctx context.Context, groupID, topicID string) error
+	UpdateScheduledMessageTime(ctx context.Context, ownerUID, id string, sendAt time.Time) (*models.ScheduledMessage, error)
 }
 
 func DefaultSettings() models.SystemSettings {
@@ -147,5 +180,7 @@ func DefaultSettings() models.SystemSettings {
 		RegistrationMode: models.RegModeInviteOnly,
 		AntiRecallPolicy: models.PolicyAllUsers,
 		BroadcastPolicy:  models.PolicyAllUsers,
+		AdminBypassFlags: true,
+		Features:         models.DefaultFeatureFlags(),
 	}
 }

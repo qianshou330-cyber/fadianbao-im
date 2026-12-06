@@ -57,8 +57,8 @@ enum DoubleClickBubbleAction {
 }
 
 enum AppColorSchemePreset {
-  tgClassic('tg_classic', 'Telegram 经典', '官方经典蓝白 / 暗夜深海蓝'),
-  fdbEmerald('fdb_emerald', '发电报翠绿', '品牌翠绿 / 官方暗夜墨绿');
+  tgClassic('tg_classic', '经典蓝白', '经典商务蓝白 / 暗夜深海蓝'),
+  fdbEmerald('fdb_emerald', '曜石森绿', '深邃森绿 / 暗夜墨绿');
 
   final String key;
   final String label;

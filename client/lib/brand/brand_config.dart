@@ -6,13 +6,19 @@ import 'package:flutter/material.dart';
 class BrandConfig {
   static const String appName = '发电报';
   static const String appNameEn = 'FaDianBao';
-  static const String appSubtitle = '私有化多端即时通讯工作台';
+  static const String appSubtitle = '安全极速即时通讯';
   static const String packageId = 'com.fadianbao.im';
-  static const String versionName = '3.0.0';
-  static const int versionCode = 5;
+  static const String versionName = '3.1.0';
+  static const int versionCode = 6;
 
-  static const String defaultApiUrl = 'http://127.0.0.1:8080';
-  static const String defaultWsUrl = 'ws://127.0.0.1:5200';
+  static const String defaultApiUrl = String.fromEnvironment(
+    'DEFAULT_API_BASE',
+    defaultValue: 'http://127.0.0.1:8080',
+  );
+  static const String defaultWsUrl = String.fromEnvironment(
+    'DEFAULT_WS_BASE',
+    defaultValue: 'ws://127.0.0.1:8080',
+  );
   static const String publicRepoUrl =
       'https://github.com/qianshou330-cyber/fadianbao-im';
   static const String publicReleaseManifestUrl =
@@ -22,11 +28,11 @@ class BrandConfig {
   // Replace with your own offline-generated Ed25519 public key before production rollout
   static const String routePublicKeyB64 = '';
 
-  static const Color primaryColor = Color(0xFF16A34A);
-  static const Color primaryLight = Color(0xFF22C55E);
-  static const Color primaryDark = Color(0xFF065F46);
-  static const Color gradientTop = Color(0xFF3FD93B);
-  static const Color gradientBottom = Color(0xFF064E23);
+  static const Color primaryColor = Color(0xFF3390EC);
+  static const Color primaryLight = Color(0xFF4CA3F5);
+  static const Color primaryDark = Color(0xFF1A222C);
+  static const Color gradientTop = Color(0xFF2E3035);
+  static const Color gradientBottom = Color(0xFF090A0C);
 
   static const String logoAsset = 'assets/logo.png';
   static const String logoRoundedAsset = 'assets/logo_rounded.png';

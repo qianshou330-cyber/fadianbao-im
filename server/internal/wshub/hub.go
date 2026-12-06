@@ -14,8 +14,14 @@ import (
 	"github.com/coder/websocket"
 )
 
-// Event is the canonical JSON envelope pushed over `/ws` to connected clients
-// (both the official Telegram Web A `web-client` adapter and Flutter/mobile clients).
+const (
+	clientSendBufSize      = 256
+	maxPresenceSubscribe   = 100
+	fanoutShards           = 16
+	parallelFanoutMinCount = 64
+)
+
+// Event is the canonical JSON envelope pushed over `/ws` to connected clients.
 type Event struct {
 	Type        string          `json:"type"`
 	ChannelID   string          `json:"channel_id,omitempty"`
@@ -41,27 +47,39 @@ func (c *ClientConn) Close(reason string) {
 		if c.cancel != nil {
 			c.cancel()
 		}
-		_ = c.conn.Close(websocket.StatusNormalClosure, reason)
+		if c.conn != nil {
+			_ = c.conn.Close(websocket.StatusNormalClosure, reason)
+		}
 		close(c.sendCh)
 	})
 }
 
-// Hub is a zero-dependency native Go WebSocket broker that enables single-container
-// free cloud deployment (Render / HuggingFace / Fly.io) while also bridging cleanly
-// alongside WuKongIM v3.0.0 clusters on large VPS deployments.
+// Hub is a high-concurrency native Go WebSocket broker engineered for 50,000+ friends
+// and 50,000+ member mega-groups:
+//   - onlineGroupMembers tracks ONLY online members per group (zero 50k scan on send)
+//   - presenceSubs implements viewport-scoped presence subscriptions (eliminates O(N^2) presence storms)
+//   - PushToUIDs reuses a single zero-copy JSON payload across 16 parallel fanout shards
 type Hub struct {
-	mu          sync.RWMutex
-	byUID       map[string]map[string]*ClientConn // uid -> sessionID -> conn
-	channelSubs map[string]map[string]struct{}    // "type:channelID" -> uids
-	external    wukong.Messenger                  // optional WuKongIM v3.0.0 sidecar
-	onPresence  func(uid string, online bool)
+	mu                 sync.RWMutex
+	byUID              map[string]map[string]*ClientConn // uid -> sessionID -> conn
+	channelSubs        map[string]map[string]struct{}    // legacy fallback "type:channelID" -> uids
+	onlineGroupMembers map[string]map[string]struct{}    // groupID -> online uids
+	userGroups         map[string]map[string]struct{}    // online uid -> groupIDs
+	presenceSubs       map[string]map[string]struct{}    // targetUID -> subscriberUIDs
+	subTargets         map[string]map[string]struct{}    // subscriberUID -> targetUIDs
+	external           wukong.Messenger                  // optional WuKongIM cluster bridge
+	onPresence         func(uid string, online bool)
 }
 
 func NewHub(external wukong.Messenger) *Hub {
 	return &Hub{
-		byUID:       make(map[string]map[string]*ClientConn),
-		channelSubs: make(map[string]map[string]struct{}),
-		external:    external,
+		byUID:              make(map[string]map[string]*ClientConn),
+		channelSubs:        make(map[string]map[string]struct{}),
+		onlineGroupMembers: make(map[string]map[string]struct{}),
+		userGroups:         make(map[string]map[string]struct{}),
+		presenceSubs:       make(map[string]map[string]struct{}),
+		subTargets:         make(map[string]map[string]struct{}),
+		external:           external,
 	}
 }
 
@@ -75,7 +93,117 @@ func (h *Hub) HasExternalCluster() bool {
 	return h.external != nil
 }
 
-// --- Implement wukong.Messenger interface so Server works identically in both modes ---
+// AttachUserGroups binds an online user to their groups' online-intersection sets in O(G).
+func (h *Hub) AttachUserGroups(uid string, groupIDs []string) {
+	if uid == "" || len(groupIDs) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ug := h.userGroups[uid]
+	if ug == nil {
+		ug = make(map[string]struct{}, len(groupIDs))
+		h.userGroups[uid] = ug
+	}
+	for _, gid := range groupIDs {
+		if gid == "" {
+			continue
+		}
+		ug[gid] = struct{}{}
+		gm := h.onlineGroupMembers[gid]
+		if gm == nil {
+			gm = make(map[string]struct{})
+			h.onlineGroupMembers[gid] = gm
+		}
+		gm[uid] = struct{}{}
+	}
+}
+
+// JoinGroupOnline attaches a user to a group's online delivery set if the user is currently online.
+func (h *Hub) JoinGroupOnline(uid, groupID string) {
+	if uid == "" || groupID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.byUID[uid]) == 0 {
+		return
+	}
+	if h.userGroups[uid] == nil {
+		h.userGroups[uid] = make(map[string]struct{})
+	}
+	h.userGroups[uid][groupID] = struct{}{}
+	if h.onlineGroupMembers[groupID] == nil {
+		h.onlineGroupMembers[groupID] = make(map[string]struct{})
+	}
+	h.onlineGroupMembers[groupID][uid] = struct{}{}
+}
+
+// LeaveGroupOnline removes a user from a group's online delivery set immediately.
+func (h *Hub) LeaveGroupOnline(uid, groupID string) {
+	if uid == "" || groupID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ug := h.userGroups[uid]; ug != nil {
+		delete(ug, groupID)
+	}
+	if gm := h.onlineGroupMembers[groupID]; gm != nil {
+		delete(gm, uid)
+		if len(gm) == 0 {
+			delete(h.onlineGroupMembers, groupID)
+		}
+	}
+}
+
+// SubscribePresence replaces a subscriber's viewport target list (capped at 100 UIDs)
+// and returns the immediate online status map of those targets.
+func (h *Hub) SubscribePresence(subscriberUID string, targetUIDs []string) map[string]bool {
+	if subscriberUID == "" {
+		return nil
+	}
+	if len(targetUIDs) > maxPresenceSubscribe {
+		targetUIDs = targetUIDs[:maxPresenceSubscribe]
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	// Remove previous subscriptions for this subscriber
+	if prev := h.subTargets[subscriberUID]; prev != nil {
+		for oldTarget := range prev {
+			if subs := h.presenceSubs[oldTarget]; subs != nil {
+				delete(subs, subscriberUID)
+				if len(subs) == 0 {
+					delete(h.presenceSubs, oldTarget)
+				}
+			}
+		}
+	}
+
+	nextTargets := make(map[string]struct{}, len(targetUIDs))
+	status := make(map[string]bool, len(targetUIDs))
+	for _, t := range targetUIDs {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		nextTargets[t] = struct{}{}
+		if h.presenceSubs[t] == nil {
+			h.presenceSubs[t] = make(map[string]struct{})
+		}
+		h.presenceSubs[t][subscriberUID] = struct{}{}
+		status[t] = len(h.byUID[t]) > 0
+	}
+	if len(nextTargets) > 0 {
+		h.subTargets[subscriberUID] = nextTargets
+	} else {
+		delete(h.subTargets, subscriberUID)
+	}
+	return status
+}
+
+// --- Implement wukong.Messenger interface ---
 
 func (h *Hub) Ready(ctx context.Context) error {
 	if h.external != nil {
@@ -93,14 +221,33 @@ func (h *Hub) RegisterUserToken(ctx context.Context, uid, token string, deviceFl
 
 func (h *Hub) UpsertChannel(ctx context.Context, channelID string, channelType uint8, subscribers []string) error {
 	h.mu.Lock()
-	key := subKey(channelID, channelType)
-	set := make(map[string]struct{}, len(subscribers))
-	for _, u := range subscribers {
-		if u != "" {
-			set[u] = struct{}{}
+	if channelType == 2 {
+		// Only index currently-online members for mega-group scale!
+		gm := make(map[string]struct{})
+		for _, u := range subscribers {
+			if u != "" && len(h.byUID[u]) > 0 {
+				gm[u] = struct{}{}
+				if h.userGroups[u] == nil {
+					h.userGroups[u] = make(map[string]struct{})
+				}
+				h.userGroups[u][channelID] = struct{}{}
+			}
+		}
+		if len(gm) > 0 {
+			h.onlineGroupMembers[channelID] = gm
 		}
 	}
-	h.channelSubs[key] = set
+	// Keep small channelSubs fallback only when list is reasonably bounded
+	if len(subscribers) <= 500 {
+		key := subKey(channelID, channelType)
+		set := make(map[string]struct{}, len(subscribers))
+		for _, u := range subscribers {
+			if u != "" {
+				set[u] = struct{}{}
+			}
+		}
+		h.channelSubs[key] = set
+	}
 	h.mu.Unlock()
 
 	if h.external != nil {
@@ -111,15 +258,26 @@ func (h *Hub) UpsertChannel(ctx context.Context, channelID string, channelType u
 
 func (h *Hub) AddSubscribers(ctx context.Context, channelID string, channelType uint8, subscribers []string) error {
 	h.mu.Lock()
-	key := subKey(channelID, channelType)
-	set, ok := h.channelSubs[key]
-	if !ok {
-		set = make(map[string]struct{})
-		h.channelSubs[key] = set
+	if channelType == 2 {
+		for _, u := range subscribers {
+			if u != "" && len(h.byUID[u]) > 0 {
+				if h.onlineGroupMembers[channelID] == nil {
+					h.onlineGroupMembers[channelID] = make(map[string]struct{})
+				}
+				h.onlineGroupMembers[channelID][u] = struct{}{}
+				if h.userGroups[u] == nil {
+					h.userGroups[u] = make(map[string]struct{})
+				}
+				h.userGroups[u][channelID] = struct{}{}
+			}
+		}
 	}
-	for _, u := range subscribers {
-		if u != "" {
-			set[u] = struct{}{}
+	key := subKey(channelID, channelType)
+	if set, ok := h.channelSubs[key]; ok && len(set)+len(subscribers) <= 500 {
+		for _, u := range subscribers {
+			if u != "" {
+				set[u] = struct{}{}
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -137,10 +295,20 @@ func (h *Hub) RemoveSubscriber(channelID string, channelType uint8, uid string) 
 	if set, ok := h.channelSubs[key]; ok {
 		delete(set, uid)
 	}
+	if channelType == 2 {
+		if gm := h.onlineGroupMembers[channelID]; gm != nil {
+			delete(gm, uid)
+			if len(gm) == 0 {
+				delete(h.onlineGroupMembers, channelID)
+			}
+		}
+		if ug := h.userGroups[uid]; ug != nil {
+			delete(ug, channelID)
+		}
+	}
 }
 
 func (h *Hub) SendMessage(ctx context.Context, fromUID, channelID string, channelType uint8, payloadJSON []byte) error {
-	// Always deliver live over built-in WebSocket hub!
 	evt := Event{
 		Type:        "message.event",
 		ChannelID:   channelID,
@@ -160,14 +328,14 @@ func (h *Hub) SendMessage(ctx context.Context, fromUID, channelID string, channe
 
 // --- Real-time WebSocket Connection Lifecycle ---
 
-func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, platform string, onClientEvent func(uid, sessionID string, raw []byte)) {
+func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, platform string, groupIDs []string, onClientEvent func(uid, sessionID string, raw []byte)) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // CORS validated by JWT bearer/query token
+		InsecureSkipVerify: true, // Auth validated via signed JWT bearer/query token
 	})
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(1 << 20) // 1 MB max signaling frame
+	conn.SetReadLimit(1 << 20)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	cc := &ClientConn{
@@ -175,16 +343,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 		SessionID: sessionID,
 		Platform:  platform,
 		conn:      conn,
-		sendCh:    make(chan []byte, 128),
+		sendCh:    make(chan []byte, clientSendBufSize),
 		cancel:    cancel,
 	}
 
-	becameOnline := h.registerConn(cc)
+	becameOnline := h.registerConn(cc, groupIDs)
 	if becameOnline {
 		h.broadcastPresence(uid, true)
 	}
 
-	// Send immediate hello frame with server timestamp & session ID
 	hello, _ := json.Marshal(Event{
 		Type:      "ws.ready",
 		TargetUID: uid,
@@ -224,7 +391,6 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 		}
 	}()
 
-	// Reader loop (handles client ping, typing, WebRTC signaling)
 	defer func() {
 		becameOffline := h.unregisterConn(cc)
 		cc.Close("disconnect")
@@ -244,16 +410,28 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 	}
 }
 
+// RegisterMockOnlineForTest registers an in-memory buffered sink for scale benchmarking.
+func (h *Hub) RegisterMockOnlineForTest(uid, sessionID string, groupIDs []string) chan []byte {
+	cc := &ClientConn{
+		UID:       uid,
+		SessionID: sessionID,
+		Platform:  "bench",
+		sendCh:    make(chan []byte, clientSendBufSize),
+	}
+	h.registerConn(cc, groupIDs)
+	return cc.sendCh
+}
+
 func (c *ClientConn) trySend(raw []byte) {
 	defer func() { _ = recover() }()
 	select {
 	case c.sendCh <- raw:
 	default:
-		// Drop oldest frame if consumer is completely stalled
+		// Slow-consumer protection: never block fanout for other 49,999 members
 	}
 }
 
-func (h *Hub) registerConn(cc *ClientConn) bool {
+func (h *Hub) registerConn(cc *ClientConn, groupIDs []string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	wasEmpty := len(h.byUID[cc.UID]) == 0
@@ -264,6 +442,24 @@ func (h *Hub) registerConn(cc *ClientConn) bool {
 		old.Close("replaced")
 	}
 	h.byUID[cc.UID][cc.SessionID] = cc
+
+	if len(groupIDs) > 0 {
+		ug := h.userGroups[cc.UID]
+		if ug == nil {
+			ug = make(map[string]struct{}, len(groupIDs))
+			h.userGroups[cc.UID] = ug
+		}
+		for _, gid := range groupIDs {
+			if gid == "" {
+				continue
+			}
+			ug[gid] = struct{}{}
+			if h.onlineGroupMembers[gid] == nil {
+				h.onlineGroupMembers[gid] = make(map[string]struct{})
+			}
+			h.onlineGroupMembers[gid][cc.UID] = struct{}{}
+		}
+	}
 	return wasEmpty
 }
 
@@ -279,19 +475,55 @@ func (h *Hub) unregisterConn(cc *ClientConn) bool {
 	}
 	if len(m) == 0 {
 		delete(h.byUID, cc.UID)
+		h.detachOnlineIndexesLocked(cc.UID)
 		return true
 	}
 	return false
 }
 
+func (h *Hub) detachOnlineIndexesLocked(uid string) {
+	if ug := h.userGroups[uid]; ug != nil {
+		for gid := range ug {
+			if gm := h.onlineGroupMembers[gid]; gm != nil {
+				delete(gm, uid)
+				if len(gm) == 0 {
+					delete(h.onlineGroupMembers, gid)
+				}
+			}
+		}
+		delete(h.userGroups, uid)
+	}
+	if prev := h.subTargets[uid]; prev != nil {
+		for target := range prev {
+			if subs := h.presenceSubs[target]; subs != nil {
+				delete(subs, uid)
+				if len(subs) == 0 {
+					delete(h.presenceSubs, target)
+				}
+			}
+		}
+		delete(h.subTargets, uid)
+	}
+}
+
+// broadcastPresence notifies ONLY viewport subscribers of uid (O(subscribers), zero BroadcastAll storm!).
 func (h *Hub) broadcastPresence(uid string, online bool) {
 	h.mu.RLock()
 	hook := h.onPresence
+	subs := h.presenceSubs[uid]
+	targets := make([]string, 0, len(subs))
+	for subUID := range subs {
+		targets = append(targets, subUID)
+	}
 	h.mu.RUnlock()
+
 	if hook != nil {
 		go hook(uid, online)
 	}
-	h.BroadcastAll(Event{
+	if len(targets) == 0 {
+		return
+	}
+	h.PushToUIDs(targets, Event{
 		Type:    "presence.update",
 		FromUID: uid,
 		Payload: mustJSON(map[string]any{
@@ -304,12 +536,16 @@ func (h *Hub) broadcastPresence(uid string, online bool) {
 }
 
 func (h *Hub) PushToUIDs(uids []string, evt Event) {
+	if len(uids) == 0 {
+		return
+	}
 	raw, err := json.Marshal(evt)
 	if err != nil {
 		return
 	}
+
 	h.mu.RLock()
-	defer h.mu.RUnlock()
+	conns := make([]*ClientConn, 0, len(uids))
 	seen := make(map[string]struct{}, len(uids))
 	for _, uid := range uids {
 		if uid == "" {
@@ -320,9 +556,43 @@ func (h *Hub) PushToUIDs(uids []string, evt Event) {
 		}
 		seen[uid] = struct{}{}
 		for _, cc := range h.byUID[uid] {
-			cc.trySend(raw)
+			conns = append(conns, cc)
 		}
 	}
+	h.mu.RUnlock()
+
+	if len(conns) == 0 {
+		return
+	}
+	if len(conns) < parallelFanoutMinCount {
+		for _, cc := range conns {
+			cc.trySend(raw)
+		}
+		return
+	}
+
+	// Zero-copy 16-shard parallel fanout for large mega-groups
+	shards := fanoutShards
+	if len(conns) < shards {
+		shards = len(conns)
+	}
+	chunk := (len(conns) + shards - 1) / shards
+	var wg sync.WaitGroup
+	for i := 0; i < len(conns); i += chunk {
+		end := i + chunk
+		if end > len(conns) {
+			end = len(conns)
+		}
+		slice := conns[i:end]
+		wg.Add(1)
+		go func(batch []*ClientConn) {
+			defer wg.Done()
+			for _, cc := range batch {
+				cc.trySend(raw)
+			}
+		}(slice)
+	}
+	wg.Wait()
 }
 
 func (h *Hub) BroadcastAll(evt Event) {
@@ -331,12 +601,52 @@ func (h *Hub) BroadcastAll(evt Event) {
 		return
 	}
 	h.mu.RLock()
-	defer h.mu.RUnlock()
+	conns := make([]*ClientConn, 0, len(h.byUID))
 	for _, sessions := range h.byUID {
 		for _, cc := range sessions {
-			cc.trySend(raw)
+			conns = append(conns, cc)
 		}
 	}
+	h.mu.RUnlock()
+
+	if len(conns) < parallelFanoutMinCount {
+		for _, cc := range conns {
+			cc.trySend(raw)
+		}
+		return
+	}
+	chunk := (len(conns) + fanoutShards - 1) / fanoutShards
+	var wg sync.WaitGroup
+	for i := 0; i < len(conns); i += chunk {
+		end := i + chunk
+		if end > len(conns) {
+			end = len(conns)
+		}
+		slice := conns[i:end]
+		wg.Add(1)
+		go func(batch []*ClientConn) {
+			defer wg.Done()
+			for _, cc := range batch {
+				cc.trySend(raw)
+			}
+		}(slice)
+	}
+	wg.Wait()
+}
+
+// PushToGroupOnline delivers an event strictly to online members of groupID (O(online), zero DB).
+func (h *Hub) PushToGroupOnline(groupID, excludeUID string, evt Event) {
+	targets := h.resolveTargets("", groupID, 2)
+	if excludeUID != "" {
+		filtered := make([]string, 0, len(targets))
+		for _, u := range targets {
+			if u != excludeUID {
+				filtered = append(filtered, u)
+			}
+		}
+		targets = filtered
+	}
+	h.PushToUIDs(targets, evt)
 }
 
 // KickUser disconnects all live sessions for a user (used on ban or admin force-kick).
@@ -350,6 +660,7 @@ func (h *Hub) KickUser(uid, reason string) int {
 	h.mu.Lock()
 	sessions := h.byUID[uid]
 	delete(h.byUID, uid)
+	h.detachOnlineIndexesLocked(uid)
 	h.mu.Unlock()
 	for _, cc := range sessions {
 		cc.trySend(evtRaw)
@@ -374,6 +685,7 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 		delete(m, sessionID)
 		if len(m) == 0 {
 			delete(h.byUID, uid)
+			h.detachOnlineIndexesLocked(uid)
 		}
 	}
 	h.mu.Unlock()
@@ -403,7 +715,6 @@ func (h *Hub) OnlineStats() (users int, sessions int) {
 
 func (h *Hub) resolveTargets(fromUID, channelID string, channelType uint8) []string {
 	if channelType == 1 {
-		// Direct person message: channelID is peer UID (or canonical "p:uidA:uidB")
 		if strings.HasPrefix(channelID, "p:") {
 			parts := strings.Split(channelID, ":")
 			if len(parts) == 3 {
@@ -412,12 +723,20 @@ func (h *Hub) resolveTargets(fromUID, channelID string, channelType uint8) []str
 		}
 		return []string{fromUID, channelID}
 	}
-	// Group / Channel / Forum: look up registered subscribers
+	// Group / Channel / Forum: O(online members) intersection lookup!
 	h.mu.RLock()
-	set := h.channelSubs[subKey(channelID, channelType)]
-	out := make([]string, 0, len(set)+1)
-	for uid := range set {
+	onlineSet := h.onlineGroupMembers[channelID]
+	legacySet := h.channelSubs[subKey(channelID, channelType)]
+	out := make([]string, 0, len(onlineSet)+len(legacySet)+1)
+	for uid := range onlineSet {
 		out = append(out, uid)
+	}
+	for uid := range legacySet {
+		if _, exists := onlineSet[uid]; !exists {
+			if len(h.byUID[uid]) > 0 {
+				out = append(out, uid)
+			}
+		}
 	}
 	h.mu.RUnlock()
 	if fromUID != "" {

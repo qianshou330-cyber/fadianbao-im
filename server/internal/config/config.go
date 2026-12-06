@@ -26,6 +26,8 @@ type Config struct {
 	MaxUploadMB         int64
 	ICEServersJSON      string
 	AdminDistDir        string
+	WebDistDir          string
+	DefaultRegMode      string
 }
 
 func Load() Config {
@@ -43,6 +45,13 @@ func Load() Config {
 	wkURL := strings.TrimSpace(os.Getenv("WUKONG_API_URL"))
 	if strings.EqualFold(wkURL, "builtin") || strings.EqualFold(wkURL, "none") {
 		wkURL = ""
+	}
+
+	regMode := strings.TrimSpace(os.Getenv("DEFAULT_REG_MODE"))
+	if regMode == "" {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("REGISTER_REQUIRE_INVITE")), "false") {
+			regMode = "open"
+		}
 	}
 
 	return Config{
@@ -65,6 +74,8 @@ func Load() Config {
 		MaxUploadMB:         maxMB,
 		ICEServersJSON:      getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.l.google.com:19302","stun:stun1.l.google.com:19302"]}]`),
 		AdminDistDir:        strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
+		WebDistDir:          strings.TrimSpace(os.Getenv("WEB_DIST_DIR")),
+		DefaultRegMode:      regMode,
 	}
 }
 

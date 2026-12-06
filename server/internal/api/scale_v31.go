@@ -1,0 +1,576 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/go-chi/chi/v5"
+)
+
+func (s *Server) mountV31Routes(pr chi.Router) {
+	// 50K Scale Paginated Dialogs
+	pr.Get("/api/v1/dialogs", s.handleListDialogs)
+
+	// Contact Remark & Deletion
+	pr.Patch("/api/v1/contacts/{peerUID}", s.handleUpdateContact)
+	pr.Delete("/api/v1/contacts/{peerUID}", s.handleDeleteContact)
+
+	// 50K Scale Paginated Group Members, Ranks/Mutes, Invite Preview/Reset & Disband
+	pr.Get("/api/v1/groups/{groupID}/members", s.handleListGroupMembers)
+	pr.Patch("/api/v1/groups/{groupID}/members/{uid}", s.handleUpdateGroupMember)
+	pr.Delete("/api/v1/groups/{groupID}", s.handleDeleteGroupByOwner)
+	pr.Get("/api/v1/groups/invite/{inviteSlug}", s.handlePreviewGroupInvite)
+	pr.Post("/api/v1/groups/{groupID}/invite/reset", s.handleResetGroupInvite)
+	pr.Delete("/api/v1/groups/{groupID}/topics/{topicID}", s.handleDeleteForumTopic)
+
+	// Message Capabilities: Calendar Date Jump, Seen-By, Reactions List, Clear History, Unpin All
+	pr.Get("/api/v1/messages/by-date", s.handleFindMessageByDate)
+	pr.Get("/api/v1/messages/{messageID}/seen-by", s.handleGetMessageSeenBy)
+	pr.Get("/api/v1/messages/{messageID}/reactions", s.handleGetMessageReactions)
+	pr.Post("/api/v1/messages/clear-history", s.handleClearHistory)
+	pr.Delete("/api/v1/channels/pins", s.handleClearAllChannelPins)
+
+	// Cloud Drafts Sync
+	pr.Get("/api/v1/drafts", s.handleListDrafts)
+	pr.Put("/api/v1/drafts", s.handleSaveDraft)
+
+	// User Blocklist
+	pr.Get("/api/v1/blocks", s.handleListBlockedUsers)
+	pr.Post("/api/v1/blocks/{targetUID}", s.handleBlockUser)
+	pr.Delete("/api/v1/blocks/{targetUID}", s.handleUnblockUser)
+
+	// Username Check & Update
+	pr.Get("/api/v1/account/username/check", s.handleCheckUsername)
+	pr.Patch("/api/v1/account/username", s.handleUpdateUsername)
+
+	// Scheduled Message Reschedule
+	pr.Patch("/api/v1/scheduled/{id}", s.handleRescheduleMessage)
+}
+
+// checkFeature returns true if flagKey is permitted for claims (honoring AdminBypassFlags).
+func (s *Server) checkFeature(ctx context.Context, claims *Claims, flagKey string) bool {
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return true
+	}
+	if settings.AdminBypassFlags && claims != nil && models.IsAdminRole(claims.Role) {
+		return true
+	}
+	return settings.Features.IsEnabled(flagKey)
+}
+
+// requireFeature enforces a feature flag and writes 403 if disabled.
+func (s *Server) requireFeature(w http.ResponseWriter, r *http.Request, flagKey string) bool {
+	if s.checkFeature(r.Context(), getClaims(r.Context()), flagKey) {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "管理员已关闭此功能")
+	return false
+}
+
+// isGlobalProtectContentActive checks if global_protect_content restricts forwarding/saving for this user.
+func (s *Server) isGlobalProtectContentActive(ctx context.Context, claims *Claims) bool {
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return false
+	}
+	if settings.AdminBypassFlags && claims != nil && models.IsAdminRole(claims.Role) {
+		return false
+	}
+	return settings.Features.GlobalProtectContent
+}
+
+// --- 50K Scale Paginated Dialogs ---
+
+func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	archived := strings.EqualFold(r.URL.Query().Get("archived"), "true") || r.URL.Query().Get("archived") == "1"
+	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+
+	dialogs, nextCursor, err := s.store.ListDialogs(r.Context(), claims.UID, archived, cursor, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	settings, _ := s.store.GetSettings(r.Context())
+	showPresence := settings.Features.AllowOnlinePresence || (settings.AdminBypassFlags && models.IsAdminRole(claims.Role))
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+
+	for i := range dialogs {
+		if dialogs[i].PeerUser != nil {
+			if showPresence {
+				dialogs[i].PeerUser.Online = s.hub.IsOnline(dialogs[i].PeerUser.UID)
+			} else {
+				dialogs[i].PeerUser.Online = false
+				dialogs[i].PeerUser.LastSeenAt = nil
+			}
+		}
+		if dialogs[i].LastMessage != nil && dialogs[i].LastMessage.IsRecalled && !allowOriginal {
+			redacted, _ := json.Marshal(map[string]any{
+				"type":       models.MsgTypeText,
+				"message_id": dialogs[i].LastMessage.MessageID,
+				"text":       "[对方已撤回一条消息]",
+				"redacted":   true,
+			})
+			dialogs[i].LastMessage.PayloadJSON = string(redacted)
+		}
+		if settings.Features.GlobalProtectContent && !(settings.AdminBypassFlags && models.IsAdminRole(claims.Role)) {
+			dialogs[i].ProtectContent = true
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dialogs":     dialogs,
+		"next_cursor": nextCursor,
+		"has_more":    nextCursor != "",
+	})
+}
+
+// --- Contacts Update & Delete ---
+
+func (s *Server) handleUpdateContact(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	peerUID := chi.URLParam(r, "peerUID")
+	var req struct {
+		Remark string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.UpdateContactRemark(r.Context(), claims.UID, peerUID, strings.TrimSpace(req.Remark)); err != nil {
+		writeErr(w, http.StatusNotFound, "联系人不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID, "remark": strings.TrimSpace(req.Remark)})
+}
+
+func (s *Server) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	peerUID := chi.URLParam(r, "peerUID")
+	if err := s.store.DeleteContact(r.Context(), claims.UID, peerUID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID})
+}
+
+// --- 50K Scale Paginated Group Members & Governance ---
+
+func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	groupID := chi.URLParam(r, "groupID")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+
+	members, nextCursor, total, err := s.store.ListGroupMembersPaginated(r.Context(), groupID, q, cursor, limit)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
+	for i := range members {
+		if showPresence {
+			members[i].Online = s.hub.IsOnline(members[i].UID)
+		} else {
+			members[i].Online = false
+			members[i].LastSeenAt = nil
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"members":     members,
+		"next_cursor": nextCursor,
+		"has_more":    nextCursor != "",
+		"total":       total,
+	})
+}
+
+func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	targetUID := chi.URLParam(r, "uid")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或管理员可操作")
+		return
+	}
+	var req struct {
+		CustomTitle *string `json:"custom_title"`
+		IsMuted     *bool   `json:"is_muted"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.UpdateGroupMember(r.Context(), gid, targetUID, req.CustomTitle, req.IsMuted); err != nil {
+		writeErr(w, http.StatusNotFound, "成员不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteGroupByOwner(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或管理员可解散群组")
+		return
+	}
+	if err := s.store.DeleteGroup(r.Context(), gid); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group_id": gid})
+}
+
+func (s *Server) handlePreviewGroupInvite(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "inviteSlug")
+	g, err := s.store.GetGroupByInviteSlug(r.Context(), slug)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "邀请链接无效或已失效")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group": map[string]any{
+			"group_id":     g.GroupID,
+			"name":         g.Name,
+			"kind":         g.Kind,
+			"description":  g.Description,
+			"avatar_url":   g.AvatarURL,
+			"member_count": g.MemberCount,
+			"invite_slug":  g.InviteSlug,
+		},
+	})
+}
+
+func (s *Server) handleResetGroupInvite(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或管理员可重置邀请链接")
+		return
+	}
+	newSlug := "join-" + randomHex(5)
+	updated, err := s.store.UpdateGroupSettings(r.Context(), gid, nil, nil, nil, &newSlug, nil, nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invite_slug": newSlug, "group": updated})
+}
+
+func (s *Server) handleDeleteForumTopic(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	tid := chi.URLParam(r, "topicID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或管理员可删除话题")
+		return
+	}
+	if err := s.store.DeleteForumTopic(r.Context(), gid, tid); err != nil {
+		writeErr(w, http.StatusNotFound, "话题不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic_id": tid})
+}
+
+// --- Message Capabilities: By-Date, Seen-By, Reactions List, Clear History, Unpin All ---
+
+func (s *Server) handleFindMessageByDate(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	chID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if chTypeInt == 0 {
+		chTypeInt = models.ChannelTypePerson
+	}
+	tsRaw := strings.TrimSpace(r.URL.Query().Get("after_ts"))
+	var after time.Time
+	if unixSec, err := strconv.ParseInt(tsRaw, 10, 64); err == nil {
+		if unixSec > 1e12 {
+			after = time.UnixMilli(unixSec)
+		} else {
+			after = time.Unix(unixSec, 0)
+		}
+	} else if parsed, err := time.Parse(time.RFC3339, tsRaw); err == nil {
+		after = parsed
+	} else {
+		writeErr(w, http.StatusBadRequest, "invalid after_ts")
+		return
+	}
+
+	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
+	msg, err := s.store.FindFirstMessageAfterDate(r.Context(), key, uint8(chTypeInt), after)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"message": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"message": msg})
+}
+
+func (s *Server) handleGetMessageSeenBy(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_read_receipts") {
+		return
+	}
+	msgID := chi.URLParam(r, "messageID")
+	seenBy, err := s.store.ListMessageSeenBy(r.Context(), msgID, 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"seen_by": seenBy})
+}
+
+func (s *Server) handleGetMessageReactions(w http.ResponseWriter, r *http.Request) {
+	msgID := chi.URLParam(r, "messageID")
+	rx, err := s.store.GetReactions(r.Context(), msgID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reactions": rx})
+}
+
+func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if g, err := s.store.GetGroup(r.Context(), req.ChannelID); err == nil {
+			if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+				writeErr(w, http.StatusForbidden, "仅群主或管理员可清空群历史消息")
+				return
+			}
+		}
+	}
+	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	if err := s.store.ClearChannelHistory(r.Context(), key, req.ChannelType); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleClearAllChannelPins(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	chID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
+	if chTypeInt == 0 {
+		chTypeInt = models.ChannelTypePerson
+	}
+	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
+	if err := s.store.ClearAllChannelPins(r.Context(), key, uint8(chTypeInt)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Cloud Drafts ---
+
+func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	drafts, err := s.store.ListDrafts(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+}
+
+func (s *Server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		ChannelID    string `json:"channel_id"`
+		ChannelType  uint8  `json:"channel_type"`
+		Text         string `json:"text"`
+		ReplyToMsgID string `json:"reply_to_msg_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.ChannelID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id required")
+		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	d := models.UserDraft{
+		UserUID:      claims.UID,
+		ChannelID:    req.ChannelID,
+		ChannelType:  req.ChannelType,
+		Text:         req.Text,
+		ReplyToMsgID: req.ReplyToMsgID,
+	}
+	if err := s.store.UpsertDraft(r.Context(), d); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Sync draft across user's own other devices via WS
+	payload, _ := json.Marshal(d)
+	s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+		Type:        "draft.updated",
+		ChannelID:   req.ChannelID,
+		ChannelType: req.ChannelType,
+		TargetUID:   claims.UID,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "draft": d})
+}
+
+// --- User Blocklist ---
+
+func (s *Server) handleListBlockedUsers(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	users, err := s.store.ListBlockedUsers(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"blocked_users": users})
+}
+
+func (s *Server) handleBlockUser(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	targetUID := chi.URLParam(r, "targetUID")
+	if targetUID == "" || targetUID == claims.UID {
+		writeErr(w, http.StatusBadRequest, "invalid target user")
+		return
+	}
+	if err := s.store.BlockUser(r.Context(), claims.UID, targetUID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "blocked": targetUID})
+}
+
+func (s *Server) handleUnblockUser(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	targetUID := chi.URLParam(r, "targetUID")
+	if err := s.store.UnblockUser(r.Context(), claims.UID, targetUID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unblocked": targetUID})
+}
+
+// --- Username Check & Update ---
+
+func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
+	username := strings.TrimSpace(r.URL.Query().Get("username"))
+	if len(username) < 3 || len(username) > 32 {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "用户名长度需为 3-32 个字符"})
+		return
+	}
+	ok, err := s.store.IsUsernameAvailable(r.Context(), username)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"available": ok})
+}
+
+func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	var req struct {
+		Username string `json:"username"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if len(req.Username) < 3 || len(req.Username) > 32 {
+		writeErr(w, http.StatusBadRequest, "用户名长度需为 3-32 个字符")
+		return
+	}
+	u, err := s.store.UpdateUsername(r.Context(), claims.UID, req.Username)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "该用户名已被占用")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+// --- Reschedule Message ---
+
+func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	var req struct {
+		SendAt string `json:"send_at"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	ts, err := time.Parse(time.RFC3339, req.SendAt)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid send_at")
+		return
+	}
+	updated, err := s.store.UpdateScheduledMessageTime(r.Context(), claims.UID, id, ts)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "定时消息不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scheduled": updated})
+}

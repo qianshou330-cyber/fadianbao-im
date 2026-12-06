@@ -52,12 +52,12 @@ CREATE TABLE IF NOT EXISTS channel_pins (
     PRIMARY KEY (channel_id, channel_type, message_id)
 );
 
-ALTER TABLE audit_messages ADD COLUMN IF NOT EXISTS topic_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE audit_messages ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
-ALTER TABLE audit_messages ADD COLUMN IF NOT EXISTS views_count INT NOT NULL DEFAULT 0;
-ALTER TABLE audit_messages ADD COLUMN IF NOT EXISTS comment_count INT NOT NULL DEFAULT 0;
-ALTER TABLE audit_messages ADD COLUMN IF NOT EXISTS link_preview_json TEXT NOT NULL DEFAULT '';
-CREATE INDEX IF NOT EXISTS idx_audit_messages_expires ON audit_messages(expires_at) WHERE expires_at IS NOT NULL;
+ALTER TABLE message_audit_logs ADD COLUMN IF NOT EXISTS topic_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE message_audit_logs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE message_audit_logs ADD COLUMN IF NOT EXISTS views_count INT NOT NULL DEFAULT 0;
+ALTER TABLE message_audit_logs ADD COLUMN IF NOT EXISTS comment_count INT NOT NULL DEFAULT 0;
+ALTER TABLE message_audit_logs ADD COLUMN IF NOT EXISTS link_preview_json TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_audit_messages_expires ON message_audit_logs(expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS channel_comments (
     comment_id TEXT PRIMARY KEY,

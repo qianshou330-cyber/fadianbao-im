@@ -150,7 +150,7 @@ func (s *PostgresStore) ListAllGroups(ctx context.Context, query string, limit i
 	}
 	like := "%" + strings.TrimSpace(query) + "%"
 	rows, err := s.pool.Query(ctx, `
-		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, created_at
+		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, protect_content, member_count, created_at
 		FROM groups
 		WHERE ($1 = '%%' OR name ILIKE $1 OR group_id ILIKE $1)
 		ORDER BY created_at DESC LIMIT $2
@@ -162,24 +162,12 @@ func (s *PostgresStore) ListAllGroups(ctx context.Context, query string, limit i
 	var out []models.Group
 	for rows.Next() {
 		var g models.Group
-		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement, &g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.CreatedAt); err != nil {
+		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement, &g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent, &g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, g)
 	}
-	for i := range out {
-		mRows, err := s.pool.Query(ctx, `SELECT user_uid FROM group_members WHERE group_id = $1`, out[i].GroupID)
-		if err == nil {
-			for mRows.Next() {
-				var uid string
-				if mRows.Scan(&uid) == nil {
-					out[i].MemberUIDs = append(out[i].MemberUIDs, uid)
-				}
-			}
-			mRows.Close()
-		}
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (s *PostgresStore) GetGroupByInviteSlug(ctx context.Context, slug string) (*models.Group, error) {
@@ -241,7 +229,10 @@ func (s *PostgresStore) UpdateGroupSettings(ctx context.Context, groupID string,
 }
 
 func (s *PostgresStore) RemoveGroupMember(ctx context.Context, groupID, uid string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM group_members WHERE group_id = $1 AND user_uid = $2`, groupID, uid)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM group_members WHERE group_id = $1 AND user_uid = $2`, groupID, uid)
+	if err == nil && tag.RowsAffected() > 0 {
+		_, _ = s.pool.Exec(ctx, `UPDATE groups SET member_count = GREATEST(0, member_count - 1) WHERE group_id = $1`, groupID)
+	}
 	return err
 }
 

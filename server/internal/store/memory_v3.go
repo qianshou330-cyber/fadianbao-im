@@ -125,6 +125,43 @@ func (m *MemoryStore) EnableSnapshot(path string) error {
 	if snap.AuditLogs != nil {
 		m.auditLogs = snap.AuditLogs
 	}
+	// If snapshot predates v3.1 (all flags false), restore defaults
+	if snap.Settings.RegistrationMode != "" && !snap.Settings.Features.AllowSendImage && !snap.Settings.Features.AllowSendFile && !snap.Settings.Features.AllowUserRegister && !snap.Settings.AdminBypassFlags {
+		m.settings.AdminBypassFlags = true
+		m.settings.Features = models.DefaultFeatureFlags()
+	}
+	// Rebuild v3.1 in-memory indexes from snapshot
+	m.usersByUsername = make(map[string]string, len(m.users))
+	m.usersByPhone = make(map[string]string)
+	for uid, u := range m.users {
+		if u.Username != "" {
+			m.usersByUsername[strings.ToLower(strings.TrimSpace(u.Username))] = uid
+		}
+		if u.Phone != "" {
+			m.usersByPhone[u.Phone] = uid
+		}
+	}
+	m.msgsByChannel = make(map[string][]*models.AuditMessage)
+	for _, id := range m.messageOrder {
+		if msg, ok := m.messages[id]; ok {
+			ck := memChannelKey(msg.ChannelID, msg.ChannelType)
+			m.msgsByChannel[ck] = append(m.msgsByChannel[ck], msg)
+		}
+	}
+	m.userGroups = make(map[string]map[string]struct{})
+	m.groupMemberSet = make(map[string]map[string]struct{})
+	for gid, g := range m.groups {
+		g.MemberCount = len(g.MemberUIDs)
+		set := make(map[string]struct{}, len(g.MemberUIDs))
+		for _, uid := range g.MemberUIDs {
+			set[uid] = struct{}{}
+			if m.userGroups[uid] == nil {
+				m.userGroups[uid] = make(map[string]struct{})
+			}
+			m.userGroups[uid][gid] = struct{}{}
+		}
+		m.groupMemberSet[gid] = set
+	}
 	return nil
 }
 
@@ -415,15 +452,30 @@ func (m *MemoryStore) RemoveGroupMember(_ context.Context, groupID, uid string) 
 		}
 	}
 	g.MemberUIDs = filtered
+	g.MemberCount = len(filtered)
+	if set := m.groupMemberSet[groupID]; set != nil {
+		delete(set, uid)
+	}
+	if ug := m.userGroups[uid]; ug != nil {
+		delete(ug, groupID)
+	}
 	return nil
 }
 
 func (m *MemoryStore) DeleteGroup(_ context.Context, groupID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.groups[groupID]; !ok {
+	g, ok := m.groups[groupID]
+	if !ok {
 		return ErrNotFound
 	}
+	for _, uid := range g.MemberUIDs {
+		if ug := m.userGroups[uid]; ug != nil {
+			delete(ug, groupID)
+		}
+	}
+	delete(m.groupMemberSet, groupID)
+	delete(m.groupMutedMembers, groupID)
 	delete(m.groups, groupID)
 	for tid, t := range m.forumTopics {
 		if t.GroupID == groupID {

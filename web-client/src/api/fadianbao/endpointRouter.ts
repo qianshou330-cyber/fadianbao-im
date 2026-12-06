@@ -2,6 +2,10 @@
 
 const STORAGE_SERVER_KEY = 'fdb_server_url';
 const STORAGE_BEACONS_KEY = 'fdb_route_beacons';
+const BUILD_DEFAULT_SERVER = (
+  (import.meta as any)?.env?.VITE_DEFAULT_SERVER_URL
+  || ''
+).trim();
 const DEFAULT_LOCAL_SERVER = 'http://127.0.0.1:8080';
 
 export interface RouteHealthResult {
@@ -51,6 +55,19 @@ export function bootstrapServerFromQuery(): string | undefined {
   return undefined;
 }
 
+function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const { protocol, hostname } = window.location;
+  return (
+    '__TAURI__' in window
+    || '__TAURI_INTERNALS__' in window
+    || 'tauri' in window
+    || protocol === 'tauri:'
+    || hostname === 'tauri.localhost'
+    || hostname.endsWith('.tauri.localhost')
+  );
+}
+
 export function getServerBaseUrl(): string {
   const fromQuery = bootstrapServerFromQuery();
   if (fromQuery) return fromQuery;
@@ -62,16 +79,19 @@ export function getServerBaseUrl(): string {
     // ignore
   }
 
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && !isTauriRuntime()) {
     const { origin, protocol, hostname } = window.location;
-    // If hosted directly by our Go backend (not GitHub Pages and not Tauri local origin)
+    // Hosted directly by our production Go backend (same-origin zero-config login!)
     if (
       (protocol === 'http:' || protocol === 'https:')
-      && hostname !== 'tauri.localhost'
       && !hostname.endsWith('.github.io')
     ) {
       return origin;
     }
+  }
+
+  if (BUILD_DEFAULT_SERVER) {
+    return normalizeBaseUrl(BUILD_DEFAULT_SERVER);
   }
 
   return DEFAULT_LOCAL_SERVER;
@@ -109,10 +129,10 @@ export function getAdminConsoleUrl(baseUrl = getServerBaseUrl()): string {
 }
 
 export function getPlatformTag(): string {
-  if (typeof window !== 'undefined' && 'tauri' in window) {
-    return 'windows-tauri';
+  if (isTauriRuntime()) {
+    return 'windows-desktop';
   }
-  return 'web-a';
+  return 'web';
 }
 
 export function resolveMediaUrl(fileIdOrUrl: string, baseUrl = getServerBaseUrl()): string {

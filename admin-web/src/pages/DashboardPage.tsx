@@ -61,10 +61,10 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
         <div className="flex items-center gap-2.5">
           <button
             onClick={onJumpToUsersBatch}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition"
+            className="px-4 py-2 rounded-xl bg-[#3390ec] hover:bg-[#2a80d8] text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition"
           >
             <Sparkles className="w-4 h-4" />
-            一键生成 2 个测试账号
+            批量创建成员账号
           </button>
           <button
             onClick={load}

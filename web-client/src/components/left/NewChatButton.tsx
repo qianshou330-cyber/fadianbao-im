@@ -3,6 +3,7 @@ import {
 } from '../../lib/teact/teact';
 import { getActions, getGlobal } from '../../global';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { selectCanPostOwnStories } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
 import { openStoryMediaPicker } from '../../util/storyPosting';
@@ -34,6 +35,9 @@ const NewChatButton = ({
   isAccountFrozen,
 }: OwnProps) => {
   const { openFrozenAccountModal, checkCanPostStory, openStoryDrafts } = getActions();
+  const { isAllowed } = useFdbFeatureFlags();
+  const canCreateChannel = isAllowed('allow_create_channel');
+  const canCreateGroup = isAllowed('allow_create_group');
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const canPostStories = useSelector(selectCanPostOwnStories);
 
@@ -76,8 +80,8 @@ const NewChatButton = ({
 
   const menuItems = useMemo(() => (
     <>
-      <MenuItem icon="channel" onClick={onNewChannel}>{lang('NewChannel')}</MenuItem>
-      <MenuItem icon="group" onClick={onNewGroup}>{lang('NewGroup')}</MenuItem>
+      {canCreateChannel && <MenuItem icon="channel" onClick={onNewChannel}>{lang('NewChannel')}</MenuItem>}
+      {canCreateGroup && <MenuItem icon="group" onClick={onNewGroup}>{lang('NewGroup')}</MenuItem>}
       <MenuItem icon="user" onClick={onNewPrivateChat}>{lang('NewMessageTitle')}</MenuItem>
       {canPostStories && (
         <>
@@ -86,7 +90,7 @@ const NewChatButton = ({
         </>
       )}
     </>
-  ), [lang, canPostStories, onNewChannel, onNewGroup, onNewPrivateChat]);
+  ), [lang, canPostStories, canCreateChannel, canCreateGroup, onNewChannel, onNewGroup, onNewPrivateChat]);
 
   return (
     <div className={fabClassName} dir={lang.isRtl ? 'rtl' : undefined}>

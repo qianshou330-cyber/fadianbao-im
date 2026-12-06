@@ -1,0 +1,194 @@
+// Live Feature Flags Store synchronized with FaDianBao Admin Console via REST + WS `config.updated`
+import { useEffect, useState } from '../../lib/teact/teact';
+
+import { getServerBaseUrl } from './endpointRouter';
+
+export interface FdbFeatureFlags {
+  allow_send_image: boolean;
+  allow_send_original_image: boolean;
+  allow_send_file: boolean;
+  allow_send_voice: boolean;
+  allow_send_video: boolean;
+  allow_stickers_and_gif: boolean;
+  allow_link_preview: boolean;
+  allow_voice_call: boolean;
+  allow_video_call: boolean;
+  allow_screen_share: boolean;
+  allow_typing_indicator: boolean;
+  allow_online_presence: boolean;
+  allow_read_receipts: boolean;
+  allow_reactions: boolean;
+  allow_add_contact: boolean;
+  allow_create_group: boolean;
+  allow_create_channel: boolean;
+  allow_create_poll: boolean;
+  allow_forum_topics: boolean;
+  allow_message_edit: boolean;
+  allow_message_recall: boolean;
+  allow_forward_messages: boolean;
+  allow_auto_delete: boolean;
+  allow_user_register: boolean;
+  global_protect_content: boolean;
+  allow_multi_account: boolean;
+}
+
+export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
+  allow_send_image: true,
+  allow_send_original_image: true,
+  allow_send_file: true,
+  allow_send_voice: true,
+  allow_send_video: true,
+  allow_stickers_and_gif: true,
+  allow_link_preview: true,
+  allow_voice_call: true,
+  allow_video_call: true,
+  allow_screen_share: true,
+  allow_typing_indicator: true,
+  allow_online_presence: true,
+  allow_read_receipts: true,
+  allow_reactions: true,
+  allow_add_contact: true,
+  allow_create_group: true,
+  allow_create_channel: true,
+  allow_create_poll: true,
+  allow_forum_topics: true,
+  allow_message_edit: true,
+  allow_message_recall: true,
+  allow_forward_messages: true,
+  allow_auto_delete: true,
+  allow_user_register: true,
+  global_protect_content: false,
+  allow_multi_account: true,
+};
+
+export interface FdbFeatureSnapshot {
+  flags: FdbFeatureFlags;
+  adminBypassFlags: boolean;
+  registrationMode: string;
+  currentRole: string;
+}
+
+type Listener = (snap: FdbFeatureSnapshot) => void;
+
+class FdbFeatureFlagStore {
+  private flags: FdbFeatureFlags = { ...DEFAULT_FDB_FEATURE_FLAGS };
+  private adminBypassFlags = true;
+  private registrationMode = 'open';
+  private currentRole = 'member';
+  private listeners = new Set<Listener>();
+
+  public getSnapshot(): FdbFeatureSnapshot {
+    return {
+      flags: this.flags,
+      adminBypassFlags: this.adminBypassFlags,
+      registrationMode: this.registrationMode,
+      currentRole: this.currentRole,
+    };
+  }
+
+  public isEffectiveAdminBypass(): boolean {
+    return this.adminBypassFlags && (this.currentRole === 'admin' || this.currentRole === 'super_admin');
+  }
+
+  public isAllowed(key: keyof FdbFeatureFlags): boolean {
+    if (key === 'global_protect_content') {
+      if (this.isEffectiveAdminBypass()) return false;
+      return Boolean(this.flags.global_protect_content);
+    }
+    if (this.isEffectiveAdminBypass()) return true;
+    return Boolean(this.flags[key]);
+  }
+
+  public setCurrentRole(role?: string) {
+    const next = role || 'member';
+    if (next !== this.currentRole) {
+      this.currentRole = next;
+      this.notify();
+    }
+  }
+
+  public applyServerSettings(settings?: {
+    registration_mode?: string;
+    admin_bypass_flags?: boolean;
+    features?: Partial<FdbFeatureFlags>;
+  }) {
+    if (!settings) return;
+    if (settings.registration_mode) {
+      this.registrationMode = settings.registration_mode;
+    }
+    if (typeof settings.admin_bypass_flags === 'boolean') {
+      this.adminBypassFlags = settings.admin_bypass_flags;
+    }
+    if (settings.features && typeof settings.features === 'object') {
+      this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
+    }
+    this.notify();
+  }
+
+  public async fetchPublicConfig(baseUrl = getServerBaseUrl()): Promise<void> {
+    if (!baseUrl) return;
+    try {
+      const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/api/v1/config/public`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.settings) {
+        this.applyServerSettings(data.settings);
+      } else if (data?.features) {
+        this.applyServerSettings({
+          features: data.features,
+          admin_bypass_flags: data.admin_bypass_flags,
+        });
+      }
+    } catch {
+      // Quietly keep defaults if server not yet reachable
+    }
+  }
+
+  public subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify() {
+    const snap = this.getSnapshot();
+    this.listeners.forEach((fn) => {
+      try {
+        fn(snap);
+      } catch {
+        // ignore listener errors
+      }
+    });
+  }
+}
+
+export const fdbFeatureFlags = new FdbFeatureFlagStore();
+
+export function useFdbFeatureFlags() {
+  const [snap, setSnap] = useState<FdbFeatureSnapshot>(() => fdbFeatureFlags.getSnapshot());
+
+  useEffect(() => {
+    setSnap(fdbFeatureFlags.getSnapshot());
+    return fdbFeatureFlags.subscribe((next) => setSnap(next));
+  }, []);
+
+  const bypass = snap.adminBypassFlags
+    && (snap.currentRole === 'admin' || snap.currentRole === 'super_admin');
+
+  const isAllowed = (key: keyof FdbFeatureFlags): boolean => {
+    if (key === 'global_protect_content') {
+      return bypass ? false : Boolean(snap.flags.global_protect_content);
+    }
+    return bypass ? true : Boolean(snap.flags[key]);
+  };
+
+  return {
+    flags: snap.flags,
+    registrationMode: snap.registrationMode,
+    adminBypassFlags: snap.adminBypassFlags,
+    isAllowed,
+  };
+}

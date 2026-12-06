@@ -216,12 +216,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Ensure hub knows all groups this user belongs to so group messages route immediately
-	if groups, err := s.store.ListGroupsForUser(r.Context(), claims.UID); err == nil {
-		for _, g := range groups {
-			_ = s.hub.UpsertChannel(r.Context(), g.GroupID, models.ChannelTypeGroup, g.MemberUIDs)
-		}
-	}
+	// Attach user's group IDs in O(G) without loading 50,000-member arrays!
+	groupIDs, _ := s.store.ListGroupIDsForUser(r.Context(), claims.UID)
 
 	sid := claims.SessionID
 	if sid == "" {
@@ -232,7 +228,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		platform = "web"
 	}
 
-	s.hub.ServeWS(w, r, claims.UID, sid, platform, s.handleWSClientFrame)
+	s.hub.ServeWS(w, r, claims.UID, sid, platform, groupIDs, s.handleWSClientFrame)
 }
 
 func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
@@ -242,6 +238,7 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 		ChannelType uint8           `json:"channel_type"`
 		TargetUID   string          `json:"target_uid"`
 		Action      string          `json:"action"`
+		UIDs        []string        `json:"uids"`
 		Payload     json.RawMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(raw, &frame); err != nil {
@@ -255,7 +252,22 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 			TargetUID: uid,
 			Timestamp: time.Now().UnixMilli(),
 		})
+	case "presence.subscribe":
+		if !s.checkFeature(context.Background(), nil, "allow_online_presence") {
+			return
+		}
+		status := s.hub.SubscribePresence(uid, frame.UIDs)
+		payload, _ := json.Marshal(map[string]any{"online": status})
+		s.hub.PushToUIDs([]string{uid}, wshub.Event{
+			Type:      "presence.snapshot",
+			TargetUID: uid,
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
 	case "typing":
+		if !s.checkFeature(context.Background(), nil, "allow_typing_indicator") {
+			return
+		}
 		s.broadcastTyping(uid, frame.ChannelID, frame.ChannelType, frame.Action)
 	case "call.signal":
 		if frame.TargetUID != "" {
@@ -295,15 +307,8 @@ func (s *Server) broadcastTyping(fromUID, channelID string, channelType uint8, a
 		s.hub.PushToUIDs([]string{channelID}, evt)
 		return
 	}
-	if g, err := s.store.GetGroup(context.Background(), channelID); err == nil {
-		var peers []string
-		for _, m := range g.MemberUIDs {
-			if m != fromUID {
-				peers = append(peers, m)
-			}
-		}
-		s.hub.PushToUIDs(peers, evt)
-	}
+	// Zero-DB O(online) delivery for 50k+ mega-groups!
+	s.hub.PushToGroupOnline(channelID, fromUID, evt)
 }
 
 func (s *Server) resolvedWSURL(r *http.Request) string {
@@ -390,13 +395,21 @@ func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reques
 // --- Presence & Typing Handlers ---
 
 func (s *Server) handleGetPresence(w http.ResponseWriter, r *http.Request) {
+	if !s.checkFeature(r.Context(), getClaims(r.Context()), "allow_online_presence") {
+		writeJSON(w, http.StatusOK, map[string]any{"presence": map[string]any{}})
+		return
+	}
 	raw := strings.TrimSpace(r.URL.Query().Get("uids"))
 	if raw == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"presence": map[string]any{}})
 		return
 	}
 	res := make(map[string]any)
-	for _, uid := range strings.Split(raw, ",") {
+	parts := strings.Split(raw, ",")
+	if len(parts) > 100 {
+		parts = parts[:100]
+	}
+	for _, uid := range parts {
 		uid = strings.TrimSpace(uid)
 		if uid == "" {
 			continue
@@ -422,6 +435,9 @@ func (s *Server) handleGetPresence(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTypingStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_typing_indicator") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string `json:"channel_id"`
@@ -504,6 +520,9 @@ func (s *Server) handleRemoveChannelPin(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_auto_delete") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID        string `json:"channel_id"`
@@ -566,6 +585,9 @@ func isPrivateOrBlockedHost(host string) bool {
 }
 
 func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_link_preview") {
+		return
+	}
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
@@ -628,12 +650,15 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		Name         *string `json:"name"`
-		Description  *string `json:"description"`
-		Announcement *string `json:"announcement"`
-		InviteSlug   *string `json:"invite_slug"`
-		SlowModeSec  *int    `json:"slow_mode_sec"`
-		IsMutedAll   *bool   `json:"is_muted_all"`
+		Name           *string `json:"name"`
+		Description    *string `json:"description"`
+		Announcement   *string `json:"announcement"`
+		InviteSlug     *string `json:"invite_slug"`
+		SlowModeSec    *int    `json:"slow_mode_sec"`
+		IsMutedAll     *bool   `json:"is_muted_all"`
+		AvatarURL      *string `json:"avatar_url"`
+		Kind           *string `json:"kind"`
+		ProtectContent *bool   `json:"protect_content"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -643,6 +668,11 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if req.AvatarURL != nil || req.Kind != nil || req.ProtectContent != nil {
+		if ex, err := s.store.UpdateGroupExtra(r.Context(), gid, req.AvatarURL, req.Kind, req.ProtectContent); err == nil {
+			updated = ex
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
@@ -659,6 +689,7 @@ func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.hub.JoinGroupOnline(claims.UID, g.GroupID)
 	_ = s.hub.AddSubscribers(r.Context(), g.GroupID, models.ChannelTypeGroup, []string{claims.UID})
 	updated, _ := s.store.GetGroup(r.Context(), g.GroupID)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
@@ -678,6 +709,7 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)
+	s.hub.LeaveGroupOnline(targetUID, gid)
 	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -693,6 +725,9 @@ func (s *Server) handleListForumTopics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateForumTopic(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_forum_topics") {
+		return
+	}
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	var req struct {
@@ -729,16 +764,14 @@ func (s *Server) handleCreateForumTopic(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if g, err := s.store.GetGroup(r.Context(), gid); err == nil {
-		payload, _ := json.Marshal(topic)
-		s.hub.PushToUIDs(g.MemberUIDs, wshub.Event{
-			Type:        "topic.updated",
-			ChannelID:   gid,
-			ChannelType: models.ChannelTypeGroup,
-			Payload:     payload,
-			Timestamp:   time.Now().UnixMilli(),
-		})
-	}
+	payload, _ := json.Marshal(topic)
+	s.hub.PushToGroupOnline(gid, "", wshub.Event{
+		Type:        "topic.updated",
+		ChannelID:   gid,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{"topic": topic})
 }
 
@@ -847,6 +880,21 @@ func (s *Server) handleCallSignal(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if req.SignalType == "offer" {
+		if req.ScreenShare {
+			if !s.requireFeature(w, r, "allow_screen_share") {
+				return
+			}
+		} else if req.IsVideo {
+			if !s.requireFeature(w, r, "allow_video_call") {
+				return
+			}
+		} else {
+			if !s.requireFeature(w, r, "allow_voice_call") {
+				return
+			}
+		}
 	}
 	if req.TargetUID == "" || req.SignalType == "" {
 		writeErr(w, http.StatusBadRequest, "target_uid and signal_type required")

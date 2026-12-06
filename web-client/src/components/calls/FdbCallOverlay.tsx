@@ -1,6 +1,7 @@
 // Official Telegram-style glassmorphic 1v1 WebRTC Audio/Video & Screen Share Call Overlay
 import { memo, useEffect, useRef, useState } from '../../lib/teact/teact';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { type ActiveCallState, webrtcCallManager } from '../../api/fadianbao/webrtcCall';
 
 function formatElapsed(startedAt?: number) {
@@ -12,6 +13,7 @@ function formatElapsed(startedAt?: number) {
 }
 
 const FdbCallOverlay = () => {
+  const { isAllowed } = useFdbFeatureFlags();
   const [callState, setCallState] = useState<ActiveCallState | undefined>(() => webrtcCallManager.getState());
   const [, setTick] = useState(0);
   const remoteVideoRef = useRef<HTMLVideoElement>();
@@ -54,7 +56,7 @@ const FdbCallOverlay = () => {
       role="dialog"
       aria-label="发电报音视频通话"
     >
-      <div style="position:relative;width:100%;max-width:720px;min-height:420px;border-radius:24px;overflow:hidden;background:linear-gradient(145deg,#0f172a 0%,#064e3b 100%);box-shadow:0 24px 64px rgba(0,0,0,0.5);display:flex;flex-direction:column;align-items:center;justify-content:space-between;padding:32px 24px;">
+      <div style="position:relative;width:100%;max-width:720px;min-height:420px;border-radius:24px;overflow:hidden;background:linear-gradient(145deg,#181b22 0%,#0b0d11 100%);box-shadow:0 24px 64px rgba(0,0,0,0.5);display:flex;flex-direction:column;align-items:center;justify-content:space-between;padding:32px 24px;">
         {callState.remoteStream && (
           <video
             ref={remoteVideoRef}
@@ -75,7 +77,7 @@ const FdbCallOverlay = () => {
         )}
 
         <div style="position:relative;z-index:2;text-align:center;">
-          <div style="width:76px;height:76px;border-radius:50%;margin:0 auto 14px;background:linear-gradient(135deg,#34d399,#059669);display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:700;">
+          <div style="width:76px;height:76px;border-radius:50%;margin:0 auto 14px;background:linear-gradient(135deg,#3390ec,#1d6fc2);display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:700;">
             {(callState.peerName || 'U').slice(0, 1).toUpperCase()}
           </div>
           <div style="font-size:24px;font-weight:600;margin-bottom:6px;">{callState.peerName}</div>
@@ -118,13 +120,15 @@ const FdbCallOverlay = () => {
                   {callState.isCameraOff ? '摄像头已关' : '关闭镜头'}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => void webrtcCallManager.toggleScreenShare()}
-                style={`padding:11px 18px;border:none;border-radius:999px;background:${callState.isScreenSharing ? '#10b981' : 'rgba(255,255,255,0.18)'};color:#fff;font-size:14px;cursor:pointer;`}
-              >
-                {callState.isScreenSharing ? '共享中' : '共享屏幕'}
-              </button>
+              {isAllowed('allow_screen_share') && (
+                <button
+                  type="button"
+                  onClick={() => void webrtcCallManager.toggleScreenShare()}
+                  style={`padding:11px 18px;border:none;border-radius:999px;background:${callState.isScreenSharing ? '#3390ec' : 'rgba(255,255,255,0.18)'};color:#fff;font-size:14px;cursor:pointer;`}
+                >
+                  {callState.isScreenSharing ? '共享中' : '共享屏幕'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => webrtcCallManager.hangUp()}

@@ -35,11 +35,15 @@ import {
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
 } from './mappers';
+import { fdbFeatureFlags } from './featureFlags';
 import { webrtcCallManager } from './webrtcCall';
 
 const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
 const STORAGE_USER_KEY = 'fdb_current_user';
 const STORAGE_SESSION_ID_KEY = 'fdb_session_id';
+const MAX_CACHED_CHATS = 50;
+const MAX_CACHED_MSGS_PER_CHAT = 200;
+const MAX_RAW_MSGS = 10000;
 
 export interface AuthCredentials {
   username: string;
@@ -57,12 +61,18 @@ class FdbClient {
   private reconnectAttempts = 0;
   private closedManually = false;
 
+  // v3.1: 16ms RAF batch coalescing queue & viewport presence subscription
+  private pendingUpdates: ApiUpdate[] = [];
+  private rafScheduled = false;
+  private subscribedPresenceUids: string[] = [];
+  private presenceSubTimer?: number;
+
   public token = '';
   public sessionId = '';
   public currentUser?: GoUser;
   public antiRecallPolicy = 'all_users';
 
-  // Local caches to keep entity lookup fast and consistent
+  // Local caches with LRU bounds for 50K+ scale
   public usersByUid = new Map<string, GoUser | GoContact>();
   public groupsById = new Map<string, GoGroup>();
   public messagesByChatTgId = new Map<string, Map<number, ApiMessage>>();
@@ -147,6 +157,41 @@ class FdbClient {
     }
   }
 
+  public enqueueEmit(update: ApiUpdate) {
+    this.pendingUpdates.push(update);
+    if (this.rafScheduled) return;
+    this.rafScheduled = true;
+    const flush = () => {
+      this.rafScheduled = false;
+      const batch = this.pendingUpdates;
+      this.pendingUpdates = [];
+      for (let i = 0; i < batch.length; i += 1) {
+        this.emit(batch[i]);
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(flush);
+    } else {
+      setTimeout(flush, 16);
+    }
+  }
+
+  public subscribePresence(uids: string[]) {
+    const clean = Array.from(new Set(uids.filter((u) => u && u !== this.currentUser?.uid))).slice(0, 100);
+    this.subscribedPresenceUids = clean;
+    if (this.presenceSubTimer) {
+      window.clearTimeout(this.presenceSubTimer);
+    }
+    this.presenceSubTimer = window.setTimeout(() => {
+      if (this.ws?.readyState === WebSocket.OPEN && this.subscribedPresenceUids.length > 0) {
+        this.sendWSJson({
+          type: 'presence.subscribe',
+          uids: this.subscribedPresenceUids,
+        });
+      }
+    }, 120);
+  }
+
   public async apiFetch<T = any>(path: string, init: RequestInit = {}): Promise<T> {
     const base = getServerBaseUrl();
     const url = path.startsWith('http') ? path : `${base}${path}`;
@@ -206,6 +251,8 @@ class FdbClient {
       connectionState: 'connectionStateReady',
     });
 
+    void fdbFeatureFlags.fetchPublicConfig();
+
     if (!this.token) {
       this.emit({
         '@type': 'updateAuthorizationState',
@@ -215,11 +262,15 @@ class FdbClient {
     }
 
     try {
-      const me = await this.apiFetch<{ user: GoUser; settings?: { anti_recall_policy?: string } }>('/api/v1/auth/me');
+      const me = await this.apiFetch<{ user: GoUser; settings?: any }>('/api/v1/auth/me');
       if (me?.user) {
         this.currentUser = me.user;
-        if (me.settings?.anti_recall_policy) {
-          this.antiRecallPolicy = me.settings.anti_recall_policy;
+        fdbFeatureFlags.setCurrentRole(me.user.role);
+        if (me.settings) {
+          if (me.settings.anti_recall_policy) {
+            this.antiRecallPolicy = me.settings.anti_recall_policy;
+          }
+          fdbFeatureFlags.applyServerSettings(me.settings);
         }
         this.saveAuthToStorage(this.token, me.user, this.sessionId);
         this.finishAuthenticatedBootstrap(me.user);
@@ -243,7 +294,7 @@ class FdbClient {
       token: string;
       session_id?: string;
       user: GoUser;
-      settings?: { anti_recall_policy?: string };
+      settings?: any;
     }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({
@@ -252,12 +303,18 @@ class FdbClient {
         password: creds.password,
         device_flag: 1,
         platform: getPlatformTag(),
-        device_name: typeof window !== 'undefined' && 'tauri' in window ? '发电报 Windows 桌面端' : '发电报官方网页端',
+        device_name: typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window)
+          ? '发电报桌面端'
+          : '发电报网页端',
       }),
     });
 
-    if (res.settings?.anti_recall_policy) {
-      this.antiRecallPolicy = res.settings.anti_recall_policy;
+    fdbFeatureFlags.setCurrentRole(res.user.role);
+    if (res.settings) {
+      if (res.settings.anti_recall_policy) {
+        this.antiRecallPolicy = res.settings.anti_recall_policy;
+      }
+      fdbFeatureFlags.applyServerSettings(res.settings);
     }
     this.saveAuthToStorage(res.token, res.user, res.session_id);
     this.finishAuthenticatedBootstrap(res.user);
@@ -272,7 +329,7 @@ class FdbClient {
       token: string;
       session_id?: string;
       user: GoUser;
-      settings?: { anti_recall_policy?: string };
+      settings?: any;
     }>('/api/v1/auth/register', {
       method: 'POST',
       body: JSON.stringify({
@@ -284,8 +341,12 @@ class FdbClient {
       }),
     });
 
-    if (res.settings?.anti_recall_policy) {
-      this.antiRecallPolicy = res.settings.anti_recall_policy;
+    fdbFeatureFlags.setCurrentRole(res.user.role);
+    if (res.settings) {
+      if (res.settings.anti_recall_policy) {
+        this.antiRecallPolicy = res.settings.anti_recall_policy;
+      }
+      fdbFeatureFlags.applyServerSettings(res.settings);
     }
     this.saveAuthToStorage(res.token, res.user, res.session_id);
     this.finishAuthenticatedBootstrap(res.user);
@@ -294,6 +355,7 @@ class FdbClient {
 
   private finishAuthenticatedBootstrap(user: GoUser) {
     this.usersByUid.set(user.uid, user);
+    fdbFeatureFlags.setCurrentRole(user.role);
     const { user: apiUser, fullInfo } = mapGoUserToApiUser(user, user.uid);
 
     this.emit({
@@ -337,6 +399,12 @@ class FdbClient {
           '@type': 'updateConnectionState',
           connectionState: 'connectionStateReady',
         });
+        if (this.subscribedPresenceUids.length > 0) {
+          this.sendWSJson({
+            type: 'presence.subscribe',
+            uids: this.subscribedPresenceUids,
+          });
+        }
         if (this.pingTimer) window.clearInterval(this.pingTimer);
         this.pingTimer = window.setInterval(() => {
           if (this.ws?.readyState === WebSocket.OPEN) {
@@ -386,6 +454,10 @@ class FdbClient {
     if (this.pingTimer) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = undefined;
+    }
+    if (this.presenceSubTimer) {
+      window.clearTimeout(this.presenceSubTimer);
+      this.presenceSubTimer = undefined;
     }
     if (this.ws) {
       try {
@@ -440,6 +512,60 @@ class FdbClient {
         break;
       }
 
+      case 'config.updated': {
+        if (evt.payload) {
+          if (evt.payload.anti_recall_policy) {
+            this.antiRecallPolicy = String(evt.payload.anti_recall_policy);
+          }
+          fdbFeatureFlags.applyServerSettings(evt.payload);
+          const globalProtect = fdbFeatureFlags.isAllowed('global_protect_content');
+          this.groupsById.forEach((g) => {
+            const tgId = goGroupIdToTgId(g.group_id);
+            this.enqueueEmit({
+              '@type': 'updateChat',
+              id: tgId,
+              chat: { isProtected: Boolean(g.protect_content || globalProtect) },
+            });
+          });
+        }
+        break;
+      }
+
+      case 'presence.snapshot': {
+        const statuses: Record<string, boolean> = evt.payload?.statuses || {};
+        const nowExp = Math.floor(Date.now() / 1000) + 600;
+        Object.entries(statuses).forEach(([uid, online]) => {
+          const tgId = goUserIdToTgId(uid);
+          const cached = this.usersByUid.get(uid);
+          if (cached) cached.online = Boolean(online);
+          this.enqueueEmit({
+            '@type': 'updateUserStatus',
+            userId: tgId,
+            status: online
+              ? { type: 'userStatusOnline', expires: nowExp }
+              : (cached?.last_seen_at
+                ? { type: 'userStatusOffline', wasOnline: isoToUnixSec(cached.last_seen_at) }
+                : { type: 'userStatusRecently' }),
+          });
+        });
+        break;
+      }
+
+      case 'draft.updated': {
+        const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
+        const text = String(evt.payload?.text || '');
+        this.enqueueEmit({
+          '@type': 'draftMessage',
+          chatId: tgChatId,
+          threadId: -1,
+          draft: text ? {
+            text: { text },
+            date: Math.floor(Date.now() / 1000),
+          } : undefined,
+        });
+        break;
+      }
+
       case 'presence.update': {
         const uid = String(evt.payload?.uid || evt.from_uid || '');
         if (!uid) return;
@@ -453,7 +579,7 @@ class FdbClient {
         const status: ApiUserStatus = online
           ? { type: 'userStatusOnline', expires: Math.floor(Date.now() / 1000) + 600 }
           : { type: 'userStatusOffline', wasOnline: isoToUnixSec(evt.payload?.last_seen_at) };
-        this.emit({
+        this.enqueueEmit({
           '@type': 'updateUserStatus',
           userId: tgId,
           status,
@@ -679,24 +805,19 @@ class FdbClient {
     const apiMsg = mapGoAuditMessageToApiMessage(auditMsg, tgChatId, this.currentUser?.uid, groupId);
 
     // Avoid duplicate echo of our own just-sent message if already stored
-    let chatMap = this.messagesByChatTgId.get(tgChatId);
-    if (!chatMap) {
-      chatMap = new Map<number, ApiMessage>();
-      this.messagesByChatTgId.set(tgChatId, chatMap);
-    }
-    const alreadyHad = chatMap.has(apiMsg.id);
-    chatMap.set(apiMsg.id, apiMsg);
-    this.rawMessagesByGoId.set(goMsgId, auditMsg);
+    const existingMap = this.messagesByChatTgId.get(tgChatId);
+    const alreadyHad = Boolean(existingMap?.has(apiMsg.id));
+    this.rememberMessage(tgChatId, apiMsg, auditMsg);
 
     if (!alreadyHad) {
-      this.emit({
+      this.enqueueEmit({
         '@type': 'newMessage',
         chatId: tgChatId,
         id: apiMsg.id,
         message: apiMsg,
         shouldForceReply: false,
       });
-      this.emit({
+      this.enqueueEmit({
         '@type': 'updateChatLastMessage',
         id: tgChatId,
         lastMessage: apiMsg,
@@ -709,10 +830,38 @@ class FdbClient {
     if (!chatMap) {
       chatMap = new Map<number, ApiMessage>();
       this.messagesByChatTgId.set(tgChatId, chatMap);
+    } else {
+      // Touch chat for LRU recency
+      this.messagesByChatTgId.delete(tgChatId);
+      this.messagesByChatTgId.set(tgChatId, chatMap);
     }
     chatMap.set(apiMsg.id, apiMsg);
+
+    // Cap per-chat cached messages to 200 (evict oldest entries)
+    if (chatMap.size > MAX_CACHED_MSGS_PER_CHAT) {
+      const overflow = chatMap.size - MAX_CACHED_MSGS_PER_CHAT;
+      let removed = 0;
+      for (const oldKey of chatMap.keys()) {
+        chatMap.delete(oldKey);
+        removed += 1;
+        if (removed >= overflow) break;
+      }
+    }
+
+    // Cap total cached chats to 50 (LRU eviction)
+    if (this.messagesByChatTgId.size > MAX_CACHED_CHATS) {
+      const oldestChat = this.messagesByChatTgId.keys().next().value;
+      if (oldestChat && oldestChat !== tgChatId) {
+        this.messagesByChatTgId.delete(oldestChat);
+      }
+    }
+
     if (goMsg) {
       this.rawMessagesByGoId.set(goMsg.message_id, goMsg);
+      if (this.rawMessagesByGoId.size > MAX_RAW_MSGS) {
+        const oldestRaw = this.rawMessagesByGoId.keys().next().value;
+        if (oldestRaw) this.rawMessagesByGoId.delete(oldestRaw);
+      }
     }
   }
 

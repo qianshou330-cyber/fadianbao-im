@@ -32,12 +32,12 @@ def make_circle(img: Image.Image) -> Image.Image:
 
 
 def generate_inno_wizard_large(src: Image.Image, dst: Path) -> None:
-    # 164x314 24-bit BMP with emerald vertical gradient matching logo + rounded logo centered
+    # 164x314 24-bit BMP with obsidian charcoal vertical gradient matching logo + rounded logo centered
     w, h = 164, 314
     canvas = Image.new("RGB", (w, h))
-    top_rgb = (40, 200, 48)
-    mid_rgb = (18, 138, 42)
-    bot_rgb = (6, 62, 28)
+    top_rgb = (44, 46, 51)
+    mid_rgb = (22, 24, 28)
+    bot_rgb = (10, 11, 13)
     px = canvas.load()
     for y in range(h):
         t = y / (h - 1)

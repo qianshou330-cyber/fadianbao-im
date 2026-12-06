@@ -35,36 +35,56 @@ type MemoryStore struct {
 	stickerPacks    map[string]*models.StickerPack
 	sessions        map[string]*models.UserSession
 	forumTopics     map[string]*models.ForumTopic
-	multiPins       map[string][]models.PinnedMessage // "type:channelID" -> pins
-	channelComments map[string][]models.ChannelComment // postMsgID -> comments
+	multiPins       map[string][]models.PinnedMessage   // "type:channelID" -> pins
+	channelComments map[string][]models.ChannelComment  // postMsgID -> comments
 	auditLogs       []models.AdminAuditLog
 	snapshotPath    string
+
+	// v3.1.0: O(log N) / O(1) 50K scale indexes & new capability state
+	usersByUsername   map[string]string                       // lowercase username -> uid
+	usersByPhone      map[string]string                       // phone -> uid
+	msgsByChannel     map[string][]*models.AuditMessage       // "type:channelID" -> chronological slice
+	userGroups        map[string]map[string]struct{}          // uid -> groupIDs
+	groupMemberSet    map[string]map[string]struct{}          // groupID -> memberUIDs
+	groupMutedMembers map[string]map[string]bool              // groupID -> uid -> muted
+	drafts            map[string]models.UserDraft             // "uid:type:channelID" -> draft
+	blocks            map[string]map[string]time.Time         // uid -> targetUID -> blockedAt
+	readReceipts      map[string]map[string]time.Time         // messageID -> readerUID -> readAt
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		nextID:          1,
-		users:           make(map[string]*models.User),
-		invites:         make(map[string]*models.InviteCode),
-		settings:        DefaultSettings(),
-		friends:         make(map[string]map[string]string),
-		groups:          make(map[string]*models.Group),
-		messages:        make(map[string]*models.AuditMessage),
-		folders:         make(map[string]*models.Folder),
-		quickReplies:    make(map[string]*models.QuickReply),
-		broadcastTasks:  make(map[string]*models.BroadcastTask),
-		mediaFiles:      make(map[string]*models.MediaFile),
-		pinned:          make(map[string]*models.PinnedMessage),
-		reactions:       make(map[string]map[string][]string),
-		polls:           make(map[string]*models.Poll),
-		pollVotes:       make(map[string]map[string][]int),
-		scheduled:       make(map[string]*models.ScheduledMessage),
-		channelPrefs:    make(map[string]models.ChannelPref),
-		stickerPacks:    make(map[string]*models.StickerPack),
-		sessions:        make(map[string]*models.UserSession),
-		forumTopics:     make(map[string]*models.ForumTopic),
-		multiPins:       make(map[string][]models.PinnedMessage),
-		channelComments: make(map[string][]models.ChannelComment),
+		nextID:            1,
+		users:             make(map[string]*models.User),
+		usersByUsername:   make(map[string]string),
+		usersByPhone:      make(map[string]string),
+		invites:           make(map[string]*models.InviteCode),
+		settings:          DefaultSettings(),
+		friends:           make(map[string]map[string]string),
+		groups:            make(map[string]*models.Group),
+		messages:          make(map[string]*models.AuditMessage),
+		folders:           make(map[string]*models.Folder),
+		quickReplies:      make(map[string]*models.QuickReply),
+		broadcastTasks:    make(map[string]*models.BroadcastTask),
+		mediaFiles:        make(map[string]*models.MediaFile),
+		pinned:            make(map[string]*models.PinnedMessage),
+		reactions:         make(map[string]map[string][]string),
+		polls:             make(map[string]*models.Poll),
+		pollVotes:         make(map[string]map[string][]int),
+		scheduled:         make(map[string]*models.ScheduledMessage),
+		channelPrefs:      make(map[string]models.ChannelPref),
+		stickerPacks:      make(map[string]*models.StickerPack),
+		sessions:          make(map[string]*models.UserSession),
+		forumTopics:       make(map[string]*models.ForumTopic),
+		multiPins:         make(map[string][]models.PinnedMessage),
+		channelComments:   make(map[string][]models.ChannelComment),
+		msgsByChannel:     make(map[string][]*models.AuditMessage),
+		userGroups:        make(map[string]map[string]struct{}),
+		groupMemberSet:    make(map[string]map[string]struct{}),
+		groupMutedMembers: make(map[string]map[string]bool),
+		drafts:            make(map[string]models.UserDraft),
+		blocks:            make(map[string]map[string]time.Time),
+		readReceipts:      make(map[string]map[string]time.Time),
 	}
 }
 
@@ -76,24 +96,35 @@ func (m *MemoryStore) InitSchema(_ context.Context) error { return nil }
 func (m *MemoryStore) CreateUser(_ context.Context, u *models.User) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, ex := range m.users {
-		if ex.Username == u.Username {
-			return ErrConflict
-		}
+	lk := strings.ToLower(strings.TrimSpace(u.Username))
+	if _, exists := m.usersByUsername[lk]; exists {
+		return ErrConflict
 	}
 	u.ID = m.nextID
 	m.nextID++
 	u.CreatedAt = time.Now()
 	cp := *u
 	m.users[u.UID] = &cp
+	if lk != "" {
+		m.usersByUsername[lk] = u.UID
+	}
+	if u.Phone != "" {
+		m.usersByPhone[u.Phone] = u.UID
+	}
 	return nil
 }
 
 func (m *MemoryStore) GetUserByUsernameOrPhone(_ context.Context, login string) (*models.User, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, u := range m.users {
-		if u.Username == login || (u.Phone != "" && u.Phone == login) {
+	if uid, ok := m.usersByUsername[strings.ToLower(strings.TrimSpace(login))]; ok {
+		if u, ok2 := m.users[uid]; ok2 {
+			cp := *u
+			return &cp, nil
+		}
+	}
+	if uid, ok := m.usersByPhone[login]; ok {
+		if u, ok2 := m.users[uid]; ok2 {
 			cp := *u
 			return &cp, nil
 		}
@@ -182,6 +213,8 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	if s.BroadcastPolicy != "" {
 		m.settings.BroadcastPolicy = s.BroadcastPolicy
 	}
+	m.settings.AdminBypassFlags = s.AdminBypassFlags
+	m.settings.Features = s.Features
 	return nil
 }
 
@@ -204,16 +237,18 @@ func (m *MemoryStore) AddFriend(_ context.Context, userUID, peerUID, remark stri
 func (m *MemoryStore) ListContacts(_ context.Context, userUID string) ([]models.Contact, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]models.Contact, 0)
+	out := make([]models.Contact, 0, len(m.friends[userUID]))
 	for peerUID, remark := range m.friends[userUID] {
 		if u, ok := m.users[peerUID]; ok {
 			out = append(out, models.Contact{
-				UID:       u.UID,
-				Username:  u.Username,
-				Nickname:  u.Nickname,
-				AvatarURL: u.AvatarURL,
-				Role:      u.Role,
-				Remark:    remark,
+				UID:        u.UID,
+				Username:   u.Username,
+				Nickname:   u.Nickname,
+				AvatarURL:  u.AvatarURL,
+				Bio:        u.Bio,
+				Role:       u.Role,
+				Remark:     remark,
+				LastSeenAt: u.LastSeenAt,
 			})
 		}
 	}
@@ -226,7 +261,19 @@ func (m *MemoryStore) CreateGroup(_ context.Context, g *models.Group) error {
 	g.CreatedAt = time.Now()
 	cp := *g
 	cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	cp.MemberCount = len(cp.MemberUIDs)
+	g.MemberCount = cp.MemberCount
 	m.groups[g.GroupID] = &cp
+	if m.groupMemberSet[g.GroupID] == nil {
+		m.groupMemberSet[g.GroupID] = make(map[string]struct{}, len(cp.MemberUIDs))
+	}
+	for _, uid := range cp.MemberUIDs {
+		m.groupMemberSet[g.GroupID][uid] = struct{}{}
+		if m.userGroups[uid] == nil {
+			m.userGroups[uid] = make(map[string]struct{})
+		}
+		m.userGroups[uid][g.GroupID] = struct{}{}
+	}
 	return nil
 }
 
@@ -237,28 +284,62 @@ func (m *MemoryStore) AddGroupMembers(_ context.Context, groupID string, memberU
 	if !ok {
 		return ErrNotFound
 	}
-	existing := make(map[string]bool)
-	for _, u := range g.MemberUIDs {
-		existing[u] = true
+	set := m.groupMemberSet[groupID]
+	if set == nil {
+		set = make(map[string]struct{}, len(g.MemberUIDs)+len(memberUIDs))
+		for _, u := range g.MemberUIDs {
+			set[u] = struct{}{}
+		}
+		m.groupMemberSet[groupID] = set
 	}
 	for _, u := range memberUIDs {
-		if !existing[u] {
+		if u == "" {
+			continue
+		}
+		if _, exists := set[u]; !exists {
 			g.MemberUIDs = append(g.MemberUIDs, u)
-			existing[u] = true
+			set[u] = struct{}{}
+			if m.userGroups[u] == nil {
+				m.userGroups[u] = make(map[string]struct{})
+			}
+			m.userGroups[u][groupID] = struct{}{}
 		}
 	}
+	g.MemberCount = len(g.MemberUIDs)
 	return nil
 }
 
 func (m *MemoryStore) ListGroupsForUser(_ context.Context, userUID string) ([]models.Group, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]models.Group, 0)
+	gids := m.userGroups[userUID]
+	out := make([]models.Group, 0, len(gids))
+	if len(gids) > 0 {
+		for gid := range gids {
+			if g, ok := m.groups[gid]; ok {
+				cp := *g
+				cp.MemberCount = len(g.MemberUIDs)
+				// Omit full 50k member array in summary list when large
+				if len(g.MemberUIDs) <= 200 {
+					cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+				} else {
+					cp.MemberUIDs = nil
+				}
+				out = append(out, cp)
+			}
+		}
+		return out, nil
+	}
 	for _, g := range m.groups {
 		for _, uid := range g.MemberUIDs {
 			if uid == userUID {
 				cp := *g
-				cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+				cp.MemberCount = len(g.MemberUIDs)
+				if len(g.MemberUIDs) <= 200 {
+					cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+				} else {
+					cp.MemberUIDs = nil
+				}
 				out = append(out, cp)
 				break
 			}
@@ -275,8 +356,20 @@ func (m *MemoryStore) GetGroup(_ context.Context, groupID string) (*models.Group
 		return nil, ErrNotFound
 	}
 	cp := *g
-	cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	cp.MemberCount = len(g.MemberUIDs)
+	if len(g.MemberUIDs) <= 500 {
+		cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	} else {
+		cp.MemberUIDs = nil
+	}
 	return &cp, nil
+}
+
+func memChannelKey(channelID string, channelType uint8) string {
+	if channelType == models.ChannelTypeGroup {
+		return "2:" + channelID
+	}
+	return "1:" + channelID
 }
 
 func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessage) error {
@@ -288,10 +381,14 @@ func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessa
 	if msg.EditHistoryJSON == "" {
 		msg.EditHistoryJSON = "[]"
 	}
-	msg.CreatedAt = time.Now()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now()
+	}
 	cp := *msg
 	m.messages[msg.MessageID] = &cp
 	m.messageOrder = append(m.messageOrder, msg.MessageID)
+	ck := memChannelKey(msg.ChannelID, msg.ChannelType)
+	m.msgsByChannel[ck] = append(m.msgsByChannel[ck], &cp)
 	return nil
 }
 
@@ -336,15 +433,18 @@ func (m *MemoryStore) MarkMessageRecalled(_ context.Context, messageID, recalled
 func (m *MemoryStore) ListChannelMessages(_ context.Context, channelID string, channelType uint8, limit int) ([]models.AuditMessage, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]models.AuditMessage, 0)
-	for _, id := range m.messageOrder {
-		msg := m.messages[id]
-		if msg.ChannelID == channelID && msg.ChannelType == channelType {
-			out = append(out, *msg)
-		}
+	ck := memChannelKey(channelID, channelType)
+	bucket := m.msgsByChannel[ck]
+	if len(bucket) == 0 {
+		return []models.AuditMessage{}, nil
 	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
+	start := 0
+	if limit > 0 && len(bucket) > limit {
+		start = len(bucket) - limit
+	}
+	out := make([]models.AuditMessage, 0, len(bucket)-start)
+	for i := start; i < len(bucket); i++ {
+		out = append(out, *bucket[i])
 	}
 	return out, nil
 }

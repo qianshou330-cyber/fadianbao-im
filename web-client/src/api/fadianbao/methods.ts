@@ -13,17 +13,21 @@ import { ApiMediaFormat, MAIN_THREAD_ID } from '../types';
 import type {
   GoAuditMessage,
   GoContact,
+  GoDialogSummary,
   GoFolder,
   GoForumTopic,
   GoGroup,
+  GoGroupMemberInfo,
   GoLinkPreview,
+  GoMessageSeenBy,
   GoPinnedMessage,
   GoUser,
   GoUserSession,
 } from './types';
 
 import { fdbClient } from './client';
-import { getServerBaseUrl } from './endpointRouter';
+import { getServerBaseUrl, resolveMediaUrl } from './endpointRouter';
+import { fdbFeatureFlags } from './featureFlags';
 import {
   goGroupIdToTgId,
   goMsgIdToTgNum,
@@ -36,6 +40,7 @@ import {
   tgTopicIdToGoId,
 } from './idMap';
 import {
+  isoToUnixSec,
   mapGoAuditMessageToApiMessage,
   mapGoGroupToApiChat,
   mapGoPollToApiPoll,
@@ -55,6 +60,12 @@ import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
 
 const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝'];
+const folderTgToGoId = new Map<number, string>();
+const dialogsCursorByFolder = new Map<string, string>();
+const faveStickerIds = new Set<string>(['900101', '900102', '900103', '900104']);
+const uploadedWallpapers: any[] = [];
+let defaultQuickReaction = '👍';
+let defaultHistoryTtlSec = 0;
 
 function buildDefaultAppConfig() {
   return {
@@ -318,7 +329,7 @@ export async function dispatchFdbMethod(
       return {};
     }
     case 'fetchWallpapers': {
-      return { wallpapers: [] };
+      return { wallpapers: uploadedWallpapers };
     }
     case 'fetchChatThemes': {
       return { chatThemes: [] };
@@ -345,10 +356,17 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    // --- Chats, Contacts & Presence ---
+    // --- Chats, Contacts & Presence (v3.1 Paginated 50K Scale) ---
     case 'fetchChats': {
       if (!fdbClient.isAuthenticated()) return undefined;
-      if (p?.archived) {
+      const archived = Boolean(p?.archived);
+      const limit = Math.min(Math.max(Number(p?.limit || 30), 10), 100);
+      const folderKey = archived ? 'archived' : 'active';
+      const isNextPage = Boolean(p?.offsetDate || p?.offsetId || p?.offsetPeer);
+      const cursor = isNextPage ? (dialogsCursorByFolder.get(folderKey) || '') : '';
+      if (!isNextPage) {
+        dialogsCursorByFolder.delete(folderKey);
+      } else if (!cursor) {
         return {
           chatIds: [],
           chats: [],
@@ -367,23 +385,22 @@ export async function dispatchFdbMethod(
         };
       }
 
-      const [contactsRes, groupsRes] = await Promise.all([
-        fdbClient.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts').catch(() => ({ contacts: [] })),
-        fdbClient.apiFetch<{ groups?: GoGroup[] }>('/api/v1/groups').catch(() => ({ groups: [] })),
-      ]);
-
-      const contacts = contactsRes?.contacts || [];
-      const groups = groupsRes?.groups || [];
       const me = fdbClient.currentUser!;
+      const globalProtect = fdbFeatureFlags.isAllowed('global_protect_content');
+      const dialogRes = await fdbClient.apiFetch<{
+        dialogs?: GoDialogSummary[];
+        next_cursor?: string;
+        has_more?: boolean;
+      }>(
+        `/api/v1/dialogs?archived=${archived ? 'true' : 'false'}&limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+      ).catch(() => ({ dialogs: [], next_cursor: '', has_more: false }));
 
-      // Query live online presence for all contacts
-      const uidList = contacts.map((c) => c.uid).filter(Boolean);
-      let presenceMap: Record<string, { online: boolean; last_seen_at?: string }> = {};
-      if (uidList.length > 0) {
-        const presRes = await fdbClient.apiFetch<{ presence?: Record<string, { online: boolean; last_seen_at?: string }> }>(
-          `/api/v1/presence?uids=${encodeURIComponent(uidList.join(','))}`,
-        ).catch(() => ({ presence: {} }));
-        presenceMap = presRes?.presence || {};
+      const dialogs = dialogRes?.dialogs || [];
+      const nextCursor = dialogRes?.next_cursor || '';
+      if (nextCursor) {
+        dialogsCursorByFolder.set(folderKey, nextCursor);
+      } else {
+        dialogsCursorByFolder.delete(folderKey);
       }
 
       const users: ApiUser[] = [];
@@ -393,110 +410,120 @@ export async function dispatchFdbMethod(
       const messages: ApiMessage[] = [];
       const lastMessageByChatId: Record<string, number> = {};
       const threadReadStatesById: Record<string, any> = {};
+      const draftsById: Record<string, any> = {};
+      const orderedPinnedIds: string[] = [];
+      const notifyExceptionById: Record<string, any> = {};
+      const visiblePresenceUids: string[] = [];
 
-      // Self user (Saved Messages)
-      const selfMapped = mapGoUserToApiUser(me, me.uid);
-      users.push(selfMapped.user);
-      userStatusesById[selfMapped.user.id] = selfMapped.status;
+      if (!isNextPage && !archived) {
+        const selfMapped = mapGoUserToApiUser(me, me.uid);
+        users.push(selfMapped.user);
+        userStatusesById[selfMapped.user.id] = selfMapped.status;
+      }
 
-      // Contacts -> Private Chats
-      for (const c of contacts) {
-        const pres = presenceMap[c.uid];
-        if (pres) {
-          c.online = pres.online;
-          if (pres.last_seen_at) c.last_seen_at = pres.last_seen_at;
+      for (const d of dialogs) {
+        let chat: ApiChat | undefined;
+        let groupId: string | undefined;
+        if (d.channel_type === 2 && d.group) {
+          groupId = d.group.group_id;
+          fdbClient.groupsById.set(d.group.group_id, d.group);
+          const mapped = mapGoGroupToApiChat(d.group, me.uid, me.role);
+          chat = mapped.chat;
+        } else if (d.peer_user) {
+          fdbClient.usersByUid.set(d.peer_user.uid, d.peer_user);
+          visiblePresenceUids.push(d.peer_user.uid);
+          const mapped = mapGoUserToApiUser(d.peer_user, me.uid);
+          users.push(mapped.user);
+          userStatusesById[mapped.user.id] = mapped.status;
+          chat = mapGoUserToPrivateChat(d.peer_user, me.uid);
         }
-        fdbClient.usersByUid.set(c.uid, c);
-        const mapped = mapGoUserToApiUser(c, me.uid);
-        users.push(mapped.user);
-        userStatusesById[mapped.user.id] = mapped.status;
+        if (!chat) continue;
 
-        const chat = mapGoUserToPrivateChat(c, me.uid);
+        if (d.is_archived) chat.folderId = 1;
+        if (d.is_muted) {
+          notifyExceptionById[chat.id] = { chatId: chat.id, isMuted: true };
+        }
+        if (d.ttl_sec) chat.ttlPeriod = d.ttl_sec;
+        if (globalProtect || d.group?.protect_content) chat.isProtected = true;
+
         chats.push(chat);
         chatIds.push(chat.id);
+        if (d.is_pinned) {
+          orderedPinnedIds.push(chat.id);
+        }
         threadReadStatesById[chat.id] = {
-          unreadCount: 0,
+          unreadCount: d.unread_count || 0,
+          hasUnreadMark: Boolean(d.marked_unread),
           unreadMentionsCount: 0,
           unreadReactionsCount: 0,
         };
+
+        if (d.last_message) {
+          const apiMsg = mapGoAuditMessageToApiMessage(d.last_message, chat.id, me.uid, groupId);
+          fdbClient.rememberMessage(chat.id, apiMsg, d.last_message);
+          messages.push(apiMsg);
+          lastMessageByChatId[chat.id] = apiMsg.id;
+        }
+        if (d.draft?.text) {
+          draftsById[chat.id] = {
+            text: { text: d.draft.text },
+            date: isoToUnixSec(d.draft.updated_at),
+          };
+        }
       }
 
-      // Groups / Forum Supergroups / Broadcast Channels
-      for (const g of groups) {
-        fdbClient.groupsById.set(g.group_id, g);
-        const { chat } = mapGoGroupToApiChat(g, me.uid, me.role);
-        chats.push(chat);
-        chatIds.push(chat.id);
-        threadReadStatesById[chat.id] = {
-          unreadCount: 0,
-          unreadMentionsCount: 0,
-          unreadReactionsCount: 0,
-        };
+      // Include Saved Messages on first page of active chat list if not already present
+      if (!isNextPage && !archived) {
+        const savedChat = mapGoUserToPrivateChat(me, me.uid);
+        if (!chatIds.includes(savedChat.id)) {
+          chats.push(savedChat);
+          chatIds.push(savedChat.id);
+          threadReadStatesById[savedChat.id] = {
+            unreadCount: 0,
+            unreadMentionsCount: 0,
+            unreadReactionsCount: 0,
+          };
+        }
       }
 
-      // Also include Saved Messages (self chat) at end of chat list
-      const savedChat = mapGoUserToPrivateChat(me, me.uid);
-      if (!chatIds.includes(savedChat.id)) {
-        chats.push(savedChat);
-        chatIds.push(savedChat.id);
-        threadReadStatesById[savedChat.id] = {
-          unreadCount: 0,
-          unreadMentionsCount: 0,
-          unreadReactionsCount: 0,
-        };
+      // Subscribe viewport contacts to live presence (eliminating 50K BroadcastAll storms!)
+      if (visiblePresenceUids.length > 0 && fdbFeatureFlags.isAllowed('allow_online_presence')) {
+        fdbClient.subscribePresence(visiblePresenceUids);
       }
 
-      // Fetch latest message for top chats in parallel so chat list previews & ordering are populated immediately
-      await Promise.allSettled(
-        chatIds.slice(0, 25).map(async (tgChatId) => {
-          const peer = resolveGoPeer(tgChatId);
-          if (!peer) return;
-          const hist = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
-            `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=1`,
-          );
-          const lastRaw = hist?.messages?.[hist.messages.length - 1];
-          if (lastRaw) {
-            const apiMsg = mapGoAuditMessageToApiMessage(
-              lastRaw,
-              tgChatId,
-              me.uid,
-              peer.channelType === 2 ? peer.channelId : undefined,
-            );
-            fdbClient.rememberMessage(tgChatId, apiMsg, lastRaw);
-            messages.push(apiMsg);
-            lastMessageByChatId[tgChatId] = apiMsg.id;
-          }
-        }),
-      );
-
-      // Sort chatIds by most recent message date desc
-      const msgById = new Map<number, ApiMessage>(messages.map((m) => [m.id, m]));
-      chatIds.sort((a, b) => {
-        const ma = lastMessageByChatId[a] ? msgById.get(lastMessageByChatId[a])?.date || 0 : 0;
-        const mb = lastMessageByChatId[b] ? msgById.get(lastMessageByChatId[b])?.date || 0 : 0;
-        return mb - ma;
-      });
-
+      const lastMsg = messages[messages.length - 1];
       return {
         chatIds,
         chats,
         users,
         userStatusesById,
-        draftsById: {},
+        draftsById,
         aiStylesById: {},
         threadReadStatesById,
         threadInfos: [],
-        orderedPinnedIds: [],
+        orderedPinnedIds,
         totalChatCount: chatIds.length,
         messages,
-        notifyExceptionById: {},
+        notifyExceptionById,
         lastMessageByChatId,
-        isFullyLoaded: true,
+        nextOffsetDate: nextCursor ? (lastMsg?.date || Math.floor(Date.now() / 1000)) : undefined,
+        isFullyLoaded: !nextCursor,
       };
     }
 
+    case 'fetchPinnedDialogs': {
+      const res = await fdbClient.apiFetch<{ dialogs?: GoDialogSummary[] }>('/api/v1/dialogs?archived=false&limit=50').catch(() => ({ dialogs: [] }));
+      const pinnedIds: string[] = [];
+      for (const d of res?.dialogs || []) {
+        if (!d.is_pinned) continue;
+        if (d.channel_type === 2 && d.group) pinnedIds.push(goGroupIdToTgId(d.group.group_id));
+        else if (d.peer_user) pinnedIds.push(goUserIdToTgId(d.peer_user.uid));
+      }
+      return { orderedPinnedIds: pinnedIds };
+    }
+
     case 'fetchContactList': {
-      const res = await fdbClient.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts').catch(() => ({ contacts: [] }));
+      const res = await fdbClient.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=100').catch(() => ({ contacts: [] }));
       const users: ApiUser[] = [];
       const userStatusesById: Record<string, ApiUserStatus> = {};
       for (const c of res?.contacts || []) {
@@ -522,17 +549,42 @@ export async function dispatchFdbMethod(
       const pinnedMessageId = topPin ? goMsgIdToTgNum(chat.id, topPin.message_id) : undefined;
 
       if (peer.channelType === 2) {
+        const [gMembersRes] = await Promise.all([
+          fdbClient.apiFetch<{ members?: GoGroupMemberInfo[]; total?: number }>(
+            `/api/v1/groups/${encodeURIComponent(peer.channelId)}/members?limit=50`,
+          ).catch(() => ({ members: [], total: 0 })),
+        ]);
         const g = fdbClient.groupsById.get(peer.channelId);
         if (g) {
           const { fullInfo } = mapGoGroupToApiChat(g, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
           if (pinnedMessageId) {
             (fullInfo as any).pinnedMessageId = pinnedMessageId;
           }
+          const pageMembers = (gMembersRes?.members || []).map((m) => {
+            fdbClient.usersByUid.set(m.uid, {
+              uid: m.uid,
+              username: m.username,
+              nickname: m.nickname,
+              avatar_url: m.avatar_url,
+              role: m.role,
+              online: m.online,
+            });
+            return {
+              userId: goUserIdToTgId(m.uid),
+              isOwner: m.role === 'owner' || m.uid === g.owner_uid ? true : undefined,
+              isAdmin: m.role === 'owner' || m.role === 'admin' ? true : undefined,
+              rank: m.title || g.member_titles?.[m.uid],
+            };
+          });
+          if (pageMembers.length > 0) {
+            fullInfo.members = pageMembers;
+          }
+          const totalCount = gMembersRes?.total || g.member_count || g.member_uids?.length || pageMembers.length || 1;
           return {
             fullInfo,
-            chats: [chat],
+            chats: [{ ...chat, membersCount: totalCount }],
             userStatusesById: {},
-            membersCount: g.member_uids?.length || 1,
+            membersCount: totalCount,
           };
         }
       }
@@ -545,6 +597,42 @@ export async function dispatchFdbMethod(
         chats: [chat],
         userStatusesById: {},
       };
+    }
+
+    case 'fetchMembers': {
+      const chat: ApiChat = p?.chat;
+      const groupId = tgIdToGoGroupId(chat?.id);
+      if (!groupId) return { members: [], users: [], userStatusesById: {} };
+      const q = String(p?.query || '').trim();
+      const offset = Number(p?.offset || 0);
+      const limit = Math.min(Number(p?.limit || 50), 200);
+      const res = await fdbClient.apiFetch<{ members?: GoGroupMemberInfo[]; total?: number }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/members?limit=${limit}&cursor=${offset}${q ? `&q=${encodeURIComponent(q)}` : ''}`,
+      ).catch(() => ({ members: [], total: 0 }));
+
+      const users: ApiUser[] = [];
+      const userStatusesById: Record<string, ApiUserStatus> = {};
+      const members = (res?.members || []).map((m) => {
+        const goU: GoUser = {
+          uid: m.uid,
+          username: m.username,
+          nickname: m.nickname,
+          avatar_url: m.avatar_url,
+          role: m.role,
+          online: m.online,
+        };
+        fdbClient.usersByUid.set(m.uid, goU);
+        const mapped = mapGoUserToApiUser(goU, fdbClient.currentUser?.uid);
+        users.push(mapped.user);
+        userStatusesById[mapped.user.id] = mapped.status;
+        return {
+          userId: mapped.user.id,
+          isOwner: m.role === 'owner' ? true : undefined,
+          isAdmin: m.role === 'owner' || m.role === 'admin' ? true : undefined,
+          rank: m.title,
+        };
+      });
+      return { members, users, userStatusesById };
     }
 
     case 'fetchChat': {
@@ -675,7 +763,71 @@ export async function dispatchFdbMethod(
       return undefined;
     }
 
-    // --- Groups, Channels & Forum Topics ---
+    case 'updateContact': {
+      const targetUid = p?.id ? tgIdToGoUserId(p.id) : undefined;
+      const remark = [p?.firstName, p?.lastName].filter(Boolean).join(' ').trim();
+      if (targetUid) {
+        await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ remark }),
+        }).catch(() => undefined);
+        const cached = fdbClient.usersByUid.get(targetUid) as GoContact | undefined;
+        if (cached) {
+          cached.remark = remark;
+          fdbClient.emit({
+            '@type': 'updateChat',
+            id: p.id,
+            chat: { title: remark || cached.nickname || cached.username },
+          });
+        }
+      }
+      return true;
+    }
+
+    case 'deleteContact': {
+      const targetUid = p?.id ? tgIdToGoUserId(p.id) : undefined;
+      if (targetUid) {
+        await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'blockUser': {
+      const targetUid = p?.id ? tgIdToGoUserId(p.id) : undefined;
+      if (targetUid) {
+        await fdbClient.apiFetch(`/api/v1/blocks/${encodeURIComponent(targetUid)}`, {
+          method: 'POST',
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'unblockUser': {
+      const targetUid = p?.id ? tgIdToGoUserId(p.id) : undefined;
+      if (targetUid) {
+        await fdbClient.apiFetch(`/api/v1/blocks/${encodeURIComponent(targetUid)}`, {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'fetchBlockedUsers': {
+      const res = await fdbClient.apiFetch<{ blocked_users?: GoUser[] }>('/api/v1/blocks').catch(() => ({ blocked_users: [] }));
+      const blockedIds: string[] = [];
+      const users: ApiUser[] = [];
+      for (const u of res?.blocked_users || []) {
+        fdbClient.usersByUid.set(u.uid, u);
+        const mapped = mapGoUserToApiUser(u, fdbClient.currentUser?.uid);
+        users.push(mapped.user);
+        blockedIds.push(mapped.user.id);
+      }
+      return { blockedIds, totalCount: blockedIds.length, users };
+    }
+
+    // --- Groups, Channels, Permissions, Invites & Forum Topics ---
     case 'createGroupChat':
     case 'createChannel': {
       const title = String(p?.title || '新建群组').trim();
@@ -715,9 +867,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'deleteChatUser':
+    case 'deleteChatMember':
     case 'leaveChannel': {
       const groupId = tgIdToGoGroupId(p?.chat?.id || p?.channelId);
-      const targetUid = p?.user ? tgIdToGoUserId(p.user.id) : fdbClient.currentUser?.uid;
+      const targetUid = p?.user ? tgIdToGoUserId(p.user.id) : (p?.userId ? tgIdToGoUserId(p.userId) : fdbClient.currentUser?.uid);
       if (groupId && targetUid) {
         await fdbClient.apiFetch(
           `/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`,
@@ -727,19 +880,186 @@ export async function dispatchFdbMethod(
       return true;
     }
 
+    case 'deleteChannel': {
+      const groupId = tgIdToGoGroupId(p?.channelId || p?.chat?.id);
+      if (groupId) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}`, {
+          method: 'DELETE',
+        });
+        fdbClient.groupsById.delete(groupId);
+      }
+      return true;
+    }
+
+    case 'deleteHistory': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/messages/clear-history', {
+          method: 'POST',
+          body: JSON.stringify({ channel_id: peer.channelId, channel_type: peer.channelType }),
+        }).catch(() => undefined);
+        fdbClient.messagesByChatTgId.delete(chat.id);
+        fdbClient.emit({ '@type': 'deleteHistory', chatId: chat.id });
+      }
+      return true;
+    }
+
     case 'editChatTitle':
-    case 'editChatAbout': {
+    case 'updateChatTitle':
+    case 'editChatAbout':
+    case 'updateChatAbout': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       if (groupId) {
-        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+        const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
           method: 'PATCH',
           body: JSON.stringify({
             ...(p?.title !== undefined ? { name: p.title } : {}),
             ...(p?.about !== undefined ? { description: p.about } : {}),
           }),
         });
+        if (res?.group) {
+          fdbClient.groupsById.set(groupId, res.group);
+          const { chat, fullInfo } = mapGoGroupToApiChat(res.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+          fdbClient.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+        }
       }
       return true;
+    }
+
+    case 'editChatPhoto': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const file: File | Blob | undefined = p?.photo?.file || p?.photo;
+      if (groupId && file instanceof Blob) {
+        const uploaded = await fdbClient.uploadFile(file, 'group-avatar.jpg', 'avatar');
+        const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ avatar_url: uploaded.url }),
+        });
+        if (res?.group) {
+          fdbClient.groupsById.set(groupId, res.group);
+          const { chat, fullInfo } = mapGoGroupToApiChat(res.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          registerMediaUrl(`avatar${chat.id}`, resolveMediaUrl(uploaded.url), 'image/jpeg');
+          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+          fdbClient.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+        }
+      }
+      return true;
+    }
+
+    case 'updateChatDefaultBannedRights': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        const isMutedAll = Boolean(p?.bannedRights?.sendMessages);
+        const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ is_muted_all: isMutedAll }),
+        });
+        if (res?.group) {
+          fdbClient.groupsById.set(groupId, res.group);
+          const { chat } = mapGoGroupToApiChat(res.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+        }
+      }
+      return true;
+    }
+
+    case 'updateChatMemberBannedRights': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const targetUid = p?.user ? tgIdToGoUserId(p.user.id) : undefined;
+      if (groupId && targetUid) {
+        const isMuted = Boolean(p?.bannedRights?.sendMessages);
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ is_muted: isMuted }),
+        });
+      }
+      return true;
+    }
+
+    case 'editChatParticipantRank': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const targetUid = p?.participant?.id ? tgIdToGoUserId(p.participant.id) : (p?.user ? tgIdToGoUserId(p.user.id) : undefined);
+      if (groupId && targetUid) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ custom_title: String(p?.rank || '') }),
+        });
+      }
+      return true;
+    }
+
+    case 'toggleIsProtected': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        const protect = Boolean(p?.isProtected);
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ protect_content: protect }),
+        });
+        const g = fdbClient.groupsById.get(groupId);
+        if (g) g.protect_content = protect;
+        fdbClient.emit({ '@type': 'updateChat', id: p.chat.id, chat: { isProtected: protect } });
+      }
+      return true;
+    }
+
+    case 'toggleForum': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (groupId) {
+        const isEnabled = Boolean(p?.isEnabled);
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+          method: 'PATCH',
+          body: JSON.stringify({ kind: isEnabled ? 'forum' : 'group' }),
+        });
+        const g = fdbClient.groupsById.get(groupId);
+        if (g) g.kind = isEnabled ? 'forum' : 'group';
+        fdbClient.emit({ '@type': 'updateChat', id: p.chat.id, chat: { isForum: isEnabled } });
+      }
+      return true;
+    }
+
+    case 'exportChatInvite': {
+      const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
+      if (!groupId) return undefined;
+      const res = await fdbClient.apiFetch<{ invite_slug?: string }>(`/api/v1/groups/${encodeURIComponent(groupId)}/invite/reset`, {
+        method: 'POST',
+      });
+      const slug = res?.invite_slug || '';
+      const link = `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${slug}`;
+      return { link, isPermanent: true, date: Math.floor(Date.now() / 1000), adminId: fdbClient.currentUser?.uid || '' };
+    }
+
+    case 'checkChatInvite': {
+      const slug = String(p?.hash || p || '').replace(/^.*join\//, '').trim();
+      if (!slug) return undefined;
+      const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/invite/${encodeURIComponent(slug)}`).catch(() => undefined);
+      if (!res?.group) return undefined;
+      return {
+        title: res.group.name,
+        about: res.group.description,
+        participantsCount: res.group.member_count || 1,
+        isChannel: res.group.kind === 'channel',
+        isSupergroup: res.group.kind !== 'channel',
+      };
+    }
+
+    case 'importChatInvite':
+    case 'joinChannel': {
+      const slug = String(p?.hash || p?.channelId || '').replace(/^.*join\//, '').trim();
+      if (!slug) return undefined;
+      const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/join/${encodeURIComponent(slug)}`, {
+        method: 'POST',
+      }).catch(() => undefined);
+      if (res?.group) {
+        fdbClient.groupsById.set(res.group.group_id, res.group);
+        const { chat, fullInfo } = mapGoGroupToApiChat(res.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+        fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+        fdbClient.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+        return chat;
+      }
+      return undefined;
     }
 
     case 'fetchTopics': {
@@ -757,6 +1077,17 @@ export async function dispatchFdbMethod(
       };
     }
 
+    case 'fetchTopicById': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (!groupId) return undefined;
+      const res = await fdbClient.apiFetch<{ topics?: GoForumTopic[] }>(
+        `/api/v1/groups/${encodeURIComponent(groupId)}/topics`,
+      ).catch(() => ({ topics: [] }));
+      const targetGoTid = tgTopicIdToGoId(groupId, Number(p?.topicId || 0));
+      const found = (res?.topics || []).find((t) => t.topic_id === targetGoTid);
+      return found ? { topic: mapGoTopicToApiTopicWithState(groupId, found).topic, messages: [], users: [], chats: [] } : undefined;
+    }
+
     case 'createTopic': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       if (!groupId) return undefined;
@@ -771,7 +1102,39 @@ export async function dispatchFdbMethod(
       return goTopicIdToTgId(groupId, res.topic.topic_id);
     }
 
-    // --- Messages, History, Media Upload, Drag & Drop Photos/Albums/Files, Anti-Recall ---
+    case 'editTopic':
+    case 'togglePinnedTopic': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const goTid = groupId ? tgTopicIdToGoId(groupId, Number(p?.topicId || 0)) : undefined;
+      if (groupId && goTid) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/topics/${encodeURIComponent(goTid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...(p?.title !== undefined ? { title: p.title } : {}),
+            ...(p?.isClosed !== undefined ? { is_closed: Boolean(p.isClosed) } : {}),
+            ...(p?.isPinned !== undefined ? { is_pinned: Boolean(p.isPinned) } : {}),
+          }),
+        });
+      }
+      return true;
+    }
+
+    case 'deleteTopic': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      const goTid = groupId ? tgTopicIdToGoId(groupId, Number(p?.topicId || 0)) : undefined;
+      if (groupId && goTid) {
+        await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/topics/${encodeURIComponent(goTid)}`, {
+          method: 'DELETE',
+        });
+      }
+      return true;
+    }
+
+    case 'updateTopicMutedState': {
+      return true;
+    }
+
+    // --- Messages, Keyset History, Media Upload, Drag & Drop Photos/Albums/Files, Anti-Recall ---
     case 'fetchMessages': {
       const chat: ApiChat = p?.chat;
       if (!chat?.id) return undefined;
@@ -780,9 +1143,21 @@ export async function dispatchFdbMethod(
         return { messages: [], users: [], chats: [], count: 0, topics: [] };
       }
 
-      const limit = Math.min(Number(p?.limit || 60), 200);
+      const limit = Math.min(Number(p?.limit || 40), 200);
+      let cursorQuery = '';
+      if (p?.offsetId) {
+        const anchorMsg = fdbClient.messagesByChatTgId.get(chat.id)?.get(Number(p.offsetId));
+        if (anchorMsg?.date) {
+          if (p?.addOffset && Number(p.addOffset) < 0) {
+            cursorQuery = `&after_ts=${anchorMsg.date}`;
+          } else {
+            cursorQuery = `&before_ts=${anchorMsg.date}`;
+          }
+        }
+      }
+
       const res = await fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string }>(
-        `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}`,
+        `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}${cursorQuery}`,
       ).catch(() => ({ messages: [] }));
 
       if (res?.anti_recall_policy) {
@@ -803,9 +1178,8 @@ export async function dispatchFdbMethod(
         mapped.push(apiMsg);
       }
 
-      // Apply offsetId paging if caller is scrolling older history (we already loaded full slice, avoid infinite loop)
       let filtered = mapped;
-      if (p?.offsetId && p?.addOffset === 0) {
+      if (p?.offsetId && (!p?.addOffset || p.addOffset === 0)) {
         filtered = mapped.filter((m) => m.id < Number(p.offsetId));
       }
 
@@ -969,6 +1343,38 @@ export async function dispatchFdbMethod(
         }
       }
 
+      // Support Scheduled Messages when `scheduledAt` is specified
+      if (p?.scheduledAt) {
+        const sendAtIso = new Date(Number(p.scheduledAt) * 1000).toISOString();
+        const schedRes = await fdbClient.apiFetch<{ scheduled?: { id: string; send_at: string } }>('/api/v1/scheduled', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            payload,
+            send_at: sendAtIso,
+          }),
+        });
+        if (schedRes?.scheduled) {
+          const msgNum = goMsgIdToTgNum(chat.id, `sched_${schedRes.scheduled.id}`);
+          const apiMsg: ApiMessage = {
+            id: msgNum,
+            chatId: chat.id,
+            content: { text: { text } },
+            date: Number(p.scheduledAt),
+            isOutgoing: true,
+            senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
+          };
+          fdbClient.emit({
+            '@type': 'newScheduledMessage',
+            chatId: chat.id,
+            id: apiMsg.id,
+            message: apiMsg,
+          });
+        }
+        return undefined;
+      }
+
       const sendRes = await fdbClient.apiFetch<{ message: GoAuditMessage }>('/api/v1/messages/send', {
         method: 'POST',
         body: JSON.stringify({
@@ -1007,6 +1413,182 @@ export async function dispatchFdbMethod(
         });
       }
       return undefined;
+    }
+
+    case 'fetchScheduledHistory': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (!peer) return { messages: [] };
+      const res = await fdbClient.apiFetch<{ scheduled?: any[] }>(
+        `/api/v1/scheduled?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
+      ).catch(() => ({ scheduled: [] }));
+      const messages: ApiMessage[] = (res?.scheduled || []).map((sm) => {
+        let pay: Record<string, any> = {};
+        try { pay = JSON.parse(sm.payload_json || '{}'); } catch { /* ignore */ }
+        const num = goMsgIdToTgNum(chat.id, `sched_${sm.id}`);
+        return {
+          id: num,
+          chatId: chat.id,
+          content: { text: { text: String(pay.text || '') } },
+          date: isoToUnixSec(sm.send_at),
+          isOutgoing: true,
+          senderId: fdbClient.currentUser ? goUserIdToTgId(fdbClient.currentUser.uid) : undefined,
+        };
+      });
+      return { messages };
+    }
+
+    case 'rescheduleMessage': {
+      const chat: ApiChat = p?.chat;
+      const msg: ApiMessage = p?.message;
+      const scheduleDate = Number(p?.scheduleDate || 0);
+      const rawId = chat?.id && msg?.id ? tgMsgNumToGoId(chat.id, msg.id) : undefined;
+      const schedId = rawId?.replace(/^sched_/, '');
+      if (schedId && scheduleDate > 0) {
+        await fdbClient.apiFetch(`/api/v1/scheduled/${encodeURIComponent(schedId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ send_at: new Date(scheduleDate * 1000).toISOString() }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'deleteScheduledMessages': {
+      const chat: ApiChat = p?.chat;
+      const ids: number[] = p?.messageIds || [];
+      for (const id of ids) {
+        const rawId = chat?.id ? tgMsgNumToGoId(chat.id, id) : undefined;
+        const schedId = rawId?.replace(/^sched_/, '');
+        if (schedId) {
+          await fdbClient.apiFetch(`/api/v1/scheduled/${encodeURIComponent(schedId)}`, { method: 'DELETE' }).catch(() => undefined);
+        }
+      }
+      return true;
+    }
+
+    case 'sendScheduledMessages': {
+      const chat: ApiChat = p?.chat;
+      const ids: number[] = p?.ids || [];
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (peer && ids.length) {
+        const res = await fdbClient.apiFetch<{ scheduled?: any[] }>(
+          `/api/v1/scheduled?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
+        ).catch(() => ({ scheduled: [] }));
+        for (const id of ids) {
+          const rawId = tgMsgNumToGoId(chat.id, id);
+          const schedId = rawId?.replace(/^sched_/, '');
+          const found = (res?.scheduled || []).find((s) => s.id === schedId);
+          if (found) {
+            let pay: any = { type: 1, text: '' };
+            try { pay = JSON.parse(found.payload_json || '{}'); } catch { /* ignore */ }
+            await fdbClient.apiFetch('/api/v1/messages/send', {
+              method: 'POST',
+              body: JSON.stringify({ channel_id: peer.channelId, channel_type: peer.channelType, payload: pay }),
+            }).catch(() => undefined);
+            await fdbClient.apiFetch(`/api/v1/scheduled/${encodeURIComponent(schedId!)}`, { method: 'DELETE' }).catch(() => undefined);
+          }
+        }
+      }
+      return true;
+    }
+
+    // --- Cloud Drafts & Chat Preferences (Pin / Archive / Mute / Unread) ---
+    case 'saveDraft': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (!peer) return undefined;
+      const text = String(p?.draft?.text?.text || '');
+      const replyGoId = p?.draft?.replyInfo?.replyToMsgId
+        ? tgMsgNumToGoId(chat.id, Number(p.draft.replyInfo.replyToMsgId))
+        : '';
+      await fdbClient.apiFetch('/api/v1/drafts', {
+        method: 'PUT',
+        body: JSON.stringify({
+          channel_id: peer.channelId,
+          channel_type: peer.channelType,
+          text,
+          reply_to_msg_id: replyGoId || '',
+        }),
+      }).catch(() => undefined);
+      return true;
+    }
+
+    case 'toggleChatPinned': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            is_pinned: Boolean(p?.shouldBePinned),
+          }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'toggleChatArchived': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      const isArchived = p?.folderId === 1 || Boolean(p?.isArchived);
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            is_archived: isArchived,
+          }),
+        }).catch(() => undefined);
+        fdbClient.emit({
+          '@type': 'updateChat',
+          id: chat.id,
+          chat: { folderId: isArchived ? 1 : undefined },
+        });
+      }
+      return true;
+    }
+
+    case 'updateChatNotifySettings': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      const isMuted = Boolean(p?.isSilent || (p?.muteUntil && Number(p.muteUntil) > 0));
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            is_muted: isMuted,
+          }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+
+    case 'toggleDialogUnread': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      const hasUnreadMark = Boolean(p?.hasUnreadMark);
+      if (peer) {
+        await fdbClient.apiFetch('/api/v1/channels/prefs', {
+          method: 'PUT',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            marked_unread: hasUnreadMark,
+          }),
+        }).catch(() => undefined);
+        fdbClient.emit({
+          '@type': 'updateThreadReadState',
+          chatId: chat.id,
+          threadId: MAIN_THREAD_ID,
+          readState: { hasUnreadMark },
+        });
+      }
+      return true;
     }
 
     case 'editMessage': {
@@ -1058,23 +1640,67 @@ export async function dispatchFdbMethod(
       return undefined;
     }
 
-    case 'markMessageListRead': {
+    case 'markMessageListRead':
+    case 'markMessagesRead': {
       const chat: ApiChat = p?.chat;
-      const maxId = Number(p?.maxId || 0);
+      const maxId = Number(p?.maxId || (Array.isArray(p?.messageIds) ? Math.max(...p.messageIds) : 0));
       if (!chat?.id) return undefined;
       const peer = resolveGoPeer(chat.id);
       const goMsgId = maxId ? tgMsgNumToGoId(chat.id, maxId) : '';
-      if (peer && goMsgId) {
+      if (peer && goMsgId && fdbFeatureFlags.isAllowed('allow_read_receipts')) {
         void fdbClient.apiFetch('/api/v1/messages/read', {
           method: 'POST',
           body: JSON.stringify({
             channel_id: peer.channelId,
             channel_type: peer.channelType,
+            last_msg_id: goMsgId,
             last_read_message_id: goMsgId,
           }),
         }).catch(() => undefined);
       }
       return undefined;
+    }
+
+    case 'fetchSeenBy': {
+      const chat: ApiChat = p?.chat;
+      const messageId = Number(p?.messageId || 0);
+      const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
+      if (!goMsgId) return undefined;
+      const res = await fdbClient.apiFetch<{ seen_by?: GoMessageSeenBy[] }>(
+        `/api/v1/messages/${encodeURIComponent(goMsgId)}/seen-by`,
+      ).catch(() => ({ seen_by: [] }));
+      const out: Record<string, number> = {};
+      for (const s of res?.seen_by || []) {
+        const tgUid = goUserIdToTgId(s.uid);
+        out[tgUid] = isoToUnixSec(s.read_at);
+      }
+      return out;
+    }
+
+    case 'fetchOutboxReadDate': {
+      const chat: ApiChat = p?.chat;
+      const messageId = Number(p?.messageId || 0);
+      const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
+      if (!goMsgId) return undefined;
+      const res = await fdbClient.apiFetch<{ seen_by?: GoMessageSeenBy[] }>(
+        `/api/v1/messages/${encodeURIComponent(goMsgId)}/seen-by`,
+      ).catch(() => ({ seen_by: [] }));
+      const first = res?.seen_by?.[0];
+      return first ? { date: isoToUnixSec(first.read_at) } : undefined;
+    }
+
+    case 'findFirstMessageIdAfterDate': {
+      const chat: ApiChat = p?.chat;
+      const timestamp = Number(p?.timestamp || 0);
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (!peer || !timestamp) return undefined;
+      const res = await fdbClient.apiFetch<{ message?: GoAuditMessage }>(
+        `/api/v1/messages/by-date?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&after_ts=${timestamp}`,
+      ).catch(() => ({ message: undefined }));
+      if (!res?.message) return undefined;
+      const apiMsg = mapGoAuditMessageToApiMessage(res.message, chat.id, fdbClient.currentUser?.uid, peer.channelType === 2 ? peer.channelId : undefined);
+      fdbClient.rememberMessage(chat.id, apiMsg, res.message);
+      return apiMsg.id;
     }
 
     case 'pinMessage': {
@@ -1110,6 +1736,18 @@ export async function dispatchFdbMethod(
       return true;
     }
 
+    case 'unpinAllMessages': {
+      const chat: ApiChat = p?.chat;
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      if (peer) {
+        await fdbClient.apiFetch(
+          `/api/v1/channels/pins?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
+          { method: 'DELETE' },
+        ).catch(() => undefined);
+      }
+      return true;
+    }
+
     case 'fetchPinnedMessages': {
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
@@ -1130,7 +1768,7 @@ export async function dispatchFdbMethod(
     case 'sendMessageAction': {
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
-      if (peer) {
+      if (peer && fdbFeatureFlags.isAllowed('allow_typing_indicator')) {
         const actionType = p?.action?.type || 'typing';
         void fdbClient.apiFetch('/api/v1/presence/typing', {
           method: 'POST',
@@ -1144,21 +1782,42 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    case 'forwardMessages': {
+    case 'forwardMessagesLocal': {
+      return [];
+    }
+
+    case 'forwardMessages':
+    case 'forwardApiMessages': {
+      const fromChat: ApiChat | undefined = p?.fromChat;
       const toChat: ApiChat = p?.toChat;
       const msgs: ApiMessage[] = p?.messages || [];
       const toPeer = toChat?.id ? resolveGoPeer(toChat.id) : undefined;
       if (!toPeer || !msgs.length) return undefined;
-      for (const m of msgs) {
-        const text = m.content?.text?.text || '[转发媒体消息]';
-        await fdbClient.apiFetch('/api/v1/messages/send', {
+      const goMsgIds = msgs
+        .map((m) => tgMsgNumToGoId(fromChat?.id || m.chatId, m.id))
+        .filter(Boolean) as string[];
+      if (goMsgIds.length > 0) {
+        await fdbClient.apiFetch('/api/v1/messages/forward', {
           method: 'POST',
           body: JSON.stringify({
-            channel_id: toPeer.channelId,
-            channel_type: toPeer.channelType,
-            payload: { type: 1, text: `↪️ 转发：${text}` },
+            message_ids: goMsgIds,
+            target_channel_id: toPeer.channelId,
+            target_channel_type: toPeer.channelType,
+            hide_sender: Boolean(p?.withoutAuthor),
           }),
         });
+      } else {
+        for (const m of msgs) {
+          const text = m.content?.text?.text || '[转发媒体消息]';
+          await fdbClient.apiFetch('/api/v1/messages/send', {
+            method: 'POST',
+            body: JSON.stringify({
+              channel_id: toPeer.channelId,
+              channel_type: toPeer.channelType,
+              payload: { type: 1, text: `↪️ 转发：${text}` },
+            }),
+          });
+        }
       }
       return true;
     }
@@ -1200,6 +1859,7 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchWebPage': {
+      if (!fdbFeatureFlags.isAllowed('allow_link_preview')) return undefined;
       const url = String(p?.url || '');
       if (!url) return undefined;
       const res = await fdbClient.apiFetch<{ preview?: GoLinkPreview }>(
@@ -1220,9 +1880,16 @@ export async function dispatchFdbMethod(
       return wp;
     }
 
+    case 'fetchDefaultHistoryTtl': {
+      return { period: defaultHistoryTtlSec };
+    }
+
     case 'setChatTtl':
     case 'setDefaultHistoryTtl': {
       const period = Number(p?.period || 0);
+      if (fnName === 'setDefaultHistoryTtl') {
+        defaultHistoryTtlSec = period;
+      }
       const chat: ApiChat | undefined = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
       if (peer) {
@@ -1243,7 +1910,30 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    // --- Media Download (Server Media + Local 30 Animated .tgs Stickers) ---
+    // --- Media Download & Custom Wallpapers ---
+    case 'uploadWallpaper': {
+      const file: File | Blob | undefined = p?.file || p;
+      if (file instanceof Blob) {
+        const uploaded = await fdbClient.uploadFile(file, 'wallpaper.jpg', 'image');
+        const slug = `wp_${uploaded.file_id}`;
+        const resolved = resolveMediaUrl(uploaded.url);
+        registerMediaUrl(`document${slug}`, resolved, uploaded.mime_type || 'image/jpeg');
+        const wp = {
+          slug,
+          document: {
+            mediaType: 'document',
+            id: slug,
+            fileName: uploaded.file_name || 'wallpaper.jpg',
+            size: uploaded.size_bytes || file.size,
+            mimeType: uploaded.mime_type || 'image/jpeg',
+          },
+        };
+        uploadedWallpapers.unshift(wp);
+        return { wallpaper: wp };
+      }
+      return undefined;
+    }
+
     case 'downloadMedia': {
       const url = String(p?.url || '');
       const mediaFormat: ApiMediaFormat = p?.mediaFormat ?? ApiMediaFormat.BlobUrl;
@@ -1324,10 +2014,27 @@ export async function dispatchFdbMethod(
       };
     }
     case 'fetchFavoriteStickers': {
+      const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
       return {
-        hash: 'fdb_fav',
-        stickers: BUILTIN_STICKER_SETS[0].stickers?.slice(0, 4) || [],
+        hash: `fdb_fav_${faveStickerIds.size}`,
+        stickers: all.filter((st) => faveStickerIds.has(st.id)),
       };
+    }
+    case 'faveSticker': {
+      const stickerId = String(p?.sticker?.id || '');
+      if (stickerId) {
+        if (p?.isUnfave) faveStickerIds.delete(stickerId);
+        else faveStickerIds.add(stickerId);
+      }
+      return true;
+    }
+    case 'searchStickers': {
+      const q = String(p?.query || '').trim().toLowerCase();
+      const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
+      const matched = q
+        ? all.filter((st) => (st.emoji || '').includes(q) || st.id.includes(q))
+        : all;
+      return { hash: 'fdb_search', stickers: matched };
     }
     case 'fetchFeaturedStickers': {
       return {
@@ -1350,11 +2057,17 @@ export async function dispatchFdbMethod(
       }));
       return list;
     }
+    case 'setDefaultReaction': {
+      if (p?.reaction?.emoticon) {
+        defaultQuickReaction = String(p.reaction.emoticon);
+      }
+      return true;
+    }
     case 'sendReaction': {
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const reaction = p?.reactions?.[0];
-      const emoji = reaction?.type === 'emoji' ? reaction.emoticon : '👍';
+      const emoji = reaction?.type === 'emoji' ? reaction.emoticon : defaultQuickReaction;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
       const goMsgId = chat?.id ? tgMsgNumToGoId(chat.id, messageId) : undefined;
       if (peer && goMsgId) {
@@ -1369,6 +2082,26 @@ export async function dispatchFdbMethod(
         }).catch(() => undefined);
       }
       return true;
+    }
+    case 'fetchMessageReactionsList': {
+      const chat: ApiChat = p?.chat;
+      const messageId = Number(p?.messageId || 0);
+      const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
+      if (!goMsgId) return { reactions: [], count: 0, users: [], chats: [] };
+      const res = await fdbClient.apiFetch<{ reactions?: Record<string, string[]> }>(
+        `/api/v1/messages/${encodeURIComponent(goMsgId)}/reactions`,
+      ).catch(() => ({ reactions: {} }));
+      const reactions: any[] = [];
+      Object.entries(res?.reactions || {}).forEach(([emoji, uids]) => {
+        (uids || []).forEach((uid) => {
+          reactions.push({
+            peerId: goUserIdToTgId(uid),
+            reaction: { type: 'emoji', emoticon: emoji },
+            addedDate: Math.floor(Date.now() / 1000),
+          });
+        });
+      });
+      return { reactions, count: reactions.length, users: [], chats: [] };
     }
     case 'sendPollVote': {
       const pollId = String(p?.pollId || '');
@@ -1385,14 +2118,41 @@ export async function dispatchFdbMethod(
       }
       return true;
     }
+    case 'closePoll': {
+      const pollId = String(p?.poll?.summary?.id || p?.pollId || '');
+      if (pollId) {
+        const res = await fdbClient.apiFetch<{ poll?: any }>(`/api/v1/polls/${encodeURIComponent(pollId)}/close`, {
+          method: 'POST',
+        }).catch(() => undefined);
+        if (res?.poll) {
+          const mapped = mapGoPollToApiPoll(res.poll, fdbClient.currentUser?.uid);
+          fdbClient.emit({ '@type': 'updateMessagePoll', pollId, pollUpdate: mapped });
+        }
+      }
+      return true;
+    }
+    case 'loadPollOptionResults': {
+      const pollId = String(p?.poll?.summary?.id || p?.pollId || '');
+      if (!pollId) return { votes: [], users: [] };
+      const res = await fdbClient.apiFetch<{ poll?: any }>(`/api/v1/polls/${encodeURIComponent(pollId)}`).catch(() => undefined);
+      const optIdx = Number(p?.option ?? -1);
+      const opt = (res?.poll?.options || []).find((o: any) => Number(o.index) === optIdx);
+      const votes = (opt?.voter_uids || []).map((uid: string) => ({
+        peerId: goUserIdToTgId(uid),
+        date: Math.floor(Date.now() / 1000),
+      }));
+      return { votes, users: [] };
+    }
 
     // --- Folders ---
     case 'fetchChatFolders': {
       const res = await fdbClient.apiFetch<{ folders?: GoFolder[] }>('/api/v1/folders').catch(() => ({ folders: [] }));
       const byId: Record<number, ApiChatFolder> = {};
       const orderedIds: number[] = [];
+      folderTgToGoId.clear();
       (res?.folders || []).forEach((f, idx) => {
         const id = idx + 2;
+        folderTgToGoId.set(id, f.id);
         const includedChatIds = (f.items || []).map((item) => (
           item.channel_type === 2 ? goGroupIdToTgId(item.channel_id) : goUserIdToTgId(item.channel_id)
         ));
@@ -1414,14 +2174,80 @@ export async function dispatchFdbMethod(
         .map((cid) => resolveGoPeer(cid))
         .filter(Boolean)
         .map((peer) => ({ channel_id: peer!.channelId, channel_type: peer!.channelType }));
-      await fdbClient.apiFetch('/api/v1/folders', {
-        method: 'POST',
-        body: JSON.stringify({ name: title, items }),
-      }).catch(() => undefined);
+      const existingGoId = folder?.id ? folderTgToGoId.get(folder.id) : undefined;
+      if (existingGoId) {
+        await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ name: title }),
+        }).catch(() => undefined);
+        await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}/items`, {
+          method: 'PUT',
+          body: JSON.stringify({ items }),
+        }).catch(() => undefined);
+      } else {
+        await fdbClient.apiFetch('/api/v1/folders', {
+          method: 'POST',
+          body: JSON.stringify({ name: title, items }),
+        }).catch(() => undefined);
+      }
+      return true;
+    }
+    case 'deleteChatFolder': {
+      const goId = folderTgToGoId.get(Number(p?.id || p));
+      if (goId) {
+        await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(goId)}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+      return true;
+    }
+    case 'sortChatFolders': {
+      const ids: number[] = Array.isArray(p) ? p : (p?.ids || []);
+      await Promise.allSettled(
+        ids.map((tgId, idx) => {
+          const goId = folderTgToGoId.get(tgId);
+          if (!goId) return Promise.resolve();
+          return fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(goId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ sort_order: idx }),
+          });
+        }),
+      );
       return true;
     }
 
-    // --- Profile & Active Sessions ---
+    // --- Profile, Username, Online Status & Active Sessions ---
+    case 'checkUsername': {
+      const username = String(p?.username || p || '').replace(/^@/, '').trim();
+      const res = await fdbClient.apiFetch<{ available?: boolean }>(
+        `/api/v1/account/username/check?username=${encodeURIComponent(username)}`,
+      ).catch(() => ({ available: false }));
+      return Boolean(res?.available);
+    }
+
+    case 'updateUsername': {
+      const username = String(p?.username || p || '').replace(/^@/, '').trim();
+      const res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/account/username', {
+        method: 'PATCH',
+        body: JSON.stringify({ username }),
+      });
+      if (res?.user) {
+        fdbClient.currentUser = res.user;
+        const mapped = mapGoUserToApiUser(res.user, res.user.uid);
+        fdbClient.emit({
+          '@type': 'updateCurrentUser',
+          currentUser: mapped.user,
+          currentUserFullInfo: mapped.fullInfo,
+        });
+      }
+      return true;
+    }
+
+    case 'updateIsOnline': {
+      if (fdbClient.isAuthenticated()) {
+        fdbClient.sendWSJson({ type: 'ping', online: Boolean(p) });
+      }
+      return true;
+    }
+
     case 'updateProfile': {
       const res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/account/profile', {
         method: 'PATCH',
@@ -1454,7 +2280,7 @@ export async function dispatchFdbMethod(
           fdbClient.currentUser = res.user;
           const mapped = mapGoUserToApiUser(res.user, res.user.uid);
           const tgId = mapped.user.id;
-          registerMediaUrl(`avatar${tgId}`, uploaded.url, 'image/jpeg');
+          registerMediaUrl(`avatar${tgId}`, resolveMediaUrl(uploaded.url), 'image/jpeg');
           fdbClient.emit({
             '@type': 'updateCurrentUser',
             currentUser: mapped.user,
@@ -1512,7 +2338,7 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    // --- Channel Views ---
+    // --- Channel Views & Post Comments ---
     case 'incrementMessageViews': {
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
@@ -1532,11 +2358,44 @@ export async function dispatchFdbMethod(
       return undefined;
     }
 
+    case 'fetchMessageViews': {
+      const chat: ApiChat = p?.chat;
+      const ids: number[] = p?.ids || [];
+      const chatMap = chat?.id ? fdbClient.messagesByChatTgId.get(chat.id) : undefined;
+      return {
+        viewsInfo: ids.map((id) => ({
+          id,
+          views: chatMap?.get(id)?.viewsCount || 1,
+          forwards: 0,
+        })),
+      };
+    }
+
+    case 'fetchDiscussionMessage': {
+      const chat: ApiChat = p?.chat;
+      const messageId = Number(p?.messageId || 0);
+      const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
+      const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
+      if (!peer || !goMsgId) return undefined;
+      const res = await fdbClient.apiFetch<{ comments?: any[] }>(
+        `/api/v1/channels/${encodeURIComponent(peer.channelId)}/posts/${encodeURIComponent(goMsgId)}/comments`,
+      ).catch(() => ({ comments: [] }));
+      const messages: ApiMessage[] = (res?.comments || []).map((c) => ({
+        id: goMsgIdToTgNum(chat.id, `cmt_${c.comment_id}`),
+        chatId: chat.id,
+        content: { text: { text: String(c.text || '') } },
+        date: isoToUnixSec(c.created_at),
+        isOutgoing: c.from_uid === fdbClient.currentUser?.uid,
+        senderId: c.from_uid ? goUserIdToTgId(c.from_uid) : undefined,
+      }));
+      return { chatId: chat.id, threadId: messageId, messages, topMessageId: messageId };
+    }
+
     case 'fetchPeerColors': {
       return buildOfficialPeerColors();
     }
 
-    // --- Safe Empty Returns for Telegram-only Optional Subsystems (Zero Console Errors!) ---
+    // --- Safe Empty Returns for Optional Subsystems (Zero Console Errors) ---
     case 'fetchTopUsers':
     case 'fetchTopInlineBots':
     case 'fetchTopBotApps':
@@ -1549,7 +2408,6 @@ export async function dispatchFdbMethod(
     case 'fetchAllStories':
     case 'fetchPeerStories':
     case 'fetchPeerStoriesByIds':
-    case 'fetchBlockedUsers':
     case 'fetchWebAuthorizations':
     case 'fetchQuickReplies':
     case 'fetchSavedReactionTags':
@@ -1572,7 +2430,6 @@ export async function dispatchFdbMethod(
     case 'fetchCustomEmoji':
     case 'fetchFeaturedEmojiStickers':
     case 'fetchEmojiKeywords':
-    case 'fetchScheduledHistory':
     case 'fetchUnreadMentions':
     case 'fetchUnreadReactions':
     case 'fetchUnreadPolls':

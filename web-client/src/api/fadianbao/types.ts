@@ -1,4 +1,4 @@
-// Go v3.0 Backend DTOs for FaDianBao (发电报)
+// Go v3.1 Backend DTOs for FaDianBao (发电报)
 
 export interface GoUser {
   id?: number;
@@ -39,9 +39,55 @@ export interface GoGroup {
   invite_slug?: string;
   slow_mode_sec?: number;
   is_muted_all?: boolean;
-  member_uids: string[];
+  protect_content?: boolean;
+  member_count?: number;
+  member_uids?: string[];
   member_titles?: Record<string, string>;
   created_at?: string;
+}
+
+export interface GoGroupMemberInfo {
+  uid: string;
+  username: string;
+  nickname: string;
+  avatar_url?: string;
+  role: string;
+  title?: string;
+  is_muted?: boolean;
+  online?: boolean;
+  joined_at?: string;
+}
+
+export interface GoUserDraft {
+  channel_id: string;
+  channel_type: number;
+  text: string;
+  reply_to_msg_id?: string;
+  updated_at?: string;
+}
+
+export interface GoMessageSeenBy {
+  uid: string;
+  username: string;
+  nickname: string;
+  avatar_url?: string;
+  read_at?: string;
+}
+
+export interface GoDialogSummary {
+  channel_id: string;
+  channel_type: number;
+  peer_user?: GoContact;
+  group?: GoGroup;
+  last_message?: GoAuditMessage;
+  draft?: GoUserDraft;
+  is_pinned?: boolean;
+  is_archived?: boolean;
+  is_muted?: boolean;
+  marked_unread?: boolean;
+  ttl_sec?: number;
+  unread_count?: number;
+  sort_ts?: number;
 }
 
 export interface GoForumTopic {

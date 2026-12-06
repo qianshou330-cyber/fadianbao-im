@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build 1:1 Web Client (/) & Standalone Admin Console (/admin/)
+    name: Build Commercial Web Client (/) & Standalone Admin Console (/admin/)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,8 +27,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Build Official 1:1 FaDianBao Web Client
+      - name: Build FaDianBao Web Client
         working-directory: web-client
+        env:
+          VITE_DEFAULT_SERVER_URL: ${{ secrets.FDB_DEFAULT_SERVER_URL }}
         run: |
           npm install --no-audit --no-fund
           npm run build:production

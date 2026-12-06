@@ -39,7 +39,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     if (!announceText.trim()) return;
     const res = await client.sendAnnouncement({ group_id: targetGroup || undefined, text: announceText.trim() });
     setAnnounceText('');
-    setMsg(`已向 ${res.sent_groups} 个群组/频道下发官方系统公告`);
+    setMsg(`已向 ${res.sent_groups} 个群组/频道下发系统公告`);
     setTimeout(() => setMsg(''), 3000);
   };
 
@@ -48,7 +48,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-bold text-white">群组、频道与话题论坛治理</h2>
-          <p className="text-sm text-slate-400">全站群聊/广播频道管控、一键全员禁言、解散与官方系统公告广播</p>
+          <p className="text-sm text-slate-400">全站群聊/广播频道管控、一键全员禁言、解散与系统公告广播</p>
         </div>
         <button
           onClick={load}
@@ -65,8 +65,8 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
         className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3"
       >
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
-          <Megaphone className="w-4 h-4 text-emerald-400" />
-          下发官方系统公告
+          <Megaphone className="w-4 h-4 text-sky-400" />
+          下发系统公告
         </div>
         <div className="flex flex-wrap gap-3">
           <select
@@ -84,17 +84,17 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
           <input
             value={announceText}
             onChange={(e) => setAnnounceText(e.target.value)}
-            placeholder="输入官方系统公告内容，在线成员将实时收到..."
+            placeholder="输入系统公告内容，在线成员将实时收到..."
             className="flex-1 min-w-[240px] px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
           />
           <button
             type="submit"
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-[#3390ec] hover:bg-[#2a80d8] text-white text-sm font-semibold cursor-pointer"
           >
             立即群发公告
           </button>
         </div>
-        {msg && <div className="text-xs text-emerald-400">{msg}</div>}
+        {msg && <div className="text-xs text-sky-400">{msg}</div>}
       </form>
 
       {/* Group Table */}
@@ -124,7 +124,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
                 </td>
                 <td className="px-4 py-3 text-slate-300 inline-flex items-center gap-1">
                   <Users className="w-3.5 h-3.5 text-slate-500" />
-                  {g.member_uids?.length ?? 0}
+                  {g.member_count ?? g.member_uids?.length ?? 0}
                 </td>
                 <td className="px-4 py-3 font-mono text-xs text-emerald-400">{g.invite_slug || '-'}</td>
                 <td className="px-4 py-3">

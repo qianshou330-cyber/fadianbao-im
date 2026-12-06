@@ -191,6 +191,9 @@ func (s *Server) handleGetPinnedMessage(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_reactions") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		MessageID   string `json:"message_id"`
@@ -227,7 +230,14 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_forward_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
+	if s.isGlobalProtectContentActive(r.Context(), claims) {
+		writeErr(w, http.StatusForbidden, "管理员已开启全局防转发保护")
+		return
+	}
 	var req struct {
 		Targets []struct {
 			ChannelID   string `json:"channel_id"`
@@ -338,6 +348,9 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_create_poll") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID     string   `json:"channel_id"`

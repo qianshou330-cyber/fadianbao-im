@@ -147,6 +147,7 @@ export function mapGoGroupToApiChat(
   }
   const groupColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
 
+  const membersCount = g.member_count ?? g.member_uids?.length ?? 1;
   const chat: ApiChat = {
     id: tgId,
     type: isChannel ? 'chatTypeChannel' : 'chatTypeSuperGroup',
@@ -154,9 +155,10 @@ export function mapGoGroupToApiChat(
     accessHash: tgId,
     avatarPhotoId,
     color: { type: 'regular', color: groupColorIdx },
-    membersCount: g.member_uids?.length || 1,
+    membersCount,
     creationDate: isoToUnixSec(g.created_at),
     isForum: isForum || undefined,
+    isProtected: g.protect_content || undefined,
     isListed: true,
     isOwner: isOwner || undefined,
     adminRights: isAdmin ? {
@@ -193,7 +195,7 @@ export function mapGoGroupToApiChat(
     about: [g.description, g.announcement ? `公告：${g.announcement}` : ''].filter(Boolean).join('\n'),
     members,
     canViewMembers: true,
-    inviteLink: g.invite_slug ? `https://fadianbao.im/join/${g.invite_slug}` : undefined,
+    inviteLink: g.invite_slug ? `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${g.invite_slug}` : undefined,
     slowMode: g.slow_mode_sec ? { seconds: g.slow_mode_sec } : undefined,
     enabledReactions: { type: 'all' },
   };
@@ -284,7 +286,7 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.0.0',
+    appVersion: '3.1.0',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: s.ip_addr || '127.0.0.1',

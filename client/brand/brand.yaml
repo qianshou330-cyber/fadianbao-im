@@ -2,16 +2,16 @@
 # 修改后执行: python3 scripts/generate_icons.py && dart run scripts/apply_brand.dart
 app_name: "发电报"
 app_name_en: "FaDianBao"
-app_subtitle: "私有化多端即时通讯工作台"
+app_subtitle: "安全极速即时通讯"
 package_id: "com.fadianbao.im"
-version_name: "3.0.0"
-version_code: 5
+version_name: "3.1.0"
+version_code: 6
 default_api_url: "http://127.0.0.1:8080"
-default_ws_url: "ws://127.0.0.1:5200"
+default_ws_url: "ws://127.0.0.1:8080"
 # 生产部署前用 `go run ./cmd/route-signer keygen` 生成专属密钥对并将公钥填入此处
 route_public_key_b64: ""
-primary_color_hex: "#16A34A"
-accent_color_hex: "#22C55E"
+primary_color_hex: "#3390EC"
+accent_color_hex: "#141619"
 copyright: "Copyright (c) 2026 发电报 (FaDianBao). All rights reserved."
 publisher: "发电报团队"
 logo_source: "brand/logo_source.png"

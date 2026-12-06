@@ -23,7 +23,9 @@ export interface AdminGroup {
   invite_slug: string;
   slow_mode_sec: number;
   is_muted_all: boolean;
-  member_uids: string[];
+  protect_content?: boolean;
+  member_count?: number;
+  member_uids?: string[];
   created_at: string;
 }
 
@@ -50,10 +52,70 @@ export interface InviteCode {
   created_at: string;
 }
 
+export interface FeatureFlags {
+  allow_send_image: boolean;
+  allow_send_original_image: boolean;
+  allow_send_file: boolean;
+  allow_send_voice: boolean;
+  allow_send_video: boolean;
+  allow_stickers_and_gif: boolean;
+  allow_link_preview: boolean;
+  allow_voice_call: boolean;
+  allow_video_call: boolean;
+  allow_screen_share: boolean;
+  allow_typing_indicator: boolean;
+  allow_online_presence: boolean;
+  allow_read_receipts: boolean;
+  allow_reactions: boolean;
+  allow_add_contact: boolean;
+  allow_create_group: boolean;
+  allow_create_channel: boolean;
+  allow_create_poll: boolean;
+  allow_forum_topics: boolean;
+  allow_message_edit: boolean;
+  allow_message_recall: boolean;
+  allow_forward_messages: boolean;
+  allow_auto_delete: boolean;
+  allow_user_register: boolean;
+  global_protect_content: boolean;
+  allow_multi_account: boolean;
+}
+
+export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
+  allow_send_image: true,
+  allow_send_original_image: true,
+  allow_send_file: true,
+  allow_send_voice: true,
+  allow_send_video: true,
+  allow_stickers_and_gif: true,
+  allow_link_preview: true,
+  allow_voice_call: true,
+  allow_video_call: true,
+  allow_screen_share: true,
+  allow_typing_indicator: true,
+  allow_online_presence: true,
+  allow_read_receipts: true,
+  allow_reactions: true,
+  allow_add_contact: true,
+  allow_create_group: true,
+  allow_create_channel: true,
+  allow_create_poll: true,
+  allow_forum_topics: true,
+  allow_message_edit: true,
+  allow_message_recall: true,
+  allow_forward_messages: true,
+  allow_auto_delete: true,
+  allow_user_register: true,
+  global_protect_content: false,
+  allow_multi_account: true,
+};
+
 export interface SystemSettings {
   registration_mode: string;
   anti_recall_policy: string;
   broadcast_policy: string;
+  admin_bypass_flags?: boolean;
+  features?: FeatureFlags;
 }
 
 export interface DailyMetric {

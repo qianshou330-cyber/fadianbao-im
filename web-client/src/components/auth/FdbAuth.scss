@@ -14,21 +14,21 @@
 
 .FdbAuth__card {
   width: 100%;
-  max-width: 24.5rem;
+  max-width: 23.5rem;
   display: flex;
   flex-direction: column;
   align-items: center;
 }
 
 .FdbAuth__logoWrap {
-  width: 7.5rem;
-  height: 7.5rem;
-  border-radius: 50%;
+  width: 6.75rem;
+  height: 6.75rem;
+  border-radius: 1.75rem;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, #34d399 0%, #10b981 55%, #059669 100%);
-  box-shadow: 0 14px 36px rgba(16, 185, 129, 0.28);
+  background: linear-gradient(180deg, #2e3035 0%, #15171a 55%, #090a0c 100%);
+  box-shadow: 0 18px 40px rgba(10, 12, 16, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.08);
   margin-bottom: 1.5rem;
   overflow: hidden;
 }
@@ -41,8 +41,8 @@
 
 .FdbAuth__title {
   font-size: 1.85rem;
-  font-weight: 600;
-  margin: 0 0 0.4rem;
+  font-weight: 700;
+  margin: 0 0 0.45rem;
   letter-spacing: -0.02em;
   text-align: center;
 }
@@ -51,7 +51,7 @@
   font-size: 0.9375rem;
   color: var(--color-text-secondary, #707579);
   text-align: center;
-  margin: 0 0 1.5rem;
+  margin: 0 0 1.65rem;
   line-height: 1.45;
 }
 
@@ -87,13 +87,13 @@
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 0.85rem;
+  gap: 0.9rem;
 }
 
 .FdbAuth__field {
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
+  gap: 0.35rem;
 }
 
 .FdbAuth__label {
@@ -105,7 +105,7 @@
 
 .FdbAuth__input {
   width: 100%;
-  height: 3.1rem;
+  height: 3.15rem;
   padding: 0 0.95rem;
   border: 1.5px solid var(--color-borders-input, #dadce0);
   border-radius: 0.75rem;
@@ -135,17 +135,18 @@
   height: 3.15rem;
   border: none;
   border-radius: 0.75rem;
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  background: #3390ec;
   color: #ffffff;
   font-size: 1rem;
   font-weight: 600;
   cursor: pointer;
-  margin-top: 0.25rem;
-  transition: opacity 0.15s ease, transform 0.1s ease;
+  margin-top: 0.35rem;
+  box-shadow: 0 6px 18px rgba(51, 144, 236, 0.25);
+  transition: background-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
 }
 
 .FdbAuth__submit:hover:not(:disabled) {
-  opacity: 0.94;
+  background: #2881db;
 }
 
 .FdbAuth__submit:active:not(:disabled) {
@@ -157,13 +158,68 @@
   cursor: not-allowed;
 }
 
-.FdbAuth__serverBox {
+.FdbAuth__footer {
   width: 100%;
-  margin-top: 1.15rem;
-  padding: 0.85rem;
-  border-radius: 0.75rem;
-  background: var(--color-chat-hover, #f4f4f5);
+  margin-top: 1.75rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.FdbAuth__versionBtn {
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary, #9aa0a6);
+  font-size: 0.8rem;
+  cursor: default;
+  user-select: none;
+  padding: 0.25rem 0.5rem;
+}
+
+/* Hidden 5-tap advanced route modal */
+.FdbAuth__modalBackdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 12, 16, 0.55);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 1000;
+}
+
+.FdbAuth__modal {
+  width: 100%;
+  max-width: 24rem;
+  background: var(--color-background, #ffffff);
+  color: var(--color-text, #111827);
+  border-radius: 1rem;
+  padding: 1.25rem;
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.28);
   border: 1px solid var(--color-borders, #e5e7eb);
+}
+
+.FdbAuth__modalHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 1rem;
+
+  h3 {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 600;
+  }
+}
+
+.FdbAuth__modalClose {
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary, #707579);
+  font-size: 1rem;
+  cursor: pointer;
+  padding: 0.2rem 0.4rem;
 }
 
 .FdbAuth__serverHeader {
@@ -203,69 +259,41 @@
 
 .FdbAuth__serverInput {
   flex: 1;
-  height: 2.35rem;
-  padding: 0 0.7rem;
-  border: 1px solid var(--color-borders-input, #dadce0);
-  border-radius: 0.55rem;
+  height: 2.55rem;
+  padding: 0 0.75rem;
+  border: 1.5px solid var(--color-borders-input, #dadce0);
+  border-radius: 0.6rem;
   background: var(--color-background, #ffffff);
   color: var(--color-text, #000000);
-  font-size: 0.83rem;
+  font-size: 0.875rem;
+  outline: none;
+}
+
+.FdbAuth__serverInput:focus {
+  border-color: #3390ec;
+}
+
+.FdbAuth__modalActions {
+  margin-top: 1rem;
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
 }
 
 .FdbAuth__smallBtn {
   height: 2.35rem;
-  padding: 0 0.75rem;
+  padding: 0 0.9rem;
   border: 1px solid var(--color-borders-input, #dadce0);
   border-radius: 0.55rem;
   background: var(--color-background, #ffffff);
   color: var(--color-text, #111827);
-  font-size: 0.8rem;
+  font-size: 0.825rem;
   font-weight: 500;
   cursor: pointer;
-  white-space: nowrap;
 }
 
-.FdbAuth__smallBtn:hover {
-  border-color: var(--color-primary, #3390ec);
-  color: var(--color-primary, #3390ec);
-}
-
-.FdbAuth__quickTest {
-  width: 100%;
-  margin-top: 0.9rem;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.45rem;
-  font-size: 0.8rem;
-  color: var(--color-text-secondary, #707579);
-}
-
-.FdbAuth__quickBtns {
-  display: flex;
-  gap: 0.4rem;
-}
-
-.FdbAuth__footer {
-  width: 100%;
-  margin-top: 1rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 0.8125rem;
-}
-
-.FdbAuth__link {
-  background: none;
-  border: none;
-  color: var(--color-primary, #3390ec);
-  cursor: pointer;
-  padding: 0;
-  font-size: 0.8125rem;
-  text-decoration: none;
-}
-
-.FdbAuth__link:hover {
-  text-decoration: underline;
+.FdbAuth__smallBtn--primary {
+  background: #3390ec;
+  border-color: #3390ec;
+  color: #ffffff;
 }

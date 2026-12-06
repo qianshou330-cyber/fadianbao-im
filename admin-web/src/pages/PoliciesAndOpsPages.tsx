@@ -244,7 +244,7 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
         ))}
         {packs.length === 0 && (
           <div className="col-span-2 p-8 text-center text-slate-500 bg-slate-900/50 border border-slate-800 rounded-2xl text-sm">
-            客户端已自带 30 枚物理隔离官方 `.tgs` 动效贴纸；此处可发布额外云端同步公共包。
+            客户端已内置 30 枚高清矢量动态贴纸；此处可发布额外云端同步公共贴纸包。
           </div>
         )}
       </div>

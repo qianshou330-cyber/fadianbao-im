@@ -50,6 +50,7 @@ import useLang from '../../../hooks/useLang';
 import useLastCallback from '../../../hooks/useLastCallback';
 import usePreviousDeprecated from '../../../hooks/usePreviousDeprecated';
 import useResizeObserver from '../../../hooks/useResizeObserver';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 
 import Button from '../../ui/Button';
 import DropdownMenu from '../../ui/DropdownMenu';
@@ -218,7 +219,9 @@ const AttachmentModal = ({
     }
   }, [shouldOpenMessageMediaEditor, attachments.length, messageMediaEditorVideoTime]);
 
-  const shouldSendCompressed = attachmentSettings.shouldCompress;
+  const fdbFlags = useFdbFeatureFlags();
+  const allowOriginalImage = fdbFlags.isAllowed('allow_send_original_image');
+  const shouldSendCompressed = !allowOriginalImage || attachmentSettings.shouldCompress;
   const isSendingCompressed = Boolean(
     (shouldSendCompressed || shouldForceCompression || isInAlbum || hasGifFromPicker) && !shouldForceAsFile,
   );
@@ -795,7 +798,7 @@ const AttachmentModal = ({
                     ))
                   }
                   {
-                    !shouldForceAsFile && !shouldForceCompression && !hasGifFromPicker && !areAllItemsAudio
+                    allowOriginalImage && !shouldForceAsFile && !shouldForceCompression && !hasGifFromPicker && !areAllItemsAudio
                     && (isSendingCompressed ? (
 
                       <MenuItem icon="document" onClick={handleToggleShouldCompress}>

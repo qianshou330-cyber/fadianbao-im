@@ -7,6 +7,7 @@ import type { IAnchorPosition, MessageListType, ThreadId, TranslationTone } from
 import { MAIN_THREAD_ID } from '../../api/types';
 import { ManagementScreens } from '../../types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { COCOON_EMOJI_ID } from '../../config';
 import { requestMeasure, requestNextMutation } from '../../lib/fasterdom/fasterdom';
 import {
@@ -138,6 +139,7 @@ const HeaderActions = ({
   const menuButtonRef = useRef<HTMLButtonElement>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
   const searchLabel = useKeyboardShortcutHint(lang('ConversationSearchPlaceholder'), 'searchInChat');
 
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -351,7 +353,7 @@ const HeaderActions = ({
               testId="chat-search-button"
             />
           )}
-          {canCall && (
+          {canCall && (fdbFlags.isAllowed('allow_voice_call') || fdbFlags.isAllowed('allow_video_call')) && (
             <Button
               round
               color="translucent"

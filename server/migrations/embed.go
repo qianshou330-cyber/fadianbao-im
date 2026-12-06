@@ -13,3 +13,6 @@ var V22SQL string
 
 //go:embed 004_v30_telegram_full.sql
 var V30SQL string
+
+//go:embed 005_v31_scale_and_flags.sql
+var V31SQL string

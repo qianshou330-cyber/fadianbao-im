@@ -109,6 +109,13 @@ func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
 		MaxUses:   100,
 		Enabled:   true,
 	})
+	// Apply DEFAULT_REG_MODE (e.g. open) on initial bootstrap when configured
+	if s.cfg.DefaultRegMode == models.RegModeOpen || s.cfg.DefaultRegMode == models.RegModeInviteOnly || s.cfg.DefaultRegMode == models.RegModeAdminOnly {
+		if cur, err := s.store.GetSettings(ctx); err == nil {
+			cur.RegistrationMode = s.cfg.DefaultRegMode
+			_ = s.store.UpdateSettings(ctx, cur)
+		}
+	}
 	return nil
 }
 
@@ -124,7 +131,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeadersMiddleware)
 	r.Use(corsMiddleware)
-	r.Use(maxBodyBytesMiddleware(16 << 20))
+	r.Use(maxBodyBytesMiddleware(100 << 20))
 
 	var authLimiter *IPRateLimiter
 	if s.cfg.RateLimitEnabled {
@@ -194,8 +201,10 @@ func (s *Server) routes() chi.Router {
 
 		// v2.0.0 & v2.2.0 feature routes
 		s.mountV2Routes(pr)
-		// v3.0.0 official Telegram parity routes (presence, sessions, topics, channels, WebRTC, auto-delete, multi-pins, link preview)
+		// v3.0.0 routes
 		s.mountV3Routes(pr)
+		// v3.1.0 50K scale pagination, drafts, blocks, seen-by & extended governance routes
+		s.mountV31Routes(pr)
 
 		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
@@ -211,6 +220,9 @@ func (s *Server) routes() chi.Router {
 			s.mountAdminV3Routes(ar)
 		})
 	})
+
+	// Serve compiled commercial Web Client SPA at / when WEB_DIST_DIR is available
+	s.mountWebClientStatic(r)
 
 	return r
 }
@@ -325,7 +337,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.0.0",
+		"version":         "3.1.0",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -344,11 +356,14 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"brand":      "发电报",
-		"cluster_id": s.clusterID(),
-		"ws_url":     s.cfg.PublicWSURL,
-		"api_url":    s.cfg.PublicAPIURL,
-		"settings":   settings,
+		"brand":              "发电报",
+		"version":            "3.1.0",
+		"cluster_id":         s.clusterID(),
+		"ws_url":             s.cfg.PublicWSURL,
+		"api_url":            s.cfg.PublicAPIURL,
+		"settings":           settings,
+		"features":           settings.Features,
+		"admin_bypass_flags": settings.AdminBypassFlags,
 	})
 }
 
@@ -401,6 +416,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	settings, err := s.store.GetSettings(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !settings.Features.AllowUserRegister {
+		writeErr(w, http.StatusForbidden, "管理员已关闭自助注册功能")
 		return
 	}
 	switch settings.RegistrationMode {
@@ -557,26 +576,58 @@ func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	limitStr := strings.TrimSpace(r.URL.Query().Get("limit"))
+	limit, _ := strconv.Atoi(limitStr)
+
+	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
+	if cursor != "" || q != "" || limit > 0 {
+		if limit <= 0 || limit > 200 {
+			limit = 50
+		}
+		contacts, nextCursor, total, err := s.store.ListContactsPaginated(r.Context(), claims.UID, q, cursor, limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for i := range contacts {
+			if showPresence {
+				contacts[i].Online = s.hub.IsOnline(contacts[i].UID)
+			} else {
+				contacts[i].Online = false
+				contacts[i].LastSeenAt = nil
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"contacts":    contacts,
+			"next_cursor": nextCursor,
+			"has_more":    nextCursor != "",
+			"total":       total,
+		})
+		return
+	}
+
 	contacts, err := s.store.ListContacts(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	for i := range contacts {
-		contacts[i].Online = s.hub.IsOnline(contacts[i].UID)
-		if u, err := s.store.GetUserByUID(r.Context(), contacts[i].UID); err == nil {
-			contacts[i].Bio = u.Bio
-			contacts[i].LastSeenAt = u.LastSeenAt
-			if u.OnlinePrivacy == "nobody" {
-				contacts[i].Online = false
-				contacts[i].LastSeenAt = nil
-			}
+		if showPresence {
+			contacts[i].Online = s.hub.IsOnline(contacts[i].UID)
+		} else {
+			contacts[i].Online = false
+			contacts[i].LastSeenAt = nil
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"contacts": contacts})
 }
 
 func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_add_contact") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		PeerUID  string `json:"peer_uid"`
@@ -654,6 +705,18 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	if kind != models.GroupKindChannel && kind != models.GroupKindForum {
 		kind = models.GroupKindGroup
 	}
+	if kind == models.GroupKindChannel {
+		if !s.requireFeature(w, r, "allow_create_channel") {
+			return
+		}
+	} else {
+		if !s.requireFeature(w, r, "allow_create_group") {
+			return
+		}
+		if kind == models.GroupKindForum && !s.requireFeature(w, r, "allow_forum_topics") {
+			return
+		}
+	}
 	slug := strings.TrimSpace(req.InviteSlug)
 	if slug == "" {
 		slug = "join-" + randomHex(4)
@@ -669,6 +732,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		Announcement: req.Announcement,
 		InviteSlug:   slug,
 		MemberUIDs:   unique,
+		MemberCount:  len(unique),
 	}
 	if err := s.store.CreateGroup(r.Context(), g); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -690,6 +754,9 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 			log.Printf("warn: wukong upsert group %s failed: %v", g.GroupID, err)
 		}
 	}
+	for _, uid := range unique {
+		s.hub.JoinGroupOnline(uid, g.GroupID)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
 }
 
@@ -708,6 +775,9 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.messenger != nil && len(req.MemberUIDs) > 0 {
 		_ = s.messenger.AddSubscribers(r.Context(), groupID, models.ChannelTypeGroup, req.MemberUIDs)
+	}
+	for _, uid := range req.MemberUIDs {
+		s.hub.JoinGroupOnline(uid, groupID)
 	}
 	g, err := s.store.GetGroup(r.Context(), groupID)
 	if err != nil {
@@ -738,7 +808,54 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypeGroup {
+
+	msgType := models.MsgTypeText
+	if t, ok := req.Payload["type"].(float64); ok {
+		msgType = int(t)
+	}
+	// Feature Flag enforcement per message payload type
+	switch msgType {
+	case models.MsgTypeImage, models.MsgTypeAlbum:
+		if !s.requireFeature(w, r, "allow_send_image") {
+			return
+		}
+		if orig, _ := req.Payload["is_original"].(bool); orig {
+			if !s.requireFeature(w, r, "allow_send_original_image") {
+				return
+			}
+		}
+	case models.MsgTypeFile:
+		if !s.requireFeature(w, r, "allow_send_file") {
+			return
+		}
+		if mime, _ := req.Payload["mime_type"].(string); strings.HasPrefix(strings.ToLower(mime), "image/") {
+			if !s.requireFeature(w, r, "allow_send_original_image") {
+				return
+			}
+		}
+	case models.MsgTypeVoice:
+		if !s.requireFeature(w, r, "allow_send_voice") {
+			return
+		}
+	case models.MsgTypeVideoNote:
+		if !s.requireFeature(w, r, "allow_send_video") {
+			return
+		}
+	case models.MsgTypeSticker:
+		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+			return
+		}
+	}
+	if req.TTLSec > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
+		return
+	}
+
+	if req.ChannelType == models.ChannelTypePerson {
+		if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "对方已拒收您的消息")
+			return
+		}
+	} else if req.ChannelType == models.ChannelTypeGroup {
 		if g, err := s.store.GetGroup(r.Context(), req.ChannelID); err == nil {
 			if g.IsMutedAll && g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
 				writeErr(w, http.StatusForbidden, "当前群组已开启全员禁言")
@@ -748,7 +865,11 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusForbidden, "仅频道管理员可发布频道帖")
 				return
 			}
-			_ = s.hub.UpsertChannel(r.Context(), g.GroupID, models.ChannelTypeGroup, g.MemberUIDs)
+			if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) && s.store.IsGroupMemberMuted(r.Context(), g.GroupID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "您在该群组中已被禁言")
+				return
+			}
+			// Zero 50k member scan: Hub already tracks onlineGroupMembers on WS connect!
 		}
 	}
 	if req.MessageID == "" {
@@ -779,10 +900,6 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		req.Payload["expires_at"] = exp.UTC().Format(time.RFC3339)
 	}
 
-	msgType := models.MsgTypeText
-	if t, ok := req.Payload["type"].(float64); ok {
-		msgType = int(t)
-	}
 	payloadBytes, _ := json.Marshal(req.Payload)
 
 	audit := &models.AuditMessage{
@@ -811,6 +928,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_message_edit") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		MessageID   string `json:"message_id"`
@@ -865,6 +985,9 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_message_recall") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		MessageID   string `json:"message_id"`
@@ -908,15 +1031,30 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_read_receipts") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID   string `json:"channel_id"`
-		ChannelType uint8  `json:"channel_type"`
-		LastMsgID   string `json:"last_msg_id"`
+		ChannelID   string   `json:"channel_id"`
+		ChannelType uint8    `json:"channel_type"`
+		LastMsgID   string   `json:"last_msg_id"`
+		MessageIDs  []string `json:"message_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if req.ChannelType == 0 {
+		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.LastMsgID != "" {
+		_ = s.store.RecordMessageRead(r.Context(), req.LastMsgID, req.ChannelID, req.ChannelType, claims.UID)
+	}
+	for _, mid := range req.MessageIDs {
+		if mid != "" {
+			_ = s.store.RecordMessageRead(r.Context(), mid, req.ChannelID, req.ChannelType, claims.UID)
+		}
 	}
 	cmdPayload, _ := json.Marshal(map[string]any{
 		"type":        models.MsgTypeRead,
@@ -939,11 +1077,33 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 		chTypeInt = models.ChannelTypePerson
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 100
+	if limit <= 0 || limit > 200 {
+		limit = 50
 	}
+	parseTS := func(raw string) *time.Time {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil
+		}
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			var t time.Time
+			if n > 1e12 {
+				t = time.UnixMilli(n)
+			} else {
+				t = time.Unix(n, 0)
+			}
+			return &t
+		}
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return &t
+		}
+		return nil
+	}
+	beforeTS := parseTS(r.URL.Query().Get("before_ts"))
+	afterTS := parseTS(r.URL.Query().Get("after_ts"))
+
 	auditKey := auditChannelKey(claims.UID, channelID, uint8(chTypeInt))
-	msgs, err := s.store.ListChannelMessages(r.Context(), auditKey, uint8(chTypeInt), limit)
+	msgs, err := s.store.ListChannelMessagesKeyset(r.Context(), auditKey, uint8(chTypeInt), beforeTS, afterTS, limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -961,9 +1121,15 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 			msgs[i].PayloadJSON = string(redacted)
 		}
 	}
+	var oldestTS int64
+	if len(msgs) > 0 {
+		oldestTS = msgs[0].CreatedAt.UnixMilli()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages":           msgs,
 		"anti_recall_policy": settings.AntiRecallPolicy,
+		"oldest_ts":          oldestTS,
+		"has_more":           len(msgs) == limit,
 	})
 }
 
@@ -1314,6 +1480,30 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "file"
 	}
+	switch strings.ToLower(kind) {
+	case "image", "photo":
+		if !s.requireFeature(w, r, "allow_send_image") {
+			return
+		}
+	case "voice", "audio":
+		if !s.requireFeature(w, r, "allow_send_voice") {
+			return
+		}
+	case "video", "video_note":
+		if !s.requireFeature(w, r, "allow_send_video") {
+			return
+		}
+	case "sticker", "gif":
+		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+			return
+		}
+	case "avatar", "wallpaper":
+		// Profile/group avatar & wallpaper uploads are always permitted
+	default:
+		if !s.requireFeature(w, r, "allow_send_file") {
+			return
+		}
+	}
 	durationMS, _ := strconv.Atoi(r.FormValue("duration_ms"))
 
 	if err := os.MkdirAll(s.cfg.MediaDir, 0o755); err != nil {
@@ -1510,16 +1700,67 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var req models.SystemSettings
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	cur, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Merge partial JSON onto current settings so updating policies doesn't zero out features
+	var patch struct {
+		RegistrationMode *string         `json:"registration_mode"`
+		AntiRecallPolicy *string         `json:"anti_recall_policy"`
+		BroadcastPolicy  *string         `json:"broadcast_policy"`
+		AdminBypassFlags *bool           `json:"admin_bypass_flags"`
+		Features         json.RawMessage `json:"features"`
+	}
+	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.UpdateSettings(r.Context(), req); err != nil {
+	if patch.RegistrationMode != nil && *patch.RegistrationMode != "" {
+		cur.RegistrationMode = *patch.RegistrationMode
+	}
+	if patch.AntiRecallPolicy != nil && *patch.AntiRecallPolicy != "" {
+		cur.AntiRecallPolicy = *patch.AntiRecallPolicy
+	}
+	if patch.BroadcastPolicy != nil && *patch.BroadcastPolicy != "" {
+		cur.BroadcastPolicy = *patch.BroadcastPolicy
+	}
+	if patch.AdminBypassFlags != nil {
+		cur.AdminBypassFlags = *patch.AdminBypassFlags
+	}
+	if len(patch.Features) > 0 && string(patch.Features) != "null" {
+		mergedFeat := cur.Features
+		if err := json.Unmarshal(patch.Features, &mergedFeat); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid features payload")
+			return
+		}
+		cur.Features = mergedFeat
+	}
+	if err := s.store.UpdateSettings(r.Context(), cur); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	updated, _ := s.store.GetSettings(r.Context())
+	s.recordAdminAction(r, "update_settings", "system", "settings", updated)
+
+	// Push live config.updated to ALL connected clients for <1s real-time UI sync!
+	payload, _ := json.Marshal(map[string]any{
+		"settings":           updated,
+		"features":           updated.Features,
+		"admin_bypass_flags": updated.AdminBypassFlags,
+	})
+	s.hub.BroadcastAll(wshub.Event{
+		Type:      "config.updated",
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+
 	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
 }
 

@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,11 +54,17 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V30SQL); err != nil {
 		return fmt.Errorf("init v3.0 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V31SQL); err != nil {
+		return fmt.Errorf("init v3.1 schema: %w", err)
+	}
 	defaults := DefaultSettings()
+	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
 		"registration_mode":  defaults.RegistrationMode,
 		"anti_recall_policy": defaults.AntiRecallPolicy,
 		"broadcast_policy":   defaults.BroadcastPolicy,
+		"admin_bypass_flags": strconv.FormatBool(defaults.AdminBypassFlags),
+		"features_json":      string(featBytes),
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -74,11 +82,14 @@ func isUniqueViolation(err error) bool {
 }
 
 func (s *PostgresStore) CreateUser(ctx context.Context, u *models.User) error {
+	if u.OnlinePrivacy == "" {
+		u.OnlinePrivacy = "everyone"
+	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO users (uid, username, phone, nickname, avatar_url, password_hash, role, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO users (uid, username, phone, nickname, avatar_url, bio, online_privacy, password_hash, role, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, created_at
-	`, u.UID, u.Username, u.Phone, u.Nickname, u.AvatarURL, u.PasswordHash, u.Role, u.Status).
+	`, u.UID, u.Username, u.Phone, u.Nickname, u.AvatarURL, u.Bio, u.OnlinePrivacy, u.PasswordHash, u.Role, u.Status).
 		Scan(&u.ID, &u.CreatedAt)
 	if isUniqueViolation(err) {
 		return ErrConflict
@@ -89,11 +100,11 @@ func (s *PostgresStore) CreateUser(ctx context.Context, u *models.User) error {
 func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login string) (*models.User, error) {
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, uid, username, phone, nickname, avatar_url, password_hash, role, status, created_at
+		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, password_hash, role, status, created_at
 		FROM users
-		WHERE username = $1 OR (phone <> '' AND phone = $1)
+		WHERE LOWER(username) = LOWER($1) OR (phone <> '' AND phone = $1)
 		LIMIT 1
-	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -103,9 +114,9 @@ func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login stri
 func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.User, error) {
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, uid, username, phone, nickname, avatar_url, password_hash, role, status, created_at
+		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, password_hash, role, status, created_at
 		FROM users WHERE uid = $1 LIMIT 1
-	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -120,13 +131,13 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	var err error
 	if strings.TrimSpace(query) == "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, uid, username, phone, nickname, avatar_url, role, status, created_at
+			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, role, status, created_at
 			FROM users ORDER BY id DESC LIMIT $1
 		`, limit)
 	} else {
 		pattern := "%" + strings.TrimSpace(query) + "%"
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, uid, username, phone, nickname, avatar_url, role, status, created_at
+			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, role, status, created_at
 			FROM users
 			WHERE username ILIKE $1 OR nickname ILIKE $1 OR phone ILIKE $1
 			ORDER BY id DESC LIMIT $2
@@ -139,7 +150,7 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	out := make([]models.User, 0)
 	for rows.Next() {
 		var u models.User
-		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.Role, &u.Status, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -216,19 +227,29 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			out.AntiRecallPolicy = v
 		case "broadcast_policy":
 			out.BroadcastPolicy = v
+		case "admin_bypass_flags":
+			out.AdminBypassFlags = v == "true" || v == "1"
+		case "features_json":
+			f := models.DefaultFeatureFlags()
+			if err := json.Unmarshal([]byte(v), &f); err == nil {
+				out.Features = f
+			}
 		}
 	}
 	return out, rows.Err()
 }
 
 func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSettings) error {
+	featBytes, _ := json.Marshal(set.Features)
 	pairs := map[string]string{
 		"registration_mode":  set.RegistrationMode,
 		"anti_recall_policy": set.AntiRecallPolicy,
 		"broadcast_policy":   set.BroadcastPolicy,
+		"admin_bypass_flags": strconv.FormatBool(set.AdminBypassFlags),
+		"features_json":      string(featBytes),
 	}
 	for k, v := range pairs {
-		if v == "" {
+		if v == "" && k != "features_json" {
 			continue
 		}
 		_, err := s.pool.Exec(ctx, `
@@ -260,11 +281,12 @@ func (s *PostgresStore) AddFriend(ctx context.Context, userUID, peerUID, remark 
 
 func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]models.Contact, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.role, f.remark
+		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, u.role, f.remark, u.last_seen_at
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
 		ORDER BY f.created_at DESC
+		LIMIT 500
 	`, userUID)
 	if err != nil {
 		return nil, err
@@ -273,7 +295,7 @@ func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]mod
 	out := make([]models.Contact, 0)
 	for rows.Next() {
 		var c models.Contact
-		if err := rows.Scan(&c.UID, &c.Username, &c.Nickname, &c.AvatarURL, &c.Role, &c.Remark); err != nil {
+		if err := rows.Scan(&c.UID, &c.Username, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.LastSeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -287,11 +309,15 @@ func (s *PostgresStore) CreateGroup(ctx context.Context, g *models.Group) error 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	kind := g.Kind
+	if kind == "" {
+		kind = models.GroupKindGroup
+	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO groups (group_id, name, avatar_url, owner_uid, announcement)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO groups (group_id, name, kind, description, avatar_url, owner_uid, announcement, invite_slug, slow_mode_sec, is_muted_all, protect_content, member_count)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING created_at
-	`, g.GroupID, g.Name, g.AvatarURL, g.OwnerUID, g.Announcement).Scan(&g.CreatedAt); err != nil {
+	`, g.GroupID, g.Name, kind, g.Description, g.AvatarURL, g.OwnerUID, g.Announcement, g.InviteSlug, g.SlowModeSec, g.IsMutedAll, g.ProtectContent, len(g.MemberUIDs)).Scan(&g.CreatedAt); err != nil {
 		return err
 	}
 	for _, uid := range g.MemberUIDs {
@@ -306,24 +332,42 @@ func (s *PostgresStore) CreateGroup(ctx context.Context, g *models.Group) error 
 			return err
 		}
 	}
+	g.MemberCount = len(g.MemberUIDs)
 	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) AddGroupMembers(ctx context.Context, groupID string, memberUIDs []string) error {
+	if len(memberUIDs) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	added := 0
 	for _, uid := range memberUIDs {
-		if _, err := s.pool.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO group_members (group_id, user_uid, role) VALUES ($1, $2, 'member')
 			ON CONFLICT DO NOTHING
-		`, groupID, uid); err != nil {
+		`, groupID, uid)
+		if err != nil {
 			return err
 		}
+		added += int(tag.RowsAffected())
 	}
-	return nil
+	if added > 0 {
+		_, _ = tx.Exec(ctx, `UPDATE groups SET member_count = (SELECT COUNT(*) FROM group_members WHERE group_id = $1) WHERE group_id = $1`, groupID)
+	}
+	return tx.Commit(ctx)
 }
 
+// ListGroupsForUser returns group summaries with member_count ONLY (zero 50k full-member query!).
 func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) ([]models.Group, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT g.group_id, g.name, g.avatar_url, g.owner_uid, g.announcement, g.created_at
+		SELECT g.group_id, g.name, g.kind, g.description, g.avatar_url, g.owner_uid,
+		       g.announcement, g.invite_slug, g.slow_mode_sec, g.is_muted_all, g.protect_content,
+		       g.member_count, g.created_at
 		FROM groups g
 		JOIN group_members gm ON gm.group_id = g.group_id
 		WHERE gm.user_uid = $1
@@ -336,76 +380,71 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 	groups := make([]models.Group, 0)
 	for rows.Next() {
 		var g models.Group
-		if err := rows.Scan(&g.GroupID, &g.Name, &g.AvatarURL, &g.OwnerUID, &g.Announcement, &g.CreatedAt); err != nil {
+		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID,
+			&g.Announcement, &g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
 		groups = append(groups, g)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i := range groups {
-		mRows, err := s.pool.Query(ctx, `SELECT user_uid FROM group_members WHERE group_id = $1`, groups[i].GroupID)
-		if err != nil {
-			return nil, err
-		}
-		for mRows.Next() {
-			var uid string
-			if err := mRows.Scan(&uid); err == nil {
-				groups[i].MemberUIDs = append(groups[i].MemberUIDs, uid)
-			}
-		}
-		mRows.Close()
-	}
-	return groups, nil
+	return groups, rows.Err()
 }
 
 func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.Group, error) {
 	var g models.Group
 	err := s.pool.QueryRow(ctx, `
-		SELECT group_id, name, avatar_url, owner_uid, announcement, created_at
+		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement,
+		       invite_slug, slow_mode_sec, is_muted_all, protect_content, member_count, created_at
 		FROM groups WHERE group_id = $1
-	`, groupID).Scan(&g.GroupID, &g.Name, &g.AvatarURL, &g.OwnerUID, &g.Announcement, &g.CreatedAt)
+	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement,
+		&g.InviteSlug, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent, &g.MemberCount, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT user_uid FROM group_members WHERE group_id = $1`, groupID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var uid string
-		if err := rows.Scan(&uid); err == nil {
-			g.MemberUIDs = append(g.MemberUIDs, uid)
+	if g.MemberCount <= 200 {
+		rows, err := s.pool.Query(ctx, `SELECT user_uid FROM group_members WHERE group_id = $1 LIMIT 200`, groupID)
+		if err == nil {
+			for rows.Next() {
+				var uid string
+				if rows.Scan(&uid) == nil {
+					g.MemberUIDs = append(g.MemberUIDs, uid)
+				}
+			}
+			rows.Close()
 		}
 	}
-	return &g, rows.Err()
+	return &g, nil
 }
 
 func (s *PostgresStore) SaveAuditMessage(ctx context.Context, m *models.AuditMessage) error {
 	if m.EditHistoryJSON == "" {
 		m.EditHistoryJSON = "[]"
 	}
-	return s.pool.QueryRow(ctx, `
-		INSERT INTO message_audit_logs (message_id, channel_id, channel_type, from_uid, msg_type, payload_json, edit_history_json)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO message_audit_logs (message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json, edit_history_json, expires_at, link_preview_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (message_id) DO NOTHING
 		RETURNING created_at
-	`, m.MessageID, m.ChannelID, m.ChannelType, m.FromUID, m.MsgType, m.PayloadJSON, m.EditHistoryJSON).Scan(&m.CreatedAt)
+	`, m.MessageID, m.ChannelID, m.ChannelType, m.TopicID, m.FromUID, m.MsgType, m.PayloadJSON, m.EditHistoryJSON, m.ExpiresAt, m.LinkPreviewJSON).Scan(&m.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func (s *PostgresStore) GetAuditMessage(ctx context.Context, messageID string) (*models.AuditMessage, error) {
 	var m models.AuditMessage
 	err := s.pool.QueryRow(ctx, `
-		SELECT message_id, channel_id, channel_type, from_uid, msg_type, payload_json,
-		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, created_at
+		SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
+		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
+		       views_count, comment_count, link_preview_json, created_at
 		FROM message_audit_logs WHERE message_id = $1
-	`, messageID).Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON,
-		&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.CreatedAt)
+	`, messageID).Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+		&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
+		&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

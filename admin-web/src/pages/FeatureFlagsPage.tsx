@@ -1,0 +1,353 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ToggleRight,
+  Search,
+  ShieldCheck,
+  Image as ImageIcon,
+  PhoneCall,
+  Users,
+  Lock,
+  CheckCircle2,
+  RotateCcw,
+  ShieldAlert,
+  Sparkles,
+  Radio,
+} from 'lucide-react';
+import {
+  AdminApiClient,
+  DEFAULT_FEATURE_FLAGS,
+  FeatureFlags,
+  SystemSettings,
+} from '../api';
+
+type FlagKey = keyof FeatureFlags;
+
+interface FlagMeta {
+  key: FlagKey;
+  label: string;
+  desc: string;
+  category: 'media' | 'calls' | 'social' | 'security';
+  dangerWhenOn?: boolean;
+}
+
+const FLAG_CATALOG: FlagMeta[] = [
+  // Media & Input (7)
+  { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，后端拒绝图片消息', category: 'media' },
+  { key: 'allow_send_original_image', label: '原图无损发送', desc: '关闭后禁止以原图文件形式发送图片，仅保留标准压缩图', category: 'media' },
+  { key: 'allow_send_file', label: '发送文档与文件', desc: '关闭后隐藏文件发送按钮，后端拦截文档类上传与投递', category: 'media' },
+  { key: 'allow_send_voice', label: '语音消息录制', desc: '关闭后隐藏输入框麦克风录制按钮，拦截语音消息', category: 'media' },
+  { key: 'allow_send_video', label: '视频与圆形短视频', desc: '关闭后禁止发送视频与圆形视频消息', category: 'media' },
+  { key: 'allow_stickers_and_gif', label: '动态贴纸与表情包', desc: '关闭后隐藏贴纸/表情面板入口并拦截贴纸发送', category: 'media' },
+  { key: 'allow_link_preview', label: '网页链接富卡片预览', desc: '关闭后不再抓取并展示外部网页标题/封面预览', category: 'media' },
+
+  // Calls & Presence (7)
+  { key: 'allow_voice_call', label: '1v1 加密语音通话', desc: '关闭后隐藏聊天顶栏语音通话按钮，拦截语音呼叫信令', category: 'calls' },
+  { key: 'allow_video_call', label: '1v1 高清视频通话', desc: '关闭后隐藏视频通话入口，拦截视频呼叫信令', category: 'calls' },
+  { key: 'allow_screen_share', label: '通话屏幕共享', desc: '关闭后隐藏通话中的共享桌面/屏幕按钮', category: 'calls' },
+  { key: 'allow_typing_indicator', label: '对方正在输入提示', desc: '关闭后不再上报或推送「正在输入/录音」实时状态', category: 'calls' },
+  { key: 'allow_online_presence', label: '在线状态与最后上线时间', desc: '关闭后全站隐藏绿点在线状态与最近活跃时间', category: 'calls' },
+  { key: 'allow_read_receipts', label: '消息已读回执与已读名单', desc: '关闭后不再上报双勾已读状态与群消息已读人员列表', category: 'calls' },
+  { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
+
+  // Social & Groups (5)
+  { key: 'allow_add_contact', label: '主动搜索并添加好友', desc: '关闭后普通用户无法自行添加好友（仅管理员可维护关系）', category: 'social' },
+  { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，后端返回 403 禁止建群', category: 'social' },
+  { key: 'allow_create_channel', label: '创建广播频道', desc: '关闭后隐藏新建频道入口，普通用户无法建频道', category: 'social' },
+  { key: 'allow_create_poll', label: '群内发起投票', desc: '关闭后隐藏附件菜单中的发起投票入口并拦截投票创建', category: 'social' },
+  { key: 'allow_forum_topics', label: '论坛模式与多话题分区', desc: '关闭后禁止新建论坛群或新增讨论话题', category: 'social' },
+
+  // Security & Permissions (7)
+  { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
+  { key: 'allow_message_recall', label: '撤回已发送消息', desc: '关闭后隐藏撤回入口，所有消息均不可撤回', category: 'security' },
+  { key: 'allow_forward_messages', label: '转发消息到其他会话', desc: '关闭后隐藏单选/多选转发按钮，后端禁止转发', category: 'security' },
+  { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
+  { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后商业登录页立即隐藏注册标签，后端拒绝自助注册', category: 'security' },
+  { key: 'global_protect_content', label: '全局内容防转发与防保存', desc: '开启后强制全站禁止转发消息、复制受保护媒体与右键另存', category: 'security', dangerWhenOn: true },
+  { key: 'allow_multi_account', label: '单客户端多账号切换', desc: '关闭后隐藏侧边栏「添加账号」入口，每端仅限单账号登录', category: 'security' },
+];
+
+const CATEGORIES: {
+  id: 'media' | 'calls' | 'social' | 'security';
+  title: string;
+  subtitle: string;
+  icon: React.ReactNode;
+}[] = [
+  { id: 'media', title: '媒体与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸与链接预览', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
+  { id: 'calls', title: '音视频通话与实时状态', subtitle: '语音/视频通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
+  { id: 'social', title: '社交关系与群组能力', subtitle: '添加好友、建群、建频道、投票与论坛话题', icon: <Users className="w-4 h-4 text-emerald-400" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、注册入口与全局防泄密保护', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+];
+
+export default function FeatureFlagsPage({ client }: { client: AdminApiClient }) {
+  const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [flags, setFlags] = useState<FeatureFlags>({ ...DEFAULT_FEATURE_FLAGS });
+  const [adminBypass, setAdminBypass] = useState(true);
+  const [query, setQuery] = useState('');
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [toast, setToast] = useState('');
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(''), 2800);
+  };
+
+  const load = async () => {
+    const res = await client.getSettings();
+    setSettings(res.settings);
+    setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
+    setAdminBypass(res.settings.admin_bypass_flags !== false);
+  };
+
+  useEffect(() => {
+    void load();
+  }, [client]);
+
+  const persist = async (nextFlags: FeatureFlags, nextBypass: boolean, keyTag: string, label: string) => {
+    setSavingKey(keyTag);
+    setFlags(nextFlags);
+    setAdminBypass(nextBypass);
+    try {
+      const res = await client.updateSettings({
+        ...(settings || {
+          registration_mode: 'open',
+          anti_recall_policy: 'all_users',
+          broadcast_policy: 'all_users',
+        }),
+        admin_bypass_flags: nextBypass,
+        features: nextFlags,
+      });
+      setSettings(res.settings);
+      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
+      setAdminBypass(res.settings.admin_bypass_flags !== false);
+      showToast(`${label} — 已实时推送至全部在线客户端`);
+    } catch (err) {
+      showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`);
+      await load();
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const toggleFlag = (item: FlagMeta) => {
+    const nextVal = !flags[item.key];
+    const next = { ...flags, [item.key]: nextVal };
+    void persist(next, adminBypass, item.key, `${item.label}已${nextVal ? '开启' : '关闭'}`);
+  };
+
+  const applyPresetAllOn = () => {
+    const allOn: FeatureFlags = { ...DEFAULT_FEATURE_FLAGS, global_protect_content: false };
+    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准模式');
+  };
+
+  const applyPresetStrict = () => {
+    const strict: FeatureFlags = {
+      ...DEFAULT_FEATURE_FLAGS,
+      allow_send_original_image: false,
+      allow_send_file: false,
+      allow_voice_call: false,
+      allow_video_call: false,
+      allow_screen_share: false,
+      allow_create_group: false,
+      allow_create_channel: false,
+      allow_forward_messages: false,
+      allow_user_register: false,
+      global_protect_content: true,
+    };
+    void persist(strict, adminBypass, 'preset_strict', '已切换高安全防泄密模式');
+  };
+
+  const enabledCount = useMemo(
+    () => FLAG_CATALOG.filter((f) => (f.dangerWhenOn ? !flags[f.key] : flags[f.key])).length,
+    [flags],
+  );
+
+  const filteredByCategory = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return CATEGORIES.map((cat) => ({
+      ...cat,
+      items: FLAG_CATALOG.filter(
+        (item) =>
+          item.category === cat.id &&
+          (!q ||
+            item.label.toLowerCase().includes(q) ||
+            item.desc.toLowerCase().includes(q) ||
+            item.key.toLowerCase().includes(q)),
+      ),
+    })).filter((g) => g.items.length > 0);
+  }, [query]);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <ToggleRight className="w-5 h-5 text-sky-400" />
+            <h2 className="text-xl font-bold text-white">前端功能总控开关（26 项实时下发）</h2>
+          </div>
+          <p className="text-sm text-slate-400 mt-1">
+            任意切换开关后，通过 WebSocket <code className="text-sky-400">config.updated</code> 在 1 秒内热生效到全部网页与桌面端，同时后端 API 强制 403 校验。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={applyPresetAllOn}
+            disabled={savingKey !== null}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            恢复标准全开
+          </button>
+          <button
+            onClick={applyPresetStrict}
+            disabled={savingKey !== null}
+            className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            一键高安全防泄密模式
+          </button>
+        </div>
+      </div>
+
+      {toast && (
+        <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-200 text-sm">
+          <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+          <span>{toast}</span>
+        </div>
+      )}
+
+      {/* Master Admin Bypass + Live Search Bar */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-5 h-5 text-sky-400" />
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <span>管理员豁免功能限制</span>
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300">
+                  {adminBypass ? '已豁免' : '全员同受限制'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用；关闭后管理员前端也同步受限。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={adminBypass}
+            disabled={savingKey === 'admin_bypass'}
+            onClick={() => void persist(flags, !adminBypass, 'admin_bypass', `管理员豁免限制已${!adminBypass ? '开启' : '关闭'}`)}
+            className={`relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
+              adminBypass ? 'bg-sky-500' : 'bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-1 ${
+                adminBypass ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
+              热下发通道在线
+            </span>
+            <span className="text-slate-300 font-medium">
+              标准功能已开 {enabledCount} / {FLAG_CATALOG.length}
+            </span>
+          </div>
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索功能名称或英文键名..."
+              className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Categorized 26 Toggle Cards */}
+      <div className="space-y-6">
+        {filteredByCategory.map((group) => (
+          <section key={group.id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+              <div className="flex items-center gap-2.5">
+                {group.icon}
+                <div>
+                  <h3 className="text-sm font-semibold text-white">{group.title}</h3>
+                  <p className="text-xs text-slate-500">{group.subtitle}</p>
+                </div>
+              </div>
+              <span className="text-xs text-slate-400">{group.items.length} 项</span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+              {group.items.map((item) => {
+                const checked = Boolean(flags[item.key]);
+                const busy = savingKey === item.key;
+                const activeColor = item.dangerWhenOn ? 'bg-amber-500' : 'bg-sky-500';
+                return (
+                  <div
+                    key={item.key}
+                    data-flag-key={item.key}
+                    className={`p-4 rounded-xl border transition ${
+                      checked
+                        ? item.dangerWhenOn
+                          ? 'bg-amber-500/10 border-amber-500/30'
+                          : 'bg-slate-950/90 border-slate-800'
+                        : 'bg-slate-950/50 border-slate-800/60 opacity-85'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white flex items-center gap-1.5">
+                          <span className="truncate">{item.label}</span>
+                        </div>
+                        <code className="text-[11px] text-slate-500 block mt-0.5">{item.key}</code>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label={item.label}
+                        aria-checked={checked}
+                        disabled={busy}
+                        onClick={() => toggleFlag(item)}
+                        className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                          checked ? activeColor : 'bg-slate-700'
+                        } ${busy ? 'opacity-50' : ''}`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-1 ${
+                            checked ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-2 leading-relaxed">{item.desc}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+
+        {filteredByCategory.length === 0 && (
+          <div className="text-center py-12 text-sm text-slate-500 bg-slate-900/60 border border-slate-800 rounded-2xl">
+            <Sparkles className="w-6 h-6 mx-auto mb-2 text-slate-600" />
+            未找到匹配「{query}」的功能开关
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

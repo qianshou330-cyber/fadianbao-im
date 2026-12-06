@@ -47,6 +47,7 @@ import type { MediaEditorResult } from '../ui/mediaEditor/MediaEditor';
 import type { RichEditorTooltipsConfig } from './tooltips/types';
 import { ApiMediaFormat, ApiMessageEntityTypes, MAIN_THREAD_ID } from '../../api/types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   BASE_EMOJI_KEYWORD_LANG,
   HEART_REACTION,
@@ -642,23 +643,46 @@ const Composer = ({
   const isEphemeralReply = draft?.replyInfo?.type === 'ephemeral';
   const canSchedule = !paidMessagesStars && !isPaidMessagesStarsUnknown && !isMonoforum && !isEphemeralReply;
 
+  const fdbFlags = useFdbFeatureFlags();
   const {
     canSendStickers, canSendGifs, canAttachMedia, canAttachPolls, canAttachEmbedLinks, canAttachToDoLists,
     canSendVoices, canSendRoundVideos, canSendPlainText, canSendAudios, canSendVideos, canSendPhotos, canSendDocuments,
   } = useMemo(
-    () => getAllowedAttachmentOptions(
-      chat,
-      chatFullInfo,
-      isChatWithBot,
-      isChatWithSelf,
-      isInStoryViewer,
-      Boolean(paidMessagesStars) || isPaidMessagesStarsUnknown,
-      isInScheduledList,
-      isEphemeralReply,
-    ),
+    () => {
+      const base = getAllowedAttachmentOptions(
+        chat,
+        chatFullInfo,
+        isChatWithBot,
+        isChatWithSelf,
+        isInStoryViewer,
+        Boolean(paidMessagesStars) || isPaidMessagesStarsUnknown,
+        isInScheduledList,
+        isEphemeralReply,
+      );
+      const allowStickers = fdbFlags.isAllowed('allow_stickers_and_gif');
+      const allowPhotos = fdbFlags.isAllowed('allow_send_image');
+      const allowVideos = fdbFlags.isAllowed('allow_send_video');
+      const allowFiles = fdbFlags.isAllowed('allow_send_file');
+      const allowVoices = fdbFlags.isAllowed('allow_send_voice');
+      const allowPolls = fdbFlags.isAllowed('allow_create_poll');
+      const allowLinks = fdbFlags.isAllowed('allow_link_preview');
+      return {
+        ...base,
+        canSendStickers: base.canSendStickers && allowStickers,
+        canSendGifs: base.canSendGifs && allowStickers,
+        canSendPhotos: base.canSendPhotos && allowPhotos,
+        canSendVideos: base.canSendVideos && allowVideos,
+        canSendDocuments: base.canSendDocuments && allowFiles,
+        canSendVoices: base.canSendVoices && allowVoices,
+        canSendRoundVideos: base.canSendRoundVideos && allowVideos,
+        canAttachPolls: base.canAttachPolls && allowPolls,
+        canAttachEmbedLinks: base.canAttachEmbedLinks && allowLinks,
+        canAttachMedia: base.canAttachMedia && (allowPhotos || allowVideos || allowFiles || allowVoices || allowPolls),
+      };
+    },
     [
       chat, chatFullInfo, isChatWithBot, isChatWithSelf, isInStoryViewer, paidMessagesStars, isPaidMessagesStarsUnknown,
-      isInScheduledList, isEphemeralReply,
+      isInScheduledList, isEphemeralReply, fdbFlags.flags, fdbFlags.adminBypassFlags,
     ],
   );
 

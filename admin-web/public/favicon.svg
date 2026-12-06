@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="obsBg" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#2E3035"/>
+      <stop offset="55%" stop-color="#15171A"/>
+      <stop offset="100%" stop-color="#090A0C"/>
+    </linearGradient>
+    <linearGradient id="wingShade" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E5E9F0"/>
+      <stop offset="100%" stop-color="#C8D0DC"/>
+    </linearGradient>
+    <linearGradient id="foldShade" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B8C2D1"/>
+      <stop offset="100%" stop-color="#9BA7B8"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#obsBg)"/>
+  <path d="M102 31.5L26.5 58.2c-2.8 1-2.7 3.8.1 4.8l17.9 5.9 57.5-37.4z" fill="#FFFFFF"/>
+  <path d="M102 31.5L44.5 68.9l5.8 19.6c.7 2.2 2.4 2.5 3.9 1.1l10.2-9.6 37.6-48.5z" fill="url(#wingShade)"/>
+  <path d="M54.2 74.2l-3.9 14.3c-.4 1.6 1.2 2.6 2.6 1.5l11.5-10-10.2-5.8z" fill="url(#foldShade)"/>
+  <path d="M102 31.5L54.2 74.2l25.1 17.5c2.2 1.5 4.4.6 5.1-2.1L102 31.5z" fill="#FFFFFF"/>
+</svg>

@@ -82,10 +82,138 @@ type InviteCode struct {
 	CreatedAt time.Time  `json:"created_at"`
 }
 
+type FeatureFlags struct {
+	// Media & Input (7)
+	AllowSendImage         bool `json:"allow_send_image"`
+	AllowSendOriginalImage bool `json:"allow_send_original_image"`
+	AllowSendFile          bool `json:"allow_send_file"`
+	AllowSendVoice         bool `json:"allow_send_voice"`
+	AllowSendVideo         bool `json:"allow_send_video"`
+	AllowStickersAndGIF    bool `json:"allow_stickers_and_gif"`
+	AllowLinkPreview       bool `json:"allow_link_preview"`
+
+	// Calls & Presence (7)
+	AllowVoiceCall       bool `json:"allow_voice_call"`
+	AllowVideoCall       bool `json:"allow_video_call"`
+	AllowScreenShare     bool `json:"allow_screen_share"`
+	AllowTypingIndicator bool `json:"allow_typing_indicator"`
+	AllowOnlinePresence  bool `json:"allow_online_presence"`
+	AllowReadReceipts    bool `json:"allow_read_receipts"`
+	AllowReactions       bool `json:"allow_reactions"`
+
+	// Social & Groups (5)
+	AllowAddContact    bool `json:"allow_add_contact"`
+	AllowCreateGroup   bool `json:"allow_create_group"`
+	AllowCreateChannel bool `json:"allow_create_channel"`
+	AllowCreatePoll    bool `json:"allow_create_poll"`
+	AllowForumTopics   bool `json:"allow_forum_topics"`
+
+	// Security & Permissions (7)
+	AllowMessageEdit     bool `json:"allow_message_edit"`
+	AllowMessageRecall   bool `json:"allow_message_recall"`
+	AllowForwardMessages bool `json:"allow_forward_messages"`
+	AllowAutoDelete      bool `json:"allow_auto_delete"`
+	AllowUserRegister    bool `json:"allow_user_register"`
+	GlobalProtectContent bool `json:"global_protect_content"`
+	AllowMultiAccount    bool `json:"allow_multi_account"`
+}
+
+func DefaultFeatureFlags() FeatureFlags {
+	return FeatureFlags{
+		AllowSendImage:         true,
+		AllowSendOriginalImage: true,
+		AllowSendFile:          true,
+		AllowSendVoice:         true,
+		AllowSendVideo:         true,
+		AllowStickersAndGIF:    true,
+		AllowLinkPreview:       true,
+		AllowVoiceCall:         true,
+		AllowVideoCall:         true,
+		AllowScreenShare:       true,
+		AllowTypingIndicator:   true,
+		AllowOnlinePresence:    true,
+		AllowReadReceipts:      true,
+		AllowReactions:         true,
+		AllowAddContact:        true,
+		AllowCreateGroup:       true,
+		AllowCreateChannel:     true,
+		AllowCreatePoll:        true,
+		AllowForumTopics:       true,
+		AllowMessageEdit:       true,
+		AllowMessageRecall:     true,
+		AllowForwardMessages:   true,
+		AllowAutoDelete:        true,
+		AllowUserRegister:      true,
+		GlobalProtectContent:   false,
+		AllowMultiAccount:      true,
+	}
+}
+
+func (f FeatureFlags) IsEnabled(key string) bool {
+	switch key {
+	case "allow_send_image":
+		return f.AllowSendImage
+	case "allow_send_original_image":
+		return f.AllowSendOriginalImage
+	case "allow_send_file":
+		return f.AllowSendFile
+	case "allow_send_voice":
+		return f.AllowSendVoice
+	case "allow_send_video":
+		return f.AllowSendVideo
+	case "allow_stickers_and_gif":
+		return f.AllowStickersAndGIF
+	case "allow_link_preview":
+		return f.AllowLinkPreview
+	case "allow_voice_call":
+		return f.AllowVoiceCall
+	case "allow_video_call":
+		return f.AllowVideoCall
+	case "allow_screen_share":
+		return f.AllowScreenShare
+	case "allow_typing_indicator":
+		return f.AllowTypingIndicator
+	case "allow_online_presence":
+		return f.AllowOnlinePresence
+	case "allow_read_receipts":
+		return f.AllowReadReceipts
+	case "allow_reactions":
+		return f.AllowReactions
+	case "allow_add_contact":
+		return f.AllowAddContact
+	case "allow_create_group":
+		return f.AllowCreateGroup
+	case "allow_create_channel":
+		return f.AllowCreateChannel
+	case "allow_create_poll":
+		return f.AllowCreatePoll
+	case "allow_forum_topics":
+		return f.AllowForumTopics
+	case "allow_message_edit":
+		return f.AllowMessageEdit
+	case "allow_message_recall":
+		return f.AllowMessageRecall
+	case "allow_forward_messages":
+		return f.AllowForwardMessages
+	case "allow_auto_delete":
+		return f.AllowAutoDelete
+	case "allow_user_register":
+		return f.AllowUserRegister
+	case "global_protect_content":
+		return f.GlobalProtectContent
+	case "allow_multi_account":
+		return f.AllowMultiAccount
+	default:
+		return true
+	}
+}
+
 type SystemSettings struct {
-	RegistrationMode string `json:"registration_mode"`
-	AntiRecallPolicy string `json:"anti_recall_policy"`
-	BroadcastPolicy  string `json:"broadcast_policy"`
+	RegistrationMode string       `json:"registration_mode"`
+	AntiRecallPolicy string       `json:"anti_recall_policy"`
+	BroadcastPolicy  string       `json:"broadcast_policy"`
+	AdminBypassFlags bool         `json:"admin_bypass_flags"`
+	Features         FeatureFlags `json:"features"`
 }
 
 type Contact struct {
@@ -101,19 +229,69 @@ type Contact struct {
 }
 
 type Group struct {
-	GroupID      string            `json:"group_id"`
-	Name         string            `json:"name"`
-	Kind         string            `json:"kind"` // group | channel | forum
-	Description  string            `json:"description"`
-	AvatarURL    string            `json:"avatar_url"`
-	OwnerUID     string            `json:"owner_uid"`
-	Announcement string            `json:"announcement"`
-	InviteSlug   string            `json:"invite_slug"`
-	SlowModeSec  int               `json:"slow_mode_sec"`
-	IsMutedAll   bool              `json:"is_muted_all"`
-	MemberUIDs   []string          `json:"member_uids"`
-	MemberTitles map[string]string `json:"member_titles,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
+	GroupID        string            `json:"group_id"`
+	Name           string            `json:"name"`
+	Kind           string            `json:"kind"` // group | channel | forum
+	Description    string            `json:"description"`
+	AvatarURL      string            `json:"avatar_url"`
+	OwnerUID       string            `json:"owner_uid"`
+	Announcement   string            `json:"announcement"`
+	InviteSlug     string            `json:"invite_slug"`
+	SlowModeSec    int               `json:"slow_mode_sec"`
+	IsMutedAll     bool              `json:"is_muted_all"`
+	ProtectContent bool              `json:"protect_content"`
+	MemberCount    int               `json:"member_count"`
+	MemberUIDs     []string          `json:"member_uids,omitempty"`
+	MemberTitles   map[string]string `json:"member_titles,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+}
+
+type GroupMemberInfo struct {
+	UID         string     `json:"uid"`
+	Username    string     `json:"username"`
+	Nickname    string     `json:"nickname"`
+	AvatarURL   string     `json:"avatar_url"`
+	Bio         string     `json:"bio"`
+	Role        string     `json:"role"` // owner | admin | member
+	CustomTitle string     `json:"custom_title,omitempty"`
+	IsMuted     bool       `json:"is_muted"`
+	Online      bool       `json:"online"`
+	LastSeenAt  *time.Time `json:"last_seen_at,omitempty"`
+	JoinedAt    time.Time  `json:"joined_at"`
+}
+
+type UserDraft struct {
+	UserUID        string    `json:"user_uid"`
+	ChannelID      string    `json:"channel_id"`
+	ChannelType    uint8     `json:"channel_type"`
+	Text           string    `json:"text"`
+	ReplyToMsgID   string    `json:"reply_to_msg_id,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+type MessageSeenBy struct {
+	UID       string    `json:"uid"`
+	Username  string    `json:"username"`
+	Nickname  string    `json:"nickname"`
+	AvatarURL string    `json:"avatar_url"`
+	ReadAt    time.Time `json:"read_at"`
+}
+
+type DialogSummary struct {
+	ChannelID      string        `json:"channel_id"`
+	ChannelType    uint8         `json:"channel_type"`
+	PeerUser       *Contact      `json:"peer_user,omitempty"`
+	Group          *Group        `json:"group,omitempty"`
+	LastMessage    *AuditMessage `json:"last_message,omitempty"`
+	LastMessageAt  time.Time     `json:"last_message_at"`
+	UnreadCount    int           `json:"unread_count"`
+	IsPinned       bool          `json:"is_pinned"`
+	IsArchived     bool          `json:"is_archived"`
+	IsMuted        bool          `json:"is_muted"`
+	MarkedUnread   bool          `json:"marked_unread"`
+	ProtectContent bool          `json:"protect_content"`
+	DraftText      string        `json:"draft_text,omitempty"`
+	DraftReplyTo   string        `json:"draft_reply_to,omitempty"`
 }
 
 type ForumTopic struct {

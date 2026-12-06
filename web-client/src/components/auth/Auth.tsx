@@ -1,7 +1,7 @@
 import '../../global/actions/initial';
 
 import type { FormEvent } from 'react';
-import { memo, useEffect, useState } from '../../lib/teact/teact';
+import { memo, useEffect, useRef, useState } from '../../lib/teact/teact';
 import { withGlobal } from '../../global';
 
 import type { GlobalState } from '../../global/types';
@@ -9,12 +9,12 @@ import type { GlobalState } from '../../global/types';
 import { fdbClient } from '../../api/fadianbao/client';
 import {
   discoverHealthyEndpoint,
-  getAdminConsoleUrl,
   getServerBaseUrl,
   probeServerHealth,
   type RouteHealthResult,
   setServerBaseUrl,
 } from '../../api/fadianbao/endpointRouter';
+import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { IS_TAURI } from '../../util/browser/globalEnvironment';
 import { IS_MAC_OS } from '../../util/browser/windowEnvironment';
 
@@ -25,17 +25,62 @@ type StateProps = {
   authState: GlobalState['auth']['state'];
 };
 
+function formatFriendlyError(err: any): string {
+  const raw = String(err?.message || '').trim();
+  if (!raw || /failed to fetch|networkerror|load failed|fetch/i.test(raw)) {
+    return '网络连接异常，请检查网络状态后重试';
+  }
+  return raw;
+}
+
 const Auth = (_props: StateProps) => {
+  const { isAllowed, registrationMode } = useFdbFeatureFlags();
+  const canRegister = isAllowed('allow_user_register') && registrationMode !== 'admin_only';
+  const needsInvite = registrationMode === 'invite_only';
+
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [nickname, setNickname] = useState('');
   const [inviteCode, setInviteCode] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // Hidden 5-tap version route modal (invisible to ordinary commercial users)
+  const [showRouteModal, setShowRouteModal] = useState(false);
   const [serverUrl, setServerUrl] = useState(() => getServerBaseUrl());
   const [health, setHealth] = useState<RouteHealthResult | undefined>();
   const [isChecking, setIsChecking] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
+  const tapCountRef = useRef(0);
+  const tapTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    void fdbFeatureFlags.fetchPublicConfig(getServerBaseUrl());
+  }, []);
+
+  useEffect(() => {
+    if (!canRegister && mode === 'register') {
+      setMode('login');
+    }
+  }, [canRegister, mode]);
+
+  const handleVersionTap = () => {
+    tapCountRef.current += 1;
+    if (tapTimerRef.current) {
+      window.clearTimeout(tapTimerRef.current);
+    }
+    if (tapCountRef.current >= 5) {
+      tapCountRef.current = 0;
+      const cur = getServerBaseUrl();
+      setServerUrl(cur);
+      setShowRouteModal(true);
+      void runHealthCheck(cur);
+      return;
+    }
+    tapTimerRef.current = window.setTimeout(() => {
+      tapCountRef.current = 0;
+    }, 3000);
+  };
 
   const runHealthCheck = async (targetUrl: string) => {
     setIsChecking(true);
@@ -44,14 +89,11 @@ const Auth = (_props: StateProps) => {
     setIsChecking(false);
   };
 
-  useEffect(() => {
-    void runHealthCheck(serverUrl);
-  }, []);
-
-  const handleSaveServer = () => {
+  const handleSaveServer = async () => {
     const saved = setServerBaseUrl(serverUrl);
     setServerUrl(saved);
-    void runHealthCheck(saved);
+    await runHealthCheck(saved);
+    await fdbFeatureFlags.fetchPublicConfig(saved);
   };
 
   const handleAutoDiscover = async () => {
@@ -60,15 +102,9 @@ const Auth = (_props: StateProps) => {
     if (best) {
       setServerUrl(best.url);
       setHealth(best);
+      await fdbFeatureFlags.fetchPublicConfig(best.url);
     }
     setIsChecking(false);
-  };
-
-  const handleFillTestAccount = (account: 'test01' | 'test02') => {
-    setMode('login');
-    setUsername(account);
-    setPassword('Test123456!');
-    setErrorMsg('');
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -79,15 +115,14 @@ const Auth = (_props: StateProps) => {
       return;
     }
 
-    const savedUrl = setServerBaseUrl(serverUrl);
-    setServerUrl(savedUrl);
+    const activeServer = getServerBaseUrl();
     setIsSubmitting(true);
     try {
-      if (mode === 'login') {
+      if (mode === 'login' || !canRegister) {
         await fdbClient.login({
           username: username.trim(),
           password,
-          serverUrl: savedUrl,
+          serverUrl: activeServer,
         });
       } else {
         await fdbClient.register({
@@ -95,19 +130,14 @@ const Auth = (_props: StateProps) => {
           password,
           nickname: nickname.trim() || username.trim(),
           inviteCode: inviteCode.trim(),
-          serverUrl: savedUrl,
+          serverUrl: activeServer,
         });
       }
     } catch (err: any) {
-      setErrorMsg(err?.message || '登录失败，请检查服务器地址与账号密码');
+      setErrorMsg(formatFriendlyError(err));
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const handleOpenAdmin = () => {
-    const adminUrl = getAdminConsoleUrl(serverUrl);
-    window.open(adminUrl, '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -126,29 +156,31 @@ const Auth = (_props: StateProps) => {
 
         <h1 className="FdbAuth__title">发电报</h1>
         <p className="FdbAuth__subtitle">
-          1:1 复刻官方体验 · 私有高可用加密即时通讯
+          安全、极速的私有加密即时通讯
         </p>
 
-        <div className="FdbAuth__tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'login'}
-            className={`FdbAuth__tab ${mode === 'login' ? 'FdbAuth__tab--active' : ''}`}
-            onClick={() => { setMode('login'); setErrorMsg(''); }}
-          >
-            账号登录
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'register'}
-            className={`FdbAuth__tab ${mode === 'register' ? 'FdbAuth__tab--active' : ''}`}
-            onClick={() => { setMode('register'); setErrorMsg(''); }}
-          >
-            注册新号
-          </button>
-        </div>
+        {canRegister && (
+          <div className="FdbAuth__tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'login'}
+              className={`FdbAuth__tab ${mode === 'login' ? 'FdbAuth__tab--active' : ''}`}
+              onClick={() => { setMode('login'); setErrorMsg(''); }}
+            >
+              账号登录
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'register'}
+              className={`FdbAuth__tab ${mode === 'register' ? 'FdbAuth__tab--active' : ''}`}
+              onClick={() => { setMode('register'); setErrorMsg(''); }}
+            >
+              注册新号
+            </button>
+          </div>
+        )}
 
         <form className="FdbAuth__form" onSubmit={handleSubmit}>
           <div className="FdbAuth__field">
@@ -159,14 +191,14 @@ const Auth = (_props: StateProps) => {
               type="text"
               autoComplete="username"
               className="FdbAuth__input"
-              placeholder="例如 test01"
+              placeholder="请输入用户名或手机号"
               value={username}
               onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
               disabled={isSubmitting}
             />
           </div>
 
-          {mode === 'register' && (
+          {canRegister && mode === 'register' && (
             <div className="FdbAuth__field">
               <label className="FdbAuth__label" htmlFor="fdb-nickname">显示昵称</label>
               <input
@@ -190,22 +222,22 @@ const Auth = (_props: StateProps) => {
               type="password"
               autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               className="FdbAuth__input"
-              placeholder="请输入密码"
+              placeholder="请输入登录密码"
               value={password}
               onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
               disabled={isSubmitting}
             />
           </div>
 
-          {mode === 'register' && (
+          {canRegister && mode === 'register' && needsInvite && (
             <div className="FdbAuth__field">
-              <label className="FdbAuth__label" htmlFor="fdb-invite">邀请码（开放注册时可留空）</label>
+              <label className="FdbAuth__label" htmlFor="fdb-invite">邀请码</label>
               <input
                 id="fdb-invite"
                 name="inviteCode"
                 type="text"
                 className="FdbAuth__input"
-                placeholder="如 FDB2026"
+                placeholder="请输入邀请码"
                 value={inviteCode}
                 onInput={(e) => setInviteCode((e.target as HTMLInputElement).value)}
                 disabled={isSubmitting}
@@ -230,75 +262,80 @@ const Auth = (_props: StateProps) => {
           </button>
         </form>
 
-        <div className="FdbAuth__serverBox">
-          <div className="FdbAuth__serverHeader">
-            <span>私有服务器节点</span>
-            {health && (
-              <span
-                className={`FdbAuth__statusBadge ${
-                  health.ok ? 'FdbAuth__statusBadge--ok' : 'FdbAuth__statusBadge--fail'
-                }`}
-              >
-                {health.ok ? `● 在线 ${health.latencyMs}ms` : `● ${health.error || '离线'}`}
-              </span>
-            )}
-          </div>
-          <div className="FdbAuth__serverRow">
-            <input
-              type="url"
-              aria-label="服务器地址"
-              className="FdbAuth__serverInput"
-              value={serverUrl}
-              placeholder="https://your-server.example.com"
-              onInput={(e) => setServerUrl((e.target as HTMLInputElement).value)}
-            />
-            <button
-              type="button"
-              className="FdbAuth__smallBtn"
-              onClick={handleSaveServer}
-              disabled={isChecking}
-            >
-              {isChecking ? '检测中' : '测速'}
-            </button>
-            <button
-              type="button"
-              className="FdbAuth__smallBtn"
-              onClick={handleAutoDiscover}
-              disabled={isChecking}
-              title="抗攻击多线路自动优选"
-            >
-              优选
-            </button>
-          </div>
-        </div>
-
-        <div className="FdbAuth__quickTest">
-          <span>双号联调快捷填充：</span>
-          <div className="FdbAuth__quickBtns">
-            <button
-              type="button"
-              className="FdbAuth__smallBtn"
-              onClick={() => handleFillTestAccount('test01')}
-            >
-              填入 test01
-            </button>
-            <button
-              type="button"
-              className="FdbAuth__smallBtn"
-              onClick={() => handleFillTestAccount('test02')}
-            >
-              填入 test02
-            </button>
-          </div>
-        </div>
-
         <div className="FdbAuth__footer">
-          <span style="color: var(--color-text-secondary, #707579);">v3.0.0 官方高保真内核</span>
-          <button type="button" className="FdbAuth__link" onClick={handleOpenAdmin}>
-            打开独立管理后台 →
+          <button
+            type="button"
+            className="FdbAuth__versionBtn"
+            onClick={handleVersionTap}
+          >
+            发电报 v3.1.0
           </button>
         </div>
       </div>
+
+      {showRouteModal && (
+        <div
+          className="FdbAuth__modalBackdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="网络线路设置"
+          onClick={() => setShowRouteModal(false)}
+        >
+          <div className="FdbAuth__modal" onClick={(e) => e.stopPropagation()}>
+            <div className="FdbAuth__modalHeader">
+              <h3>网络线路设置</h3>
+              <button
+                type="button"
+                className="FdbAuth__modalClose"
+                onClick={() => setShowRouteModal(false)}
+                aria-label="关闭"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="FdbAuth__serverHeader">
+              <span>服务器线路地址</span>
+              {health && (
+                <span
+                  className={`FdbAuth__statusBadge ${
+                    health.ok ? 'FdbAuth__statusBadge--ok' : 'FdbAuth__statusBadge--fail'
+                  }`}
+                >
+                  {health.ok ? `● 在线 ${health.latencyMs}ms` : '● 连接异常'}
+                </span>
+              )}
+            </div>
+            <div className="FdbAuth__serverRow">
+              <input
+                type="url"
+                aria-label="服务器地址"
+                className="FdbAuth__serverInput"
+                value={serverUrl}
+                placeholder="https://im.example.com"
+                onInput={(e) => setServerUrl((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            <div className="FdbAuth__modalActions">
+              <button
+                type="button"
+                className="FdbAuth__smallBtn"
+                onClick={() => void handleAutoDiscover()}
+                disabled={isChecking}
+              >
+                自动优选
+              </button>
+              <button
+                type="button"
+                className="FdbAuth__smallBtn FdbAuth__smallBtn--primary"
+                onClick={() => void handleSaveServer()}
+                disabled={isChecking}
+              >
+                {isChecking ? '检测中…' : '保存并测速'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
