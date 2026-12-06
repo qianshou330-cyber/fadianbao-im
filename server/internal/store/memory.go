@@ -50,6 +50,10 @@ type MemoryStore struct {
 	drafts            map[string]models.UserDraft             // "uid:type:channelID" -> draft
 	blocks            map[string]map[string]time.Time         // uid -> targetUID -> blockedAt
 	readReceipts      map[string]map[string]time.Time         // messageID -> readerUID -> readAt
+
+	// v3.2.0: O(1) channel read watermarks & SHA-256 media dedup index
+	channelReadStates map[string]map[string]models.ChannelReadState // channelKey -> userUID -> state
+	mediaBySHA256     map[string]string                             // sha256 -> fileID
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -85,6 +89,8 @@ func NewMemoryStore() *MemoryStore {
 		drafts:            make(map[string]models.UserDraft),
 		blocks:            make(map[string]map[string]time.Time),
 		readReceipts:      make(map[string]map[string]time.Time),
+		channelReadStates: make(map[string]map[string]models.ChannelReadState),
+		mediaBySHA256:     make(map[string]string),
 	}
 }
 
@@ -650,6 +656,14 @@ func (m *MemoryStore) SaveMediaFile(_ context.Context, mf *models.MediaFile) err
 	mf.CreatedAt = time.Now()
 	cp := *mf
 	m.mediaFiles[mf.FileID] = &cp
+	if mf.SHA256 != "" {
+		if m.mediaBySHA256 == nil {
+			m.mediaBySHA256 = make(map[string]string)
+		}
+		if _, exists := m.mediaBySHA256[mf.SHA256]; !exists {
+			m.mediaBySHA256[mf.SHA256] = mf.FileID
+		}
+	}
 	return nil
 }
 

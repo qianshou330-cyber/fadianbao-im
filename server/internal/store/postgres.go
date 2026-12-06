@@ -57,6 +57,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V31SQL); err != nil {
 		return fmt.Errorf("init v3.1 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V32SQL); err != nil {
+		return fmt.Errorf("init v3.2 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -785,18 +788,30 @@ func (s *PostgresStore) UpdateBroadcastTaskStats(ctx context.Context, taskID, st
 
 func (s *PostgresStore) SaveMediaFile(ctx context.Context, mf *models.MediaFile) error {
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO media_files (file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key, duration_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO media_files (
+			file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
+			thumb_key, preview_key, poster_key, thumb_data_uri, width, height, faststart_ready, duration_ms
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING created_at
-	`, mf.FileID, mf.UploaderUID, mf.Kind, mf.FileName, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey, mf.DurationMS).Scan(&mf.CreatedAt)
+	`, mf.FileID, mf.UploaderUID, mf.Kind, mf.FileName, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey,
+		mf.ThumbKey, mf.PreviewKey, mf.PosterKey, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
 }
 
 func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*models.MediaFile, error) {
 	var mf models.MediaFile
 	err := s.pool.QueryRow(ctx, `
-		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key, duration_ms, created_at
+		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
+		       COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
+		       duration_ms, created_at
 		FROM media_files WHERE file_id = $1
-	`, fileID).Scan(&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey, &mf.DurationMS, &mf.CreatedAt)
+	`, fileID).Scan(
+		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
+		&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+		&mf.ThumbDataURI, &mf.Width, &mf.Height, &mf.FastStartReady,
+		&mf.DurationMS, &mf.CreatedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -845,11 +845,14 @@ class AccountManager extends ChangeNotifier {
     }
 
     if (type == MsgTypes.readCmd) {
-      await session.db.markChannelMessagesReadByPeer(
-        effectiveChannelId,
-        chType,
-        session.profile.uid,
-      );
+      final readerUid = (payload['reader_uid'] as String?) ?? raw.fromUid;
+      if (readerUid.isEmpty || readerUid != session.profile.uid) {
+        await session.db.markChannelMessagesReadByPeer(
+          effectiveChannelId,
+          chType,
+          session.profile.uid,
+        );
+      }
       await _refreshSessionView(session, effectiveChannelId, chType);
       return;
     }
@@ -904,6 +907,10 @@ class AccountManager extends ChangeNotifier {
     }
 
     final text = (payload['text'] as String?) ?? '';
+    final preferredMediaUrl = (type == MsgTypes.image &&
+            ((payload['display_url'] as String?)?.isNotEmpty ?? false))
+        ? (payload['display_url'] as String)
+        : ((payload['url'] as String?) ?? '');
     final chatMsg = ChatMessage(
       messageId: msgId,
       channelId: effectiveChannelId,
@@ -912,7 +919,7 @@ class AccountManager extends ChangeNotifier {
       fromName: (payload['from_name'] as String?) ?? raw.fromUid,
       msgType: type,
       text: text,
-      mediaUrl: (payload['url'] as String?) ?? '',
+      mediaUrl: preferredMediaUrl,
       fileName: (payload['file_name'] as String?) ?? '',
       fileSize: (payload['file_size'] as int?) ?? 0,
       durationMs: (payload['duration_ms'] as int?) ?? 0,

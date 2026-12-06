@@ -78,7 +78,8 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			cp.MemberUIDs = nil // Never embed 50k UIDs in dialog list
 			var lastMsg *models.AuditMessage
 			lastAt := g.CreatedAt
-			if bucket := m.msgsByChannel[memChannelKey(gid, models.ChannelTypeGroup)]; len(bucket) > 0 {
+			bucket := m.msgsByChannel[memChannelKey(gid, models.ChannelTypeGroup)]
+			if len(bucket) > 0 {
 				lm := *bucket[len(bucket)-1]
 				lastMsg = &lm
 				lastAt = lm.CreatedAt
@@ -87,7 +88,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			if !d.UpdatedAt.IsZero() && d.UpdatedAt.After(lastAt) && d.Text != "" {
 				lastAt = d.UpdatedAt
 			}
-			active = append(active, models.DialogSummary{
+			ds := models.DialogSummary{
 				ChannelID:      gid,
 				ChannelType:    models.ChannelTypeGroup,
 				Group:          &cp,
@@ -100,7 +101,9 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				ProtectContent: pref.ProtectContent || g.ProtectContent,
 				DraftText:      d.Text,
 				DraftReplyTo:   d.ReplyToMsgID,
-			})
+			}
+			m.enrichMemoryDialogReadStateLocked(&ds, gid, userUID, bucket)
+			active = append(active, ds)
 		}
 	}
 
@@ -142,7 +145,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				Remark:     remark,
 				LastSeenAt: u.LastSeenAt,
 			}
-			active = append(active, models.DialogSummary{
+			ds := models.DialogSummary{
 				ChannelID:      peerUID,
 				ChannelType:    models.ChannelTypePerson,
 				PeerUser:       &contact,
@@ -155,7 +158,9 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				ProtectContent: pref.ProtectContent,
 				DraftText:      d.Text,
 				DraftReplyTo:   d.ReplyToMsgID,
-			})
+			}
+			m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, bucket)
+			active = append(active, ds)
 		} else {
 			silentPeerUIDs = append(silentPeerUIDs, peerUID)
 		}
@@ -798,6 +803,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			SELECT
 				c.channel_id,
 				c.channel_type,
+				c.audit_channel_id,
 				c.group_protect,
 				COALESCE(p.is_pinned, FALSE) AS is_pinned,
 				COALESCE(p.is_archived, FALSE) AS is_archived,
@@ -830,23 +836,52 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				LIMIT 1
 			) lm ON TRUE
 			WHERE COALESCE(p.is_archived, FALSE) = $2
+		),
+		paged AS (
+			SELECT *
+			FROM enriched
+			ORDER BY is_pinned DESC, sort_ts DESC, channel_id ASC
+			LIMIT $3 OFFSET $4
 		)
 		SELECT
 			e.channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.marked_unread,
 			(e.pref_protect OR e.group_protect) AS protect_content,
 			e.draft_text, e.draft_reply_to, e.sort_ts,
 			e.lm_id, e.lm_from, e.lm_type, e.lm_payload, e.lm_edited, e.lm_recalled, e.lm_created,
+			-- v3.2.0 read watermarks & bounded unread count (evaluated ONLY on paged rows!)
+			COALESCE(peer_rs.last_read_msg_id, ''), peer_rs.last_read_msg_ts,
+			COALESCE(my_rs.last_read_msg_id, ''), my_rs.last_read_msg_ts,
+			COALESCE(uc.cnt, 0),
 			-- peer user fields (when channel_type = 1)
 			u.username, u.nickname, u.avatar_url, u.bio, u.role, u.last_seen_at, COALESCE(f.remark, ''),
 			-- group fields (when channel_type = 2)
 			g.name, g.kind, g.description, g.avatar_url, g.owner_uid, g.announcement, g.invite_slug,
 			g.slow_mode_sec, g.is_muted_all, g.protect_content, g.member_count, g.created_at
-		FROM enriched e
+		FROM paged e
+		LEFT JOIN channel_read_states my_rs
+			ON my_rs.channel_key = e.audit_channel_id AND my_rs.user_uid = $1
+		LEFT JOIN LATERAL (
+			SELECT last_read_msg_id, last_read_msg_ts
+			FROM channel_read_states
+			WHERE channel_key = e.audit_channel_id AND user_uid <> $1
+			ORDER BY last_read_msg_ts DESC
+			LIMIT 1
+		) peer_rs ON TRUE
+		LEFT JOIN LATERAL (
+			SELECT COUNT(*)::int AS cnt FROM (
+				SELECT 1 FROM message_audit_logs m
+				WHERE m.channel_id = e.audit_channel_id
+				  AND m.channel_type = e.channel_type
+				  AND m.from_uid <> $1
+				  AND (my_rs.last_read_msg_ts IS NULL OR m.created_at > my_rs.last_read_msg_ts)
+				ORDER BY m.created_at DESC
+				LIMIT 100
+			) sub
+		) uc ON TRUE
 		LEFT JOIN users u ON e.channel_type = 1 AND u.uid = e.channel_id
 		LEFT JOIN friendships f ON e.channel_type = 1 AND f.user_uid = $1 AND f.peer_uid = e.channel_id
 		LEFT JOIN groups g ON e.channel_type = 2 AND g.group_id = e.channel_id
 		ORDER BY e.is_pinned DESC, e.sort_ts DESC, e.channel_id ASC
-		LIMIT $3 OFFSET $4
 	`, userUID, archived, limit+1, offset)
 	if err != nil {
 		return nil, "", err
@@ -875,6 +910,9 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			&d.ChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MarkedUnread,
 			&d.ProtectContent, &d.DraftText, &d.DraftReplyTo, &d.LastMessageAt,
 			&lmID, &lmFrom, &lmType, &lmPayload, &lmEdited, &lmRecalled, &lmCreated,
+			&d.LastReadOutboxMsgID, &d.LastReadOutboxMsgAt,
+			&d.LastReadInboxMsgID, &d.LastReadInboxMsgAt,
+			&d.UnreadCount,
 			&uUsername, &uNickname, &uAvatar, &uBio, &uRole, &uLastSeen, &fRemark,
 			&gName, &gKind, &gDesc, &gAvatar, &gOwner, &gAnn, &gSlug,
 			&gSlow, &gMutedAll, &gProtect, &gMemCount, &gCreated,

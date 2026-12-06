@@ -7,10 +7,12 @@ import type {
   ApiUserStatus,
   OnApiUpdate,
 } from '../types';
+import { MAIN_THREAD_ID } from '../types';
 import type {
   GoAuditMessage,
   GoContact,
   GoGroup,
+  GoUploadedMedia,
   GoUser,
   GoWSEvent,
 } from './types';
@@ -231,14 +233,23 @@ class FdbClient {
     return data as T;
   }
 
-  public async uploadFile(file: Blob, fileName: string, kind = 'file', durationMs = 0) {
+  public async uploadFile(
+    file: Blob,
+    fileName: string,
+    kind = 'file',
+    durationMs = 0,
+    poster?: Blob,
+  ): Promise<GoUploadedMedia> {
     const fd = new FormData();
     fd.append('file', file, fileName);
     fd.append('kind', kind);
     if (durationMs > 0) {
       fd.append('duration_ms', String(Math.round(durationMs)));
     }
-    const res = await this.apiFetch<{ file: { file_id: string; url: string; file_name: string; mime_type: string; size_bytes: number } }>(
+    if (poster) {
+      fd.append('poster', poster, 'poster.jpg');
+    }
+    const res = await this.apiFetch<{ file: GoUploadedMedia }>(
       '/api/v1/media/upload',
       { method: 'POST', body: fd },
     );
@@ -698,6 +709,14 @@ class FdbClient {
       if (evt.channel_type !== 2) {
         const chat: ApiChat = mapGoUserToPrivateChat(stub, this.currentUser?.uid);
         this.emit({ '@type': 'updateChat', id: chat.id, chat });
+        this.emit({
+          '@type': 'updateThreadInfo',
+          threadInfo: {
+            isCommentsInfo: false,
+            chatId: chat.id,
+            threadId: MAIN_THREAD_ID,
+          },
+        });
       }
     }
 
@@ -785,8 +804,39 @@ class FdbClient {
       return;
     }
 
-    if (msgType === 103 || msgType === 106) {
-      // Read receipt or poll vote - lightweight no-crash ignore/refresh
+    if (msgType === 103) {
+      // v3.2.0: Native Double-Check Read Receipt (✓ -> ✓✓) + Multi-device Inbox Read Sync
+      const lastGoMsgId = String(payload.last_msg_id || payload.last_read_message_id || '');
+      const lastMsgCreatedAt = payload.last_msg_created_at || payload.read_at;
+      const readerUid = String(payload.reader_uid || evt.from_uid || '');
+      const tgMsgId = lastGoMsgId ? goMsgIdToTgNum(tgChatId, lastGoMsgId, lastMsgCreatedAt) : 0;
+      if (tgMsgId > 0) {
+        if (readerUid && readerUid !== this.currentUser?.uid) {
+          this.emit({
+            '@type': 'updateThreadReadState',
+            chatId: tgChatId,
+            threadId: MAIN_THREAD_ID,
+            readState: {
+              lastReadOutboxMessageId: tgMsgId,
+            },
+          });
+        } else if (readerUid && readerUid === this.currentUser?.uid) {
+          this.emit({
+            '@type': 'updateThreadReadState',
+            chatId: tgChatId,
+            threadId: MAIN_THREAD_ID,
+            readState: {
+              lastReadInboxMessageId: tgMsgId,
+              unreadCount: 0,
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (msgType === 106) {
+      // Poll vote - lightweight no-crash ignore/refresh
       return;
     }
 

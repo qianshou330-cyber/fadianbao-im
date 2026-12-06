@@ -443,7 +443,7 @@ export function getMediaFormat(
     return ApiMediaFormat.BlobUrl;
   }
 
-  if (isVideo && IS_PROGRESSIVE_SUPPORTED && (
+  if (isVideo && (
     target === 'full' || target === 'inline'
   )) {
     return ApiMediaFormat.Progressive;

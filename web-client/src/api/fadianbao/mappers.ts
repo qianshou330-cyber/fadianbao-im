@@ -35,10 +35,26 @@ import {
 import { BUILTIN_STICKER_BY_ID } from './stickers';
 
 export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
+export const directStreamUrlRegistry = new Map<string, string>();
 
 export function registerMediaUrl(key: string, url: string, mimeType?: string) {
   if (!key || !url) return;
   mediaUrlRegistry.set(key, { url, mimeType });
+}
+
+export function registerDirectStreamUrl(key: string, url: string) {
+  if (!key || !url) return;
+  directStreamUrlRegistry.set(key, url);
+}
+
+export function resolveDirectStreamUrl(mediaHash: string): string | undefined {
+  if (!mediaHash) return undefined;
+  const exact = directStreamUrlRegistry.get(mediaHash);
+  if (exact) return exact;
+  const [baseKey, qs = ''] = mediaHash.split('?');
+  // Never bypass thumbnail/poster image fetches (?size=m|x|s|a|b|c|v)
+  if (/(?:^|&)size=/.test(qs)) return undefined;
+  return directStreamUrlRegistry.get(baseKey);
 }
 
 export function isoToUnixSec(iso?: string): number {
@@ -286,7 +302,7 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.1.0',
+    appVersion: '3.2.0',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: s.ip_addr || '127.0.0.1',
@@ -325,28 +341,36 @@ export function mapGoAuditMessageToApiMessage(
 
   const mediaFileId = payload.file_id || payload.media_id || '';
   const mediaUrl = resolveMediaUrl(payload.url || mediaFileId);
+  const previewUrl = payload.preview_url ? resolveMediaUrl(payload.preview_url) : mediaUrl;
+  const displayUrl = payload.display_url ? resolveMediaUrl(payload.display_url) : mediaUrl;
+  const posterUrl = payload.poster_url ? resolveMediaUrl(payload.poster_url) : '';
+  const thumbDataUri = typeof payload.thumb_data_uri === 'string' && payload.thumb_data_uri.startsWith('data:image/')
+    ? payload.thumb_data_uri
+    : undefined;
   const fileName = payload.file_name || payload.filename || 'file';
   const fileSize = Number(payload.size_bytes || payload.file_size || payload.size || 0);
   const mimeType = payload.mime_type || 'application/octet-stream';
 
   if (msgType === 2 && (mediaUrl || mediaFileId)) {
-    // Photo (0px full-bleed official photo bubble!)
+    // Photo (v3.2.0 3-tier pyramid: 0ms micro Base64 -> m 480px -> x 1280px -> orig lossless)
     const photoId = `fdbp_${tgMsgId}`;
     const width = Number(payload.width || 1280);
     const height = Number(payload.height || 960);
     registerMediaUrl(`photo${photoId}`, mediaUrl, mimeType || 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=x`, mediaUrl, mimeType || 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=y`, mediaUrl, mimeType || 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=m`, mediaUrl, mimeType || 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=s`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=x`, displayUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=y`, displayUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=m`, previewUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=s`, previewUrl, 'image/jpeg');
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'image/jpeg');
+    registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
     const photo: ApiPhoto = {
       mediaType: 'photo',
       id: photoId,
       date,
+      thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
       sizes: [
-        { type: 'm', width: Math.min(width, 320), height: Math.min(height, 320) },
-        { type: 'x', width, height },
+        { type: 'm', width: Math.min(width, 480), height: Math.min(height, 480) },
+        { type: 'x', width: Math.min(width, 1280), height: Math.min(height, 1280) },
       ],
     };
     content.photo = photo;
@@ -356,6 +380,7 @@ export function mapGoAuditMessageToApiMessage(
     const docId = `fdbd_${tgMsgId}`;
     registerMediaUrl(`document${docId}`, mediaUrl, mimeType);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType);
+    registerDirectStreamUrl(`document${docId}`, mediaUrl);
     content.document = {
       mediaType: 'document',
       id: docId,
@@ -366,10 +391,11 @@ export function mapGoAuditMessageToApiMessage(
     };
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 4 && (mediaUrl || mediaFileId)) {
-    // Voice message (supports official 1x / 1.5x / 2x speed playback!)
+    // Voice message (direct Range streaming + 1x / 1.5x / 2x speed playback!)
     const voiceId = `fdbv_${tgMsgId}`;
     registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg');
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg');
+    registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
     content.voice = {
       mediaType: 'voice',
       id: voiceId,
@@ -407,10 +433,15 @@ export function mapGoAuditMessageToApiMessage(
       content.sticker = sticker;
     }
   } else if (msgType === 9 && (mediaUrl || mediaFileId)) {
-    // Video / Video Note
+    // Video / Video Note (v3.2.0: direct HTTP 206 Range streaming + instant poster + 0ms micro blur!)
     const vidId = `fdbvid_${tgMsgId}`;
     registerMediaUrl(`document${vidId}`, mediaUrl, mimeType || 'video/mp4');
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'video/mp4');
+    registerDirectStreamUrl(`document${vidId}`, mediaUrl);
+    if (posterUrl) {
+      registerMediaUrl(`document${vidId}?size=m`, posterUrl, 'image/jpeg');
+      registerMediaUrl(`document${vidId}?size=x`, posterUrl, 'image/jpeg');
+    }
     content.video = {
       mediaType: 'video',
       id: vidId,
@@ -422,6 +453,7 @@ export function mapGoAuditMessageToApiMessage(
       size: fileSize || 102400,
       isRound: Boolean(payload.is_round),
       supportsStreaming: true,
+      thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
     };
     if (rawText) content.text = { text: rawText };
   } else {

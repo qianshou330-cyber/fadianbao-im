@@ -87,7 +87,26 @@ export interface GoDialogSummary {
   marked_unread?: boolean;
   ttl_sec?: number;
   unread_count?: number;
+  last_read_outbox_msg_id?: string;
+  last_read_outbox_msg_at?: string;
+  last_read_inbox_msg_id?: string;
+  last_read_inbox_msg_at?: string;
   sort_ts?: number;
+}
+
+export interface GoUploadedMedia {
+  file_id: string;
+  url: string;
+  preview_url?: string;
+  display_url?: string;
+  poster_url?: string;
+  thumb_data_uri?: string;
+  width?: number;
+  height?: number;
+  faststart_ready?: boolean;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
 }
 
 export interface GoForumTopic {

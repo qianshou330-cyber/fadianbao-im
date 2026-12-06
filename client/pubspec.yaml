@@ -1,7 +1,7 @@
 name: fadianbao
-description: "发电报 (FaDianBao) v3.1.0 — 私有安全即时通讯多端商业版"
+description: "发电报 (FaDianBao) v3.2.0 — 私有安全即时通讯多端商业版"
 publish_to: 'none'
-version: 3.1.0+6
+version: 3.2.0+7
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

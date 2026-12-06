@@ -201,6 +201,67 @@ async function getImageDimensions(blob: Blob): Promise<{ width: number; height: 
   });
 }
 
+async function captureVideoPoster(
+  blob: Blob,
+): Promise<{ poster?: Blob; width?: number; height?: number; duration?: number }> {
+  if (typeof document === 'undefined') return {};
+  return new Promise((resolve) => {
+    let settled = false;
+    let url = '';
+    const finish = (res: { poster?: Blob; width?: number; height?: number; duration?: number }) => {
+      if (settled) return;
+      settled = true;
+      if (url) {
+        try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+      }
+      resolve(res);
+    };
+    const timer = window.setTimeout(() => finish({}), 2500);
+    try {
+      url = URL.createObjectURL(blob);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      video.src = url;
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        finish({});
+      };
+      video.onloadeddata = () => {
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 360;
+        const duration = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : undefined;
+        try {
+          const maxDim = 480;
+          const scale = Math.min(1, maxDim / Math.max(vw, vh));
+          const cw = Math.max(1, Math.round(vw * scale));
+          const ch = Math.max(1, Math.round(vh * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, cw, ch);
+            canvas.toBlob((posterBlob) => {
+              window.clearTimeout(timer);
+              finish({ poster: posterBlob || undefined, width: vw, height: vh, duration });
+            }, 'image/jpeg', 0.78);
+            return;
+          }
+        } catch {
+          // fallback without poster
+        }
+        window.clearTimeout(timer);
+        finish({ width: vw, height: vh, duration });
+      };
+    } catch {
+      window.clearTimeout(timer);
+      finish({});
+    }
+  });
+}
+
 async function fetchBlobFromUrl(url: string): Promise<Blob> {
   const res = await fetch(url);
   return res.blob();
@@ -410,6 +471,7 @@ export async function dispatchFdbMethod(
       const messages: ApiMessage[] = [];
       const lastMessageByChatId: Record<string, number> = {};
       const threadReadStatesById: Record<string, any> = {};
+      const threadInfos: any[] = [];
       const draftsById: Record<string, any> = {};
       const orderedPinnedIds: string[] = [];
       const notifyExceptionById: Record<string, any> = {};
@@ -451,19 +513,32 @@ export async function dispatchFdbMethod(
         if (d.is_pinned) {
           orderedPinnedIds.push(chat.id);
         }
-        threadReadStatesById[chat.id] = {
-          unreadCount: d.unread_count || 0,
-          hasUnreadMark: Boolean(d.marked_unread),
-          unreadMentionsCount: 0,
-          unreadReactionsCount: 0,
-        };
-
         if (d.last_message) {
           const apiMsg = mapGoAuditMessageToApiMessage(d.last_message, chat.id, me.uid, groupId);
           fdbClient.rememberMessage(chat.id, apiMsg, d.last_message);
           messages.push(apiMsg);
           lastMessageByChatId[chat.id] = apiMsg.id;
         }
+        const lastReadOutboxMessageId = d.last_read_outbox_msg_id
+          ? goMsgIdToTgNum(chat.id, d.last_read_outbox_msg_id, d.last_read_outbox_msg_at)
+          : undefined;
+        const lastReadInboxMessageId = d.last_read_inbox_msg_id
+          ? goMsgIdToTgNum(chat.id, d.last_read_inbox_msg_id, d.last_read_inbox_msg_at)
+          : undefined;
+        threadReadStatesById[chat.id] = {
+          unreadCount: d.unread_count || 0,
+          hasUnreadMark: Boolean(d.marked_unread),
+          unreadMentionsCount: 0,
+          unreadReactionsCount: 0,
+          ...(lastReadOutboxMessageId ? { lastReadOutboxMessageId } : {}),
+          ...(lastReadInboxMessageId ? { lastReadInboxMessageId } : {}),
+        };
+        threadInfos.push({
+          isCommentsInfo: false,
+          chatId: chat.id,
+          threadId: MAIN_THREAD_ID,
+          lastMessageId: lastMessageByChatId[chat.id],
+        });
         if (d.draft?.text) {
           draftsById[chat.id] = {
             text: { text: d.draft.text },
@@ -483,6 +558,11 @@ export async function dispatchFdbMethod(
             unreadMentionsCount: 0,
             unreadReactionsCount: 0,
           };
+          threadInfos.push({
+            isCommentsInfo: false,
+            chatId: savedChat.id,
+            threadId: MAIN_THREAD_ID,
+          });
         }
       }
 
@@ -500,7 +580,7 @@ export async function dispatchFdbMethod(
         draftsById,
         aiStylesById: {},
         threadReadStatesById,
-        threadInfos: [],
+        threadInfos,
         orderedPinnedIds,
         totalChatCount: chatIds.length,
         messages,
@@ -1183,6 +1263,18 @@ export async function dispatchFdbMethod(
         filtered = mapped.filter((m) => m.id < Number(p.offsetId));
       }
 
+      if (!p?.threadId || p.threadId === MAIN_THREAD_ID) {
+        fdbClient.emit({
+          '@type': 'updateThreadInfo',
+          threadInfo: {
+            isCommentsInfo: false,
+            chatId: chat.id,
+            threadId: MAIN_THREAD_ID,
+            lastMessageId: filtered[filtered.length - 1]?.id,
+          },
+        });
+      }
+
       return {
         messages: filtered,
         users: [],
@@ -1312,12 +1404,21 @@ export async function dispatchFdbMethod(
           const fname = attachment.filename || (isVoice ? 'voice.ogg' : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
           const durationMs = attachment.voice?.duration ? attachment.voice.duration * 1000 : 0;
 
+          let videoMeta: { poster?: Blob; width?: number; height?: number; duration?: number } = {};
+          if (isVideo) {
+            videoMeta = await captureVideoPoster(blob);
+          }
+
           if (onProgress) onProgress(0.25);
-          const uploaded = await fdbClient.uploadFile(blob, fname, kind, durationMs);
+          const uploaded = await fdbClient.uploadFile(blob, fname, kind, durationMs, videoMeta.poster);
           if (onProgress) onProgress(0.95);
 
           payload.file_id = uploaded.file_id;
           payload.url = uploaded.url;
+          if (uploaded.preview_url) payload.preview_url = uploaded.preview_url;
+          if (uploaded.display_url) payload.display_url = uploaded.display_url;
+          if (uploaded.poster_url) payload.poster_url = uploaded.poster_url;
+          if (uploaded.thumb_data_uri) payload.thumb_data_uri = uploaded.thumb_data_uri;
           payload.file_name = uploaded.file_name || fname;
           payload.mime_type = uploaded.mime_type || attachment.mimeType || blob.type;
           payload.size_bytes = uploaded.size_bytes || blob.size;
@@ -1329,13 +1430,13 @@ export async function dispatchFdbMethod(
           } else if (isImage) {
             payload.type = 2;
             const dims = attachment.quick || await getImageDimensions(blob);
-            payload.width = dims.width || 1280;
-            payload.height = dims.height || 960;
+            payload.width = uploaded.width || dims.width || 1280;
+            payload.height = uploaded.height || dims.height || 960;
           } else if (isVideo) {
             payload.type = 9;
-            payload.width = attachment.quick?.width || 640;
-            payload.height = attachment.quick?.height || 360;
-            payload.duration_ms = (attachment.quick?.duration || 5) * 1000;
+            payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || 640;
+            payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || 360;
+            payload.duration_ms = ((videoMeta.duration || attachment.quick?.duration || 5) * 1000);
           } else {
             // Uncompressed original image OR arbitrary file (1:1 "Send as File" parity!)
             payload.type = 3;
@@ -1643,11 +1744,30 @@ export async function dispatchFdbMethod(
     case 'markMessageListRead':
     case 'markMessagesRead': {
       const chat: ApiChat = p?.chat;
-      const maxId = Number(p?.maxId || (Array.isArray(p?.messageIds) ? Math.max(...p.messageIds) : 0));
       if (!chat?.id) return undefined;
+      let maxId = Number(p?.maxId || (Array.isArray(p?.messageIds) && p.messageIds.length ? Math.max(...p.messageIds) : 0));
+      if (!maxId) {
+        const cachedMap = fdbClient.messagesByChatTgId.get(chat.id);
+        if (cachedMap && cachedMap.size > 0) {
+          for (const id of cachedMap.keys()) {
+            if (id > maxId) maxId = id;
+          }
+        }
+      }
       const peer = resolveGoPeer(chat.id);
-      const goMsgId = maxId ? tgMsgNumToGoId(chat.id, maxId) : '';
-      if (peer && goMsgId && fdbFeatureFlags.isAllowed('allow_read_receipts')) {
+      const goMsgId = maxId ? (tgMsgNumToGoId(chat.id, maxId) || '') : '';
+      // Optimistically clear local unread badge immediately
+      fdbClient.emit({
+        '@type': 'updateThreadReadState',
+        chatId: chat.id,
+        threadId: MAIN_THREAD_ID,
+        readState: {
+          unreadCount: 0,
+          hasUnreadMark: false,
+          ...(maxId ? { lastReadInboxMessageId: maxId } : {}),
+        },
+      });
+      if (peer && fdbFeatureFlags.isAllowed('allow_read_receipts')) {
         void fdbClient.apiFetch('/api/v1/messages/read', {
           method: 'POST',
           body: JSON.stringify({
@@ -1961,18 +2081,34 @@ export async function dispatchFdbMethod(
       if (targetUrl.startsWith(getServerBaseUrl()) && fdbClient.token) {
         headers.set('Authorization', `Bearer ${fdbClient.token}`);
       }
+      const rangeStart = typeof p?.start === 'number' && p.start >= 0 ? Math.floor(p.start) : undefined;
+      const rangeEnd = typeof p?.end === 'number' && p.end > 0 ? Math.floor(p.end) : undefined;
+      if (rangeStart !== undefined) {
+        // Telegram's end is exclusive in progressive callers; HTTP Range end is inclusive
+        const inclusiveEnd = rangeEnd !== undefined && rangeEnd > rangeStart ? rangeEnd - 1 : '';
+        headers.set('Range', `bytes=${rangeStart}-${inclusiveEnd}`);
+      }
 
       const res = await fetch(targetUrl, { headers });
-      if (!res.ok) return undefined;
+      if (!res.ok && res.status !== 206) return undefined;
 
       const buf = await res.arrayBuffer();
       const detectedMime = mimeType || res.headers.get('Content-Type') || 'application/octet-stream';
+      let fullSize = buf.byteLength;
+      const contentRange = res.headers.get('Content-Range');
+      if (contentRange) {
+        const match = contentRange.match(/\/(\d+)$/);
+        if (match) fullSize = Number(match[1]);
+      } else {
+        const cl = Number(res.headers.get('Content-Length') || 0);
+        if (cl > fullSize) fullSize = cl;
+      }
 
       if (mediaFormat === ApiMediaFormat.Text) {
         return {
           dataBlob: new TextDecoder().decode(buf),
           mimeType: detectedMime,
-          fullSize: buf.byteLength,
+          fullSize,
         };
       }
       if (mediaFormat === ApiMediaFormat.Progressive) {
@@ -1980,14 +2116,14 @@ export async function dispatchFdbMethod(
           dataBlob: '',
           arrayBuffer: buf,
           mimeType: detectedMime,
-          fullSize: buf.byteLength,
+          fullSize,
         };
       }
 
       return {
         dataBlob: new Blob([buf], { type: detectedMime }),
         mimeType: detectedMime,
-        fullSize: buf.byteLength,
+        fullSize,
       };
     }
 

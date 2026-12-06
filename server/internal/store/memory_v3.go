@@ -36,7 +36,8 @@ type memorySnapshot struct {
 	ForumTopics     map[string]*models.ForumTopic       `json:"forum_topics"`
 	MultiPins       map[string][]models.PinnedMessage   `json:"multi_pins"`
 	ChannelComments map[string][]models.ChannelComment  `json:"channel_comments"`
-	AuditLogs       []models.AdminAuditLog              `json:"audit_logs"`
+	AuditLogs         []models.AdminAuditLog                       `json:"audit_logs"`
+	ChannelReadStates map[string]map[string]models.ChannelReadState `json:"channel_read_states,omitempty"`
 }
 
 // EnableSnapshot configures optional atomic JSON snapshot persistence so single-container
@@ -125,12 +126,15 @@ func (m *MemoryStore) EnableSnapshot(path string) error {
 	if snap.AuditLogs != nil {
 		m.auditLogs = snap.AuditLogs
 	}
+	if snap.ChannelReadStates != nil {
+		m.channelReadStates = snap.ChannelReadStates
+	}
 	// If snapshot predates v3.1 (all flags false), restore defaults
 	if snap.Settings.RegistrationMode != "" && !snap.Settings.Features.AllowSendImage && !snap.Settings.Features.AllowSendFile && !snap.Settings.Features.AllowUserRegister && !snap.Settings.AdminBypassFlags {
 		m.settings.AdminBypassFlags = true
 		m.settings.Features = models.DefaultFeatureFlags()
 	}
-	// Rebuild v3.1 in-memory indexes from snapshot
+	// Rebuild v3.1/v3.2 in-memory indexes from snapshot
 	m.usersByUsername = make(map[string]string, len(m.users))
 	m.usersByPhone = make(map[string]string)
 	for uid, u := range m.users {
@@ -139,6 +143,12 @@ func (m *MemoryStore) EnableSnapshot(path string) error {
 		}
 		if u.Phone != "" {
 			m.usersByPhone[u.Phone] = uid
+		}
+	}
+	m.mediaBySHA256 = make(map[string]string, len(m.mediaFiles))
+	for fid, mf := range m.mediaFiles {
+		if mf != nil && mf.SHA256 != "" {
+			m.mediaBySHA256[mf.SHA256] = fid
 		}
 	}
 	m.msgsByChannel = make(map[string][]*models.AuditMessage)
@@ -187,29 +197,30 @@ func (m *MemoryStore) saveSnapshot() {
 		return
 	}
 	snap := memorySnapshot{
-		NextID:          m.nextID,
-		Users:           m.users,
-		Invites:         m.invites,
-		Settings:        m.settings,
-		Friends:         m.friends,
-		Groups:          m.groups,
-		Messages:        m.messages,
-		MessageOrder:    m.messageOrder,
-		Folders:         m.folders,
-		QuickReplies:    m.quickReplies,
-		MediaFiles:      m.mediaFiles,
-		Releases:        m.releases,
-		Pinned:          m.pinned,
-		Reactions:       m.reactions,
-		Polls:           m.polls,
-		Scheduled:       m.scheduled,
-		ChannelPrefs:    m.channelPrefs,
-		StickerPacks:    m.stickerPacks,
-		Sessions:        m.sessions,
-		ForumTopics:     m.forumTopics,
-		MultiPins:       m.multiPins,
-		ChannelComments: m.channelComments,
-		AuditLogs:       m.auditLogs,
+		NextID:            m.nextID,
+		Users:             m.users,
+		Invites:           m.invites,
+		Settings:          m.settings,
+		Friends:           m.friends,
+		Groups:            m.groups,
+		Messages:          m.messages,
+		MessageOrder:      m.messageOrder,
+		Folders:           m.folders,
+		QuickReplies:      m.quickReplies,
+		MediaFiles:        m.mediaFiles,
+		Releases:          m.releases,
+		Pinned:            m.pinned,
+		Reactions:         m.reactions,
+		Polls:             m.polls,
+		Scheduled:         m.scheduled,
+		ChannelPrefs:      m.channelPrefs,
+		StickerPacks:      m.stickerPacks,
+		Sessions:          m.sessions,
+		ForumTopics:       m.forumTopics,
+		MultiPins:         m.multiPins,
+		ChannelComments:   m.channelComments,
+		AuditLogs:         m.auditLogs,
+		ChannelReadStates: m.channelReadStates,
 	}
 	raw, err := json.Marshal(snap)
 	m.mu.RUnlock()

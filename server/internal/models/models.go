@@ -278,20 +278,33 @@ type MessageSeenBy struct {
 }
 
 type DialogSummary struct {
-	ChannelID      string        `json:"channel_id"`
-	ChannelType    uint8         `json:"channel_type"`
-	PeerUser       *Contact      `json:"peer_user,omitempty"`
-	Group          *Group        `json:"group,omitempty"`
-	LastMessage    *AuditMessage `json:"last_message,omitempty"`
-	LastMessageAt  time.Time     `json:"last_message_at"`
-	UnreadCount    int           `json:"unread_count"`
-	IsPinned       bool          `json:"is_pinned"`
-	IsArchived     bool          `json:"is_archived"`
-	IsMuted        bool          `json:"is_muted"`
-	MarkedUnread   bool          `json:"marked_unread"`
-	ProtectContent bool          `json:"protect_content"`
-	DraftText      string        `json:"draft_text,omitempty"`
-	DraftReplyTo   string        `json:"draft_reply_to,omitempty"`
+	ChannelID           string        `json:"channel_id"`
+	ChannelType         uint8         `json:"channel_type"`
+	PeerUser            *Contact      `json:"peer_user,omitempty"`
+	Group               *Group        `json:"group,omitempty"`
+	LastMessage         *AuditMessage `json:"last_message,omitempty"`
+	LastMessageAt       time.Time     `json:"last_message_at"`
+	UnreadCount         int           `json:"unread_count"`
+	LastReadOutboxMsgID string        `json:"last_read_outbox_msg_id,omitempty"`
+	LastReadOutboxMsgAt *time.Time    `json:"last_read_outbox_msg_at,omitempty"`
+	LastReadInboxMsgID  string        `json:"last_read_inbox_msg_id,omitempty"`
+	LastReadInboxMsgAt  *time.Time    `json:"last_read_inbox_msg_at,omitempty"`
+	IsPinned            bool          `json:"is_pinned"`
+	IsArchived          bool          `json:"is_archived"`
+	IsMuted             bool          `json:"is_muted"`
+	MarkedUnread        bool          `json:"marked_unread"`
+	ProtectContent      bool          `json:"protect_content"`
+	DraftText           string        `json:"draft_text,omitempty"`
+	DraftReplyTo        string        `json:"draft_reply_to,omitempty"`
+}
+
+type ChannelReadState struct {
+	ChannelKey    string    `json:"channel_key"`
+	ChannelType   uint8     `json:"channel_type"`
+	UserUID       string    `json:"user_uid"`
+	LastReadMsgID string    `json:"last_read_msg_id"`
+	LastReadMsgTS time.Time `json:"last_read_msg_ts"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 type ForumTopic struct {
@@ -393,17 +406,27 @@ type BroadcastTarget struct {
 }
 
 type MediaFile struct {
-	FileID      string    `json:"file_id"`
-	UploaderUID string    `json:"uploader_uid"`
-	Kind        string    `json:"kind"`
-	FileName    string    `json:"file_name"`
-	MimeType    string    `json:"mime_type"`
-	SizeBytes   int64     `json:"size_bytes"`
-	SHA256      string    `json:"sha256"`
-	StorageKey  string    `json:"-"`
-	DurationMS  int       `json:"duration_ms"`
-	URL         string    `json:"url"`
-	CreatedAt   time.Time `json:"created_at"`
+	FileID         string    `json:"file_id"`
+	UploaderUID    string    `json:"uploader_uid"`
+	Kind           string    `json:"kind"`
+	FileName       string    `json:"file_name"`
+	MimeType       string    `json:"mime_type"`
+	SizeBytes      int64     `json:"size_bytes"`
+	SHA256         string    `json:"sha256"`
+	StorageKey     string    `json:"-"`
+	ThumbKey       string    `json:"-"`
+	PreviewKey     string    `json:"-"`
+	PosterKey      string    `json:"-"`
+	ThumbDataURI   string    `json:"thumb_data_uri,omitempty"`
+	Width          int       `json:"width,omitempty"`
+	Height         int       `json:"height,omitempty"`
+	FastStartReady bool      `json:"faststart_ready,omitempty"`
+	DurationMS     int       `json:"duration_ms"`
+	URL            string    `json:"url"`
+	PreviewURL     string    `json:"preview_url,omitempty"`
+	DisplayURL     string    `json:"display_url,omitempty"`
+	PosterURL      string    `json:"poster_url,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type AppRelease struct {

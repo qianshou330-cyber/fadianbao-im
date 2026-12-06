@@ -44,11 +44,12 @@ type Claims struct {
 }
 
 type Server struct {
-	cfg       config.Config
-	store     store.Store
-	messenger wukong.Messenger
-	hub       *wshub.Hub
-	router    chi.Router
+	cfg        config.Config
+	store      store.Store
+	messenger  wukong.Messenger
+	hub        *wshub.Hub
+	mediaCache *mediaMetaCache
+	router     chi.Router
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -64,10 +65,11 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		}
 	})
 	s := &Server{
-		cfg:       cfg,
-		store:     st,
-		messenger: hub,
-		hub:       hub,
+		cfg:        cfg,
+		store:      st,
+		messenger:  hub,
+		hub:        hub,
+		mediaCache: newMediaMetaCache(mediaMetaCacheCapacity),
 	}
 	s.router = s.routes()
 	return s
@@ -151,6 +153,7 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
+	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
 
 	r.Group(func(authR chi.Router) {
 		if authLimiter != nil {
@@ -230,8 +233,9 @@ func (s *Server) routes() chi.Router {
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, X-Cache-Status, X-Content-SHA256, X-Media-Variant")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -337,7 +341,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.1.0",
+		"version":         "3.2.0",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -357,7 +361,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":              "发电报",
-		"version":            "3.1.0",
+		"version":            "3.2.0",
 		"cluster_id":         s.clusterID(),
 		"ws_url":             s.cfg.PublicWSURL,
 		"api_url":            s.cfg.PublicAPIURL,
@@ -1036,10 +1040,11 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID   string   `json:"channel_id"`
-		ChannelType uint8    `json:"channel_type"`
-		LastMsgID   string   `json:"last_msg_id"`
-		MessageIDs  []string `json:"message_ids"`
+		ChannelID         string   `json:"channel_id"`
+		ChannelType       uint8    `json:"channel_type"`
+		LastMsgID         string   `json:"last_msg_id"`
+		LastReadMessageID string   `json:"last_read_message_id"`
+		MessageIDs        []string `json:"message_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1048,25 +1053,81 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.LastMsgID != "" {
-		_ = s.store.RecordMessageRead(r.Context(), req.LastMsgID, req.ChannelID, req.ChannelType, claims.UID)
+	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	lastMsgID := strings.TrimSpace(req.LastMsgID)
+	if lastMsgID == "" {
+		lastMsgID = strings.TrimSpace(req.LastReadMessageID)
+	}
+	if lastMsgID == "" && len(req.MessageIDs) > 0 {
+		for i := len(req.MessageIDs) - 1; i >= 0; i-- {
+			if mid := strings.TrimSpace(req.MessageIDs[i]); mid != "" {
+				lastMsgID = mid
+				break
+			}
+		}
+	}
+
+	auditKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	msgTS := time.Now().UTC()
+	msgSenderUID := ""
+	if lastMsgID != "" {
+		if msg, err := s.store.GetMessageByID(r.Context(), lastMsgID); err == nil && msg != nil {
+			msgTS = msg.CreatedAt
+			msgSenderUID = msg.FromUID
+		}
+	} else if req.ChannelID != "" {
+		if latest, err := s.store.GetChannelLatestMessage(r.Context(), auditKey, req.ChannelType); err == nil && latest != nil {
+			lastMsgID = latest.MessageID
+			msgTS = latest.CreatedAt
+			msgSenderUID = latest.FromUID
+		}
+	}
+
+	advancedPeerMax := false
+	if req.ChannelID != "" && lastMsgID != "" {
+		adv, err := s.store.UpsertChannelReadState(r.Context(), auditKey, req.ChannelType, claims.UID, lastMsgID, msgTS, msgSenderUID)
+		if err == nil {
+			advancedPeerMax = adv
+		}
+		_ = s.store.RecordMessageRead(r.Context(), lastMsgID, req.ChannelID, req.ChannelType, claims.UID)
 	}
 	for _, mid := range req.MessageIDs {
-		if mid != "" {
+		if mid != "" && mid != lastMsgID {
 			_ = s.store.RecordMessageRead(r.Context(), mid, req.ChannelID, req.ChannelType, claims.UID)
 		}
 	}
+
+	shouldBroadcast := req.ChannelID != "" && lastMsgID != "" && (req.ChannelType == models.ChannelTypePerson || advancedPeerMax)
 	cmdPayload, _ := json.Marshal(map[string]any{
-		"type":        models.MsgTypeRead,
-		"channel_id":  req.ChannelID,
-		"last_msg_id": req.LastMsgID,
-		"reader_uid":  claims.UID,
-		"read_at":     time.Now().UTC().Format(time.RFC3339),
+		"type":                models.MsgTypeRead,
+		"channel_id":          req.ChannelID,
+		"channel_type":        req.ChannelType,
+		"last_msg_id":         lastMsgID,
+		"last_msg_created_at": msgTS.UTC().Format(time.RFC3339Nano),
+		"reader_uid":          claims.UID,
+		"read_at":             time.Now().UTC().Format(time.RFC3339Nano),
 	})
-	if s.messenger != nil && req.ChannelID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+	if shouldBroadcast {
+		if s.messenger != nil {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+		}
+	} else if req.ChannelID != "" && lastMsgID != "" && s.hub != nil {
+		// Anti-storm: still sync unread=0 across reader's own devices without fanning out to 10,000 group members!
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+			Type:        "message.event",
+			ChannelID:   req.ChannelID,
+			ChannelType: req.ChannelType,
+			FromUID:     claims.UID,
+			Payload:     cmdPayload,
+			Timestamp:   time.Now().UnixMilli(),
+		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":              "ok",
+		"last_msg_id":         lastMsgID,
+		"last_msg_created_at": msgTS.UTC().Format(time.RFC3339Nano),
+		"broadcast":           shouldBroadcast,
+	})
 }
 
 func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
@@ -1462,6 +1523,20 @@ func (s *Server) handleRetryBroadcastTask(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"task": task})
 }
 
+func sanitizeMediaExt(filename string) string {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(filename)))
+	if ext == "" || len(ext) > 12 {
+		return ""
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return ext
+}
+
 func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	maxBytes := s.cfg.MaxUploadMB << 20
@@ -1480,7 +1555,8 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "file"
 	}
-	switch strings.ToLower(kind) {
+	kindLower := strings.ToLower(strings.TrimSpace(kind))
+	switch kindLower {
 	case "image", "photo":
 		if !s.requireFeature(w, r, "allow_send_image") {
 			return
@@ -1506,15 +1582,14 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	durationMS, _ := strconv.Atoi(r.FormValue("duration_ms"))
 
-	if err := os.MkdirAll(s.cfg.MediaDir, 0o755); err != nil {
+	tmpDir := filepath.Join(s.cfg.MediaDir, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	fileID := "f_" + randomHex(8)
-	ext := filepath.Ext(header.Filename)
-	storageKey := fileID + ext
-	dstPath := filepath.Join(s.cfg.MediaDir, storageKey)
-	dst, err := os.Create(dstPath)
+
+	tmpPath := filepath.Join(tmpDir, "up_"+randomHex(8))
+	dst, err := os.Create(tmpPath)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1523,51 +1598,243 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	written, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(file, maxBytes+1))
 	dst.Close()
 	if err != nil {
-		_ = os.Remove(dstPath)
+		_ = os.Remove(tmpPath)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if written > maxBytes {
-		_ = os.Remove(dstPath)
+		_ = os.Remove(tmpPath)
 		writeErr(w, http.StatusRequestEntityTooLarge, "文件超出大小限制")
 		return
 	}
-	mimeType := header.Header.Get("Content-Type")
+
+	shaHex := hex.EncodeToString(h.Sum(nil))
+
+	// Layer 1A: SHA-256 Content-Addressed Deduplication (instant zero-copy reuse across 10k forwards!)
+	if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil {
+		existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
+		if _, statErr := os.Stat(existingPath); statErr == nil {
+			_ = os.Remove(tmpPath)
+			s.populateMediaURLs(existing)
+			s.mediaCache.Put(existing)
+			writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
+			return
+		}
+	}
+
+	mimeType := strings.TrimSpace(header.Header.Get("Content-Type"))
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if fSniff, err := os.Open(tmpPath); err == nil {
+			buf := make([]byte, 512)
+			n, _ := fSniff.Read(buf)
+			fSniff.Close()
+			if n > 0 {
+				detected := http.DetectContentType(buf[:n])
+				if detected != "" && detected != "application/octet-stream" {
+					mimeType = detected
+				}
+			}
+		}
+	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	mf := &models.MediaFile{
-		FileID:      fileID,
-		UploaderUID: claims.UID,
-		Kind:        kind,
-		FileName:    header.Filename,
-		MimeType:    mimeType,
-		SizeBytes:   written,
-		SHA256:      hex.EncodeToString(h.Sum(nil)),
-		StorageKey:  storageKey,
-		DurationMS:  durationMS,
-		URL:         strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + fileID,
-	}
-	if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
-		_ = os.Remove(dstPath)
+	mimeLower := strings.ToLower(mimeType)
+
+	ext := sanitizeMediaExt(header.Filename)
+	blobBaseRel := filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex))
+	storageKey := blobBaseRel + ext
+	dstPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(storageKey))
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		_ = os.Remove(tmpPath)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var thumbKey, previewKey, posterKey, thumbDataURI string
+	var width, height int
+	var fastStartReady bool
+
+	// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px)
+	isImage := strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar"
+	if isImage && mimeLower != "image/svg+xml" {
+		if mimeLower == "image/gif" {
+			// Preserve animation on GIF originals, only generate instant 0ms micro blur placeholder
+			if rawBytes, err := os.ReadFile(dstPath); err == nil && len(rawBytes) <= 16<<20 {
+				thumbDataURI, width, height = generateMicroThumbFromBytes(rawBytes)
+			}
+		} else {
+			tk, pk, uri, wPx, hPx, ok := generateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
+			if ok {
+				thumbKey = filepath.ToSlash(tk)
+				previewKey = filepath.ToSlash(pk)
+				thumbDataURI = uri
+				width = wPx
+				height = hPx
+			}
+		}
+	}
+
+	// Layer 1C: Pure-Go MP4/MOV moov FastStart relocation for <400ms HTTP 206 video playback!
+	isVideo := strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || kindLower == "video" || kindLower == "video_note"
+	if isVideo {
+		if _, fsReady, err := relocateMP4MoovFastStart(dstPath); err == nil && fsReady {
+			fastStartReady = true
+		}
+		// Optional client-captured first-frame video poster (0ms poster & blur preview!)
+		if posterFile, _, pErr := r.FormFile("poster"); pErr == nil {
+			posterBytes, readErr := io.ReadAll(io.LimitReader(posterFile, 2<<20))
+			posterFile.Close()
+			if readErr == nil && len(posterBytes) > 0 {
+				pRel := blobBaseRel + "_poster.jpg"
+				pAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pRel))
+				if err := atomicWriteFile(pAbs, posterBytes); err == nil {
+					posterKey = filepath.ToSlash(pRel)
+					uri, pw, ph := generateMicroThumbFromBytes(posterBytes)
+					if uri != "" {
+						thumbDataURI = uri
+					}
+					if pw > 0 && ph > 0 {
+						width, height = pw, ph
+					}
+				}
+			}
+		}
+	}
+
+	fileID := "f_" + randomHex(8)
+	mf := &models.MediaFile{
+		FileID:         fileID,
+		UploaderUID:    claims.UID,
+		Kind:           kind,
+		FileName:       header.Filename,
+		MimeType:       mimeType,
+		SizeBytes:      written,
+		SHA256:         shaHex,
+		StorageKey:     storageKey,
+		ThumbKey:       thumbKey,
+		PreviewKey:     previewKey,
+		PosterKey:      posterKey,
+		ThumbDataURI:   thumbDataURI,
+		Width:          width,
+		Height:         height,
+		FastStartReady: fastStartReady,
+		DurationMS:     durationMS,
+	}
+	if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.populateMediaURLs(mf)
+	s.mediaCache.Put(mf)
 	writeJSON(w, http.StatusCreated, map[string]any{"file": mf})
 }
 
 func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	fileID := chi.URLParam(r, "fileID")
-	mf, err := s.store.GetMediaFile(r.Context(), fileID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "file not found")
+	variant := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("v")))
+	if variant != "" && variant != "m" && variant != "x" && variant != "poster" {
+		variant = ""
+	}
+
+	// Enforce HMAC signature verification whenever signed query parameters are present
+	sig := strings.TrimSpace(r.URL.Query().Get("sig"))
+	expStr := strings.TrimSpace(r.URL.Query().Get("exp"))
+	if sig != "" || expStr != "" {
+		if !s.verifyMediaSignature(fileID, variant, expStr, sig) {
+			writeErr(w, http.StatusForbidden, "invalid or expired media signature")
+			return
+		}
+	}
+
+	// Layer 3A: 50,000-entry O(1) in-memory LRU cache -> 0 DB hits under 10k concurrency!
+	mf, ok := s.mediaCache.Get(fileID)
+	if !ok {
+		var err error
+		mf, err = s.store.GetMediaFile(r.Context(), fileID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		s.mediaCache.Put(mf)
+	}
+
+	relKey := mf.StorageKey
+	contentType := mf.MimeType
+	etagSuffix := "orig"
+	switch variant {
+	case "m":
+		if mf.ThumbKey != "" {
+			relKey = mf.ThumbKey
+			contentType = "image/jpeg"
+			etagSuffix = "m"
+		}
+	case "x":
+		if mf.PreviewKey != "" {
+			relKey = mf.PreviewKey
+			contentType = "image/jpeg"
+			etagSuffix = "x"
+		}
+	case "poster":
+		if mf.PosterKey != "" {
+			relKey = mf.PosterKey
+			contentType = "image/jpeg"
+			etagSuffix = "poster"
+		}
+	}
+
+	relKey = filepath.ToSlash(filepath.Clean(relKey))
+	if strings.HasPrefix(relKey, "..") || strings.HasPrefix(relKey, "/") {
+		writeErr(w, http.StatusBadRequest, "invalid media key")
 		return
 	}
-	fullPath := filepath.Join(s.cfg.MediaDir, mf.StorageKey)
-	w.Header().Set("Content-Type", mf.MimeType)
+
+	etagHash := mf.SHA256
+	if etagHash == "" {
+		etagHash = mf.FileID
+	}
+	etag := fmt.Sprintf("\"%s-%s\"", etagHash, etagSuffix)
+
+	// Layer 3B: Immutable CDN / Browser / Nginx Cache Headers + 0-I/O 304 Not Modified
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-SHA256", mf.SHA256)
+	w.Header().Set("X-Media-Variant", etagSuffix)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mf.FileName))
-	http.ServeFile(w, r, fullPath)
+
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == "W/"+etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	// Layer 3C: Optional Nginx X-Accel-Redirect kernel sendfile() zero-copy offloading
+	if prefix := strings.TrimRight(strings.TrimSpace(s.cfg.XAccelMediaPrefix), "/"); prefix != "" && r.Header.Get("X-Bypass-Accel") == "" {
+		w.Header().Set("X-Accel-Redirect", prefix+"/"+strings.TrimLeft(relKey, "/"))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Layer 2: Direct HTTP 206 Partial Content Range streaming via http.ServeContent
+	fullPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+	f, err := os.Open(fullPath)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "media object missing")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	http.ServeContent(w, r, mf.FileName, st.ModTime(), f)
 }
 
 func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {

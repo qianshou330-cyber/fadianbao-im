@@ -173,6 +173,12 @@ type Store interface {
 	IsUsernameAvailable(ctx context.Context, username string) (bool, error)
 	DeleteForumTopic(ctx context.Context, groupID, topicID string) error
 	UpdateScheduledMessageTime(ctx context.Context, ownerUID, id string, sendAt time.Time) (*models.ScheduledMessage, error)
+
+	// v3.2.0: SHA-256 Media Dedup & O(1) Channel Read Watermarks (Double Check ✓✓)
+	GetMediaFileBySHA256(ctx context.Context, sha256 string) (*models.MediaFile, error)
+	UpsertChannelReadState(ctx context.Context, channelKey string, channelType uint8, readerUID, msgID string, msgTS time.Time, msgSenderUID string) (advancedPeerMax bool, err error)
+	GetChannelLatestMessage(ctx context.Context, channelKey string, channelType uint8) (*models.AuditMessage, error)
+	GetMessageByID(ctx context.Context, messageID string) (*models.AuditMessage, error)
 }
 
 func DefaultSettings() models.SystemSettings {

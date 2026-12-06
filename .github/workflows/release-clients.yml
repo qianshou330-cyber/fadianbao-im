@@ -1,4 +1,4 @@
-name: Build & Verify FaDianBao v3.1 Clients (Windows EXE + Android APK)
+name: Build & Verify FaDianBao v3.2 Clients (Windows EXE + Android APK)
 
 on:
   push:
@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 3.1.0)"
+        description: "Release version (e.g. 3.2.0)"
         required: false
-        default: "3.1.0"
+        default: "3.2.0"
 
 permissions:
   contents: write
 
 env:
-  APP_VERSION: ${{ github.event.inputs.version || '3.1.0' }}
+  APP_VERSION: ${{ github.event.inputs.version || '3.2.0' }}
 
 jobs:
   build-windows:
@@ -192,8 +192,8 @@ jobs:
           {
             "brand": "发电报",
             "version_name": "${APP_VERSION}",
-            "version_code": 6,
-            "changelog": "v3.1.0 商业旗舰版：1) 全面换装全新曜石黑纯白立体纸飞机品牌视觉（覆盖 Windows/Web/Android/管理后台）；2) 全新极简商业版登录体验，默认直连在线生产集群，输入账号密码即登即聊；3) 独立管理后台新增 26 项前后端双向生效功能总控开关（WebSocket 毫秒热下发 + 接口 403 硬拦截 + 管理员特权豁免）；4) 全量打通云端草稿同步、置顶/归档/静音/标未读、定时消息、日历跳转、已读回执与群已读名单、无损原图转发、群权限禁言头衔与邀请链接治理、黑名单、话题增删改等 18 项原生高频能力，并扩充 550+ 条简体中文界面词条；5) 底层全面升级至 50,000 好友 / 50,000 成员大群 / 百万消息 60fps 丝滑架构（分页会话、分页群成员、Keyset 游标分页、16 分片零拷贝在线广播与视口按需在线订阅）。",
+            "version_code": 7,
+            "changelog": "v3.2.0 万人并发秒开音视频与原生双对钩已读升级：1) 全链路 6 层音视频秒开加速架构（SHA-256 内容寻址零冗余去重 + 纯 Go 三档图片金字塔 32px 瞬现微缩图/480px 聊天气泡/1280px 高清预览 + 纯 Go MP4 moov 前置 FastStart 重排 + 视频首帧封面抓取）；2) 播放引擎直连 HMAC 签名 HTTP 206 Range 分片流，彻底绕过浏览器全文件内存缓冲，配合服务端 50,000 条零 DB 命中 LRU 缓存与 Nginx 1MB 分片防雪崩缓存（proxy_cache_lock），支持万人同抢热点视频/图片秒级打开；3) 完整补齐官方原生已读双对钩（✓ → ✓✓）动效与持久化水位（1v1 毫秒级实时翻勾、刷新不丢失、真实未读角标计数、多端已读同步与万人大群首读单次防风暴推送）。",
             "windows": {
               "file": "${WIN_EXE}",
               "sha256": "${WIN_SHA}",
@@ -215,30 +215,24 @@ jobs:
           TAG="v${APP_VERSION}"
           REPO="${{ github.repository }}"
           cat > release_notes.md <<EOF
-          ## 发电报 (FaDianBao) ${TAG} — 商业旗舰版：全新品牌视觉 · 26 项功能总控 · 5 万人大群 60fps 架构
+          ## 发电报 (FaDianBao) ${TAG} — 万人并发音视频秒开架构 · 原生双对钩已读回执（✓ → ✓✓）
 
-          本次 \`v3.1.0\` 为全链路商业化旗舰升级，桌面端（Windows \`.exe\`）、网页端、Android 客户端与独立企业级管理后台全面焕新，开箱直连云端生产节点，输入账号密码即可即时开聊。
+          本次 \`v3.2.0\` 面向高并发万人大群多媒体场景与原生聊天质感进行深度底层重构，全面涵盖 Windows 桌面端（\`.exe\`）、网页端、Android 客户端与云端服务端。
 
-          ### 1. 全新曜石黑立体纸飞机品牌视觉 + 极简商业版界面
-          - **全端统一换标**：Windows 安装包与任务栏图标、桌面端、网页端 Favicon、Android 自适应启动图标及管理后台全面更新为曜石黑纯白立体纸飞机 Logo。
-          - **极简纯净登录页**：去除了所有开发调试信息、服务器地址暴露框与管理后台外链，打开即输入账号密码秒登；点击版本号 5 次可呼出隐藏的网络线路高级设置。
-          - **550+ 条简体中文化**：全界面覆盖聊天、群治理、投票、定时消息、黑名单、设置与提示词条。
+          ### 1. 万人并发图片 & 视频秒级打开（全链路 6 层加速管线）
+          - **SHA-256 内容寻址去重 + 三档图片金字塔**：上传图片自动生成 \`32px\` Base64 瞬现模糊图（\`0ms\` 占位）、\`480px\` 聊天气泡缩略图（\`~25KB\`）、\`1280px\` 高清预览图（\`~110KB\`）与无损原图，万人转发同一文件零重复存储与编码。
+          - **纯 Go MP4 \`moov\` FastStart 重排 + 首帧封面抓取**：上传视频自动将 MP4 索引头前置并修正 \`stco/co64\` 偏移量，同时提取视频首帧封面，无需等待全片下载即可在首帧分片到达时瞬间起播。
+          - **直连 HTTP \`206 Partial Content\` 分片流**：绕过浏览器全量 Blob 内存下载，配合 7 天稳定窗口 HMAC 签名链接、\`Cache-Control: immutable\`、服务端 \`50,000\` 条 LRU 元数据零 DB 缓存及 Nginx 防雪崩分片缓存（\`proxy_cache_lock\`），万人同时打开同一热点图片或视频依然丝滑秒开，并支持 \`MEDIA_CDN_BASE_URL\` 零代码无缝接入全球 CDN。
 
-          ### 2. 管理后台 26 项全功能实时总控（前后端双向硬拦截）
-          - 独立管理后台新增「功能总控开关」面板，涵盖发送图片、原图无损发送、文件、语音、视频、贴纸动图、链接预览、音视频通话、屏幕共享、正在输入、在线状态、已读回执、表情回应、加好友、建群、建频道、投票、话题、编辑消息、撤回、转发、阅后即焚、开放注册、全局防转发防保存及多账号切换共 **26 项开关**。
-          - 开关保存后通过 WebSocket \`config.updated\` 实时推送，在线客户端 1 秒内动态隐藏/恢复入口，服务端同步执行 HTTP \`403\` 拦截，并支持管理员豁免开关。
-
-          ### 3. 50,000+ 好友与 50,000+ 成员大群 60fps 高并发架构
-          - 会话列表升级为 \`GET /api/v1/dialogs\` 游标分页，群成员升级为 \`GET /api/v1/groups/{id}/members\` 分页检索，消息历史升级为 \`before_ts\` Keyset 索引分页。
-          - WebSocket Hub 升级为 16 分片零拷贝在线成员定向扇出与视口按需 \`presence.subscribe\`，配合前端 16ms RAF 合帧调度与 LRU 缓存上限，彻底消除万人大群卡顿与内存膨胀。
-
-          ### 4. 18 项原生高阶能力全链路贯通
-          - 全面贯通云端草稿多端同步、会话置顶/归档/静音/标未读、定时消息增删改与立即发送、按日期跳转、群消息已读名单（Seen By）、原媒体转发、一键取消全部置顶、表情回应详情、结束投票、群头像与群禁言/头衔/解散/防保存、邀请链接预览与重置、话题编辑与删除、频道评论区、黑名单拦截、联系人备注与删除、用户名查重修改以及自定义壁纸上传。
+          ### 2. 官方原生已读双对钩（✓ → ✓✓）与未读精准同步
+          - **实时动态翻勾**：消息发出后显示单对钩（\`✓\`），对方打开并阅读会话后通过 WebSocket 实时下发已读水位，聊天气泡与左侧会话列表同步呈现原生 \`✓ → ✓✓\` 动效。
+          - **持久化水位与真实未读角标**：新增 \`channel_read_states\` 水位表，刷新页面或重登后已读双对钩完整保留，会话列表精准展示未读消息数并支持多端已读实时清零。
+          - **万人大群已读防风暴**：大群场景下仅在首位非发送者阅读推进水位时广播一次，彻底杜绝 10,000 人同时阅读触发广播风暴。
 
           ### 下载清单
           - **Windows x64 桌面端安装包（推荐）**：\`FaDianBao-Setup-${APP_VERSION}.exe\`
           - **Windows x64 绿色免安装版**：\`FaDianBao-Windows-Portable-${APP_VERSION}.zip\`
-          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=6\`）
+          - **Android 客户端安装包**：\`FaDianBao-Android-${APP_VERSION}.apk\`（\`com.fadianbao.im\`，\`versionCode=7\`）
           - **校验与更新清单**：\`update-manifest.json\`、\`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then

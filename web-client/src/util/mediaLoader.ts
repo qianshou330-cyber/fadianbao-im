@@ -11,6 +11,7 @@ import {
   DEBUG, MEDIA_CACHE_DISABLED, MEDIA_CACHE_NAME,
   MEDIA_CACHE_NAME_AVATARS,
 } from '../config';
+import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
 import { callApi, cancelApiProgress } from '../api/gramjs';
 import {
   IS_OPUS_SUPPORTED, IS_PROGRESSIVE_SUPPORTED,
@@ -46,6 +47,11 @@ export function fetch<T extends ApiMediaFormat>(
   callbackUniqueId?: string,
 ): Promise<ApiPreparedMedia> {
   if (mediaFormat === ApiMediaFormat.Progressive) {
+    // v3.2.0: Direct HTTP 206 Partial Content Range streaming (0 JS RAM buffering, works on HTTP & HTTPS!)
+    const directUrl = resolveDirectStreamUrl(url);
+    if (directUrl) {
+      return Promise.resolve(directUrl);
+    }
     return (
       IS_PROGRESSIVE_SUPPORTED
         ? Promise.resolve(getProgressiveUrl(url))
@@ -54,6 +60,10 @@ export function fetch<T extends ApiMediaFormat>(
   }
 
   if (mediaFormat === ApiMediaFormat.DownloadUrl) {
+    const directUrl = resolveDirectStreamUrl(url);
+    if (directUrl) {
+      return Promise.resolve(directUrl);
+    }
     return (
       IS_PROGRESSIVE_SUPPORTED
         ? Promise.resolve(getDownloadUrl(url))

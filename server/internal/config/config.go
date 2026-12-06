@@ -28,6 +28,8 @@ type Config struct {
 	AdminDistDir        string
 	WebDistDir          string
 	DefaultRegMode      string
+	MediaCDNBaseURL     string
+	XAccelMediaPrefix   string
 }
 
 func Load() Config {
@@ -76,6 +78,8 @@ func Load() Config {
 		AdminDistDir:        strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
 		WebDistDir:          strings.TrimSpace(os.Getenv("WEB_DIST_DIR")),
 		DefaultRegMode:      regMode,
+		MediaCDNBaseURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("MEDIA_CDN_BASE_URL")), "/"),
+		XAccelMediaPrefix:   strings.TrimRight(strings.TrimSpace(os.Getenv("X_ACCEL_MEDIA_PREFIX")), "/"),
 	}
 }
 

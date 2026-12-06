@@ -4,8 +4,8 @@ app_name: "发电报"
 app_name_en: "FaDianBao"
 app_subtitle: "安全极速即时通讯"
 package_id: "com.fadianbao.im"
-version_name: "3.1.0"
-version_code: 6
+version_name: "3.2.0"
+version_code: 7
 default_api_url: "http://127.0.0.1:8080"
 default_ws_url: "ws://127.0.0.1:8080"
 # 生产部署前用 `go run ./cmd/route-signer keygen` 生成专属密钥对并将公钥填入此处
