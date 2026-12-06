@@ -101,7 +101,8 @@ jobs:
             "$installDir\data\flutter_assets\assets\icons\tg_placeholder\menu.png",
             "$installDir\data\flutter_assets\assets\icons\tg_placeholder\send.png",
             "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\greeting.tgs",
-            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\pack_daily_01.tgs",
+            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\cake.tgs",
+            "$installDir\data\flutter_assets\assets\stickers\tg_placeholder\toast_copy.tgs",
             "$installDir\unins000.exe"
           )
           foreach ($f in $required) {
