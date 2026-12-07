@@ -349,7 +349,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.4.2",
+		"version":         "4.0.0",
+		"mtproto_enabled": s.cfg.MTProtoListenAddr != "",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -371,7 +372,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.TranslateAPIKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                    "发电报",
-		"version":                  "3.4.2",
+		"version":                  "4.0.0",
 		"cluster_id":               s.clusterID(),
 		"ws_url":                   s.cfg.PublicWSURL,
 		"api_url":                  s.cfg.PublicAPIURL,

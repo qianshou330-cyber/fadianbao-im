@@ -919,3 +919,12 @@ type MessageSearchFilter struct {
 	Limit       int
 	AllowedKeys map[string]struct{} // when global search (ChannelKey == ""), restrict to channels user can access
 }
+
+// MTProtoAuthKey persists negotiated 2048-bit MTProto 2.0 session keys across server restarts.
+type MTProtoAuthKey struct {
+	AuthKeyID int64     `json:"auth_key_id"`
+	AuthKey   []byte    `json:"auth_key"`
+	UserUID   string    `json:"user_uid"`
+	Layer     int       `json:"layer"`
+	UpdatedAt time.Time `json:"updated_at"`
+}

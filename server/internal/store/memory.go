@@ -86,6 +86,7 @@ type MemoryStore struct {
 	groupCallMembers   map[string]map[string]models.GroupCallParticipant // callID -> uid -> participant
 	webPushSubs        map[string]*models.WebPushSubscription            // endpoint -> sub
 	systemKV           map[string]string                                 // key -> val
+	mtprotoAuthKeys    map[int64]*models.MTProtoAuthKey                  // authKeyID -> key
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -869,4 +870,66 @@ func (m *MemoryStore) GetLatestRelease(_ context.Context, platform string) (*mod
 		return nil, ErrNotFound
 	}
 	return best, nil
+}
+
+func (m *MemoryStore) UpsertMTProtoAuthKey(_ context.Context, k *models.MTProtoAuthKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mtprotoAuthKeys == nil {
+		m.mtprotoAuthKeys = make(map[int64]*models.MTProtoAuthKey)
+	}
+	cp := *k
+	cp.AuthKey = append([]byte(nil), k.AuthKey...)
+	if cp.Layer <= 0 {
+		cp.Layer = 236
+	}
+	if prev, ok := m.mtprotoAuthKeys[k.AuthKeyID]; ok && cp.UserUID == "" {
+		cp.UserUID = prev.UserUID
+	}
+	cp.UpdatedAt = time.Now()
+	m.mtprotoAuthKeys[k.AuthKeyID] = &cp
+	k.UpdatedAt = cp.UpdatedAt
+	return nil
+}
+
+func (m *MemoryStore) GetMTProtoAuthKey(_ context.Context, authKeyID int64) (*models.MTProtoAuthKey, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.mtprotoAuthKeys == nil {
+		return nil, ErrNotFound
+	}
+	k, ok := m.mtprotoAuthKeys[authKeyID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *k
+	cp.AuthKey = append([]byte(nil), k.AuthKey...)
+	return &cp, nil
+}
+
+func (m *MemoryStore) BindMTProtoAuthKeyUser(_ context.Context, authKeyID int64, userUID string, layer int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mtprotoAuthKeys == nil {
+		return ErrNotFound
+	}
+	k, ok := m.mtprotoAuthKeys[authKeyID]
+	if !ok {
+		return ErrNotFound
+	}
+	k.UserUID = userUID
+	if layer > 0 {
+		k.Layer = layer
+	}
+	k.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MemoryStore) DeleteMTProtoAuthKey(_ context.Context, authKeyID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mtprotoAuthKeys != nil {
+		delete(m.mtprotoAuthKeys, authKeyID)
+	}
+	return nil
 }

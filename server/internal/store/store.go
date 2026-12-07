@@ -305,6 +305,12 @@ type Store interface {
 	ListWebPushSubscriptions(ctx context.Context, userUID string) ([]models.WebPushSubscription, error)
 	GetSystemKV(ctx context.Context, key string) (string, error)
 	SetSystemKV(ctx context.Context, key, val string) error
+
+	// v4.0.0: Persistent MTProto 2.0 Auth Keys for native C++/Qt Desktop clients
+	UpsertMTProtoAuthKey(ctx context.Context, k *models.MTProtoAuthKey) error
+	GetMTProtoAuthKey(ctx context.Context, authKeyID int64) (*models.MTProtoAuthKey, error)
+	BindMTProtoAuthKeyUser(ctx context.Context, authKeyID int64, userUID string, layer int) error
+	DeleteMTProtoAuthKey(ctx context.Context, authKeyID int64) error
 }
 
 func DefaultSettings() models.SystemSettings {

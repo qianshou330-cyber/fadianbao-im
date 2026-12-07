@@ -1,0 +1,867 @@
+package mtproto
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fadianbao/server/internal/api"
+	"fadianbao/server/internal/config"
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/clock"
+	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
+	"github.com/gotd/td/proto/codec"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+	"github.com/gotd/td/transport"
+)
+
+// Gateway is the unified Layer 236 MTProto 2.0 server running inside im-api.
+// It shares the exact PostgreSQL store, /data/media filesystem, RegisterUserWithInvite domain
+// service, and real-time wshub.Hub with Web Client and Admin Console.
+type Gateway struct {
+	cfg      config.Config
+	store    store.Store
+	hub      *wshub.Hub
+	apiSrv   *api.Server
+	rsaKey   *rsa.PrivateKey
+	cipher   crypto.Cipher
+	msgIDGen *proto.MessageIDGen
+	idMap    *IDMapper
+	typesMap map[uint32]string
+
+	dcID       int
+	publicHost string
+	publicPort int
+
+	mu             sync.RWMutex
+	authKeys       map[int64]*authKeyEntry         // authKeyID -> entry
+	liveSessions   map[int64]*liveSession          // sessionID -> active connection
+	sessionsByUser map[string]map[int64]*liveSession // uid -> sessionID -> liveSession
+
+	uploadsMu sync.Mutex
+	uploads   map[uploadKey]*uploadBuffer
+
+	ptsCounter atomic.Int64
+	seqCounter atomic.Int64
+	qtsCounter atomic.Int64
+}
+
+type authKeyEntry struct {
+	Key     crypto.AuthKey
+	KeyID64 int64
+	UserUID string
+	Layer   int
+	Salt    int64
+}
+
+type liveSession struct {
+	SessionID   int64
+	AuthKeyID64 int64
+	AuthKey     crypto.AuthKey
+	Salt        int64
+	UserUID     string
+	Layer       int
+	Conn        *mtConn
+
+	mu          sync.Mutex
+	seqNo       int32
+	sentCreated bool
+}
+
+func (s *liveSession) nextSeqNo(contentRelated bool) int32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.seqNo
+	if contentRelated {
+		s.seqNo++
+		return n*2 + 1
+	}
+	return n * 2
+}
+
+type reqCtx struct {
+	ctx     context.Context
+	session *liveSession
+	msgID   int64
+	buf     *bin.Buffer
+}
+
+type uploadKey struct {
+	AuthKeyID int64
+	FileID    int64
+}
+
+type uploadBuffer struct {
+	parts      map[int][]byte
+	totalParts int
+	createdAt  time.Time
+}
+
+// Options configures optional overrides (used in tests and embedded startup).
+type Options struct {
+	RSAKey     *rsa.PrivateKey
+	PublicHost string
+	PublicPort int
+	DCID       int
+}
+
+func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.Server, opts *Options) (*Gateway, error) {
+	var priv *rsa.PrivateKey
+	if opts != nil && opts.RSAKey != nil {
+		priv = opts.RSAKey
+	} else {
+		k, err := loadRSAPrivateKey(cfg.MTProtoRSAPrivateKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load MTProto RSA private key (%s): %w", cfg.MTProtoRSAPrivateKeyFile, err)
+		}
+		priv = k
+	}
+
+	dcID := 1
+	pubHost := cfg.MTProtoPublicHost
+	pubPort := cfg.MTProtoPublicPort
+	if opts != nil {
+		if opts.DCID > 0 {
+			dcID = opts.DCID
+		}
+		if opts.PublicHost != "" {
+			pubHost = opts.PublicHost
+		}
+		if opts.PublicPort > 0 {
+			pubPort = opts.PublicPort
+		}
+	}
+	if pubHost == "" {
+		pubHost = "127.0.0.1"
+	}
+	if pubPort <= 0 {
+		pubPort = 18802
+	}
+
+	g := &Gateway{
+		cfg:            cfg,
+		store:          st,
+		hub:            hub,
+		apiSrv:         apiSrv,
+		rsaKey:         priv,
+		cipher:         crypto.NewServerCipher(rand.Reader),
+		msgIDGen:       proto.NewMessageIDGen(clock.System.Now),
+		idMap:          NewIDMapper(cfg.JWTSecret),
+		typesMap:       tg.TypesMap(),
+		dcID:           dcID,
+		publicHost:     pubHost,
+		publicPort:     pubPort,
+		authKeys:       make(map[int64]*authKeyEntry),
+		liveSessions:   make(map[int64]*liveSession),
+		sessionsByUser: make(map[string]map[int64]*liveSession),
+		uploads:        make(map[uploadKey]*uploadBuffer),
+	}
+	g.ptsCounter.Store(100)
+	g.seqCounter.Store(1)
+	g.qtsCounter.Store(1)
+
+	g.idMap.SeedFromStore(context.Background(), st)
+	if hub != nil {
+		hub.AddEventListener(g.onHubEvent)
+	}
+	return g, nil
+}
+
+func loadRSAPrivateKey(path string) (*rsa.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, errors.New("invalid PEM block")
+	}
+	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return k, nil
+	}
+	anyKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	rsaK, ok := anyKey.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("PEM key is not RSA")
+	}
+	return rsaK, nil
+}
+
+// ListenAndServe starts accepting MTProto 2.0 TCP connections on addr until ctx is cancelled.
+func (g *Gateway) ListenAndServe(ctx context.Context, addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("发电报 MTProto 2.0 Gateway (Layer %d, DC=%d) listening on %s (advertised %s:%d)",
+		tg.Layer, g.dcID, ln.Addr().String(), g.publicHost, g.publicPort)
+	return g.Serve(ctx, ln)
+}
+
+func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
+	defer ln.Close()
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return err
+		}
+		if tc, ok := raw.(*net.TCPConn); ok {
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(30 * time.Second)
+			_ = tc.SetNoDelay(true)
+		}
+		go g.handleRawConn(ctx, raw)
+	}
+}
+
+func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
+	defer raw.Close()
+
+	conn, protoName, err := acceptMTProtoConn(raw)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = protoName
+
+	var connSessions []int64
+	defer func() {
+		for _, sid := range connSessions {
+			g.unregisterLiveSession(sid, conn)
+		}
+	}()
+
+	b := new(bin.Buffer)
+	for {
+		b.Reset()
+		if err := conn.Recv(ctx, b); err != nil {
+			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
+				// Normal client disconnect or idle close
+			}
+			return
+		}
+		if b.Len() < 8 {
+			continue
+		}
+
+		var authKeyIDBytes [8]byte
+		if err := b.PeekN(authKeyIDBytes[:], 8); err != nil {
+			return
+		}
+		authKeyID64 := int64(binary.LittleEndian.Uint64(authKeyIDBytes[:]))
+
+		if authKeyID64 == 0 {
+			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange
+			connDC := conn.dcID
+			if connDC <= 0 {
+				connDC = g.dcID
+			}
+			buffered := newBufferedConn(conn)
+			buffered.push(b.Copy())
+			res, err := exchange.NewExchanger(exchangeFilterConn{Conn: buffered}, connDC).
+				WithClock(clock.System).
+				WithRand(rand.Reader).
+				Server(exchange.PrivateKey{RSA: g.rsaKey}).
+				Run(ctx)
+			if err != nil {
+				log.Printf("[mtproto] dh exchange failed remote=%s proto=%s dc=%d err=%v", conn.RemoteAddr(), protoName, connDC, err)
+				var exErr *exchange.ServerExchangeError
+				if errors.As(err, &exErr) {
+					_ = g.sendProtoError(ctx, conn, exErr.Code)
+					return
+				}
+				return
+			}
+			g.saveAuthKey(ctx, res.Key, res.ServerSalt)
+			continue
+		}
+
+		entry, ok := g.lookupAuthKey(ctx, authKeyID64)
+		if !ok {
+			_ = g.sendProtoError(ctx, conn, codec.CodeAuthKeyNotFound)
+			continue
+		}
+
+		encMsg := &crypto.EncryptedMessage{}
+		if err := encMsg.DecodeWithoutCopy(b); err != nil {
+			return
+		}
+		plain, err := g.cipher.Decrypt(entry.Key, encMsg)
+		if err != nil {
+			_ = g.sendProtoError(ctx, conn, codec.CodeAuthKeyNotFound)
+			continue
+		}
+
+		sess, isNew := g.ensureLiveSession(plain.SessionID, entry, conn)
+		if isNew {
+			connSessions = append(connSessions, plain.SessionID)
+		}
+
+		sess.mu.Lock()
+		needCreated := !sess.sentCreated
+		if needCreated {
+			sess.sentCreated = true
+		}
+		sess.mu.Unlock()
+		if needCreated {
+			_ = g.sendEncrypted(ctx, sess, proto.MessageFromServer, true, &mt.NewSessionCreated{
+				FirstMsgID: plain.MessageID,
+				UniqueID:   plain.SessionID ^ plain.MessageID,
+				ServerSalt: sess.Salt,
+			})
+		}
+
+		reqBuf := &bin.Buffer{Buf: append([]byte(nil), plain.Data()...)}
+		if err := g.dispatchEnvelope(&reqCtx{
+			ctx:     ctx,
+			session: sess,
+			msgID:   plain.MessageID,
+			buf:     reqBuf,
+		}); err != nil {
+			log.Printf("[mtproto] dispatch err uid=%s: %v", sess.UserUID, err)
+		}
+	}
+}
+
+func (g *Gateway) saveAuthKey(ctx context.Context, k crypto.AuthKey, salt int64) *authKeyEntry {
+	id64 := int64(binary.LittleEndian.Uint64(k.ID[:]))
+	if salt == 0 {
+		salt = id64
+	}
+	entry := &authKeyEntry{
+		Key:     k,
+		KeyID64: id64,
+		Layer:   tg.Layer,
+		Salt:    salt,
+	}
+	g.mu.Lock()
+	g.authKeys[id64] = entry
+	g.mu.Unlock()
+
+	if g.store != nil {
+		_ = g.store.UpsertMTProtoAuthKey(ctx, &models.MTProtoAuthKey{
+			AuthKeyID: id64,
+			AuthKey:   k.Value[:],
+			Layer:     tg.Layer,
+		})
+	}
+	return entry
+}
+
+func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry, bool) {
+	g.mu.RLock()
+	if e, ok := g.authKeys[id64]; ok {
+		g.mu.RUnlock()
+		return e, true
+	}
+	g.mu.RUnlock()
+
+	if g.store == nil {
+		return nil, false
+	}
+	rec, err := g.store.GetMTProtoAuthKey(ctx, id64)
+	if err != nil || rec == nil || len(rec.AuthKey) != 256 {
+		return nil, false
+	}
+	var rawKey crypto.Key
+	copy(rawKey[:], rec.AuthKey)
+	ak := rawKey.WithID()
+	entry := &authKeyEntry{
+		Key:     ak,
+		KeyID64: id64,
+		UserUID: rec.UserUID,
+		Layer:   rec.Layer,
+		Salt:    id64,
+	}
+	if entry.Layer <= 0 {
+		entry.Layer = tg.Layer
+	}
+	g.mu.Lock()
+	g.authKeys[id64] = entry
+	g.mu.Unlock()
+	return entry, true
+}
+
+func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid string) {
+	g.mu.Lock()
+	oldUID := sess.UserUID
+	if oldUID != "" && oldUID != uid {
+		if m := g.sessionsByUser[oldUID]; m != nil {
+			delete(m, sess.SessionID)
+			if len(m) == 0 {
+				delete(g.sessionsByUser, oldUID)
+			}
+		}
+	}
+	sess.UserUID = uid
+	if entry, ok := g.authKeys[sess.AuthKeyID64]; ok {
+		entry.UserUID = uid
+	}
+	if uid != "" {
+		if g.sessionsByUser[uid] == nil {
+			g.sessionsByUser[uid] = make(map[int64]*liveSession)
+		}
+		g.sessionsByUser[uid][sess.SessionID] = sess
+	}
+	g.mu.Unlock()
+
+	if g.store != nil {
+		_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, sess.Layer)
+	}
+}
+
+func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *mtConn) (*liveSession, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if existing, ok := g.liveSessions[sessionID]; ok {
+		existing.Conn = conn
+		if existing.UserUID == "" && entry.UserUID != "" {
+			existing.UserUID = entry.UserUID
+			if g.sessionsByUser[entry.UserUID] == nil {
+				g.sessionsByUser[entry.UserUID] = make(map[int64]*liveSession)
+			}
+			g.sessionsByUser[entry.UserUID][sessionID] = existing
+		}
+		return existing, false
+	}
+	sess := &liveSession{
+		SessionID:   sessionID,
+		AuthKeyID64: entry.KeyID64,
+		AuthKey:     entry.Key,
+		Salt:        entry.Salt,
+		UserUID:     entry.UserUID,
+		Layer:       entry.Layer,
+		Conn:        conn,
+	}
+	g.liveSessions[sessionID] = sess
+	if sess.UserUID != "" {
+		if g.sessionsByUser[sess.UserUID] == nil {
+			g.sessionsByUser[sess.UserUID] = make(map[int64]*liveSession)
+		}
+		g.sessionsByUser[sess.UserUID][sessionID] = sess
+	}
+	return sess, true
+}
+
+func (g *Gateway) unregisterLiveSession(sessionID int64, conn *mtConn) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sess, ok := g.liveSessions[sessionID]
+	if !ok || sess.Conn != conn {
+		return
+	}
+	delete(g.liveSessions, sessionID)
+	if sess.UserUID != "" {
+		if m := g.sessionsByUser[sess.UserUID]; m != nil {
+			delete(m, sessionID)
+			if len(m) == 0 {
+				delete(g.sessionsByUser, sess.UserUID)
+			}
+		}
+	}
+}
+
+func (g *Gateway) sendProtoError(ctx context.Context, conn *mtConn, code int32) error {
+	var buf bin.Buffer
+	buf.PutInt32(-code)
+	return conn.Send(ctx, &buf)
+}
+
+func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType proto.MessageType, contentRelated bool, payload bin.Encoder) error {
+	if sess == nil || sess.Conn == nil {
+		return errors.New("nil session")
+	}
+	var plain bin.Buffer
+	if err := payload.Encode(&plain); err != nil {
+		return err
+	}
+	data := crypto.EncryptedMessageData{
+		SessionID:              sess.SessionID,
+		Salt:                   sess.Salt,
+		SeqNo:                  sess.nextSeqNo(contentRelated),
+		MessageID:              g.msgIDGen.New(msgType),
+		MessageDataLen:         int32(plain.Len()),
+		MessageDataWithPadding: plain.Copy(),
+	}
+	var out bin.Buffer
+	if err := g.cipher.Encrypt(sess.AuthKey, data, &out); err != nil {
+		return err
+	}
+	return sess.Conn.Send(ctx, &out)
+}
+
+func (g *Gateway) sendResult(r *reqCtx, obj bin.Encoder) error {
+	var body bin.Buffer
+	if err := obj.Encode(&body); err != nil {
+		return err
+	}
+	return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, true, &proto.Result{
+		RequestMessageID: r.msgID,
+		Result:           body.Raw(),
+	})
+}
+
+func (g *Gateway) sendRPCError(r *reqCtx, code int, msg string) error {
+	return g.sendResult(r, &mt.RPCError{
+		ErrorCode:    code,
+		ErrorMessage: msg,
+	})
+}
+
+func (g *Gateway) sendBool(r *reqCtx, v bool) error {
+	if v {
+		return g.sendResult(r, &tg.BoolTrue{})
+	}
+	return g.sendResult(r, &tg.BoolFalse{})
+}
+
+func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
+	if r.buf.Len() < 4 {
+		return nil
+	}
+	id, err := r.buf.PeekID()
+	if err != nil {
+		return err
+	}
+
+	switch id {
+	case proto.MessageContainerTypeID:
+		var container proto.MessageContainer
+		if err := container.Decode(r.buf); err != nil {
+			return err
+		}
+		for _, m := range container.Messages {
+			_ = g.dispatchEnvelope(&reqCtx{
+				ctx:     r.ctx,
+				session: r.session,
+				msgID:   m.ID,
+				buf:     &bin.Buffer{Buf: m.Body},
+			})
+		}
+		return nil
+
+	case proto.GZIPTypeID:
+		var gz proto.GZIP
+		if err := gz.Decode(r.buf); err != nil {
+			return err
+		}
+		r.buf = &bin.Buffer{Buf: gz.Data}
+		return g.dispatchEnvelope(r)
+
+	case mt.MsgsAckTypeID:
+		var ack mt.MsgsAck
+		_ = ack.Decode(r.buf)
+		return nil
+
+	case mt.PingRequestTypeID:
+		var req mt.PingRequest
+		if err := req.Decode(r.buf); err != nil {
+			return err
+		}
+		return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, false, &mt.Pong{
+			MsgID:  r.msgID,
+			PingID: req.PingID,
+		})
+
+	case mt.PingDelayDisconnectRequestTypeID:
+		var req mt.PingDelayDisconnectRequest
+		if err := req.Decode(r.buf); err != nil {
+			return err
+		}
+		return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, false, &mt.Pong{
+			MsgID:  r.msgID,
+			PingID: req.PingID,
+		})
+
+	case mt.GetFutureSaltsRequestTypeID:
+		var req mt.GetFutureSaltsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return err
+		}
+		now := int(time.Now().Unix())
+		return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, false, &mt.FutureSalts{
+			ReqMsgID: r.msgID,
+			Now:      now,
+			Salts: []mt.FutureSalt{{
+				ValidSince: now - 3600,
+				ValidUntil: now + 86400*365,
+				Salt:       r.session.Salt,
+			}},
+		})
+
+	case mt.RPCDropAnswerRequestTypeID:
+		var req mt.RPCDropAnswerRequest
+		_ = req.Decode(r.buf)
+		return g.sendResult(r, &mt.RPCAnswerDroppedRunning{})
+
+	case mt.DestroySessionRequestTypeID:
+		var req mt.DestroySessionRequest
+		if err := req.Decode(r.buf); err != nil {
+			return err
+		}
+		return g.sendResult(r, &mt.DestroySessionOk{SessionID: req.SessionID})
+
+	case mt.HTTPWaitRequestTypeID:
+		var req mt.HTTPWaitRequest
+		_ = req.Decode(r.buf)
+		return nil
+
+	// Unwrap Layer / InitConnection / InvokeAfter / InvokeWithoutUpdates wrappers recursively
+	case tg.InvokeWithLayerRequestTypeID:
+		if _, err := r.buf.ID(); err != nil {
+			return err
+		}
+		layer, err := r.buf.Int()
+		if err != nil {
+			return err
+		}
+		if layer > 0 {
+			r.session.Layer = layer
+		}
+		return g.dispatchEnvelope(r)
+
+	case tg.InitConnectionRequestTypeID:
+		var rawInit initConnectionHeader
+		if err := rawInit.decodeHeader(r.buf); err != nil {
+			return err
+		}
+		return g.dispatchEnvelope(r)
+
+	case tg.InvokeWithoutUpdatesRequestTypeID:
+		if _, err := r.buf.ID(); err != nil {
+			return err
+		}
+		return g.dispatchEnvelope(r)
+
+	case tg.InvokeAfterMsgRequestTypeID:
+		if _, err := r.buf.ID(); err != nil {
+			return err
+		}
+		if _, err := r.buf.Long(); err != nil {
+			return err
+		}
+		return g.dispatchEnvelope(r)
+
+	case tg.InvokeAfterMsgsRequestTypeID:
+		if _, err := r.buf.ID(); err != nil {
+			return err
+		}
+		n, err := r.buf.VectorHeader()
+		if err != nil {
+			return err
+		}
+		for i := 0; i < n; i++ {
+			if _, err := r.buf.Long(); err != nil {
+				return err
+			}
+		}
+		return g.dispatchEnvelope(r)
+
+	case tg.InvokeWithMessagesRangeRequestTypeID:
+		if _, err := r.buf.ID(); err != nil {
+			return err
+		}
+		var mr tg.MessageRange
+		if err := mr.Decode(r.buf); err != nil {
+			return err
+		}
+		return g.dispatchEnvelope(r)
+
+	case tg.InvokeWithTakeoutRequestTypeID:
+		if _, err := r.buf.ID(); err != nil {
+			return err
+		}
+		if _, err := r.buf.Long(); err != nil {
+			return err
+		}
+		return g.dispatchEnvelope(r)
+	}
+
+	// Acknowledge receipt of client RPC cleanly
+	_ = g.sendEncrypted(r.ctx, r.session, proto.MessageFromServer, false, &mt.MsgsAck{
+		MsgIDs: []int64{r.msgID},
+	})
+
+	obj, err := g.dispatchRPC(r, id)
+	if err != nil {
+		var rpcErr *tgerr.Error
+		if errors.As(err, &rpcErr) {
+			return g.sendRPCError(r, rpcErr.Code, rpcErr.Message)
+		}
+		return g.sendRPCError(r, 400, err.Error())
+	}
+	if obj != nil {
+		return g.sendResult(r, obj)
+	}
+	return nil
+}
+
+// initConnectionHeader decodes the fixed prefix fields of initConnection#c1cd5ea9
+// leaving r.buf positioned directly at the nested query TL object.
+type initConnectionHeader struct{}
+
+func (initConnectionHeader) decodeHeader(b *bin.Buffer) error {
+	if _, err := b.ID(); err != nil {
+		return err
+	}
+	var flags bin.Fields
+	if err := flags.Decode(b); err != nil {
+		return err
+	}
+	if _, err := b.Int(); err != nil { // api_id
+		return err
+	}
+	for i := 0; i < 6; i++ { // device_model, system_version, app_version, system_lang_code, lang_pack, lang_code
+		if _, err := b.String(); err != nil {
+			return err
+		}
+	}
+	if flags.Has(0) { // proxy:InputClientProxy
+		var proxy tg.InputClientProxy
+		if err := proxy.Decode(b); err != nil {
+			return err
+		}
+	}
+	if flags.Has(1) { // params:JSONValue
+		if _, err := tg.DecodeJSONValue(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
+	if r.session == nil || r.session.UserUID == "" {
+		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+	}
+	u, err := g.store.GetUserByUID(r.ctx, r.session.UserUID)
+	if err != nil || u == nil {
+		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+	}
+	if u.Status != "active" {
+		return nil, tgerr.New(401, "USER_DEACTIVATED_BAN")
+	}
+	return u, nil
+}
+
+// bufferedConn replays the first packet read before DH exchange starts.
+type bufferedConn struct {
+	transport.Conn
+	mu    sync.Mutex
+	queue [][]byte
+}
+
+func newBufferedConn(c transport.Conn) *bufferedConn {
+	return &bufferedConn{Conn: c}
+}
+
+func (b *bufferedConn) push(data []byte) {
+	b.mu.Lock()
+	b.queue = append(b.queue, data)
+	b.mu.Unlock()
+}
+
+func (b *bufferedConn) Recv(ctx context.Context, buf *bin.Buffer) error {
+	b.mu.Lock()
+	if len(b.queue) > 0 {
+		data := b.queue[0]
+		b.queue = b.queue[1:]
+		b.mu.Unlock()
+		buf.ResetTo(data)
+		return nil
+	}
+	b.mu.Unlock()
+	return b.Conn.Recv(ctx, buf)
+}
+
+type exchangeFilterConn struct {
+	transport.Conn
+}
+
+func (e exchangeFilterConn) Recv(ctx context.Context, b *bin.Buffer) error {
+	for {
+		if err := e.Conn.Recv(ctx, b); err != nil {
+			return err
+		}
+		var id [8]byte
+		if err := b.PeekN(id[:], 8); err != nil {
+			return err
+		}
+		if id != [8]byte{} {
+			var errBuf bin.Buffer
+			errBuf.PutInt32(-codec.CodeAuthKeyNotFound)
+			if err := e.Conn.Send(ctx, &errBuf); err != nil {
+				return err
+			}
+			continue
+		}
+		return nil
+	}
+}
+
+// dispatchRPC routes decoded Layer 236 RPC method type IDs to domain handlers.
+func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
+	// 1. System, Config, LangPack & Bootstrap RPCs
+	if res, handled, err := g.handleSystemRPC(r, id); handled {
+		return res, err
+	}
+	// 2. Authentication & Session RPCs
+	if res, handled, err := g.handleAuthRPC(r, id); handled {
+		return res, err
+	}
+	// 3. Users, Profile & Contacts RPCs
+	if res, handled, err := g.handleUsersRPC(r, id); handled {
+		return res, err
+	}
+	// 4. Messages, Dialogs, Groups, Forward, Delete, Polls, Todos, Stickers RPCs
+	if res, handled, err := g.handleMessagesRPC(r, id); handled {
+		return res, err
+	}
+	// 5. Media Upload & Download RPCs
+	if res, handled, err := g.handleMediaRPC(r, id); handled {
+		return res, err
+	}
+	// 6. Updates & Difference Sync RPCs
+	if res, handled, err := g.handleUpdatesRPC(r, id); handled {
+		return res, err
+	}
+
+	// Graceful fallback for non-essential optional Telegram Desktop background queries
+	name := g.typesMap[id]
+	log.Printf("[mtproto] unhandled RPC 0x%x (%s) uid=%s", id, name, r.session.UserUID)
+	return nil, tgerr.New(400, "METHOD_NOT_IMPLEMENTED_"+name)
+}

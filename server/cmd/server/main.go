@@ -10,6 +10,7 @@ import (
 
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/config"
+	"fadianbao/server/internal/mtproto"
 	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wukong"
 )
@@ -60,6 +61,18 @@ func main() {
 		log.Fatalf("ensure test accounts failed: %v", err)
 	}
 
+	if cfg.MTProtoListenAddr != "" {
+		gw, err := mtproto.NewGateway(cfg, st, srv.Hub(), srv, nil)
+		if err != nil {
+			log.Fatalf("init MTProto 2.0 gateway failed: %v", err)
+		}
+		go func() {
+			if err := gw.ListenAndServe(ctx, cfg.MTProtoListenAddr); err != nil {
+				log.Fatalf("MTProto 2.0 gateway error: %v", err)
+			}
+		}()
+	}
+
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),
@@ -78,8 +91,8 @@ func main() {
 		if cfg.WuKongAPIURL != "" {
 			engine = "wukongim:" + cfg.WuKongAPIURL
 		}
-		log.Printf("发电报 im-api v3.4.2 listening on :%s (Cluster=%s Engine=%s AdminUI=/admin/ WS=/ws SeedTests=%v)",
-			cfg.Port, cfg.ClusterID, engine, cfg.SeedTestAccounts)
+		log.Printf("发电报 im-api v4.0.0 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws SeedTests=%v)",
+			cfg.Port, cfg.ClusterID, engine, cfg.MTProtoListenAddr, cfg.SeedTestAccounts)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

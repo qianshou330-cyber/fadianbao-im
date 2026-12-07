@@ -29,8 +29,12 @@ type Config struct {
 	WebDistDir          string
 	DownloadsDir        string
 	DefaultRegMode      string
-	MediaCDNBaseURL     string
-	XAccelMediaPrefix   string
+	MediaCDNBaseURL         string
+	XAccelMediaPrefix       string
+	MTProtoListenAddr       string
+	MTProtoRSAPrivateKeyFile string
+	MTProtoPublicHost       string
+	MTProtoPublicPort       int
 }
 
 func Load() Config {
@@ -57,31 +61,40 @@ func Load() Config {
 		}
 	}
 
+	mtPort, err := strconv.Atoi(getEnv("MTPROTO_PUBLIC_PORT", "18802"))
+	if err != nil || mtPort <= 0 {
+		mtPort = 18802
+	}
+
 	return Config{
-		Port:                getEnv("PORT", "8080"),
-		ClusterID:           getEnv("CLUSTER_ID", "fdb-cluster-main"),
-		DatabaseURL:         strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		DataFile:            strings.TrimSpace(os.Getenv("DATA_FILE")),
-		WuKongAPIURL:        wkURL,
-		PublicWSURL:         strings.TrimSpace(os.Getenv("PUBLIC_WS_URL")),
-		PublicAPIURL:        strings.TrimSpace(os.Getenv("PUBLIC_API_URL")),
-		SignedRoutesFile:    strings.TrimSpace(os.Getenv("SIGNED_ROUTES_FILE")),
-		TrustedProxyCIDRs:   strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS")),
-		RateLimitEnabled:    rlEnabled,
-		JWTSecret:           getEnv("JWT_SECRET", "fadianbao-dev-secret-change-in-production"),
-		AdminUsername:       getEnv("ADMIN_USERNAME", "admin"),
-		AdminPassword:       getEnv("ADMIN_PASSWORD", "Admin123456!"),
-		SeedTestAccounts:    seedTests,
-		TestAccountPassword: getEnv("TEST_ACCOUNT_PASSWORD", "Test123456!"),
-		MediaDir:            getEnv("MEDIA_DIR", "./media"),
-		MaxUploadMB:         maxMB,
-		ICEServersJSON:      getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.miwifi.com:3478","stun:stun.qq.com:3478","stun:stun.chat.bilibili.com:3478"]}]`),
-		AdminDistDir:        strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
-		WebDistDir:          strings.TrimSpace(os.Getenv("WEB_DIST_DIR")),
-		DownloadsDir:        strings.TrimSpace(os.Getenv("DOWNLOADS_DIR")),
-		DefaultRegMode:      regMode,
-		MediaCDNBaseURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("MEDIA_CDN_BASE_URL")), "/"),
-		XAccelMediaPrefix:   strings.TrimRight(strings.TrimSpace(os.Getenv("X_ACCEL_MEDIA_PREFIX")), "/"),
+		Port:                     getEnv("PORT", "8080"),
+		ClusterID:                getEnv("CLUSTER_ID", "fdb-cluster-main"),
+		DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		DataFile:                 strings.TrimSpace(os.Getenv("DATA_FILE")),
+		WuKongAPIURL:             wkURL,
+		PublicWSURL:              strings.TrimSpace(os.Getenv("PUBLIC_WS_URL")),
+		PublicAPIURL:             strings.TrimSpace(os.Getenv("PUBLIC_API_URL")),
+		SignedRoutesFile:         strings.TrimSpace(os.Getenv("SIGNED_ROUTES_FILE")),
+		TrustedProxyCIDRs:        strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS")),
+		RateLimitEnabled:         rlEnabled,
+		JWTSecret:                getEnv("JWT_SECRET", "fadianbao-dev-secret-change-in-production"),
+		AdminUsername:            getEnv("ADMIN_USERNAME", "admin"),
+		AdminPassword:            getEnv("ADMIN_PASSWORD", "Admin123456!"),
+		SeedTestAccounts:         seedTests,
+		TestAccountPassword:      getEnv("TEST_ACCOUNT_PASSWORD", "Test123456!"),
+		MediaDir:                 getEnv("MEDIA_DIR", "./media"),
+		MaxUploadMB:              maxMB,
+		ICEServersJSON:           getEnv("ICE_SERVERS_JSON", `[{"urls":["stun:stun.miwifi.com:3478","stun:stun.qq.com:3478","stun:stun.chat.bilibili.com:3478"]}]`),
+		AdminDistDir:             strings.TrimSpace(os.Getenv("ADMIN_DIST_DIR")),
+		WebDistDir:               strings.TrimSpace(os.Getenv("WEB_DIST_DIR")),
+		DownloadsDir:             strings.TrimSpace(os.Getenv("DOWNLOADS_DIR")),
+		DefaultRegMode:           regMode,
+		MediaCDNBaseURL:          strings.TrimRight(strings.TrimSpace(os.Getenv("MEDIA_CDN_BASE_URL")), "/"),
+		XAccelMediaPrefix:        strings.TrimRight(strings.TrimSpace(os.Getenv("X_ACCEL_MEDIA_PREFIX")), "/"),
+		MTProtoListenAddr:        strings.TrimSpace(os.Getenv("MTPROTO_LISTEN_ADDR")),
+		MTProtoRSAPrivateKeyFile: getEnv("MTPROTO_RSA_PRIVATE_KEY_FILE", "/app/keys/mtproto_rsa_private.pem"),
+		MTProtoPublicHost:        strings.TrimSpace(os.Getenv("MTPROTO_PUBLIC_HOST")),
+		MTProtoPublicPort:        mtPort,
 	}
 }
 

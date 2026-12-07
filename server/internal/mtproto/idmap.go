@@ -1,0 +1,347 @@
+package mtproto
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"hash/fnv"
+	"strings"
+	"sync"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+)
+
+// IDMapper maintains deterministic, collision-free bidirectional mappings between
+// FaDianBao string IDs (u_xxx, g_xxx, uuid) and MTProto 64-bit/32-bit integer IDs.
+type IDMapper struct {
+	mu     sync.RWMutex
+	secret []byte
+
+	uidToTG map[string]int64
+	tgToUID map[int64]string
+
+	gidToTG map[string]int64
+	tgToGID map[int64]string
+
+	msgGoToTG map[string]int // goMsgID -> positive monotonic int32 msg ID
+	msgTGToGo map[int]string // int32 msg ID -> goMsgID
+	nextMsgID int
+
+	fileGoToTG map[string]int64
+	fileTGToGo map[int64]string
+
+	pollGoToTG map[string]int64
+	pollTGToGo map[int64]string
+}
+
+func NewIDMapper(secret string) *IDMapper {
+	if secret == "" {
+		secret = "fadianbao-mtproto-access-hash"
+	}
+	return &IDMapper{
+		secret:     []byte(secret),
+		uidToTG:    make(map[string]int64),
+		tgToUID:    make(map[int64]string),
+		gidToTG:    make(map[string]int64),
+		tgToGID:    make(map[int64]string),
+		msgGoToTG:  make(map[string]int),
+		msgTGToGo:  make(map[int]string),
+		nextMsgID:  1000,
+		fileGoToTG: make(map[string]int64),
+		fileTGToGo: make(map[int64]string),
+		pollGoToTG: make(map[string]int64),
+		pollTGToGo: make(map[int64]string),
+	}
+}
+
+func fnvPositive64(prefix, s string, minVal, span uint64) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(prefix))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(s))
+	return int64(minVal + (h.Sum64() % span))
+}
+
+func (m *IDMapper) AccessHash(kind string, id int64) int64 {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(id))
+	sum := sha256.New()
+	_, _ = sum.Write(m.secret)
+	_, _ = sum.Write([]byte(kind))
+	_, _ = sum.Write(b[:])
+	out := sum.Sum(nil)
+	return int64(binary.LittleEndian.Uint64(out[:8]))
+}
+
+func (m *IDMapper) RegisterUser(u *models.User) int64 {
+	if u == nil || u.UID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.uidToTG[u.UID]; ok {
+		return existing
+	}
+	var id int64
+	if u.ID > 0 {
+		id = 100000 + u.ID
+	} else {
+		id = fnvPositive64("user", u.UID, 10_000_000, 800_000_000)
+	}
+	for {
+		if cur, taken := m.tgToUID[id]; !taken || cur == u.UID {
+			break
+		}
+		id++
+	}
+	m.uidToTG[u.UID] = id
+	m.tgToUID[id] = u.UID
+	return id
+}
+
+func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64 {
+	if uid == "" {
+		return 0
+	}
+	m.mu.RLock()
+	if id, ok := m.uidToTG[uid]; ok {
+		m.mu.RUnlock()
+		return id
+	}
+	m.mu.RUnlock()
+
+	if st != nil {
+		if u, err := st.GetUserByUID(ctx, uid); err == nil && u != nil {
+			return m.RegisterUser(u)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.uidToTG[uid]; ok {
+		return id
+	}
+	id := fnvPositive64("user", uid, 10_000_000, 800_000_000)
+	for {
+		if cur, taken := m.tgToUID[id]; !taken || cur == uid {
+			break
+		}
+		id++
+	}
+	m.uidToTG[uid] = id
+	m.tgToUID[id] = uid
+	return id
+}
+
+func (m *IDMapper) ResolveUserUID(ctx context.Context, st store.Store, tgID int64) string {
+	m.mu.RLock()
+	uid, ok := m.tgToUID[tgID]
+	m.mu.RUnlock()
+	if ok {
+		return uid
+	}
+	// Refresh from store if cache missed (e.g., user created via REST after startup)
+	if st != nil {
+		if users, err := st.ListUsers(ctx, "", 5000); err == nil {
+			for i := range users {
+				id := m.RegisterUser(&users[i])
+				if id == tgID {
+					return users[i].UID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (m *IDMapper) RegisterGroup(g *models.Group) int64 {
+	if g == nil || g.GroupID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.gidToTG[g.GroupID]; ok {
+		return existing
+	}
+	id := fnvPositive64("group", g.GroupID, 1_100_000_000, 800_000_000)
+	for {
+		if cur, taken := m.tgToGID[id]; !taken || cur == g.GroupID {
+			break
+		}
+		id++
+	}
+	m.gidToTG[g.GroupID] = id
+	m.tgToGID[id] = g.GroupID
+	return id
+}
+
+func (m *IDMapper) GroupID(ctx context.Context, st store.Store, groupID string) int64 {
+	if groupID == "" {
+		return 0
+	}
+	m.mu.RLock()
+	if id, ok := m.gidToTG[groupID]; ok {
+		m.mu.RUnlock()
+		return id
+	}
+	m.mu.RUnlock()
+
+	if st != nil {
+		if g, err := st.GetGroup(ctx, groupID); err == nil && g != nil {
+			return m.RegisterGroup(g)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.gidToTG[groupID]; ok {
+		return id
+	}
+	id := fnvPositive64("group", groupID, 1_100_000_000, 800_000_000)
+	for {
+		if cur, taken := m.tgToGID[id]; !taken || cur == groupID {
+			break
+		}
+		id++
+	}
+	m.gidToTG[groupID] = id
+	m.tgToGID[id] = groupID
+	return id
+}
+
+func (m *IDMapper) ResolveGroupID(ctx context.Context, st store.Store, tgChannelID int64) string {
+	m.mu.RLock()
+	gid, ok := m.tgToGID[tgChannelID]
+	m.mu.RUnlock()
+	if ok {
+		return gid
+	}
+	if st != nil {
+		if groups, err := st.ListAllGroups(ctx, "", 5000); err == nil {
+			for i := range groups {
+				id := m.RegisterGroup(&groups[i])
+				if id == tgChannelID {
+					return groups[i].GroupID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (m *IDMapper) MsgID(goMsgID string) int {
+	if goMsgID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.msgGoToTG[goMsgID]; ok {
+		return id
+	}
+	m.nextMsgID++
+	id := m.nextMsgID
+	m.msgGoToTG[goMsgID] = id
+	m.msgTGToGo[id] = goMsgID
+	return id
+}
+
+func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.msgTGToGo[tgMsgID]
+}
+
+func (m *IDMapper) FileID(goFileID string) int64 {
+	if goFileID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.fileGoToTG[goFileID]; ok {
+		return id
+	}
+	id := fnvPositive64("file", goFileID, 2_000_000_000, 900_000_000_000)
+	for {
+		if cur, taken := m.fileTGToGo[id]; !taken || cur == goFileID {
+			break
+		}
+		id++
+	}
+	m.fileGoToTG[goFileID] = id
+	m.fileTGToGo[id] = goFileID
+	return id
+}
+
+func (m *IDMapper) ResolveGoFileID(tgFileID int64) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.fileTGToGo[tgFileID]
+}
+
+func (m *IDMapper) PollID(goPollID string) int64 {
+	if goPollID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.pollGoToTG[goPollID]; ok {
+		return id
+	}
+	id := fnvPositive64("poll", goPollID, 3_000_000_000, 900_000_000_000)
+	for {
+		if cur, taken := m.pollTGToGo[id]; !taken || cur == goPollID {
+			break
+		}
+		id++
+	}
+	m.pollGoToTG[goPollID] = id
+	m.pollTGToGo[id] = goPollID
+	return id
+}
+
+func (m *IDMapper) ResolveGoPollID(tgPollID int64) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.pollTGToGo[tgPollID]
+}
+
+func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
+	if st == nil {
+		return
+	}
+	if users, err := st.ListUsers(ctx, "", 5000); err == nil {
+		for i := range users {
+			m.RegisterUser(&users[i])
+		}
+	}
+	if groups, err := st.ListAllGroups(ctx, "", 5000); err == nil {
+		for i := range groups {
+			m.RegisterGroup(&groups[i])
+		}
+	}
+}
+
+// auditChannelKey matches internal/api's canonical DM/Group channel key format.
+func auditChannelKey(fromUID, targetID string, channelType uint8) string {
+	if channelType == models.ChannelTypeGroup {
+		return targetID
+	}
+	a, b := fromUID, targetID
+	if a > b {
+		a, b = b, a
+	}
+	return "p:" + a + ":" + b
+}
+
+func peerUIDFromAuditKey(myUID, channelKey string) string {
+	if !strings.HasPrefix(channelKey, "p:") {
+		return ""
+	}
+	parts := strings.Split(channelKey, ":")
+	if len(parts) != 3 {
+		return ""
+	}
+	if parts[1] == myUID {
+		return parts[2]
+	}
+	return parts[1]
+}

@@ -69,6 +69,7 @@ type Hub struct {
 	subTargets         map[string]map[string]struct{}    // subscriberUID -> targetUIDs
 	external           wukong.Messenger                  // optional WuKongIM cluster bridge
 	onPresence         func(uid string, online bool)
+	eventListeners     []func(uids []string, evt Event)
 }
 
 func NewHub(external wukong.Messenger) *Hub {
@@ -87,6 +88,16 @@ func (h *Hub) SetPresenceHook(fn func(uid string, online bool)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onPresence = fn
+}
+
+// AddEventListener registers a non-blocking cross-protocol listener (e.g., MTProto 2.0 gateway).
+func (h *Hub) AddEventListener(fn func(uids []string, evt Event)) {
+	if fn == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.eventListeners = append(h.eventListeners, fn)
 }
 
 func (h *Hub) HasExternalCluster() bool {
@@ -546,8 +557,10 @@ func (h *Hub) PushToUIDs(uids []string, evt Event) {
 	}
 
 	h.mu.RLock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	conns := make([]*ClientConn, 0, len(uids))
 	seen := make(map[string]struct{}, len(uids))
+	dedupUIDs := make([]string, 0, len(uids))
 	for _, uid := range uids {
 		if uid == "" {
 			continue
@@ -556,11 +569,18 @@ func (h *Hub) PushToUIDs(uids []string, evt Event) {
 			continue
 		}
 		seen[uid] = struct{}{}
+		dedupUIDs = append(dedupUIDs, uid)
 		for _, cc := range h.byUID[uid] {
 			conns = append(conns, cc)
 		}
 	}
 	h.mu.RUnlock()
+
+	if len(listeners) > 0 && len(dedupUIDs) > 0 {
+		for _, fn := range listeners {
+			go fn(dedupUIDs, evt)
+		}
+	}
 
 	if len(conns) == 0 {
 		return
@@ -602,6 +622,7 @@ func (h *Hub) BroadcastAll(evt Event) {
 		return
 	}
 	h.mu.RLock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	conns := make([]*ClientConn, 0, len(h.byUID))
 	for _, sessions := range h.byUID {
 		for _, cc := range sessions {
@@ -609,6 +630,12 @@ func (h *Hub) BroadcastAll(evt Event) {
 		}
 	}
 	h.mu.RUnlock()
+
+	if len(listeners) > 0 {
+		for _, fn := range listeners {
+			go fn(nil, evt)
+		}
+	}
 
 	if len(conns) < parallelFanoutMinCount {
 		for _, cc := range conns {

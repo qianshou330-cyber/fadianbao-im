@@ -72,8 +72,16 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, `
 		ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by_uid TEXT NOT NULL DEFAULT '';
 		ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by_code TEXT NOT NULL DEFAULT '';
+		CREATE TABLE IF NOT EXISTS mtproto_auth_keys (
+			auth_key_id BIGINT PRIMARY KEY,
+			auth_key BYTEA NOT NULL,
+			user_uid TEXT NOT NULL DEFAULT '',
+			layer INT NOT NULL DEFAULT 236,
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_mtproto_auth_keys_user_uid ON mtproto_auth_keys(user_uid);
 	`); err != nil {
-		return fmt.Errorf("init v3.4.2 schema: %w", err)
+		return fmt.Errorf("init v3.4.2/v4.0.0 schema: %w", err)
 	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
@@ -985,4 +993,48 @@ func (s *PostgresStore) GetLatestRelease(ctx context.Context, platform string) (
 		return nil, ErrNotFound
 	}
 	return &rel, err
+}
+
+func (s *PostgresStore) UpsertMTProtoAuthKey(ctx context.Context, k *models.MTProtoAuthKey) error {
+	if k.Layer <= 0 {
+		k.Layer = 236
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, user_uid, layer, updated_at)
+		VALUES ($1, $2, $3, $4, NOW())
+		ON CONFLICT (auth_key_id) DO UPDATE SET
+			auth_key = EXCLUDED.auth_key,
+			user_uid = CASE WHEN EXCLUDED.user_uid <> '' THEN EXCLUDED.user_uid ELSE mtproto_auth_keys.user_uid END,
+			layer = EXCLUDED.layer,
+			updated_at = NOW()
+		RETURNING updated_at
+	`, k.AuthKeyID, k.AuthKey, k.UserUID, k.Layer).Scan(&k.UpdatedAt)
+}
+
+func (s *PostgresStore) GetMTProtoAuthKey(ctx context.Context, authKeyID int64) (*models.MTProtoAuthKey, error) {
+	var k models.MTProtoAuthKey
+	err := s.pool.QueryRow(ctx, `
+		SELECT auth_key_id, auth_key, user_uid, layer, updated_at
+		FROM mtproto_auth_keys WHERE auth_key_id = $1
+	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.UserUID, &k.Layer, &k.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &k, err
+}
+
+func (s *PostgresStore) BindMTProtoAuthKeyUser(ctx context.Context, authKeyID int64, userUID string, layer int) error {
+	if layer <= 0 {
+		layer = 236
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE mtproto_auth_keys SET user_uid = $2, layer = $3, updated_at = NOW()
+		WHERE auth_key_id = $1
+	`, authKeyID, userUID, layer)
+	return err
+}
+
+func (s *PostgresStore) DeleteMTProtoAuthKey(ctx context.Context, authKeyID int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM mtproto_auth_keys WHERE auth_key_id = $1`, authKeyID)
+	return err
 }

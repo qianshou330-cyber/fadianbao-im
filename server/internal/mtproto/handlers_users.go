@@ -1,0 +1,469 @@
+package mtproto
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+)
+
+func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
+	switch id {
+	case tg.UsersGetUsersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.UsersGetUsersRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		out := make([]tg.UserClass, 0, len(req.ID))
+		for _, in := range req.ID {
+			switch v := in.(type) {
+			case *tg.InputUserSelf:
+				out = append(out, g.mapUser(r.ctx, me, me.UID, true))
+			case *tg.InputUser:
+				uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID)
+				if uid != "" {
+					if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+						out = append(out, g.mapUser(r.ctx, u, me.UID, false))
+						continue
+					}
+				}
+				out = append(out, &tg.UserEmpty{ID: v.UserID})
+			case *tg.InputUserFromMessage:
+				uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID)
+				if uid != "" {
+					if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+						out = append(out, g.mapUser(r.ctx, u, me.UID, false))
+						continue
+					}
+				}
+				out = append(out, &tg.UserEmpty{ID: v.UserID})
+			}
+		}
+		return &tg.UserClassVector{Elems: out}, true, nil
+
+	case tg.UsersGetFullUserRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.UsersGetFullUserRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		target := me
+		switch v := req.ID.(type) {
+		case *tg.InputUserSelf:
+			target = me
+		case *tg.InputUser:
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID); uid != "" {
+				if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+					target = u
+				}
+			}
+		case *tg.InputUserFromMessage:
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID); uid != "" {
+				if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+					target = u
+				}
+			}
+		}
+		tgUser := g.mapUser(r.ctx, target, me.UID, target.UID == me.UID)
+		blocked := g.store.IsBlocked(r.ctx, me.UID, target.UID)
+		commonGroups, _ := g.store.ListCommonGroups(r.ctx, me.UID, target.UID, 100)
+		full := tg.UserFull{
+			ID:               tgUser.ID,
+			About:            target.Bio,
+			Blocked:          blocked,
+			CanPinMessage:    true,
+			CommonChatsCount: len(commonGroups),
+			NotifySettings:   tg.PeerNotifySettings{ShowPreviews: true},
+			Settings:         tg.PeerSettings{},
+		}
+		return &tg.UsersUserFull{
+			FullUser: full,
+			Users:    []tg.UserClass{tgUser},
+		}, true, nil
+
+	case tg.AccountUpdateProfileRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountUpdateProfileRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		var nickPtr, bioPtr *string
+		if fn, ok := req.GetFirstName(); ok {
+			ln, _ := req.GetLastName()
+			full := strings.TrimSpace(strings.TrimSpace(fn) + " " + strings.TrimSpace(ln))
+			if full != "" {
+				nickPtr = &full
+			}
+		}
+		if about, ok := req.GetAbout(); ok {
+			a := strings.TrimSpace(about)
+			bioPtr = &a
+		}
+		updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nickPtr, bioPtr, nil, nil)
+		if err != nil {
+			return nil, true, tgerr.New(400, "PROFILE_UPDATE_FAILED")
+		}
+		g.broadcastProfileUpdate(r.ctx, updated)
+		return g.mapUser(r.ctx, updated, me.UID, true), true, nil
+
+	case tg.AccountUpdateUsernameRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountUpdateUsernameRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		uname := strings.TrimSpace(req.Username)
+		if uname == "" {
+			return nil, true, tgerr.New(400, "USERNAME_INVALID")
+		}
+		updated, err := g.store.UpdateUsername(r.ctx, me.UID, uname)
+		if err != nil {
+			return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
+		}
+		g.broadcastProfileUpdate(r.ctx, updated)
+		return g.mapUser(r.ctx, updated, me.UID, true), true, nil
+
+	case tg.AccountUpdateStatusRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountUpdateStatusRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if req.Offline {
+			_ = g.store.UpdateUserLastSeen(r.ctx, me.UID, time.Now())
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.PhotosUploadProfilePhotoRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.PhotosUploadProfilePhotoRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if fileObj, ok := req.GetFile(); ok && fileObj != nil {
+			mf, err := g.commitInputFile(r.ctx, r.session.AuthKeyID64, me.UID, fileObj, "avatar", "image/jpeg")
+			if err != nil {
+				return nil, true, tgerr.New(400, "PHOTO_INVALID")
+			}
+			avatarURL := "/api/v1/media/" + mf.FileID
+			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
+			if err == nil && updated != nil {
+				g.broadcastProfileUpdate(r.ctx, updated)
+				pid := g.idMap.FileID(mf.FileID)
+				return &tg.PhotosPhoto{
+					Photo: g.buildPhoto(pid, mf.CreatedAt, 512, 512, int(mf.SizeBytes)),
+					Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
+				}, true, nil
+			}
+		}
+		return &tg.PhotosPhoto{
+			Photo: &tg.PhotoEmpty{ID: 0},
+			Users: []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
+		}, true, nil
+
+	case tg.PhotosGetUserPhotosRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.PhotosGetUserPhotosRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		targetUID := me.UID
+		switch v := req.UserID.(type) {
+		case *tg.InputUser:
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID); uid != "" {
+				targetUID = uid
+			}
+		}
+		u, _ := g.store.GetUserByUID(r.ctx, targetUID)
+		var photos []tg.PhotoClass
+		var users []tg.UserClass
+		if u != nil {
+			users = append(users, g.mapUser(r.ctx, u, me.UID, false))
+			if fid := extractMediaFileIDFromURL(u.AvatarURL); fid != "" {
+				photos = append(photos, g.buildPhoto(g.idMap.FileID(fid), u.CreatedAt, 512, 512, 0))
+			}
+		}
+		return &tg.PhotosPhotos{Photos: photos, Users: users}, true, nil
+
+	case tg.ContactsGetContactsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsGetContactsRequest
+		_ = req.Decode(r.buf)
+		list, _ := g.store.ListContacts(r.ctx, me.UID)
+		contacts := make([]tg.Contact, 0, len(list))
+		users := make([]tg.UserClass, 0, len(list))
+		for _, c := range list {
+			u, err := g.store.GetUserByUID(r.ctx, c.UID)
+			if err != nil || u == nil {
+				continue
+			}
+			tu := g.mapUser(r.ctx, u, me.UID, true)
+			contacts = append(contacts, tg.Contact{UserID: tu.ID, Mutual: true})
+			users = append(users, tu)
+		}
+		return &tg.ContactsContacts{
+			Contacts:   contacts,
+			SavedCount: len(contacts),
+			Users:      users,
+		}, true, nil
+
+	case tg.ContactsGetTopPeersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsGetTopPeersRequest
+		_ = req.Decode(r.buf)
+		return &tg.ContactsTopPeers{}, true, nil
+
+	case tg.ContactsResolveUsernameRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsResolveUsernameRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+		if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, uname); err == nil && u != nil {
+			tu := g.mapUser(r.ctx, u, me.UID, false)
+			return &tg.ContactsResolvedPeer{
+				Peer:  &tg.PeerUser{UserID: tu.ID},
+				Users: []tg.UserClass{tu},
+			}, true, nil
+		}
+		if grp, err := g.store.GetGroupByPublicUsername(r.ctx, uname); err == nil && grp != nil {
+			ch := g.mapChannel(r.ctx, grp, me.UID)
+			return &tg.ContactsResolvedPeer{
+				Peer:  &tg.PeerChannel{ChannelID: ch.ID},
+				Chats: []tg.ChatClass{ch},
+			}, true, nil
+		}
+		return nil, true, tgerr.New(400, "USERNAME_NOT_OCCUPIED")
+
+	case tg.ContactsSearchRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsSearchRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		q := strings.TrimSpace(req.Q)
+		limit := req.Limit
+		if limit <= 0 || limit > 50 {
+			limit = 20
+		}
+		settings, _ := g.store.GetSettings(r.ctx)
+		allowGlobalSearch := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
+
+		var myRes, globalRes []tg.PeerClass
+		var users []tg.UserClass
+		var chats []tg.ChatClass
+		seenUsers := map[string]struct{}{}
+
+		// Always search own contacts
+		contacts, _ := g.store.ListContacts(r.ctx, me.UID)
+		ql := strings.ToLower(q)
+		for _, c := range contacts {
+			if ql == "" || strings.Contains(strings.ToLower(c.Nickname), ql) || strings.Contains(strings.ToLower(c.Username), ql) {
+				if u, err := g.store.GetUserByUID(r.ctx, c.UID); err == nil && u != nil {
+					tu := g.mapUser(r.ctx, u, me.UID, true)
+					myRes = append(myRes, &tg.PeerUser{UserID: tu.ID})
+					users = append(users, tu)
+					seenUsers[u.UID] = struct{}{}
+				}
+			}
+		}
+		// Always search joined groups
+		groups, _ := g.store.ListGroupsForUser(r.ctx, me.UID)
+		for i := range groups {
+			if ql == "" || strings.Contains(strings.ToLower(groups[i].Name), ql) {
+				ch := g.mapChannel(r.ctx, &groups[i], me.UID)
+				myRes = append(myRes, &tg.PeerChannel{ChannelID: ch.ID})
+				chats = append(chats, ch)
+			}
+		}
+		// Global user search ONLY when allow_add_contact is enabled or user is admin
+		if allowGlobalSearch && q != "" {
+			found, _ := g.store.ListUsers(r.ctx, q, limit)
+			for i := range found {
+				if found[i].UID == me.UID {
+					continue
+				}
+				if _, dup := seenUsers[found[i].UID]; dup {
+					continue
+				}
+				tu := g.mapUser(r.ctx, &found[i], me.UID, false)
+				globalRes = append(globalRes, &tg.PeerUser{UserID: tu.ID})
+				users = append(users, tu)
+			}
+		}
+		return &tg.ContactsFound{
+			MyResults: myRes,
+			Results:   globalRes,
+			Chats:     chats,
+			Users:     users,
+		}, true, nil
+
+	case tg.ContactsAddContactRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsAddContactRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		settings, _ := g.store.GetSettings(r.ctx)
+		if !settings.Features.AllowAddContact && !(models.IsAdminRole(me.Role) && settings.AdminBypassFlags) {
+			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
+		}
+		var targetUID string
+		if iu, ok := req.ID.(*tg.InputUser); ok {
+			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		}
+		if targetUID == "" {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		remark := strings.TrimSpace(strings.TrimSpace(req.FirstName) + " " + strings.TrimSpace(req.LastName))
+		_ = g.store.AddFriend(r.ctx, me.UID, targetUID, remark)
+		u, _ := g.store.GetUserByUID(r.ctx, targetUID)
+		var users []tg.UserClass
+		if u != nil {
+			users = append(users, g.mapUser(r.ctx, u, me.UID, true))
+		}
+		return &tg.Updates{
+			Users: users,
+			Date:  int(time.Now().Unix()),
+			Seq:   int(g.seqCounter.Add(1)),
+		}, true, nil
+
+	case tg.ContactsDeleteContactsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsDeleteContactsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		for _, in := range req.ID {
+			if iu, ok := in.(*tg.InputUser); ok {
+				if uid := g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID); uid != "" {
+					_ = g.store.DeleteContact(r.ctx, me.UID, uid)
+				}
+			}
+		}
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+
+	case tg.ContactsGetBlockedRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsGetBlockedRequest
+		_ = req.Decode(r.buf)
+		list, _ := g.store.ListBlockedUsers(r.ctx, me.UID)
+		blocked := make([]tg.PeerBlocked, 0, len(list))
+		users := make([]tg.UserClass, 0, len(list))
+		for i := range list {
+			tu := g.mapUser(r.ctx, &list[i], me.UID, false)
+			blocked = append(blocked, tg.PeerBlocked{PeerID: &tg.PeerUser{UserID: tu.ID}, Date: int(time.Now().Unix())})
+			users = append(users, tu)
+		}
+		return &tg.ContactsBlocked{Blocked: blocked, Users: users}, true, nil
+
+	case tg.ContactsBlockRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsBlockRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if ip, ok := req.ID.(*tg.InputPeerUser); ok {
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, ip.UserID); uid != "" {
+				_ = g.store.BlockUser(r.ctx, me.UID, uid)
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.ContactsUnblockRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsUnblockRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if ip, ok := req.ID.(*tg.InputPeerUser); ok {
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, ip.UserID); uid != "" {
+				_ = g.store.UnblockUser(r.ctx, me.UID, uid)
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
+	}
+	return nil, false, nil
+}
+
+func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
+	if g.hub == nil || u == nil {
+		return
+	}
+	uCopy := *u
+	uCopy.PasswordHash = ""
+	payload, _ := json.Marshal(map[string]any{"user": uCopy})
+	targets := []string{u.UID}
+	if contacts, err := g.store.ListContacts(ctx, u.UID); err == nil {
+		for _, c := range contacts {
+			targets = append(targets, c.UID)
+		}
+	}
+	if groups, err := g.store.ListGroupsForUser(ctx, u.UID); err == nil {
+		for _, grp := range groups {
+			targets = append(targets, grp.MemberUIDs...)
+		}
+	}
+	g.hub.PushToUIDs(targets, wshub.Event{
+		Type:      "user.updated",
+		FromUID:   u.UID,
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
