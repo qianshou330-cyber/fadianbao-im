@@ -340,13 +340,17 @@ export function mapGoPollToApiPoll(
   p: GoPoll,
   currentUid?: string,
 ): { summary: ApiPoll; results: ApiPollResults } {
-  let totalVoters = 0;
+  const uniqueVoters = new Set<string>();
+  let fallbackSum = 0;
   const resultByOption: NonNullable<ApiPollResults['resultByOption']> = {};
   const answers = (p.options || []).map((opt) => {
     const key = String(opt.index);
     const voters = opt.voter_uids || [];
+    voters.forEach((uid) => {
+      if (uid) uniqueVoters.add(uid);
+    });
     const count = Math.max(opt.vote_count || 0, voters.length);
-    totalVoters += count;
+    fallbackSum += count;
     const isChosen = Boolean(currentUid && voters.includes(currentUid));
     resultByOption[key] = {
       option: key,
@@ -359,18 +363,29 @@ export function mapGoPollToApiPoll(
     };
   });
 
+  const isClosed = Boolean((p as any).is_closed ?? p.closed);
+  const isAnonymous = Boolean((p as any).is_anonymous ?? p.anonymous);
+  const isMultiple = Boolean((p as any).allow_multiple ?? p.multi_select);
+  const totalVoters = uniqueVoters.size > 0 ? uniqueVoters.size : fallbackSum;
+  const recentVoterIds = !isAnonymous && uniqueVoters.size > 0
+    ? Array.from(uniqueVoters).slice(0, 3).map((uid) => goUserIdToTgId(uid))
+    : undefined;
+  const isCreator = Boolean(currentUid && p.creator_uid && p.creator_uid === currentUid);
+
   return {
     summary: {
       id: p.poll_id,
       hash: '0',
       question: { text: p.question || '' },
       answers,
-      isClosed: p.closed ? true : undefined,
-      isPublic: p.anonymous ? undefined : true,
-      isMultipleChoice: p.multi_select ? true : undefined,
+      isClosed: isClosed ? true : undefined,
+      isPublic: isAnonymous ? undefined : true,
+      isMultipleChoice: isMultiple ? true : undefined,
+      isCreator: isCreator || undefined,
     },
     results: {
       totalVoters,
+      recentVoterIds,
       resultByOption,
     },
   };
@@ -390,7 +405,7 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.4.1',
+    appVersion: '3.4.2',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: s.ip_addr || '127.0.0.1',
@@ -595,6 +610,9 @@ export function mapGoAuditMessageToApiMessage(
   if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)
     content.todo = mapGoTodoToApiMediaTodo(payload.todo);
+  } else if (msgType === 5 && payload.poll?.poll_id) {
+    // Native Interactive Poll
+    content.pollId = String(payload.poll.poll_id);
   } else if (msgType === 2 && (mediaUrl || mediaFileId)) {
     // Photo (v3.2.0 3-tier pyramid: 0ms micro Base64 -> m 480px -> x 1280px -> orig lossless)
     const photoId = `fdbp_${tgMsgId}`;

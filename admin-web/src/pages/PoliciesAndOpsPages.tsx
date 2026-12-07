@@ -9,10 +9,13 @@ import {
   Plus,
   Trash2,
   Save,
+  Copy,
+  Check,
 } from 'lucide-react';
 import {
   AdminApiClient,
   AdminAuditLog,
+  AdminUser,
   AppRelease,
   InviteCode,
   StickerPack,
@@ -24,15 +27,36 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     registration_mode: 'invite_only',
     anti_recall_policy: 'all_users',
     broadcast_policy: 'all_users',
+    invite_greeting_template: '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了',
   });
   const [invites, setInvites] = useState<InviteCode[]>([]);
-  const [maxUses, setMaxUses] = useState(20);
+  const [admins, setAdmins] = useState<AdminUser[]>([]);
+  const [ownerUid, setOwnerUid] = useState('');
+  const [customCode, setCustomCode] = useState('');
+  const [maxUses, setMaxUses] = useState(999999);
   const [savedMsg, setSavedMsg] = useState('');
+  const [copiedCode, setCopiedCode] = useState('');
 
   const load = async () => {
-    const [s, inv] = await Promise.all([client.getSettings(), client.listInvites()]);
-    setSettings(s.settings);
+    const [s, inv, uRes] = await Promise.all([
+      client.getSettings(),
+      client.listInvites(),
+      client.listUsers('', 200),
+    ]);
+    setSettings({
+      ...s.settings,
+      invite_greeting_template:
+        s.settings.invite_greeting_template ||
+        '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了',
+    });
     setInvites(inv.invites || []);
+    const adminList = (uRes.users || []).filter(
+      (u) => (u.role === 'admin' || u.role === 'super_admin') && u.status === 'active',
+    );
+    setAdmins(adminList);
+    if (!ownerUid && adminList.length > 0) {
+      setOwnerUid(adminList[0].uid);
+    }
   };
 
   useEffect(() => {
@@ -41,18 +65,37 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
 
   const saveSettings = async () => {
     await client.updateSettings(settings);
-    setSavedMsg('全局安全策略已保存并实时生效！');
+    setSavedMsg('全局安全策略与自动打招呼文案已保存并实时生效！');
     setTimeout(() => setSavedMsg(''), 2500);
   };
 
   const genInvite = async () => {
-    await client.createInvite(maxUses);
+    await client.createInvite(maxUses, ownerUid || undefined, customCode.trim() || undefined);
+    setCustomCode('');
     await load();
   };
 
+  const copyCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(code);
+      setTimeout(() => setCopiedCode(''), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const greetingPreview = (
+    settings.invite_greeting_template ||
+    '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了'
+  )
+    .replaceAll('{nickname}', '华姐')
+    .replaceAll('{username}', 'huajie')
+    .replaceAll('{code}', invites[0]?.code || '457219');
+
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold text-white">全局安全策略与邀请码中心</h2>
+      <h2 className="text-xl font-bold text-white">全局安全策略与管理员专属邀请码中心</h2>
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
           <Shield className="w-4 h-4 text-emerald-400" />
@@ -66,8 +109,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               onChange={(e) => setSettings({ ...settings, registration_mode: e.target.value })}
               className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
             >
-              <option value="invite_only">仅邀请码注册（推荐）</option>
-              <option value="open">完全开放注册</option>
+              <option value="invite_only">仅管理员邀请码注册（推荐）</option>
+              <option value="open">开放注册（填邀请码仍自动加管理员）</option>
               <option value="admin_only">关闭自助注册（仅管理员开号）</option>
             </select>
           </div>
@@ -94,6 +137,23 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             </select>
           </div>
         </div>
+        <div>
+          <label className="block text-xs text-slate-400 mb-1.5">
+            邀请码注册成功自动打招呼文案（支持 {'{nickname}'}、{'{username}'}、{'{code}'}）
+          </label>
+          <input
+            type="text"
+            value={settings.invite_greeting_template || ''}
+            onChange={(e) =>
+              setSettings({ ...settings, invite_greeting_template: e.target.value })
+            }
+            placeholder="用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了"
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
+          />
+          <div className="mt-1.5 text-xs text-slate-400">
+            实时预览：<span className="text-emerald-300">{greetingPreview}</span>
+          </div>
+        </div>
         <div className="flex items-center gap-3">
           <button
             onClick={() => void saveSettings()}
@@ -106,20 +166,44 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         </div>
       </div>
 
-      {/* Invite Codes */}
+      {/* Admin-only Invite Codes */}
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-white">
-            <Ticket className="w-4 h-4 text-sky-400" />
-            注册邀请码管理
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Ticket className="w-4 h-4 text-sky-400" />
+              管理员专属邀请码管理（仅管理员拥有，普通用户无邀请码）
+            </div>
+            <div className="text-xs text-slate-400 mt-0.5">
+              普通用户凭指定管理员的邀请码注册后，系统会自动双向添加该管理员为好友并立即发送打招呼消息。
+            </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={ownerUid}
+              onChange={(e) => setOwnerUid(e.target.value)}
+              className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white"
+            >
+              {admins.map((a) => (
+                <option key={a.uid} value={a.uid}>
+                  归属管理员：{a.nickname || a.username} (@{a.username})
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={customCode}
+              onChange={(e) => setCustomCode(e.target.value)}
+              placeholder="留空随机6位数字"
+              className="w-36 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white"
+            />
             <input
               type="number"
               min={1}
-              max={1000}
+              max={999999}
               value={maxUses}
               onChange={(e) => setMaxUses(Number(e.target.value))}
+              title="最大使用次数"
               className="w-24 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white"
             />
             <button
@@ -127,7 +211,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              生成新邀请码
+              生成管理员邀请码
             </button>
           </div>
         </div>
@@ -135,12 +219,30 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           {invites.map((inv) => (
             <div
               key={inv.code}
-              className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between"
+              className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2"
             >
-              <div>
-                <div className="font-mono font-bold text-emerald-400">{inv.code}</div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-base font-bold text-emerald-400 tracking-wider">
+                    {inv.code}
+                  </span>
+                  <button
+                    onClick={() => void copyCode(inv.code)}
+                    title="复制邀请码"
+                    className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                  >
+                    {copiedCode === inv.code ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                  </button>
+                </div>
+                <div className="text-xs text-sky-300 mt-0.5 truncate">
+                  归属管理员：{inv.owner_nickname || inv.owner_username || inv.created_by}
+                </div>
                 <div className="text-xs text-slate-500">
-                  已使用 {inv.used_count} / {inv.max_uses}
+                  已邀请 {inv.used_count} / {inv.max_uses >= 999999 ? '不限' : inv.max_uses}
                 </div>
               </div>
               <button
@@ -148,13 +250,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                   await client.toggleInvite(inv.code, !inv.enabled);
                   await load();
                 }}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer shrink-0 ${
                   inv.enabled
                     ? 'bg-emerald-500/15 text-emerald-300'
                     : 'bg-rose-500/15 text-rose-300'
                 }`}
               >
-                {inv.enabled ? '生效中（点击停用）' : '已作废（点击启用）'}
+                {inv.enabled ? '生效中' : '已停用'}
               </button>
             </div>
           ))}

@@ -232,6 +232,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	if models.IsAdminRole(u.Role) && u.Status == "active" {
+		_, _ = s.store.EnsureAdminInviteCode(r.Context(), u.UID)
+	}
 	if req.Status != nil && *req.Status != "active" {
 		_ = s.store.RevokeAllUserSessions(r.Context(), uid)
 		s.hub.KickUser(uid, "account_disabled_by_admin")

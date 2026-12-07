@@ -243,15 +243,17 @@ const Auth = (_props: StateProps) => {
             />
           </div>
 
-          {canRegister && mode === 'register' && needsInvite && (
+          {canRegister && mode === 'register' && (
             <div className="FdbAuth__field">
-              <label className="FdbAuth__label" htmlFor="fdb-invite">邀请码</label>
+              <label className="FdbAuth__label" htmlFor="fdb-invite">
+                {needsInvite ? '管理员邀请码' : '管理员邀请码（选填）'}
+              </label>
               <input
                 id="fdb-invite"
                 name="inviteCode"
                 type="text"
                 className="FdbAuth__input"
-                placeholder="请输入邀请码"
+                placeholder={needsInvite ? '请输入管理员的 6 位专属邀请码' : '填写后注册成功自动加该管理员为好友'}
                 value={inviteCode}
                 onInput={(e) => setInviteCode((e.target as HTMLInputElement).value)}
                 disabled={isSubmitting}

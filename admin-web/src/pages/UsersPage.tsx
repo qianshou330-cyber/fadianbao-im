@@ -233,6 +233,7 @@ export default function UsersPage({ client, autoOpenBatch, onConsumedAutoOpen }:
                 <th className="px-4 py-3 font-medium">用户</th>
                 <th className="px-4 py-3 font-medium">UID</th>
                 <th className="px-4 py-3 font-medium">角色</th>
+                <th className="px-4 py-3 font-medium">邀请来源</th>
                 <th className="px-4 py-3 font-medium">状态</th>
                 <th className="px-4 py-3 font-medium">创建时间</th>
                 <th className="px-4 py-3 font-medium text-right">管理操作</th>
@@ -258,6 +259,17 @@ export default function UsersPage({ client, autoOpenBatch, onConsumedAutoOpen }:
                     >
                       {u.role === 'super_admin' ? '超级管理员' : u.role === 'admin' ? '管理员' : '普通成员'}
                     </span>
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    {u.invited_by_code ? (
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono">
+                        码 {u.invited_by_code}
+                      </span>
+                    ) : u.role === 'admin' || u.role === 'super_admin' ? (
+                      <span className="text-sky-400">管理员（拥有专属码）</span>
+                    ) : (
+                      <span className="text-slate-500">-</span>
+                    )}
                   </td>
                   <td className="px-4 py-3">
                     <span

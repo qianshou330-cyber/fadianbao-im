@@ -78,7 +78,7 @@ func main() {
 		if cfg.WuKongAPIURL != "" {
 			engine = "wukongim:" + cfg.WuKongAPIURL
 		}
-		log.Printf("发电报 im-api v3.4.1 listening on :%s (Cluster=%s Engine=%s AdminUI=/admin/ WS=/ws SeedTests=%v)",
+		log.Printf("发电报 im-api v3.4.2 listening on :%s (Cluster=%s Engine=%s AdminUI=/admin/ WS=/ws SeedTests=%v)",
 			cfg.Port, cfg.ClusterID, engine, cfg.SeedTestAccounts)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)

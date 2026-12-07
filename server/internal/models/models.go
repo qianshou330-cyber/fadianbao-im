@@ -63,6 +63,8 @@ type User struct {
 	DefaultHistoryTTLSec int        `json:"default_history_ttl_sec,omitempty"`
 	DefaultReaction      string     `json:"default_reaction,omitempty"`
 	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
+	InvitedByUID         string     `json:"invited_by_uid,omitempty"`
+	InvitedByCode        string     `json:"invited_by_code,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`
 }
 
@@ -78,14 +80,18 @@ type UserSession struct {
 	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
 }
 
+const DefaultInviteGreetingTemplate = "用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了"
+
 type InviteCode struct {
-	Code      string     `json:"code"`
-	CreatedBy string     `json:"created_by"`
-	MaxUses   int        `json:"max_uses"`
-	UsedCount int        `json:"used_count"`
-	Enabled   bool       `json:"enabled"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
+	Code          string     `json:"code"`
+	CreatedBy     string     `json:"created_by"`
+	OwnerUsername string     `json:"owner_username,omitempty"`
+	OwnerNickname string     `json:"owner_nickname,omitempty"`
+	MaxUses       int        `json:"max_uses"`
+	UsedCount     int        `json:"used_count"`
+	Enabled       bool       `json:"enabled"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 type FeatureFlags struct {
@@ -263,14 +269,15 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 }
 
 type SystemSettings struct {
-	RegistrationMode string       `json:"registration_mode"`
-	AntiRecallPolicy string       `json:"anti_recall_policy"`
-	BroadcastPolicy  string       `json:"broadcast_policy"`
-	AdminBypassFlags bool         `json:"admin_bypass_flags"`
-	Features         FeatureFlags `json:"features"`
-	TranslateAPIURL  string       `json:"translate_api_url,omitempty"`
-	TranslateAPIKey  string       `json:"translate_api_key,omitempty"`
-	TranslateModel   string       `json:"translate_model,omitempty"`
+	RegistrationMode       string       `json:"registration_mode"`
+	AntiRecallPolicy       string       `json:"anti_recall_policy"`
+	BroadcastPolicy        string       `json:"broadcast_policy"`
+	AdminBypassFlags       bool         `json:"admin_bypass_flags"`
+	InviteGreetingTemplate string       `json:"invite_greeting_template,omitempty"`
+	Features               FeatureFlags `json:"features"`
+	TranslateAPIURL        string       `json:"translate_api_url,omitempty"`
+	TranslateAPIKey        string       `json:"translate_api_key,omitempty"`
+	TranslateModel         string       `json:"translate_model,omitempty"`
 }
 
 type Contact struct {

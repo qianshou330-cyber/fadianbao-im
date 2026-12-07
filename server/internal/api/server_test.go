@@ -123,12 +123,21 @@ func TestEndToEndBusinessFlows(t *testing.T) {
 		t.Fatalf("expected 403 without invite code, got %d", rec.Code)
 	}
 
-	// 3. Register Alice with default invite code FDB2026
+	// 3. Fetch admin's personal 6-digit invite code and register Alice
+	recInv := doReq(t, h, http.MethodGet, "/api/v1/auth/my-invite-code", adminLogin.Token, nil)
+	if recInv.Code != http.StatusOK {
+		t.Fatalf("fetch admin invite code failed: %d %s", recInv.Code, recInv.Body.String())
+	}
+	var adminInvResp struct {
+		Invite models.InviteCode `json:"invite"`
+	}
+	_ = json.Unmarshal(recInv.Body.Bytes(), &adminInvResp)
+
 	rec = doReq(t, h, http.MethodPost, "/api/v1/auth/register", "", map[string]any{
 		"username":    "alice",
 		"nickname":    "林默",
 		"password":    "password123",
-		"invite_code": "FDB2026",
+		"invite_code": adminInvResp.Invite.Code,
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("register alice failed: %d %s", rec.Code, rec.Body.String())

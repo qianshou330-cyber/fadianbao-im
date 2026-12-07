@@ -10,6 +10,8 @@ export interface AdminUser {
   status: string;
   disabled_reason?: string;
   last_seen_at?: string;
+  invited_by_uid?: string;
+  invited_by_code?: string;
   created_at: string;
 }
 
@@ -46,6 +48,8 @@ export interface AuditMessage {
 export interface InviteCode {
   code: string;
   created_by: string;
+  owner_username?: string;
+  owner_nickname?: string;
   max_uses: number;
   used_count: number;
   enabled: boolean;
@@ -139,6 +143,7 @@ export interface SystemSettings {
   anti_recall_policy: string;
   broadcast_policy: string;
   admin_bypass_flags?: boolean;
+  invite_greeting_template?: string;
   features?: FeatureFlags;
   translate_api_url?: string;
   translate_api_key?: string;
@@ -381,8 +386,12 @@ export class AdminApiClient {
     return this.req<{ invites: InviteCode[] }>('GET', '/api/v1/admin/invites');
   }
 
-  createInvite(maxUses: number) {
-    return this.req<{ invite: InviteCode }>('POST', '/api/v1/admin/invites', { max_uses: maxUses });
+  createInvite(maxUses: number, ownerUid?: string, code?: string) {
+    return this.req<{ invite: InviteCode }>('POST', '/api/v1/admin/invites', {
+      max_uses: maxUses,
+      owner_uid: ownerUid || undefined,
+      code: code || undefined,
+    });
   }
 
   toggleInvite(code: string, enabled: boolean) {

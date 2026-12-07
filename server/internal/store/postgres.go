@@ -69,14 +69,21 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, `ALTER TABLE app_releases ADD COLUMN IF NOT EXISTS fallback_url TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("init v3.4.1 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, `
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by_uid TEXT NOT NULL DEFAULT '';
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by_code TEXT NOT NULL DEFAULT '';
+	`); err != nil {
+		return fmt.Errorf("init v3.4.2 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
-		"registration_mode":  defaults.RegistrationMode,
-		"anti_recall_policy": defaults.AntiRecallPolicy,
-		"broadcast_policy":   defaults.BroadcastPolicy,
-		"admin_bypass_flags": strconv.FormatBool(defaults.AdminBypassFlags),
-		"features_json":      string(featBytes),
+		"registration_mode":        defaults.RegistrationMode,
+		"anti_recall_policy":       defaults.AntiRecallPolicy,
+		"broadcast_policy":         defaults.BroadcastPolicy,
+		"admin_bypass_flags":       strconv.FormatBool(defaults.AdminBypassFlags),
+		"invite_greeting_template": defaults.InviteGreetingTemplate,
+		"features_json":            string(featBytes),
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -98,10 +105,10 @@ func (s *PostgresStore) CreateUser(ctx context.Context, u *models.User) error {
 		u.OnlinePrivacy = "everyone"
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO users (uid, username, phone, nickname, avatar_url, bio, online_privacy, password_hash, role, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO users (uid, username, phone, nickname, avatar_url, bio, online_privacy, password_hash, role, status, invited_by_uid, invited_by_code)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING id, created_at
-	`, u.UID, u.Username, u.Phone, u.Nickname, u.AvatarURL, u.Bio, u.OnlinePrivacy, u.PasswordHash, u.Role, u.Status).
+	`, u.UID, u.Username, u.Phone, u.Nickname, u.AvatarURL, u.Bio, u.OnlinePrivacy, u.PasswordHash, u.Role, u.Status, u.InvitedByUID, u.InvitedByCode).
 		Scan(&u.ID, &u.CreatedAt)
 	if isUniqueViolation(err) {
 		return ErrConflict
@@ -114,13 +121,13 @@ func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login stri
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
 		       account_ttl_days, default_history_ttl_sec, default_reaction,
-		       disabled_reason, last_seen_at, password_hash, role, status, created_at
+		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at
 		FROM users
 		WHERE LOWER(username) = LOWER($1) OR (phone <> '' AND phone = $1)
 		LIMIT 1
 	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
 		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
-		&u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -132,11 +139,11 @@ func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.U
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
 		       account_ttl_days, default_history_ttl_sec, default_reaction,
-		       disabled_reason, last_seen_at, password_hash, role, status, created_at
+		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at
 		FROM users WHERE uid = $1 LIMIT 1
 	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
 		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
-		&u.DisabledReason, &u.LastSeenAt, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -151,13 +158,13 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	var err error
 	if strings.TrimSpace(query) == "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, role, status, created_at
+			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at
 			FROM users ORDER BY id DESC LIMIT $1
 		`, limit)
 	} else {
 		pattern := "%" + strings.TrimSpace(query) + "%"
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, role, status, created_at
+			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at
 			FROM users
 			WHERE username ILIKE $1 OR nickname ILIKE $1 OR phone ILIKE $1
 			ORDER BY id DESC LIMIT $2
@@ -170,7 +177,7 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	out := make([]models.User, 0)
 	for rows.Next() {
 		var u models.User
-		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -190,10 +197,30 @@ func (s *PostgresStore) CreateInviteCode(ctx context.Context, inv *models.Invite
 	return err
 }
 
+func (s *PostgresStore) GetInviteCode(ctx context.Context, code string) (*models.InviteCode, error) {
+	var inv models.InviteCode
+	err := s.pool.QueryRow(ctx, `
+		SELECT i.code, i.created_by, COALESCE(u.username, ''), COALESCE(u.nickname, ''),
+		       i.max_uses, i.used_count, i.enabled, i.expires_at, i.created_at
+		FROM invite_codes i
+		LEFT JOIN users u ON u.uid = i.created_by
+		WHERE UPPER(i.code) = UPPER($1)
+		LIMIT 1
+	`, strings.TrimSpace(code)).Scan(&inv.Code, &inv.CreatedBy, &inv.OwnerUsername, &inv.OwnerNickname,
+		&inv.MaxUses, &inv.UsedCount, &inv.Enabled, &inv.ExpiresAt, &inv.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &inv, err
+}
+
 func (s *PostgresStore) ListInviteCodes(ctx context.Context) ([]models.InviteCode, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT code, created_by, max_uses, used_count, enabled, expires_at, created_at
-		FROM invite_codes ORDER BY created_at DESC LIMIT 100
+		SELECT i.code, i.created_by, COALESCE(u.username, ''), COALESCE(u.nickname, ''),
+		       i.max_uses, i.used_count, i.enabled, i.expires_at, i.created_at
+		FROM invite_codes i
+		LEFT JOIN users u ON u.uid = i.created_by
+		ORDER BY i.created_at DESC LIMIT 200
 	`)
 	if err != nil {
 		return nil, err
@@ -202,7 +229,8 @@ func (s *PostgresStore) ListInviteCodes(ctx context.Context) ([]models.InviteCod
 	out := make([]models.InviteCode, 0)
 	for rows.Next() {
 		var inv models.InviteCode
-		if err := rows.Scan(&inv.Code, &inv.CreatedBy, &inv.MaxUses, &inv.UsedCount, &inv.Enabled, &inv.ExpiresAt, &inv.CreatedAt); err != nil {
+		if err := rows.Scan(&inv.Code, &inv.CreatedBy, &inv.OwnerUsername, &inv.OwnerNickname,
+			&inv.MaxUses, &inv.UsedCount, &inv.Enabled, &inv.ExpiresAt, &inv.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, inv)
@@ -210,15 +238,79 @@ func (s *PostgresStore) ListInviteCodes(ctx context.Context) ([]models.InviteCod
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) ListInviteCodesByCreator(ctx context.Context, creatorUID string) ([]models.InviteCode, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT i.code, i.created_by, COALESCE(u.username, ''), COALESCE(u.nickname, ''),
+		       i.max_uses, i.used_count, i.enabled, i.expires_at, i.created_at
+		FROM invite_codes i
+		LEFT JOIN users u ON u.uid = i.created_by
+		WHERE i.created_by = $1
+		ORDER BY i.enabled DESC, i.created_at ASC
+	`, creatorUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.InviteCode, 0)
+	for rows.Next() {
+		var inv models.InviteCode
+		if err := rows.Scan(&inv.Code, &inv.CreatedBy, &inv.OwnerUsername, &inv.OwnerNickname,
+			&inv.MaxUses, &inv.UsedCount, &inv.Enabled, &inv.ExpiresAt, &inv.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) EnsureAdminInviteCode(ctx context.Context, adminUID string) (*models.InviteCode, error) {
+	list, err := s.ListInviteCodesByCreator(ctx, adminUID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		inv := list[i]
+		if !inv.Enabled || inv.UsedCount >= inv.MaxUses {
+			continue
+		}
+		if inv.ExpiresAt != nil && inv.ExpiresAt.Before(time.Now()) {
+			continue
+		}
+		if isSixDigitCode(inv.Code) {
+			return &inv, nil
+		}
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		code := generateSixDigitCode()
+		inv := &models.InviteCode{
+			Code:      code,
+			CreatedBy: adminUID,
+			MaxUses:   999999,
+			Enabled:   true,
+		}
+		if err := s.CreateInviteCode(ctx, inv); err != nil {
+			if errors.Is(err, ErrConflict) {
+				continue
+			}
+			return nil, err
+		}
+		if loaded, err := s.GetInviteCode(ctx, code); err == nil {
+			return loaded, nil
+		}
+		return inv, nil
+	}
+	return nil, errors.New("failed to generate unique 6-digit invite code")
+}
+
 func (s *PostgresStore) ConsumeInviteCode(ctx context.Context, code string) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE invite_codes
 		SET used_count = used_count + 1
-		WHERE code = $1
+		WHERE UPPER(code) = UPPER($1)
 		  AND enabled = TRUE
 		  AND used_count < max_uses
 		  AND (expires_at IS NULL OR expires_at > NOW())
-	`, code)
+	`, strings.TrimSpace(code))
 	if err != nil {
 		return err
 	}
@@ -249,6 +341,10 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			out.BroadcastPolicy = v
 		case "admin_bypass_flags":
 			out.AdminBypassFlags = v == "true" || v == "1"
+		case "invite_greeting_template":
+			if strings.TrimSpace(v) != "" {
+				out.InviteGreetingTemplate = v
+			}
 		case "features_json":
 			f := models.DefaultFeatureFlags()
 			if err := json.Unmarshal([]byte(v), &f); err == nil {
@@ -268,14 +364,15 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSettings) error {
 	featBytes, _ := json.Marshal(set.Features)
 	pairs := map[string]string{
-		"registration_mode":  set.RegistrationMode,
-		"anti_recall_policy": set.AntiRecallPolicy,
-		"broadcast_policy":   set.BroadcastPolicy,
-		"admin_bypass_flags": strconv.FormatBool(set.AdminBypassFlags),
-		"features_json":      string(featBytes),
-		"translate_api_url":  set.TranslateAPIURL,
-		"translate_api_key":  set.TranslateAPIKey,
-		"translate_model":    set.TranslateModel,
+		"registration_mode":        set.RegistrationMode,
+		"anti_recall_policy":       set.AntiRecallPolicy,
+		"broadcast_policy":         set.BroadcastPolicy,
+		"admin_bypass_flags":       strconv.FormatBool(set.AdminBypassFlags),
+		"invite_greeting_template": set.InviteGreetingTemplate,
+		"features_json":            string(featBytes),
+		"translate_api_url":        set.TranslateAPIURL,
+		"translate_api_key":        set.TranslateAPIKey,
+		"translate_model":          set.TranslateModel,
 	}
 	for k, v := range pairs {
 		if v == "" && k != "features_json" && k != "translate_api_url" && k != "translate_api_key" && k != "translate_model" {

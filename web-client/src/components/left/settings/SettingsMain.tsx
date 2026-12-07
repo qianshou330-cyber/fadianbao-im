@@ -1,9 +1,10 @@
-import { memo, useEffect } from '../../../lib/teact/teact';
+import { memo, useEffect, useState } from '../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../global';
 
 import type { ApiStarsAmount, ApiTonAmount } from '../../../api/types';
 import { SettingsScreens } from '../../../types';
 
+import { fdbClient } from '../../../api/fadianbao/client';
 import {
   FAQ_URL, MIN_SHOWN_WALLET_NANOS, PRIVACY_URL, TON_CURRENCY_CODE,
 } from '../../../config';
@@ -16,6 +17,7 @@ import {
 } from '../../../global/selectors';
 import { IS_ANDROID, IS_IOS } from '../../../util/browser/windowEnvironment';
 import buildClassName from '../../../util/buildClassName';
+import { copyTextToClipboard } from '../../../util/clipboard';
 import { formatStarsAsIcon, formatTonAsIcon, formatTonNumber } from '../../../util/localization/format';
 
 import useAppLayout from '../../../hooks/useAppLayout';
@@ -69,12 +71,33 @@ const SettingsMain = ({
     openWalletModal,
     openSettingsScreen,
     openSettingsConfirmation,
+    showNotification,
   } = getActions();
 
   const lang = useLang();
 
   const { isMobile } = useAppLayout();
   const isMobileDevice = isMobile && (IS_IOS || IS_ANDROID);
+
+  const isAdmin = fdbClient.currentUser?.role === 'admin' || fdbClient.currentUser?.role === 'super_admin';
+  const [adminInviteCode, setAdminInviteCode] = useState<string>('');
+  const [adminInviteUsed, setAdminInviteUsed] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isAdmin || !isActive) return;
+    let cancelled = false;
+    void fdbClient.apiFetch<{ invite?: { code?: string; used_count?: number } }>('/api/v1/auth/my-invite-code')
+      .then((res) => {
+        if (!cancelled && res?.invite?.code) {
+          setAdminInviteCode(res.invite.code);
+          setAdminInviteUsed(Number(res.invite.used_count || 0));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, isActive]);
 
   useEffect(() => {
     if (currentUserId) {
@@ -112,6 +135,27 @@ const SettingsMain = ({
         )}
       </div>
       <div className={styles.menuSection}>
+        {isAdmin && adminInviteCode && (
+          <Island>
+            <Row
+              before={<RowIcon name="add-user-filled" color="green" />}
+              title="我的管理员邀请码"
+              subtitle={`新用户凭此码注册将自动加您为好友并打招呼（已邀 ${adminInviteUsed} 人）`}
+              after={(
+                <span className="settings-item__current-value" style="font-family: monospace; font-weight: 700; letter-spacing: 0.08em;">
+                  {adminInviteCode}
+                </span>
+              )}
+              dividerInset={RowDividerInset.IconCompact}
+              onClick={() => {
+                copyTextToClipboard(adminInviteCode);
+                showNotification({ message: `已复制您的专属邀请码：${adminInviteCode}` });
+              }}
+              testId="settings-admin-invite-code"
+            />
+          </Island>
+        )}
+
         {isWalletAvailable && (
           <Island>
             <Row

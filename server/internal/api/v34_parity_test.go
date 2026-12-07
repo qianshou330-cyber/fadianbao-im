@@ -66,7 +66,7 @@ func TestV34FullOfficialParityP0AndP1(t *testing.T) {
 
 	// 1. Health & Public Config (v3.4.0 + VAPID key + 37 feature flags)
 	stCode, health := reqJSON("GET", "/api/v1/health", "", nil)
-	if stCode != 200 || health["version"] != "3.4.1" {
+	if stCode != 200 || health["version"] != "3.4.2" {
 		t.Fatalf("expected health 3.4.1, got %d %v", stCode, health)
 	}
 	stCode, pub := reqJSON("GET", "/api/v1/config/public", "", nil)

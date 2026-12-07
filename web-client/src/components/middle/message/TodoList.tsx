@@ -47,7 +47,7 @@ const TodoList = ({
   const [completedTasks, setCompletedTasks] = useState<string[]>([]);
   const completedTasksSet = useMemo(() => new Set(completedTasks), [completedTasks]);
 
-  const canToggle = !message.isScheduled && isCurrentUserPremium && isSynced;
+  const canToggle = !message.isScheduled && isSynced;
 
   useLayoutEffect(() => {
     const completedIds = completions?.map((c) => c.itemId.toString()) || [];
@@ -55,23 +55,6 @@ const TodoList = ({
   }, [completions]);
 
   const lang = useLang();
-
-  const handleTaskLabelClick = useLastCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (!isCurrentUserPremium) {
-      showNotification({
-        message: lang('SubscribeToTelegramPremiumForToggleTask'),
-        action: {
-          action: 'openPremiumModal',
-          payload: { initialSection: 'todo' },
-        },
-        actionText: lang('PremiumMore'),
-      });
-      return;
-    }
-  });
 
   const handleTaskToggle = useLastCallback((newCompletedTasks: string[]) => {
     const newCompletedId = newCompletedTasks.find((id) => !completedTasksSet.has(id));
@@ -109,7 +92,6 @@ const TodoList = ({
         options={tasks}
         selected={completedTasks}
         onChange={handleTaskToggle}
-        onClickLabel={!isCurrentUserPremium ? handleTaskLabelClick : undefined}
         disabled={!canToggle}
         isRound
       />

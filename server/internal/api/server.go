@@ -85,7 +85,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
-	if _, err := s.store.GetUserByUsernameOrPhone(ctx, s.cfg.AdminUsername); err == nil {
+	if existing, err := s.store.GetUserByUsernameOrPhone(ctx, s.cfg.AdminUsername); err == nil {
+		// Ensure existing admin always has a personal 6-digit invite code
+		_, _ = s.store.EnsureAdminInviteCode(ctx, existing.UID)
 		return nil
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(s.cfg.AdminPassword), bcrypt.DefaultCost)
@@ -105,14 +107,9 @@ func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
 	if err := s.store.CreateUser(ctx, u); err != nil && !errors.Is(err, store.ErrConflict) {
 		return err
 	}
-	// Seed one reusable starter invite code for convenience
-	_ = s.store.CreateInviteCode(ctx, &models.InviteCode{
-		Code:      "FDB2026",
-		CreatedBy: u.UID,
-		MaxUses:   100,
-		Enabled:   true,
-	})
-	// Apply DEFAULT_REG_MODE (e.g. open) on initial bootstrap when configured
+	// Seed a personal 6-digit numeric invite code for the default admin
+	_, _ = s.store.EnsureAdminInviteCode(ctx, u.UID)
+	// Apply DEFAULT_REG_MODE on initial bootstrap when configured
 	if s.cfg.DefaultRegMode == models.RegModeOpen || s.cfg.DefaultRegMode == models.RegModeInviteOnly || s.cfg.DefaultRegMode == models.RegModeAdminOnly {
 		if cur, err := s.store.GetSettings(ctx); err == nil {
 			cur.RegistrationMode = s.cfg.DefaultRegMode
@@ -171,6 +168,7 @@ func (s *Server) routes() chi.Router {
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.authMiddleware)
 		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Get("/api/v1/auth/my-invite-code", s.handleMyInviteCode)
 		pr.Get("/api/v1/users/search", s.handleSearchUsers)
 
 		// Contacts & Groups
@@ -351,7 +349,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "3.4.1",
+		"version":         "3.4.2",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
 		"online_users":    onlineUsers,
@@ -373,7 +371,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.TranslateAPIKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                    "发电报",
-		"version":                  "3.4.1",
+		"version":                  "3.4.2",
 		"cluster_id":               s.clusterID(),
 		"ws_url":                   s.cfg.PublicWSURL,
 		"api_url":                  s.cfg.PublicAPIURL,
@@ -422,62 +420,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	req.Username = strings.TrimSpace(req.Username)
-	req.Nickname = strings.TrimSpace(req.Nickname)
-	if req.Username == "" || len(req.Password) < 6 {
-		writeErr(w, http.StatusBadRequest, "用户名不能为空且密码至少 6 位")
-		return
-	}
-	if req.Nickname == "" {
-		req.Nickname = req.Username
-	}
-	settings, err := s.store.GetSettings(r.Context())
+	res, err := s.RegisterUserWithInvite(r.Context(), RegisterInput{
+		Username:   req.Username,
+		Phone:      req.Phone,
+		Nickname:   req.Nickname,
+		Password:   req.Password,
+		InviteCode: req.InviteCode,
+	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !settings.Features.AllowUserRegister {
-		writeErr(w, http.StatusForbidden, "管理员已关闭自助注册功能")
-		return
-	}
-	switch settings.RegistrationMode {
-	case models.RegModeAdminOnly:
-		writeErr(w, http.StatusForbidden, "当前仅允许管理员创建账号")
-		return
-	case models.RegModeInviteOnly:
-		if strings.TrimSpace(req.InviteCode) == "" {
-			writeErr(w, http.StatusForbidden, "需要填写有效邀请码才能注册")
-			return
-		}
-		if err := s.store.ConsumeInviteCode(r.Context(), strings.TrimSpace(req.InviteCode)); err != nil {
-			writeErr(w, http.StatusForbidden, "邀请码无效、已过期或已用完")
-			return
-		}
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "hash error")
-		return
-	}
-	u := &models.User{
-		UID:          "u_" + randomHex(6),
-		Username:     req.Username,
-		Phone:        strings.TrimSpace(req.Phone),
-		Nickname:     req.Nickname,
-		PasswordHash: string(hash),
-		Role:         models.RoleMember,
-		Status:       "active",
-	}
-	if err := s.store.CreateUser(r.Context(), u); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			writeErr(w, http.StatusConflict, "该用户名已被占用")
+		var regErr *RegisterError
+		if errors.As(err, &regErr) {
+			writeErr(w, regErr.Status, regErr.Message)
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.finishAuthResponse(w, r, u, req.DeviceFlag)
+	s.finishAuthResponse(w, r, res.User, req.DeviceFlag)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -2040,6 +1999,9 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if models.IsAdminRole(u.Role) {
+		_, _ = s.store.EnsureAdminInviteCode(r.Context(), u.UID)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
 }
 
@@ -2056,16 +2018,26 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	claims := getClaims(r.Context())
 	var req struct {
 		Code      string `json:"code"`
+		OwnerUID  string `json:"owner_uid"`
 		MaxUses   int    `json:"max_uses"`
 		ValidDays int    `json:"valid_days"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	ownerUID := strings.TrimSpace(req.OwnerUID)
+	if ownerUID == "" {
+		ownerUID = claims.UID
+	}
+	owner, err := s.store.GetUserByUID(r.Context(), ownerUID)
+	if err != nil || owner == nil || !models.IsAdminRole(owner.Role) {
+		writeErr(w, http.StatusForbidden, "仅可为管理员账号生成专属邀请码")
+		return
+	}
 	code := strings.ToUpper(strings.TrimSpace(req.Code))
 	if code == "" {
-		code = "FDB-" + strings.ToUpper(randomHex(3))
+		code = randomSixDigits()
 	}
 	if req.MaxUses <= 0 {
-		req.MaxUses = 10
+		req.MaxUses = 999999
 	}
 	var exp *time.Time
 	if req.ValidDays > 0 {
@@ -2073,11 +2045,13 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 		exp = &t
 	}
 	inv := &models.InviteCode{
-		Code:      code,
-		CreatedBy: claims.UID,
-		MaxUses:   req.MaxUses,
-		Enabled:   true,
-		ExpiresAt: exp,
+		Code:          code,
+		CreatedBy:     owner.UID,
+		OwnerUsername: owner.Username,
+		OwnerNickname: owner.Nickname,
+		MaxUses:       req.MaxUses,
+		Enabled:       true,
+		ExpiresAt:     exp,
 	}
 	if err := s.store.CreateInviteCode(r.Context(), inv); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
@@ -2108,14 +2082,15 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	// Merge partial JSON onto current settings so updating policies doesn't zero out features
 	var patch struct {
-		RegistrationMode *string         `json:"registration_mode"`
-		AntiRecallPolicy *string         `json:"anti_recall_policy"`
-		BroadcastPolicy  *string         `json:"broadcast_policy"`
-		AdminBypassFlags *bool           `json:"admin_bypass_flags"`
-		Features         json.RawMessage `json:"features"`
-		TranslateAPIURL  *string         `json:"translate_api_url"`
-		TranslateAPIKey  *string         `json:"translate_api_key"`
-		TranslateModel   *string         `json:"translate_model"`
+		RegistrationMode       *string         `json:"registration_mode"`
+		AntiRecallPolicy       *string         `json:"anti_recall_policy"`
+		BroadcastPolicy        *string         `json:"broadcast_policy"`
+		AdminBypassFlags       *bool           `json:"admin_bypass_flags"`
+		InviteGreetingTemplate *string         `json:"invite_greeting_template"`
+		Features               json.RawMessage `json:"features"`
+		TranslateAPIURL        *string         `json:"translate_api_url"`
+		TranslateAPIKey        *string         `json:"translate_api_key"`
+		TranslateModel         *string         `json:"translate_model"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2132,6 +2107,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	if patch.AdminBypassFlags != nil {
 		cur.AdminBypassFlags = *patch.AdminBypassFlags
+	}
+	if patch.InviteGreetingTemplate != nil && strings.TrimSpace(*patch.InviteGreetingTemplate) != "" {
+		cur.InviteGreetingTemplate = strings.TrimSpace(*patch.InviteGreetingTemplate)
 	}
 	if patch.TranslateAPIURL != nil {
 		cur.TranslateAPIURL = strings.TrimSpace(*patch.TranslateAPIURL)

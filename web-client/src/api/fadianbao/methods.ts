@@ -1401,11 +1401,41 @@ export async function dispatchFdbMethod(
         : undefined;
 
       let mapped: ApiMessage[] = [];
+      const pollIdsToRefresh = new Set<string>();
       for (const m of rawMsgs) {
         if (filterTopicId && m.topic_id && m.topic_id !== filterTopicId) continue;
         const apiMsg = mapGoAuditMessageToApiMessage(m, chat.id, meUid, groupId);
+        if (apiMsg.content.pollId) {
+          pollIdsToRefresh.add(apiMsg.content.pollId);
+          try {
+            const parsed = JSON.parse(m.payload_json || '{}');
+            if (parsed?.poll?.poll_id) {
+              const initialPoll = mapGoPollToApiPoll(parsed.poll, meUid);
+              fdbClient.emit({
+                '@type': 'updateMessagePoll',
+                pollId: String(parsed.poll.poll_id),
+                pollUpdate: initialPoll,
+              });
+            }
+          } catch {
+            // ignore
+          }
+        }
         fdbClient.rememberMessage(chat.id, apiMsg, m);
         mapped.push(apiMsg);
+      }
+
+      if (pollIdsToRefresh.size > 0) {
+        await Promise.all(Array.from(pollIdsToRefresh).slice(-10).map(async (pollId) => {
+          const pollRes = await fdbClient.apiFetch<{ poll?: any }>(`/api/v1/polls/${encodeURIComponent(pollId)}`).catch(() => undefined);
+          if (pollRes?.poll) {
+            fdbClient.emit({
+              '@type': 'updateMessagePoll',
+              pollId,
+              pollUpdate: mapGoPollToApiPoll(pollRes.poll, meUid),
+            });
+          }
+        }));
       }
 
       // If cross-border network failed on initial load, fall back cleanly to IndexedDB cached messages instead of spinning!

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -226,13 +227,38 @@ func (m *MemoryStore) ListUsers(_ context.Context, query string, limit int) ([]m
 func (m *MemoryStore) CreateInviteCode(_ context.Context, inv *models.InviteCode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.invites[inv.Code]; exists {
-		return ErrConflict
+	code := strings.TrimSpace(inv.Code)
+	for existingCode := range m.invites {
+		if strings.EqualFold(existingCode, code) {
+			return ErrConflict
+		}
 	}
+	inv.Code = code
 	inv.CreatedAt = time.Now()
 	cp := *inv
 	m.invites[inv.Code] = &cp
 	return nil
+}
+
+func (m *MemoryStore) enrichInviteLocked(inv models.InviteCode) models.InviteCode {
+	if u, ok := m.users[inv.CreatedBy]; ok {
+		inv.OwnerUsername = u.Username
+		inv.OwnerNickname = u.Nickname
+	}
+	return inv
+}
+
+func (m *MemoryStore) GetInviteCode(_ context.Context, code string) (*models.InviteCode, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	trimmed := strings.TrimSpace(code)
+	for k, inv := range m.invites {
+		if strings.EqualFold(k, trimmed) {
+			cp := m.enrichInviteLocked(*inv)
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
 }
 
 func (m *MemoryStore) ListInviteCodes(_ context.Context) ([]models.InviteCode, error) {
@@ -240,16 +266,71 @@ func (m *MemoryStore) ListInviteCodes(_ context.Context) ([]models.InviteCode, e
 	defer m.mu.RUnlock()
 	out := make([]models.InviteCode, 0, len(m.invites))
 	for _, inv := range m.invites {
-		out = append(out, *inv)
+		out = append(out, m.enrichInviteLocked(*inv))
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) ListInviteCodesByCreator(_ context.Context, creatorUID string) ([]models.InviteCode, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.InviteCode, 0)
+	for _, inv := range m.invites {
+		if inv.CreatedBy == creatorUID {
+			out = append(out, m.enrichInviteLocked(*inv))
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) EnsureAdminInviteCode(ctx context.Context, adminUID string) (*models.InviteCode, error) {
+	list, err := m.ListInviteCodesByCreator(ctx, adminUID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		inv := list[i]
+		if !inv.Enabled || inv.UsedCount >= inv.MaxUses {
+			continue
+		}
+		if inv.ExpiresAt != nil && inv.ExpiresAt.Before(time.Now()) {
+			continue
+		}
+		if isSixDigitCode(inv.Code) {
+			return &inv, nil
+		}
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		code := generateSixDigitCode()
+		inv := &models.InviteCode{
+			Code:      code,
+			CreatedBy: adminUID,
+			MaxUses:   999999,
+			Enabled:   true,
+		}
+		if err := m.CreateInviteCode(ctx, inv); err != nil {
+			if errors.Is(err, ErrConflict) {
+				continue
+			}
+			return nil, err
+		}
+		return m.GetInviteCode(ctx, code)
+	}
+	return nil, errors.New("failed to generate unique 6-digit invite code")
 }
 
 func (m *MemoryStore) ConsumeInviteCode(_ context.Context, code string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inv, ok := m.invites[code]
-	if !ok || !inv.Enabled || inv.UsedCount >= inv.MaxUses {
+	trimmed := strings.TrimSpace(code)
+	var inv *models.InviteCode
+	for k, v := range m.invites {
+		if strings.EqualFold(k, trimmed) {
+			inv = v
+			break
+		}
+	}
+	if inv == nil || !inv.Enabled || inv.UsedCount >= inv.MaxUses {
 		return ErrNotFound
 	}
 	if inv.ExpiresAt != nil && inv.ExpiresAt.Before(time.Now()) {
@@ -276,6 +357,9 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	}
 	if s.BroadcastPolicy != "" {
 		m.settings.BroadcastPolicy = s.BroadcastPolicy
+	}
+	if strings.TrimSpace(s.InviteGreetingTemplate) != "" {
+		m.settings.InviteGreetingTemplate = strings.TrimSpace(s.InviteGreetingTemplate)
 	}
 	m.settings.AdminBypassFlags = s.AdminBypassFlags
 	m.settings.Features = s.Features

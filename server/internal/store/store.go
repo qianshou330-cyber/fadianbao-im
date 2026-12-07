@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
+	"math/big"
 	"time"
 
 	"fadianbao/server/internal/models"
@@ -23,9 +26,12 @@ type Store interface {
 	GetUserByUID(ctx context.Context, uid string) (*models.User, error)
 	ListUsers(ctx context.Context, query string, limit int) ([]models.User, error)
 
-	// Invite Codes
+	// Invite Codes (Admin-only)
 	CreateInviteCode(ctx context.Context, inv *models.InviteCode) error
+	GetInviteCode(ctx context.Context, code string) (*models.InviteCode, error)
 	ListInviteCodes(ctx context.Context) ([]models.InviteCode, error)
+	ListInviteCodesByCreator(ctx context.Context, creatorUID string) ([]models.InviteCode, error)
+	EnsureAdminInviteCode(ctx context.Context, adminUID string) (*models.InviteCode, error)
 	ConsumeInviteCode(ctx context.Context, code string) error
 
 	// Settings
@@ -303,10 +309,31 @@ type Store interface {
 
 func DefaultSettings() models.SystemSettings {
 	return models.SystemSettings{
-		RegistrationMode: models.RegModeInviteOnly,
-		AntiRecallPolicy: models.PolicyAllUsers,
-		BroadcastPolicy:  models.PolicyAllUsers,
-		AdminBypassFlags: true,
-		Features:         models.DefaultFeatureFlags(),
+		RegistrationMode:       models.RegModeInviteOnly,
+		AntiRecallPolicy:       models.PolicyAllUsers,
+		BroadcastPolicy:        models.PolicyAllUsers,
+		AdminBypassFlags:       true,
+		InviteGreetingTemplate: models.DefaultInviteGreetingTemplate,
+		Features:               models.DefaultFeatureFlags(),
 	}
+}
+
+func isSixDigitCode(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func generateSixDigitCode() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(900000))
+	if err != nil {
+		return fmt.Sprintf("%06d", 100000+(time.Now().UnixNano()%900000))
+	}
+	return fmt.Sprintf("%06d", 100000+n.Int64())
 }

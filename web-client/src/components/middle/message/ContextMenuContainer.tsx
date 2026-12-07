@@ -588,22 +588,11 @@ const ContextMenuContainer = ({
   });
 
   const handleAppendTodoList = useLastCallback(() => {
-    if (!isCurrentUserPremium) {
-      showNotification({
-        message: lang('SubscribeToTelegramPremiumForAppendToDo'),
-        action: {
-          action: 'openPremiumModal',
-          payload: { initialSection: 'todo' },
-        },
-        actionText: lang('PremiumMore'),
-      });
-    } else {
-      openTodoListModal({
-        chatId: message.chatId,
-        messageId: message.id,
-        forNewTask: true,
-      });
-    }
+    openTodoListModal({
+      chatId: message.chatId,
+      messageId: message.id,
+      forNewTask: true,
+    });
     closeMenu();
   });
 

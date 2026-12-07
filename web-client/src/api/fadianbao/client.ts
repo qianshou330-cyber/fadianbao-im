@@ -41,6 +41,7 @@ import {
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
+  mapGoPollToApiPoll,
   mapGoStoryToApiStory,
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
@@ -796,7 +797,25 @@ class FdbClient {
       case 'user.updated': {
         const u = evt.payload?.user;
         if (u?.uid) {
+          if (evt.payload?.auto_added_friend) {
+            markKnownContact(u.uid, true);
+          }
           this.syncUserProfile(u);
+          if (evt.payload?.auto_added_friend) {
+            const tgId = goUserIdToTgId(u.uid);
+            const chat: ApiChat = mapGoUserToPrivateChat(u, this.currentUser?.uid);
+            this.emit({ '@type': 'updateUser', id: tgId, user: { isContact: true } });
+            this.emit({ '@type': 'updateChat', id: chat.id, chat });
+            this.emit({ '@type': 'updateChatListType', id: chat.id, folderId: 0 });
+            this.emit({
+              '@type': 'updateThreadInfo',
+              threadInfo: {
+                isCommentsInfo: false,
+                chatId: chat.id,
+                threadId: MAIN_THREAD_ID,
+              },
+            });
+          }
         }
         break;
       }
@@ -1055,9 +1074,14 @@ class FdbClient {
     const msgType = Number(payload.type || 1);
     const { tgChatId, groupId } = this.resolveTgChatIdFromEvent(evt);
 
-    // Ensure sender user exists in global store so name/avatar render immediately
-    if (evt.from_uid && !this.usersByUid.has(evt.from_uid)) {
-      const stub: GoUser = {
+    // Ensure sender user & private chat exist in global store so name/avatar/chat render immediately
+    if (evt.from_uid && payload.auto_added_friend) {
+      markKnownContact(evt.from_uid, true);
+    }
+    const isNewSender = Boolean(evt.from_uid && !this.usersByUid.has(evt.from_uid));
+    if (evt.from_uid && (isNewSender || payload.auto_added_friend)) {
+      const existingUser = this.usersByUid.get(evt.from_uid);
+      const stub: GoUser = existingUser || {
         uid: evt.from_uid,
         username: payload.from_username || evt.from_uid,
         nickname: payload.from_name || evt.from_uid,
@@ -1066,10 +1090,14 @@ class FdbClient {
       };
       this.usersByUid.set(evt.from_uid, stub);
       const { user, fullInfo } = mapGoUserToApiUser(stub, this.currentUser?.uid);
+      if (payload.auto_added_friend) {
+        user.isContact = true;
+      }
       this.emit({ '@type': 'updateUser', id: user.id, user, fullInfo });
       if (evt.channel_type !== 2) {
         const chat: ApiChat = mapGoUserToPrivateChat(stub, this.currentUser?.uid);
         this.emit({ '@type': 'updateChat', id: chat.id, chat });
+        this.emit({ '@type': 'updateChatListType', id: chat.id, folderId: 0 });
         this.emit({
           '@type': 'updateThreadInfo',
           threadInfo: {
@@ -1197,8 +1225,23 @@ class FdbClient {
     }
 
     if (msgType === 106) {
-      // Poll vote - lightweight no-crash ignore/refresh
+      // Live poll vote / close update
+      if (payload.poll?.poll_id) {
+        this.emit({
+          '@type': 'updateMessagePoll',
+          pollId: String(payload.poll.poll_id),
+          pollUpdate: mapGoPollToApiPoll(payload.poll, this.currentUser?.uid),
+        });
+      }
       return;
+    }
+
+    if (msgType === 5 && payload.poll?.poll_id) {
+      this.emit({
+        '@type': 'updateMessagePoll',
+        pollId: String(payload.poll.poll_id),
+        pollUpdate: mapGoPollToApiPoll(payload.poll, this.currentUser?.uid),
+      });
     }
 
     // Normal message (1..10)
