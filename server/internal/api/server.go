@@ -1944,16 +1944,26 @@ func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
 		hasUpdate = latest.VersionCode > curCode
 	}
 
+	resolvedRelease := *latest
+	if strings.HasPrefix(resolvedRelease.DownloadURL, "/") && r.Host != "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		resolvedRelease.DownloadURL = scheme + "://" + r.Host + resolvedRelease.DownloadURL
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_update":      hasUpdate,
 		"platform":        platform,
 		"current_version": curVer,
 		"latest":          latest,
-		"version_name":    latest.VersionName,
-		"version_code":    latest.VersionCode,
-		"download_url":    latest.DownloadURL,
-		"release_notes":   latest.Changelog,
-		"sha256":          latest.SHA256,
+		"release":         resolvedRelease,
+		"version_name":    resolvedRelease.VersionName,
+		"version_code":    resolvedRelease.VersionCode,
+		"download_url":    resolvedRelease.DownloadURL,
+		"release_notes":   resolvedRelease.Changelog,
+		"sha256":          resolvedRelease.SHA256,
 	})
 }
 
