@@ -329,7 +329,7 @@ func (s *Server) handleListGroupInvites(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request) {
-	if !s.requireFeature(w, r, "allow_multi_invites") {
+	if !s.requireFeature(w, r, "allow_multi_invites") || !s.requireFeature(w, r, "allow_group_invite_link") {
 		return
 	}
 	claims := getClaims(r.Context())

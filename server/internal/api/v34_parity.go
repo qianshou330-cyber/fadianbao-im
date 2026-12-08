@@ -97,6 +97,9 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 	claims := getClaims(r.Context())
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	targetID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	if targetID == "" && !s.requireFeature(w, r, "allow_global_search") {
+		return
+	}
 	ctRaw, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	mediaFilter := strings.TrimSpace(r.URL.Query().Get("media_filter"))
 	fromUID := strings.TrimSpace(r.URL.Query().Get("from_uid"))

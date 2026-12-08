@@ -6,10 +6,12 @@ import {
   Image as ImageIcon,
   PhoneCall,
   Users,
+  UserCog,
   Lock,
   CheckCircle2,
   RotateCcw,
   ShieldAlert,
+  ShieldBan,
   Sparkles,
   Radio,
   Languages,
@@ -23,18 +25,19 @@ import {
 } from '../api';
 
 type FlagKey = keyof FeatureFlags;
+type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
 
 interface FlagMeta {
   key: FlagKey;
   label: string;
   desc: string;
-  category: 'media' | 'calls' | 'social' | 'security';
+  category: CategoryId;
   dangerWhenOn?: boolean;
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
-  // Media & Input (11)
-  { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，后端拒绝图片消息', category: 'media' },
+  // 1. Media & Input (11)
+  { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，全端与后端拒绝图片消息', category: 'media' },
   { key: 'allow_send_original_image', label: '原图无损发送', desc: '关闭后禁止以原图文件形式发送图片，仅保留标准压缩图', category: 'media' },
   { key: 'allow_send_file', label: '发送文档与文件', desc: '关闭后隐藏文件发送按钮，后端拦截文档类上传与投递', category: 'media' },
   { key: 'allow_send_voice', label: '语音消息录制', desc: '关闭后隐藏输入框麦克风录制按钮，拦截语音消息', category: 'media' },
@@ -43,22 +46,25 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_gif_search', label: '内置零墙 GIF 动图搜索', desc: '关闭后禁止搜索与收藏动图，后端拒绝 GIF 搜索与保存', category: 'media' },
   { key: 'allow_message_translate', label: '单条消息一键翻译', desc: '关闭后禁止右键翻译消息，后端返回 403 拒绝翻译请求', category: 'media' },
   { key: 'allow_link_preview', label: '网页链接富卡片预览', desc: '关闭后不再抓取并展示外部网页标题/封面预览', category: 'media' },
-  { key: 'allow_todo_lists', label: '群内协作待办清单 (TodoList)', desc: '关闭后隐藏附件菜单待办清单入口，后端返回 403 禁止创建与勾选', category: 'media' },
+  { key: 'allow_todo_lists', label: '群内协作待办清单 (TodoList)', desc: '关闭后隐藏附件菜单待办清单入口，后端禁止创建与勾选', category: 'media' },
   { key: 'allow_quick_replies', label: '客服/个人快捷回复短语库', desc: '关闭后禁止新建或调用 /快捷短语模板，后端 403 拦截', category: 'media' },
 
-  // Calls & Presence (8)
+  // 2. Calls & Presence (8)
   { key: 'allow_voice_call', label: '1v1 加密语音通话', desc: '关闭后隐藏聊天顶栏语音通话按钮，拦截语音呼叫信令', category: 'calls' },
   { key: 'allow_video_call', label: '1v1 高清视频通话', desc: '关闭后隐藏视频通话入口，拦截视频呼叫信令', category: 'calls' },
-  { key: 'allow_group_call', label: '多人语音/视频群通话 (WebRTC Mesh)', desc: '关闭后隐藏群顶栏语音房入口，后端 403 拦截群通话建房与入房', category: 'calls' },
+  { key: 'allow_group_call', label: '多人语音/视频群通话', desc: '关闭后隐藏群顶栏语音房入口，后端禁止建房与入房', category: 'calls' },
   { key: 'allow_screen_share', label: '通话屏幕共享', desc: '关闭后隐藏通话中的共享桌面/屏幕按钮', category: 'calls' },
   { key: 'allow_typing_indicator', label: '对方正在输入提示', desc: '关闭后不再上报或推送「正在输入/录音」实时状态', category: 'calls' },
   { key: 'allow_online_presence', label: '在线状态与最后上线时间', desc: '关闭后全站隐藏绿点在线状态与最近活跃时间', category: 'calls' },
   { key: 'allow_read_receipts', label: '消息已读回执与已读名单', desc: '关闭后不再上报双勾已读状态与群消息已读人员列表', category: 'calls' },
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
-  // Social & Groups (10)
-  { key: 'allow_add_contact', label: '主动搜索添加好友与群内私聊非好友', desc: '默认关闭：普通用户全局与群聊内隐藏加好友入口、禁止搜索陌生人及私聊非好友群成员（仍可私聊已有好友及管理员）；管理员可随时开启', category: 'social' },
-  { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，后端返回 403 禁止建群', category: 'social' },
+  // 3. Social, Groups & Anti-Poaching (13)
+  { key: 'allow_add_contact', label: '主动搜索与添加好友', desc: '默认关闭：关闭后普通成员无法搜索陌生人或添加好友（支持通过此开关一键放行普通号互加好友）', category: 'social' },
+  { key: 'allow_stranger_dm', label: '非好友 / 群内陌生人私聊', desc: '默认关闭（防挖人核心）：普通成员禁止私聊非好友，仍可与已有好友及系统管理员客服正常私聊', category: 'social' },
+  { key: 'allow_view_group_members', label: '普通成员查看群成员列表', desc: '关闭后普通成员无法在群资料页查看群友名单，从根源阻断群内私加挖人', category: 'social' },
+  { key: 'allow_group_invite_link', label: '普通成员查看/分享群邀请链接', desc: '关闭后普通成员无法导出或转发群组邀请链接，防私下拉人进群', category: 'social' },
+  { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，全端与后端禁止建群', category: 'social' },
   { key: 'allow_create_channel', label: '创建广播频道', desc: '关闭后隐藏新建频道入口，普通用户无法建频道', category: 'social' },
   { key: 'allow_create_poll', label: '群内发起投票', desc: '关闭后隐藏附件菜单中的发起投票入口并拦截投票创建', category: 'social' },
   { key: 'allow_forum_topics', label: '论坛模式与多话题分区', desc: '关闭后禁止新建论坛群或新增讨论话题', category: 'social' },
@@ -68,27 +74,38 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_shared_folders', label: '共享文件夹一键进多群', desc: '关闭后禁止创建或通过共享文件夹链接批量加入多群', category: 'social' },
   { key: 'allow_channel_stats', label: '频道/大群数据统计看板', desc: '关闭后隐藏群组与频道数据图表统计入口，后端 403 拦截', category: 'social' },
 
-  // Security & Permissions (8)
+  // 4. Profile, History & Retention Audit (7)
+  { key: 'allow_change_profile', label: '修改个人昵称与简介', desc: '关闭后普通用户锁定昵称与简介，防止冒充客服/管理员', category: 'profile' },
+  { key: 'allow_change_avatar', label: '更换个人头像', desc: '关闭后禁止上传或更换个人头像，防止违规图片或冒充头像', category: 'profile' },
+  { key: 'allow_change_username', label: '修改用户名 (@username)', desc: '关闭后禁止普通用户自助修改唯一用户名标识', category: 'profile' },
+  { key: 'allow_pin_messages', label: '置顶 / 取消置顶消息', desc: '关闭后隐藏消息置顶入口，后端拦截置顶与取消置顶操作', category: 'profile' },
+  { key: 'allow_clear_history', label: '清空 / 删除聊天历史记录', desc: '合规留痕开关：关闭后禁止普通用户清空聊天记录或删除整个会话', category: 'profile' },
+  { key: 'allow_saved_messages', label: '个人收藏夹（自聊存储）', desc: '关闭后禁用「收藏夹 (Saved Messages)」自聊消息存储', category: 'profile' },
+  { key: 'allow_global_search', label: '全局搜索消息与公开对象', desc: '关闭后禁止全局检索用户、公开群组与跨会话历史消息', category: 'profile' },
+
+  // 5. Security & Compliance (9)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
   { key: 'allow_message_recall', label: '撤回已发送消息', desc: '关闭后隐藏撤回入口，所有消息均不可撤回', category: 'security' },
-  { key: 'allow_forward_messages', label: '转发消息到其他会话', desc: '关闭后隐藏单选/多选转发按钮，后端禁止转发', category: 'security' },
+  { key: 'allow_forward_messages', label: '转发消息到其他会话', desc: '关闭后隐藏单选/多选转发按钮，全端与后端禁止转发', category: 'security' },
+  { key: 'allow_media_download', label: '本地保存/导出媒体与文件', desc: '关闭后禁止另存图片/视频/文件，安卓端自动启用防截屏 FLAG_SECURE', category: 'security' },
   { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
   { key: 'allow_user_reports', label: '用户违规举报入口', desc: '关闭后禁止普通用户提交消息/群组举报，后端返回 403', category: 'security' },
-  { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后商业登录页立即隐藏注册标签，后端拒绝自助注册', category: 'security' },
-  { key: 'global_protect_content', label: '全局内容防转发与零本地缓存', desc: '开启后强制全站禁止转发、另存，并立即停用且清空所有客户端本地 IndexedDB 离线缓存', category: 'security', dangerWhenOn: true },
+  { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后客户端与网页登录页立即隐藏注册入口，后端拒绝自助注册', category: 'security' },
+  { key: 'global_protect_content', label: '全局内容防转发与零本地缓存', desc: '开启后强制全站禁止转发、另存、截屏，并清空客户端离线缓存', category: 'security', dangerWhenOn: true },
   { key: 'allow_multi_account', label: '单客户端多账号切换', desc: '关闭后隐藏侧边栏「添加账号」入口，每端仅限单账号登录', category: 'security' },
 ];
 
 const CATEGORIES: {
-  id: 'media' | 'calls' | 'social' | 'security';
+  id: CategoryId;
   title: string;
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
   { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸、GIF 搜索、待办清单、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
   { id: 'calls', title: '音视频通话与实时状态', subtitle: '1v1 通话、多人语音/视频群通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
-  { id: 'social', title: '社交关系、动态与群组能力', subtitle: '好友、群组、频道、Stories 动态、共享文件夹、数据统计与入群审批', icon: <Users className="w-4 h-4 text-emerald-400" /> },
-  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、举报、注册入口与全局防泄密保护', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+  { id: 'social', title: '社交关系与群防挖人', subtitle: '加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
+  { id: 'profile', title: '个人资料与留痕审计', subtitle: '改昵称、改头像、改用户名、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
 export default function FeatureFlagsPage({ client }: { client: AdminApiClient }) {
@@ -104,7 +121,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
 
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(''), 2800);
+    window.setTimeout(() => setToast(''), 3000);
   };
 
   const load = async () => {
@@ -150,7 +167,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
-      showToast(`${label} — 已实时推送至全部在线客户端`);
+      showToast(`${label} — 已实时推送至 Web / EXE / Android / iOS 全部在线客户端`);
     } catch (err) {
       showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`);
       await load();
@@ -165,6 +182,20 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     void persist(next, adminBypass, item.key, `${item.label}已${nextVal ? '开启' : '关闭'}`);
   };
 
+  const toggleCategory = (catId: CategoryId, enable: boolean) => {
+    const next: FeatureFlags = { ...flags };
+    for (const item of FLAG_CATALOG) {
+      if (item.category !== catId) continue;
+      if (item.dangerWhenOn) {
+        next[item.key] = !enable;
+      } else {
+        next[item.key] = enable;
+      }
+    }
+    const cat = CATEGORIES.find((c) => c.id === catId);
+    void persist(next, adminBypass, `cat_${catId}_${enable}`, `${cat?.title || catId}已一键${enable ? '全开' : '全关'}`);
+  };
+
   const saveTranslateConfig = (e: React.FormEvent) => {
     e.preventDefault();
     void persist(flags, adminBypass, 'translate_engine', '消息翻译引擎配置已更新', {
@@ -175,8 +206,31 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
   };
 
   const applyPresetAllOn = () => {
-    const allOn: FeatureFlags = { ...DEFAULT_FEATURE_FLAGS, global_protect_content: false };
-    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准模式');
+    const allOn: FeatureFlags = {
+      ...DEFAULT_FEATURE_FLAGS,
+      allow_add_contact: true,
+      allow_stranger_dm: true,
+      global_protect_content: false,
+    };
+    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准全开模式');
+  };
+
+  const applyPresetAntiPoach = () => {
+    const antiPoach: FeatureFlags = {
+      ...DEFAULT_FEATURE_FLAGS,
+      allow_add_contact: false,
+      allow_stranger_dm: false,
+      allow_view_group_members: false,
+      allow_group_invite_link: false,
+      allow_create_group: false,
+      allow_create_channel: false,
+      allow_change_profile: false,
+      allow_change_avatar: false,
+      allow_change_username: false,
+      allow_global_search: false,
+      global_protect_content: false,
+    };
+    void persist(antiPoach, adminBypass, 'preset_antipoach', '已切换商业防挖人运营模式');
   };
 
   const applyPresetStrict = () => {
@@ -186,14 +240,27 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_send_file: false,
       allow_voice_call: false,
       allow_video_call: false,
+      allow_group_call: false,
       allow_screen_share: false,
+      allow_add_contact: false,
+      allow_stranger_dm: false,
+      allow_view_group_members: false,
+      allow_group_invite_link: false,
       allow_create_group: false,
       allow_create_channel: false,
+      allow_change_profile: false,
+      allow_change_avatar: false,
+      allow_change_username: false,
+      allow_clear_history: false,
+      allow_global_search: false,
+      allow_message_recall: false,
       allow_forward_messages: false,
+      allow_media_download: false,
       allow_user_register: false,
+      allow_multi_account: false,
       global_protect_content: true,
     };
-    void persist(strict, adminBypass, 'preset_strict', '已切换高安全防泄密模式');
+    void persist(strict, adminBypass, 'preset_strict', '已切换一键高安全防泄密模式');
   };
 
   const enabledCount = useMemo(
@@ -222,10 +289,11 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         <div>
           <div className="flex items-center gap-2">
             <ToggleRight className="w-5 h-5 text-sky-400" />
-            <h2 className="text-xl font-bold text-white">前端功能总控开关（{FLAG_CATALOG.length} 项实时下发）</h2>
+            <h2 className="text-xl font-bold text-white">全端功能总控开关（{FLAG_CATALOG.length} 项实时下发）</h2>
           </div>
           <p className="text-sm text-slate-400 mt-1">
-            任意切换开关后，通过 WebSocket <code className="text-sky-400">config.updated</code> 在 1 秒内热生效到全部网页与桌面端，同时后端 API 强制 403 校验。
+            切换任意开关后，通过 WebSocket <code className="text-sky-400">config.updated</code> 与 MTProto{' '}
+            <code className="text-sky-400">UpdateConfig</code> 秒级热生效到 Web / Windows EXE / Android / iOS 全端，同时后端双引擎强制拦截。
           </p>
         </div>
 
@@ -237,6 +305,14 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
           >
             <RotateCcw className="w-3.5 h-3.5" />
             恢复标准全开
+          </button>
+          <button
+            onClick={applyPresetAntiPoach}
+            disabled={savingKey !== null}
+            className="px-3.5 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <ShieldBan className="w-3.5 h-3.5" />
+            商业防挖人运营模式
           </button>
           <button
             onClick={applyPresetStrict}
@@ -271,7 +347,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用；关闭后管理员前端也同步受限。
+                开启时，关闭下方任意功能仅限制普通用户，管理员与超级管理员仍可正常使用；关闭后管理员客户端也同步受限。
               </p>
             </div>
           </div>
@@ -297,7 +373,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-              热下发通道在线
+              WS + MTProto 实时推送在线
             </span>
             <span className="text-slate-300 font-medium">
               标准功能已开 {enabledCount} / {FLAG_CATALOG.length}
@@ -316,11 +392,11 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         </div>
       </div>
 
-      {/* Categorized 31 Toggle Cards */}
+      {/* Categorized 48 Toggle Cards across 5 Groups */}
       <div className="space-y-6">
         {filteredByCategory.map((group) => (
           <section key={group.id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
               <div className="flex items-center gap-2.5">
                 {group.icon}
                 <div>
@@ -328,7 +404,25 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
                   <p className="text-xs text-slate-500">{group.subtitle}</p>
                 </div>
               </div>
-              <span className="text-xs text-slate-400">{group.items.length} 项</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingKey !== null}
+                  onClick={() => toggleCategory(group.id, true)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-600/30 hover:text-sky-200 text-slate-300 text-[11px] font-medium cursor-pointer"
+                >
+                  本组全开
+                </button>
+                <button
+                  type="button"
+                  disabled={savingKey !== null}
+                  onClick={() => toggleCategory(group.id, false)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-600/25 hover:text-rose-200 text-slate-300 text-[11px] font-medium cursor-pointer"
+                >
+                  本组全关
+                </button>
+                <span className="text-xs text-slate-400 pl-1">{group.items.length} 项</span>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">

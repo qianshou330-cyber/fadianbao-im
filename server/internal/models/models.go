@@ -65,6 +65,7 @@ type User struct {
 	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
 	InvitedByUID         string     `json:"invited_by_uid,omitempty"`
 	InvitedByCode        string     `json:"invited_by_code,omitempty"`
+	PersonalInviteCode   string     `json:"personal_invite_code,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`
 }
 
@@ -136,13 +137,26 @@ type FeatureFlags struct {
 	AllowGroupJoinRequests bool `json:"allow_group_join_requests"`
 	AllowMultiInvites      bool `json:"allow_multi_invites"`
 
-	// v3.4.0: Flagship Collaboration & Social Modules (6 -> Total 37)
+	// v3.4.0: Flagship Collaboration & Social Modules (6)
 	AllowGroupCall     bool `json:"allow_group_call"`
 	AllowStories       bool `json:"allow_stories"`
 	AllowTodoLists     bool `json:"allow_todo_lists"`
 	AllowQuickReplies  bool `json:"allow_quick_replies"`
 	AllowSharedFolders bool `json:"allow_shared_folders"`
 	AllowChannelStats  bool `json:"allow_channel_stats"`
+
+	// v4.0.2: Enterprise Operations & Anti-Poaching Full Controls (11 -> Total 48)
+	AllowStrangerDM        bool `json:"allow_stranger_dm"`
+	AllowChangeProfile     bool `json:"allow_change_profile"`
+	AllowChangeAvatar      bool `json:"allow_change_avatar"`
+	AllowChangeUsername    bool `json:"allow_change_username"`
+	AllowViewGroupMembers  bool `json:"allow_view_group_members"`
+	AllowGroupInviteLink   bool `json:"allow_group_invite_link"`
+	AllowPinMessages       bool `json:"allow_pin_messages"`
+	AllowClearHistory      bool `json:"allow_clear_history"`
+	AllowSavedMessages     bool `json:"allow_saved_messages"`
+	AllowGlobalSearch      bool `json:"allow_global_search"`
+	AllowMediaDownload     bool `json:"allow_media_download"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
@@ -184,6 +198,17 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowQuickReplies:      true,
 		AllowSharedFolders:     true,
 		AllowChannelStats:      true,
+		AllowStrangerDM:        false,
+		AllowChangeProfile:     true,
+		AllowChangeAvatar:      true,
+		AllowChangeUsername:    true,
+		AllowViewGroupMembers:  true,
+		AllowGroupInviteLink:   true,
+		AllowPinMessages:       true,
+		AllowClearHistory:      true,
+		AllowSavedMessages:     true,
+		AllowGlobalSearch:      true,
+		AllowMediaDownload:     true,
 	}
 }
 
@@ -263,6 +288,28 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 		return f.AllowSharedFolders
 	case "allow_channel_stats":
 		return f.AllowChannelStats
+	case "allow_stranger_dm":
+		return f.AllowStrangerDM
+	case "allow_change_profile":
+		return f.AllowChangeProfile
+	case "allow_change_avatar":
+		return f.AllowChangeAvatar
+	case "allow_change_username":
+		return f.AllowChangeUsername
+	case "allow_view_group_members":
+		return f.AllowViewGroupMembers
+	case "allow_group_invite_link":
+		return f.AllowGroupInviteLink
+	case "allow_pin_messages":
+		return f.AllowPinMessages
+	case "allow_clear_history":
+		return f.AllowClearHistory
+	case "allow_saved_messages":
+		return f.AllowSavedMessages
+	case "allow_global_search":
+		return f.AllowGlobalSearch
+	case "allow_media_download":
+		return f.AllowMediaDownload
 	default:
 		return true
 	}

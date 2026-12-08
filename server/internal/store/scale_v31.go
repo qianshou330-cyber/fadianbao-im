@@ -166,6 +166,72 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 		}
 	}
 
+	// 2b. Include Saved Messages (self-chat) and historical non-friend DMs that have messages
+	// so restarting after a language-pack switch NEVER drops Saved Messages or past DM history!
+	for key, bucket := range m.msgsByChannel {
+		if len(bucket) == 0 || !strings.HasPrefix(key, "1:p:") {
+			continue
+		}
+		auditKey := strings.TrimPrefix(key, "1:")
+		parts := strings.Split(auditKey, ":")
+		if len(parts) != 3 {
+			continue
+		}
+		var peerUID string
+		if parts[1] == userUID && parts[2] == userUID {
+			peerUID = userUID
+		} else if parts[1] == userUID {
+			peerUID = parts[2]
+		} else if parts[2] == userUID {
+			peerUID = parts[1]
+		} else {
+			continue
+		}
+		if _, exists := seenPeer[peerUID]; exists {
+			continue
+		}
+		u, ok := m.users[peerUID]
+		if !ok {
+			continue
+		}
+		pref := getPref(peerUID, models.ChannelTypePerson)
+		if pref.IsArchived != archived {
+			continue
+		}
+		seenPeer[peerUID] = struct{}{}
+		lm := *bucket[len(bucket)-1]
+		lastAt := lm.CreatedAt
+		d := getDraft(peerUID, models.ChannelTypePerson)
+		if !d.UpdatedAt.IsZero() && d.UpdatedAt.After(lastAt) && d.Text != "" {
+			lastAt = d.UpdatedAt
+		}
+		contact := models.Contact{
+			UID:        u.UID,
+			Username:   u.Username,
+			Nickname:   u.Nickname,
+			AvatarURL:  u.AvatarURL,
+			Bio:        u.Bio,
+			Role:       u.Role,
+			LastSeenAt: u.LastSeenAt,
+		}
+		ds := models.DialogSummary{
+			ChannelID:      peerUID,
+			ChannelType:    models.ChannelTypePerson,
+			PeerUser:       &contact,
+			LastMessage:    &lm,
+			LastMessageAt:  lastAt,
+			IsPinned:       pref.IsPinned,
+			IsArchived:     pref.IsArchived,
+			IsMuted:        pref.IsMuted,
+			MarkedUnread:   pref.MarkedUnread,
+			ProtectContent: pref.ProtectContent,
+			DraftText:      d.Text,
+			DraftReplyTo:   d.ReplyToMsgID,
+		}
+		m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, bucket)
+		active = append(active, ds)
+	}
+
 	// Sort only the active dialogs (usually dozens/hundreds, sub-millisecond!)
 	sort.Slice(active, func(i, j int) bool {
 		if active[i].IsPinned != active[j].IsPinned {
@@ -779,13 +845,14 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 
 	// Single indexed query combining user's groups + contacts with LATERAL last message, prefs & drafts (Zero N+1!)
 	rows, err := s.pool.Query(ctx, `
-		WITH candidates AS (
+		WITH raw_candidates AS (
 			SELECT
 				g.group_id AS channel_id,
 				2::smallint AS channel_type,
 				g.group_id AS audit_channel_id,
 				g.created_at AS base_ts,
-				g.protect_content AS group_protect
+				g.protect_content AS group_protect,
+				1 AS prio
 			FROM groups g
 			JOIN group_members gm ON gm.group_id = g.group_id
 			WHERE gm.user_uid = $1
@@ -795,9 +862,33 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				1::smallint AS channel_type,
 				CASE WHEN $1 < f.peer_uid THEN 'p:' || $1 || ':' || f.peer_uid ELSE 'p:' || f.peer_uid || ':' || $1 END AS audit_channel_id,
 				f.created_at AS base_ts,
-				FALSE AS group_protect
+				FALSE AS group_protect,
+				1 AS prio
 			FROM friendships f
 			WHERE f.user_uid = $1
+			UNION ALL
+			SELECT
+				CASE
+					WHEN split_part(m.channel_id, ':', 2) = $1 THEN split_part(m.channel_id, ':', 3)
+					ELSE split_part(m.channel_id, ':', 2)
+				END AS channel_id,
+				1::smallint AS channel_type,
+				m.channel_id AS audit_channel_id,
+				MAX(m.created_at) AS base_ts,
+				FALSE AS group_protect,
+				2 AS prio
+			FROM message_audit_logs m
+			WHERE m.channel_type = 1
+			  AND (m.channel_id LIKE 'p:' || $1 || ':%' OR m.channel_id LIKE 'p:%:' || $1)
+			  AND (split_part(m.channel_id, ':', 2) = $1 OR split_part(m.channel_id, ':', 3) = $1)
+			GROUP BY m.channel_id
+		),
+		candidates AS (
+			SELECT DISTINCT ON (channel_id, channel_type)
+				channel_id, channel_type, audit_channel_id, base_ts, group_protect
+			FROM raw_candidates
+			WHERE channel_id <> ''
+			ORDER BY channel_id, channel_type, prio ASC
 		),
 		enriched AS (
 			SELECT

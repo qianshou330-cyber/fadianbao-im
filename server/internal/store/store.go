@@ -321,6 +321,12 @@ type Store interface {
 	UpsertMTProtoFileID(ctx context.Context, tgFileID int64, goFileID string) error
 	ResolveMTProtoFileID(ctx context.Context, tgFileID int64) (string, error)
 	ListMTProtoIDMappings(ctx context.Context) (msgMap map[string]int, fileMap map[string]int64, mediaFileIDs []string, err error)
+
+	// v4.0.2: Restart-proof sync, exact history counts & Admin user deletion
+	DeleteUser(ctx context.Context, uid string) error
+	CountChannelMessages(ctx context.Context, channelID string, channelType uint8) (int, error)
+	MaxMTProtoMsgID(ctx context.Context) (int, error)
+	ListChannelMessagesAfterTGID(ctx context.Context, channelID string, channelType uint8, afterTGID int, limit int) ([]models.AuditMessage, error)
 }
 
 func DefaultSettings() models.SystemSettings {

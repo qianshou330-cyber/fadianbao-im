@@ -37,13 +37,25 @@ export interface FdbFeatureFlags {
   allow_user_reports: boolean;
   allow_group_join_requests: boolean;
   allow_multi_invites: boolean;
-  // v3.4.0 (6 new -> 37 total)
+  // v3.4.0 (6 new)
   allow_group_call: boolean;
   allow_stories: boolean;
   allow_todo_lists: boolean;
   allow_quick_replies: boolean;
   allow_shared_folders: boolean;
   allow_channel_stats: boolean;
+  // v4.0.2 (11 new -> 48 total)
+  allow_stranger_dm: boolean;
+  allow_change_profile: boolean;
+  allow_change_avatar: boolean;
+  allow_change_username: boolean;
+  allow_view_group_members: boolean;
+  allow_group_invite_link: boolean;
+  allow_pin_messages: boolean;
+  allow_clear_history: boolean;
+  allow_saved_messages: boolean;
+  allow_global_search: boolean;
+  allow_media_download: boolean;
 }
 
 export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
@@ -84,6 +96,17 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_quick_replies: true,
   allow_shared_folders: true,
   allow_channel_stats: true,
+  allow_stranger_dm: false,
+  allow_change_profile: true,
+  allow_change_avatar: true,
+  allow_change_username: true,
+  allow_view_group_members: true,
+  allow_group_invite_link: true,
+  allow_pin_messages: true,
+  allow_clear_history: true,
+  allow_saved_messages: true,
+  allow_global_search: true,
+  allow_media_download: true,
 };
 
 export interface FdbFeatureSnapshot {
@@ -222,9 +245,9 @@ export function useFdbFeatureFlags() {
 }
 
 /**
- * Returns true if the current user may open a 1v1 DM or add a peer under `allow_add_contact`.
- * Always permits: self, when `allow_add_contact` is enabled or bypassed by system admin,
- * existing contacts (`isContact`), and system administrators (`isVerified`).
+ * Returns true if the current user may open a 1v1 DM with a peer under `allow_stranger_dm`
+ * and `allow_saved_messages`.
+ * Always permits: existing contacts (`isContact`), and system administrators (`isVerified`).
  */
 export function canInteractWithPeer(peer?: {
   id?: string;
@@ -233,9 +256,11 @@ export function canInteractWithPeer(peer?: {
   isVerified?: boolean;
 }, currentUserId?: string): boolean {
   if (!peer) return true;
-  if (peer.isSelf || (currentUserId && peer.id === currentUserId)) return true;
-  if (fdbFeatureFlags.isAllowed('allow_add_contact')) return true;
+  if (peer.isSelf || (currentUserId && peer.id === currentUserId)) {
+    return fdbFeatureFlags.isAllowed('allow_saved_messages');
+  }
   if (peer.isContact || peer.isVerified) return true;
-  return false;
+  return fdbFeatureFlags.isAllowed('allow_stranger_dm');
 }
+
 

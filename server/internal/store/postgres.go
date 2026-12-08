@@ -1172,3 +1172,67 @@ func (s *PostgresStore) ListMTProtoIDMappings(ctx context.Context) (map[string]i
 	return msgMap, fileMap, mediaIDs, nil
 }
 
+func (s *PostgresStore) DeleteUser(ctx context.Context, uid string) error {
+	if uid == "" {
+		return ErrNotFound
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE mtproto_auth_keys SET user_uid = '', updated_at = NOW() WHERE user_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM user_sessions WHERE uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM friendships WHERE user_uid = $1 OR peer_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM group_members WHERE user_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM invite_codes WHERE created_by = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM user_blocks WHERE user_uid = $1 OR target_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM user_channel_prefs WHERE user_uid = $1`, uid)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM user_drafts WHERE user_uid = $1`, uid)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE uid = $1`, uid)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) CountChannelMessages(ctx context.Context, channelID string, channelType uint8) (int, error) {
+	var cnt int
+	err := s.pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM message_audit_logs WHERE channel_id = $1 AND channel_type = $2`, channelID, channelType).Scan(&cnt)
+	return cnt, err
+}
+
+func (s *PostgresStore) MaxMTProtoMsgID(ctx context.Context) (int, error) {
+	var maxID int
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(tg_msg_id), 1000)::int FROM mtproto_msg_ids`).Scan(&maxID)
+	return maxID, err
+}
+
+func (s *PostgresStore) ListChannelMessagesAfterTGID(ctx context.Context, channelID string, channelType uint8, afterTGID int, limit int) ([]models.AuditMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.message_id, a.channel_id, a.channel_type, a.topic_id, a.from_uid, a.msg_type, a.payload_json,
+		       a.is_edited, a.edit_history_json, a.is_recalled, a.recalled_by, a.recalled_at, a.expires_at,
+		       a.views_count, a.comment_count, a.link_preview_json, a.created_at
+		FROM message_audit_logs a
+		JOIN mtproto_msg_ids m ON m.message_id = a.message_id
+		WHERE a.channel_id = $1 AND a.channel_type = $2 AND m.tg_msg_id > $3
+		ORDER BY m.tg_msg_id ASC
+		LIMIT $4
+	`, channelID, channelType, afterTGID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.AuditMessage, 0, limit)
+	for rows.Next() {
+		var m models.AuditMessage
+		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
+			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}

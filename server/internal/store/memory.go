@@ -1080,3 +1080,91 @@ func (m *MemoryStore) ListMTProtoIDMappings(_ context.Context) (map[string]int, 
 	return msgMap, fileMap, mediaIDs, nil
 }
 
+func (m *MemoryStore) DeleteUser(_ context.Context, uid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[uid]
+	if !ok {
+		return ErrNotFound
+	}
+	delete(m.users, uid)
+	if u.Username != "" {
+		delete(m.usersByUsername, strings.ToLower(u.Username))
+	}
+	if u.Phone != "" {
+		delete(m.usersByPhone, u.Phone)
+	}
+	delete(m.friends, uid)
+	for _, fm := range m.friends {
+		delete(fm, uid)
+	}
+	if gids, ok := m.userGroups[uid]; ok {
+		for gid := range gids {
+			if g, exists := m.groups[gid]; exists {
+				next := make([]string, 0, len(g.MemberUIDs))
+				for _, mid := range g.MemberUIDs {
+					if mid != uid {
+						next = append(next, mid)
+					}
+				}
+				g.MemberUIDs = next
+				g.MemberCount = len(next)
+			}
+			if ms, exists := m.groupMemberSet[gid]; exists {
+				delete(ms, uid)
+			}
+		}
+		delete(m.userGroups, uid)
+	}
+	for sid, sess := range m.sessions {
+		if sess.UID == uid {
+			delete(m.sessions, sid)
+		}
+	}
+	for _, ak := range m.mtprotoAuthKeys {
+		if ak.UserUID == uid {
+			ak.UserUID = ""
+		}
+	}
+	for code, inv := range m.invites {
+		if inv.CreatedBy == uid {
+			delete(m.invites, code)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) CountChannelMessages(_ context.Context, channelID string, channelType uint8) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.msgsByChannel[memChannelKey(channelID, channelType)]), nil
+}
+
+func (m *MemoryStore) MaxMTProtoMsgID(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.mtprotoNextMsgID > 0 {
+		return m.mtprotoNextMsgID, nil
+	}
+	return 1000, nil
+}
+
+func (m *MemoryStore) ListChannelMessagesAfterTGID(_ context.Context, channelID string, channelType uint8, afterTGID int, limit int) ([]models.AuditMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	bucket := m.msgsByChannel[memChannelKey(channelID, channelType)]
+	out := make([]models.AuditMessage, 0, limit)
+	for _, msg := range bucket {
+		tgID := m.mtprotoMsgGoToTG[msg.MessageID]
+		if tgID > afterTGID {
+			out = append(out, *msg)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}

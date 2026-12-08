@@ -393,6 +393,12 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if (req.Nickname != nil || req.Bio != nil) && !s.requireFeature(w, r, "allow_change_profile") {
+		return
+	}
+	if req.AvatarURL != nil && !s.requireFeature(w, r, "allow_change_avatar") {
+		return
+	}
 	u, err := s.store.UpdateUserProfile(r.Context(), claims.UID, req.Nickname, req.Bio, req.AvatarURL, req.OnlinePrivacy)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -526,6 +532,9 @@ func (s *Server) handleListChannelPins(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_pin_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string `json:"channel_id"`

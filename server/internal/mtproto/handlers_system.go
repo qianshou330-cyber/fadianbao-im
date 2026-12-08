@@ -382,20 +382,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.DialogFilterSuggestedVector{}, true, nil
 
 	case tg.MessagesGetPinnedDialogsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetPinnedDialogsRequest
 		_ = req.Decode(r.buf)
-		pts := 100
-		if r.session != nil && r.session.UserUID != "" {
-			pts = g.currentUserPts(r.session.UserUID)
-		}
-		return &tg.MessagesPeerDialogs{
-			State: tg.UpdatesState{
-				Pts:  pts,
-				Qts:  int(g.qtsCounter.Load()),
-				Date: int(time.Now().Unix()),
-				Seq:  0,
-			},
-		}, true, nil
+		return g.buildPinnedDialogsResponse(r.ctx, me, req.FolderID), true, nil
 
 	case tg.MessagesGetPeerSettingsRequestTypeID:
 		var req tg.MessagesGetPeerSettingsRequest
@@ -572,26 +565,66 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "todo_title_length_max", Value: &tg.JSONNumber{Value: 128}},
 		{Key: "todo_item_length_max", Value: &tg.JSONNumber{Value: 256}},
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.0.0"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.0.2"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_admin_invite_code", Value: &tg.JSONString{Value: adminInviteCode}},
 		{Key: "fdb_registration_mode", Value: &tg.JSONString{Value: settings.RegistrationMode}},
-		{Key: "fdb_allow_add_contact", Value: &tg.JSONBool{Value: flagBool(f.AllowAddContact)}},
-		{Key: "fdb_allow_create_group", Value: &tg.JSONBool{Value: flagBool(f.AllowCreateGroup)}},
+
+		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig)
 		{Key: "fdb_allow_send_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendImage)}},
+		{Key: "fdb_allow_send_original_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendOriginalImage)}},
 		{Key: "fdb_allow_send_file", Value: &tg.JSONBool{Value: flagBool(f.AllowSendFile)}},
 		{Key: "fdb_allow_send_voice", Value: &tg.JSONBool{Value: flagBool(f.AllowSendVoice)}},
 		{Key: "fdb_allow_send_video", Value: &tg.JSONBool{Value: flagBool(f.AllowSendVideo)}},
+		{Key: "fdb_allow_stickers_and_gif", Value: &tg.JSONBool{Value: flagBool(f.AllowStickersAndGIF)}},
+		{Key: "fdb_allow_link_preview", Value: &tg.JSONBool{Value: flagBool(f.AllowLinkPreview)}},
 		{Key: "fdb_allow_voice_call", Value: &tg.JSONBool{Value: flagBool(f.AllowVoiceCall)}},
 		{Key: "fdb_allow_video_call", Value: &tg.JSONBool{Value: flagBool(f.AllowVideoCall)}},
+		{Key: "fdb_allow_screen_share", Value: &tg.JSONBool{Value: flagBool(f.AllowScreenShare)}},
+		{Key: "fdb_allow_typing_indicator", Value: &tg.JSONBool{Value: flagBool(f.AllowTypingIndicator)}},
+		{Key: "fdb_allow_online_presence", Value: &tg.JSONBool{Value: flagBool(f.AllowOnlinePresence)}},
+		{Key: "fdb_allow_read_receipts", Value: &tg.JSONBool{Value: flagBool(f.AllowReadReceipts)}},
+		{Key: "fdb_allow_reactions", Value: &tg.JSONBool{Value: flagBool(f.AllowReactions)}},
+		{Key: "fdb_allow_add_contact", Value: &tg.JSONBool{Value: flagBool(f.AllowAddContact)}},
+		{Key: "fdb_allow_create_group", Value: &tg.JSONBool{Value: flagBool(f.AllowCreateGroup)}},
+		{Key: "fdb_allow_create_channel", Value: &tg.JSONBool{Value: flagBool(f.AllowCreateChannel)}},
 		{Key: "fdb_allow_polls", Value: &tg.JSONBool{Value: flagBool(f.AllowCreatePoll)}},
-		{Key: "fdb_allow_todo_lists", Value: &tg.JSONBool{Value: flagBool(f.AllowTodoLists)}},
-		{Key: "fdb_allow_forward", Value: &tg.JSONBool{Value: flagBool(f.AllowForwardMessages)}},
+		{Key: "fdb_allow_create_poll", Value: &tg.JSONBool{Value: flagBool(f.AllowCreatePoll)}},
+		{Key: "fdb_allow_forum_topics", Value: &tg.JSONBool{Value: flagBool(f.AllowForumTopics)}},
+		{Key: "fdb_allow_message_edit", Value: &tg.JSONBool{Value: flagBool(f.AllowMessageEdit)}},
 		{Key: "fdb_allow_recall", Value: &tg.JSONBool{Value: flagBool(f.AllowMessageRecall)}},
+		{Key: "fdb_allow_message_recall", Value: &tg.JSONBool{Value: flagBool(f.AllowMessageRecall)}},
+		{Key: "fdb_allow_forward", Value: &tg.JSONBool{Value: flagBool(f.AllowForwardMessages)}},
+		{Key: "fdb_allow_forward_messages", Value: &tg.JSONBool{Value: flagBool(f.AllowForwardMessages)}},
+		{Key: "fdb_allow_auto_delete", Value: &tg.JSONBool{Value: flagBool(f.AllowAutoDelete)}},
+		{Key: "fdb_allow_user_register", Value: &tg.JSONBool{Value: f.AllowUserRegister}},
 		{Key: "fdb_global_protect_content", Value: &tg.JSONBool{Value: f.GlobalProtectContent}},
+		{Key: "fdb_allow_multi_account", Value: &tg.JSONBool{Value: flagBool(f.AllowMultiAccount)}},
+		{Key: "fdb_allow_gif_search", Value: &tg.JSONBool{Value: flagBool(f.AllowGIFSearch)}},
+		{Key: "fdb_allow_message_translate", Value: &tg.JSONBool{Value: flagBool(f.AllowMessageTranslate)}},
+		{Key: "fdb_allow_user_reports", Value: &tg.JSONBool{Value: flagBool(f.AllowUserReports)}},
+		{Key: "fdb_allow_group_join_requests", Value: &tg.JSONBool{Value: flagBool(f.AllowGroupJoinRequests)}},
+		{Key: "fdb_allow_multi_invites", Value: &tg.JSONBool{Value: flagBool(f.AllowMultiInvites)}},
+		{Key: "fdb_allow_group_call", Value: &tg.JSONBool{Value: flagBool(f.AllowGroupCall)}},
+		{Key: "fdb_allow_stories", Value: &tg.JSONBool{Value: flagBool(f.AllowStories)}},
+		{Key: "fdb_allow_todo_lists", Value: &tg.JSONBool{Value: flagBool(f.AllowTodoLists)}},
+		{Key: "fdb_allow_quick_replies", Value: &tg.JSONBool{Value: flagBool(f.AllowQuickReplies)}},
+		{Key: "fdb_allow_shared_folders", Value: &tg.JSONBool{Value: flagBool(f.AllowSharedFolders)}},
+		{Key: "fdb_allow_channel_stats", Value: &tg.JSONBool{Value: flagBool(f.AllowChannelStats)}},
+		{Key: "fdb_allow_stranger_dm", Value: &tg.JSONBool{Value: flagBool(f.AllowStrangerDM)}},
+		{Key: "fdb_allow_change_profile", Value: &tg.JSONBool{Value: flagBool(f.AllowChangeProfile)}},
+		{Key: "fdb_allow_change_avatar", Value: &tg.JSONBool{Value: flagBool(f.AllowChangeAvatar)}},
+		{Key: "fdb_allow_change_username", Value: &tg.JSONBool{Value: flagBool(f.AllowChangeUsername)}},
+		{Key: "fdb_allow_view_group_members", Value: &tg.JSONBool{Value: flagBool(f.AllowViewGroupMembers)}},
+		{Key: "fdb_allow_group_invite_link", Value: &tg.JSONBool{Value: flagBool(f.AllowGroupInviteLink)}},
+		{Key: "fdb_allow_pin_messages", Value: &tg.JSONBool{Value: flagBool(f.AllowPinMessages)}},
+		{Key: "fdb_allow_clear_history", Value: &tg.JSONBool{Value: flagBool(f.AllowClearHistory)}},
+		{Key: "fdb_allow_saved_messages", Value: &tg.JSONBool{Value: flagBool(f.AllowSavedMessages)}},
+		{Key: "fdb_allow_global_search", Value: &tg.JSONBool{Value: flagBool(f.AllowGlobalSearch)}},
+		{Key: "fdb_allow_media_download", Value: &tg.JSONBool{Value: flagBool(f.AllowMediaDownload)}},
 	}
 	return &tg.HelpAppConfig{
-		Hash:   int(time.Now().Unix() / 60),
+		Hash:   int(time.Now().Unix()),
 		Config: &tg.JSONObject{Value: items},
 	}
 }

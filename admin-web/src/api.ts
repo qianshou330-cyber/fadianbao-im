@@ -12,6 +12,7 @@ export interface AdminUser {
   last_seen_at?: string;
   invited_by_uid?: string;
   invited_by_code?: string;
+  personal_invite_code?: string;
   created_at: string;
 }
 
@@ -89,13 +90,25 @@ export interface FeatureFlags {
   allow_user_reports: boolean;
   allow_group_join_requests: boolean;
   allow_multi_invites: boolean;
-  // v3.4.0 (37 total)
+  // v3.4.0
   allow_group_call: boolean;
   allow_stories: boolean;
   allow_todo_lists: boolean;
   allow_quick_replies: boolean;
   allow_shared_folders: boolean;
   allow_channel_stats: boolean;
+  // v4.0.2 (11 new -> 48 total)
+  allow_stranger_dm: boolean;
+  allow_change_profile: boolean;
+  allow_change_avatar: boolean;
+  allow_change_username: boolean;
+  allow_view_group_members: boolean;
+  allow_group_invite_link: boolean;
+  allow_pin_messages: boolean;
+  allow_clear_history: boolean;
+  allow_saved_messages: boolean;
+  allow_global_search: boolean;
+  allow_media_download: boolean;
 }
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
@@ -136,6 +149,17 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_quick_replies: true,
   allow_shared_folders: true,
   allow_channel_stats: true,
+  allow_stranger_dm: false,
+  allow_change_profile: true,
+  allow_change_avatar: true,
+  allow_change_username: true,
+  allow_view_group_members: true,
+  allow_group_invite_link: true,
+  allow_pin_messages: true,
+  allow_clear_history: true,
+  allow_saved_messages: true,
+  allow_global_search: true,
+  allow_media_download: true,
 };
 
 export interface SystemSettings {
@@ -328,8 +352,25 @@ export class AdminApiClient {
     return this.req<{ users: AdminUser[] }>('GET', `/api/v1/admin/users?q=${encodeURIComponent(q)}`);
   }
 
-  createUser(payload: { username: string; nickname: string; password: string; role: string }) {
-    return this.req<{ user: AdminUser }>('POST', '/api/v1/admin/users', payload);
+  createUser(payload: {
+    username: string;
+    nickname: string;
+    password: string;
+    role: string;
+    phone?: string;
+    bio?: string;
+    bind_admin_uid?: string;
+    join_group_id?: string;
+  }) {
+    return this.req<{ user: AdminUser; initial_password?: string; personal_invite_code?: string }>(
+      'POST',
+      '/api/v1/admin/users',
+      payload,
+    );
+  }
+
+  deleteUser(uid: string) {
+    return this.req<{ ok: boolean }>('DELETE', `/api/v1/admin/users/${uid}`);
   }
 
   batchTestUsers(payload: {

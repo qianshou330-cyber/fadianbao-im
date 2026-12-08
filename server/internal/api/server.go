@@ -801,8 +801,13 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypePerson && req.ChannelID != claims.UID {
-		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+	if req.ChannelType == models.ChannelTypePerson {
+		if req.ChannelID == claims.UID {
+			if !s.checkFeature(r.Context(), claims, "allow_saved_messages") {
+				writeErr(w, http.StatusForbidden, "管理员已关闭个人收藏夹功能")
+				return
+			}
+		} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
 			writeErr(w, http.StatusForbidden, "当前暂不支持私聊非好友成员")
 			return
 		}
@@ -1953,44 +1958,69 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range users {
+		if models.IsAdminRole(users[i].Role) {
+			if inv, err := s.store.EnsureAdminInviteCode(r.Context(), users[i].UID); err == nil && inv != nil {
+				users[i].PersonalInviteCode = inv.Code
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
 
 func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	var req struct {
-		Username string `json:"username"`
-		Phone    string `json:"phone"`
-		Nickname string `json:"nickname"`
-		Password string `json:"password"`
-		Role     string `json:"role"`
+		Username     string `json:"username"`
+		Phone        string `json:"phone"`
+		Nickname     string `json:"nickname"`
+		Password     string `json:"password"`
+		Role         string `json:"role"`
+		Bio          string `json:"bio"`
+		BindAdminUID string `json:"bind_admin_uid"`
+		JoinGroupID  string `json:"join_group_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if strings.TrimSpace(req.Username) == "" || len(req.Password) < 6 {
+	username := strings.TrimSpace(req.Username)
+	password := strings.TrimSpace(req.Password)
+	if username == "" || len(password) < 6 {
 		writeErr(w, http.StatusBadRequest, "用户名不能为空且密码至少 6 位")
 		return
 	}
-	if req.Nickname == "" {
-		req.Nickname = req.Username
+	nickname := strings.TrimSpace(req.Nickname)
+	if nickname == "" {
+		nickname = username
 	}
-	if req.Role != models.RoleAdmin && req.Role != models.RoleSuperAdmin {
-		req.Role = models.RoleMember
+	role := strings.TrimSpace(req.Role)
+	switch role {
+	case models.RoleSuperAdmin:
+		if claims == nil || claims.Role != models.RoleSuperAdmin {
+			writeErr(w, http.StatusForbidden, "仅超级管理员可创建超级管理员账号")
+			return
+		}
+	case models.RoleAdmin:
+		// allowed for admin / super_admin
+	default:
+		role = models.RoleMember
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	u := &models.User{
-		UID:          "u_" + randomHex(6),
-		Username:     strings.TrimSpace(req.Username),
-		Phone:        strings.TrimSpace(req.Phone),
-		Nickname:     strings.TrimSpace(req.Nickname),
-		PasswordHash: string(hash),
-		Role:         req.Role,
-		Status:       "active",
+		UID:           "u_" + randomHex(6),
+		Username:      username,
+		Phone:         strings.TrimSpace(req.Phone),
+		Nickname:      nickname,
+		Bio:           strings.TrimSpace(req.Bio),
+		PasswordHash:  string(hash),
+		Role:          role,
+		Status:        "active",
+		OnlinePrivacy: "everyone",
 	}
 	if err := s.store.CreateUser(r.Context(), u); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -2001,9 +2031,29 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if models.IsAdminRole(u.Role) {
-		_, _ = s.store.EnsureAdminInviteCode(r.Context(), u.UID)
+		if inv, err := s.store.EnsureAdminInviteCode(r.Context(), u.UID); err == nil && inv != nil {
+			u.PersonalInviteCode = inv.Code
+		}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+	if bindUID := strings.TrimSpace(req.BindAdminUID); bindUID != "" && bindUID != u.UID {
+		_ = s.store.AddFriend(r.Context(), u.UID, bindUID, "")
+		_ = s.store.AddFriend(r.Context(), bindUID, u.UID, "")
+	}
+	if gid := strings.TrimSpace(req.JoinGroupID); gid != "" {
+		if err := s.store.AddGroupMembers(r.Context(), gid, []string{u.UID}); err == nil {
+			if grp, err := s.store.GetGroup(r.Context(), gid); err == nil && grp != nil {
+				_ = s.hub.UpsertChannel(r.Context(), gid, models.ChannelTypeGroup, grp.MemberUIDs)
+			}
+		}
+	}
+	s.recordAdminAction(r, "create_user", "user", u.UID, map[string]any{
+		"username": u.Username, "role": u.Role, "bind_admin_uid": req.BindAdminUID, "join_group_id": req.JoinGroupID,
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"user":                 u,
+		"initial_password":     password,
+		"personal_invite_code": u.PersonalInviteCode,
+	})
 }
 
 func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) {

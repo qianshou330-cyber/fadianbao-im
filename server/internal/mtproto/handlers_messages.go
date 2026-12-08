@@ -118,7 +118,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				Users:    []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
 			}, true, nil
 		}
-		return g.buildDialogsResponse(r.ctx, me, limit), true, nil
+		return g.buildDialogsResponse(r.ctx, me, limit, req.FolderID, req.ExcludePinned), true, nil
 
 	case tg.MessagesGetPeerDialogsRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -592,6 +592,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_global_search") {
+			return &tg.MessagesMessages{}, true, nil
+		}
 		var req tg.MessagesSearchGlobalRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -611,6 +614,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_pin_messages") {
+			return nil, true, tgerr.New(403, "PIN_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesUpdatePinnedMessageRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -869,9 +875,14 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
+		allowViewMembers := g.isFeatureAllowed(r.ctx, me, "allow_view_group_members") || grp.OwnerUID == me.UID || g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, me.UID)
 		var parts []tg.ChannelParticipantClass
 		var users []tg.UserClass
 		for _, mUID := range grp.MemberUIDs {
+			isMgr := mUID == grp.OwnerUID || g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID)
+			if !allowViewMembers && mUID != me.UID && !isMgr {
+				continue
+			}
 			u, err := g.store.GetUserByUID(r.ctx, mUID)
 			if err != nil || u == nil {
 				continue
@@ -903,9 +914,14 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		settings, _ := g.store.GetSettings(r.ctx)
-		if !settings.Features.AllowCreateGroup && !(models.IsAdminRole(me.Role) && settings.AdminBypassFlags) {
-			return nil, true, tgerr.New(403, "GROUP_CREATE_DISABLED")
+		if req.Broadcast {
+			if !g.isFeatureAllowed(r.ctx, me, "allow_create_channel") {
+				return nil, true, tgerr.New(403, "CHANNEL_CREATE_DISABLED")
+			}
+		} else {
+			if !g.isFeatureAllowed(r.ctx, me, "allow_create_group") {
+				return nil, true, tgerr.New(403, "GROUP_CREATE_DISABLED")
+			}
 		}
 		kind := "group"
 		if req.Broadcast {
@@ -1211,12 +1227,18 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 		return nil
 	}
 	if rp.TargetID == me.UID {
+		if !settings.Features.AllowSavedMessages && !adminBypass {
+			return tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
+		}
 		return nil
 	}
 	if g.store.IsBlocked(ctx, rp.TargetID, me.UID) {
 		return tgerr.New(403, "USER_IS_BLOCKED")
 	}
-	if !settings.Features.AllowAddContact && !adminBypass && !g.store.IsFriend(ctx, me.UID, rp.TargetID) {
+	if !settings.Features.AllowStrangerDM && !adminBypass && !g.store.IsFriend(ctx, me.UID, rp.TargetID) {
+		if target, err := g.store.GetUserByUID(ctx, rp.TargetID); err == nil && target != nil && models.IsAdminRole(target.Role) {
+			return nil
+		}
 		return tgerr.New(403, "PEER_STRANGER_DM_DISABLED")
 	}
 	return nil
@@ -1244,6 +1266,10 @@ func (g *Gateway) checkMediaAllowed(ctx context.Context, me *models.User, kind s
 	case "file":
 		if !settings.Features.AllowSendFile {
 			return tgerr.New(403, "CHAT_SEND_DOCS_FORBIDDEN")
+		}
+	case "sticker":
+		if !settings.Features.AllowStickersAndGIF {
+			return tgerr.New(403, "CHAT_SEND_STICKERS_FORBIDDEN")
 		}
 	}
 	return nil
@@ -1437,6 +1463,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		}
 		// 1. Check built-in 60fps Lottie animated .tgs sticker packs first!
 		if item, ok := builtinStickerByID[idoc.ID]; ok {
+			if err := g.checkMediaAllowed(ctx, me, "sticker"); err != nil {
+				return 0, nil, err
+			}
 			payload := map[string]any{
 				"type":          models.MsgTypeSticker,
 				"message_id":    msgID,
@@ -1531,6 +1560,9 @@ func (g *Gateway) handleSendMedia(
 
 	switch media := req.Media.(type) {
 	case *tg.InputMediaPoll:
+		if !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
+			return nil, true, tgerr.New(403, "CHAT_SEND_POLL_FORBIDDEN")
+		}
 		opts := make([]models.PollOption, 0, len(media.Poll.Answers))
 		for i, ans := range media.Poll.Answers {
 			if pa, ok := ans.(*tg.PollAnswer); ok {
@@ -1566,6 +1598,9 @@ func (g *Gateway) handleSendMedia(
 		return g.persistAndFanoutMessage(ctx, r.session.SessionID, me, rp, msgID, models.MsgTypePoll, payload, req.RandomID)
 
 	case *tg.InputMediaTodo:
+		if !g.isFeatureAllowed(ctx, me, "allow_todo_lists") {
+			return nil, true, tgerr.New(403, "TODO_DISABLED_BY_ADMIN")
+		}
 		items := make([]models.TodoItem, 0, len(media.Todo.List))
 		for i, it := range media.Todo.List {
 			id := it.ID
@@ -1997,8 +2032,9 @@ func (g *Gateway) buildTGDialog(peer tg.PeerClass, topMsgID int, d models.Dialog
 	return dlg
 }
 
-func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, limit int) *tg.MessagesDialogs {
-	summaries, _, _ := g.store.ListDialogs(ctx, me.UID, false, "", limit)
+func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, limit int, folderID int, excludePinned bool) *tg.MessagesDialogs {
+	archived := folderID == 1
+	summaries, _, _ := g.store.ListDialogs(ctx, me.UID, archived, "", limit)
 	var dialogs []tg.DialogClass
 	var messages []tg.MessageClass
 	userMap := map[int64]*tg.User{}
@@ -2009,6 +2045,14 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 
 	seenPeers := map[string]struct{}{}
 	for _, d := range summaries {
+		if excludePinned && d.IsPinned {
+			if d.ChannelType == models.ChannelTypeGroup {
+				seenPeers["g:"+d.ChannelID] = struct{}{}
+			} else {
+				seenPeers["u:"+d.ChannelID] = struct{}{}
+			}
+			continue
+		}
 		if d.ChannelType == models.ChannelTypeGroup {
 			grp, err := g.store.GetGroup(ctx, d.ChannelID)
 			if err != nil || grp == nil {
@@ -2030,7 +2074,7 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 			if err != nil || u == nil {
 				continue
 			}
-			tu := g.mapUser(ctx, u, me.UID, false)
+			tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
 			userMap[tu.ID] = tu
 			seenPeers["u:"+u.UID] = struct{}{}
 			topID := 0
@@ -2044,35 +2088,37 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 		}
 	}
 
-	// Include any contacts or groups that haven't exchanged a message yet so they appear cleanly
-	if contacts, err := g.store.ListContacts(ctx, me.UID); err == nil {
-		for _, c := range contacts {
-			if _, ok := seenPeers["u:"+c.UID]; ok {
-				continue
-			}
-			if u, err := g.store.GetUserByUID(ctx, c.UID); err == nil && u != nil {
-				tu := g.mapUser(ctx, u, me.UID, true)
-				userMap[tu.ID] = tu
-				dialogs = append(dialogs, &tg.Dialog{
-					Peer:           &tg.PeerUser{UserID: tu.ID},
-					NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-				})
+	// Only append silent contacts/groups to the main (non-archived) folder
+	if !archived {
+		if contacts, err := g.store.ListContacts(ctx, me.UID); err == nil {
+			for _, c := range contacts {
+				if _, ok := seenPeers["u:"+c.UID]; ok {
+					continue
+				}
+				if u, err := g.store.GetUserByUID(ctx, c.UID); err == nil && u != nil {
+					tu := g.mapUser(ctx, u, me.UID, true)
+					userMap[tu.ID] = tu
+					dialogs = append(dialogs, &tg.Dialog{
+						Peer:           &tg.PeerUser{UserID: tu.ID},
+						NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
+					})
+				}
 			}
 		}
-	}
-	if groups, err := g.store.ListGroupsForUser(ctx, me.UID); err == nil {
-		for i := range groups {
-			if _, ok := seenPeers["g:"+groups[i].GroupID]; ok {
-				continue
+		if groups, err := g.store.ListGroupsForUser(ctx, me.UID); err == nil {
+			for i := range groups {
+				if _, ok := seenPeers["g:"+groups[i].GroupID]; ok {
+					continue
+				}
+				ch := g.mapChannel(ctx, &groups[i], me.UID)
+				chatMap[ch.ID] = ch
+				dlg := &tg.Dialog{
+					Peer:           &tg.PeerChannel{ChannelID: ch.ID},
+					NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
+				}
+				dlg.SetPts(g.currentChannelPts(groups[i].GroupID))
+				dialogs = append(dialogs, dlg)
 			}
-			ch := g.mapChannel(ctx, &groups[i], me.UID)
-			chatMap[ch.ID] = ch
-			dlg := &tg.Dialog{
-				Peer:           &tg.PeerChannel{ChannelID: ch.ID},
-				NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-			}
-			dlg.SetPts(g.currentChannelPts(groups[i].GroupID))
-			dialogs = append(dialogs, dlg)
 		}
 	}
 
@@ -2081,6 +2127,68 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 		Messages: messages,
 		Chats:    mapValuesChats(chatMap),
 		Users:    mapValuesUsers(userMap),
+	}
+}
+
+func (g *Gateway) buildPinnedDialogsResponse(ctx context.Context, me *models.User, folderID int) *tg.MessagesPeerDialogs {
+	archived := folderID == 1
+	summaries, _, _ := g.store.ListDialogs(ctx, me.UID, archived, "", 100)
+	var dialogs []tg.DialogClass
+	var messages []tg.MessageClass
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+
+	meTG := g.mapUser(ctx, me, me.UID, true)
+	userMap[meTG.ID] = meTG
+
+	for _, d := range summaries {
+		if !d.IsPinned {
+			continue
+		}
+		if d.ChannelType == models.ChannelTypeGroup {
+			grp, err := g.store.GetGroup(ctx, d.ChannelID)
+			if err != nil || grp == nil {
+				continue
+			}
+			ch := g.mapChannel(ctx, grp, me.UID)
+			chatMap[ch.ID] = ch
+			topID := 0
+			if d.LastMessage != nil {
+				m, us, cs := g.mapAuditMessage(ctx, d.LastMessage, me.UID)
+				topID = m.ID
+				messages = append(messages, m)
+				collectUsersAndChats(userMap, chatMap, us, cs)
+			}
+			dialogs = append(dialogs, g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ID}, topID, d, true, grp.GroupID))
+		} else {
+			u, err := g.store.GetUserByUID(ctx, d.ChannelID)
+			if err != nil || u == nil {
+				continue
+			}
+			tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+			userMap[tu.ID] = tu
+			topID := 0
+			if d.LastMessage != nil {
+				m, us, cs := g.mapAuditMessage(ctx, d.LastMessage, me.UID)
+				topID = m.ID
+				messages = append(messages, m)
+				collectUsersAndChats(userMap, chatMap, us, cs)
+			}
+			dialogs = append(dialogs, g.buildTGDialog(&tg.PeerUser{UserID: tu.ID}, topID, d, false, ""))
+		}
+	}
+
+	return &tg.MessagesPeerDialogs{
+		Dialogs:  dialogs,
+		Messages: messages,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+		State: tg.UpdatesState{
+			Pts:  g.currentUserPts(me.UID),
+			Qts:  int(g.qtsCounter.Load()),
+			Date: int(time.Now().Unix()),
+			Seq:  0,
+		},
 	}
 }
 
@@ -2658,6 +2766,7 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 		negOffset = -addOffset
 	}
 
+	anchorFound := false
 	switch {
 	case req.OffsetID > 0:
 		var anchor *models.AuditMessage
@@ -2674,6 +2783,7 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 			}
 		}
 		if anchor != nil {
+			anchorFound = true
 			addBatch([]models.AuditMessage{*anchor})
 			olderNeed := limit + posOffset + 32
 			beforeTS := anchor.CreatedAt.Add(time.Second)
@@ -2769,6 +2879,18 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 		rawStart = rawEnd
 	}
 
+	// Stale-anchor recovery: if a client restarted (e.g., after switching language pack) and
+	// requested an "around" load (-limit < add_offset < 0) using an outdated/deleted OffsetID
+	// that yielded an empty slice even though the channel has history, return the latest page
+	// instead of locking the chat view blank.
+	if rawStart == rawEnd && len(items) > 0 && req.OffsetID > 0 && !anchorFound && addOffset < 0 && -addOffset < limit {
+		rawStart = 0
+		rawEnd = limit
+		if rawEnd > len(items) {
+			rawEnd = len(items)
+		}
+	}
+
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
 	meTG := g.mapUser(ctx, me, me.UID, true)
@@ -2787,6 +2909,11 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 		out = append(out, m)
 	}
 
+	totalCount := len(items)
+	if dbTotal, err := g.store.CountChannelMessages(ctx, rp.ChannelKey, rp.ChannelType); err == nil && dbTotal > totalCount {
+		totalCount = dbTotal
+	}
+
 	if rp.ChannelType == models.ChannelTypeGroup {
 		if grp, err := g.store.GetGroup(ctx, rp.TargetID); err == nil && grp != nil {
 			ch := g.mapChannel(ctx, grp, me.UID)
@@ -2794,15 +2921,15 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 		}
 		return &tg.MessagesChannelMessages{
 			Pts:      g.currentChannelPts(rp.ChannelKey),
-			Count:    len(items),
+			Count:    totalCount,
 			Messages: out,
 			Chats:    mapValuesChats(chatMap),
 			Users:    mapValuesUsers(userMap),
 		}
 	}
-	if rawStart > 0 || rawEnd < len(items) {
+	if rawStart > 0 || rawEnd < len(items) || len(out) < totalCount {
 		return &tg.MessagesMessagesSlice{
-			Count:    len(items),
+			Count:    totalCount,
 			Messages: out,
 			Chats:    mapValuesChats(chatMap),
 			Users:    mapValuesUsers(userMap),

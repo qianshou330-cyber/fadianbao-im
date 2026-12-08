@@ -331,6 +331,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isGroupManager(r.ctx, grp, me) {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_group_invite_link") {
+			return nil, true, tgerr.New(403, "INVITE_LINK_DISABLED_BY_ADMIN")
+		}
 		slug := "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 		inv := &models.GroupInvite{
 			Slug:          slug,
@@ -492,6 +495,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_clear_history") {
+			return nil, true, tgerr.New(403, "HISTORY_CLEAR_DISABLED_BY_ADMIN")
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -511,6 +517,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.ChannelsDeleteHistoryRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_clear_history") {
+			return nil, true, tgerr.New(403, "HISTORY_CLEAR_DISABLED_BY_ADMIN")
 		}
 		ic, ok := req.Channel.(*tg.InputChannel)
 		if !ok {

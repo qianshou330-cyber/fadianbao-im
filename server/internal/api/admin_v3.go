@@ -20,6 +20,7 @@ func (s *Server) mountAdminV3Routes(ar chi.Router) {
 	ar.Get("/api/v1/admin/dashboard", s.handleAdminDashboard)
 	ar.Post("/api/v1/admin/users/batch-test", s.handleAdminBatchTestUsers)
 	ar.Patch("/api/v1/admin/users/{uid}", s.handleAdminUpdateUser)
+	ar.Delete("/api/v1/admin/users/{uid}", s.handleAdminDeleteUser)
 	ar.Post("/api/v1/admin/users/{uid}/kick", s.handleAdminKickUser)
 	ar.Patch("/api/v1/admin/invites/{code}", s.handleAdminToggleInvite)
 
@@ -233,7 +234,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if models.IsAdminRole(u.Role) && u.Status == "active" {
-		_, _ = s.store.EnsureAdminInviteCode(r.Context(), u.UID)
+		if inv, err := s.store.EnsureAdminInviteCode(r.Context(), u.UID); err == nil && inv != nil {
+			u.PersonalInviteCode = inv.Code
+		}
 	}
 	if req.Status != nil && *req.Status != "active" {
 		_ = s.store.RevokeAllUserSessions(r.Context(), uid)
@@ -244,6 +247,33 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	})
 	s.broadcastUserUpdated(r.Context(), u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	uid := chi.URLParam(r, "uid")
+	if claims != nil && claims.UID == uid {
+		writeErr(w, http.StatusBadRequest, "不能删除当前登录账号")
+		return
+	}
+	target, err := s.store.GetUserByUID(r.Context(), uid)
+	if err != nil || target == nil {
+		writeErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if target.Role == models.RoleSuperAdmin {
+		writeErr(w, http.StatusForbidden, "不能删除超级管理员账号")
+		return
+	}
+	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
+	_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
+	s.hub.KickUser(uid, "account_deleted_by_admin")
+	if err := s.store.DeleteUser(r.Context(), uid); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAdminAction(r, "delete_user", "user", uid, map[string]any{"username": target.Username, "role": target.Role})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminKickUser(w http.ResponseWriter, r *http.Request) {

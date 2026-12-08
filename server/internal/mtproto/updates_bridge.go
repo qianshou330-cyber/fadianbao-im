@@ -31,26 +31,124 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		}, true, nil
 
 	case tg.UpdatesGetDifferenceRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.UpdatesGetDifferenceRequest
-		_ = req.Decode(r.buf)
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		curPts := g.currentUserPts(me.UID)
+		// If client pts is wildly stale (e.g., pre-v4.0.1 restart) or far behind, instruct client to reload dialogs/history cleanly
+		if req.Pts > 0 && curPts-req.Pts > 100 {
+			return &tg.UpdatesDifferenceTooLong{Pts: curPts}, true, nil
+		}
+		if req.Pts > 0 && req.Pts < curPts {
+			// Gather any missed DM / Saved Messages across the user's active person dialogs
+			sums, _, _ := g.store.ListDialogs(r.ctx, me.UID, false, "", 50)
+			var newMsgs []tg.MessageClass
+			userMap := map[int64]*tg.User{}
+			chatMap := map[int64]*tg.Channel{}
+			for _, d := range sums {
+				if d.ChannelType != models.ChannelTypePerson {
+					continue
+				}
+				chKey := auditChannelKey(me.UID, d.ChannelID, models.ChannelTypePerson)
+				missed, err := g.store.ListChannelMessagesAfterTGID(r.ctx, chKey, models.ChannelTypePerson, req.Pts, 50)
+				if err != nil || len(missed) == 0 {
+					continue
+				}
+				for i := range missed {
+					m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
+					newMsgs = append(newMsgs, m)
+					collectUsersAndChats(userMap, chatMap, us, cs)
+				}
+			}
+			if len(newMsgs) > 0 {
+				return &tg.UpdatesDifference{
+					NewMessages: newMsgs,
+					Chats:       mapValuesChats(chatMap),
+					Users:       mapValuesUsers(userMap),
+					State: tg.UpdatesState{
+						Pts:  curPts,
+						Qts:  int(g.qtsCounter.Load()),
+						Date: int(time.Now().Unix()),
+						Seq:  0,
+					},
+				}, true, nil
+			}
+		}
 		return &tg.UpdatesDifferenceEmpty{
 			Date: int(time.Now().Unix()),
 			Seq:  0,
 		}, true, nil
 
 	case tg.UpdatesGetChannelDifferenceRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.UpdatesGetChannelDifferenceRequest
-		_ = req.Decode(r.buf)
-		pts := 100
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		pts := int(g.ptsBaseline())
 		if ch, ok := req.Channel.(*tg.InputChannel); ok {
 			if gid := g.idMap.ResolveGroupID(r.ctx, g.store, ch.ChannelID); gid != "" {
 				pts = g.currentChannelPts(gid)
+				if req.Pts > 0 && pts-req.Pts > 100 {
+					var topMsgs []tg.MessageClass
+					userMap := map[int64]*tg.User{}
+					chatMap := map[int64]*tg.Channel{}
+					if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
+						tgCh := g.mapChannel(r.ctx, grp, me.UID)
+						chatMap[tgCh.ID] = tgCh
+					}
+					if recent, err := g.store.ListChannelMessagesKeyset(r.ctx, gid, models.ChannelTypeGroup, nil, nil, 30); err == nil {
+						for i := range recent {
+							m, us, cs := g.mapAuditMessage(r.ctx, &recent[i], me.UID)
+							topMsgs = append(topMsgs, m)
+							collectUsersAndChats(userMap, chatMap, us, cs)
+						}
+					}
+					res := &tg.UpdatesChannelDifferenceTooLong{
+						Final:    true,
+						Dialog:   &tg.Dialog{Peer: &tg.PeerChannel{ChannelID: ch.ChannelID}, NotifySettings: tg.PeerNotifySettings{ShowPreviews: true}},
+						Messages: topMsgs,
+						Chats:    mapValuesChats(chatMap),
+						Users:    mapValuesUsers(userMap),
+					}
+					return res, true, nil
+				}
+				if req.Pts > 0 && req.Pts < pts {
+					limit := req.Limit
+					if limit <= 0 || limit > 100 {
+						limit = 50
+					}
+					missed, err := g.store.ListChannelMessagesAfterTGID(r.ctx, gid, models.ChannelTypeGroup, req.Pts, limit)
+					if err == nil && len(missed) > 0 {
+						var newMsgs []tg.MessageClass
+						userMap := map[int64]*tg.User{}
+						chatMap := map[int64]*tg.Channel{}
+						if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
+							tgCh := g.mapChannel(r.ctx, grp, me.UID)
+							chatMap[tgCh.ID] = tgCh
+						}
+						for i := range missed {
+							m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
+							newMsgs = append(newMsgs, m)
+							collectUsersAndChats(userMap, chatMap, us, cs)
+						}
+						return &tg.UpdatesChannelDifference{
+							Final:       len(missed) < limit,
+							Pts:         pts,
+							NewMessages: newMsgs,
+							Chats:       mapValuesChats(chatMap),
+							Users:       mapValuesUsers(userMap),
+						}, true, nil
+					}
+				}
 			}
 		}
 		return &tg.UpdatesChannelDifferenceEmpty{
@@ -166,6 +264,18 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 	uids = g.resolveEventTargets(ctx, evt, uids)
 
 	switch evt.Type {
+	case "config.updated":
+		// Live Admin Console feature-flag toggle -> immediately notify ALL online MTProto clients
+		// (Windows EXE, Android, iOS) to refresh help.getAppConfig with zero restart!
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(nil, 0, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.UpdateShort{
+				Update: &tg.UpdateConfig{},
+				Date:   now,
+			}
+		})
+		return
+
 	case "user.updated":
 		var p struct {
 			User *models.User `json:"user"`

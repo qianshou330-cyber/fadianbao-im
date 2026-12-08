@@ -114,6 +114,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_change_profile") {
+			return nil, true, tgerr.New(403, "PROFILE_EDIT_DISABLED_BY_ADMIN")
+		}
 		var req tg.AccountUpdateProfileRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -141,6 +144,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_change_username") {
+			return nil, true, tgerr.New(403, "USERNAME_EDIT_DISABLED_BY_ADMIN")
 		}
 		var req tg.AccountUpdateUsernameRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -175,6 +181,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_change_avatar") {
+			return nil, true, tgerr.New(403, "AVATAR_EDIT_DISABLED_BY_ADMIN")
 		}
 		var req tg.PhotosUploadProfilePhotoRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -314,7 +323,8 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			limit = 20
 		}
 		settings, _ := g.store.GetSettings(r.ctx)
-		allowGlobalSearch := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
+		adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+		allowGlobalSearch := (settings.Features.AllowAddContact && settings.Features.AllowGlobalSearch) || adminBypass
 
 		var myRes, globalRes []tg.PeerClass
 		var users []tg.UserClass
@@ -343,7 +353,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				chats = append(chats, ch)
 			}
 		}
-		// Global user search ONLY when allow_add_contact is enabled or user is admin
+		// Global user search ONLY when allow_add_contact & allow_global_search are enabled or user is admin
 		if allowGlobalSearch && q != "" {
 			found, _ := g.store.ListUsers(r.ctx, q, limit)
 			for i := range found {
@@ -365,6 +375,80 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			Users:     users,
 		}, true, nil
 
+	case tg.ContactsImportContactsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsImportContactsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
+			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
+		}
+		var imported []tg.ImportedContact
+		var users []tg.UserClass
+		seenTarget := map[string]struct{}{}
+		for _, c := range req.Contacts {
+			// Support matching by phone, username (typed in phone or first/last name), or exact nickname
+			cands := []string{
+				strings.TrimSpace(c.Phone),
+				strings.TrimPrefix(strings.TrimSpace(c.Phone), "+"),
+				strings.TrimPrefix(strings.TrimSpace(c.Phone), "@"),
+				strings.TrimPrefix(strings.TrimSpace(c.FirstName), "@"),
+			}
+			var target *models.User
+			for _, cand := range cands {
+				if cand == "" {
+					continue
+				}
+				if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, cand); err == nil && u != nil && u.UID != me.UID {
+					target = u
+					break
+				}
+				if u, err := g.store.GetUserByPhone(r.ctx, cand); err == nil && u != nil && u.UID != me.UID {
+					target = u
+					break
+				}
+			}
+			if target == nil && strings.TrimSpace(c.Phone) != "" {
+				// Strip non-alphanumeric separators (e.g. "+86 138-0000-0000" or "@alice") and try again
+				cleaned := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(strings.TrimSpace(c.Phone))
+				if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, strings.TrimPrefix(cleaned, "+")); err == nil && u != nil && u.UID != me.UID {
+					target = u
+				}
+			}
+			if target == nil {
+				continue
+			}
+			remark := strings.TrimSpace(strings.TrimSpace(c.FirstName) + " " + strings.TrimSpace(c.LastName))
+			_ = g.store.AddFriend(r.ctx, me.UID, target.UID, remark)
+			tu := g.mapUser(r.ctx, target, me.UID, true)
+			imported = append(imported, tg.ImportedContact{
+				UserID:   tu.ID,
+				ClientID: c.ClientID,
+			})
+			if _, dup := seenTarget[target.UID]; !dup {
+				seenTarget[target.UID] = struct{}{}
+				users = append(users, tu)
+				// Notify the newly added friend in real time so both sides see each other immediately
+				g.pushUpdatesToUsers([]string{target.UID}, 0, func(sessCtx context.Context, _ string) tg.UpdatesClass {
+					meU := g.mapUser(sessCtx, me, target.UID, true)
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdateUserName{UserID: meU.ID, FirstName: meU.FirstName}},
+						Users:   []tg.UserClass{meU},
+						Date:    int(time.Now().Unix()),
+						Seq:     0,
+					}
+				})
+			}
+		}
+		return &tg.ContactsImportedContacts{
+			Imported: imported,
+			Users:    users,
+		}, true, nil
+
 	case tg.ContactsAddContactRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
@@ -374,15 +458,17 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		settings, _ := g.store.GetSettings(r.ctx)
-		if !settings.Features.AllowAddContact && !(models.IsAdminRole(me.Role) && settings.AdminBypassFlags) {
+		if !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
 			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
 		}
 		var targetUID string
-		if iu, ok := req.ID.(*tg.InputUser); ok {
+		switch iu := req.ID.(type) {
+		case *tg.InputUser:
+			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		case *tg.InputUserFromMessage:
 			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
 		}
-		if targetUID == "" {
+		if targetUID == "" || targetUID == me.UID {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		remark := strings.TrimSpace(strings.TrimSpace(req.FirstName) + " " + strings.TrimSpace(req.LastName))
@@ -391,6 +477,15 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var users []tg.UserClass
 		if u != nil {
 			users = append(users, g.mapUser(r.ctx, u, me.UID, true))
+			g.pushUpdatesToUsers([]string{targetUID}, 0, func(sessCtx context.Context, _ string) tg.UpdatesClass {
+				meU := g.mapUser(sessCtx, me, targetUID, true)
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateUserName{UserID: meU.ID, FirstName: meU.FirstName}},
+					Users:   []tg.UserClass{meU},
+					Date:    int(time.Now().Unix()),
+					Seq:     0,
+				}
+			})
 		}
 		return &tg.Updates{
 			Users: users,

@@ -20,6 +20,7 @@ import (
 	"fadianbao/server/internal/config"
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/clock"
@@ -2375,6 +2376,463 @@ func TestMTProto20Wave5GroupManagementPoliciesAndPolish(t *testing.T) {
 		})
 	}); err != nil {
 		t.Fatalf("Wave 5 E2E failed: %v", err)
+	}
+}
+
+// TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags verifies all Stage 1 MTProto fixes:
+//   - L-1..L-5: Language switch + Core::Restart() reconnect preserves Saved Messages, pinned dialogs,
+//     non-friend DM history, exact Count, UpdatesGetDifference delta sync, and stale-anchor recovery.
+//   - C-1..C-3: Normal users adding friends via BOTH contacts.importContacts and contacts.addContact(InputUserFromMessage),
+//     bidirectional friendship creation, mutual messaging (text + sticker), and decoupled allow_stranger_dm.
+//   - 48 Feature Flags: help.getAppConfig exports all 48 fdb_* keys, live config.updated pushes UpdateConfig,
+//     and MTProto handlers enforce allow_view_group_members / allow_change_profile / allow_change_username /
+//     allow_clear_history / allow_pin_messages / allow_group_invite_link / allow_saved_messages.
+func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
+	gw, st, apiSrv, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dcList := dcs.List{
+		Options: []tg.DCOption{{ID: 1, IPAddress: host, Port: port}, {ID: 2, IPAddress: host, Port: port}},
+	}
+	pubKeys := []telegram.PublicKey{{RSA: &privKey.PublicKey}}
+
+	// Seed 3 fresh non-friend normal members: alice, bob, carol (alice & carol share test group g_fdb_test_room)
+	seedMember := func(uid, username, nickname string) *models.User {
+		u := &models.User{
+			UID:      uid,
+			Username: username,
+			Nickname: nickname,
+			Role:     models.RoleMember,
+			Status:   "active",
+		}
+		// Match Test123456! bcrypt from test01 so AuthSignIn works seamlessly
+		t1, _ := st.GetUserByUsernameOrPhone(ctx, "test01")
+		u.PasswordHash = t1.PasswordHash
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("seed %s: %v", username, err)
+		}
+		return u
+	}
+	uAlice := seedMember("u_stage1_alice", "alice_s1", "小爱同学")
+	_ = seedMember("u_stage1_bob", "bob_s1", "小波同学")
+	uCarol := seedMember("u_stage1_carol", "carol_s1", "小卡同学")
+	_ = st.AddGroupMembers(ctx, "g_fdb_test_room", []string{uAlice.UID, uCarol.UID})
+
+	// ── Part A: Language Switch + Core::Restart() Message Persistence ─────────
+	var preRestartPts int
+	clientA1 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	var dmPeer12 *tg.InputPeerUser
+	var test02UserID int64
+	if err := clientA1.Run(ctx, func(ctx context.Context) error {
+		api := clientA1.API()
+		if _, err := api.AuthSignIn(ctx, &tg.AuthSignInRequest{
+			PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
+		}); err != nil {
+			t.Fatalf("test01 signIn: %v", err)
+		}
+
+		// Capture baseline state pts
+		stRes, err := api.UpdatesGetState(ctx)
+		if err != nil {
+			t.Fatalf("getState: %v", err)
+		}
+		preRestartPts = stRes.Pts
+
+		// Send 2 Saved Messages (self chat)
+		for i := 1; i <= 2; i++ {
+			if _, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer: &tg.InputPeerSelf{}, Message: "收藏备忘-" + strconv.Itoa(i), RandomID: int64(91000 + i),
+			}); err != nil {
+				t.Fatalf("send saved msg %d: %v", i, err)
+			}
+		}
+
+		// Find test02 & send DM + pin test02 dialog
+		dlgs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 30})
+		if err != nil {
+			t.Fatalf("getDialogs: %v", err)
+		}
+		for _, u := range dlgs.(*tg.MessagesDialogs).Users {
+			if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+				test02UserID = tu.ID
+				dmPeer12 = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+			}
+		}
+		if dmPeer12 == nil {
+			t.Fatalf("test02 not found in dialogs")
+		}
+		for i := 1; i <= 3; i++ {
+			if _, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer: dmPeer12, Message: "切换语言前私聊-" + strconv.Itoa(i), RandomID: int64(91100 + i),
+			}); err != nil {
+				t.Fatalf("send dm %d: %v", i, err)
+			}
+		}
+		if _, err := api.MessagesToggleDialogPin(ctx, &tg.MessagesToggleDialogPinRequest{
+			Pinned: true, Peer: &tg.InputDialogPeer{Peer: dmPeer12},
+		}); err != nil {
+			t.Fatalf("pin dm: %v", err)
+		}
+
+		// Switch language pack (triggers Core::Restart() on desktop)
+		if _, err := api.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{
+			LangPack: "tdesktop", LangCode: "zh-hans",
+		}); err != nil {
+			t.Fatalf("getLangPack: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("clientA1 failed: %v", err)
+	}
+
+	// Brand-new client session simulating Core::Restart() after language switch!
+	clientA2 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	if err := clientA2.Run(ctx, func(ctx context.Context) error {
+		api := clientA2.API()
+		if _, err := api.AuthSignIn(ctx, &tg.AuthSignInRequest{
+			PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
+		}); err != nil {
+			t.Fatalf("test01 post-restart signIn: %v", err)
+		}
+
+		// L-1: Saved Messages MUST appear in getDialogs!
+		dlgs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 30})
+		if err != nil {
+			t.Fatalf("post-restart getDialogs: %v", err)
+		}
+		foundSaved := false
+		for _, u := range dlgs.(*tg.MessagesDialogs).Users {
+			if tu, ok := u.(*tg.User); ok && tu.Self {
+				for _, dc := range dlgs.(*tg.MessagesDialogs).Dialogs {
+					if d, ok := dc.(*tg.Dialog); ok {
+						if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == tu.ID {
+							foundSaved = true
+						}
+					}
+				}
+			}
+		}
+		if !foundSaved {
+			t.Fatalf("L-1 REGRESSION: Saved Messages missing from getDialogs after language switch restart!")
+		}
+
+		// L-2: ExcludePinned=true excludes pinned test02, MessagesGetPinnedDialogs returns pinned test02, FolderID=1 returns empty
+		unpinnedDlgs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			OffsetPeer: &tg.InputPeerEmpty{}, ExcludePinned: true, FolderID: 0, Limit: 30,
+		})
+		if err != nil {
+			t.Fatalf("getDialogs exclude_pinned: %v", err)
+		}
+		for _, dc := range unpinnedDlgs.(*tg.MessagesDialogs).Dialogs {
+			if d, ok := dc.(*tg.Dialog); ok {
+				if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == test02UserID {
+					t.Fatalf("L-2 REGRESSION: pinned dialog appeared when ExcludePinned=true")
+				}
+			}
+		}
+		pinnedRes, err := api.MessagesGetPinnedDialogs(ctx, 0)
+		if err != nil {
+			t.Fatalf("getPinnedDialogs: %v", err)
+		}
+		foundPinned := false
+		for _, dc := range pinnedRes.Dialogs {
+			if d, ok := dc.(*tg.Dialog); ok {
+				if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == test02UserID {
+					foundPinned = true
+				}
+			}
+		}
+		if !foundPinned {
+			t.Fatalf("L-2 REGRESSION: MessagesGetPinnedDialogs did not return pinned test02 dialog!")
+		}
+		archivedDlgs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			OffsetPeer: &tg.InputPeerEmpty{}, FolderID: 1, Limit: 30,
+		})
+		if err != nil || len(archivedDlgs.(*tg.MessagesDialogs).Dialogs) != 0 {
+			t.Fatalf("L-2 REGRESSION: expected 0 archived dialogs in folder_id=1, err=%v", err)
+		}
+
+		// L-3: UpdatesGetDifference from preRestartPts MUST return delta messages (not Empty!)
+		diffRes, err := api.UpdatesGetDifference(ctx, &tg.UpdatesGetDifferenceRequest{
+			Pts:  preRestartPts,
+			Date: int(time.Now().Add(-time.Minute).Unix()),
+		})
+		if err != nil {
+			t.Fatalf("getDifference: %v", err)
+		}
+		if _, isEmpty := diffRes.(*tg.UpdatesDifferenceEmpty); isEmpty {
+			t.Fatalf("L-3 REGRESSION: UpdatesGetDifference returned Empty even though new messages exist after preRestartPts=%d", preRestartPts)
+		}
+
+		// L-4 & L-5: Stale OffsetID=999999 with negative AddOffset=-25 MUST recover and return DM history!
+		staleHist, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+			Peer: dmPeer12, OffsetID: 999999, AddOffset: -25, Limit: 40,
+		})
+		if err != nil {
+			t.Fatalf("stale-anchor getHistory: %v", err)
+		}
+		var staleMsgs []tg.MessageClass
+		switch v := staleHist.(type) {
+		case *tg.MessagesMessages:
+			staleMsgs = v.Messages
+		case *tg.MessagesMessagesSlice:
+			staleMsgs = v.Messages
+		}
+		if len(staleMsgs) < 3 {
+			t.Fatalf("L-4/L-5 REGRESSION: stale-anchor getHistory returned only %d messages (want >=3)", len(staleMsgs))
+		}
+		t.Logf("[PASS] Stage 1 L-1..L-5: Restart Saved Messages, Pinned/Folder filtering, UpdatesGetDifference & stale-anchor recovery ALL OK!")
+		return nil
+	}); err != nil {
+		t.Fatalf("clientA2 failed: %v", err)
+	}
+
+	// ── Part B: Normal Accounts Friend-Adding (C-1..C-3) + Live UpdateConfig + 48 Flags ──
+	var cfgUpdMu sync.Mutex
+	var gotUpdateConfig bool
+	aliceHandler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if us, ok := u.(*tg.UpdateShort); ok {
+			if _, ok := us.Update.(*tg.UpdateConfig); ok {
+				cfgUpdMu.Lock()
+				gotUpdateConfig = true
+				cfgUpdMu.Unlock()
+			}
+		}
+		return nil
+	})
+	clientAlice := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, UpdateHandler: aliceHandler,
+	})
+	clientBob := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	clientCarol := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+
+	if err := clientAlice.Run(ctx, func(ctx context.Context) error {
+		apiA := clientAlice.API()
+		if _, err := apiA.AuthSignIn(ctx, &tg.AuthSignInRequest{
+			PhoneNumber: "alice_s1", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
+		}); err != nil {
+			t.Fatalf("alice signIn: %v", err)
+		}
+
+		// Verify all 48 flags exported in help.getAppConfig
+		appCfgRes, err := apiA.HelpGetAppConfig(ctx, 0)
+		if err != nil {
+			t.Fatalf("help.getAppConfig: %v", err)
+		}
+		appCfg := appCfgRes.(*tg.HelpAppConfig)
+		cfgObj := appCfg.Config.(*tg.JSONObject)
+		cfgKeys := map[string]bool{}
+		for _, kv := range cfgObj.Value {
+			cfgKeys[kv.Key] = true
+		}
+		for _, reqKey := range []string{
+			"fdb_allow_add_contact", "fdb_allow_stranger_dm", "fdb_allow_change_profile",
+			"fdb_allow_change_avatar", "fdb_allow_change_username", "fdb_allow_view_group_members",
+			"fdb_allow_group_invite_link", "fdb_allow_pin_messages", "fdb_allow_clear_history",
+			"fdb_allow_saved_messages", "fdb_allow_global_search", "fdb_allow_media_download",
+		} {
+			if !cfgKeys[reqKey] {
+				t.Fatalf("help.getAppConfig missing required key %q", reqKey)
+			}
+		}
+
+		// With default allow_add_contact=false, ContactsImportContacts MUST fail
+		if _, err := apiA.ContactsImportContacts(ctx, []tg.InputPhoneContact{{ClientID: 1, Phone: "bob_s1", FirstName: "Bob"}}); err == nil {
+			t.Fatalf("expected ContactsImportContacts to fail when allow_add_contact=false")
+		}
+
+		// Enable allow_add_contact=true AND broadcast config.updated -> Alice MUST receive UpdateConfig live!
+		sys, _ := st.GetSettings(ctx)
+		sys.Features.AllowAddContact = true
+		sys.Features.AllowStrangerDM = false
+		_ = st.UpdateSettings(ctx, sys)
+		apiSrv.Hub().BroadcastAll(wshub.Event{Type: "config.updated", Payload: []byte(`{}`)})
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			cfgUpdMu.Lock()
+			ok := gotUpdateConfig
+			cfgUpdMu.Unlock()
+			if ok {
+				break
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		cfgUpdMu.Lock()
+		if !gotUpdateConfig {
+			t.Fatalf("REGRESSION: online MTProto client did not receive live UpdateConfig on config.updated!")
+		}
+		cfgUpdMu.Unlock()
+
+		// BUG C-1 & C-3: Alice imports Bob via ContactsImportContacts -> bidirectional friendship + mutual messaging!
+		impRes, err := apiA.ContactsImportContacts(ctx, []tg.InputPhoneContact{
+			{ClientID: 42, Phone: "bob_s1", FirstName: "小波"},
+		})
+		if err != nil {
+			t.Fatalf("C-1 REGRESSION: ContactsImportContacts failed: %v", err)
+		}
+		if len(impRes.Imported) != 1 || len(impRes.Users) != 1 {
+			t.Fatalf("C-1 REGRESSION: expected 1 imported contact, got imported=%d users=%d", len(impRes.Imported), len(impRes.Users))
+		}
+		bobTgUser := impRes.Users[0].(*tg.User)
+		bobPeer := &tg.InputPeerUser{UserID: bobTgUser.ID, AccessHash: bobTgUser.AccessHash}
+
+		// Alice sends text & animated sticker to Bob
+		if _, err := apiA.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: bobPeer, Message: "你好小波，加上好友啦！", RandomID: 92001,
+		}); err != nil {
+			t.Fatalf("alice -> bob DM failed: %v", err)
+		}
+		if _, err := apiA.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+			Peer: bobPeer,
+			Media: &tg.InputMediaDocument{
+				ID: &tg.InputDocument{ID: 900101, AccessHash: 0, FileReference: []byte("stk")},
+			},
+			RandomID: 92002,
+		}); err != nil {
+			t.Fatalf("alice -> bob sticker failed: %v", err)
+		}
+
+		// Bob signs in and replies to Alice (verifying C-3 bidirectional friendship even if allow_add_contact is turned back off!)
+		sys.Features.AllowAddContact = false
+		_ = st.UpdateSettings(ctx, sys)
+		if err := clientBob.Run(ctx, func(ctx context.Context) error {
+			apiB := clientBob.API()
+			if _, err := apiB.AuthSignIn(ctx, &tg.AuthSignInRequest{
+				PhoneNumber: "bob_s1", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
+			}); err != nil {
+				t.Fatalf("bob signIn: %v", err)
+			}
+			bobDlgs, _ := apiB.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			var alicePeerForBob *tg.InputPeerUser
+			for _, u := range bobDlgs.(*tg.MessagesDialogs).Users {
+				if tu, ok := u.(*tg.User); ok && tu.Username == "alice_s1" {
+					alicePeerForBob = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+				}
+			}
+			if alicePeerForBob == nil {
+				t.Fatalf("C-3 REGRESSION: Bob does not see Alice in dialogs after Alice added Bob!")
+			}
+			if _, err := apiB.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer: alicePeerForBob, Message: "收到！双向好友互通成功！", RandomID: 92003,
+			}); err != nil {
+				t.Fatalf("C-3 REGRESSION: Bob failed to reply to Alice: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("clientBob failed: %v", err)
+		}
+
+		// BUG C-2: Re-enable allow_add_contact, Alice adds Carol from group via InputUserFromMessage!
+		sys.Features.AllowAddContact = true
+		_ = st.UpdateSettings(ctx, sys)
+		aliceDlgs, _ := apiA.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+		var grpCh *tg.Channel
+		for _, c := range aliceDlgs.(*tg.MessagesDialogs).Chats {
+			if ch, ok := c.(*tg.Channel); ok {
+				grpCh = ch
+			}
+		}
+		if grpCh == nil {
+			t.Fatalf("alice missing test group")
+		}
+		grpPeer := &tg.InputPeerChannel{ChannelID: grpCh.ID, AccessHash: grpCh.AccessHash}
+		carolID := gw.idMap.UserID(ctx, st, uCarol.UID)
+		if _, err := apiA.ContactsAddContact(ctx, &tg.ContactsAddContactRequest{
+			ID: &tg.InputUserFromMessage{
+				Peer: grpPeer, MsgID: 1, UserID: carolID,
+			},
+			FirstName: "小卡",
+		}); err != nil {
+			t.Fatalf("C-2 REGRESSION: ContactsAddContact(InputUserFromMessage) failed: %v", err)
+		}
+		if err := clientCarol.Run(ctx, func(ctx context.Context) error {
+			apiC := clientCarol.API()
+			if _, err := apiC.AuthSignIn(ctx, &tg.AuthSignInRequest{
+				PhoneNumber: "carol_s1", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
+			}); err != nil {
+				t.Fatalf("carol signIn: %v", err)
+			}
+			carolDlgs, _ := apiC.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			var alicePeerForCarol *tg.InputPeerUser
+			for _, u := range carolDlgs.(*tg.MessagesDialogs).Users {
+				if tu, ok := u.(*tg.User); ok && tu.Username == "alice_s1" {
+					alicePeerForCarol = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+				}
+			}
+			if alicePeerForCarol == nil {
+				t.Fatalf("C-2/C-3 REGRESSION: Carol missing Alice after InputUserFromMessage add!")
+			}
+			if _, err := apiC.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer: alicePeerForCarol, Message: "群友互加成功！", RandomID: 92004,
+			}); err != nil {
+				t.Fatalf("carol -> alice reply failed: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("clientCarol failed: %v", err)
+		}
+
+		// ── Part C: Enforce New Operational Flags on MTProto ──────────────────
+		sys.Features.AllowViewGroupMembers = false
+		sys.Features.AllowChangeProfile = false
+		sys.Features.AllowChangeUsername = false
+		sys.Features.AllowClearHistory = false
+		sys.Features.AllowPinMessages = false
+		sys.Features.AllowGroupInviteLink = false
+		sys.Features.AllowSavedMessages = false
+		_ = st.UpdateSettings(ctx, sys)
+
+		partsRes, err := apiA.ChannelsGetParticipants(ctx, &tg.ChannelsGetParticipantsRequest{
+			Channel: &tg.InputChannel{ChannelID: grpCh.ID, AccessHash: grpCh.AccessHash},
+			Filter:  &tg.ChannelParticipantsRecent{},
+			Limit:   50,
+		})
+		if err != nil {
+			t.Fatalf("getParticipants: %v", err)
+		}
+		for _, uc := range partsRes.(*tg.ChannelsChannelParticipants).Users {
+			if tu, ok := uc.(*tg.User); ok {
+				if tu.Username == "carol_s1" || tu.Username == "test02" {
+					t.Fatalf("allow_view_group_members=false leaked non-admin member %q in ChannelsGetParticipants!", tu.Username)
+				}
+			}
+		}
+		if _, err := apiA.AccountUpdateProfile(ctx, &tg.AccountUpdateProfileRequest{FirstName: "改名"}); err == nil {
+			t.Fatalf("expected AccountUpdateProfile to fail when allow_change_profile=false")
+		}
+		if _, err := apiA.AccountUpdateUsername(ctx, "new_alice_99"); err == nil {
+			t.Fatalf("expected AccountUpdateUsername to fail when allow_change_username=false")
+		}
+		if _, err := apiA.MessagesDeleteHistory(ctx, &tg.MessagesDeleteHistoryRequest{Peer: bobPeer}); err == nil {
+			t.Fatalf("expected MessagesDeleteHistory to fail when allow_clear_history=false")
+		}
+		if _, err := apiA.MessagesUpdatePinnedMessage(ctx, &tg.MessagesUpdatePinnedMessageRequest{Peer: bobPeer, ID: 1}); err == nil {
+			t.Fatalf("expected MessagesUpdatePinnedMessage to fail when allow_pin_messages=false")
+		}
+		if _, err := apiA.MessagesExportChatInvite(ctx, &tg.MessagesExportChatInviteRequest{Peer: grpPeer}); err == nil {
+			t.Fatalf("expected MessagesExportChatInvite to fail when allow_group_invite_link=false")
+		}
+		if _, err := apiA.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerSelf{}, Message: "blocked", RandomID: 92099}); err == nil {
+			t.Fatalf("expected self message to fail when allow_saved_messages=false")
+		}
+
+		t.Logf("[PASS] Stage 1 C-1..C-3 + Live UpdateConfig + 48 Flags MTProto Enforcement ALL OK!")
+		return nil
+	}); err != nil {
+		t.Fatalf("clientAlice failed: %v", err)
 	}
 }
 

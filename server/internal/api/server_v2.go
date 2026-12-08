@@ -111,6 +111,9 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 }
 
 func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_pin_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string `json:"channel_id"`

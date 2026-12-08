@@ -667,10 +667,13 @@ export async function dispatchFdbMethod(
       const pinnedMessageId = topPin ? goMsgIdToTgNum(chat.id, topPin.message_id) : undefined;
 
       if (peer.channelType === 2) {
+        const allowViewMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
         const [gMembersRes, activeCallRes] = await Promise.all([
-          fdbClient.apiFetch<{ members?: GoGroupMemberInfo[]; total?: number }>(
-            `/api/v1/groups/${encodeURIComponent(peer.channelId)}/members?limit=50`,
-          ).catch(() => ({ members: [], total: 0 })),
+          allowViewMembers
+            ? fdbClient.apiFetch<{ members?: GoGroupMemberInfo[]; total?: number }>(
+              `/api/v1/groups/${encodeURIComponent(peer.channelId)}/members?limit=50`,
+            ).catch(() => ({ members: [], total: 0 }))
+            : Promise.resolve({ members: [] as GoGroupMemberInfo[], total: 0 }),
           fdbFeatureFlags.isAllowed('allow_group_call')
             ? fdbClient.apiFetch<{ call?: any }>(`/api/v1/groups/${encodeURIComponent(peer.channelId)}/call`).catch(() => ({ call: undefined }))
             : Promise.resolve({ call: undefined }),
@@ -680,6 +683,9 @@ export async function dispatchFdbMethod(
           const { fullInfo } = mapGoGroupToApiChat(g, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
           if (pinnedMessageId) {
             (fullInfo as any).pinnedMessageId = pinnedMessageId;
+          }
+          if (!fdbFeatureFlags.isAllowed('allow_group_invite_link')) {
+            fullInfo.inviteLink = undefined;
           }
           let groupCall: any;
           if (activeCallRes?.call?.is_active) {
@@ -714,8 +720,11 @@ export async function dispatchFdbMethod(
               rank: m.title || g.member_titles?.[m.uid],
             };
           });
-          if (pageMembers.length > 0) {
+          if (allowViewMembers && pageMembers.length > 0) {
             fullInfo.members = pageMembers;
+          } else if (!allowViewMembers) {
+            fullInfo.members = [];
+            (fullInfo as any).areParticipantsHidden = true;
           }
           const totalCount = gMembersRes?.total || g.member_count || g.member_uids?.length || pageMembers.length || 1;
           return {
@@ -740,6 +749,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchMembers': {
+      if (!fdbFeatureFlags.isAllowed('allow_view_group_members')) {
+        return { members: [], users: [], userStatusesById: {} };
+      }
       const chat: ApiChat = p?.chat;
       const groupId = tgIdToGoGroupId(chat?.id);
       if (!groupId) return { members: [], users: [], userStatusesById: {} };
@@ -827,6 +839,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'searchChats': {
+      if (!fdbFeatureFlags.isAllowed('allow_global_search')) {
+        return { accountResultIds: [], globalResultIds: [], chats: [], users: [] };
+      }
       const query = String(p?.query || '').trim().replace(/^@/, '');
       if (!query) {
         return { accountResultIds: [], globalResultIds: [], chats: [], users: [] };
@@ -1085,6 +1100,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'deleteHistory': {
+      if (!fdbFeatureFlags.isAllowed('allow_clear_history')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止清空聊天记录', isSlowMode: false } });
+        return false;
+      }
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
       if (peer) {
@@ -1214,6 +1233,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'exportChatInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_invite_link')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止查看或分享群邀请链接', isSlowMode: false } });
+        return undefined;
+      }
       const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
       if (!groupId) return undefined;
       const res = await fdbClient.apiFetch<{ invite_slug?: string }>(`/api/v1/groups/${encodeURIComponent(groupId)}/invite/reset`, {
@@ -2053,6 +2076,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'pinMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_pin_messages')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止置顶或取消置顶消息', isSlowMode: false } });
+        return false;
+      }
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const isUnpin = Boolean(p?.isUnpin);
@@ -2188,6 +2215,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'searchMessagesGlobal': {
+      if (!fdbFeatureFlags.isAllowed('allow_global_search')) {
+        return { messages: [], topics: [], userStatusesById: {}, totalCount: 0 };
+      }
       const query = String(p?.query || '').trim().toLowerCase();
       const matched: ApiMessage[] = [];
       if (query) {
@@ -2657,6 +2687,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'updateUsername': {
+      if (!fdbFeatureFlags.isAllowed('allow_change_username')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止修改用户名', isSlowMode: false } });
+        return false;
+      }
       const username = String(p?.username || p || '').replace(/^@/, '').trim();
       const res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/account/username', {
         method: 'PATCH',
@@ -2676,6 +2710,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'updateProfile': {
+      if (!fdbFeatureFlags.isAllowed('allow_change_profile')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止修改昵称与个人简介', isSlowMode: false } });
+        return false;
+      }
       const hasName = p?.firstName !== undefined || p?.lastName !== undefined;
       const combinedName = [p?.firstName, p?.lastName].filter(Boolean).join(' ').trim();
       const bodyPayload: Record<string, any> = {};
@@ -2696,6 +2734,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'uploadProfilePhoto': {
+      if (!fdbFeatureFlags.isAllowed('allow_change_avatar')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止更换个人头像', isSlowMode: false } });
+        return { photo: undefined };
+      }
       const file: File | Blob | undefined = p?.photo?.file || p?.photo;
       if (file instanceof Blob) {
         const uploaded = await fdbClient.uploadFile(file, 'avatar.jpg', 'avatar');
@@ -2750,6 +2792,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'updateProfilePhoto': {
+      if (!fdbFeatureFlags.isAllowed('allow_change_avatar')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止更换个人头像', isSlowMode: false } });
+        return false;
+      }
       const uid = fdbClient.currentUser?.uid;
       const photoId = String(p?.photo?.id || '');
       if (uid && photoId) {

@@ -256,13 +256,40 @@ func (g *Gateway) sessionDC(r *reqCtx) int {
 	return g.dcID
 }
 
+func (g *Gateway) ptsBaseline() int64 {
+	base := int64(1000)
+	if g.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		maxID, err := g.store.MaxMTProtoMsgID(ctx)
+		cancel()
+		if err == nil && int64(maxID) > base {
+			base = int64(maxID)
+		}
+	}
+	return base
+}
+
+func (g *Gateway) isFeatureAllowed(ctx context.Context, me *models.User, key string) bool {
+	if g.store == nil {
+		return true
+	}
+	settings, err := g.store.GetSettings(ctx)
+	if err != nil {
+		return true
+	}
+	if me != nil && models.IsAdminRole(me.Role) && settings.AdminBypassFlags {
+		return true
+	}
+	return settings.Features.IsEnabled(key)
+}
+
 func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
 	g.ptsMu.Lock()
 	defer g.ptsMu.Unlock()
 	c, ok := g.userPts[uid]
 	if !ok {
 		c = &atomic.Int64{}
-		c.Store(100)
+		c.Store(g.ptsBaseline())
 		g.userPts[uid] = c
 	}
 	return c
@@ -289,7 +316,7 @@ func (g *Gateway) getChannelPtsCounter(gid string) *atomic.Int64 {
 	c, ok := g.channelPts[gid]
 	if !ok {
 		c = &atomic.Int64{}
-		c.Store(100)
+		c.Store(g.ptsBaseline())
 		g.channelPts[gid] = c
 	}
 	return c

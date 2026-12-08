@@ -93,10 +93,13 @@ func (s *Server) isGlobalProtectContentActive(ctx context.Context, claims *Claim
 // Always allows: self (Saved Messages), admins/exempt users when allow_add_contact is enabled or bypassed,
 // existing friends, and system administrators (customer support).
 func (s *Server) canInteractWithUser(ctx context.Context, claims *Claims, targetUID string) bool {
-	if claims == nil || targetUID == "" || targetUID == claims.UID {
+	if claims == nil || targetUID == "" {
 		return true
 	}
-	if s.checkFeature(ctx, claims, "allow_add_contact") {
+	if targetUID == claims.UID {
+		return s.checkFeature(ctx, claims, "allow_saved_messages")
+	}
+	if s.checkFeature(ctx, claims, "allow_stranger_dm") {
 		return true
 	}
 	if s.store.IsFriend(ctx, claims.UID, targetUID) {
@@ -212,7 +215,12 @@ func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) 
 
 	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
 	allowAddContact := s.checkFeature(r.Context(), claims, "allow_add_contact")
+	allowViewMembers := s.checkFeature(r.Context(), claims, "allow_view_group_members") || s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
+	filtered := make([]models.GroupMemberInfo, 0, len(members))
 	for i := range members {
+		if !allowViewMembers && members[i].UID != claims.UID && members[i].Role != "owner" && members[i].Role != "admin" {
+			continue
+		}
 		if showPresence {
 			members[i].Online = s.hub.IsOnline(members[i].UID)
 		} else {
@@ -222,7 +230,9 @@ func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) 
 		if !allowAddContact && !s.canInteractWithUser(r.Context(), claims, members[i].UID) {
 			members[i].Username = ""
 		}
+		filtered = append(filtered, members[i])
 	}
+	members = filtered
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"members":     members,
@@ -397,6 +407,9 @@ func (s *Server) handleGetMessageReactions(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_clear_history") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string `json:"channel_id"`
@@ -548,6 +561,9 @@ func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_change_username") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		Username string `json:"username"`
