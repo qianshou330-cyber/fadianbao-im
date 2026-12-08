@@ -279,6 +279,11 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		}
 		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
 		if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, uname); err == nil && u != nil {
+			settings, _ := g.store.GetSettings(r.ctx)
+			allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
+			if u.UID != me.UID && !allowStranger && !g.store.IsFriend(r.ctx, me.UID, u.UID) {
+				return nil, true, tgerr.New(403, "USERNAME_SEARCH_DISABLED")
+			}
 			tu := g.mapUser(r.ctx, u, me.UID, false)
 			return &tg.ContactsResolvedPeer{
 				Peer:  &tg.PeerUser{UserID: tu.ID},
@@ -437,8 +442,15 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if ip, ok := req.ID.(*tg.InputPeerUser); ok {
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, ip.UserID); uid != "" {
+		var targetTGID int64
+		switch ip := req.ID.(type) {
+		case *tg.InputPeerUser:
+			targetTGID = ip.UserID
+		case *tg.InputPeerUserFromMessage:
+			targetTGID = ip.UserID
+		}
+		if targetTGID > 0 {
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, targetTGID); uid != "" {
 				_ = g.store.BlockUser(r.ctx, me.UID, uid)
 			}
 		}
@@ -453,8 +465,15 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if ip, ok := req.ID.(*tg.InputPeerUser); ok {
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, ip.UserID); uid != "" {
+		var targetTGID int64
+		switch ip := req.ID.(type) {
+		case *tg.InputPeerUser:
+			targetTGID = ip.UserID
+		case *tg.InputPeerUserFromMessage:
+			targetTGID = ip.UserID
+		}
+		if targetTGID > 0 {
+			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, targetTGID); uid != "" {
 				_ = g.store.UnblockUser(r.ctx, me.UID, uid)
 			}
 		}

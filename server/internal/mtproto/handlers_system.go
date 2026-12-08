@@ -206,8 +206,29 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.PeerNotifySettings{ShowPreviews: true, Silent: false}, true, nil
 
 	case tg.AccountUpdateNotifySettingsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountUpdateNotifySettingsRequest
-		_ = req.Decode(r.buf)
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if inp, ok := req.Peer.(*tg.InputNotifyPeer); ok {
+			if rp, err := g.resolveInputPeer(r.ctx, me, inp.Peer); err == nil {
+				now := int(time.Now().Unix())
+				isMuted := req.Settings.Silent || req.Settings.MuteUntil > now
+				pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
+				pref.IsMuted = isMuted
+				if req.Settings.MuteUntil > now {
+					ts := time.Unix(int64(req.Settings.MuteUntil), 0)
+					pref.MuteUntil = &ts
+				} else {
+					pref.MuteUntil = nil
+				}
+				_ = g.store.UpsertChannelPref(r.ctx, pref)
+			}
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountGetPrivacyRequestTypeID:

@@ -14,12 +14,15 @@ import (
 // Endpoint describes a single edge ingress (Cloudflare Tunnel, EdgeOne,
 // WireGuard edge relay, etc.) reachable by clients.
 type Endpoint struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	APIURL   string `json:"api_url"`
-	WSURL    string `json:"ws_url"`
-	Priority int    `json:"priority"`
-	Region   string `json:"region,omitempty"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	APIURL          string `json:"api_url"`
+	WSURL           string `json:"ws_url"`
+	MTProtoHost     string `json:"mtproto_host,omitempty"`
+	MTProtoPort     int    `json:"mtproto_port,omitempty"`
+	UpdateURLPrefix string `json:"update_url_prefix,omitempty"`
+	Priority        int    `json:"priority"`
+	Region          string `json:"region,omitempty"`
 }
 
 // RoutePayload is the canonical unsigned body signed by the operator's offline

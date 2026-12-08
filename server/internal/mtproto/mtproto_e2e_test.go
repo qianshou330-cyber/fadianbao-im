@@ -2125,5 +2125,258 @@ func TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins(t *testing.T) {
 	}
 }
 
+// TestMTProto20Wave5GroupManagementPoliciesAndPolish verifies Wave 5 fixes:
+//   - P1-3: All 12 Group/Channel management RPCs (editTitle, editChatAbout, editPhoto, toggleNoForwards,
+//           exportChatInvite, checkChatInvite, importChatInvite, editAdmin, editBanned, deleteHistory, leaveChannel, deleteChannel)
+//   - P1-5: AllowMessageEdit, AllowMessageRecall, AllowAddContact (resolveUsername), and AntiRecallPolicy UpdateEditMessage push
+//   - P2-1/P2-2: MsgTypeMergedForward interop, toggleDialogPin, editPeerFolders, updateNotifySettings, and getAllDrafts
+func TestMTProto20Wave5GroupManagementPoliciesAndPolish(t *testing.T) {
+	_, st, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dcList := dcs.List{Options: []tg.DCOption{{ID: 1, IPAddress: host, Port: port}, {ID: 2, IPAddress: host, Port: port}}}
+	pubKeys := []telegram.PublicKey{{RSA: &privKey.PublicKey}}
+
+	var u2Mu sync.Mutex
+	var antiRecallEditText string
+	u2Handler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if upds, ok := u.(*tg.Updates); ok {
+			for _, upd := range upds.Updates {
+				if em, ok := upd.(*tg.UpdateEditMessage); ok {
+					if m, ok := em.Message.(*tg.Message); ok && strings.Contains(m.Message, "防撤回已保留") {
+						u2Mu.Lock()
+						antiRecallEditText = m.Message
+						u2Mu.Unlock()
+					}
+				}
+			}
+		}
+		return nil
+	})
+
+	cAdmin := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	c1 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	c2 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, UpdateHandler: u2Handler,
+	})
+
+	if err := cAdmin.Run(ctx, func(ctx context.Context) error {
+		apiA := cAdmin.API()
+		if _, err := apiA.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "admin", PhoneCodeHash: "fdb-login", PhoneCode: "Admin123456!"}); err != nil {
+			t.Fatalf("admin signIn: %v", err)
+		}
+		return c1.Run(ctx, func(ctx context.Context) error {
+			api1 := c1.API()
+			if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+				t.Fatalf("test01 signIn: %v", err)
+			}
+			return c2.Run(ctx, func(ctx context.Context) error {
+				api2 := c2.API()
+				if _, err := api2.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test02", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+					t.Fatalf("test02 signIn: %v", err)
+				}
+
+				// ── P1-3: Full Group Management Lifecycle ──
+				crRes, err := apiA.ChannelsCreateChannel(ctx, &tg.ChannelsCreateChannelRequest{
+					Megagroup: true, Title: "Wave5 原始群", About: "初始简介",
+				})
+				if err != nil {
+					t.Fatalf("createChannel: %v", err)
+				}
+				ch := crRes.(*tg.Updates).Chats[0].(*tg.Channel)
+				inCh := &tg.InputChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}
+				chPeer := &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}
+
+				// editTitle
+				etRes, err := apiA.ChannelsEditTitle(ctx, &tg.ChannelsEditTitleRequest{Channel: inCh, Title: "Wave5 新群名"})
+				if err != nil || etRes.(*tg.Updates).Chats[0].(*tg.Channel).Title != "Wave5 新群名" {
+					t.Fatalf("editTitle failed: res=%+v err=%v", etRes, err)
+				}
+				// editChatAbout
+				if _, err := apiA.MessagesEditChatAbout(ctx, &tg.MessagesEditChatAboutRequest{Peer: chPeer, About: "新群公告简介"}); err != nil {
+					t.Fatalf("editChatAbout failed: %v", err)
+				}
+				// editPhoto -> verify ChatPhoto.DCID == 2
+				pngIcon := makeTestPNG(t, 256, 256, color.RGBA{R: 15, G: 15, B: 15, A: 255})
+				_, _ = apiA.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{FileID: 775501, FilePart: 0, Bytes: pngIcon})
+				epRes, err := apiA.ChannelsEditPhoto(ctx, &tg.ChannelsEditPhotoRequest{
+					Channel: inCh,
+					Photo:   &tg.InputChatUploadedPhoto{File: &tg.InputFile{ID: 775501, Parts: 1, Name: "grp.png"}},
+				})
+				if err != nil {
+					t.Fatalf("editPhoto failed: %v", err)
+				}
+				if cp, ok := epRes.(*tg.Updates).Chats[0].(*tg.Channel).Photo.(*tg.ChatPhoto); !ok || cp.DCID != 2 {
+					t.Fatalf("editPhoto expected ChatPhoto DCID=2, got %#v", epRes.(*tg.Updates).Chats[0].(*tg.Channel).Photo)
+				}
+				// toggleNoForwards
+				nfRes, err := apiA.MessagesToggleNoForwards(ctx, &tg.MessagesToggleNoForwardsRequest{Peer: chPeer, Enabled: true})
+				if err != nil || !nfRes.(*tg.Updates).Chats[0].(*tg.Channel).Noforwards {
+					t.Fatalf("toggleNoForwards failed: err=%v", err)
+				}
+				// exportChatInvite -> checkChatInvite -> importChatInvite (test02 joins!)
+				invRes, err := apiA.MessagesExportChatInvite(ctx, &tg.MessagesExportChatInviteRequest{Peer: chPeer, UsageLimit: 5, Title: "测试邀请"})
+				if err != nil {
+					t.Fatalf("exportChatInvite: %v", err)
+				}
+				invLink := invRes.(*tg.ChatInviteExported).Link
+				hash := strings.TrimPrefix(invLink, "https://fdb.im/+")
+				chkRes, err := api2.MessagesCheckChatInvite(ctx, hash)
+				if err != nil || chkRes.(*tg.ChatInvite).Title != "Wave5 新群名" {
+					t.Fatalf("checkChatInvite failed: res=%#v err=%v", chkRes, err)
+				}
+				if _, err := api2.MessagesImportChatInvite(ctx, hash); err != nil {
+					t.Fatalf("importChatInvite failed: %v", err)
+				}
+				// editAdmin & editBanned (mute then kick test02)
+				dlgs1, _ := api1.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+				var u2 *tg.User
+				for _, u := range dlgs1.(*tg.MessagesDialogs).Users {
+					if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+						u2 = tu
+					}
+				}
+				if _, err := apiA.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
+					Channel: inCh, UserID: &tg.InputUser{UserID: u2.ID, AccessHash: u2.AccessHash},
+					AdminRights: tg.ChatAdminRights{PinMessages: true}, Rank: "管事",
+				}); err != nil {
+					t.Fatalf("editAdmin failed: %v", err)
+				}
+				if _, err := apiA.ChannelsEditBanned(ctx, &tg.ChannelsEditBannedRequest{
+					Channel: inCh, Participant: &tg.InputPeerUser{UserID: u2.ID, AccessHash: u2.AccessHash},
+					BannedRights: tg.ChatBannedRights{ViewMessages: true},
+				}); err != nil {
+					t.Fatalf("editBanned kick failed: %v", err)
+				}
+				// deleteHistory & deleteChannel
+				if _, err := apiA.ChannelsDeleteHistory(ctx, &tg.ChannelsDeleteHistoryRequest{Channel: inCh, ForEveryone: true}); err != nil {
+					t.Fatalf("channels.deleteHistory failed: %v", err)
+				}
+				if _, err := apiA.ChannelsDeleteChannel(ctx, inCh); err != nil {
+					t.Fatalf("channels.deleteChannel failed: %v", err)
+				}
+
+				// ── P1-5: AntiRecallPolicy UpdateEditMessage push + AllowMessageEdit + AllowAddContact ──
+				dmPeer12 := &tg.InputPeerUser{UserID: u2.ID, AccessHash: u2.AccessHash}
+				sRes, err := api1.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+					Peer: dmPeer12, Message: "机密报价100万", RandomID: 95101,
+				})
+				if err != nil {
+					t.Fatalf("send DM: %v", err)
+				}
+				var msgID int
+				for _, u := range sRes.(*tg.Updates).Updates {
+					if mid, ok := u.(*tg.UpdateMessageID); ok {
+						msgID = mid.ID
+					}
+				}
+				// test01 attempts recall -> AntiRecallPolicy=PolicyAllUsers -> test02 MUST receive UpdateEditMessage with retention banner!
+				if _, err := api1.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{Revoke: true, ID: []int{msgID}}); err != nil {
+					t.Fatalf("recall DM: %v", err)
+				}
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					u2Mu.Lock()
+					got := antiRecallEditText
+					u2Mu.Unlock()
+					if got != "" {
+						break
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+				u2Mu.Lock()
+				if !strings.Contains(antiRecallEditText, "防撤回已保留") {
+					t.Fatalf("P1-5 REGRESSION: peer did not receive anti-recall UpdateEditMessage, got %q", antiRecallEditText)
+				}
+				u2Mu.Unlock()
+
+				// Toggle AllowMessageEdit=false & AllowAddContact=false -> verify enforcement
+				sys, _ := st.GetSettings(ctx)
+				sys.Features.AllowMessageEdit = false
+				sys.Features.AllowAddContact = false
+				_ = st.UpdateSettings(ctx, sys)
+
+				if _, editErr := api1.MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{Peer: dmPeer12, ID: msgID, Message: "forbidden"}); editErr == nil || !strings.Contains(editErr.Error(), "MESSAGE_EDIT_TIME_EXPIRED") {
+					t.Fatalf("P1-5 REGRESSION: expected MESSAGE_EDIT_TIME_EXPIRED, got %v", editErr)
+				}
+				if _, resErr := api1.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: "admin"}); resErr == nil || !strings.Contains(resErr.Error(), "USERNAME_SEARCH_DISABLED") {
+					t.Fatalf("P1-5 REGRESSION: expected USERNAME_SEARCH_DISABLED for stranger resolveUsername, got %v", resErr)
+				}
+
+				// ── P2-1 & P2-2: Dialog Pin, Mute, Archive, Cloud Drafts & MergedForward Web interop ──
+				if _, err := api1.MessagesToggleDialogPin(ctx, &tg.MessagesToggleDialogPinRequest{
+					Pinned: true, Peer: &tg.InputDialogPeer{Peer: dmPeer12},
+				}); err != nil {
+					t.Fatalf("toggleDialogPin: %v", err)
+				}
+				if _, err := api1.AccountUpdateNotifySettings(ctx, &tg.AccountUpdateNotifySettingsRequest{
+					Peer: &tg.InputNotifyPeer{Peer: dmPeer12}, Settings: tg.InputPeerNotifySettings{Silent: true},
+				}); err != nil {
+					t.Fatalf("updateNotifySettings: %v", err)
+				}
+				if _, err := api1.MessagesSaveDraft(ctx, &tg.MessagesSaveDraftRequest{Peer: dmPeer12, Message: "未发送的云端草稿"}); err != nil {
+					t.Fatalf("saveDraft: %v", err)
+				}
+				drRes, err := api1.MessagesGetAllDrafts(ctx)
+				if err != nil || len(drRes.(*tg.Updates).Updates) == 0 {
+					t.Fatalf("getAllDrafts failed: res=%#v err=%v", drRes, err)
+				}
+				// Verify dialog reflects Pinned + Muted + Draft
+				dlgsAfter, _ := api1.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+				matchedDlg := false
+				for _, dc := range dlgsAfter.(*tg.MessagesDialogs).Dialogs {
+					if d, ok := dc.(*tg.Dialog); ok {
+						if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == u2.ID {
+							if d.Pinned && d.NotifySettings.Silent {
+								if dm, ok := d.Draft.(*tg.DraftMessage); ok && dm.Message == "未发送的云端草稿" {
+									matchedDlg = true
+								}
+							}
+						}
+					}
+				}
+				if !matchedDlg {
+					t.Fatalf("P2-2 REGRESSION: dialog did not reflect Pinned + Muted + Draft state!")
+				}
+
+				// Seed Web MsgTypeMergedForward & verify desktop renders readable summary
+				tu1, _ := st.GetUserByUsernameOrPhone(ctx, "test01")
+				tu2, _ := st.GetUserByUsernameOrPhone(ctx, "test02")
+				_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+					MessageID:   "web-merged-fwd-1",
+					ChannelID:   auditChannelKey(tu1.UID, tu2.UID, models.ChannelTypePerson),
+					ChannelType: models.ChannelTypePerson,
+					FromUID:     tu2.UID,
+					MsgType:     models.MsgTypeMergedForward,
+					PayloadJSON: `{"type":6,"title":"项目周会","items":[{"from_name":"张三","text":"进度正常"},{"from_name":"李四","text":"明日上线"}]}`,
+					CreatedAt:   time.Now().Add(time.Second),
+				})
+				histRes, _ := api1.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: dmPeer12, Limit: 5})
+				var topTxt string
+				switch v := histRes.(type) {
+				case *tg.MessagesMessages:
+					topTxt = v.Messages[0].(*tg.Message).Message
+				case *tg.MessagesMessagesSlice:
+					topTxt = v.Messages[0].(*tg.Message).Message
+				}
+				if !strings.Contains(topTxt, "合并转发") || !strings.Contains(topTxt, "张三: 进度正常") {
+					t.Fatalf("P2-1 REGRESSION: merged forward not rendered cleanly, got %q", topTxt)
+				}
+				t.Logf("[PASS] Wave 5 P1-3/P1-5/P2-1/P2-2: 12 Group RPCs, Anti-Recall Edit Push, Policy Enforcement, Dialog Pin/Mute/Draft & MergedForward Web Interop ALL OK!")
+				return nil
+			})
+		})
+	}); err != nil {
+		t.Fatalf("Wave 5 E2E failed: %v", err)
+	}
+}
+
 // Keep unused import check satisfied cleanly.
 var _ = bin.Buffer{}

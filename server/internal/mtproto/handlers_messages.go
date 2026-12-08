@@ -369,6 +369,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if sys, err := g.store.GetSettings(r.ctx); err == nil {
+			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
+			if !bypass && !sys.Features.AllowMessageEdit {
+				return nil, true, tgerr.New(403, "MESSAGE_EDIT_TIME_EXPIRED")
+			}
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -687,12 +693,56 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetAllDraftsRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetAllDraftsRequest
 		_ = req.Decode(r.buf)
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
+		drafts, _ := g.store.ListDrafts(r.ctx, me.UID)
+		var upds []tg.UpdateClass
+		userMap := map[int64]*tg.User{}
+		chatMap := map[int64]*tg.Channel{}
+		for _, dr := range drafts {
+			if strings.TrimSpace(dr.Text) == "" {
+				continue
+			}
+			var peer tg.PeerClass
+			if dr.ChannelType == models.ChannelTypeGroup {
+				if grp, err := g.store.GetGroup(r.ctx, dr.ChannelID); err == nil && grp != nil {
+					ch := g.mapChannel(r.ctx, grp, me.UID)
+					chatMap[ch.ID] = ch
+					peer = &tg.PeerChannel{ChannelID: ch.ID}
+				}
+			} else {
+				if u, err := g.store.GetUserByUID(r.ctx, dr.ChannelID); err == nil && u != nil {
+					tu := g.mapUser(r.ctx, u, me.UID, false)
+					userMap[tu.ID] = tu
+					peer = &tg.PeerUser{UserID: tu.ID}
+				}
+			}
+			if peer == nil {
+				continue
+			}
+			dm := &tg.DraftMessage{
+				Message: dr.Text,
+				Date:    int(dr.UpdatedAt.Unix()),
+			}
+			if dm.Date <= 0 {
+				dm.Date = int(time.Now().Unix())
+			}
+			upds = append(upds, &tg.UpdateDraftMessage{
+				Peer:  peer,
+				Draft: dm,
+			})
+		}
+		return &tg.Updates{
+			Updates: upds,
+			Users:   mapValuesUsers(userMap),
+			Chats:   mapValuesChats(chatMap),
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
 
 	// Groups & Channels
 	case tg.MessagesGetChatsRequestTypeID:
@@ -758,6 +808,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if len(grp.MemberUIDs) > memberCnt {
 			memberCnt = len(grp.MemberUIDs)
 		}
+		var chatPhoto tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
+		if fid := extractMediaFileIDFromURL(grp.AvatarURL); fid != "" {
+			w, h := g.getMediaDims(fid)
+			chatPhoto = g.buildPhotoForDC(g.idMap.FileID(fid), grp.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+		}
 		fullChat := &tg.ChannelFull{
 			ID:                  ch.ID,
 			About:               grp.Description,
@@ -765,7 +820,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			CanViewParticipants: !grp.ParticipantsHidden || models.IsAdminRole(me.Role) || grp.OwnerUID == me.UID,
 			CanSetUsername:      grp.OwnerUID == me.UID || models.IsAdminRole(me.Role),
 			NotifySettings:      tg.PeerNotifySettings{ShowPreviews: true},
-			ChatPhoto:           &tg.PhotoEmpty{ID: 0},
+			ChatPhoto:           chatPhoto,
 			Pts:                 g.currentChannelPts(gid),
 		}
 		if pins, err := g.store.ListChannelPins(r.ctx, gid, models.ChannelTypeGroup); err == nil && len(pins) > 0 {
@@ -1789,6 +1844,13 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionID int
 }
 
 func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupID string, channelType uint8, tgIDs []int) (*tg.MessagesAffectedMessages, bool, error) {
+	settings, _ := g.store.GetSettings(ctx)
+	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+	if !settings.Features.AllowMessageRecall && !adminBypass {
+		return nil, true, tgerr.New(403, "MESSAGE_DELETE_FORBIDDEN")
+	}
+	antiRecallActive := settings.AntiRecallPolicy == models.PolicyAllUsers || settings.AntiRecallPolicy == models.PolicyAdminsOnly
+
 	var deletedGoIDs []string
 	var lastTarget string
 	for _, mid := range tgIDs {
@@ -1810,31 +1872,48 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 		}
 	}
 	if len(deletedGoIDs) > 0 && g.hub != nil {
-		payload, _ := json.Marshal(map[string]any{"message_ids": deletedGoIDs})
-		if channelType == models.ChannelTypeGroup && groupID != "" {
-			if grp, err := g.store.GetGroup(ctx, groupID); err == nil && grp != nil {
-				g.hub.PushToUIDs(grp.MemberUIDs, wshub.Event{
+		if antiRecallActive {
+			// Anti-recall retention: push MsgTypeEdit so receivers' clients keep the original message
+			// with the "🛡️ [对方已尝试撤回 · 发电报防撤回已保留]" banner instead of wiping the bubble!
+			for _, goID := range deletedGoIDs {
+				cmd, _ := json.Marshal(map[string]any{
+					"type":              models.MsgTypeEdit,
+					"target_message_id": goID,
+					"recalled_by":       me.UID,
+				})
+				if channelType == models.ChannelTypeGroup && groupID != "" {
+					_ = g.hub.SendMessage(ctx, me.UID, groupID, models.ChannelTypeGroup, cmd)
+				} else if lastTarget != "" {
+					_ = g.hub.SendMessage(ctx, me.UID, lastTarget, models.ChannelTypePerson, cmd)
+				}
+			}
+		} else {
+			payload, _ := json.Marshal(map[string]any{"message_ids": deletedGoIDs})
+			if channelType == models.ChannelTypeGroup && groupID != "" {
+				if grp, err := g.store.GetGroup(ctx, groupID); err == nil && grp != nil {
+					g.hub.PushToUIDs(grp.MemberUIDs, wshub.Event{
+						Type:        "message.deleted",
+						ChannelID:   groupID,
+						ChannelType: models.ChannelTypeGroup,
+						FromUID:     me.UID,
+						Payload:     payload,
+						Timestamp:   time.Now().UnixMilli(),
+					})
+				}
+			} else {
+				targets := []string{me.UID}
+				if lastTarget != "" && lastTarget != me.UID {
+					targets = append(targets, lastTarget)
+				}
+				g.hub.PushToUIDs(targets, wshub.Event{
 					Type:        "message.deleted",
-					ChannelID:   groupID,
-					ChannelType: models.ChannelTypeGroup,
+					ChannelID:   lastTarget,
+					ChannelType: models.ChannelTypePerson,
 					FromUID:     me.UID,
 					Payload:     payload,
 					Timestamp:   time.Now().UnixMilli(),
 				})
 			}
-		} else {
-			targets := []string{me.UID}
-			if lastTarget != "" && lastTarget != me.UID {
-				targets = append(targets, lastTarget)
-			}
-			g.hub.PushToUIDs(targets, wshub.Event{
-				Type:        "message.deleted",
-				ChannelID:   lastTarget,
-				ChannelType: models.ChannelTypePerson,
-				FromUID:     me.UID,
-				Payload:     payload,
-				Timestamp:   time.Now().UnixMilli(),
-			})
 		}
 	}
 	ptsCount := maxInt(len(deletedGoIDs), 1)
@@ -2064,6 +2143,13 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 	if len(grp.MemberUIDs) > memberCnt {
 		memberCnt = len(grp.MemberUIDs)
 	}
+	var photo tg.ChatPhotoClass = &tg.ChatPhotoEmpty{}
+	if fid := extractMediaFileIDFromURL(grp.AvatarURL); fid != "" {
+		photo = &tg.ChatPhoto{
+			PhotoID: g.idMap.FileID(fid),
+			DCID:    g.dcFromCtx(ctx),
+		}
+	}
 	return &tg.Channel{
 		ID:                chID,
 		AccessHash:        g.idMap.AccessHash("channel", chID),
@@ -2075,7 +2161,7 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 		Noforwards:        grp.ProtectContent,
 		Date:              int(grp.CreatedAt.Unix()),
 		ParticipantsCount: memberCnt,
-		Photo:             &tg.ChatPhotoEmpty{},
+		Photo:             photo,
 	}
 }
 
@@ -2245,6 +2331,76 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 					Attributes:    attrs,
 				},
 			}
+		}
+	case models.MsgTypeAlbum:
+		if items, ok := payload["items"].([]any); ok && len(items) > 0 {
+			for _, raw := range items {
+				if it, ok := raw.(map[string]any); ok {
+					fid, _ := it["file_id"].(string)
+					if fid == "" {
+						if uStr, _ := it["url"].(string); uStr != "" {
+							fid = extractMediaFileIDFromURL(uStr)
+						}
+					}
+					if fid != "" {
+						pid := g.idMap.FileID(fid)
+						w := int(asFloat(it["width"]))
+						h := int(asFloat(it["height"]))
+						if w <= 0 || h <= 0 {
+							w, h = g.getMediaDims(fid)
+						}
+						sz := int(asFloat(it["size_bytes"]))
+						msg.Media = &tg.MessageMediaPhoto{
+							Photo: g.buildPhotoForDC(pid, audit.CreatedAt, w, h, sz, dcID),
+						}
+						break
+					}
+				}
+			}
+			if len(items) > 1 {
+				suffix := "[相册 · 共 " + strconv.Itoa(len(items)) + " 项]"
+				if msg.Message == "" {
+					msg.Message = suffix
+				} else if !strings.Contains(msg.Message, "[相册") {
+					msg.Message = msg.Message + "\n" + suffix
+				}
+			}
+		}
+	case models.MsgTypeMergedForward:
+		if items, ok := payload["items"].([]any); ok && len(items) > 0 {
+			title, _ := payload["title"].(string)
+			if title == "" {
+				title = "聊天记录"
+			}
+			var sb strings.Builder
+			sb.WriteString("📨 [合并转发 · ")
+			sb.WriteString(title)
+			sb.WriteString("]\n")
+			for i, raw := range items {
+				if i >= 12 {
+					sb.WriteString("... 共 ")
+					sb.WriteString(strconv.Itoa(len(items)))
+					sb.WriteString(" 条消息")
+					break
+				}
+				if it, ok := raw.(map[string]any); ok {
+					who, _ := it["from_name"].(string)
+					if who == "" {
+						who, _ = it["sender"].(string)
+					}
+					body, _ := it["text"].(string)
+					if body == "" {
+						body, _ = it["content"].(string)
+					}
+					if who != "" {
+						sb.WriteString(who)
+						sb.WriteString(": ")
+					}
+					sb.WriteString(body)
+					sb.WriteString("\n")
+				}
+			}
+			msg.Message = strings.TrimSpace(sb.String())
 		}
 	case models.MsgTypePoll:
 		if pollMap, ok := payload["poll"].(map[string]any); ok {

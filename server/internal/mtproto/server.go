@@ -1236,6 +1236,10 @@ func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
 	if res, handled, err := g.handleMessagesRPC(r, id); handled {
 		return res, err
 	}
+	// 4b. Group/Channel Management, Invites, History Clear & Dialog Pin/Archive RPCs
+	if res, handled, err := g.handleGroupsRPC(r, id); handled {
+		return res, err
+	}
 	// 5. Media Upload & Download RPCs
 	if res, handled, err := g.handleMediaRPC(r, id); handled {
 		return res, err
