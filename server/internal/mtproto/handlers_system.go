@@ -8,6 +8,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
@@ -297,6 +298,55 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.MessagesGetAvailableEffectsRequest
 		_ = req.Decode(r.buf)
 		return &tg.MessagesAvailableEffects{Hash: 1}, true, nil
+
+	// Voice / Video Call RPCs: respect Admin feature flags and return clean MTProto errors instead of METHOD_NOT_IMPLEMENTED
+	case tg.PhoneGetCallConfigRequestTypeID:
+		var req tg.PhoneGetCallConfigRequest
+		_ = req.Decode(r.buf)
+		return &tg.DataJSON{Data: "{}"}, true, nil
+
+	case tg.PhoneRequestCallRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.PhoneRequestCallRequest
+		_ = req.Decode(r.buf)
+		if sys, err := g.store.GetSettings(r.ctx); err == nil {
+			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
+			if !bypass {
+				if req.Video && !sys.Features.AllowVideoCall {
+					return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+				}
+				if !req.Video && !sys.Features.AllowVoiceCall {
+					return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+				}
+			}
+		}
+		return nil, true, tgerr.New(400, "CALL_PROTOCOL_UNSUPPORTED")
+
+	case tg.PhoneCreateGroupCallRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.PhoneCreateGroupCallRequest
+		_ = req.Decode(r.buf)
+		if sys, err := g.store.GetSettings(r.ctx); err == nil {
+			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
+			if !bypass && !sys.Features.AllowGroupCall {
+				return nil, true, tgerr.New(403, "GROUPCALL_FORBIDDEN")
+			}
+		}
+		return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
+
+	case tg.PhoneGetGroupCallRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.PhoneGetGroupCallRequest
+		_ = req.Decode(r.buf)
+		return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
 
 	case tg.MessagesGetDialogFiltersRequestTypeID:
 		var req tg.MessagesGetDialogFiltersRequest

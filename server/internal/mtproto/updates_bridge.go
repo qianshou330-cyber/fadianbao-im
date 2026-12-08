@@ -121,6 +121,36 @@ func (g *Gateway) resolveEventTargets(ctx context.Context, evt wshub.Event, uids
 // onHubEvent bridges real-time events from wshub.Hub (Web Client / REST / Admin / Invite Auto-Greeting)
 // straight into live MTProto 2.0 sessions so FaDianBao.exe receives messages & updates with <10ms latency!
 func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
+	// Always handle full-user session revocations (Admin Ban / Force Kick) even if the user has no live MTProto TCP socket
+	// right now, so persisted DB auth keys are immediately unbound!
+	if evt.Type == "session.revoked" {
+		var p struct {
+			SessionID string `json:"session_id"`
+			Reason    string `json:"reason"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.SessionID == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			targets := append([]string(nil), uids...)
+			if evt.TargetUID != "" {
+				targets = append(targets, evt.TargetUID)
+			}
+			seen := make(map[string]struct{}, len(targets))
+			for _, uid := range targets {
+				if uid == "" {
+					continue
+				}
+				if _, ok := seen[uid]; ok {
+					continue
+				}
+				seen[uid] = struct{}{}
+				g.kickUserSessions(ctx, uid)
+			}
+		}
+		return
+	}
+
 	// Skip fast if no live MTProto sessions exist
 	g.mu.RLock()
 	hasLive := len(g.liveSessions) > 0

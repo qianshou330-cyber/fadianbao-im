@@ -138,6 +138,7 @@ type uploadKey struct {
 type uploadBuffer struct {
 	parts      map[int][]byte
 	totalParts int
+	totalBytes int64
 	createdAt  time.Time
 }
 
@@ -323,8 +324,20 @@ func (g *Gateway) getMediaDims(goFileID string) (int, int) {
 		return 0, 0
 	}
 	g.uploadsMu.Lock()
-	d := g.mediaDims[goFileID]
+	d, ok := g.mediaDims[goFileID]
 	g.uploadsMu.Unlock()
+	if ok && d[0] > 0 && d[1] > 0 {
+		return d[0], d[1]
+	}
+	if g.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		mf, err := g.store.GetMediaFile(ctx, goFileID)
+		cancel()
+		if err == nil && mf != nil && mf.Width > 0 && mf.Height > 0 {
+			g.setMediaDims(goFileID, mf.Width, mf.Height)
+			return mf.Width, mf.Height
+		}
+	}
 	return d[0], d[1]
 }
 
@@ -686,7 +699,29 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 			}
 		}
 	}
-	if uid != "" {
+	// On logout (uid == ""), also detach sibling live sessions sharing the same permanent/auth key!
+	if uid == "" {
+		effectivePerm := permKeyID
+		if effectivePerm == 0 {
+			effectivePerm = sess.AuthKeyID64
+		}
+		for _, ls := range g.liveSessions {
+			if ls == sess || ls.UserUID == "" {
+				continue
+			}
+			ke := g.authKeys[ls.AuthKeyID64]
+			if ls.AuthKeyID64 == effectivePerm || (ke != nil && ke.PermAuthKeyID == effectivePerm) {
+				prev := ls.UserUID
+				ls.UserUID = ""
+				if m := g.sessionsByUser[prev]; m != nil {
+					delete(m, ls.SessionID)
+					if len(m) == 0 {
+						delete(g.sessionsByUser, prev)
+					}
+				}
+			}
+		}
+	} else {
 		if g.sessionsByUser[uid] == nil {
 			g.sessionsByUser[uid] = make(map[int64]*liveSession)
 		}
@@ -695,14 +730,61 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 	g.mu.Unlock()
 
 	if g.store != nil {
-		_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, sess.Layer)
-		if permKeyID != 0 {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, sess.Layer)
-		}
-		for _, kid := range siblingTempIDs {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, uid, sess.Layer)
+		if uid == "" {
+			effectivePerm := permKeyID
+			if effectivePerm == 0 {
+				effectivePerm = sess.AuthKeyID64
+			}
+			_ = g.store.UnbindMTProtoKeysByPermID(ctx, effectivePerm)
+			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, "", sess.Layer)
+		} else {
+			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, sess.Layer)
+			if permKeyID != 0 {
+				_ = g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, sess.Layer)
+			}
+			for _, kid := range siblingTempIDs {
+				_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, uid, sess.Layer)
+			}
 		}
 	}
+}
+
+// kickUserSessions immediately revokes all MTProto auth keys (RAM + DB) and closes all active TCP connections for uid.
+func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
+	if uid == "" {
+		return 0
+	}
+	var toClose []*liveSession
+	g.mu.Lock()
+	for _, ke := range g.authKeys {
+		if ke.UserUID == uid {
+			ke.UserUID = ""
+		}
+	}
+	if m := g.sessionsByUser[uid]; m != nil {
+		for _, sess := range m {
+			sess.UserUID = ""
+			toClose = append(toClose, sess)
+		}
+		delete(g.sessionsByUser, uid)
+	}
+	for _, ls := range g.liveSessions {
+		if ls.UserUID == uid {
+			ls.UserUID = ""
+			toClose = append(toClose, ls)
+		}
+	}
+	g.mu.Unlock()
+
+	if g.store != nil {
+		_ = g.store.UnbindMTProtoKeysByUser(ctx, uid)
+	}
+	for _, sess := range toClose {
+		if sess.Conn != nil {
+			_ = sess.Conn.Close()
+		}
+	}
+	return len(toClose)
 }
 
 func (g *Gateway) dropTempAuthKeys(ctx context.Context, sess *liveSession, except []int64) {

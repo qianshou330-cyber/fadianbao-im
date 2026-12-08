@@ -312,6 +312,8 @@ type Store interface {
 	BindMTProtoAuthKeyUser(ctx context.Context, authKeyID int64, userUID string, layer int) error
 	BindMTProtoTempKey(ctx context.Context, tempAuthKeyID, permAuthKeyID int64) error
 	DeleteMTProtoAuthKey(ctx context.Context, authKeyID int64) error
+	UnbindMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64) error
+	UnbindMTProtoKeysByUser(ctx context.Context, userUID string) error
 
 	// v4.0.1: Persistent MTProto Message & File ID Mappings (restart-proof)
 	GetOrCreateMTProtoMsgID(ctx context.Context, goMsgID string) (int, error)

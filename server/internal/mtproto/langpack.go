@@ -13,7 +13,7 @@ import (
 //go:embed langpack_zh_hans.json
 var embeddedZhHansLangJSON []byte
 
-const fdbLangPackVersion = 2
+const fdbLangPackVersion = 3
 
 type langEntryJSON struct {
 	ZH     string `json:"zh"`

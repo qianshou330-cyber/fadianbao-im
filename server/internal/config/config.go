@@ -66,6 +66,11 @@ func Load() Config {
 		mtPort = 18802
 	}
 
+	pubAPI := strings.TrimSpace(os.Getenv("PUBLIC_API_URL"))
+	if pubAPI == "" {
+		pubAPI = strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
+	}
+
 	return Config{
 		Port:                     getEnv("PORT", "8080"),
 		ClusterID:                getEnv("CLUSTER_ID", "fdb-cluster-main"),
@@ -73,7 +78,7 @@ func Load() Config {
 		DataFile:                 strings.TrimSpace(os.Getenv("DATA_FILE")),
 		WuKongAPIURL:             wkURL,
 		PublicWSURL:              strings.TrimSpace(os.Getenv("PUBLIC_WS_URL")),
-		PublicAPIURL:             strings.TrimSpace(os.Getenv("PUBLIC_API_URL")),
+		PublicAPIURL:             pubAPI,
 		SignedRoutesFile:         strings.TrimSpace(os.Getenv("SIGNED_ROUTES_FILE")),
 		TrustedProxyCIDRs:        strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS")),
 		RateLimitEnabled:         rlEnabled,

@@ -37,7 +37,9 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		g.storeUploadPart(me.UID, req.FileID, req.FilePart, 0, req.Bytes)
+		if err := g.storeUploadPart(r.ctx, me.UID, req.FileID, req.FilePart, 0, req.Bytes); err != nil {
+			return nil, true, err
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.UploadSaveBigFilePartRequestTypeID:
@@ -49,7 +51,9 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		g.storeUploadPart(me.UID, req.FileID, req.FilePart, req.FileTotalParts, req.Bytes)
+		if err := g.storeUploadPart(r.ctx, me.UID, req.FileID, req.FilePart, req.FileTotalParts, req.Bytes); err != nil {
+			return nil, true, err
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.UploadGetFileRequestTypeID:
@@ -65,7 +69,19 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 	return nil, false, nil
 }
 
-func (g *Gateway) storeUploadPart(uploaderUID string, fileID int64, partIdx, totalParts int, data []byte) {
+func (g *Gateway) maxUploadBytes(_ context.Context) int64 {
+	mb := g.cfg.MaxUploadMB
+	if mb <= 0 {
+		mb = 50
+	}
+	return int64(mb) * 1024 * 1024
+}
+
+func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileID int64, partIdx, totalParts int, data []byte) error {
+	if partIdx < 0 || partIdx > 8192 || totalParts < 0 || totalParts > 8192 {
+		return tgerr.New(400, "FILE_PART_INVALID")
+	}
+	maxBytes := g.maxUploadBytes(ctx)
 	now := time.Now()
 	g.uploadsMu.Lock()
 	defer g.uploadsMu.Unlock()
@@ -84,10 +100,18 @@ func (g *Gateway) storeUploadPart(uploaderUID string, fileID int64, partIdx, tot
 		}
 		g.uploads[key] = buf
 	}
+	prevLen := int64(len(buf.parts[partIdx]))
+	newTotal := buf.totalBytes - prevLen + int64(len(data))
+	if newTotal > maxBytes {
+		delete(g.uploads, key)
+		return tgerr.New(400, "FILE_TOO_BIG")
+	}
 	if totalParts > 0 {
 		buf.totalParts = totalParts
 	}
 	buf.parts[partIdx] = append([]byte(nil), data...)
+	buf.totalBytes = newTotal
+	return nil
 }
 
 func detectImageDims(data []byte) (int, int) {
@@ -131,13 +155,20 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 	if partsCount <= 0 {
 		partsCount = len(buf.parts)
 	}
-	var assembled []byte
+	var totalLen int64
 	for i := 0; i < partsCount; i++ {
 		chunk, exists := buf.parts[i]
 		if !exists {
 			return nil, 0, 0, errors.New("missing upload part")
 		}
-		assembled = append(assembled, chunk...)
+		totalLen += int64(len(chunk))
+	}
+	if totalLen > g.maxUploadBytes(ctx) {
+		return nil, 0, 0, tgerr.New(400, "FILE_TOO_BIG")
+	}
+	assembled := make([]byte, 0, totalLen)
+	for i := 0; i < partsCount; i++ {
+		assembled = append(assembled, buf.parts[i]...)
 	}
 
 	w, h := detectImageDims(assembled)
@@ -146,6 +177,9 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 
 	// Reuse existing file on SHA-256 deduplication hit!
 	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
+		if w <= 0 || h <= 0 {
+			w, h = existing.Width, existing.Height
+		}
 		g.setMediaDims(existing.FileID, w, h)
 		return existing, w, h, nil
 	}
@@ -210,6 +244,8 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		SizeBytes:   int64(len(assembled)),
 		SHA256:      shaHex,
 		StorageKey:  relKey,
+		Width:       w,
+		Height:      h,
 		CreatedAt:   time.Now(),
 	}
 	if err := g.store.SaveMediaFile(ctx, mf); err != nil {

@@ -679,13 +679,15 @@ func (h *Hub) PushToGroupOnline(groupID, excludeUID string, evt Event) {
 
 // KickUser disconnects all live sessions for a user (used on ban or admin force-kick).
 func (h *Hub) KickUser(uid, reason string) int {
-	evtRaw, _ := json.Marshal(Event{
+	evt := Event{
 		Type:      "session.revoked",
 		TargetUID: uid,
 		Payload:   mustJSON(map[string]any{"reason": reason}),
 		Timestamp: time.Now().UnixMilli(),
-	})
+	}
+	evtRaw, _ := json.Marshal(evt)
 	h.mu.Lock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	sessions := h.byUID[uid]
 	delete(h.byUID, uid)
 	h.detachOnlineIndexesLocked(uid)
@@ -694,18 +696,23 @@ func (h *Hub) KickUser(uid, reason string) int {
 		cc.trySend(evtRaw)
 		cc.Close(reason)
 	}
+	for _, fn := range listeners {
+		fn([]string{uid}, evt)
+	}
 	return len(sessions)
 }
 
 // KickSession disconnects one specific device session.
 func (h *Hub) KickSession(uid, sessionID, reason string) bool {
-	evtRaw, _ := json.Marshal(Event{
+	evt := Event{
 		Type:      "session.revoked",
 		TargetUID: uid,
 		Payload:   mustJSON(map[string]any{"session_id": sessionID, "reason": reason}),
 		Timestamp: time.Now().UnixMilli(),
-	})
+	}
+	evtRaw, _ := json.Marshal(evt)
 	h.mu.Lock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	m := h.byUID[uid]
 	var target *ClientConn
 	if m != nil {
@@ -717,6 +724,9 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 		}
 	}
 	h.mu.Unlock()
+	for _, fn := range listeners {
+		fn([]string{uid}, evt)
+	}
 	if target != nil {
 		target.trySend(evtRaw)
 		target.Close(reason)

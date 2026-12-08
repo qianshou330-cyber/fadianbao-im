@@ -224,11 +224,28 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}, true, nil
 
 	case tg.AccountResetAuthorizationRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		u, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.AccountResetAuthorizationRequest
-		_ = req.Decode(r.buf)
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
+		for _, s := range sessions {
+			if s.RevokedAt != nil {
+				continue
+			}
+			h := g.idMap.AccessHash("sess", g.idMap.FileID(s.SessionID))
+			if h == req.Hash {
+				_ = g.store.RevokeSession(r.ctx, u.UID, s.SessionID)
+				if g.hub != nil {
+					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
+				}
+				break
+			}
+		}
 		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil

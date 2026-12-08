@@ -960,6 +960,36 @@ func (m *MemoryStore) DeleteMTProtoAuthKey(_ context.Context, authKeyID int64) e
 	return nil
 }
 
+func (m *MemoryStore) UnbindMTProtoKeysByPermID(_ context.Context, permAuthKeyID int64) error {
+	if permAuthKeyID == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for kid, k := range m.mtprotoAuthKeys {
+		if kid == permAuthKeyID || k.PermAuthKeyID == permAuthKeyID {
+			k.UserUID = ""
+			k.UpdatedAt = time.Now()
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) UnbindMTProtoKeysByUser(_ context.Context, userUID string) error {
+	if userUID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.mtprotoAuthKeys {
+		if k.UserUID == userUID {
+			k.UserUID = ""
+			k.UpdatedAt = time.Now()
+		}
+	}
+	return nil
+}
+
 func (m *MemoryStore) allocMTProtoMsgIDLocked(goMsgID string) int {
 	if goMsgID == "" {
 		return 0

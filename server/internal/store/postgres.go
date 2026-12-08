@@ -1072,6 +1072,28 @@ func (s *PostgresStore) DeleteMTProtoAuthKey(ctx context.Context, authKeyID int6
 	return err
 }
 
+func (s *PostgresStore) UnbindMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64) error {
+	if permAuthKeyID == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE mtproto_auth_keys SET user_uid = '', updated_at = NOW()
+		WHERE auth_key_id = $1 OR perm_auth_key_id = $1
+	`, permAuthKeyID)
+	return err
+}
+
+func (s *PostgresStore) UnbindMTProtoKeysByUser(ctx context.Context, userUID string) error {
+	if userUID == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE mtproto_auth_keys SET user_uid = '', updated_at = NOW()
+		WHERE user_uid = $1
+	`, userUID)
+	return err
+}
+
 func (s *PostgresStore) GetOrCreateMTProtoMsgID(ctx context.Context, goMsgID string) (int, error) {
 	if goMsgID == "" {
 		return 0, nil

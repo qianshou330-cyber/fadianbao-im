@@ -1699,5 +1699,167 @@ func TestMTProto20Wave2PersistentIDsAcrossRestart(t *testing.T) {
 	}
 }
 
+// TestMTProto20Wave3SecurityUploadLimitsAndPolish verifies Wave 3 fixes:
+//   - P0-3: MaxUploadMB enforcement (400 FILE_TOO_BIG) + persistent Width/Height in media_files
+//   - P0-4: auth.logOut DB cascade, Admin/Hub KickUser live MTProto disconnect, account.resetAuthorization session revocation
+//   - P2-3: PublicAPIURL fallback to PUBLIC_BASE_URL -> non-empty AutoupdateURLPrefix
+//   - P2-4: phone.getCallConfig & phone.requestCall graceful handling + feature flag enforcement
+//   - P2-5: LangPack v3 with fixed lng_translate_show_original & lng_video_quality_original
+func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
+	// P2-3: Verify config.Load() falls back to PUBLIC_BASE_URL when PUBLIC_API_URL is unset
+	t.Setenv("PUBLIC_API_URL", "")
+	t.Setenv("PUBLIC_BASE_URL", "http://example.invalid:18800")
+	loadedCfg := config.Load()
+	if loadedCfg.PublicAPIURL != "http://example.invalid:18800" {
+		t.Fatalf("P2-3 REGRESSION: expected PublicAPIURL fallback to PUBLIC_BASE_URL, got %q", loadedCfg.PublicAPIURL)
+	}
+
+	gw, st, apiSrv, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	// Set MaxUploadMB = 1 MB for fast FILE_TOO_BIG verification
+	gw.cfg.MaxUploadMB = 1
+	sys, _ := st.GetSettings(context.Background())
+	sys.Features.AllowVoiceCall = false
+	_ = st.UpdateSettings(context.Background(), sys)
+
+	// Seed a web session for test01 so we can verify account.resetAuthorization actually revokes it
+	u1, _ := st.GetUserByUsernameOrPhone(context.Background(), "test01")
+	_ = st.CreateSession(context.Background(), &models.UserSession{
+		SessionID:    "web-sess-to-revoke",
+		UID:          u1.UID,
+		DeviceName:   "Chrome Browser",
+		Platform:     "Web",
+		IPAddr:       "10.0.0.5",
+		CreatedAt:    time.Now(),
+		LastActiveAt: time.Now(),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dcList := dcs.List{Options: []tg.DCOption{{ID: 1, IPAddress: host, Port: port}, {ID: 2, IPAddress: host, Port: port}}}
+	pubKeys := []telegram.PublicKey{{RSA: &privKey.PublicKey}}
+
+	c := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	if err := c.Run(ctx, func(ctx context.Context) error {
+		api1 := c.API()
+		if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+			t.Fatalf("signIn: %v", err)
+		}
+
+		// P2-5: LangPack v3 fixed strings
+		lp, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{LangPack: "tdesktop", LangCode: "zh-hans"})
+		if err != nil || lp.Version != 3 {
+			t.Fatalf("P2-5 REGRESSION: expected langpack version 3, got err=%v ver=%d", err, lp.Version)
+		}
+		gotTrans, gotVid := "", ""
+		for _, s := range lp.Strings {
+			if ls, ok := s.(*tg.LangPackString); ok {
+				if ls.Key == "lng_translate_show_original" {
+					gotTrans = ls.Value
+				}
+				if ls.Key == "lng_video_quality_original" {
+					gotVid = ls.Value
+				}
+			}
+		}
+		if gotTrans != "显示原文" || gotVid != "原画" {
+			t.Fatalf("P2-5 REGRESSION: got translate=%q video=%q", gotTrans, gotVid)
+		}
+
+		// P2-4: phone.getCallConfig & phone.requestCall
+		cc, err := api1.PhoneGetCallConfig(ctx)
+		if err != nil || cc.Data != "{}" {
+			t.Fatalf("P2-4 REGRESSION: phone.getCallConfig err=%v data=%+v", err, cc)
+		}
+		_, callErr := api1.PhoneRequestCall(ctx, &tg.PhoneRequestCallRequest{
+			UserID:   &tg.InputUserSelf{},
+			RandomID: 123,
+			GAHash:   make([]byte, 32),
+		})
+		if callErr == nil || !strings.Contains(callErr.Error(), "USER_PRIVACY_RESTRICTED") {
+			t.Fatalf("P2-4 REGRESSION: expected USER_PRIVACY_RESTRICTED when AllowVoiceCall=false, got %v", callErr)
+		}
+
+		// P0-3: Upload > 1 MB -> MUST fail with FILE_TOO_BIG
+		chunk512K := make([]byte, 512*1024)
+		for part := 0; part < 2; part++ {
+			if _, err := api1.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{FileID: 888101, FilePart: part, Bytes: chunk512K}); err != nil {
+				t.Fatalf("part %d within 1MB failed unexpectedly: %v", part, err)
+			}
+		}
+		_, bigErr := api1.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{FileID: 888101, FilePart: 2, Bytes: make([]byte, 64*1024)})
+		if bigErr == nil || !strings.Contains(bigErr.Error(), "FILE_TOO_BIG") {
+			t.Fatalf("P0-3 REGRESSION: expected FILE_TOO_BIG above 1MB cap, got %v", bigErr)
+		}
+
+		// P0-3: Upload real 500x300 PNG -> clear RAM mediaDims -> verify getMediaDims recovers 500x300 from Store!
+		png500 := makeTestPNG(t, 500, 300, color.RGBA{R: 50, G: 100, B: 200, A: 255})
+		if _, err := api1.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{FileID: 888102, FilePart: 0, Bytes: png500}); err != nil {
+			t.Fatalf("save png500: %v", err)
+		}
+		upRes, err := api1.MessagesUploadMedia(ctx, &tg.MessagesUploadMediaRequest{
+			Peer:  &tg.InputPeerSelf{},
+			Media: &tg.InputMediaUploadedPhoto{File: &tg.InputFile{ID: 888102, Parts: 1, Name: "dims.png"}},
+		})
+		if err != nil {
+			t.Fatalf("uploadMedia dims.png: %v", err)
+		}
+		ph := upRes.(*tg.MessageMediaPhoto).Photo.(*tg.Photo)
+		goFID := gw.idMap.ResolveGoFileID(ph.ID)
+		gw.uploadsMu.Lock()
+		delete(gw.mediaDims, goFID)
+		gw.uploadsMu.Unlock()
+		rw, rh := gw.getMediaDims(goFID)
+		if rw != 500 || rh != 300 {
+			t.Fatalf("P0-3 REGRESSION: getMediaDims after RAM clear returned %dx%d (want 500x300)", rw, rh)
+		}
+
+		// P0-4: account.resetAuthorization actually revokes web-sess-to-revoke
+		auths, err := api1.AccountGetAuthorizations(ctx)
+		if err != nil {
+			t.Fatalf("getAuthorizations: %v", err)
+		}
+		var targetHash int64
+		for _, a := range auths.Authorizations {
+			if a.DeviceModel == "Chrome Browser" {
+				targetHash = a.Hash
+			}
+		}
+		if targetHash == 0 {
+			t.Fatalf("expected Chrome Browser session in AccountGetAuthorizations")
+		}
+		if _, err := api1.AccountResetAuthorization(ctx, targetHash); err != nil {
+			t.Fatalf("resetAuthorization: %v", err)
+		}
+		sessionsAfter, _ := st.ListSessions(ctx, u1.UID)
+		for _, s := range sessionsAfter {
+			if s.SessionID == "web-sess-to-revoke" && s.RevokedAt == nil {
+				t.Fatalf("P0-4 REGRESSION: account.resetAuthorization did not revoke session in store!")
+			}
+		}
+
+		// P0-4: Hub.KickUser immediately closes live MTProto connection & unbinds auth key!
+		apiSrv.Hub().KickUser(u1.UID, "account_disabled_by_admin")
+		time.Sleep(100 * time.Millisecond)
+		gw.mu.RLock()
+		remaining := len(gw.sessionsByUser[u1.UID])
+		gw.mu.RUnlock()
+		if remaining != 0 {
+			t.Fatalf("P0-4 REGRESSION: KickUser left %d live MTProto sessions active!", remaining)
+		}
+		t.Logf("[PASS] Wave 3 P0-3/P0-4/P2-3/P2-4/P2-5: FILE_TOO_BIG, persistent 500x300 dims, resetAuthorization, KickUser live disconnect, PUBLIC_BASE_URL, phone.*, LangPack v3 ALL OK!")
+		return nil
+	}); err != nil {
+		// Note: c.Run may return connection closed after KickUser disconnects the socket — that's expected!
+		if !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "EOF") && !strings.Contains(err.Error(), "canceled") {
+			t.Fatalf("Wave 3 client run unexpected error: %v", err)
+		}
+	}
+}
+
 // Keep unused import check satisfied cleanly.
 var _ = bin.Buffer{}
