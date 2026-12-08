@@ -349,16 +349,23 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				if viewerUID == readerUID {
 					return nil
 				}
-				var peer tg.PeerClass
 				if evt.ChannelType == models.ChannelTypeGroup {
-					peer = &tg.PeerChannel{ChannelID: g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)}
-				} else {
-					peer = &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, readerUID)}
+					gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{
+							&tg.UpdateReadChannelOutbox{
+								ChannelID: gid,
+								MaxID:     maxID,
+							},
+						},
+						Date: int(time.Now().Unix()),
+						Seq:  0,
+					}
 				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
 						&tg.UpdateReadHistoryOutbox{
-							Peer:     peer,
+							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, readerUID)},
 							MaxID:    maxID,
 							Pts:      g.nextUserPts(viewerUID),
 							PtsCount: 1,
@@ -368,7 +375,97 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 					Seq:  0,
 				}
 			})
-		case models.MsgTypeRecall, models.MsgTypePin, models.MsgTypeReaction, models.MsgTypePollVote, models.MsgTypeTodoUpdate:
+
+		case models.MsgTypeReaction:
+			targetID, _ := payload["target_message_id"].(string)
+			if targetID == "" {
+				targetID, _ = payload["message_id"].(string)
+			}
+			if targetID == "" {
+				return
+			}
+			tgMsgID := g.idMap.MsgID(targetID)
+			orig := g.originForMsg("react:" + targetID)
+			g.pushUpdatesToUsers(uids, orig.SessionID, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				var peer tg.PeerClass
+				if evt.ChannelType == models.ChannelTypeGroup {
+					peer = &tg.PeerChannel{ChannelID: g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)}
+				} else {
+					otherUID := evt.FromUID
+					if otherUID == viewerUID {
+						otherUID = evt.ChannelID
+					}
+					peer = &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, otherUID)}
+				}
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdateMessageReactions{
+							Peer:      peer,
+							MsgID:     tgMsgID,
+							Reactions: g.buildMessageReactions(sessCtx, targetID, viewerUID),
+						},
+					},
+					Date: int(time.Now().Unix()),
+					Seq:  0,
+				}
+			})
+
+		case models.MsgTypePin:
+			targetID, _ := payload["target_message_id"].(string)
+			if targetID == "" {
+				targetID, _ = payload["message_id"].(string)
+			}
+			if targetID == "" {
+				return
+			}
+			unpin, _ := payload["unpin"].(bool)
+			tgMsgID := g.idMap.MsgID(targetID)
+			orig := g.originForMsg("pin:" + targetID)
+			chPts := 0
+			if evt.ChannelType == models.ChannelTypeGroup {
+				if orig.ChannelPts > 0 {
+					chPts = orig.ChannelPts
+				} else {
+					chPts = g.nextChannelPts(evt.ChannelID)
+				}
+			}
+			g.pushUpdatesToUsers(uids, orig.SessionID, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				if evt.ChannelType == models.ChannelTypeGroup {
+					gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{
+							&tg.UpdatePinnedChannelMessages{
+								Pinned:    !unpin,
+								ChannelID: gid,
+								Messages:  []int{tgMsgID},
+								Pts:       chPts,
+								PtsCount:  1,
+							},
+						},
+						Date: int(time.Now().Unix()),
+						Seq:  0,
+					}
+				}
+				otherUID := evt.FromUID
+				if otherUID == viewerUID {
+					otherUID = evt.ChannelID
+				}
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdatePinnedMessages{
+							Pinned:   !unpin,
+							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, otherUID)},
+							Messages: []int{tgMsgID},
+							Pts:      g.nextUserPts(viewerUID),
+							PtsCount: 1,
+						},
+					},
+					Date: int(time.Now().Unix()),
+					Seq:  0,
+				}
+			})
+
+		case models.MsgTypeRecall, models.MsgTypePollVote, models.MsgTypeTodoUpdate:
 			// Lightweight non-text command updates handled gracefully
 			return
 		default:

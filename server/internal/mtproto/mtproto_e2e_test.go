@@ -1861,5 +1861,269 @@ func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
 	}
 }
 
+// TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins verifies Wave 4 fixes:
+//   - P1-1: Real UnreadCount, ReadInboxMaxID, ReadOutboxMaxID, and live UpdateReadHistoryOutbox + UpdateReadChannelOutbox
+//   - P1-2: 10 AvailableReactions on DC 2, MessagesSendReaction toggle/clear, live UpdateMessageReactions, and history persistence
+//   - P1-4: Rich Text Entities (Bold/Code/TextURL/Spoiler) persistence + Pinned message real-time push & ChannelFull.PinnedMsgID
+func TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins(t *testing.T) {
+	_, _, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dcList := dcs.List{Options: []tg.DCOption{{ID: 1, IPAddress: host, Port: port}, {ID: 2, IPAddress: host, Port: port}}}
+	pubKeys := []telegram.PublicKey{{RSA: &privKey.PublicKey}}
+
+	var u1Mu sync.Mutex
+	var gotDMReadOutbox, gotChReadOutbox int
+	u1Handler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if upds, ok := u.(*tg.Updates); ok {
+			u1Mu.Lock()
+			for _, upd := range upds.Updates {
+				switch v := upd.(type) {
+				case *tg.UpdateReadHistoryOutbox:
+					gotDMReadOutbox = v.MaxID
+				case *tg.UpdateReadChannelOutbox:
+					gotChReadOutbox = v.MaxID
+				}
+			}
+			u1Mu.Unlock()
+		}
+		return nil
+	})
+
+	var u2Mu sync.Mutex
+	var gotReactionPush bool
+	var gotPinnedPush int
+	u2Handler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if upds, ok := u.(*tg.Updates); ok {
+			u2Mu.Lock()
+			for _, upd := range upds.Updates {
+				switch v := upd.(type) {
+				case *tg.UpdateMessageReactions:
+					if len(v.Reactions.Results) > 0 {
+						gotReactionPush = true
+					}
+				case *tg.UpdatePinnedChannelMessages:
+					if v.Pinned && len(v.Messages) > 0 {
+						gotPinnedPush = v.Messages[0]
+					}
+				}
+			}
+			u2Mu.Unlock()
+		}
+		return nil
+	})
+
+	c1 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, UpdateHandler: u1Handler,
+	})
+	c2 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, UpdateHandler: u2Handler,
+	})
+
+	if err := c1.Run(ctx, func(ctx context.Context) error {
+		api1 := c1.API()
+		if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+			t.Fatalf("test01 signIn: %v", err)
+		}
+		return c2.Run(ctx, func(ctx context.Context) error {
+			api2 := c2.API()
+			if _, err := api2.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test02", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+				t.Fatalf("test02 signIn: %v", err)
+			}
+
+			// Resolve peers
+			dlgs1, _ := api1.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			var groupCh *tg.Channel
+			var user2 *tg.User
+			for _, c := range dlgs1.(*tg.MessagesDialogs).Chats {
+				if ch, ok := c.(*tg.Channel); ok {
+					groupCh = ch
+				}
+			}
+			for _, u := range dlgs1.(*tg.MessagesDialogs).Users {
+				if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+					user2 = tu
+				}
+			}
+			dlgs2Init, _ := api2.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			var user1 *tg.User
+			for _, u := range dlgs2Init.(*tg.MessagesDialogs).Users {
+				if tu, ok := u.(*tg.User); ok && tu.Username == "test01" {
+					user1 = tu
+				}
+			}
+			groupPeer := &tg.InputPeerChannel{ChannelID: groupCh.ID, AccessHash: groupCh.AccessHash}
+			dmPeer12 := &tg.InputPeerUser{UserID: user2.ID, AccessHash: user2.AccessHash}
+			dmPeer21 := &tg.InputPeerUser{UserID: user1.ID, AccessHash: user1.AccessHash}
+
+			// ── P1-4: Send rich-text message with Bold, Code, TextURL, Spoiler to DM ──
+			var dmMsg2ID int
+			for i := 1; i <= 2; i++ {
+				res, err := api1.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+					Peer:     dmPeer12,
+					Message:  "BoldCodeLinkSpoiler",
+					RandomID: int64(94000 + i),
+					Entities: []tg.MessageEntityClass{
+						&tg.MessageEntityBold{Offset: 0, Length: 4},
+						&tg.MessageEntityCode{Offset: 4, Length: 4},
+						&tg.MessageEntityTextURL{Offset: 8, Length: 4, URL: "https://example.com"},
+						&tg.MessageEntitySpoiler{Offset: 12, Length: 7},
+					},
+				})
+				if err != nil {
+					t.Fatalf("send rich DM #%d: %v", i, err)
+				}
+				for _, u := range res.(*tg.Updates).Updates {
+					if mid, ok := u.(*tg.UpdateMessageID); ok {
+						dmMsg2ID = mid.ID
+					}
+				}
+			}
+			// Send group message to test group read + reaction + pin
+			grpSend, err := api1.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer: groupPeer, Message: "group-wave4-target", RandomID: 94010,
+			})
+			if err != nil {
+				t.Fatalf("send group msg: %v", err)
+			}
+			var grpMsgID int
+			for _, u := range grpSend.(*tg.Updates).Updates {
+				if mid, ok := u.(*tg.UpdateMessageID); ok {
+					grpMsgID = mid.ID
+				}
+			}
+
+			// ── P1-1: Verify test02 sees UnreadCount == 2 on DM before reading ──
+			dlgs2Before, _ := api2.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			var dmUnreadBefore int
+			for _, dc := range dlgs2Before.(*tg.MessagesDialogs).Dialogs {
+				if d, ok := dc.(*tg.Dialog); ok {
+					if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == user1.ID {
+						dmUnreadBefore = d.UnreadCount
+					}
+				}
+			}
+			if dmUnreadBefore != 2 {
+				t.Fatalf("P1-1 REGRESSION: expected test02 DM UnreadCount=2 before reading, got %d", dmUnreadBefore)
+			}
+
+			// test02 reads DM & group -> test01 MUST receive UpdateReadHistoryOutbox & UpdateReadChannelOutbox!
+			if _, err := api2.MessagesReadHistory(ctx, &tg.MessagesReadHistoryRequest{Peer: dmPeer21, MaxID: dmMsg2ID}); err != nil {
+				t.Fatalf("MessagesReadHistory: %v", err)
+			}
+			if _, err := api2.ChannelsReadHistory(ctx, &tg.ChannelsReadHistoryRequest{
+				Channel: &tg.InputChannel{ChannelID: groupCh.ID, AccessHash: groupCh.AccessHash}, MaxID: grpMsgID,
+			}); err != nil {
+				t.Fatalf("ChannelsReadHistory: %v", err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				u1Mu.Lock()
+				ok := gotDMReadOutbox == dmMsg2ID && gotChReadOutbox == grpMsgID
+				u1Mu.Unlock()
+				if ok {
+					break
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+			u1Mu.Lock()
+			if gotDMReadOutbox != dmMsg2ID || gotChReadOutbox != grpMsgID {
+				t.Fatalf("P1-1 REGRESSION: read outbox pushes dm=%d(want %d) ch=%d(want %d)", gotDMReadOutbox, dmMsg2ID, gotChReadOutbox, grpMsgID)
+			}
+			u1Mu.Unlock()
+
+			// Verify test02 UnreadCount cleared to 0 and test01 ReadOutboxMaxID == dmMsg2ID
+			dlgs2After, _ := api2.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			for _, dc := range dlgs2After.(*tg.MessagesDialogs).Dialogs {
+				if d, ok := dc.(*tg.Dialog); ok {
+					if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == user1.ID && d.UnreadCount != 0 {
+						t.Fatalf("P1-1 REGRESSION: test02 UnreadCount should be 0 after read, got %d", d.UnreadCount)
+					}
+				}
+			}
+			dlgs1After, _ := api1.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			foundReadOutbox := false
+			for _, dc := range dlgs1After.(*tg.MessagesDialogs).Dialogs {
+				if d, ok := dc.(*tg.Dialog); ok {
+					if pu, ok := d.Peer.(*tg.PeerUser); ok && pu.UserID == user2.ID && d.ReadOutboxMaxID == dmMsg2ID {
+						foundReadOutbox = true
+					}
+				}
+			}
+			if !foundReadOutbox {
+				t.Fatalf("P1-1 REGRESSION: test01 dialog ReadOutboxMaxID did not match %d", dmMsg2ID)
+			}
+
+			// ── P1-2: Available reactions (10 on DC 2) + SendReaction + live push + persistence ──
+			availRes, err := api1.MessagesGetAvailableReactions(ctx, 0)
+			if err != nil {
+				t.Fatalf("getAvailableReactions: %v", err)
+			}
+			avail := availRes.(*tg.MessagesAvailableReactions)
+			if len(avail.Reactions) != 10 || avail.Reactions[0].StaticIcon.(*tg.Document).DCID != 2 {
+				t.Fatalf("P1-2 REGRESSION: expected 10 available reactions on DC 2, got len=%d", len(avail.Reactions))
+			}
+			if _, err := api1.MessagesSendReaction(ctx, &tg.MessagesSendReactionRequest{
+				Peer: groupPeer, MsgID: grpMsgID, Reaction: []tg.ReactionClass{&tg.ReactionEmoji{Emoticon: "👍"}},
+			}); err != nil {
+				t.Fatalf("sendReaction: %v", err)
+			}
+			// ── P1-4: Pin group message + verify live push & ChannelFull.PinnedMsgID ──
+			if _, err := api1.MessagesUpdatePinnedMessage(ctx, &tg.MessagesUpdatePinnedMessageRequest{
+				Peer: groupPeer, ID: grpMsgID,
+			}); err != nil {
+				t.Fatalf("updatePinnedMessage: %v", err)
+			}
+			deadline = time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				u2Mu.Lock()
+				ok := gotReactionPush && gotPinnedPush == grpMsgID
+				u2Mu.Unlock()
+				if ok {
+					break
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+			u2Mu.Lock()
+			if !gotReactionPush || gotPinnedPush != grpMsgID {
+				t.Fatalf("P1-2/P1-4 REGRESSION: peer push react=%v pin=%d(want %d)", gotReactionPush, gotPinnedPush, grpMsgID)
+			}
+			u2Mu.Unlock()
+
+			// Verify history preserves Entities, Reactions, Pinned, and ChannelFull.PinnedMsgID
+			dmHist, _ := api2.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: dmPeer21, Limit: 5})
+			var dmTop *tg.Message
+			switch v := dmHist.(type) {
+			case *tg.MessagesMessages:
+				dmTop = v.Messages[0].(*tg.Message)
+			case *tg.MessagesMessagesSlice:
+				dmTop = v.Messages[0].(*tg.Message)
+			}
+			if len(dmTop.Entities) != 4 {
+				t.Fatalf("P1-4 REGRESSION: expected 4 persisted rich text entities, got %d", len(dmTop.Entities))
+			}
+			grpHist, _ := api2.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: groupPeer, Limit: 5})
+			grpTop := grpHist.(*tg.MessagesChannelMessages).Messages[0].(*tg.Message)
+			if !grpTop.Pinned || len(grpTop.Reactions.Results) != 1 || grpTop.Reactions.Results[0].Count != 1 {
+				t.Fatalf("P1-2/P1-4 REGRESSION: group msg pinned=%v reactions=%+v", grpTop.Pinned, grpTop.Reactions)
+			}
+			fullCh, err := api2.ChannelsGetFullChannel(ctx, &tg.InputChannel{ChannelID: groupCh.ID, AccessHash: groupCh.AccessHash})
+			if err != nil {
+				t.Fatalf("getFullChannel: %v", err)
+			}
+			if pinID, ok := fullCh.FullChat.(*tg.ChannelFull).GetPinnedMsgID(); !ok || pinID != grpMsgID {
+				t.Fatalf("P1-4 REGRESSION: ChannelFull.PinnedMsgID=%d (ok=%v), want %d", pinID, ok, grpMsgID)
+			}
+			t.Logf("[PASS] Wave 4 P1-1/P1-2/P1-4: UnreadCount=2->0, DM+Group ✓✓ read pushes, 10 DC2 reactions + live push, 4 rich entities, Pinned push + ChannelFull.PinnedMsgID ALL OK!")
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("Wave 4 E2E failed: %v", err)
+	}
+}
+
 // Keep unused import check satisfied cleanly.
 var _ = bin.Buffer{}

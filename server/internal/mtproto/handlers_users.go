@@ -90,6 +90,20 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			NotifySettings:   tg.PeerNotifySettings{ShowPreviews: true},
 			Settings:         tg.PeerSettings{},
 		}
+		if fid := extractMediaFileIDFromURL(target.AvatarURL); fid != "" {
+			w, h := g.getMediaDims(fid)
+			full.SetProfilePhoto(g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx)))
+		}
+		dmKey := auditChannelKey(me.UID, target.UID, models.ChannelTypePerson)
+		if pins, err := g.store.ListChannelPins(r.ctx, dmKey, models.ChannelTypePerson); err == nil && len(pins) > 0 {
+			if pid := g.idMap.MsgID(pins[0].MessageID); pid > 0 {
+				full.SetPinnedMsgID(pid)
+			}
+		} else if pin, err := g.store.GetPinnedMessage(r.ctx, dmKey, models.ChannelTypePerson); err == nil && pin != nil && pin.MessageID != "" {
+			if pid := g.idMap.MsgID(pin.MessageID); pid > 0 {
+				full.SetPinnedMsgID(pid)
+			}
+		}
 		return &tg.UsersUserFull{
 			FullUser: full,
 			Users:    []tg.UserClass{tgUser},

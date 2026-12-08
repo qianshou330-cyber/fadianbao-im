@@ -1,0 +1,231 @@
+package mtproto
+
+import (
+	"context"
+	"sort"
+	"time"
+
+	"github.com/gotd/td/tg"
+)
+
+// encodeMessageEntities serializes MTProto MessageEntityClass items into JSON-friendly maps
+// stored in AuditMessage payload["entities"] so rich formatting survives persistence & reload.
+func encodeMessageEntities(entities []tg.MessageEntityClass) []map[string]any {
+	if len(entities) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(entities))
+	for _, e := range entities {
+		switch v := e.(type) {
+		case *tg.MessageEntityBold:
+			out = append(out, map[string]any{"t": "bold", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityItalic:
+			out = append(out, map[string]any{"t": "italic", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityCode:
+			out = append(out, map[string]any{"t": "code", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityPre:
+			out = append(out, map[string]any{"t": "pre", "o": v.Offset, "l": v.Length, "lang": v.Language})
+		case *tg.MessageEntityTextURL:
+			out = append(out, map[string]any{"t": "text_url", "o": v.Offset, "l": v.Length, "url": v.URL})
+		case *tg.MessageEntityMention:
+			out = append(out, map[string]any{"t": "mention", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityMentionName:
+			out = append(out, map[string]any{"t": "mention_name", "o": v.Offset, "l": v.Length, "uid": v.UserID})
+		case *tg.InputMessageEntityMentionName:
+			var uid int64
+			if iu, ok := v.UserID.(*tg.InputUser); ok {
+				uid = iu.UserID
+			}
+			out = append(out, map[string]any{"t": "mention_name", "o": v.Offset, "l": v.Length, "uid": uid})
+		case *tg.MessageEntitySpoiler:
+			out = append(out, map[string]any{"t": "spoiler", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityBlockquote:
+			out = append(out, map[string]any{"t": "blockquote", "o": v.Offset, "l": v.Length, "collapsed": v.Collapsed})
+		case *tg.MessageEntityStrike:
+			out = append(out, map[string]any{"t": "strike", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityUnderline:
+			out = append(out, map[string]any{"t": "underline", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityHashtag:
+			out = append(out, map[string]any{"t": "hashtag", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityURL:
+			out = append(out, map[string]any{"t": "url", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityEmail:
+			out = append(out, map[string]any{"t": "email", "o": v.Offset, "l": v.Length})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// decodeMessageEntities reconstructs MTProto MessageEntityClass items from payload["entities"].
+func decodeMessageEntities(raw any) []tg.MessageEntityClass {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make([]tg.MessageEntityClass, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := m["t"].(string)
+		off := int(asFloat(m["o"]))
+		length := int(asFloat(m["l"]))
+		if off < 0 || length <= 0 {
+			continue
+		}
+		switch typ {
+		case "bold":
+			out = append(out, &tg.MessageEntityBold{Offset: off, Length: length})
+		case "italic":
+			out = append(out, &tg.MessageEntityItalic{Offset: off, Length: length})
+		case "code":
+			out = append(out, &tg.MessageEntityCode{Offset: off, Length: length})
+		case "pre":
+			lang, _ := m["lang"].(string)
+			out = append(out, &tg.MessageEntityPre{Offset: off, Length: length, Language: lang})
+		case "text_url":
+			u, _ := m["url"].(string)
+			out = append(out, &tg.MessageEntityTextURL{Offset: off, Length: length, URL: u})
+		case "mention":
+			out = append(out, &tg.MessageEntityMention{Offset: off, Length: length})
+		case "mention_name":
+			uid := asInt64(m["uid"])
+			if uid > 0 {
+				out = append(out, &tg.MessageEntityMentionName{Offset: off, Length: length, UserID: uid})
+			}
+		case "spoiler":
+			out = append(out, &tg.MessageEntitySpoiler{Offset: off, Length: length})
+		case "blockquote":
+			collapsed, _ := m["collapsed"].(bool)
+			out = append(out, &tg.MessageEntityBlockquote{Offset: off, Length: length, Collapsed: collapsed})
+		case "strike":
+			out = append(out, &tg.MessageEntityStrike{Offset: off, Length: length})
+		case "underline":
+			out = append(out, &tg.MessageEntityUnderline{Offset: off, Length: length})
+		case "hashtag":
+			out = append(out, &tg.MessageEntityHashtag{Offset: off, Length: length})
+		case "url":
+			out = append(out, &tg.MessageEntityURL{Offset: off, Length: length})
+		case "email":
+			out = append(out, &tg.MessageEntityEmail{Offset: off, Length: length})
+		}
+	}
+	return out
+}
+
+type builtinReactionDef struct {
+	Emoji string
+	Title string
+	DocID int64
+}
+
+var builtinReactionsList = []builtinReactionDef{
+	{Emoji: "👍", Title: "赞", DocID: 900101},
+	{Emoji: "❤️", Title: "红心", DocID: 900104},
+	{Emoji: "🔥", Title: "火热", DocID: 900103},
+	{Emoji: "😂", Title: "大笑", DocID: 900102},
+	{Emoji: "😮", Title: "惊讶", DocID: 900106},
+	{Emoji: "😢", Title: "难过", DocID: 900208},
+	{Emoji: "🎉", Title: "庆祝", DocID: 900105},
+	{Emoji: "👏", Title: "鼓掌", DocID: 900107},
+	{Emoji: "🙏", Title: "感谢", DocID: 900108},
+	{Emoji: "👎", Title: "踩", DocID: 900301},
+}
+
+const fdbAvailableReactionsHash = 400101
+
+func (g *Gateway) buildAvailableReactions(dcID int, clientHash int) tg.MessagesAvailableReactionsClass {
+	if clientHash == fdbAvailableReactionsHash {
+		return &tg.MessagesAvailableReactionsNotModified{}
+	}
+	if dcID <= 0 {
+		dcID = g.dcID
+	}
+	effectDoc := g.buildStickerDocument(builtinStickerByID[900104], dcID)
+	list := make([]tg.AvailableReaction, 0, len(builtinReactionsList))
+	for _, r := range builtinReactionsList {
+		item, ok := builtinStickerByID[r.DocID]
+		if !ok {
+			item = builtinStickerByID[900104]
+		}
+		doc := g.buildStickerDocument(item, dcID)
+		ar := tg.AvailableReaction{
+			Reaction:          r.Emoji,
+			Title:             r.Title,
+			StaticIcon:        doc,
+			AppearAnimation:   doc,
+			SelectAnimation:   doc,
+			ActivateAnimation: doc,
+			EffectAnimation:   effectDoc,
+		}
+		ar.SetAroundAnimation(effectDoc)
+		ar.SetCenterIcon(doc)
+		list = append(list, ar)
+	}
+	return &tg.MessagesAvailableReactions{
+		Hash:      fdbAvailableReactionsHash,
+		Reactions: list,
+	}
+}
+
+func (g *Gateway) buildMessageReactions(ctx context.Context, goMsgID, viewerUID string) tg.MessageReactions {
+	if g.store == nil || goMsgID == "" {
+		return tg.MessageReactions{}
+	}
+	rm, err := g.store.GetReactions(ctx, goMsgID)
+	if err != nil || len(rm) == 0 {
+		return tg.MessageReactions{}
+	}
+	emojis := make([]string, 0, len(rm))
+	for emoji, uids := range rm {
+		if len(uids) > 0 {
+			emojis = append(emojis, emoji)
+		}
+	}
+	if len(emojis) == 0 {
+		return tg.MessageReactions{}
+	}
+	sort.Strings(emojis)
+
+	results := make([]tg.ReactionCount, 0, len(emojis))
+	recent := make([]tg.MessagePeerReaction, 0, 8)
+	now := int(time.Now().Unix())
+	chosenIdx := 1
+	for _, emoji := range emojis {
+		uids := rm[emoji]
+		rc := tg.ReactionCount{
+			Reaction: &tg.ReactionEmoji{Emoticon: emoji},
+			Count:    len(uids),
+		}
+		for _, uid := range uids {
+			isMy := viewerUID != "" && uid == viewerUID
+			if isMy {
+				rc.SetChosenOrder(chosenIdx)
+				chosenIdx++
+			}
+			if len(recent) < 10 {
+				mpr := tg.MessagePeerReaction{
+					My:       isMy,
+					PeerID:   &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, uid)},
+					Date:     now,
+					Reaction: &tg.ReactionEmoji{Emoticon: emoji},
+				}
+				recent = append(recent, mpr)
+			}
+		}
+		results = append(results, rc)
+	}
+	mr := tg.MessageReactions{
+		CanSeeList: true,
+		Results:    results,
+	}
+	if len(recent) > 0 {
+		mr.SetRecentReactions(recent)
+	}
+	return mr
+}
+

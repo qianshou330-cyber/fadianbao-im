@@ -292,7 +292,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetAvailableReactionsRequestTypeID:
 		var req tg.MessagesGetAvailableReactionsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesAvailableReactions{Hash: 1}, true, nil
+		return g.buildAvailableReactions(g.sessionDC(r), req.Hash), true, nil
 
 	case tg.MessagesGetAvailableEffectsRequestTypeID:
 		var req tg.MessagesGetAvailableEffectsRequest
