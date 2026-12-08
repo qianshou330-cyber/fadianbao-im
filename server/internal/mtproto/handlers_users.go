@@ -167,9 +167,12 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, err
 		}
 		if fileObj, ok := req.GetFile(); ok && fileObj != nil {
-			mf, err := g.commitInputFile(r.ctx, r.session.AuthKeyID64, me.UID, fileObj, "avatar", "image/jpeg")
+			mf, w, h, err := g.commitInputFile(r.ctx, me.UID, fileObj, "avatar", "image/jpeg")
 			if err != nil {
 				return nil, true, tgerr.New(400, "PHOTO_INVALID")
+			}
+			if w <= 0 || h <= 0 {
+				w, h = 512, 512
 			}
 			avatarURL := "/api/v1/media/" + mf.FileID
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
@@ -177,7 +180,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				g.broadcastProfileUpdate(r.ctx, updated)
 				pid := g.idMap.FileID(mf.FileID)
 				return &tg.PhotosPhoto{
-					Photo: g.buildPhoto(pid, mf.CreatedAt, 512, 512, int(mf.SizeBytes)),
+					Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r)),
 					Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
 				}, true, nil
 			}
@@ -369,7 +372,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		return &tg.Updates{
 			Users: users,
 			Date:  int(time.Now().Unix()),
-			Seq:   int(g.seqCounter.Add(1)),
+			Seq:   0,
 		}, true, nil
 
 	case tg.ContactsDeleteContactsRequestTypeID:
@@ -388,7 +391,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				}
 			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
 
 	case tg.ContactsGetBlockedRequestTypeID:
 		me, err := g.requireAuth(r)

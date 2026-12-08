@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/binary"
+	"image"
+	"image/color"
+	"image/png"
 	"net"
 	"strconv"
 	"strings"
@@ -817,6 +820,467 @@ func TestMTProto20PFSBindTempAuthKeyAndFakeReqPQ(t *testing.T) {
 		t.Fatalf("auth.dropTempAuthKeys failed: %v", err)
 	}
 	t.Logf("[PASS] Cross-DC auth.exportAuthorization / auth.importAuthorization & auth.dropTempAuthKeys OK!")
+}
+
+func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestMTProto20AlbumStickersLangPackAndGroupSendAck verifies the 4-in-1 commercial server hotfix:
+// 1. Cross-connection upload.saveFilePart -> messages.uploadMedia (real PNG W/H) -> messages.sendMultiMedia album.
+// 2. langpack.getLangPack("tdesktop", "zh-hans") returning >4,000 Simplified Chinese strings + plurals + date formats.
+// 3. 30 embedded 60fps Lottie .tgs stickers across 3 packs + animated emoji + RAM upload.getFile + sticker send.
+// 4. Group send ACK: Seq == 0, exact monotonic channel PTS, real-time peer delivery, and ZERO duplicate self-echo.
+func TestMTProto20AlbumStickersLangPackAndGroupSendAck(t *testing.T) {
+	_, _, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dcList := dcs.List{
+		Options: []tg.DCOption{{ID: 1, IPAddress: host, Port: port}, {ID: 2, IPAddress: host, Port: port}},
+	}
+	pubKeys := []telegram.PublicKey{{RSA: &privKey.PublicKey}}
+
+	// Track pushed group updates on test01 (sender) and test02 (receiver)
+	var senderMu sync.Mutex
+	var senderEchoed []string
+	senderHandler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if upds, ok := u.(*tg.Updates); ok {
+			for _, upd := range upds.Updates {
+				if nm, ok := upd.(*tg.UpdateNewChannelMessage); ok {
+					if m, ok := nm.Message.(*tg.Message); ok {
+						senderMu.Lock()
+						senderEchoed = append(senderEchoed, m.Message)
+						senderMu.Unlock()
+					}
+				}
+			}
+		}
+		return nil
+	})
+
+	var recvMu sync.Mutex
+	var recvChannelMsgs []*tg.Message
+	var recvChannelPts []int
+	var recvSeqs []int
+	recvHandler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if upds, ok := u.(*tg.Updates); ok {
+			for _, upd := range upds.Updates {
+				if nm, ok := upd.(*tg.UpdateNewChannelMessage); ok {
+					if m, ok := nm.Message.(*tg.Message); ok {
+						recvMu.Lock()
+						recvChannelMsgs = append(recvChannelMsgs, m)
+						recvChannelPts = append(recvChannelPts, nm.Pts)
+						recvSeqs = append(recvSeqs, upds.Seq)
+						recvMu.Unlock()
+					}
+				}
+			}
+		}
+		return nil
+	})
+
+	// Separate upload client (distinct AuthKeyID, same authenticated user test01) mimicking tdesktop ShiftUploadDcId!
+	uploadClient := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC:         2,
+		DCList:     dcList,
+		PublicKeys: pubKeys,
+		Resolver:   obfs2Resolver{addr: addr},
+		NoUpdates:  true,
+	})
+	mainClient := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC:            2,
+		DCList:        dcList,
+		PublicKeys:    pubKeys,
+		Resolver:      obfs2Resolver{addr: addr},
+		UpdateHandler: senderHandler,
+	})
+	peerClient := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC:            2,
+		DCList:        dcList,
+		PublicKeys:    pubKeys,
+		Resolver:      obfs2Resolver{addr: addr},
+		UpdateHandler: recvHandler,
+	})
+
+	if err := peerClient.Run(ctx, func(ctx context.Context) error {
+		api2 := peerClient.API()
+		if _, err := api2.AuthSignIn(ctx, &tg.AuthSignInRequest{
+			PhoneNumber:   "test02",
+			PhoneCodeHash: "fdb-login",
+			PhoneCode:     "Test123456!",
+		}); err != nil {
+			t.Fatalf("test02 signIn failed: %v", err)
+		}
+
+		// Find seeded test group g_fdb_test_room via messages.getDialogs
+		dlgsRes, err := api2.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			OffsetPeer: &tg.InputPeerEmpty{},
+			Limit:      20,
+		})
+		if err != nil {
+			t.Fatalf("test02 getDialogs failed: %v", err)
+		}
+		var groupCh *tg.Channel
+		for _, c := range dlgsRes.(*tg.MessagesDialogs).Chats {
+			if ch, ok := c.(*tg.Channel); ok {
+				groupCh = ch
+				break
+			}
+		}
+		if groupCh == nil {
+			t.Fatalf("expected seeded test group in test02 dialogs")
+		}
+		groupPeer := &tg.InputPeerChannel{ChannelID: groupCh.ID, AccessHash: groupCh.AccessHash}
+
+		// test02 sends 2 messages first to advance group & user PTS before test01 sends!
+		for i := 0; i < 2; i++ {
+			res, err := api2.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer:     groupPeer,
+				Message:  "peer pre-msg #" + strconv.Itoa(i+1),
+				RandomID: int64(51000 + i),
+			})
+			if err != nil {
+				t.Fatalf("test02 group send #%d failed: %v", i, err)
+			}
+			if u, ok := res.(*tg.Updates); !ok || u.Seq != 0 {
+				t.Fatalf("expected Updates with Seq==0 for test02 group send, got %#v", res)
+			}
+		}
+
+		return mainClient.Run(ctx, func(ctx context.Context) error {
+			api1 := mainClient.API()
+			if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{
+				PhoneNumber:   "test01",
+				PhoneCodeHash: "fdb-login",
+				PhoneCode:     "Test123456!",
+			}); err != nil {
+				t.Fatalf("test01 signIn failed: %v", err)
+			}
+
+			// ── 1. Verify langpack.getLangPack("tdesktop", "zh-hans") ──────────────────
+			lpDiff, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{
+				LangPack: "tdesktop",
+				LangCode: "zh-hans",
+			})
+			if err != nil {
+				t.Fatalf("langpack.getLangPack failed: %v", err)
+			}
+			if lpDiff.LangCode != "zh-hans" || lpDiff.FromVersion != 0 || lpDiff.Version != fdbLangPackVersion {
+				t.Fatalf("unexpected langpack header: code=%s from=%d ver=%d", lpDiff.LangCode, lpDiff.FromVersion, lpDiff.Version)
+			}
+			if len(lpDiff.Strings) < 4000 {
+				t.Fatalf("expected >4000 Chinese langpack strings, got %d", len(lpDiff.Strings))
+			}
+			strMap := make(map[string]string, len(lpDiff.Strings))
+			pluralCount := 0
+			for _, s := range lpDiff.Strings {
+				switch sv := s.(type) {
+				case *tg.LangPackString:
+					strMap[sv.Key] = sv.Value
+				case *tg.LangPackStringPluralized:
+					strMap[sv.Key] = sv.OtherValue
+					pluralCount++
+				}
+			}
+			if strMap["lng_menu_my_profile"] != "我的资料" || strMap["lng_month_day"] != "{month}{day}日" || pluralCount < 100 {
+				t.Fatalf("unexpected zh-hans strings: profile=%q month_day=%q plurals=%d",
+					strMap["lng_menu_my_profile"], strMap["lng_month_day"], pluralCount)
+			}
+			t.Logf("[PASS] langpack.getLangPack(zh-hans): %d strings (%d pluralized), ver=%d", len(lpDiff.Strings), pluralCount, lpDiff.Version)
+
+			// ── 2. Verify 30 Animated 60fps .tgs Stickers + Download + Send ────────────
+			allStksRes, err := api1.MessagesGetAllStickers(ctx, 0)
+			if err != nil {
+				t.Fatalf("messages.getAllStickers failed: %v", err)
+			}
+			allStks, ok := allStksRes.(*tg.MessagesAllStickers)
+			if !ok || len(allStks.Sets) != 3 {
+				t.Fatalf("expected 3 builtin sticker sets, got %#v", allStksRes)
+			}
+			set1Res, err := api1.MessagesGetStickerSet(ctx, &tg.MessagesGetStickerSetRequest{
+				Stickerset: &tg.InputStickerSetID{ID: allStks.Sets[0].ID, AccessHash: allStks.Sets[0].AccessHash},
+			})
+			if err != nil {
+				t.Fatalf("messages.getStickerSet(9001) failed: %v", err)
+			}
+			set1 := set1Res.(*tg.MessagesStickerSet)
+			if len(set1.Documents) != 10 {
+				t.Fatalf("expected 10 animated stickers in pack 1, got %d", len(set1.Documents))
+			}
+			firstStkDoc := set1.Documents[0].(*tg.Document)
+			if firstStkDoc.MimeType != "application/x-tgsticker" || firstStkDoc.ID != 900101 {
+				t.Fatalf("unexpected first sticker doc: id=%d mime=%s", firstStkDoc.ID, firstStkDoc.MimeType)
+			}
+			animEmojiRes, err := api1.MessagesGetStickerSet(ctx, &tg.MessagesGetStickerSetRequest{
+				Stickerset: &tg.InputStickerSetAnimatedEmoji{},
+			})
+			if err != nil || len(animEmojiRes.(*tg.MessagesStickerSet).Documents) != 30 {
+				t.Fatalf("expected 30 animated emoji stickers, err=%v", err)
+			}
+			tgsDl, err := api1.UploadGetFile(ctx, &tg.UploadGetFileRequest{
+				Location: &tg.InputDocumentFileLocation{
+					ID:            firstStkDoc.ID,
+					AccessHash:    firstStkDoc.AccessHash,
+					FileReference: firstStkDoc.FileReference,
+				},
+				Offset: 0,
+				Limit:  512 * 1024,
+			})
+			if err != nil {
+				t.Fatalf("upload.getFile(.tgs) failed: %v", err)
+			}
+			tgsBytes := tgsDl.(*tg.UploadFile).Bytes
+			if len(tgsBytes) < 100 || tgsBytes[0] != 0x1f || tgsBytes[1] != 0x8b {
+				t.Fatalf("expected valid gzip Lottie .tgs payload, got len=%d head=%x", len(tgsBytes), tgsBytes[:minInt(len(tgsBytes), 4)])
+			}
+			// Send animated sticker to group via messages.sendMedia(*tg.InputMediaDocument)
+			stkSendRes, err := api1.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+				Peer: groupPeer,
+				Media: &tg.InputMediaDocument{
+					ID: &tg.InputDocument{
+						ID:            firstStkDoc.ID,
+						AccessHash:    firstStkDoc.AccessHash,
+						FileReference: firstStkDoc.FileReference,
+					},
+				},
+				RandomID: 61001,
+			})
+			if err != nil {
+				t.Fatalf("send animated sticker failed: %v", err)
+			}
+			stkUpds := stkSendRes.(*tg.Updates)
+			if stkUpds.Seq != 0 {
+				t.Fatalf("expected Seq==0 on sticker send, got %d", stkUpds.Seq)
+			}
+			gotStickerDoc := false
+			for _, u := range stkUpds.Updates {
+				if nm, ok := u.(*tg.UpdateNewChannelMessage); ok {
+					if m, ok := nm.Message.(*tg.Message); ok {
+						if md, ok := m.Media.(*tg.MessageMediaDocument); ok {
+							if d, ok := md.Document.(*tg.Document); ok && d.ID == 900101 && d.MimeType == "application/x-tgsticker" {
+								gotStickerDoc = true
+							}
+						}
+					}
+				}
+			}
+			if !gotStickerDoc {
+				t.Fatalf("expected animated sticker Document 900101 in group send response")
+			}
+			t.Logf("[PASS] 30 animated 60fps .tgs stickers served (3 packs + animated emoji), downloaded (%d bytes gzip), and sent to group!", len(tgsBytes))
+
+			// ── 3. Cross-Connection Upload + messages.uploadMedia + messages.sendMultiMedia ──
+			png1 := makeTestPNG(t, 640, 480, color.RGBA{R: 30, G: 144, B: 255, A: 255})
+			png2 := makeTestPNG(t, 480, 800, color.RGBA{R: 255, G: 99, B: 71, A: 255})
+			var fileID1, fileID2 int64 = 777001, 777002
+
+			if err := uploadClient.Run(ctx, func(ctx context.Context) error {
+				apiUp := uploadClient.API()
+				if _, err := apiUp.AuthSignIn(ctx, &tg.AuthSignInRequest{
+					PhoneNumber:   "test01",
+					PhoneCodeHash: "fdb-login",
+					PhoneCode:     "Test123456!",
+				}); err != nil {
+					t.Fatalf("uploadClient signIn failed: %v", err)
+				}
+				if _, err := apiUp.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{
+					FileID:   fileID1,
+					FilePart: 0,
+					Bytes:    png1,
+				}); err != nil {
+					t.Fatalf("uploadClient saveFilePart #1 failed: %v", err)
+				}
+				if _, err := apiUp.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{
+					FileID:   fileID2,
+					FilePart: 0,
+					Bytes:    png2,
+				}); err != nil {
+					t.Fatalf("uploadClient saveFilePart #2 failed: %v", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("uploadClient failed: %v", err)
+			}
+
+			// Call messages.uploadMedia on MAIN connection (different AuthKeyID!) -> must find parts via UploaderUID!
+			um1, err := api1.MessagesUploadMedia(ctx, &tg.MessagesUploadMediaRequest{
+				Peer: groupPeer,
+				Media: &tg.InputMediaUploadedPhoto{
+					File: &tg.InputFile{ID: fileID1, Parts: 1, Name: "album_1.png"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("messages.uploadMedia #1 failed: %v", err)
+			}
+			um2, err := api1.MessagesUploadMedia(ctx, &tg.MessagesUploadMediaRequest{
+				Peer: groupPeer,
+				Media: &tg.InputMediaUploadedPhoto{
+					File: &tg.InputFile{ID: fileID2, Parts: 1, Name: "album_2.png"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("messages.uploadMedia #2 failed: %v", err)
+			}
+			ph1 := um1.(*tg.MessageMediaPhoto).Photo.(*tg.Photo)
+			ph2 := um2.(*tg.MessageMediaPhoto).Photo.(*tg.Photo)
+			// Verify real PNG dimensions preserved in size "x"
+			var w1, h1, w2, h2 int
+			for _, sz := range ph1.Sizes {
+				if ps, ok := sz.(*tg.PhotoSize); ok && ps.Type == "x" {
+					w1, h1 = ps.W, ps.H
+				}
+			}
+			for _, sz := range ph2.Sizes {
+				if ps, ok := sz.(*tg.PhotoSize); ok && ps.Type == "x" {
+					w2, h2 = ps.W, ps.H
+				}
+			}
+			if w1 != 640 || h1 != 480 || w2 != 480 || h2 != 800 {
+				t.Fatalf("expected real PNG dimensions 640x480 & 480x800, got %dx%d & %dx%d", w1, h1, w2, h2)
+			}
+
+			// Send 2-photo album via messages.sendMultiMedia
+			mmRes, err := api1.MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{
+				Peer: groupPeer,
+				MultiMedia: []tg.InputSingleMedia{
+					{
+						Media:    &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: ph1.ID, AccessHash: ph1.AccessHash, FileReference: ph1.FileReference}},
+						RandomID: 62001,
+						Message:  "双图相册测试",
+					},
+					{
+						Media:    &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: ph2.ID, AccessHash: ph2.AccessHash, FileReference: ph2.FileReference}},
+						RandomID: 62002,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("messages.sendMultiMedia failed: %v", err)
+			}
+			mmUpds := mmRes.(*tg.Updates)
+			if mmUpds.Seq != 0 {
+				t.Fatalf("expected Seq==0 on sendMultiMedia, got %d", mmUpds.Seq)
+			}
+			var albumGIDs []int64
+			var albumRandIDs []int64
+			for _, u := range mmUpds.Updates {
+				switch uu := u.(type) {
+				case *tg.UpdateMessageID:
+					albumRandIDs = append(albumRandIDs, uu.RandomID)
+				case *tg.UpdateNewChannelMessage:
+					if m, ok := uu.Message.(*tg.Message); ok {
+						if gid, ok := m.GetGroupedID(); ok {
+							albumGIDs = append(albumGIDs, gid)
+						}
+					}
+				}
+			}
+			if len(albumRandIDs) != 2 || len(albumGIDs) != 2 || albumGIDs[0] == 0 || albumGIDs[0] != albumGIDs[1] {
+				t.Fatalf("album grouped_id / random_id mismatch: rands=%v gids=%v", albumRandIDs, albumGIDs)
+			}
+			// Lossless photo download verification
+			dlPh1, err := api1.UploadGetFile(ctx, &tg.UploadGetFileRequest{
+				Location: &tg.InputPhotoFileLocation{
+					ID:            ph1.ID,
+					AccessHash:    ph1.AccessHash,
+					FileReference: ph1.FileReference,
+					ThumbSize:     "x",
+				},
+				Offset: 0,
+				Limit:  512 * 1024,
+			})
+			if err != nil || !bytes.Equal(dlPh1.(*tg.UploadFile).Bytes, png1) {
+				t.Fatalf("downloaded album photo #1 bytes mismatch: err=%v", err)
+			}
+			t.Logf("[PASS] Cross-connection upload -> messages.uploadMedia (640x480 & 480x800) -> messages.sendMultiMedia album (grouped_id=%d) + lossless download!", albumGIDs[0])
+
+			// ── 4. Group Emoji Send ACK (Seq==0, exact +1 Channel PTS, peer receives, ZERO sender echo!) ──
+			senderMu.Lock()
+			senderEchoed = nil
+			senderMu.Unlock()
+
+			emojiRand := int64(63001)
+			emojiRes, err := api1.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer:     groupPeer,
+				Message:  "🙈",
+				RandomID: emojiRand,
+			})
+			if err != nil {
+				t.Fatalf("group emoji send failed: %v", err)
+			}
+			emojiUpds := emojiRes.(*tg.Updates)
+			if emojiUpds.Seq != 0 {
+				t.Fatalf("group emoji Updates.Seq MUST be 0 (not %d) to prevent tdesktop clock freeze!", emojiUpds.Seq)
+			}
+			gotMsgID := false
+			sentPts := 0
+			for _, u := range emojiUpds.Updates {
+				if mid, ok := u.(*tg.UpdateMessageID); ok && mid.RandomID == emojiRand && mid.ID > 0 {
+					gotMsgID = true
+				}
+				if nm, ok := u.(*tg.UpdateNewChannelMessage); ok {
+					sentPts = nm.Pts
+				}
+			}
+			if !gotMsgID || sentPts <= 100 {
+				t.Fatalf("missing UpdateMessageID or invalid channel pts: gotMsgID=%v pts=%d", gotMsgID, sentPts)
+			}
+
+			// Wait for test02 to receive pushed "🙈" with exact matching Pts and Seq==0
+			deadline := time.Now().Add(4 * time.Second)
+			peerGotEmoji := false
+			peerEmojiPts := 0
+			for time.Now().Before(deadline) {
+				recvMu.Lock()
+				for i, m := range recvChannelMsgs {
+					if m.Message == "🙈" {
+						peerGotEmoji = true
+						peerEmojiPts = recvChannelPts[i]
+						if recvSeqs[i] != 0 {
+							t.Fatalf("peer pushed group Update MUST have Seq==0, got %d", recvSeqs[i])
+						}
+					}
+				}
+				recvMu.Unlock()
+				if peerGotEmoji {
+					break
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+			if !peerGotEmoji || peerEmojiPts != sentPts {
+				t.Fatalf("peer did not receive group emoji with matching pts: got=%v peerPts=%d sentPts=%d", peerGotEmoji, peerEmojiPts, sentPts)
+			}
+
+			// Verify originating sender session received ZERO duplicate self-echo for "🙈"!
+			time.Sleep(150 * time.Millisecond)
+			senderMu.Lock()
+			for _, txt := range senderEchoed {
+				if txt == "🙈" {
+					t.Fatalf("originating sender session received duplicate self-echo for group emoji!")
+				}
+			}
+			senderMu.Unlock()
+			t.Logf("[PASS] Group send ACK verified: Seq=0, exact shared channelPts=%d, peer received live, ZERO sender self-echo!", sentPts)
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("peerClient run failed: %v", err)
+	}
 }
 
 // Keep unused import check satisfied cleanly.

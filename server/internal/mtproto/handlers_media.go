@@ -1,10 +1,15 @@
 package mtproto
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"mime"
 	"net/http"
@@ -24,25 +29,27 @@ import (
 func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
 	switch id {
 	case tg.UploadSaveFilePartRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.UploadSaveFilePartRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		g.storeUploadPart(r.session.AuthKeyID64, req.FileID, req.FilePart, 0, req.Bytes)
+		g.storeUploadPart(me.UID, req.FileID, req.FilePart, 0, req.Bytes)
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.UploadSaveBigFilePartRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.UploadSaveBigFilePartRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		g.storeUploadPart(r.session.AuthKeyID64, req.FileID, req.FilePart, req.FileTotalParts, req.Bytes)
+		g.storeUploadPart(me.UID, req.FileID, req.FilePart, req.FileTotalParts, req.Bytes)
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.UploadGetFileRequestTypeID:
@@ -58,15 +65,22 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 	return nil, false, nil
 }
 
-func (g *Gateway) storeUploadPart(authKeyID, fileID int64, partIdx, totalParts int, data []byte) {
+func (g *Gateway) storeUploadPart(uploaderUID string, fileID int64, partIdx, totalParts int, data []byte) {
+	now := time.Now()
 	g.uploadsMu.Lock()
 	defer g.uploadsMu.Unlock()
-	key := uploadKey{AuthKeyID: authKeyID, FileID: fileID}
+	// Evict stale incomplete uploads older than 15 minutes
+	for k, v := range g.uploads {
+		if now.Sub(v.createdAt) > 15*time.Minute {
+			delete(g.uploads, k)
+		}
+	}
+	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
 	buf, ok := g.uploads[key]
 	if !ok {
 		buf = &uploadBuffer{
 			parts:     make(map[int][]byte),
-			createdAt: time.Now(),
+			createdAt: now,
 		}
 		g.uploads[key] = buf
 	}
@@ -76,7 +90,18 @@ func (g *Gateway) storeUploadPart(authKeyID, fileID int64, partIdx, totalParts i
 	buf.parts[partIdx] = append([]byte(nil), data...)
 }
 
-func (g *Gateway) commitInputFile(ctx context.Context, authKeyID int64, uploaderUID string, in tg.InputFileClass, kind, defaultMime string) (*models.MediaFile, error) {
+func detectImageDims(data []byte) (int, int) {
+	if len(data) == 0 {
+		return 0, 0
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
+func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg.InputFileClass, kind, defaultMime string) (*models.MediaFile, int, int, error) {
 	var fileID int64
 	var partsCount int
 	var fileName string
@@ -91,17 +116,17 @@ func (g *Gateway) commitInputFile(ctx context.Context, authKeyID int64, uploader
 		partsCount = f.Parts
 		fileName = f.Name
 	default:
-		return nil, errors.New("unsupported input file type")
+		return nil, 0, 0, errors.New("unsupported input file type")
 	}
 
 	g.uploadsMu.Lock()
-	key := uploadKey{AuthKeyID: authKeyID, FileID: fileID}
+	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
 	buf, ok := g.uploads[key]
 	delete(g.uploads, key)
 	g.uploadsMu.Unlock()
 
 	if !ok || buf == nil {
-		return nil, errors.New("uploaded file parts not found")
+		return nil, 0, 0, errors.New("uploaded file parts not found")
 	}
 	if partsCount <= 0 {
 		partsCount = len(buf.parts)
@@ -110,21 +135,27 @@ func (g *Gateway) commitInputFile(ctx context.Context, authKeyID int64, uploader
 	for i := 0; i < partsCount; i++ {
 		chunk, exists := buf.parts[i]
 		if !exists {
-			return nil, errors.New("missing upload part")
+			return nil, 0, 0, errors.New("missing upload part")
 		}
 		assembled = append(assembled, chunk...)
 	}
 
+	w, h := detectImageDims(assembled)
 	sum := sha256.Sum256(assembled)
 	shaHex := hex.EncodeToString(sum[:])
 
 	// Reuse existing file on SHA-256 deduplication hit!
 	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
-		return existing, nil
+		g.setMediaDims(existing.FileID, w, h)
+		return existing, w, h, nil
 	}
 
 	if strings.TrimSpace(fileName) == "" {
-		fileName = "file.bin"
+		if kind == "image" {
+			fileName = "photo.jpg"
+		} else {
+			fileName = "file.bin"
+		}
 	}
 	mimeType := defaultMime
 	if ext := filepath.Ext(fileName); ext != "" {
@@ -149,13 +180,25 @@ func (g *Gateway) commitInputFile(ctx context.Context, authKeyID int64, uploader
 	if len(ext) > 12 {
 		ext = ""
 	}
+	if ext == "" && strings.HasPrefix(mimeType, "image/") {
+		switch {
+		case strings.Contains(mimeType, "png"):
+			ext = ".png"
+		case strings.Contains(mimeType, "gif"):
+			ext = ".gif"
+		case strings.Contains(mimeType, "webp"):
+			ext = ".webp"
+		default:
+			ext = ".jpg"
+		}
+	}
 	relKey := goFileID + ext
 	fullPath := filepath.Join(mediaDir, relKey)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if err := os.WriteFile(fullPath, assembled, 0o644); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	mf := &models.MediaFile{
@@ -170,12 +213,167 @@ func (g *Gateway) commitInputFile(ctx context.Context, authKeyID int64, uploader
 		CreatedAt:   time.Now(),
 	}
 	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	return mf, nil
+	g.setMediaDims(mf.FileID, w, h)
+	return mf, w, h, nil
+}
+
+// handleUploadMedia handles messages.uploadMedia#14967978 (required for official Telegram Desktop
+// multi-photo albums / sendMultiMedia and pre-uploaded media references).
+func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.MessagesUploadMediaRequest) (bin.Encoder, bool, error) {
+	dcID := g.sessionDC(r)
+	switch media := req.Media.(type) {
+	case *tg.InputMediaUploadedPhoto:
+		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, "image", "image/jpeg")
+		if err != nil {
+			return nil, true, tgerr.New(400, "PHOTO_INVALID")
+		}
+		pid := g.idMap.FileID(mf.FileID)
+		return &tg.MessageMediaPhoto{
+			Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
+		}, true, nil
+
+	case *tg.InputMediaUploadedDocument:
+		kind := "file"
+		for _, attr := range media.Attributes {
+			switch a := attr.(type) {
+			case *tg.DocumentAttributeAudio:
+				if a.Voice {
+					kind = "voice"
+				}
+			case *tg.DocumentAttributeVideo:
+				kind = "video"
+			}
+		}
+		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, kind, media.MimeType)
+		if err != nil {
+			return nil, true, tgerr.New(400, "FILE_INVALID")
+		}
+		did := g.idMap.FileID(mf.FileID)
+		attrs := make([]tg.DocumentAttributeClass, 0, len(media.Attributes)+2)
+		attrs = append(attrs, media.Attributes...)
+		hasFilename := false
+		for _, a := range attrs {
+			if _, ok := a.(*tg.DocumentAttributeFilename); ok {
+				hasFilename = true
+				break
+			}
+		}
+		if !hasFilename {
+			attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: mf.FileName})
+		}
+		if w > 0 && h > 0 && strings.HasPrefix(mf.MimeType, "image/") {
+			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
+		}
+		return &tg.MessageMediaDocument{
+			Document: &tg.Document{
+				ID:            did,
+				AccessHash:    g.idMap.AccessHash("doc", did),
+				FileReference: []byte("fdb"),
+				Date:          int(mf.CreatedAt.Unix()),
+				MimeType:      mf.MimeType,
+				Size:          mf.SizeBytes,
+				DCID:          dcID,
+				Attributes:    attrs,
+			},
+		}, true, nil
+
+	case *tg.InputMediaPhoto:
+		if ip, ok := media.ID.(*tg.InputPhoto); ok {
+			goFileID := g.idMap.ResolveGoFileID(ip.ID)
+			if goFileID != "" {
+				if mf, err := g.store.GetMediaFile(r.ctx, goFileID); err == nil && mf != nil {
+					w, h := g.getMediaDims(mf.FileID)
+					return &tg.MessageMediaPhoto{
+						Photo: g.buildPhotoForDC(ip.ID, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
+					}, true, nil
+				}
+			}
+		}
+		return nil, true, tgerr.New(400, "PHOTO_INVALID")
+
+	case *tg.InputMediaDocument:
+		if idoc, ok := media.ID.(*tg.InputDocument); ok {
+			if item, ok := builtinStickerByID[idoc.ID]; ok {
+				return &tg.MessageMediaDocument{Document: g.buildStickerDocument(item, dcID)}, true, nil
+			}
+			goFileID := g.idMap.ResolveGoFileID(idoc.ID)
+			if goFileID != "" {
+				if mf, err := g.store.GetMediaFile(r.ctx, goFileID); err == nil && mf != nil {
+					return &tg.MessageMediaDocument{
+						Document: &tg.Document{
+							ID:            idoc.ID,
+							AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
+							FileReference: []byte("fdb"),
+							Date:          int(mf.CreatedAt.Unix()),
+							MimeType:      mf.MimeType,
+							Size:          mf.SizeBytes,
+							DCID:          dcID,
+							Attributes:    []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: mf.FileName}},
+						},
+					}, true, nil
+				}
+			}
+		}
+		return nil, true, tgerr.New(400, "DOCUMENT_INVALID")
+
+	default:
+		return nil, true, tgerr.New(400, "MEDIA_INVALID")
+	}
+}
+
+func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
+	if offset < 0 {
+		offset = 0
+	}
+	if int(offset) >= len(raw) {
+		return nil
+	}
+	if limit <= 0 || limit > 1024*1024 {
+		limit = 512 * 1024
+	}
+	end := int(offset) + limit
+	if end > len(raw) {
+		end = len(raw)
+	}
+	return raw[offset:end]
 }
 
 func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
+	// 1. Fast zero-disk RAM path for embedded 60fps animated .tgs stickers & sticker set thumbs!
+	switch loc := req.Location.(type) {
+	case *tg.InputDocumentFileLocation:
+		if raw, ok := lookupBuiltinStickerBytes(loc.ID); ok {
+			return &tg.UploadFile{
+				Type:  &tg.StorageFilePartial{},
+				Mtime: builtinStickerInstall,
+				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+			}, true, nil
+		}
+	case *tg.InputStickerSetThumb:
+		var setID int64
+		switch ss := loc.Stickerset.(type) {
+		case *tg.InputStickerSetID:
+			setID = ss.ID
+		case *tg.InputStickerSetShortName:
+			if p, ok := builtinPackByShort[ss.ShortName]; ok {
+				setID = p.SetID
+			}
+		}
+		if p, ok := builtinPackByID[setID]; ok && len(p.Items) > 0 {
+			if raw, ok := lookupBuiltinStickerBytes(p.Items[0].DocID); ok {
+				return &tg.UploadFile{
+					Type:  &tg.StorageFilePartial{},
+					Mtime: builtinStickerInstall,
+					Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+				}, true, nil
+			}
+		}
+		return nil, true, tgerr.New(404, "STICKERSET_INVALID")
+	}
+
+	// 2. Standard media store path (photos, files, voice notes, videos, avatars)
 	var goFileID string
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
@@ -255,23 +453,38 @@ func storageFileTypeForMime(mt string) tg.StorageFileTypeClass {
 }
 
 func (g *Gateway) buildPhoto(photoID int64, createdAt time.Time, w, h, size int) *tg.Photo {
-	if w <= 0 {
-		w = 800
-	}
-	if h <= 0 {
-		h = 600
+	return g.buildPhotoForDC(photoID, createdAt, w, h, size, g.dcID)
+}
+
+func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size, dcID int) *tg.Photo {
+	if w <= 0 || h <= 0 {
+		w, h = 1024, 768
 	}
 	if size <= 0 {
 		size = 16384
+	}
+	if dcID <= 0 {
+		dcID = g.dcID
+	}
+	// Preserve exact aspect ratio for medium thumbnail ("m") and full size ("x")
+	mw, mh := w, h
+	if mw > 320 || mh > 320 {
+		if mw >= mh {
+			mh = maxInt(1, h*320/w)
+			mw = 320
+		} else {
+			mw = maxInt(1, w*320/h)
+			mh = 320
+		}
 	}
 	return &tg.Photo{
 		ID:            photoID,
 		AccessHash:    g.idMap.AccessHash("photo", photoID),
 		FileReference: []byte("fdb"),
 		Date:          int(createdAt.Unix()),
-		DCID:          g.dcID,
+		DCID:          dcID,
 		Sizes: []tg.PhotoSizeClass{
-			&tg.PhotoSize{Type: "m", W: minInt(w, 320), H: minInt(h, 320), Size: size},
+			&tg.PhotoSize{Type: "m", W: mw, H: mh, Size: size},
 			&tg.PhotoSize{Type: "x", W: w, H: h, Size: size},
 		},
 	}
@@ -279,6 +492,13 @@ func (g *Gateway) buildPhoto(photoID int64, createdAt time.Time, w, h, size int)
 
 func minInt(a, b int) int {
 	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
 		return a
 	}
 	return b

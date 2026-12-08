@@ -65,8 +65,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			MessageLengthMax:        8192,
 			WebfileDCID:             thisDC,
 			SuggestedLangCode:       "zh-hans",
-			LangPackVersion:         1,
-			BaseLangPackVersion:     1,
+			LangPackVersion:         fdbLangPackVersion,
+			BaseLangPackVersion:     fdbLangPackVersion,
 		}
 		return cfg, true, nil
 
@@ -78,10 +78,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.HelpGetNearestDCRequestTypeID:
 		var req tg.HelpGetNearestDCRequest
 		_ = req.Decode(r.buf)
-		thisDC := g.dcID
-		if r.session != nil && r.session.Conn != nil && r.session.Conn.dcID > 0 {
-			thisDC = r.session.Conn.dcID
-		}
+		thisDC := g.sessionDC(r)
 		return &tg.NearestDC{Country: "CN", ThisDC: thisDC, NearestDC: thisDC}, true, nil
 
 	case tg.HelpGetCountriesListRequestTypeID:
@@ -110,6 +107,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.HelpGetPromoDataRequest
 		_ = req.Decode(r.buf)
 		return &tg.HelpPromoDataEmpty{Expires: int(time.Now().Unix()) + 86400}, true, nil
+
+	case tg.HelpGetPremiumPromoRequestTypeID:
+		var req tg.HelpGetPremiumPromoRequest
+		_ = req.Decode(r.buf)
+		return &tg.HelpPremiumPromo{
+			StatusText: "发电报商业版已包含全部核心加密通讯功能",
+		}, true, nil
 
 	case tg.HelpGetPeerColorsRequestTypeID:
 		var req tg.HelpGetPeerColorsRequest
@@ -146,30 +150,52 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			},
 		}, true, nil
 
-	// LangPack (Simplified Chinese zh-hans with FaDianBao branding)
+	// LangPack (Full embedded Simplified Chinese zh-hans + English fallback)
 	case tg.LangpackGetLanguagesRequestTypeID:
 		var req tg.LangpackGetLanguagesRequest
 		_ = req.Decode(r.buf)
-		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLang()}}, true, nil
+		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLang(), fdbEnLang()}}, true, nil
 
 	case tg.LangpackGetLanguageRequestTypeID:
 		var req tg.LangpackGetLanguageRequest
 		_ = req.Decode(r.buf)
-		return fdbZhHansLangPtr(), true, nil
+		return fdbLangByCode(req.LangCode), true, nil
+
+	case tg.LangpackGetLangPackRequestTypeID:
+		var req tg.LangpackGetLangPackRequest
+		_ = req.Decode(r.buf)
+		code := strings.TrimSpace(req.LangCode)
+		if code == "" {
+			code = "zh-hans"
+		}
+		return &tg.LangPackDifference{
+			LangCode:    code,
+			FromVersion: 0,
+			Version:     fdbLangPackVersion,
+			Strings:     fdbLangStrings(code, nil),
+		}, true, nil
 
 	case tg.LangpackGetStringsRequestTypeID:
 		var req tg.LangpackGetStringsRequest
 		_ = req.Decode(r.buf)
-		return &tg.LangPackStringClassVector{Elems: fdbZhHansStrings(req.Keys)}, true, nil
+		return &tg.LangPackStringClassVector{Elems: fdbLangStrings(req.LangCode, req.Keys)}, true, nil
 
 	case tg.LangpackGetDifferenceRequestTypeID:
 		var req tg.LangpackGetDifferenceRequest
 		_ = req.Decode(r.buf)
+		code := strings.TrimSpace(req.LangCode)
+		if code == "" {
+			code = "zh-hans"
+		}
+		var strs []tg.LangPackStringClass
+		if req.FromVersion < fdbLangPackVersion {
+			strs = fdbLangStrings(code, nil)
+		}
 		return &tg.LangPackDifference{
-			LangCode:    "zh-hans",
+			LangCode:    code,
 			FromVersion: req.FromVersion,
-			Version:     1,
-			Strings:     fdbZhHansStrings(nil),
+			Version:     fdbLangPackVersion,
+			Strings:     strs,
 		}, true, nil
 
 	// Account / UI bootstrap RPCs invoked immediately by Telegram Desktop after login
@@ -244,6 +270,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return &tg.AccountSavedRingtones{Hash: 1}, true, nil
 
+	case tg.AccountGetDefaultEmojiStatusesRequestTypeID:
+		var req tg.AccountGetDefaultEmojiStatusesRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountEmojiStatuses{Hash: 1}, true, nil
+
 	case tg.AccountGetReactionsNotifySettingsRequestTypeID:
 		var req tg.AccountGetReactionsNotifySettingsRequest
 		_ = req.Decode(r.buf)
@@ -282,12 +313,16 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetPinnedDialogsRequestTypeID:
 		var req tg.MessagesGetPinnedDialogsRequest
 		_ = req.Decode(r.buf)
+		pts := 100
+		if r.session != nil && r.session.UserUID != "" {
+			pts = g.currentUserPts(r.session.UserUID)
+		}
 		return &tg.MessagesPeerDialogs{
 			State: tg.UpdatesState{
-				Pts:  int(g.ptsCounter.Load()),
+				Pts:  pts,
 				Qts:  int(g.qtsCounter.Load()),
 				Date: int(time.Now().Unix()),
-				Seq:  int(g.seqCounter.Load()),
+				Seq:  0,
 			},
 		}, true, nil
 
@@ -310,6 +345,66 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.MessagesGetRecentReactionsRequest
 		_ = req.Decode(r.buf)
 		return &tg.MessagesReactions{Hash: 1}, true, nil
+
+	case tg.MessagesGetSavedReactionTagsRequestTypeID:
+		var req tg.MessagesGetSavedReactionTagsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesSavedReactionTags{Hash: 1}, true, nil
+
+	case tg.MessagesGetDefaultTagReactionsRequestTypeID:
+		var req tg.MessagesGetDefaultTagReactionsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesReactions{Hash: 1}, true, nil
+
+	case tg.MessagesGetQuickRepliesRequestTypeID:
+		var req tg.MessagesGetQuickRepliesRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesQuickReplies{}, true, nil
+
+	case tg.MessagesGetWebPageRequestTypeID:
+		var req tg.MessagesGetWebPageRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}, true, nil
+
+	case tg.MessagesGetScheduledHistoryRequestTypeID:
+		var req tg.MessagesGetScheduledHistoryRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesMessages{}, true, nil
+
+	case tg.MessagesGetSponsoredMessagesRequestTypeID:
+		var req tg.MessagesGetSponsoredMessagesRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesSponsoredMessagesEmpty{}, true, nil
+
+	case tg.MessagesGetShareThemeBackdropsRequestTypeID:
+		var req tg.MessagesGetShareThemeBackdropsRequest
+		_ = req.Decode(r.buf)
+		return &tg.ShareThemeBackdrops{Hash: 1}, true, nil
+
+	case tg.MessagesGetVoipModelsRequestTypeID:
+		var req tg.MessagesGetVoipModelsRequest
+		_ = req.Decode(r.buf)
+		return &tg.VoipModelVector{}, true, nil
+
+	case tg.MessagesGetTranscriptionModelsRequestTypeID:
+		var req tg.MessagesGetTranscriptionModelsRequest
+		_ = req.Decode(r.buf)
+		return &tg.TranscriptionModelVector{}, true, nil
+
+	case tg.AicomposeGetTonesRequestTypeID:
+		var req tg.AicomposeGetTonesRequest
+		_ = req.Decode(r.buf)
+		return &tg.AicomposeTonesNotModified{}, true, nil
+
+	case tg.MessagesGetEmojiGroupsRequestTypeID:
+		var req tg.MessagesGetEmojiGroupsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+
+	case tg.MessagesGetEmojiStickerGroupsRequestTypeID:
+		var req tg.MessagesGetEmojiStickerGroupsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
 
 	case tg.MessagesGetDefaultHistoryTTLRequestTypeID:
 		var req tg.MessagesGetDefaultHistoryTTLRequest
@@ -336,10 +431,35 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
 
+	case tg.StoriesGetStoriesArchiveRequestTypeID:
+		var req tg.StoriesGetStoriesArchiveRequest
+		_ = req.Decode(r.buf)
+		return &tg.StoriesStories{}, true, nil
+
+	case tg.StoriesGetPinnedStoriesRequestTypeID:
+		var req tg.StoriesGetPinnedStoriesRequest
+		_ = req.Decode(r.buf)
+		return &tg.StoriesStories{}, true, nil
+
+	case tg.StoriesGetAlbumsRequestTypeID:
+		var req tg.StoriesGetAlbumsRequest
+		_ = req.Decode(r.buf)
+		return &tg.StoriesAlbums{Hash: 1}, true, nil
+
 	case tg.PaymentsGetStarsStatusRequestTypeID:
 		var req tg.PaymentsGetStarsStatusRequest
 		_ = req.Decode(r.buf)
 		return &tg.PaymentsStarsStatus{Balance: &tg.StarsAmount{Amount: 0}}, true, nil
+
+	case tg.PaymentsGetStarGiftActiveAuctionsRequestTypeID:
+		var req tg.PaymentsGetStarGiftActiveAuctionsRequest
+		_ = req.Decode(r.buf)
+		return &tg.PaymentsStarGiftActiveAuctions{}, true, nil
+
+	case tg.PaymentsGetSavedStarGiftsRequestTypeID:
+		var req tg.PaymentsGetSavedStarGiftsRequest
+		_ = req.Decode(r.buf)
+		return &tg.PaymentsSavedStarGifts{}, true, nil
 
 	case tg.BotsGetPopularAppBotsRequestTypeID:
 		var req tg.BotsGetPopularAppBotsRequest
@@ -414,100 +534,4 @@ func storeDefaultSettings() models.SystemSettings {
 		InviteGreetingTemplate: models.DefaultInviteGreetingTemplate,
 		Features:               models.DefaultFeatureFlags(),
 	}
-}
-
-func fdbZhHansLang() tg.LangPackLanguage {
-	return tg.LangPackLanguage{
-		Official:        true,
-		Name:            "Chinese (Simplified)",
-		NativeName:      "简体中文 (发电报)",
-		LangCode:        "zh-hans",
-		PluralCode:      "zh",
-		StringsCount:    120,
-		TranslatedCount: 120,
-		TranslationsURL: "https://fadianbao.local/lang/zh-hans",
-	}
-}
-
-func fdbZhHansLangPtr() *tg.LangPackLanguage {
-	l := fdbZhHansLang()
-	return &l
-}
-
-func fdbZhHansStrings(filter []string) []tg.LangPackStringClass {
-	dict := map[string]string{
-		"lng_intro_about":                "欢迎使用发电报原生桌面端。\n极速、安全、稳定加密。",
-		"lng_start_msgs":                 "开始使用发电报",
-		"lng_menu_my_profile":            "我的资料",
-		"lng_menu_contacts":              "联系人",
-		"lng_menu_calls":                 "通话记录",
-		"lng_menu_settings":              "设置",
-		"lng_menu_night_mode":            "夜间模式",
-		"lng_menu_about":                 "关于发电报",
-		"lng_create_group_title":         "新建群组",
-		"lng_create_channel_title":       "新建频道",
-		"lng_saved_messages":             "收藏夹",
-		"lng_archived_name":              "已归档对话",
-		"lng_selected_forward":           "转发",
-		"lng_selected_delete":            "删除",
-		"lng_selected_cancel":            "取消",
-		"lng_selected_clear":             "取消选择",
-		"lng_context_reply_msg":          "回复",
-		"lng_context_edit_msg":           "编辑",
-		"lng_context_pin_msg":            "置顶",
-		"lng_context_unpin_msg":          "取消置顶",
-		"lng_context_copy_text":          "复制文本",
-		"lng_context_forward_msg":        "转发",
-		"lng_context_delete_msg":         "删除",
-		"lng_context_select_msg":         "多选",
-		"lng_message_ph":                 "输入消息...",
-		"lng_dlg_filter":                 "搜索",
-		"lng_status_online":              "在线",
-		"lng_status_offline":             "离线",
-		"lng_status_recently":            "近期在线",
-		"lng_status_lastseen_now":        "刚刚在线",
-		"lng_settings_my_account":        "我的账号",
-		"lng_settings_section_notify":    "通知与声音",
-		"lng_settings_section_privacy":   "隐私与安全",
-		"lng_settings_section_chat_settings": "聊天设置",
-		"lng_settings_section_filters":   "对话分组",
-		"lng_settings_advanced":          "高级设置",
-		"lng_settings_section_devices":   "语音与视频",
-		"lng_settings_power_menu":        "省电模式",
-		"lng_settings_language":          "语言",
-		"lng_settings_logout":            "退出登录",
-		"lng_settings_current_version":   "版本 {version}",
-		"lng_profile_add_contact":        "添加联系人",
-		"lng_profile_send_message":       "发送消息",
-		"lng_polls_public":               "公开投票",
-		"lng_polls_anonymous":            "匿名投票",
-		"lng_polls_create_title":         "发起投票",
-		"lng_polls_submit_votes":         "提交投票",
-		"lng_polls_view_results":         "查看结果",
-		"lng_polls_stop":                 "结束投票",
-		"lng_todo_create_title":          "新建待办清单",
-		"lng_forward_choose":             "转发给...",
-		"lng_forward_send":               "立即转发",
-		"lng_forward_hide_author":        "隐藏发送者姓名",
-		"lng_forward_hide_captions":      "隐藏媒体说明",
-		"lng_sure_delete_selected":       "确定要删除所选消息吗？",
-		"lng_box_delete":                 "删除",
-		"lng_cancel":                     "取消",
-		"lng_box_ok":                     "确定",
-		"lng_close":                      "关闭",
-	}
-	if len(filter) > 0 {
-		out := make([]tg.LangPackStringClass, 0, len(filter))
-		for _, k := range filter {
-			if v, ok := dict[k]; ok {
-				out = append(out, &tg.LangPackString{Key: k, Value: v})
-			}
-		}
-		return out
-	}
-	out := make([]tg.LangPackStringClass, 0, len(dict))
-	for k, v := range dict {
-		out = append(out, &tg.LangPackString{Key: k, Value: v})
-	}
-	return out
 }

@@ -16,16 +16,17 @@ import (
 func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
 	switch id {
 	case tg.UpdatesGetStateRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.UpdatesGetStateRequest
 		_ = req.Decode(r.buf)
 		return &tg.UpdatesState{
-			Pts:         int(g.ptsCounter.Load()),
+			Pts:         g.currentUserPts(me.UID),
 			Qts:         int(g.qtsCounter.Load()),
 			Date:        int(time.Now().Unix()),
-			Seq:         int(g.seqCounter.Load()),
+			Seq:         0,
 			UnreadCount: 0,
 		}, true, nil
 
@@ -37,7 +38,7 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		_ = req.Decode(r.buf)
 		return &tg.UpdatesDifferenceEmpty{
 			Date: int(time.Now().Unix()),
-			Seq:  int(g.seqCounter.Load()),
+			Seq:  0,
 		}, true, nil
 
 	case tg.UpdatesGetChannelDifferenceRequestTypeID:
@@ -46,21 +47,28 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		}
 		var req tg.UpdatesGetChannelDifferenceRequest
 		_ = req.Decode(r.buf)
+		pts := 100
+		if ch, ok := req.Channel.(*tg.InputChannel); ok {
+			if gid := g.idMap.ResolveGroupID(r.ctx, g.store, ch.ChannelID); gid != "" {
+				pts = g.currentChannelPts(gid)
+			}
+		}
 		return &tg.UpdatesChannelDifferenceEmpty{
 			Final: true,
-			Pts:   int(g.ptsCounter.Load()),
+			Pts:   pts,
 		}, true, nil
 	}
 	return nil, false, nil
 }
 
 // pushUpdatesToUsers pushes an MTProto Updates object to all active desktop sessions of targetUIDs.
-func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, buildForUser func(uid string) tg.UpdatesClass) {
+// If excludeSessionID != 0, that originating session is skipped (it already received the RPC result).
+func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, excludeSessionID int64, buildForUser func(uid string) tg.UpdatesClass) {
 	g.mu.RLock()
 	var targets []*liveSession
 	if targetUIDs == nil {
 		for _, sess := range g.liveSessions {
-			if sess.UserUID != "" {
+			if sess.UserUID != "" && (excludeSessionID == 0 || sess.SessionID != excludeSessionID) {
 				targets = append(targets, sess)
 			}
 		}
@@ -68,6 +76,9 @@ func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, buildForUser func(uid 
 		seen := make(map[int64]struct{}, len(targetUIDs))
 		for _, uid := range targetUIDs {
 			for sid, sess := range g.sessionsByUser[uid] {
+				if excludeSessionID != 0 && sid == excludeSessionID {
+					continue
+				}
 				if _, dup := seen[sid]; !dup {
 					seen[sid] = struct{}{}
 					targets = append(targets, sess)
@@ -92,6 +103,20 @@ func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, buildForUser func(uid 
 	}
 }
 
+func (g *Gateway) resolveEventTargets(ctx context.Context, evt wshub.Event, uids []string) []string {
+	if evt.ChannelType != models.ChannelTypeGroup || evt.ChannelID == "" {
+		return uids
+	}
+	grp, err := g.store.GetGroup(ctx, evt.ChannelID)
+	if err != nil || grp == nil || len(grp.MemberUIDs) == 0 {
+		return uids
+	}
+	out := make([]string, 0, len(uids)+len(grp.MemberUIDs))
+	out = append(out, uids...)
+	out = append(out, grp.MemberUIDs...)
+	return out
+}
+
 // onHubEvent bridges real-time events from wshub.Hub (Web Client / REST / Admin / Invite Auto-Greeting)
 // straight into live MTProto 2.0 sessions so FaDianBao.exe receives messages & updates with <10ms latency!
 func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
@@ -106,6 +131,9 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	// Ensure MTProto-only group members (without an active WebSocket tab) always receive live group pushes!
+	uids = g.resolveEventTargets(ctx, evt, uids)
+
 	switch evt.Type {
 	case "user.updated":
 		var p struct {
@@ -119,7 +147,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		if firstName == "" {
 			firstName = p.User.Username
 		}
-		g.pushUpdatesToUsers(uids, func(viewerUID string) tg.UpdatesClass {
+		g.pushUpdatesToUsers(uids, 0, func(viewerUID string) tg.UpdatesClass {
 			tu := g.mapUser(ctx, p.User, viewerUID, false)
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
@@ -130,7 +158,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				},
 				Users: []tg.UserClass{tu},
 				Date:  int(time.Now().Unix()),
-				Seq:   int(g.seqCounter.Add(1)),
+				Seq:   0,
 			}
 		})
 
@@ -149,7 +177,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		} else {
 			st = &tg.UserStatusOffline{WasOnline: int(time.Now().Unix())}
 		}
-		g.pushUpdatesToUsers(uids, func(_ string) tg.UpdatesClass {
+		g.pushUpdatesToUsers(uids, 0, func(_ string) tg.UpdatesClass {
 			return &tg.UpdateShort{
 				Update: &tg.UpdateUserStatus{UserID: tgID, Status: st},
 				Date:   int(time.Now().Unix()),
@@ -162,7 +190,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 			return
 		}
 		fromID := g.idMap.UserID(ctx, g.store, fromUID)
-		g.pushUpdatesToUsers(uids, func(viewerUID string) tg.UpdatesClass {
+		g.pushUpdatesToUsers(uids, 0, func(viewerUID string) tg.UpdatesClass {
 			if viewerUID == fromUID {
 				return nil
 			}
@@ -206,8 +234,11 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		if len(ids) == 0 {
 			return
 		}
-		pts := int(g.ptsCounter.Add(1))
-		g.pushUpdatesToUsers(uids, func(_ string) tg.UpdatesClass {
+		chPts := 0
+		if evt.ChannelType == models.ChannelTypeGroup {
+			chPts = g.nextChannelPts(evt.ChannelID)
+		}
+		g.pushUpdatesToUsers(uids, 0, func(viewerUID string) tg.UpdatesClass {
 			if evt.ChannelType == models.ChannelTypeGroup {
 				gid := g.idMap.GroupID(ctx, g.store, evt.ChannelID)
 				return &tg.Updates{
@@ -215,24 +246,24 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 						&tg.UpdateDeleteChannelMessages{
 							ChannelID: gid,
 							Messages:  ids,
-							Pts:       pts,
+							Pts:       chPts,
 							PtsCount:  1,
 						},
 					},
 					Date: int(time.Now().Unix()),
-					Seq:  int(g.seqCounter.Add(1)),
+					Seq:  0,
 				}
 			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateDeleteMessages{
 						Messages: ids,
-						Pts:      pts,
+						Pts:      g.nextUserPts(viewerUID),
 						PtsCount: 1,
 					},
 				},
 				Date: int(time.Now().Unix()),
-				Seq:  int(g.seqCounter.Add(1)),
+				Seq:  0,
 			}
 		})
 
@@ -255,21 +286,24 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				return
 			}
 			if audit, err := g.store.GetAuditMessage(ctx, targetID); err == nil && audit != nil {
-				pts := int(g.ptsCounter.Add(1))
-				g.pushUpdatesToUsers(uids, func(viewerUID string) tg.UpdatesClass {
+				chPts := 0
+				if audit.ChannelType == models.ChannelTypeGroup {
+					chPts = g.nextChannelPts(audit.ChannelID)
+				}
+				g.pushUpdatesToUsers(uids, 0, func(viewerUID string) tg.UpdatesClass {
 					msg, users, chats := g.mapAuditMessage(ctx, audit, viewerUID)
 					var upd tg.UpdateClass
 					if audit.ChannelType == models.ChannelTypeGroup {
-						upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: pts, PtsCount: 1}
+						upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: chPts, PtsCount: 1}
 					} else {
-						upd = &tg.UpdateEditMessage{Message: msg, Pts: pts, PtsCount: 1}
+						upd = &tg.UpdateEditMessage{Message: msg, Pts: g.nextUserPts(viewerUID), PtsCount: 1}
 					}
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{upd},
 						Users:   users,
 						Chats:   chats,
 						Date:    int(time.Now().Unix()),
-						Seq:     int(g.seqCounter.Add(1)),
+						Seq:     0,
 					}
 				})
 			}
@@ -280,8 +314,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				return
 			}
 			maxID := g.idMap.MsgID(lastID)
-			pts := int(g.ptsCounter.Add(1))
-			g.pushUpdatesToUsers(uids, func(viewerUID string) tg.UpdatesClass {
+			g.pushUpdatesToUsers(uids, 0, func(viewerUID string) tg.UpdatesClass {
 				if viewerUID == readerUID {
 					return nil
 				}
@@ -296,12 +329,12 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 						&tg.UpdateReadHistoryOutbox{
 							Peer:     peer,
 							MaxID:    maxID,
-							Pts:      pts,
+							Pts:      g.nextUserPts(viewerUID),
 							PtsCount: 1,
 						},
 					},
 					Date: int(time.Now().Unix()),
-					Seq:  int(g.seqCounter.Add(1)),
+					Seq:  0,
 				}
 			})
 		case models.MsgTypeRecall, models.MsgTypePin, models.MsgTypeReaction, models.MsgTypePollVote, models.MsgTypeTodoUpdate:
@@ -309,6 +342,8 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 			return
 		default:
 			msgIDStr, _ := payload["message_id"].(string)
+			orig := g.originForMsg(msgIDStr)
+			originSessID := orig.SessionID
 			var audit *models.AuditMessage
 			if msgIDStr != "" {
 				if m, err := g.store.GetAuditMessage(ctx, msgIDStr); err == nil && m != nil {
@@ -330,21 +365,30 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 					CreatedAt:   time.Now(),
 				}
 			}
-			pts := int(g.ptsCounter.Add(1))
-			g.pushUpdatesToUsers(uids, func(viewerUID string) tg.UpdatesClass {
+			// For MTProto-originated group messages, reuse the exact channelPts assigned to this message
+			// so every receiver gets the EXACT same monotonic pts (+1) even during concurrent album sends!
+			chPts := 0
+			if audit.ChannelType == models.ChannelTypeGroup {
+				if orig.ChannelPts > 0 {
+					chPts = orig.ChannelPts
+				} else {
+					chPts = g.nextChannelPts(audit.ChannelID)
+				}
+			}
+			g.pushUpdatesToUsers(uids, originSessID, func(viewerUID string) tg.UpdatesClass {
 				msg, users, chats := g.mapAuditMessage(ctx, audit, viewerUID)
 				var upd tg.UpdateClass
 				if audit.ChannelType == models.ChannelTypeGroup {
-					upd = &tg.UpdateNewChannelMessage{Message: msg, Pts: pts, PtsCount: 1}
+					upd = &tg.UpdateNewChannelMessage{Message: msg, Pts: chPts, PtsCount: 1}
 				} else {
-					upd = &tg.UpdateNewMessage{Message: msg, Pts: pts, PtsCount: 1}
+					upd = &tg.UpdateNewMessage{Message: msg, Pts: g.nextUserPts(viewerUID), PtsCount: 1}
 				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{upd},
 					Users:   users,
 					Chats:   chats,
 					Date:    int(time.Now().Unix()),
-					Seq:     int(g.seqCounter.Add(1)),
+					Seq:     0,
 				}
 			})
 		}

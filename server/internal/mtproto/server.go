@@ -61,10 +61,23 @@ type Gateway struct {
 
 	uploadsMu sync.Mutex
 	uploads   map[uploadKey]*uploadBuffer
+	mediaDims map[string][2]int // goFileID -> [width, height]
+
+	ptsMu      sync.Mutex
+	userPts    map[string]*atomic.Int64 // uid -> monotonic personal pts
+	channelPts map[string]*atomic.Int64 // groupID -> monotonic channel pts
+
+	recentSentMu     sync.Mutex
+	recentSentBySess map[string]recentOrigin // msgID -> originating MTProto sessionID + assigned channelPts
 
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
+}
+
+type recentOrigin struct {
+	SessionID  int64
+	ChannelPts int
 }
 
 type authExportEntry struct {
@@ -114,9 +127,12 @@ type reqCtx struct {
 	buf     *bin.Buffer
 }
 
+// uploadKey scopes in-flight upload.saveFilePart chunks by authenticated UploaderUID + FileID
+// so official Telegram Desktop's separate upload connections (ShiftUploadDcId) share parts
+// seamlessly with the main session connection calling messages.uploadMedia / messages.sendMedia.
 type uploadKey struct {
-	AuthKeyID int64
-	FileID    int64
+	UploaderUID string
+	FileID      int64
 }
 
 type uploadBuffer struct {
@@ -179,11 +195,15 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		dcID:           dcID,
 		publicHost:     pubHost,
 		publicPort:     pubPort,
-		authKeys:       make(map[int64]*authKeyEntry),
-		liveSessions:   make(map[int64]*liveSession),
-		sessionsByUser: make(map[string]map[int64]*liveSession),
-		authExports:    make(map[string]authExportEntry),
-		uploads:        make(map[uploadKey]*uploadBuffer),
+		authKeys:         make(map[int64]*authKeyEntry),
+		liveSessions:     make(map[int64]*liveSession),
+		sessionsByUser:   make(map[string]map[int64]*liveSession),
+		authExports:      make(map[string]authExportEntry),
+		uploads:          make(map[uploadKey]*uploadBuffer),
+		mediaDims:        make(map[string][2]int),
+		userPts:          make(map[string]*atomic.Int64),
+		channelPts:       make(map[string]*atomic.Int64),
+		recentSentBySess: make(map[string]recentOrigin),
 	}
 	g.ptsCounter.Store(100)
 	g.seqCounter.Store(1)
@@ -194,6 +214,108 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		hub.AddEventListener(g.onHubEvent)
 	}
 	return g, nil
+}
+
+func (g *Gateway) sessionDC(r *reqCtx) int {
+	if r != nil && r.session != nil && r.session.Conn != nil && r.session.Conn.dcID > 0 {
+		return r.session.Conn.dcID
+	}
+	return g.dcID
+}
+
+func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
+	g.ptsMu.Lock()
+	defer g.ptsMu.Unlock()
+	c, ok := g.userPts[uid]
+	if !ok {
+		c = &atomic.Int64{}
+		c.Store(100)
+		g.userPts[uid] = c
+	}
+	return c
+}
+
+func (g *Gateway) currentUserPts(uid string) int {
+	return int(g.getUserPtsCounter(uid).Load())
+}
+
+func (g *Gateway) nextUserPts(uid string) int {
+	return int(g.getUserPtsCounter(uid).Add(1))
+}
+
+func (g *Gateway) addUserPts(uid string, delta int) int {
+	if delta <= 0 {
+		delta = 1
+	}
+	return int(g.getUserPtsCounter(uid).Add(int64(delta)))
+}
+
+func (g *Gateway) getChannelPtsCounter(gid string) *atomic.Int64 {
+	g.ptsMu.Lock()
+	defer g.ptsMu.Unlock()
+	c, ok := g.channelPts[gid]
+	if !ok {
+		c = &atomic.Int64{}
+		c.Store(100)
+		g.channelPts[gid] = c
+	}
+	return c
+}
+
+func (g *Gateway) currentChannelPts(gid string) int {
+	return int(g.getChannelPtsCounter(gid).Load())
+}
+
+func (g *Gateway) nextChannelPts(gid string) int {
+	return int(g.getChannelPtsCounter(gid).Add(1))
+}
+
+func (g *Gateway) addChannelPts(gid string, delta int) int {
+	if delta <= 0 {
+		delta = 1
+	}
+	return int(g.getChannelPtsCounter(gid).Add(int64(delta)))
+}
+
+func (g *Gateway) setMediaDims(goFileID string, w, h int) {
+	if goFileID == "" || w <= 0 || h <= 0 {
+		return
+	}
+	g.uploadsMu.Lock()
+	g.mediaDims[goFileID] = [2]int{w, h}
+	g.uploadsMu.Unlock()
+}
+
+func (g *Gateway) getMediaDims(goFileID string) (int, int) {
+	if goFileID == "" {
+		return 0, 0
+	}
+	g.uploadsMu.Lock()
+	d := g.mediaDims[goFileID]
+	g.uploadsMu.Unlock()
+	return d[0], d[1]
+}
+
+func (g *Gateway) markOriginSession(msgID string, sessionID int64, channelPts int) {
+	if msgID == "" || (sessionID == 0 && channelPts == 0) {
+		return
+	}
+	g.recentSentMu.Lock()
+	if len(g.recentSentBySess) > 4096 {
+		g.recentSentBySess = make(map[string]recentOrigin, 256)
+	}
+	g.recentSentBySess[msgID] = recentOrigin{SessionID: sessionID, ChannelPts: channelPts}
+	g.recentSentMu.Unlock()
+}
+
+func (g *Gateway) originForMsg(msgID string) recentOrigin {
+	if msgID == "" {
+		return recentOrigin{}
+	}
+	g.recentSentMu.Lock()
+	orig := g.recentSentBySess[msgID]
+	g.recentSentMu.Unlock()
+	return orig
 }
 
 func loadRSAPrivateKey(path string) (*rsa.PrivateKey, error) {

@@ -160,13 +160,16 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				tu := g.mapUser(r.ctx, u, me.UID, false)
 				userMap[tu.ID] = tu
 			}
-			dialogs = append(dialogs, &tg.Dialog{
+			dlg := &tg.Dialog{
 				Peer:           rp.TGPeer,
 				TopMessage:     topMsgID,
 				ReadInboxMaxID: topMsgID,
 				NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-				Pts:            int(g.ptsCounter.Load()),
-			})
+			}
+			if rp.ChannelType == models.ChannelTypeGroup {
+				dlg.SetPts(g.currentChannelPts(rp.ChannelKey))
+			}
+			dialogs = append(dialogs, dlg)
 		}
 		return &tg.MessagesPeerDialogs{
 			Dialogs:  dialogs,
@@ -174,10 +177,10 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			Chats:    mapValuesChats(chatMap),
 			Users:    mapValuesUsers(userMap),
 			State: tg.UpdatesState{
-				Pts:  int(g.ptsCounter.Load()),
+				Pts:  g.currentUserPts(me.UID),
 				Qts:  int(g.qtsCounter.Load()),
 				Date: int(time.Now().Unix()),
-				Seq:  int(g.seqCounter.Load()),
+				Seq:  0,
 			},
 		}, true, nil
 
@@ -234,7 +237,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				chatMap[ch.ID] = ch
 			}
 			return &tg.MessagesChannelMessages{
-				Pts:      int(g.ptsCounter.Load()),
+				Pts:      g.currentChannelPts(rp.ChannelKey),
 				Count:    len(mapped),
 				Messages: out,
 				Chats:    mapValuesChats(chatMap),
@@ -267,9 +270,15 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		chPts := 100
+		if ic, ok := req.Channel.(*tg.InputChannel); ok {
+			if gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID); gid != "" {
+				chPts = g.currentChannelPts(gid)
+			}
+		}
 		res := g.fetchMessagesByInputIDs(r.ctx, me, req.ID)
 		return &tg.MessagesChannelMessages{
-			Pts:      int(g.ptsCounter.Load()),
+			Pts:      chPts,
 			Count:    len(res.Messages),
 			Messages: res.Messages,
 			Chats:    res.Chats,
@@ -311,7 +320,18 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if replyGoID != "" {
 			payload["reply_to_msg_id"] = replyGoID
 		}
-		return g.persistAndFanoutMessage(r.ctx, me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
+		return g.persistAndFanoutMessage(r.ctx, r.session.SessionID, me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
+
+	case tg.MessagesUploadMediaRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesUploadMediaRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return g.handleUploadMedia(r, me, &req)
 
 	case tg.MessagesSendMediaRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -329,7 +349,25 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
 			return nil, true, err
 		}
-		return g.handleSendMedia(r.ctx, r.session.AuthKeyID64, me, rp, &req)
+		return g.handleSendMedia(r, me, rp, &req)
+
+	case tg.MessagesSendMultiMediaRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSendMultiMediaRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+			return nil, true, err
+		}
+		return g.handleSendMultiMedia(r, me, rp, &req)
 
 	// PRIORITY #1 FOR NATIVE DRAG MULTI-SELECT: Batch Forward Messages (with DropAuthor & DropMediaCaptions!)
 	case tg.MessagesForwardMessagesRequestTypeID:
@@ -341,7 +379,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		return g.handleForwardMessages(r.ctx, me, &req)
+		return g.handleForwardMessages(r.ctx, r.session.SessionID, me, &req)
 
 	// PRIORITY #1 FOR NATIVE DRAG MULTI-SELECT: Batch Delete / Recall Messages (DM + Group)
 	case tg.MessagesDeleteMessagesRequestTypeID:
@@ -413,11 +451,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			_ = g.hub.SendMessage(r.ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
 		}
 		msg, us, cs := g.mapAuditMessage(r.ctx, orig, me.UID)
-		pts := int(g.ptsCounter.Add(1))
 		var upd tg.UpdateClass
 		if rp.ChannelType == models.ChannelTypeGroup {
+			pts := g.nextChannelPts(rp.ChannelKey)
 			upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: pts, PtsCount: 1}
 		} else {
+			pts := g.nextUserPts(me.UID)
 			upd = &tg.UpdateEditMessage{Message: msg, Pts: pts, PtsCount: 1}
 		}
 		return &tg.Updates{
@@ -425,7 +464,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			Users:   us,
 			Chats:   cs,
 			Date:    int(time.Now().Unix()),
-			Seq:     int(g.seqCounter.Add(1)),
+			Seq:     0,
 		}, true, nil
 
 	case tg.MessagesReadHistoryRequestTypeID:
@@ -441,7 +480,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			g.markReadAndNotify(r.ctx, me, rp, req.MaxID)
 		}
 		return &tg.MessagesAffectedMessages{
-			Pts:      int(g.ptsCounter.Add(1)),
+			Pts:      g.nextUserPts(me.UID),
 			PtsCount: 1,
 		}, true, nil
 
@@ -512,7 +551,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				_, _ = g.store.ToggleReaction(r.ctx, goMsgID, me.UID, re.Emoticon)
 			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
 
 	case tg.MessagesSearchRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -538,7 +577,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			Query:       req.Q,
 			Limit:       limit,
 		})
-		return g.wrapSearchResults(r.ctx, me, found, total, rp.ChannelType == models.ChannelTypeGroup), true, nil
+		return g.wrapSearchResults(r.ctx, me, found, total, rp.ChannelType == models.ChannelTypeGroup, rp.ChannelKey), true, nil
 
 	case tg.MessagesSearchGlobalRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -558,7 +597,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			Query:   req.Q,
 			Limit:   limit,
 		})
-		return g.wrapSearchResults(r.ctx, me, found, total, false), true, nil
+		return g.wrapSearchResults(r.ctx, me, found, total, false, ""), true, nil
 
 	case tg.MessagesUpdatePinnedMessageRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -583,7 +622,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
 
 	case tg.MessagesSaveDraftRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -610,7 +649,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		var req tg.MessagesGetAllDraftsRequest
 		_ = req.Decode(r.buf)
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
 
 	// Groups & Channels
 	case tg.MessagesGetChatsRequestTypeID:
@@ -685,10 +724,23 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				CanSetUsername:      grp.OwnerUID == me.UID || models.IsAdminRole(me.Role),
 				NotifySettings:      tg.PeerNotifySettings{ShowPreviews: true},
 				ChatPhoto:           &tg.PhotoEmpty{ID: 0},
-				Pts:                 int(g.ptsCounter.Load()),
+				Pts:                 g.currentChannelPts(gid),
 			},
 			Chats: []tg.ChatClass{ch},
 			Users: []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
+		}, true, nil
+
+	case tg.ChannelsGetSendAsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsGetSendAsRequest
+		_ = req.Decode(r.buf)
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		return &tg.ChannelsSendAsPeers{
+			Peers: []tg.SendAsPeer{{Peer: &tg.PeerUser{UserID: meTG.ID}}},
+			Users: []tg.UserClass{meTG},
 		}, true, nil
 
 	case tg.ChannelsGetParticipantsRequestTypeID:
@@ -768,7 +820,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			Chats:   []tg.ChatClass{ch},
 			Users:   []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
 			Date:    int(time.Now().Unix()),
-			Seq:     int(g.seqCounter.Add(1)),
+			Seq:     0,
 		}, true, nil
 
 	case tg.ChannelsInviteToChannelRequestTypeID:
@@ -796,17 +848,92 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			_ = g.store.AddGroupMembers(r.ctx, gid, addUIDs)
 		}
 		return &tg.MessagesInvitedUsers{
-			Updates: &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))},
+			Updates: &tg.Updates{Date: int(time.Now().Unix()), Seq: 0},
 		}, true, nil
 
-	// Stickers & GIFs
+	// Stickers & GIFs (30 embedded 60fps Lottie .tgs stickers across 3 official packs + animated emoji)
 	case tg.MessagesGetAllStickersRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetAllStickersRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesAllStickers{Hash: 1, Sets: []tg.StickerSet{}}, true, nil
+		const allStickersHash int64 = 900130
+		if req.Hash == allStickersHash {
+			return &tg.MessagesAllStickersNotModified{}, true, nil
+		}
+		return &tg.MessagesAllStickers{
+			Hash: allStickersHash,
+			Sets: g.buildAllStickerSets(g.sessionDC(r)),
+		}, true, nil
+
+	case tg.MessagesGetStickerSetRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetStickerSetRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if set, ok := g.resolveStickerSetRequest(req.Stickerset, g.sessionDC(r)); ok {
+			return set, true, nil
+		}
+		return nil, true, tgerr.New(400, "STICKERSET_INVALID")
+
+	case tg.MessagesGetStickersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetStickersRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		dcID := g.sessionDC(r)
+		targetEmoji := strings.TrimSpace(req.Emoticon)
+		var matched []tg.DocumentClass
+		for _, p := range builtinStickerPacks {
+			for _, item := range p.Items {
+				if targetEmoji == "" || item.Emoji == targetEmoji {
+					matched = append(matched, g.buildStickerDocument(item, dcID))
+				}
+			}
+		}
+		return &tg.MessagesStickers{
+			Hash:     900130,
+			Stickers: matched,
+		}, true, nil
+
+	case tg.MessagesGetFeaturedStickersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetFeaturedStickersRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesFeaturedStickers{Hash: 1}, true, nil
+
+	case tg.MessagesGetEmojiStickersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetEmojiStickersRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesAllStickers{Hash: 1}, true, nil
+
+	case tg.MessagesGetFeaturedEmojiStickersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetFeaturedEmojiStickersRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesFeaturedStickers{Hash: 1}, true, nil
+
+	case tg.MessagesGetArchivedStickersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetArchivedStickersRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesArchivedStickers{Count: 0}, true, nil
 
 	case tg.MessagesGetFavedStickersRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {
@@ -877,7 +1004,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				},
 			},
 			Date: int(time.Now().Unix()),
-			Seq:  int(g.seqCounter.Add(1)),
+			Seq:  0,
 		}, true, nil
 
 	case tg.MessagesGetPollResultsRequestTypeID:
@@ -902,13 +1029,13 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 								&tg.UpdateMessagePoll{PollID: tgPoll.ID, Poll: *tgPoll, Results: *tgResults},
 							},
 							Date: int(time.Now().Unix()),
-							Seq:  int(g.seqCounter.Add(1)),
+							Seq:  0,
 						}, true, nil
 					}
 				}
 			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
 
 	case tg.MessagesToggleTodoCompletedRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -937,21 +1064,24 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if updated != nil {
 			if audit, err := g.store.GetAuditMessage(r.ctx, goMsgID); err == nil && audit != nil {
 				msg, us, cs := g.mapAuditMessage(r.ctx, audit, me.UID)
-				pts := int(g.ptsCounter.Add(1))
-				var upd tg.UpdateClass = &tg.UpdateEditMessage{Message: msg, Pts: pts, PtsCount: 1}
+				var upd tg.UpdateClass
 				if audit.ChannelType == models.ChannelTypeGroup {
+					pts := g.nextChannelPts(audit.ChannelID)
 					upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: pts, PtsCount: 1}
+				} else {
+					pts := g.nextUserPts(me.UID)
+					upd = &tg.UpdateEditMessage{Message: msg, Pts: pts, PtsCount: 1}
 				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{upd},
 					Users:   us,
 					Chats:   cs,
 					Date:    int(time.Now().Unix()),
-					Seq:     int(g.seqCounter.Add(1)),
+					Seq:     0,
 				}, true, nil
 			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: int(g.seqCounter.Add(1))}, true, nil
+		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
 	}
 	return nil, false, nil
 }
@@ -984,8 +1114,36 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 	return nil
 }
 
+func (g *Gateway) checkMediaAllowed(ctx context.Context, me *models.User, kind string) error {
+	settings, _ := g.store.GetSettings(ctx)
+	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+	if adminBypass {
+		return nil
+	}
+	switch kind {
+	case "image":
+		if !settings.Features.AllowSendImage {
+			return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+		}
+	case "voice":
+		if !settings.Features.AllowSendVoice {
+			return tgerr.New(403, "CHAT_SEND_VOICES_FORBIDDEN")
+		}
+	case "video":
+		if !settings.Features.AllowSendVideo {
+			return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+		}
+	case "file":
+		if !settings.Features.AllowSendFile {
+			return tgerr.New(403, "CHAT_SEND_DOCS_FORBIDDEN")
+		}
+	}
+	return nil
+}
+
 func (g *Gateway) persistAndFanoutMessage(
 	ctx context.Context,
+	originSessionID int64,
 	me *models.User,
 	rp *resolvedPeer,
 	msgID string,
@@ -1007,13 +1165,23 @@ func (g *Gateway) persistAndFanoutMessage(
 		return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
 	}
 
+	// Assign exact monotonic PTS BEFORE fanout and record origin session + channelPts so
+	// onHubEvent skips echoing back to this originating session and uses the exact same PTS for receivers.
+	var pts int
+	if rp.ChannelType == models.ChannelTypeGroup {
+		pts = g.nextChannelPts(rp.ChannelKey)
+		g.markOriginSession(msgID, originSessionID, pts)
+	} else {
+		pts = g.nextUserPts(me.UID)
+		g.markOriginSession(msgID, originSessionID, 0)
+	}
+
 	// Fan out via shared wshub.Hub (delivers to Web Client + other online Desktop sessions!)
 	if g.hub != nil {
 		_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, rawBytes)
 	}
 
 	tgMsg, users, chats := g.mapAuditMessage(ctx, audit, me.UID)
-	pts := int(g.ptsCounter.Add(1))
 	var newUpd tg.UpdateClass
 	if rp.ChannelType == models.ChannelTypeGroup {
 		newUpd = &tg.UpdateNewChannelMessage{Message: tgMsg, Pts: pts, PtsCount: 1}
@@ -1030,25 +1198,26 @@ func (g *Gateway) persistAndFanoutMessage(
 		Users:   users,
 		Chats:   chats,
 		Date:    int(time.Now().Unix()),
-		Seq:     int(g.seqCounter.Add(1)),
+		Seq:     0,
 	}, true, nil
 }
 
-func (g *Gateway) handleSendMedia(
+func (g *Gateway) buildMediaPayloadFromInput(
 	ctx context.Context,
-	authKeyID int64,
 	me *models.User,
-	rp *resolvedPeer,
-	req *tg.MessagesSendMediaRequest,
-) (*tg.Updates, bool, error) {
-	msgID := uuid.NewString()
-	nowISO := time.Now().UTC().Format(time.RFC3339)
-
-	switch media := req.Media.(type) {
+	msgID string,
+	caption string,
+	mediaIn tg.InputMediaClass,
+	nowISO string,
+) (int, map[string]any, error) {
+	switch media := mediaIn.(type) {
 	case *tg.InputMediaUploadedPhoto:
-		mf, err := g.commitInputFile(ctx, authKeyID, me.UID, media.File, "image", "image/jpeg")
+		if err := g.checkMediaAllowed(ctx, me, "image"); err != nil {
+			return 0, nil, err
+		}
+		mf, w, h, err := g.commitInputFile(ctx, me.UID, media.File, "image", "image/jpeg")
 		if err != nil {
-			return nil, true, tgerr.New(400, "PHOTO_INVALID")
+			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
 		}
 		payload := map[string]any{
 			"type":          models.MsgTypeImage,
@@ -1056,7 +1225,7 @@ func (g *Gateway) handleSendMedia(
 			"from_uid":      me.UID,
 			"from_name":     me.Nickname,
 			"from_username": me.Username,
-			"text":          req.Message,
+			"text":          caption,
 			"file_id":       mf.FileID,
 			"url":           "/api/v1/media/" + mf.FileID,
 			"file_name":     mf.FileName,
@@ -1064,7 +1233,48 @@ func (g *Gateway) handleSendMedia(
 			"size_bytes":    mf.SizeBytes,
 			"sent_at":       nowISO,
 		}
-		return g.persistAndFanoutMessage(ctx, me, rp, msgID, models.MsgTypeImage, payload, req.RandomID)
+		if w > 0 && h > 0 {
+			payload["width"] = w
+			payload["height"] = h
+		}
+		return models.MsgTypeImage, payload, nil
+
+	case *tg.InputMediaPhoto:
+		if err := g.checkMediaAllowed(ctx, me, "image"); err != nil {
+			return 0, nil, err
+		}
+		ip, ok := media.ID.(*tg.InputPhoto)
+		if !ok {
+			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
+		}
+		goFileID := g.idMap.ResolveGoFileID(ip.ID)
+		if goFileID == "" {
+			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
+		}
+		mf, err := g.store.GetMediaFile(ctx, goFileID)
+		if err != nil || mf == nil {
+			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
+		}
+		w, h := g.getMediaDims(mf.FileID)
+		payload := map[string]any{
+			"type":          models.MsgTypeImage,
+			"message_id":    msgID,
+			"from_uid":      me.UID,
+			"from_name":     me.Nickname,
+			"from_username": me.Username,
+			"text":          caption,
+			"file_id":       mf.FileID,
+			"url":           "/api/v1/media/" + mf.FileID,
+			"file_name":     mf.FileName,
+			"mime_type":     mf.MimeType,
+			"size_bytes":    mf.SizeBytes,
+			"sent_at":       nowISO,
+		}
+		if w > 0 && h > 0 {
+			payload["width"] = w
+			payload["height"] = h
+		}
+		return models.MsgTypeImage, payload, nil
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
@@ -1084,9 +1294,12 @@ func (g *Gateway) handleSendMedia(
 				durationMS = int64(a.Duration * 1000)
 			}
 		}
-		mf, err := g.commitInputFile(ctx, authKeyID, me.UID, media.File, kind, media.MimeType)
+		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
+			return 0, nil, err
+		}
+		mf, w, h, err := g.commitInputFile(ctx, me.UID, media.File, kind, media.MimeType)
 		if err != nil {
-			return nil, true, tgerr.New(400, "FILE_INVALID")
+			return 0, nil, tgerr.New(400, "FILE_INVALID")
 		}
 		payload := map[string]any{
 			"type":          msgType,
@@ -1094,7 +1307,7 @@ func (g *Gateway) handleSendMedia(
 			"from_uid":      me.UID,
 			"from_name":     me.Nickname,
 			"from_username": me.Username,
-			"text":          req.Message,
+			"text":          caption,
 			"file_id":       mf.FileID,
 			"url":           "/api/v1/media/" + mf.FileID,
 			"file_name":     mf.FileName,
@@ -1103,8 +1316,109 @@ func (g *Gateway) handleSendMedia(
 			"duration_ms":   durationMS,
 			"sent_at":       nowISO,
 		}
-		return g.persistAndFanoutMessage(ctx, me, rp, msgID, msgType, payload, req.RandomID)
+		if w > 0 && h > 0 {
+			payload["width"] = w
+			payload["height"] = h
+		}
+		return msgType, payload, nil
 
+	case *tg.InputMediaDocument:
+		idoc, ok := media.ID.(*tg.InputDocument)
+		if !ok {
+			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
+		}
+		// 1. Check built-in 60fps Lottie animated .tgs sticker packs first!
+		if item, ok := builtinStickerByID[idoc.ID]; ok {
+			payload := map[string]any{
+				"type":          models.MsgTypeSticker,
+				"message_id":    msgID,
+				"from_uid":      me.UID,
+				"from_name":     me.Nickname,
+				"from_username": me.Username,
+				"text":          item.Emoji,
+				"emoji":         item.Emoji,
+				"sticker_id":    strconv.FormatInt(item.DocID, 10),
+				"sticker_url":   "./stickers/tg_placeholder/" + item.FileName,
+				"is_lottie":     true,
+				"sent_at":       nowISO,
+			}
+			return models.MsgTypeSticker, payload, nil
+		}
+		// 2. Pre-uploaded document reference (via messages.uploadMedia or forward)
+		goFileID := g.idMap.ResolveGoFileID(idoc.ID)
+		if goFileID == "" {
+			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
+		}
+		mf, err := g.store.GetMediaFile(ctx, goFileID)
+		if err != nil || mf == nil {
+			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
+		}
+		kind := mf.Kind
+		msgType := models.MsgTypeFile
+		switch kind {
+		case "voice":
+			msgType = models.MsgTypeVoice
+		case "video":
+			msgType = models.MsgTypeVideoNote
+		case "image":
+			msgType = models.MsgTypeImage
+		default:
+			kind = "file"
+		}
+		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
+			return 0, nil, err
+		}
+		w, h := g.getMediaDims(mf.FileID)
+		payload := map[string]any{
+			"type":          msgType,
+			"message_id":    msgID,
+			"from_uid":      me.UID,
+			"from_name":     me.Nickname,
+			"from_username": me.Username,
+			"text":          caption,
+			"file_id":       mf.FileID,
+			"url":           "/api/v1/media/" + mf.FileID,
+			"file_name":     mf.FileName,
+			"mime_type":     mf.MimeType,
+			"size_bytes":    mf.SizeBytes,
+			"sent_at":       nowISO,
+		}
+		if w > 0 && h > 0 {
+			payload["width"] = w
+			payload["height"] = h
+		}
+		return msgType, payload, nil
+	}
+	return 0, nil, nil
+}
+
+func (g *Gateway) handleSendMedia(
+	r *reqCtx,
+	me *models.User,
+	rp *resolvedPeer,
+	req *tg.MessagesSendMediaRequest,
+) (*tg.Updates, bool, error) {
+	ctx := r.ctx
+	msgID := uuid.NewString()
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	var replyGoID string
+	if rt, ok := req.GetReplyTo(); ok {
+		if rtm, ok := rt.(*tg.InputReplyToMessage); ok && rtm.ReplyToMsgID > 0 {
+			replyGoID = g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID)
+		}
+	}
+
+	if msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, req.Message, req.Media, nowISO); err != nil {
+		return nil, true, err
+	} else if payload != nil {
+		if replyGoID != "" {
+			payload["reply_to_msg_id"] = replyGoID
+		}
+		return g.persistAndFanoutMessage(ctx, r.session.SessionID, me, rp, msgID, msgType, payload, req.RandomID)
+	}
+
+	switch media := req.Media.(type) {
 	case *tg.InputMediaPoll:
 		opts := make([]models.PollOption, 0, len(media.Poll.Answers))
 		for i, ans := range media.Poll.Answers {
@@ -1135,7 +1449,10 @@ func (g *Gateway) handleSendMedia(
 			"poll":       poll,
 			"sent_at":    nowISO,
 		}
-		return g.persistAndFanoutMessage(ctx, me, rp, msgID, models.MsgTypePoll, payload, req.RandomID)
+		if replyGoID != "" {
+			payload["reply_to_msg_id"] = replyGoID
+		}
+		return g.persistAndFanoutMessage(ctx, r.session.SessionID, me, rp, msgID, models.MsgTypePoll, payload, req.RandomID)
 
 	case *tg.InputMediaTodo:
 		items := make([]models.TodoItem, 0, len(media.Todo.List))
@@ -1168,7 +1485,10 @@ func (g *Gateway) handleSendMedia(
 			"todo":       todo,
 			"sent_at":    nowISO,
 		}
-		return g.persistAndFanoutMessage(ctx, me, rp, msgID, models.MsgTypeTodoList, payload, req.RandomID)
+		if replyGoID != "" {
+			payload["reply_to_msg_id"] = replyGoID
+		}
+		return g.persistAndFanoutMessage(ctx, r.session.SessionID, me, rp, msgID, models.MsgTypeTodoList, payload, req.RandomID)
 
 	default:
 		// Graceful fallback to caption text
@@ -1179,11 +1499,103 @@ func (g *Gateway) handleSendMedia(
 			"text":       req.Message,
 			"sent_at":    nowISO,
 		}
-		return g.persistAndFanoutMessage(ctx, me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
+		if replyGoID != "" {
+			payload["reply_to_msg_id"] = replyGoID
+		}
+		return g.persistAndFanoutMessage(ctx, r.session.SessionID, me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
 	}
 }
 
-func (g *Gateway) handleForwardMessages(ctx context.Context, me *models.User, req *tg.MessagesForwardMessagesRequest) (*tg.Updates, bool, error) {
+func (g *Gateway) handleSendMultiMedia(
+	r *reqCtx,
+	me *models.User,
+	rp *resolvedPeer,
+	req *tg.MessagesSendMultiMediaRequest,
+) (*tg.Updates, bool, error) {
+	ctx := r.ctx
+	if len(req.MultiMedia) == 0 {
+		return nil, true, tgerr.New(400, "MULTI_MEDIA_EMPTY")
+	}
+
+	var replyGoID string
+	if rt, ok := req.GetReplyTo(); ok {
+		if rtm, ok := rt.(*tg.InputReplyToMessage); ok && rtm.ReplyToMsgID > 0 {
+			replyGoID = g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID)
+		}
+	}
+
+	groupedID := time.Now().UnixNano()
+	groupedIDStr := strconv.FormatInt(groupedID, 10)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	var allUpdates []tg.UpdateClass
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+
+	for i, item := range req.MultiMedia {
+		msgID := uuid.NewString()
+		msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, item.Message, item.Media, nowISO)
+		if err != nil {
+			return nil, true, err
+		}
+		if payload == nil {
+			return nil, true, tgerr.New(400, "MEDIA_INVALID")
+		}
+		// Store grouped_id as decimal string so encoding/json float64 unmarshaling never loses 64-bit precision
+		payload["grouped_id"] = groupedIDStr
+		if i == 0 && replyGoID != "" {
+			payload["reply_to_msg_id"] = replyGoID
+		}
+
+		rawBytes, _ := json.Marshal(payload)
+		audit := &models.AuditMessage{
+			MessageID:   msgID,
+			ChannelID:   rp.ChannelKey,
+			ChannelType: rp.ChannelType,
+			FromUID:     me.UID,
+			MsgType:     msgType,
+			PayloadJSON: string(rawBytes),
+			CreatedAt:   time.Now(),
+		}
+		if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
+			return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
+		}
+
+		var pts int
+		if rp.ChannelType == models.ChannelTypeGroup {
+			pts = g.nextChannelPts(rp.ChannelKey)
+			g.markOriginSession(msgID, r.session.SessionID, pts)
+		} else {
+			pts = g.nextUserPts(me.UID)
+			g.markOriginSession(msgID, r.session.SessionID, 0)
+		}
+
+		if g.hub != nil {
+			_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, rawBytes)
+		}
+
+		tgMsg, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+		collectUsersAndChats(userMap, chatMap, us, cs)
+		if item.RandomID != 0 {
+			allUpdates = append(allUpdates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: item.RandomID})
+		}
+		if rp.ChannelType == models.ChannelTypeGroup {
+			allUpdates = append(allUpdates, &tg.UpdateNewChannelMessage{Message: tgMsg, Pts: pts, PtsCount: 1})
+		} else {
+			allUpdates = append(allUpdates, &tg.UpdateNewMessage{Message: tgMsg, Pts: pts, PtsCount: 1})
+		}
+	}
+
+	return &tg.Updates{
+		Updates: allUpdates,
+		Users:   mapValuesUsers(userMap),
+		Chats:   mapValuesChats(chatMap),
+		Date:    int(time.Now().Unix()),
+		Seq:     0,
+	}, true, nil
+}
+
+func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionID int64, me *models.User, req *tg.MessagesForwardMessagesRequest) (*tg.Updates, bool, error) {
 	settings, _ := g.store.GetSettings(ctx)
 	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
 	if !settings.Features.AllowForwardMessages && !adminBypass {
@@ -1279,13 +1691,22 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, me *models.User, re
 		if err := g.store.SaveAuditMessage(ctx, newAudit); err != nil {
 			continue
 		}
+
+		var pts int
+		if toRP.ChannelType == models.ChannelTypeGroup {
+			pts = g.nextChannelPts(toRP.ChannelKey)
+			g.markOriginSession(newMsgID, originSessionID, pts)
+		} else {
+			pts = g.nextUserPts(me.UID)
+			g.markOriginSession(newMsgID, originSessionID, 0)
+		}
+
 		if g.hub != nil {
 			_ = g.hub.SendMessage(ctx, me.UID, toRP.TargetID, toRP.ChannelType, rawBytes)
 		}
 
 		tgMsg, us, cs := g.mapAuditMessage(ctx, newAudit, me.UID)
 		collectUsersAndChats(userMap, chatMap, us, cs)
-		pts := int(g.ptsCounter.Add(1))
 		if randID != 0 {
 			allUpdates = append(allUpdates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: randID})
 		}
@@ -1301,7 +1722,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, me *models.User, re
 		Users:   mapValuesUsers(userMap),
 		Chats:   mapValuesChats(chatMap),
 		Date:    int(time.Now().Unix()),
-		Seq:     int(g.seqCounter.Add(1)),
+		Seq:     0,
 	}, true, nil
 }
 
@@ -1354,9 +1775,16 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 			})
 		}
 	}
+	ptsCount := maxInt(len(deletedGoIDs), 1)
+	var pts int
+	if channelType == models.ChannelTypeGroup && groupID != "" {
+		pts = g.addChannelPts(groupID, ptsCount)
+	} else {
+		pts = g.addUserPts(me.UID, ptsCount)
+	}
 	return &tg.MessagesAffectedMessages{
-		Pts:      int(g.ptsCounter.Add(1)),
-		PtsCount: maxInt(len(deletedGoIDs), 1),
+		Pts:      pts,
+		PtsCount: ptsCount,
 	}, true, nil
 }
 
@@ -1413,13 +1841,14 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 				messages = append(messages, m)
 				collectUsersAndChats(userMap, chatMap, us, cs)
 			}
-			dialogs = append(dialogs, &tg.Dialog{
+			dlg := &tg.Dialog{
 				Peer:           &tg.PeerChannel{ChannelID: ch.ID},
 				TopMessage:     topID,
 				ReadInboxMaxID: topID,
 				NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-				Pts:            int(g.ptsCounter.Load()),
-			})
+			}
+			dlg.SetPts(g.currentChannelPts(grp.GroupID))
+			dialogs = append(dialogs, dlg)
 		} else {
 			u, err := g.store.GetUserByUID(ctx, d.ChannelID)
 			if err != nil || u == nil {
@@ -1440,7 +1869,6 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 				TopMessage:     topID,
 				ReadInboxMaxID: topID,
 				NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-				Pts:            int(g.ptsCounter.Load()),
 			})
 		}
 	}
@@ -1468,11 +1896,12 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, lim
 			}
 			ch := g.mapChannel(ctx, &groups[i], me.UID)
 			chatMap[ch.ID] = ch
-			dialogs = append(dialogs, &tg.Dialog{
+			dlg := &tg.Dialog{
 				Peer:           &tg.PeerChannel{ChannelID: ch.ID},
 				NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-				Pts:            int(g.ptsCounter.Load()),
-			})
+			}
+			dlg.SetPts(g.currentChannelPts(groups[i].GroupID))
+			dialogs = append(dialogs, dlg)
 		}
 	}
 
@@ -1506,7 +1935,7 @@ func (g *Gateway) fetchMessagesByInputIDs(ctx context.Context, me *models.User, 
 	}
 }
 
-func (g *Gateway) wrapSearchResults(ctx context.Context, me *models.User, found []models.AuditMessage, total int, isChannel bool) bin.Encoder {
+func (g *Gateway) wrapSearchResults(ctx context.Context, me *models.User, found []models.AuditMessage, total int, isChannel bool, channelKey string) bin.Encoder {
 	var msgs []tg.MessageClass
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
@@ -1516,8 +1945,12 @@ func (g *Gateway) wrapSearchResults(ctx context.Context, me *models.User, found 
 		collectUsersAndChats(userMap, chatMap, us, cs)
 	}
 	if isChannel {
+		pts := 100
+		if channelKey != "" {
+			pts = g.currentChannelPts(channelKey)
+		}
 		return &tg.MessagesChannelMessages{
-			Pts:      int(g.ptsCounter.Load()),
+			Pts:      pts,
 			Count:    total,
 			Messages: msgs,
 			Chats:    mapValuesChats(chatMap),
@@ -1612,6 +2045,9 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 	if audit.IsEdited {
 		msg.EditDate = int(audit.CreatedAt.Unix())
 	}
+	if gid := asInt64(payload["grouped_id"]); gid != 0 {
+		msg.SetGroupedID(gid)
+	}
 	if replyGo, _ := payload["reply_to_msg_id"].(string); replyGo != "" {
 		if replyNum := g.idMap.MsgID(replyGo); replyNum > 0 {
 			msg.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: replyNum}
@@ -1632,7 +2068,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 		msg.SetFwdFrom(fwd)
 	}
 
-	// Map Media attachments (Photo, File, Voice, Video, Poll, TodoList)
+	// Map Media attachments (Photo, File, Voice, Video, Sticker, Poll, TodoList)
 	fileIDStr, _ := payload["file_id"].(string)
 	if fileIDStr == "" {
 		if uStr, _ := payload["url"].(string); uStr != "" {
@@ -1644,9 +2080,21 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 		if fileIDStr != "" {
 			pid := g.idMap.FileID(fileIDStr)
 			sizeBytes := int(asFloat(payload["size_bytes"]))
-			msg.Media = &tg.MessageMediaPhoto{
-				Photo: g.buildPhoto(pid, audit.CreatedAt, 1024, 768, sizeBytes),
+			w := int(asFloat(payload["width"]))
+			h := int(asFloat(payload["height"]))
+			if w <= 0 || h <= 0 {
+				w, h = g.getMediaDims(fileIDStr)
 			}
+			msg.Media = &tg.MessageMediaPhoto{
+				Photo: g.buildPhoto(pid, audit.CreatedAt, w, h, sizeBytes),
+			}
+		}
+	case models.MsgTypeSticker:
+		if item, ok := lookupBuiltinStickerByPayload(payload); ok {
+			msg.Media = &tg.MessageMediaDocument{
+				Document: g.buildStickerDocument(item, g.dcID),
+			}
+			msg.Message = ""
 		}
 	case models.MsgTypeFile, models.MsgTypeVoice, models.MsgTypeVideoNote:
 		if fileIDStr != "" {
@@ -1807,11 +2255,22 @@ func asFloat(v any) float64 {
 	}
 }
 
-func maxInt(a, b int) int {
-	if a > b {
-		return a
+func asInt64(v any) int64 {
+	switch n := v.(type) {
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+			return parsed
+		}
+		return 0
+	case float64:
+		return int64(n)
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	default:
+		return 0
 	}
-	return b
 }
 
 func collectUsersAndChats(uMap map[int64]*tg.User, cMap map[int64]*tg.Channel, users []tg.UserClass, chats []tg.ChatClass) {
