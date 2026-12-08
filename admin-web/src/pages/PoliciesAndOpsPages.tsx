@@ -411,6 +411,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
           <option value="macos">macOS (.dmg)</option>
           <option value="linux">Linux (.AppImage)</option>
           <option value="android">Android (.apk)</option>
+          <option value="ios">iOS (.ipa)</option>
         </select>
         <input
           value={form.version_name}

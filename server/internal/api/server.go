@@ -1949,6 +1949,11 @@ func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
 		"platform":        platform,
 		"current_version": curVer,
 		"latest":          latest,
+		"version_name":    latest.VersionName,
+		"version_code":    latest.VersionCode,
+		"download_url":    latest.DownloadURL,
+		"release_notes":   latest.Changelog,
+		"sha256":          latest.SHA256,
 	})
 }
 
@@ -2220,9 +2225,9 @@ func (s *Server) handleAdminCreateRelease(w http.ResponseWriter, r *http.Request
 	}
 	req.Platform = strings.ToLower(strings.TrimSpace(req.Platform))
 	switch req.Platform {
-	case "web", "windows", "macos", "linux", "android":
+	case "web", "windows", "macos", "linux", "android", "ios":
 	default:
-		writeErr(w, http.StatusBadRequest, "platform must be web, windows, macos, linux or android")
+		writeErr(w, http.StatusBadRequest, "platform must be web, windows, macos, linux, android or ios")
 		return
 	}
 	req.VersionName = strings.TrimSpace(req.VersionName)
