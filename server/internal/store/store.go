@@ -312,6 +312,13 @@ type Store interface {
 	BindMTProtoAuthKeyUser(ctx context.Context, authKeyID int64, userUID string, layer int) error
 	BindMTProtoTempKey(ctx context.Context, tempAuthKeyID, permAuthKeyID int64) error
 	DeleteMTProtoAuthKey(ctx context.Context, authKeyID int64) error
+
+	// v4.0.1: Persistent MTProto Message & File ID Mappings (restart-proof)
+	GetOrCreateMTProtoMsgID(ctx context.Context, goMsgID string) (int, error)
+	ResolveMTProtoMsgID(ctx context.Context, tgMsgID int) (string, error)
+	UpsertMTProtoFileID(ctx context.Context, tgFileID int64, goFileID string) error
+	ResolveMTProtoFileID(ctx context.Context, tgFileID int64) (string, error)
+	ListMTProtoIDMappings(ctx context.Context) (msgMap map[string]int, fileMap map[string]int64, mediaFileIDs []string, err error)
 }
 
 func DefaultSettings() models.SystemSettings {

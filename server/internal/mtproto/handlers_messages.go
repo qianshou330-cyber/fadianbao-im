@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -197,58 +198,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		limit := req.Limit
-		if limit <= 0 || limit > 100 {
-			limit = 40
-		}
-		rawMsgs, _ := g.store.ListChannelMessages(r.ctx, rp.ChannelKey, rp.ChannelType, 200)
-		// Assign IDs in chronological order first, then return newest-first per MTProto spec!
-		var mapped []*tg.Message
-		userMap := map[int64]*tg.User{}
-		chatMap := map[int64]*tg.Channel{}
-		meTG := g.mapUser(r.ctx, me, me.UID, true)
-		userMap[meTG.ID] = meTG
-		for i := range rawMsgs {
-			m, us, cs := g.mapAuditMessage(r.ctx, &rawMsgs[i], me.UID)
-			collectUsersAndChats(userMap, chatMap, us, cs)
-			mapped = append(mapped, m)
-		}
-		// Reverse to newest-first
-		var out []tg.MessageClass
-		for i := len(mapped) - 1; i >= 0; i-- {
-			m := mapped[i]
-			if req.OffsetID > 0 && m.ID >= req.OffsetID {
-				continue
-			}
-			if req.MinID > 0 && m.ID <= req.MinID {
-				continue
-			}
-			if req.MaxID > 0 && m.ID >= req.MaxID {
-				continue
-			}
-			out = append(out, m)
-			if len(out) >= limit {
-				break
-			}
-		}
-		if rp.ChannelType == models.ChannelTypeGroup {
-			if grp, err := g.store.GetGroup(r.ctx, rp.TargetID); err == nil && grp != nil {
-				ch := g.mapChannel(r.ctx, grp, me.UID)
-				chatMap[ch.ID] = ch
-			}
-			return &tg.MessagesChannelMessages{
-				Pts:      g.currentChannelPts(rp.ChannelKey),
-				Count:    len(mapped),
-				Messages: out,
-				Chats:    mapValuesChats(chatMap),
-				Users:    mapValuesUsers(userMap),
-			}, true, nil
-		}
-		return &tg.MessagesMessages{
-			Messages: out,
-			Chats:    mapValuesChats(chatMap),
-			Users:    mapValuesUsers(userMap),
-		}, true, nil
+		return g.handleMessagesGetHistory(r.ctx, me, rp, &req), true, nil
 
 	case tg.MessagesGetMessagesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -2069,6 +2019,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 	}
 
 	// Map Media attachments (Photo, File, Voice, Video, Sticker, Poll, TodoList)
+	dcID := g.dcFromCtx(ctx)
 	fileIDStr, _ := payload["file_id"].(string)
 	if fileIDStr == "" {
 		if uStr, _ := payload["url"].(string); uStr != "" {
@@ -2086,13 +2037,13 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 				w, h = g.getMediaDims(fileIDStr)
 			}
 			msg.Media = &tg.MessageMediaPhoto{
-				Photo: g.buildPhoto(pid, audit.CreatedAt, w, h, sizeBytes),
+				Photo: g.buildPhotoForDC(pid, audit.CreatedAt, w, h, sizeBytes, dcID),
 			}
 		}
 	case models.MsgTypeSticker:
 		if item, ok := lookupBuiltinStickerByPayload(payload); ok {
 			msg.Media = &tg.MessageMediaDocument{
-				Document: g.buildStickerDocument(item, g.dcID),
+				Document: g.buildStickerDocument(item, dcID),
 			}
 			msg.Message = ""
 		}
@@ -2132,7 +2083,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 					Date:          int(audit.CreatedAt.Unix()),
 					MimeType:      mimeType,
 					Size:          sizeBytes,
-					DCID:          g.dcID,
+					DCID:          dcID,
 					Attributes:    attrs,
 				},
 			}
@@ -2301,3 +2252,252 @@ func mapValuesChats(m map[int64]*tg.Channel) []tg.ChatClass {
 	}
 	return out
 }
+
+func (g *Gateway) fetchOlderMessages(ctx context.Context, channelKey string, channelType uint8, beforeTS *time.Time, need int) []models.AuditMessage {
+	if need <= 0 {
+		return nil
+	}
+	var acc []models.AuditMessage
+	curBefore := beforeTS
+	for len(acc) < need {
+		batchSize := need - len(acc)
+		if batchSize > 200 {
+			batchSize = 200
+		}
+		batch, err := g.store.ListChannelMessagesKeyset(ctx, channelKey, channelType, curBefore, nil, batchSize)
+		if err != nil || len(batch) == 0 {
+			break
+		}
+		// batch is chronological ASC; prepend older batch in front of newer accumulated items
+		acc = append(batch, acc...)
+		if len(batch) < batchSize {
+			break
+		}
+		nextTS := batch[0].CreatedAt
+		if curBefore != nil && !nextTS.Before(*curBefore) {
+			break
+		}
+		curBefore = &nextTS
+	}
+	return acc
+}
+
+func (g *Gateway) fetchNewerMessages(ctx context.Context, channelKey string, channelType uint8, afterTS *time.Time, need int) []models.AuditMessage {
+	if need <= 0 {
+		return nil
+	}
+	var acc []models.AuditMessage
+	curAfter := afterTS
+	for len(acc) < need {
+		batchSize := need - len(acc)
+		if batchSize > 200 {
+			batchSize = 200
+		}
+		batch, err := g.store.ListChannelMessagesKeyset(ctx, channelKey, channelType, nil, curAfter, batchSize)
+		if err != nil || len(batch) == 0 {
+			break
+		}
+		acc = append(acc, batch...)
+		if len(batch) < batchSize {
+			break
+		}
+		nextTS := batch[len(batch)-1].CreatedAt
+		if curAfter != nil && !nextTS.After(*curAfter) {
+			break
+		}
+		curAfter = &nextTS
+	}
+	return acc
+}
+
+func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User, rp *resolvedPeer, req *tg.MessagesGetHistoryRequest) tg.MessagesMessagesClass {
+	limit := req.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	addOffset := req.AddOffset
+	if addOffset < -200 {
+		addOffset = -200
+	}
+	if addOffset > 1000 {
+		addOffset = 1000
+	}
+
+	seen := make(map[string]struct{}, limit+64)
+	var rawMsgs []models.AuditMessage
+	addBatch := func(batch []models.AuditMessage) {
+		for _, m := range batch {
+			if _, ok := seen[m.MessageID]; ok {
+				continue
+			}
+			seen[m.MessageID] = struct{}{}
+			rawMsgs = append(rawMsgs, m)
+		}
+	}
+
+	posOffset := addOffset
+	if posOffset < 0 {
+		posOffset = 0
+	}
+	negOffset := 0
+	if addOffset < 0 {
+		negOffset = -addOffset
+	}
+
+	switch {
+	case req.OffsetID > 0:
+		var anchor *models.AuditMessage
+		for _, candID := range []int{req.OffsetID, req.OffsetID - 1} {
+			if candID <= 0 {
+				continue
+			}
+			if goID := g.idMap.ResolveGoMsgID(candID); goID != "" {
+				if m, err := g.store.GetAuditMessage(ctx, goID); err == nil && m != nil &&
+					m.ChannelID == rp.ChannelKey && m.ChannelType == rp.ChannelType {
+					anchor = m
+					break
+				}
+			}
+		}
+		if anchor != nil {
+			addBatch([]models.AuditMessage{*anchor})
+			olderNeed := limit + posOffset + 32
+			beforeTS := anchor.CreatedAt.Add(time.Second)
+			addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, &beforeTS, olderNeed))
+			if negOffset > 0 {
+				newerNeed := negOffset + 32
+				afterTS := anchor.CreatedAt.Add(-time.Second)
+				addBatch(g.fetchNewerMessages(ctx, rp.ChannelKey, rp.ChannelType, &afterTS, newerNeed))
+			}
+		} else if req.OffsetID == 1 && negOffset > 0 {
+			// tdesktop firstLoadFromTheStart: offset_id=1, add_offset=-loadCount/2
+			epoch := time.Unix(0, 0)
+			addBatch(g.fetchNewerMessages(ctx, rp.ChannelKey, rp.ChannelType, &epoch, negOffset+limit+32))
+		} else {
+			need := limit + posOffset + 32
+			if need < 200 {
+				need = 200
+			}
+			addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, nil, need))
+		}
+
+	case req.OffsetDate > 0:
+		anchorTS := time.Unix(int64(req.OffsetDate), 0)
+		beforeTS := anchorTS.Add(time.Second)
+		addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, &beforeTS, limit+posOffset+32))
+		if negOffset > 0 {
+			afterTS := anchorTS.Add(-time.Second)
+			addBatch(g.fetchNewerMessages(ctx, rp.ChannelKey, rp.ChannelType, &afterTS, negOffset+32))
+		}
+
+	default:
+		need := limit + posOffset + 16
+		addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, nil, need))
+	}
+
+	// Sort chronologically ASC before mapping so any previously unseen messages receive monotonic IDs
+	sort.Slice(rawMsgs, func(i, j int) bool {
+		if !rawMsgs[i].CreatedAt.Equal(rawMsgs[j].CreatedAt) {
+			return rawMsgs[i].CreatedAt.Before(rawMsgs[j].CreatedAt)
+		}
+		return rawMsgs[i].MessageID < rawMsgs[j].MessageID
+	})
+
+	type mappedItem struct {
+		msg   *tg.Message
+		users []tg.UserClass
+		chats []tg.ChatClass
+	}
+	items := make([]mappedItem, 0, len(rawMsgs))
+	for i := range rawMsgs {
+		m, us, cs := g.mapAuditMessage(ctx, &rawMsgs[i], me.UID)
+		items = append(items, mappedItem{msg: m, users: us, chats: cs})
+	}
+	// Sort newest-first (ID DESC) per MTProto messages.getHistory specification
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].msg.ID > items[j].msg.ID
+	})
+
+	anchorIdx := 0
+	if req.OffsetID > 0 {
+		anchorIdx = len(items)
+		for i, it := range items {
+			if it.msg.ID < req.OffsetID {
+				anchorIdx = i
+				break
+			}
+		}
+	} else if req.OffsetDate > 0 {
+		anchorIdx = len(items)
+		for i, it := range items {
+			if it.msg.Date < req.OffsetDate {
+				anchorIdx = i
+				break
+			}
+		}
+	}
+
+	rawStart := anchorIdx + addOffset
+	rawEnd := rawStart + limit
+	if rawStart < 0 {
+		rawStart = 0
+	}
+	if rawEnd < 0 {
+		rawEnd = 0
+	}
+	if rawStart > len(items) {
+		rawStart = len(items)
+	}
+	if rawEnd > len(items) {
+		rawEnd = len(items)
+	}
+	if rawStart > rawEnd {
+		rawStart = rawEnd
+	}
+
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+	meTG := g.mapUser(ctx, me, me.UID, true)
+	userMap[meTG.ID] = meTG
+
+	out := make([]tg.MessageClass, 0, rawEnd-rawStart)
+	for i := rawStart; i < rawEnd; i++ {
+		m := items[i].msg
+		if req.MinID > 0 && m.ID <= req.MinID {
+			continue
+		}
+		if req.MaxID > 0 && m.ID >= req.MaxID {
+			continue
+		}
+		collectUsersAndChats(userMap, chatMap, items[i].users, items[i].chats)
+		out = append(out, m)
+	}
+
+	if rp.ChannelType == models.ChannelTypeGroup {
+		if grp, err := g.store.GetGroup(ctx, rp.TargetID); err == nil && grp != nil {
+			ch := g.mapChannel(ctx, grp, me.UID)
+			chatMap[ch.ID] = ch
+		}
+		return &tg.MessagesChannelMessages{
+			Pts:      g.currentChannelPts(rp.ChannelKey),
+			Count:    len(items),
+			Messages: out,
+			Chats:    mapValuesChats(chatMap),
+			Users:    mapValuesUsers(userMap),
+		}
+	}
+	if rawStart > 0 || rawEnd < len(items) {
+		return &tg.MessagesMessagesSlice{
+			Count:    len(items),
+			Messages: out,
+			Chats:    mapValuesChats(chatMap),
+			Users:    mapValuesUsers(userMap),
+		}
+	}
+	return &tg.MessagesMessages{
+		Messages: out,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+	}
+}
+

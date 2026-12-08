@@ -1283,5 +1283,421 @@ func TestMTProto20AlbumStickersLangPackAndGroupSendAck(t *testing.T) {
 	}
 }
 
+// TestMTProto20Wave1StickerDC2AndHistoryPagination verifies Wave 1 fixes:
+//   - P0-2: Sticker/Photo/Doc DCID matches connection DC (DC 2) on send, push, and getHistory (prevents disappearing stickers after switching chats!)
+//   - P0-5: messages.getHistory supports negative add_offset (tdesktop firstLoadMessages & preloadDown)
+//   - P1-6: messages.getHistory paginates seamlessly beyond 200 messages via keyset cursor
+func TestMTProto20Wave1StickerDC2AndHistoryPagination(t *testing.T) {
+	_, st, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dcList := dcs.List{
+		Options: []tg.DCOption{{ID: 1, IPAddress: host, Port: port}, {ID: 2, IPAddress: host, Port: port}},
+	}
+	pubKeys := []telegram.PublicKey{{RSA: &privKey.PublicKey}}
+
+	var recvMu sync.Mutex
+	var pushedStickerDCs []int
+	recvHandler := telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+		if upds, ok := u.(*tg.Updates); ok {
+			for _, upd := range upds.Updates {
+				if nm, ok := upd.(*tg.UpdateNewChannelMessage); ok {
+					if m, ok := nm.Message.(*tg.Message); ok {
+						if md, ok := m.Media.(*tg.MessageMediaDocument); ok {
+							if d, ok := md.Document.(*tg.Document); ok && d.ID == 900101 {
+								recvMu.Lock()
+								pushedStickerDCs = append(pushedStickerDCs, d.DCID)
+								recvMu.Unlock()
+							}
+						}
+					}
+				}
+			}
+		}
+		return nil
+	})
+
+	client1 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, NoUpdates: true,
+	})
+	client2 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcList, PublicKeys: pubKeys, Resolver: obfs2Resolver{addr: addr}, UpdateHandler: recvHandler,
+	})
+
+	if err := client2.Run(ctx, func(ctx context.Context) error {
+		api2 := client2.API()
+		if _, err := api2.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test02", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+			t.Fatalf("test02 signIn failed: %v", err)
+		}
+		return client1.Run(ctx, func(ctx context.Context) error {
+			api1 := client1.API()
+			if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+				t.Fatalf("test01 signIn failed: %v", err)
+			}
+
+			// Resolve test group
+			dlgsRes, err := api1.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			if err != nil {
+				t.Fatalf("getDialogs failed: %v", err)
+			}
+			var groupCh *tg.Channel
+			var peerUser *tg.User
+			for _, c := range dlgsRes.(*tg.MessagesDialogs).Chats {
+				if ch, ok := c.(*tg.Channel); ok {
+					groupCh = ch
+				}
+			}
+			for _, u := range dlgsRes.(*tg.MessagesDialogs).Users {
+				if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+					peerUser = tu
+				}
+			}
+			if groupCh == nil || peerUser == nil {
+				t.Fatalf("missing test group or test02 peer")
+			}
+			groupPeer := &tg.InputPeerChannel{ChannelID: groupCh.ID, AccessHash: groupCh.AccessHash}
+			dmPeer := &tg.InputPeerUser{UserID: peerUser.ID, AccessHash: peerUser.AccessHash}
+
+			// Send 2 old messages -> capture old2ID
+			var old2ID int
+			for i := 1; i <= 2; i++ {
+				res, err := api1.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+					Peer: groupPeer, Message: "old-" + strconv.Itoa(i), RandomID: int64(81000 + i),
+				})
+				if err != nil {
+					t.Fatalf("send old-%d: %v", i, err)
+				}
+				for _, u := range res.(*tg.Updates).Updates {
+					if mid, ok := u.(*tg.UpdateMessageID); ok {
+						old2ID = mid.ID
+					}
+				}
+			}
+
+			// Fetch sticker set on DC 2 & verify DCID==2
+			setRes, err := api1.MessagesGetStickerSet(ctx, &tg.MessagesGetStickerSetRequest{
+				Stickerset: &tg.InputStickerSetID{ID: 9001, AccessHash: 0},
+			})
+			if err != nil {
+				t.Fatalf("getStickerSet: %v", err)
+			}
+			stkDoc := setRes.(*tg.MessagesStickerSet).Documents[0].(*tg.Document)
+			if stkDoc.DCID != 2 {
+				t.Fatalf("expected sticker set doc DCID=2, got %d", stkDoc.DCID)
+			}
+
+			// Send animated sticker on DC 2 -> verify returned message Document.DCID == 2!
+			stkRes, err := api1.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+				Peer: groupPeer,
+				Media: &tg.InputMediaDocument{
+					ID: &tg.InputDocument{ID: stkDoc.ID, AccessHash: stkDoc.AccessHash, FileReference: stkDoc.FileReference},
+				},
+				RandomID: 81010,
+			})
+			if err != nil {
+				t.Fatalf("send sticker: %v", err)
+			}
+			var stkMsgID int
+			for _, u := range stkRes.(*tg.Updates).Updates {
+				if nm, ok := u.(*tg.UpdateNewChannelMessage); ok {
+					m := nm.Message.(*tg.Message)
+					stkMsgID = m.ID
+					d := m.Media.(*tg.MessageMediaDocument).Document.(*tg.Document)
+					if d.DCID != 2 {
+						t.Fatalf("P0-2 REGRESSION: sendMedia returned sticker Document.DCID=%d (want 2)", d.DCID)
+					}
+				}
+			}
+
+			// Wait for DC 2 peer push & assert pushed Document.DCID == 2!
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				recvMu.Lock()
+				n := len(pushedStickerDCs)
+				recvMu.Unlock()
+				if n > 0 {
+					break
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+			recvMu.Lock()
+			if len(pushedStickerDCs) == 0 || pushedStickerDCs[0] != 2 {
+				t.Fatalf("P0-2 REGRESSION: peer pushed sticker DCs=%v (want [2])", pushedStickerDCs)
+			}
+			recvMu.Unlock()
+
+			// Send 2 newer messages after the sticker
+			for i := 1; i <= 2; i++ {
+				if _, err := api1.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+					Peer: groupPeer, Message: "new-" + strconv.Itoa(i), RandomID: int64(81020 + i),
+				}); err != nil {
+					t.Fatalf("send new-%d: %v", i, err)
+				}
+			}
+
+			// Simulate tdesktop switching back to chat: getHistory(offset_id=old2ID, add_offset=-20, limit=40)
+			histRes, err := api1.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+				Peer: groupPeer, OffsetID: old2ID, AddOffset: -20, Limit: 40,
+			})
+			if err != nil {
+				t.Fatalf("getHistory negative add_offset: %v", err)
+			}
+			chMsgs := histRes.(*tg.MessagesChannelMessages).Messages
+			foundStkInHist := false
+			foundNew2 := false
+			for _, mc := range chMsgs {
+				if m, ok := mc.(*tg.Message); ok {
+					if m.ID == stkMsgID {
+						d := m.Media.(*tg.MessageMediaDocument).Document.(*tg.Document)
+						if d.DCID != 2 {
+							t.Fatalf("P0-2 REGRESSION: getHistory sticker DCID=%d (want 2)", d.DCID)
+						}
+						foundStkInHist = true
+					}
+					if m.Message == "new-2" {
+						foundNew2 = true
+					}
+				}
+			}
+			if !foundStkInHist || !foundNew2 || len(chMsgs) < 5 {
+				t.Fatalf("P0-5 REGRESSION: negative add_offset getHistory missing newer msgs/sticker (len=%d foundStk=%v foundNew2=%v)", len(chMsgs), foundStkInHist, foundNew2)
+			}
+
+			// Simulate tdesktop preloadDown: offset_id=old2ID+1, add_offset=-40, limit=40 -> MUST return ONLY the 3 newer msgs [new-2, new-1, stk]
+			downRes, err := api1.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+				Peer: groupPeer, OffsetID: old2ID + 1, AddOffset: -40, Limit: 40,
+			})
+			if err != nil {
+				t.Fatalf("getHistory preloadDown: %v", err)
+			}
+			downMsgs := downRes.(*tg.MessagesChannelMessages).Messages
+			if len(downMsgs) != 3 {
+				t.Fatalf("P0-5 REGRESSION: preloadDown expected 3 newer msgs, got %d", len(downMsgs))
+			}
+			t.Logf("[PASS] Wave 1 P0-2 & P0-5: DC2 sticker DCID=2 across send/push/getHistory + negative add_offset & preloadDown OK!")
+
+			// P1-6: Seed 260 DM messages and paginate all 260 via keyset without 200-cap truncation!
+			u1, _ := st.GetUserByUsernameOrPhone(ctx, "test01")
+			u2, _ := st.GetUserByUsernameOrPhone(ctx, "test02")
+			dmKey := auditChannelKey(u1.UID, u2.UID, models.ChannelTypePerson)
+			baseTime := time.Now().Add(-10 * time.Minute)
+			for i := 1; i <= 260; i++ {
+				_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+					MessageID:   "dm-bulk-" + strconv.Itoa(i),
+					ChannelID:   dmKey,
+					ChannelType: models.ChannelTypePerson,
+					FromUID:     u1.UID,
+					MsgType:     models.MsgTypeText,
+					PayloadJSON: `{"type":1,"content":"bulk-msg-` + strconv.Itoa(i) + `"}`,
+					CreatedAt:   baseTime.Add(time.Duration(i) * time.Second),
+				})
+			}
+
+			seenIDs := map[int]bool{}
+			offsetID := 0
+			pages := 0
+			var lastID int
+			for pages < 15 {
+				res, err := api1.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+					Peer: dmPeer, OffsetID: offsetID, AddOffset: 0, Limit: 50,
+				})
+				if err != nil {
+					t.Fatalf("dm page %d failed: %v", pages, err)
+				}
+				var pageMsgs []tg.MessageClass
+				switch v := res.(type) {
+				case *tg.MessagesMessages:
+					pageMsgs = v.Messages
+				case *tg.MessagesMessagesSlice:
+					pageMsgs = v.Messages
+				default:
+					t.Fatalf("unexpected DM getHistory type %T", res)
+				}
+				if pages == 0 {
+					if _, isSlice := res.(*tg.MessagesMessagesSlice); !isSlice {
+						t.Fatalf("expected MessagesMessagesSlice for first page of 260-msg DM, got %T", res)
+					}
+				}
+				if len(pageMsgs) == 0 {
+					break
+				}
+				for _, mc := range pageMsgs {
+					m := mc.(*tg.Message)
+					if seenIDs[m.ID] {
+						t.Fatalf("duplicate msg ID %d during DM keyset pagination", m.ID)
+					}
+					if lastID > 0 && m.ID >= lastID {
+						t.Fatalf("non-descending msg ID %d >= %d", m.ID, lastID)
+					}
+					seenIDs[m.ID] = true
+					lastID = m.ID
+					offsetID = m.ID
+				}
+				pages++
+			}
+			if len(seenIDs) < 260 {
+				t.Fatalf("P1-6 REGRESSION: paginated only %d messages out of 260 seeded DM messages!", len(seenIDs))
+			}
+			t.Logf("[PASS] Wave 1 P1-6: DM keyset pagination walked all %d messages across %d pages with zero truncation!", len(seenIDs), pages)
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("Wave 1 E2E failed: %v", err)
+	}
+}
+
+// TestMTProto20Wave2PersistentIDsAcrossRestart verifies P0-1:
+// After shutting down Gateway #1 and starting a brand-new Gateway #2 on the same Store & MediaDir,
+// previously sent messages keep the EXACT same tg.Message.ID and uploaded photos remain downloadable via upload.getFile with zero 404!
+func TestMTProto20Wave2PersistentIDsAcrossRestart(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("gen rsa key: %v", err)
+	}
+	st := store.NewMemoryStore()
+	mediaDir := t.TempDir()
+	cfg := config.Config{
+		Port:                "0",
+		ClusterID:           "fdb-restart-test",
+		JWTSecret:           "test-jwt-secret",
+		AdminUsername:       "admin",
+		AdminPassword:       "Admin123456!",
+		SeedTestAccounts:    true,
+		TestAccountPassword: "Test123456!",
+		MediaDir:            mediaDir,
+		DefaultRegMode:      models.RegModeInviteOnly,
+	}
+	apiSrv := api.NewServer(cfg, st, nil)
+	baseCtx := context.Background()
+	if err := apiSrv.EnsureDefaultAdmin(baseCtx); err != nil {
+		t.Fatalf("ensure admin: %v", err)
+	}
+	if err := apiSrv.EnsureTestAccounts(baseCtx); err != nil {
+		t.Fatalf("ensure test accounts: %v", err)
+	}
+
+	startGW := func() (string, int, func()) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		h, pStr, _ := net.SplitHostPort(ln.Addr().String())
+		p, _ := strconv.Atoi(pStr)
+		gw, err := NewGateway(cfg, st, apiSrv.Hub(), apiSrv, &Options{
+			RSAKey: privKey, PublicHost: h, PublicPort: p, DCID: 1,
+		})
+		if err != nil {
+			t.Fatalf("new gateway: %v", err)
+		}
+		gwCtx, gwCancel := context.WithCancel(baseCtx)
+		go func() { _ = gw.Serve(gwCtx, ln) }()
+		return h, p, func() { gwCancel(); _ = ln.Close() }
+	}
+
+	pngBytes := makeTestPNG(t, 320, 240, color.RGBA{R: 12, G: 200, B: 120, A: 255})
+	var savedMsgID int
+	var savedPhoto *tg.Photo
+
+	// ── Boot #1: sign in, upload photo, send photo message ──
+	host1, port1, stop1 := startGW()
+	ctx1, cancel1 := context.WithTimeout(baseCtx, 20*time.Second)
+	addr1 := net.JoinHostPort(host1, strconv.Itoa(port1))
+	c1 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcs.List{Options: []tg.DCOption{{ID: 1, IPAddress: host1, Port: port1}, {ID: 2, IPAddress: host1, Port: port1}}},
+		PublicKeys: []telegram.PublicKey{{RSA: &privKey.PublicKey}}, Resolver: obfs2Resolver{addr: addr1}, NoUpdates: true,
+	})
+	if err := c1.Run(ctx1, func(ctx context.Context) error {
+		api1 := c1.API()
+		if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+			t.Fatalf("boot1 signIn: %v", err)
+		}
+		if _, err := api1.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{FileID: 991001, FilePart: 0, Bytes: pngBytes}); err != nil {
+			t.Fatalf("boot1 saveFilePart: %v", err)
+		}
+		res, err := api1.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+			Peer:     &tg.InputPeerSelf{},
+			Media:    &tg.InputMediaUploadedPhoto{File: &tg.InputFile{ID: 991001, Parts: 1, Name: "persist.png"}},
+			Message:  "before-restart",
+			RandomID: 991002,
+		})
+		if err != nil {
+			t.Fatalf("boot1 sendMedia: %v", err)
+		}
+		for _, u := range res.(*tg.Updates).Updates {
+			if nm, ok := u.(*tg.UpdateNewMessage); ok {
+				m := nm.Message.(*tg.Message)
+				savedMsgID = m.ID
+				savedPhoto = m.Media.(*tg.MessageMediaPhoto).Photo.(*tg.Photo)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("boot1 failed: %v", err)
+	}
+	cancel1()
+	stop1()
+	if savedMsgID == 0 || savedPhoto == nil {
+		t.Fatalf("boot1 did not record savedMsgID/savedPhoto")
+	}
+
+	// ── Boot #2 (simulated full server restart): brand new Gateway & IDMapper! ──
+	host2, port2, stop2 := startGW()
+	defer stop2()
+	ctx2, cancel2 := context.WithTimeout(baseCtx, 20*time.Second)
+	defer cancel2()
+	addr2 := net.JoinHostPort(host2, strconv.Itoa(port2))
+	c2 := telegram.NewClient(2040, "b18441a1ff607e10a989891a5462e627", telegram.Options{
+		DC: 2, DCList: dcs.List{Options: []tg.DCOption{{ID: 1, IPAddress: host2, Port: port2}, {ID: 2, IPAddress: host2, Port: port2}}},
+		PublicKeys: []telegram.PublicKey{{RSA: &privKey.PublicKey}}, Resolver: obfs2Resolver{addr: addr2}, NoUpdates: true,
+	})
+	if err := c2.Run(ctx2, func(ctx context.Context) error {
+		api2 := c2.API()
+		if _, err := api2.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
+			t.Fatalf("boot2 signIn: %v", err)
+		}
+		// 1. Download previously uploaded photo using OLD photo ID directly (before getHistory!) -> MUST succeed!
+		dl, err := api2.UploadGetFile(ctx, &tg.UploadGetFileRequest{
+			Location: &tg.InputPhotoFileLocation{
+				ID:            savedPhoto.ID,
+				AccessHash:    savedPhoto.AccessHash,
+				FileReference: savedPhoto.FileReference,
+				ThumbSize:     "x",
+			},
+			Offset: 0, Limit: 512 * 1024,
+		})
+		if err != nil {
+			t.Fatalf("P0-1 REGRESSION: upload.getFile failed after server restart: %v", err)
+		}
+		if !bytes.Equal(dl.(*tg.UploadFile).Bytes, pngBytes) {
+			t.Fatalf("P0-1 REGRESSION: downloaded photo bytes mismatch after server restart")
+		}
+		// 2. Fetch history & assert EXACT same MsgID and Photo.ID!
+		hist, err := api2.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: &tg.InputPeerSelf{}, Limit: 10})
+		if err != nil {
+			t.Fatalf("boot2 getHistory: %v", err)
+		}
+		msgs := hist.(*tg.MessagesMessages).Messages
+		if len(msgs) == 0 {
+			t.Fatalf("boot2 empty history")
+		}
+		m := msgs[0].(*tg.Message)
+		if m.ID != savedMsgID {
+			t.Fatalf("P0-1 REGRESSION: MsgID changed across restart! before=%d after=%d", savedMsgID, m.ID)
+		}
+		ph := m.Media.(*tg.MessageMediaPhoto).Photo.(*tg.Photo)
+		if ph.ID != savedPhoto.ID || ph.DCID != 2 {
+			t.Fatalf("P0-1 REGRESSION: Photo mismatch across restart: id=%d (want %d) dc=%d (want 2)", ph.ID, savedPhoto.ID, ph.DCID)
+		}
+		t.Logf("[PASS] Wave 2 P0-1: MsgID=%d and PhotoID=%d (DC=2, %d bytes) survived full server restart with ZERO 404!", savedMsgID, savedPhoto.ID, len(pngBytes))
+		return nil
+	}); err != nil {
+		t.Fatalf("boot2 failed: %v", err)
+	}
+}
+
 // Keep unused import check satisfied cleanly.
 var _ = bin.Buffer{}

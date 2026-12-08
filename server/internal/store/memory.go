@@ -87,6 +87,11 @@ type MemoryStore struct {
 	webPushSubs        map[string]*models.WebPushSubscription            // endpoint -> sub
 	systemKV           map[string]string                                 // key -> val
 	mtprotoAuthKeys    map[int64]*models.MTProtoAuthKey                  // authKeyID -> key
+	mtprotoMsgGoToTG   map[string]int                                    // goMsgID -> tgMsgID
+	mtprotoMsgTGToGo   map[int]string                                    // tgMsgID -> goMsgID
+	mtprotoNextMsgID   int
+	mtprotoFileGoToTG  map[string]int64                                  // goFileID -> tgFileID
+	mtprotoFileTGToGo  map[int64]string                                  // tgFileID -> goFileID
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -560,6 +565,7 @@ func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessa
 	m.messageOrder = append(m.messageOrder, msg.MessageID)
 	ck := memChannelKey(msg.ChannelID, msg.ChannelType)
 	m.msgsByChannel[ck] = append(m.msgsByChannel[ck], &cp)
+	m.allocMTProtoMsgIDLocked(msg.MessageID)
 	return nil
 }
 
@@ -953,3 +959,94 @@ func (m *MemoryStore) DeleteMTProtoAuthKey(_ context.Context, authKeyID int64) e
 	}
 	return nil
 }
+
+func (m *MemoryStore) allocMTProtoMsgIDLocked(goMsgID string) int {
+	if goMsgID == "" {
+		return 0
+	}
+	if m.mtprotoMsgGoToTG == nil {
+		m.mtprotoMsgGoToTG = make(map[string]int)
+		m.mtprotoMsgTGToGo = make(map[int]string)
+		m.mtprotoNextMsgID = 1000
+	}
+	if id, ok := m.mtprotoMsgGoToTG[goMsgID]; ok {
+		return id
+	}
+	m.mtprotoNextMsgID++
+	id := m.mtprotoNextMsgID
+	m.mtprotoMsgGoToTG[goMsgID] = id
+	m.mtprotoMsgTGToGo[id] = goMsgID
+	return id
+}
+
+func (m *MemoryStore) GetOrCreateMTProtoMsgID(_ context.Context, goMsgID string) (int, error) {
+	if goMsgID == "" {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.allocMTProtoMsgIDLocked(goMsgID), nil
+}
+
+func (m *MemoryStore) ResolveMTProtoMsgID(_ context.Context, tgMsgID int) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.mtprotoMsgTGToGo == nil {
+		return "", ErrNotFound
+	}
+	id, ok := m.mtprotoMsgTGToGo[tgMsgID]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return id, nil
+}
+
+func (m *MemoryStore) UpsertMTProtoFileID(_ context.Context, tgFileID int64, goFileID string) error {
+	if tgFileID == 0 || goFileID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mtprotoFileGoToTG == nil {
+		m.mtprotoFileGoToTG = make(map[string]int64)
+		m.mtprotoFileTGToGo = make(map[int64]string)
+	}
+	if existing, ok := m.mtprotoFileGoToTG[goFileID]; ok && existing != tgFileID {
+		return nil
+	}
+	m.mtprotoFileGoToTG[goFileID] = tgFileID
+	m.mtprotoFileTGToGo[tgFileID] = goFileID
+	return nil
+}
+
+func (m *MemoryStore) ResolveMTProtoFileID(_ context.Context, tgFileID int64) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.mtprotoFileTGToGo == nil {
+		return "", ErrNotFound
+	}
+	fid, ok := m.mtprotoFileTGToGo[tgFileID]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return fid, nil
+}
+
+func (m *MemoryStore) ListMTProtoIDMappings(_ context.Context) (map[string]int, map[string]int64, []string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	msgMap := make(map[string]int, len(m.mtprotoMsgGoToTG))
+	for k, v := range m.mtprotoMsgGoToTG {
+		msgMap[k] = v
+	}
+	fileMap := make(map[string]int64, len(m.mtprotoFileGoToTG))
+	for k, v := range m.mtprotoFileGoToTG {
+		fileMap[k] = v
+	}
+	mediaIDs := make([]string, 0, len(m.mediaFiles))
+	for fid := range m.mediaFiles {
+		mediaIDs = append(mediaIDs, fid)
+	}
+	return msgMap, fileMap, mediaIDs, nil
+}
+

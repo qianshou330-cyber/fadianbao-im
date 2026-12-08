@@ -216,9 +216,41 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	return g, nil
 }
 
+type dcCtxKeyType struct{}
+
+var dcCtxKey dcCtxKeyType
+
+func withSessionDC(ctx context.Context, dcID int) context.Context {
+	if dcID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, dcCtxKey, dcID)
+}
+
+func (g *Gateway) dcFromCtx(ctx context.Context) int {
+	if ctx != nil {
+		if dc, ok := ctx.Value(dcCtxKey).(int); ok && dc > 0 {
+			return dc
+		}
+	}
+	return g.dcID
+}
+
+func (g *Gateway) connDC(sess *liveSession) int {
+	if sess != nil && sess.Conn != nil && sess.Conn.dcID > 0 {
+		return sess.Conn.dcID
+	}
+	return g.dcID
+}
+
 func (g *Gateway) sessionDC(r *reqCtx) int {
-	if r != nil && r.session != nil && r.session.Conn != nil && r.session.Conn.dcID > 0 {
-		return r.session.Conn.dcID
+	if r != nil {
+		if r.session != nil && r.session.Conn != nil && r.session.Conn.dcID > 0 {
+			return r.session.Conn.dcID
+		}
+		if dc := g.dcFromCtx(r.ctx); dc > 0 {
+			return dc
+		}
 	}
 	return g.dcID
 }
@@ -496,7 +528,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 
 		reqBuf := &bin.Buffer{Buf: append([]byte(nil), plain.Data()...)}
 		if err := g.dispatchEnvelope(&reqCtx{
-			ctx:     ctx,
+			ctx:     withSessionDC(ctx, g.connDC(sess)),
 			session: sess,
 			msgID:   plain.MessageID,
 			buf:     reqBuf,

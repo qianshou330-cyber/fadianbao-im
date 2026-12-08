@@ -350,7 +350,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		pid := g.idMap.FileID(fileID)
 		res.Photo = &tg.UserProfilePhoto{
 			PhotoID: pid,
-			DCID:    g.dcID,
+			DCID:    g.dcFromCtx(ctx),
 		}
 	}
 	return res

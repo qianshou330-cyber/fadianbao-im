@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"strings"
 	"sync"
+	"time"
 
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/store"
@@ -17,6 +18,7 @@ import (
 type IDMapper struct {
 	mu     sync.RWMutex
 	secret []byte
+	st     store.Store
 
 	uidToTG map[string]int64
 	tgToUID map[int64]string
@@ -232,6 +234,30 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 	if goMsgID == "" {
 		return 0
 	}
+	m.mu.RLock()
+	if id, ok := m.msgGoToTG[goMsgID]; ok {
+		m.mu.RUnlock()
+		return id
+	}
+	st := m.st
+	m.mu.RUnlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		dbID, err := st.GetOrCreateMTProtoMsgID(ctx, goMsgID)
+		cancel()
+		if err == nil && dbID > 0 {
+			m.mu.Lock()
+			m.msgGoToTG[goMsgID] = dbID
+			m.msgTGToGo[dbID] = goMsgID
+			if dbID > m.nextMsgID {
+				m.nextMsgID = dbID
+			}
+			m.mu.Unlock()
+			return dbID
+		}
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if id, ok := m.msgGoToTG[goMsgID]; ok {
@@ -245,18 +271,50 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 }
 
 func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
+	if tgMsgID <= 0 {
+		return ""
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.msgTGToGo[tgMsgID]
+	if id, ok := m.msgTGToGo[tgMsgID]; ok {
+		m.mu.RUnlock()
+		return id
+	}
+	st := m.st
+	m.mu.RUnlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		goID, err := st.ResolveMTProtoMsgID(ctx, tgMsgID)
+		cancel()
+		if err == nil && goID != "" {
+			m.mu.Lock()
+			m.msgGoToTG[goID] = tgMsgID
+			m.msgTGToGo[tgMsgID] = goID
+			if tgMsgID > m.nextMsgID {
+				m.nextMsgID = tgMsgID
+			}
+			m.mu.Unlock()
+			return goID
+		}
+	}
+	return ""
 }
 
 func (m *IDMapper) FileID(goFileID string) int64 {
 	if goFileID == "" {
 		return 0
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
 	if id, ok := m.fileGoToTG[goFileID]; ok {
+		m.mu.RUnlock()
+		return id
+	}
+	st := m.st
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	if id, ok := m.fileGoToTG[goFileID]; ok {
+		m.mu.Unlock()
 		return id
 	}
 	id := fnvPositive64("file", goFileID, 2_000_000_000, 900_000_000_000)
@@ -268,13 +326,41 @@ func (m *IDMapper) FileID(goFileID string) int64 {
 	}
 	m.fileGoToTG[goFileID] = id
 	m.fileTGToGo[id] = goFileID
+	m.mu.Unlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = st.UpsertMTProtoFileID(ctx, id, goFileID)
+		cancel()
+	}
 	return id
 }
 
 func (m *IDMapper) ResolveGoFileID(tgFileID int64) string {
+	if tgFileID == 0 {
+		return ""
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.fileTGToGo[tgFileID]
+	if fid, ok := m.fileTGToGo[tgFileID]; ok {
+		m.mu.RUnlock()
+		return fid
+	}
+	st := m.st
+	m.mu.RUnlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		fid, err := st.ResolveMTProtoFileID(ctx, tgFileID)
+		cancel()
+		if err == nil && fid != "" {
+			m.mu.Lock()
+			m.fileGoToTG[fid] = tgFileID
+			m.fileTGToGo[tgFileID] = fid
+			m.mu.Unlock()
+			return fid
+		}
+	}
+	return ""
 }
 
 func (m *IDMapper) PollID(goPollID string) int64 {
@@ -308,6 +394,10 @@ func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
 	if st == nil {
 		return
 	}
+	m.mu.Lock()
+	m.st = st
+	m.mu.Unlock()
+
 	if users, err := st.ListUsers(ctx, "", 5000); err == nil {
 		for i := range users {
 			m.RegisterUser(&users[i])
@@ -316,6 +406,25 @@ func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
 	if groups, err := st.ListAllGroups(ctx, "", 5000); err == nil {
 		for i := range groups {
 			m.RegisterGroup(&groups[i])
+		}
+	}
+	if msgMap, fileMap, mediaFileIDs, err := st.ListMTProtoIDMappings(ctx); err == nil {
+		m.mu.Lock()
+		for goID, tgID := range msgMap {
+			m.msgGoToTG[goID] = tgID
+			m.msgTGToGo[tgID] = goID
+			if tgID > m.nextMsgID {
+				m.nextMsgID = tgID
+			}
+		}
+		for goFID, tgFID := range fileMap {
+			m.fileGoToTG[goFID] = tgFID
+			m.fileTGToGo[tgFID] = goFID
+		}
+		m.mu.Unlock()
+		// Backfill any existing media_files rows so pre-v4.0.1 photos/avatars are immediately resolvable after restart
+		for _, fid := range mediaFileIDs {
+			m.FileID(fid)
 		}
 	}
 }

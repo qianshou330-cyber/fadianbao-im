@@ -83,6 +83,23 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		ALTER TABLE mtproto_auth_keys ADD COLUMN IF NOT EXISTS perm_auth_key_id BIGINT NOT NULL DEFAULT 0;
 		CREATE INDEX IF NOT EXISTS idx_mtproto_auth_keys_user_uid ON mtproto_auth_keys(user_uid);
 		CREATE INDEX IF NOT EXISTS idx_mtproto_auth_keys_perm_id ON mtproto_auth_keys(perm_auth_key_id);
+		CREATE TABLE IF NOT EXISTS mtproto_msg_ids (
+			tg_msg_id SERIAL PRIMARY KEY,
+			message_id TEXT UNIQUE NOT NULL
+		);
+		SELECT setval(
+			pg_get_serial_sequence('mtproto_msg_ids', 'tg_msg_id'),
+			GREATEST((SELECT COALESCE(MAX(tg_msg_id), 1000) FROM mtproto_msg_ids), 1000)
+		);
+		INSERT INTO mtproto_msg_ids (message_id)
+		SELECT message_id FROM message_audit_logs
+		WHERE message_id NOT IN (SELECT message_id FROM mtproto_msg_ids)
+		ORDER BY created_at ASC, message_id ASC
+		ON CONFLICT (message_id) DO NOTHING;
+		CREATE TABLE IF NOT EXISTS mtproto_file_ids (
+			tg_file_id BIGINT PRIMARY KEY,
+			file_id TEXT UNIQUE NOT NULL
+		);
 	`); err != nil {
 		return fmt.Errorf("init v3.4.2/v4.0.0 schema: %w", err)
 	}
@@ -595,7 +612,11 @@ func (s *PostgresStore) SaveAuditMessage(ctx context.Context, m *models.AuditMes
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	_, _ = s.pool.Exec(ctx, `INSERT INTO mtproto_msg_ids (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING`, m.MessageID)
+	return nil
 }
 
 func (s *PostgresStore) GetAuditMessage(ctx context.Context, messageID string) (*models.AuditMessage, error) {
@@ -1050,3 +1071,82 @@ func (s *PostgresStore) DeleteMTProtoAuthKey(ctx context.Context, authKeyID int6
 	_, err := s.pool.Exec(ctx, `DELETE FROM mtproto_auth_keys WHERE auth_key_id = $1`, authKeyID)
 	return err
 }
+
+func (s *PostgresStore) GetOrCreateMTProtoMsgID(ctx context.Context, goMsgID string) (int, error) {
+	if goMsgID == "" {
+		return 0, nil
+	}
+	var id int
+	if err := s.pool.QueryRow(ctx, `SELECT tg_msg_id FROM mtproto_msg_ids WHERE message_id = $1`, goMsgID).Scan(&id); err == nil {
+		return id, nil
+	}
+	_, _ = s.pool.Exec(ctx, `INSERT INTO mtproto_msg_ids (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING`, goMsgID)
+	err := s.pool.QueryRow(ctx, `SELECT tg_msg_id FROM mtproto_msg_ids WHERE message_id = $1`, goMsgID).Scan(&id)
+	return id, err
+}
+
+func (s *PostgresStore) ResolveMTProtoMsgID(ctx context.Context, tgMsgID int) (string, error) {
+	var msgID string
+	err := s.pool.QueryRow(ctx, `SELECT message_id FROM mtproto_msg_ids WHERE tg_msg_id = $1`, tgMsgID).Scan(&msgID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return msgID, err
+}
+
+func (s *PostgresStore) UpsertMTProtoFileID(ctx context.Context, tgFileID int64, goFileID string) error {
+	if tgFileID == 0 || goFileID == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO mtproto_file_ids (tg_file_id, file_id) VALUES ($1, $2)
+		ON CONFLICT DO NOTHING
+	`, tgFileID, goFileID)
+	return err
+}
+
+func (s *PostgresStore) ResolveMTProtoFileID(ctx context.Context, tgFileID int64) (string, error) {
+	var fileID string
+	err := s.pool.QueryRow(ctx, `SELECT file_id FROM mtproto_file_ids WHERE tg_file_id = $1`, tgFileID).Scan(&fileID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return fileID, err
+}
+
+func (s *PostgresStore) ListMTProtoIDMappings(ctx context.Context) (map[string]int, map[string]int64, []string, error) {
+	msgMap := make(map[string]int)
+	if rows, err := s.pool.Query(ctx, `SELECT message_id, tg_msg_id FROM mtproto_msg_ids ORDER BY tg_msg_id ASC`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var mid string
+			var tid int
+			if rows.Scan(&mid, &tid) == nil {
+				msgMap[mid] = tid
+			}
+		}
+	}
+	fileMap := make(map[string]int64)
+	if rows, err := s.pool.Query(ctx, `SELECT file_id, tg_file_id FROM mtproto_file_ids`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var fid string
+			var tid int64
+			if rows.Scan(&fid, &tid) == nil {
+				fileMap[fid] = tid
+			}
+		}
+	}
+	var mediaIDs []string
+	if rows, err := s.pool.Query(ctx, `SELECT file_id FROM media_files`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var fid string
+			if rows.Scan(&fid) == nil {
+				mediaIDs = append(mediaIDs, fid)
+			}
+		}
+	}
+	return msgMap, fileMap, mediaIDs, nil
+}
+

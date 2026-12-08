@@ -212,7 +212,11 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if u != nil {
 			users = append(users, g.mapUser(r.ctx, u, me.UID, false))
 			if fid := extractMediaFileIDFromURL(u.AvatarURL); fid != "" {
-				photos = append(photos, g.buildPhoto(g.idMap.FileID(fid), u.CreatedAt, 512, 512, 0))
+				w, h := g.getMediaDims(fid)
+				if w <= 0 || h <= 0 {
+					w, h = 512, 512
+				}
+				photos = append(photos, g.buildPhotoForDC(g.idMap.FileID(fid), u.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx)))
 			}
 		}
 		return &tg.PhotosPhotos{Photos: photos, Users: users}, true, nil
