@@ -310,6 +310,7 @@ type Store interface {
 	UpsertMTProtoAuthKey(ctx context.Context, k *models.MTProtoAuthKey) error
 	GetMTProtoAuthKey(ctx context.Context, authKeyID int64) (*models.MTProtoAuthKey, error)
 	BindMTProtoAuthKeyUser(ctx context.Context, authKeyID int64, userUID string, layer int) error
+	BindMTProtoTempKey(ctx context.Context, tempAuthKeyID, permAuthKeyID int64) error
 	DeleteMTProtoAuthKey(ctx context.Context, authKeyID int64) error
 }
 

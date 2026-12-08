@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/binary"
 	"net"
 	"strconv"
 	"strings"
@@ -18,8 +19,13 @@ import (
 	"fadianbao/server/internal/store"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/clock"
+	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
 	"github.com/gotd/td/mtproxy"
 	"github.com/gotd/td/mtproxy/obfuscated2"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/dcs"
@@ -492,6 +498,325 @@ func TestMTProto20EndToEndWithOfficialClient(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("adminClient run failed: %v", err)
 	}
+}
+
+func dialObfs2Abridged(t *testing.T, addr string, dc int) transport.Conn {
+	t.Helper()
+	raw, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	o := obfuscated2.NewObfuscated2(rand.Reader, raw)
+	// Official Telegram Desktop default: Obfuscated2 + Abridged (0xEFEFEFEF)
+	if err := o.Handshake([4]byte{0xef, 0xef, 0xef, 0xef}, dc, mtproxy.Secret{}); err != nil {
+		_ = raw.Close()
+		t.Fatalf("obfs2 abridged handshake dc=%d: %v", dc, err)
+	}
+	return newMTConn(raw, o, o, &codec.Abridged{})
+}
+
+func sendEncryptedRPC(
+	t *testing.T,
+	ctx context.Context,
+	conn transport.Conn,
+	cip crypto.Cipher,
+	key crypto.AuthKey,
+	salt int64,
+	sessionID int64,
+	seqNo *int32,
+	msgIDGen *proto.MessageIDGen,
+	req bin.Encoder,
+) (int64, []byte) {
+	t.Helper()
+	var body bin.Buffer
+	if err := req.Encode(&body); err != nil {
+		t.Fatalf("encode rpc: %v", err)
+	}
+	msgID := msgIDGen.New(proto.MessageFromClient)
+	s := *seqNo*2 + 1
+	*seqNo++
+	var out bin.Buffer
+	if err := cip.Encrypt(key, crypto.EncryptedMessageData{
+		SessionID:              sessionID,
+		Salt:                   salt,
+		SeqNo:                  s,
+		MessageID:              msgID,
+		MessageDataLen:         int32(body.Len()),
+		MessageDataWithPadding: body.Copy(),
+	}, &out); err != nil {
+		t.Fatalf("encrypt rpc: %v", err)
+	}
+	if err := conn.Send(ctx, &out); err != nil {
+		t.Fatalf("send rpc: %v", err)
+	}
+
+	// Read frames until we receive proto.Result matching msgID (skipping NewSessionCreated / MsgsAck)
+	var in bin.Buffer
+	for i := 0; i < 16; i++ {
+		in.Reset()
+		if err := conn.Recv(ctx, &in); err != nil {
+			t.Fatalf("recv rpc response: %v", err)
+		}
+		if in.Len() == 4 {
+			code, _ := in.Int32()
+			t.Fatalf("unexpected transport error code %d (expected encrypted rpc_result)", code)
+		}
+		var enc crypto.EncryptedMessage
+		if err := enc.DecodeWithoutCopy(&in); err != nil {
+			t.Fatalf("decode encrypted response: %v", err)
+		}
+		plain, err := cip.Decrypt(key, &enc)
+		if err != nil {
+			t.Fatalf("decrypt response: %v", err)
+		}
+		pb := &bin.Buffer{Buf: plain.Data()}
+		id, err := pb.PeekID()
+		if err != nil {
+			t.Fatalf("peek response id: %v", err)
+		}
+		if id == proto.ResultTypeID {
+			var res proto.Result
+			if err := res.Decode(pb); err != nil {
+				t.Fatalf("decode rpc_result: %v", err)
+			}
+			if res.RequestMessageID == msgID {
+				return msgID, res.Result
+			}
+		}
+	}
+	t.Fatalf("did not receive rpc_result for msgID=%d", msgID)
+	return 0, nil
+}
+
+// TestMTProto20PFSBindTempAuthKeyAndFakeReqPQ replicates the exact official Telegram Desktop v7.5.1
+// wire sequence: obfs2+abridged on DC 2, permanent + temporary DH keys, auth.bindTempAuthKey
+// (MTProto v1 inner encryption), auth.signIn, fake req_pq liveness ping followed immediately by
+// an encrypted frame on the same socket, restart temp-key inheritance, and cross-DC export/import.
+func TestMTProto20PFSBindTempAuthKeyAndFakeReqPQ(t *testing.T) {
+	_, _, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	pubKeys := []exchange.PublicKey{{RSA: &privKey.PublicKey}}
+	cip := crypto.NewClientCipher(rand.Reader)
+	msgIDGen := proto.NewMessageIDGen(clock.System.Now)
+
+	// 1. Negotiate permanent auth key on DC 2 (obfs2+abridged)
+	permConn := dialObfs2Abridged(t, addr, 2)
+	defer permConn.Close()
+	permRes, err := exchange.NewExchanger(permConn, 2).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("perm DH exchange failed: %v", err)
+	}
+	permKeyID := int64(binary.LittleEndian.Uint64(permRes.AuthKey.ID[:]))
+
+	// 2. Negotiate temporary auth key #1 on DC 2 (p_q_inner_data_temp_dc)
+	tempConn1 := dialObfs2Abridged(t, addr, 2)
+	defer tempConn1.Close()
+	tempRes1, err := exchange.NewExchanger(tempConn1, 2).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		WithTempMode(86400).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("temp1 DH exchange failed: %v", err)
+	}
+	tempKey1ID := int64(binary.LittleEndian.Uint64(tempRes1.AuthKey.ID[:]))
+	sess1ID := int64(0x1122334455667788)
+	var seq1 int32
+
+	// 2a. Corrupt encrypted_message MUST return 400 ENCRYPTED_MESSAGE_INVALID (matching tdesktop DcKeyBinder)
+	_, badBytes := sendEncryptedRPC(t, ctx, tempConn1, cip, tempRes1.AuthKey, tempRes1.ServerSalt, sess1ID, &seq1, msgIDGen, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permKeyID,
+		Nonce:            12345,
+		ExpiresAt:        int(time.Now().Unix()) + 86400,
+		EncryptedMessage: make([]byte, 88),
+	})
+	var rpcErr mt.RPCError
+	if err := rpcErr.Decode(&bin.Buffer{Buf: badBytes}); err != nil || rpcErr.ErrorCode != 400 || rpcErr.ErrorMessage != "ENCRYPTED_MESSAGE_INVALID" {
+		t.Fatalf("expected 400 ENCRYPTED_MESSAGE_INVALID for corrupted bind message, got err=%v rpcErr=%+v", err, rpcErr)
+	}
+	t.Logf("[PASS] Corrupt auth.bindTempAuthKey properly returned 400 ENCRYPTED_MESSAGE_INVALID")
+
+	// 2b. Valid auth.bindTempAuthKey using MTProto v1 crypto.EncryptBindMessage MUST return boolTrue
+	nonce1 := int64(0x55AA12345678)
+	expires1 := int(time.Now().Unix()) + 86400
+	bindMsgID := msgIDGen.New(proto.MessageFromClient)
+	encInner1, err := crypto.EncryptBindMessage(rand.Reader, permRes.AuthKey, bindMsgID, &crypto.BindAuthKeyInner{
+		Nonce:         nonce1,
+		TempAuthKeyID: tempKey1ID,
+		PermAuthKeyID: permKeyID,
+		TempSessionID: sess1ID,
+		ExpiresAt:     expires1,
+	})
+	if err != nil {
+		t.Fatalf("EncryptBindMessage failed: %v", err)
+	}
+	_, bindOKBytes := sendEncryptedRPC(t, ctx, tempConn1, cip, tempRes1.AuthKey, tempRes1.ServerSalt, sess1ID, &seq1, msgIDGen, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permKeyID,
+		Nonce:            nonce1,
+		ExpiresAt:        expires1,
+		EncryptedMessage: encInner1,
+	})
+	var bt tg.BoolTrue
+	if err := bt.Decode(&bin.Buffer{Buf: bindOKBytes}); err != nil {
+		t.Fatalf("expected BoolTrue from auth.bindTempAuthKey, decode err=%v raw=%x", err, bindOKBytes)
+	}
+	t.Logf("[PASS] auth.bindTempAuthKey (MTProto v1 AES-IGE + SHA1 MAC + BindAuthKeyInner) -> BoolTrue")
+
+	// 3. Verify help.getNearestDc returns DC 2 (no unnecessary DC switch!)
+	_, nearBytes := sendEncryptedRPC(t, ctx, tempConn1, cip, tempRes1.AuthKey, tempRes1.ServerSalt, sess1ID, &seq1, msgIDGen, &tg.HelpGetNearestDCRequest{})
+	var near tg.NearestDC
+	if err := near.Decode(&bin.Buffer{Buf: nearBytes}); err != nil || near.ThisDC != 2 || near.NearestDC != 2 {
+		t.Fatalf("expected NearestDC ThisDC=2 NearestDC=2, got %+v err=%v", near, err)
+	}
+	t.Logf("[PASS] help.getNearestDc on DC 2 returned ThisDC=%d NearestDC=%d", near.ThisDC, near.NearestDC)
+
+	// 4. Sign in as test01 over tempKey1 -> binds BOTH tempKey1 and permKey!
+	_, signInBytes := sendEncryptedRPC(t, ctx, tempConn1, cip, tempRes1.AuthKey, tempRes1.ServerSalt, sess1ID, &seq1, msgIDGen, &tg.AuthSignInRequest{
+		Flags:         bin.Fields(1),
+		PhoneNumber:   "test01",
+		PhoneCodeHash: "fdb-login",
+		PhoneCode:     "Test123456!",
+	})
+	authClass, err := tg.DecodeAuthAuthorization(&bin.Buffer{Buf: signInBytes})
+	if err != nil {
+		t.Fatalf("decode auth.signIn failed: %v", err)
+	}
+	authObj, ok := authClass.(*tg.AuthAuthorization)
+	if !ok || authObj.User.(*tg.User).Username != "test01" || !authObj.User.(*tg.User).Self {
+		t.Fatalf("unexpected auth.signIn response: %+v", authClass)
+	}
+	t.Logf("[PASS] auth.signIn over PFS temp key succeeded for test01 (uid=%d)", authObj.User.(*tg.User).ID)
+
+	// 5. Simulate Telegram Desktop reconnect: open fresh TCP -> send fake req_pq ping -> recv resPQ ->
+	//    IMMEDIATELY send encrypted messages.getDialogs on the SAME TCP socket (must NOT return -404!).
+	reconn := dialObfs2Abridged(t, addr, 2)
+	defer reconn.Close()
+	fakeNonce, _ := crypto.RandInt128(rand.Reader)
+	var reqPQBody, reqPQFrame bin.Buffer
+	_ = (&mt.ReqPqRequest{Nonce: fakeNonce}).Encode(&reqPQBody)
+	_ = (&proto.UnencryptedMessage{
+		MessageID:   msgIDGen.New(proto.MessageFromClient),
+		MessageData: reqPQBody.Copy(),
+	}).Encode(&reqPQFrame)
+	if err := reconn.Send(ctx, &reqPQFrame); err != nil {
+		t.Fatalf("send fake req_pq: %v", err)
+	}
+	var resPQFrame bin.Buffer
+	if err := reconn.Recv(ctx, &resPQFrame); err != nil {
+		t.Fatalf("recv fake resPQ: %v", err)
+	}
+	var unenc proto.UnencryptedMessage
+	if err := unenc.Decode(&resPQFrame); err != nil {
+		t.Fatalf("decode fake resPQ envelope: %v", err)
+	}
+	var resPQ mt.ResPQ
+	if err := resPQ.Decode(&bin.Buffer{Buf: unenc.MessageData}); err != nil || resPQ.Nonce != fakeNonce {
+		t.Fatalf("unexpected resPQ for fake req_pq: err=%v nonceMatch=%v", err, resPQ.Nonce == fakeNonce)
+	}
+
+	// Now send encrypted messages.getDialogs immediately on the exact same TCP connection!
+	sess1ReconnID := int64(0x2233445566778899)
+	var seqReconn int32
+	_, dlgsBytes := sendEncryptedRPC(t, ctx, reconn, cip, tempRes1.AuthKey, tempRes1.ServerSalt, sess1ReconnID, &seqReconn, msgIDGen, &tg.MessagesGetDialogsRequest{
+		OffsetPeer: &tg.InputPeerEmpty{},
+		Limit:      10,
+	})
+	if _, err := tg.DecodeMessagesDialogs(&bin.Buffer{Buf: dlgsBytes}); err != nil {
+		t.Fatalf("encrypted messages.getDialogs immediately after fake req_pq failed: %v", err)
+	}
+	t.Logf("[PASS] Fake req_pq liveness probe + immediate encrypted RPC on same socket succeeded with zero -404!")
+
+	// 6. Simulate EXE restart / new media connection: negotiate tempKey2, bind to SAME permKey,
+	//    and verify automatic login inheritance WITHOUT calling auth.signIn again!
+	tempConn2 := dialObfs2Abridged(t, addr, 2)
+	defer tempConn2.Close()
+	tempRes2, err := exchange.NewExchanger(tempConn2, 2).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		WithTempMode(86400).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("temp2 DH exchange failed: %v", err)
+	}
+	tempKey2ID := int64(binary.LittleEndian.Uint64(tempRes2.AuthKey.ID[:]))
+	sess2ID := int64(0x33445566778899AA)
+	var seq2 int32
+	nonce2 := int64(0x66BB99887766)
+	expires2 := int(time.Now().Unix()) + 86400
+	encInner2, err := crypto.EncryptBindMessage(rand.Reader, permRes.AuthKey, msgIDGen.New(proto.MessageFromClient), &crypto.BindAuthKeyInner{
+		Nonce:         nonce2,
+		TempAuthKeyID: tempKey2ID,
+		PermAuthKeyID: permKeyID,
+		TempSessionID: sess2ID,
+		ExpiresAt:     expires2,
+	})
+	if err != nil {
+		t.Fatalf("EncryptBindMessage #2 failed: %v", err)
+	}
+	_, bind2Bytes := sendEncryptedRPC(t, ctx, tempConn2, cip, tempRes2.AuthKey, tempRes2.ServerSalt, sess2ID, &seq2, msgIDGen, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permKeyID,
+		Nonce:            nonce2,
+		ExpiresAt:        expires2,
+		EncryptedMessage: encInner2,
+	})
+	if err := (&tg.BoolTrue{}).Decode(&bin.Buffer{Buf: bind2Bytes}); err != nil {
+		t.Fatalf("tempKey2 auth.bindTempAuthKey failed: %v", err)
+	}
+	_, dlgs2Bytes := sendEncryptedRPC(t, ctx, tempConn2, cip, tempRes2.AuthKey, tempRes2.ServerSalt, sess2ID, &seq2, msgIDGen, &tg.MessagesGetDialogsRequest{
+		OffsetPeer: &tg.InputPeerEmpty{},
+		Limit:      10,
+	})
+	if _, err := tg.DecodeMessagesDialogs(&bin.Buffer{Buf: dlgs2Bytes}); err != nil {
+		t.Fatalf("tempKey2 inherited login check failed: %v", err)
+	}
+	t.Logf("[PASS] New tempKey2 bound to same permKey automatically inherited login state across restart!")
+
+	// 7. Cross-DC auth.exportAuthorization -> auth.importAuthorization & auth.dropTempAuthKeys
+	_, expBytes := sendEncryptedRPC(t, ctx, tempConn2, cip, tempRes2.AuthKey, tempRes2.ServerSalt, sess2ID, &seq2, msgIDGen, &tg.AuthExportAuthorizationRequest{DCID: 1})
+	var exp tg.AuthExportedAuthorization
+	if err := exp.Decode(&bin.Buffer{Buf: expBytes}); err != nil || len(exp.Bytes) == 0 {
+		t.Fatalf("auth.exportAuthorization failed: err=%v exp=%+v", err, exp)
+	}
+
+	dc1Conn := dialObfs2Abridged(t, addr, 1)
+	defer dc1Conn.Close()
+	dc1Res, err := exchange.NewExchanger(dc1Conn, 1).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("dc1 DH exchange failed: %v", err)
+	}
+	dc1Sess := int64(0x445566778899AABB)
+	var seqDC1 int32
+	_, impBytes := sendEncryptedRPC(t, ctx, dc1Conn, cip, dc1Res.AuthKey, dc1Res.ServerSalt, dc1Sess, &seqDC1, msgIDGen, &tg.AuthImportAuthorizationRequest{
+		ID:    exp.ID,
+		Bytes: exp.Bytes,
+	})
+	impClass, err := tg.DecodeAuthAuthorization(&bin.Buffer{Buf: impBytes})
+	if err != nil || impClass.(*tg.AuthAuthorization).User.(*tg.User).Username != "test01" {
+		t.Fatalf("auth.importAuthorization failed: err=%v res=%+v", err, impClass)
+	}
+
+	_, dropBytes := sendEncryptedRPC(t, ctx, tempConn2, cip, tempRes2.AuthKey, tempRes2.ServerSalt, sess2ID, &seq2, msgIDGen, &tg.AuthDropTempAuthKeysRequest{
+		ExceptAuthKeys: []int64{tempKey2ID},
+	})
+	if err := (&tg.BoolTrue{}).Decode(&bin.Buffer{Buf: dropBytes}); err != nil {
+		t.Fatalf("auth.dropTempAuthKeys failed: %v", err)
+	}
+	t.Logf("[PASS] Cross-DC auth.exportAuthorization / auth.importAuthorization & auth.dropTempAuthKeys OK!")
 }
 
 // Keep unused import check satisfied cleanly.

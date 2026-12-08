@@ -883,8 +883,13 @@ func (m *MemoryStore) UpsertMTProtoAuthKey(_ context.Context, k *models.MTProtoA
 	if cp.Layer <= 0 {
 		cp.Layer = 236
 	}
-	if prev, ok := m.mtprotoAuthKeys[k.AuthKeyID]; ok && cp.UserUID == "" {
-		cp.UserUID = prev.UserUID
+	if prev, ok := m.mtprotoAuthKeys[k.AuthKeyID]; ok {
+		if cp.UserUID == "" {
+			cp.UserUID = prev.UserUID
+		}
+		if cp.PermAuthKeyID == 0 {
+			cp.PermAuthKeyID = prev.PermAuthKeyID
+		}
 	}
 	cp.UpdatedAt = time.Now()
 	m.mtprotoAuthKeys[k.AuthKeyID] = &cp
@@ -921,6 +926,21 @@ func (m *MemoryStore) BindMTProtoAuthKeyUser(_ context.Context, authKeyID int64,
 	if layer > 0 {
 		k.Layer = layer
 	}
+	k.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MemoryStore) BindMTProtoTempKey(_ context.Context, tempAuthKeyID, permAuthKeyID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mtprotoAuthKeys == nil {
+		return ErrNotFound
+	}
+	k, ok := m.mtprotoAuthKeys[tempAuthKeyID]
+	if !ok {
+		return ErrNotFound
+	}
+	k.PermAuthKeyID = permAuthKeyID
 	k.UpdatedAt = time.Now()
 	return nil
 }

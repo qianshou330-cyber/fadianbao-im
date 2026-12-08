@@ -63,7 +63,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			AutoupdateURLPrefix:     updPrefix,
 			CaptionLengthMax:        4096,
 			MessageLengthMax:        8192,
-			WebfileDCID:             g.dcID,
+			WebfileDCID:             thisDC,
 			SuggestedLangCode:       "zh-hans",
 			LangPackVersion:         1,
 			BaseLangPackVersion:     1,
@@ -78,7 +78,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.HelpGetNearestDCRequestTypeID:
 		var req tg.HelpGetNearestDCRequest
 		_ = req.Decode(r.buf)
-		return &tg.NearestDC{Country: "CN", ThisDC: g.dcID, NearestDC: g.dcID}, true, nil
+		thisDC := g.dcID
+		if r.session != nil && r.session.Conn != nil && r.session.Conn.dcID > 0 {
+			thisDC = r.session.Conn.dcID
+		}
+		return &tg.NearestDC{Country: "CN", ThisDC: thisDC, NearestDC: thisDC}, true, nil
 
 	case tg.HelpGetCountriesListRequestTypeID:
 		var req tg.HelpGetCountriesListRequest

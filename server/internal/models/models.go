@@ -922,9 +922,10 @@ type MessageSearchFilter struct {
 
 // MTProtoAuthKey persists negotiated 2048-bit MTProto 2.0 session keys across server restarts.
 type MTProtoAuthKey struct {
-	AuthKeyID int64     `json:"auth_key_id"`
-	AuthKey   []byte    `json:"auth_key"`
-	UserUID   string    `json:"user_uid"`
-	Layer     int       `json:"layer"`
-	UpdatedAt time.Time `json:"updated_at"`
+	AuthKeyID     int64     `json:"auth_key_id"`
+	AuthKey       []byte    `json:"auth_key"`
+	PermAuthKeyID int64     `json:"perm_auth_key_id"`
+	UserUID       string    `json:"user_uid"`
+	Layer         int       `json:"layer"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }

@@ -75,11 +75,14 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		CREATE TABLE IF NOT EXISTS mtproto_auth_keys (
 			auth_key_id BIGINT PRIMARY KEY,
 			auth_key BYTEA NOT NULL,
+			perm_auth_key_id BIGINT NOT NULL DEFAULT 0,
 			user_uid TEXT NOT NULL DEFAULT '',
 			layer INT NOT NULL DEFAULT 236,
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
+		ALTER TABLE mtproto_auth_keys ADD COLUMN IF NOT EXISTS perm_auth_key_id BIGINT NOT NULL DEFAULT 0;
 		CREATE INDEX IF NOT EXISTS idx_mtproto_auth_keys_user_uid ON mtproto_auth_keys(user_uid);
+		CREATE INDEX IF NOT EXISTS idx_mtproto_auth_keys_perm_id ON mtproto_auth_keys(perm_auth_key_id);
 	`); err != nil {
 		return fmt.Errorf("init v3.4.2/v4.0.0 schema: %w", err)
 	}
@@ -1000,23 +1003,24 @@ func (s *PostgresStore) UpsertMTProtoAuthKey(ctx context.Context, k *models.MTPr
 		k.Layer = 236
 	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, user_uid, layer, updated_at)
-		VALUES ($1, $2, $3, $4, NOW())
+		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, perm_auth_key_id, user_uid, layer, updated_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
 		ON CONFLICT (auth_key_id) DO UPDATE SET
 			auth_key = EXCLUDED.auth_key,
+			perm_auth_key_id = CASE WHEN EXCLUDED.perm_auth_key_id <> 0 THEN EXCLUDED.perm_auth_key_id ELSE mtproto_auth_keys.perm_auth_key_id END,
 			user_uid = CASE WHEN EXCLUDED.user_uid <> '' THEN EXCLUDED.user_uid ELSE mtproto_auth_keys.user_uid END,
 			layer = EXCLUDED.layer,
 			updated_at = NOW()
 		RETURNING updated_at
-	`, k.AuthKeyID, k.AuthKey, k.UserUID, k.Layer).Scan(&k.UpdatedAt)
+	`, k.AuthKeyID, k.AuthKey, k.PermAuthKeyID, k.UserUID, k.Layer).Scan(&k.UpdatedAt)
 }
 
 func (s *PostgresStore) GetMTProtoAuthKey(ctx context.Context, authKeyID int64) (*models.MTProtoAuthKey, error) {
 	var k models.MTProtoAuthKey
 	err := s.pool.QueryRow(ctx, `
-		SELECT auth_key_id, auth_key, user_uid, layer, updated_at
+		SELECT auth_key_id, auth_key, perm_auth_key_id, user_uid, layer, updated_at
 		FROM mtproto_auth_keys WHERE auth_key_id = $1
-	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.UserUID, &k.Layer, &k.UpdatedAt)
+	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.PermAuthKeyID, &k.UserUID, &k.Layer, &k.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1031,6 +1035,14 @@ func (s *PostgresStore) BindMTProtoAuthKeyUser(ctx context.Context, authKeyID in
 		UPDATE mtproto_auth_keys SET user_uid = $2, layer = $3, updated_at = NOW()
 		WHERE auth_key_id = $1
 	`, authKeyID, userUID, layer)
+	return err
+}
+
+func (s *PostgresStore) BindMTProtoTempKey(ctx context.Context, tempAuthKeyID, permAuthKeyID int64) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE mtproto_auth_keys SET perm_auth_key_id = $2, updated_at = NOW()
+		WHERE auth_key_id = $1
+	`, tempAuthKeyID, permAuthKeyID)
 	return err
 }
 

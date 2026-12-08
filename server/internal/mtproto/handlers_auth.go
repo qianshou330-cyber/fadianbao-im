@@ -2,6 +2,11 @@ package mtproto
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -9,7 +14,9 @@ import (
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 
+	"github.com/gotd/ige"
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"golang.org/x/crypto/bcrypt"
@@ -17,6 +24,61 @@ import (
 
 func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
 	switch id {
+	case tg.AuthBindTempAuthKeyRequestTypeID:
+		var req tg.AuthBindTempAuthKeyRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return g.handleBindTempAuthKey(r, &req)
+
+	case tg.AuthDropTempAuthKeysRequestTypeID:
+		var req tg.AuthDropTempAuthKeysRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		g.dropTempAuthKeys(r.ctx, r.session, req.ExceptAuthKeys)
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.AuthExportAuthorizationRequestTypeID:
+		u, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AuthExportAuthorizationRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rawTok := make([]byte, 24)
+		if _, err := rand.Read(rawTok); err != nil {
+			return nil, true, tgerr.New(500, "AUTH_EXPORT_FAILED")
+		}
+		tokKey := hex.EncodeToString(rawTok)
+		tgID := g.idMap.RegisterUser(u)
+		g.saveAuthExport(tokKey, u.UID, tgID)
+		return &tg.AuthExportedAuthorization{
+			ID:    tgID,
+			Bytes: rawTok,
+		}, true, nil
+
+	case tg.AuthImportAuthorizationRequestTypeID:
+		var req tg.AuthImportAuthorizationRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		tokKey := hex.EncodeToString(req.Bytes)
+		uid, expectedID, ok := g.consumeAuthExport(tokKey)
+		if !ok || (req.ID != 0 && expectedID != 0 && req.ID != expectedID) {
+			return nil, true, tgerr.New(400, "AUTH_BYTES_INVALID")
+		}
+		u, err := g.store.GetUserByUID(r.ctx, uid)
+		if err != nil || u == nil || u.Status != "active" {
+			return nil, true, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		g.bindSessionUser(r.ctx, r.session, u.UID)
+		return &tg.AuthAuthorization{
+			User: g.mapUser(r.ctx, u, u.UID, true),
+		}, true, nil
+
 	case tg.AuthSendCodeRequestTypeID:
 		var req tg.AuthSendCodeRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -105,7 +167,6 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		var req tg.AuthLogOutRequest
 		_ = req.Decode(r.buf)
 		g.bindSessionUser(r.ctx, r.session, "")
-		_ = g.store.DeleteMTProtoAuthKey(r.ctx, r.session.AuthKeyID64)
 		return &tg.AuthLoggedOut{}, true, nil
 
 	case tg.AuthExportLoginTokenRequestTypeID:
@@ -171,6 +232,64 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
+}
+
+// handleBindTempAuthKey implements MTProto 2.0 PFS temporary-to-permanent auth key binding
+// (auth.bindTempAuthKey#cdd42a05). The inner payload is encrypted using MTProto v1 KDF
+// (crypto.KeysV1 + AES-256-IGE + SHA1 msg_key) under the permanent auth key.
+func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRequest) (bin.Encoder, bool, error) {
+	if r.session == nil || req.PermAuthKeyID == 0 {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	enc := req.EncryptedMessage
+	// Wire format: perm_auth_key_id(8) + msg_key(16) + aes_ige_blocks(>=48, multiple of 16)
+	if len(enc) < 24+48 || (len(enc)-24)%aes.BlockSize != 0 {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	encPermID := int64(binary.LittleEndian.Uint64(enc[0:8]))
+	if encPermID != req.PermAuthKeyID {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	permEntry, ok := g.lookupAuthKey(r.ctx, req.PermAuthKeyID)
+	if !ok || permEntry == nil {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+
+	var msgKey bin.Int128
+	copy(msgKey[:], enc[8:24])
+	aesKey, aesIV := crypto.KeysV1(permEntry.Key.Value, msgKey)
+	block, err := aes.NewCipher(aesKey[:])
+	if err != nil {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	ct := enc[24:]
+	plain := make([]byte, len(ct))
+	ige.DecryptBlocks(block, aesIV[:], plain, ct)
+
+	// Plaintext envelope: random(16) + msg_id(8) + seq_no(4) + msg_len(4) + body + padding(0..15)
+	msgLen := int(binary.LittleEndian.Uint32(plain[28:32]))
+	if msgLen < 40 || 32+msgLen > len(plain) || len(plain)-(32+msgLen) >= aes.BlockSize {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	expectedMsgKey := crypto.MessageKeyV1(plain[:32+msgLen])
+	if subtle.ConstantTimeCompare(expectedMsgKey[:], msgKey[:]) != 1 {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+
+	var inner crypto.BindAuthKeyInner
+	innerBuf := &bin.Buffer{Buf: plain[32 : 32+msgLen]}
+	if err := inner.Decode(innerBuf); err != nil {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	if inner.Nonce != req.Nonce ||
+		inner.PermAuthKeyID != req.PermAuthKeyID ||
+		inner.TempAuthKeyID != r.session.AuthKeyID64 ||
+		inner.TempSessionID != r.session.SessionID {
+		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+
+	g.linkTempToPermKey(r.ctx, r.session, req.PermAuthKeyID)
+	return &tg.BoolTrue{}, true, nil
 }
 
 func (g *Gateway) isUserOnline(uid string) bool {
