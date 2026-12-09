@@ -2648,13 +2648,16 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 			}
 		}
 
-		// With default allow_add_contact=false, ContactsImportContacts MUST fail
+		// When Admin turns OFF allow_add_contact=false, ContactsImportContacts MUST fail
+		sys, _ := st.GetSettings(ctx)
+		sys.Features.AllowAddContact = false
+		_ = st.UpdateSettings(ctx, sys)
 		if _, err := apiA.ContactsImportContacts(ctx, []tg.InputPhoneContact{{ClientID: 1, Phone: "bob_s1", FirstName: "Bob"}}); err == nil {
 			t.Fatalf("expected ContactsImportContacts to fail when allow_add_contact=false")
 		}
 
 		// Enable allow_add_contact=true AND broadcast config.updated -> Alice MUST receive UpdateConfig live!
-		sys, _ := st.GetSettings(ctx)
+		sys, _ = st.GetSettings(ctx)
 		sys.Features.AllowAddContact = true
 		sys.Features.AllowStrangerDM = false
 		_ = st.UpdateSettings(ctx, sys)

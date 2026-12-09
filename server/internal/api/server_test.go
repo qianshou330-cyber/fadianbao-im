@@ -264,9 +264,17 @@ func TestEndToEndBusinessFlows(t *testing.T) {
 		File models.MediaFile `json:"file"`
 	}
 	_ = json.Unmarshal(upRec.Body.Bytes(), &upResp)
-	dlRec := doReq(t, h, http.MethodGet, "/api/v1/media/"+upResp.File.FileID, "", nil)
+	unauthRec := doReq(t, h, http.MethodGet, "/api/v1/media/"+upResp.File.FileID, "", nil)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected unauthenticated media download 401, got %d %s", unauthRec.Code, unauthRec.Body.String())
+	}
+	dlRec := doReq(t, h, http.MethodGet, upResp.File.URL, "", nil)
 	if dlRec.Code != http.StatusOK || dlRec.Body.String() != "fadianbao-media-bytes" {
-		t.Fatalf("media download mismatch: %d %s", dlRec.Code, dlRec.Body.String())
+		t.Fatalf("signed media download mismatch: %d %s", dlRec.Code, dlRec.Body.String())
+	}
+	bearerRec := doReq(t, h, http.MethodGet, "/api/v1/media/"+upResp.File.FileID, aliceAuth.Token, nil)
+	if bearerRec.Code != http.StatusOK || bearerRec.Body.String() != "fadianbao-media-bytes" {
+		t.Fatalf("bearer media download mismatch: %d %s", bearerRec.Code, bearerRec.Body.String())
 	}
 
 	// 8. Self-update check

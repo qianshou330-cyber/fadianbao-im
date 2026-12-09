@@ -176,6 +176,13 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 	if msgs == nil {
 		msgs = []models.AuditMessage{}
 	}
+	settings, _ := s.store.GetSettings(r.Context())
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+	for i := range msgs {
+		if msgs[i].IsRecalled && !allowOriginal {
+			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]"}`
+		}
+	}
 	// Collect referenced senders
 	userMap := make(map[string]models.User)
 	for _, m := range msgs {
@@ -378,6 +385,9 @@ func (s *Server) handleSetDefaultReaction(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleSetBirthday(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_change_profile") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		Birthday string `json:"birthday"`
@@ -516,6 +526,9 @@ func (s *Server) handleCheckGroupUsername(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleResolveGroupUsername(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_global_search") {
+		return
+	}
 	username := strings.TrimPrefix(strings.TrimSpace(chi.URLParam(r, "username")), "@")
 	g, err := s.store.GetGroupByPublicUsername(r.Context(), username)
 	if err != nil {
@@ -632,6 +645,9 @@ func (s *Server) handleDeleteParticipantHistory(w http.ResponseWriter, r *http.R
 
 func (s *Server) handleListMessageReactionDetails(w http.ResponseWriter, r *http.Request) {
 	msgID := chi.URLParam(r, "messageID")
+	if _, ok := s.requireMessageAccess(w, r, msgID); !ok {
+		return
+	}
 	emoji := strings.TrimSpace(r.URL.Query().Get("emoji"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	list, err := s.store.ListMessageReactionDetails(r.Context(), msgID, emoji, limit)
@@ -643,6 +659,9 @@ func (s *Server) handleListMessageReactionDetails(w http.ResponseWriter, r *http
 }
 
 func (s *Server) handleDeleteParticipantReaction(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_reactions") {
+		return
+	}
 	claims := getClaims(r.Context())
 	msgID := chi.URLParam(r, "messageID")
 	targetUID := chi.URLParam(r, "uid")
@@ -726,6 +745,9 @@ func (s *Server) userFriendUIDs(ctx context.Context, uid string) []string {
 }
 
 func (s *Server) handleListSavedReactionTags(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_saved_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	tags, err := s.store.ListSavedReactionTags(r.Context(), claims.UID)
 	if err != nil {
@@ -736,6 +758,9 @@ func (s *Server) handleListSavedReactionTags(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleUpsertSavedReactionTag(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_saved_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		Emoji string `json:"emoji"`
@@ -753,6 +778,9 @@ func (s *Server) handleUpsertSavedReactionTag(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleListSavedDialogs(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_saved_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	selfKey := auditChannelKey(claims.UID, claims.UID, models.ChannelTypePerson)
 	msgs, _, err := s.store.SearchMessagesV34(r.Context(), models.MessageSearchFilter{
@@ -798,6 +826,14 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ChannelType != models.ChannelTypeGroup {
 		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if !s.requireGroupMember(w, r, req.ChannelID) {
+			return
+		}
+	} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+		writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发送待办清单")
+		return
 	}
 	msgID := uuid.NewString()
 	todoItems := make([]models.TodoItem, 0, len(req.Items))
@@ -1025,6 +1061,11 @@ func (s *Server) handleCreateChatlistInvite(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "title and group_ids are required")
 		return
 	}
+	for _, gid := range req.GroupIDs {
+		if !s.requireGroupMember(w, r, gid) {
+			return
+		}
+	}
 	inv := &models.ChatlistInvite{
 		OwnerUID: claims.UID,
 		FolderID: strings.TrimSpace(req.FolderID),
@@ -1060,9 +1101,25 @@ func (s *Server) handleJoinChatlistInvite(w http.ResponseWriter, r *http.Request
 		return
 	}
 	joined := make([]string, 0, len(inv.GroupIDs))
+	pending := make([]string, 0)
 	folderItems := make([]models.FolderItem, 0, len(inv.GroupIDs))
 	for _, gid := range inv.GroupIDs {
+		g, gErr := s.store.GetGroup(r.Context(), gid)
+		if gErr != nil || g == nil {
+			continue
+		}
+		if g.JoinRequestRequired && !s.store.IsGroupMember(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+			_ = s.store.CreateGroupJoinRequest(r.Context(), &models.GroupJoinRequest{
+				GroupID: gid,
+				UserUID: claims.UID,
+				Bio:     "通过共享文件夹申请加入",
+				Status:  "pending",
+			})
+			pending = append(pending, gid)
+			continue
+		}
 		if err := s.store.AddGroupMembers(r.Context(), gid, []string{claims.UID}); err == nil {
+			s.hub.JoinGroupOnline(claims.UID, gid)
 			joined = append(joined, gid)
 			folderItems = append(folderItems, models.FolderItem{
 				ChannelID:   gid,
@@ -1079,9 +1136,9 @@ func (s *Server) handleJoinChatlistInvite(w http.ResponseWriter, r *http.Request
 		Items:    folderItems,
 	}
 	if err := s.store.CreateFolder(r.Context(), folder); err == nil && len(folderItems) > 0 {
-		_ = s.store.SetFolderItems(r.Context(), folder.ID, claims.UID, folderItems)
+		_ = s.store.SetFolderItems(r.Context(), claims.UID, folder.ID, folderItems)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"joined_groups": joined, "folder": folder})
+	writeJSON(w, http.StatusOK, map[string]any{"joined_groups": joined, "pending_groups": pending, "folder": folder})
 }
 
 func (s *Server) handleDeleteChatlistInvite(w http.ResponseWriter, r *http.Request) {
@@ -1116,9 +1173,8 @@ func (s *Server) handleGetMessageStatistics(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	msgID := chi.URLParam(r, "messageID")
-	msg, err := s.store.GetMessageByID(r.Context(), msgID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "消息不存在")
+	msg, ok := s.requireMessageAccess(w, r, msgID)
+	if !ok {
 		return
 	}
 	rxns, _ := s.store.ListMessageReactionDetails(r.Context(), msgID, "", 200)
@@ -1141,26 +1197,30 @@ func maxIntAPI(a, b int) int {
 // ==================== 8. Offline Web Push (VAPID P-256 Auto-Keypair) ====================
 
 func (s *Server) ensureVAPIDPublicKey(ctx context.Context) string {
-	if pub, err := s.store.GetSystemKV(ctx, "vapid_public_key"); err == nil && pub != "" {
-		return pub
-	}
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return ""
-	}
-	// Uncompressed P-256 public key (65 bytes: 0x04 || X(32) || Y(32)) in URL-safe base64 without padding
-	pubBytes := make([]byte, 65)
-	pubBytes[0] = 0x04
-	priv.PublicKey.X.FillBytes(pubBytes[1:33])
-	priv.PublicKey.Y.FillBytes(pubBytes[33:65])
-	privBytes := make([]byte, 32)
-	priv.D.FillBytes(privBytes)
+	s.vapidOnce.Do(func() {
+		if pub, err := s.store.GetSystemKV(ctx, "vapid_public_key"); err == nil && pub != "" {
+			s.vapidPubKey = pub
+			return
+		}
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return
+		}
+		// Uncompressed P-256 public key (65 bytes: 0x04 || X(32) || Y(32)) in URL-safe base64 without padding
+		pubBytes := make([]byte, 65)
+		pubBytes[0] = 0x04
+		priv.PublicKey.X.FillBytes(pubBytes[1:33])
+		priv.PublicKey.Y.FillBytes(pubBytes[33:65])
+		privBytes := make([]byte, 32)
+		priv.D.FillBytes(privBytes)
 
-	pubB64 := base64.RawURLEncoding.EncodeToString(pubBytes)
-	privB64 := base64.RawURLEncoding.EncodeToString(privBytes)
-	_ = s.store.SetSystemKV(ctx, "vapid_public_key", pubB64)
-	_ = s.store.SetSystemKV(ctx, "vapid_private_key", privB64)
-	return pubB64
+		pubB64 := base64.RawURLEncoding.EncodeToString(pubBytes)
+		privB64 := base64.RawURLEncoding.EncodeToString(privBytes)
+		_ = s.store.SetSystemKV(ctx, "vapid_public_key", pubB64)
+		_ = s.store.SetSystemKV(ctx, "vapid_private_key", privB64)
+		s.vapidPubKey = pubB64
+	})
+	return s.vapidPubKey
 }
 
 func (s *Server) handleGetVAPIDPublicKey(w http.ResponseWriter, r *http.Request) {

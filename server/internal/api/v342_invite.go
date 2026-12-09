@@ -23,6 +23,7 @@ import (
 type RegisterInput struct {
 	Username   string
 	Phone      string
+	SMSCode    string
 	Nickname   string
 	Password   string
 	InviteCode string
@@ -36,9 +37,10 @@ type RegisterResult struct {
 	GreetingMessage *models.AuditMessage
 }
 
-// RegisterError carries an HTTP status code + user-facing message for clean REST & MTProto translation.
+// RegisterError carries an HTTP status code, optional MTProto RPCCode, and user-facing message for REST & MTProto.
 type RegisterError struct {
 	Status  int
+	RPCCode string
 	Message string
 }
 
@@ -71,18 +73,30 @@ func renderInviteGreeting(template string, newUser *models.User, code string) st
 	return r.Replace(tpl)
 }
 
-// RegisterUserWithInvite validates commercial registration rules & admin-only invite codes,
-// creates the member account, atomically consumes the invite code, automatically establishes
+// RegisterUserWithInvite validates commercial registration rules (SMS verification & admin-only invite codes),
+// creates the member account, atomically consumes the SMS code & invite code, automatically establishes
 // mutual friendship with the inviting admin (bypassing allow_add_contact=false), and sends an
 // automatic greeting message from the newly registered user to that admin in real time.
 func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (*RegisterResult, error) {
 	username := strings.TrimSpace(in.Username)
 	nickname := strings.TrimSpace(in.Nickname)
-	phone := strings.TrimSpace(in.Phone)
+	rawPhone := strings.TrimSpace(in.Phone)
+	smsCode := strings.TrimSpace(in.SMSCode)
 	inviteCode := strings.TrimSpace(in.InviteCode)
 
+	phone := ""
+	if rawPhone != "" {
+		norm, ok := NormalizeChinaPhone(rawPhone)
+		if !ok {
+			return nil, &RegisterError{Status: http.StatusBadRequest, RPCCode: "PHONE_NUMBER_INVALID", Message: "请输入正确的 11 位中国大陆手机号"}
+		}
+		phone = norm
+	}
+	if username == "" && phone != "" {
+		username = phone
+	}
 	if username == "" || len(in.Password) < 6 {
-		return nil, &RegisterError{Status: http.StatusBadRequest, Message: "用户名不能为空且密码至少 6 位"}
+		return nil, &RegisterError{Status: http.StatusBadRequest, RPCCode: "PASSWORD_TOO_SHORT", Message: "账号/手机号不能为空且密码至少 6 位"}
 	}
 	if nickname == "" {
 		nickname = username
@@ -93,13 +107,37 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
 	}
 	if !settings.Features.AllowUserRegister {
-		return nil, &RegisterError{Status: http.StatusForbidden, Message: "管理员已关闭自助注册功能"}
+		return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "管理员已关闭自助注册功能"}
 	}
 	if settings.RegistrationMode == models.RegModeAdminOnly {
-		return nil, &RegisterError{Status: http.StatusForbidden, Message: "当前仅允许管理员创建账号"}
+		return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "当前仅允许管理员创建账号"}
 	}
-	if settings.RegistrationMode == models.RegModeInviteOnly && inviteCode == "" {
-		return nil, &RegisterError{Status: http.StatusForbidden, Message: "需要填写管理员邀请码才能注册"}
+
+	smsVerified := false
+	if IsSMSRegisterRequired(settings, s.cfg) {
+		if phone == "" || smsCode == "" {
+			return nil, &RegisterError{Status: http.StatusBadRequest, RPCCode: "SMS_REQUIRED", Message: "请先输入手机号并填写 6 位短信验证码"}
+		}
+		if smsErr := s.VerifyRegisterSMSCode(phone, smsCode); smsErr != nil {
+			return nil, &RegisterError{Status: smsErr.Status, RPCCode: smsErr.RPCCode, Message: smsErr.Message}
+		}
+		smsVerified = true
+	} else if phone != "" && smsCode != "" {
+		// Optional SMS verification even if registration_mode is open/invite_only
+		if smsErr := s.VerifyRegisterSMSCode(phone, smsCode); smsErr != nil {
+			return nil, &RegisterError{Status: smsErr.Status, RPCCode: smsErr.RPCCode, Message: smsErr.Message}
+		}
+		smsVerified = true
+	}
+
+	if (settings.RegistrationMode == models.RegModeInviteOnly || settings.RegistrationMode == models.RegModeSMSAndInvite) && inviteCode == "" {
+		return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_REQUIRED", Message: "需要填写管理员邀请码才能注册"}
+	}
+
+	if phone != "" {
+		if existing, err := s.store.GetUserByUsernameOrPhone(ctx, phone); err == nil && existing != nil {
+			return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册"}
+		}
 	}
 
 	var matchedInv *models.InviteCode
@@ -108,15 +146,15 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 	if inviteCode != "" {
 		inv, err := s.store.GetInviteCode(ctx, inviteCode)
 		if err != nil || inv == nil || !inv.Enabled || inv.UsedCount >= inv.MaxUses {
-			return nil, &RegisterError{Status: http.StatusForbidden, Message: "邀请码无效、已过期或已用完"}
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "邀请码无效、已过期或已用完"}
 		}
 		if inv.ExpiresAt != nil && inv.ExpiresAt.Before(time.Now()) {
-			return nil, &RegisterError{Status: http.StatusForbidden, Message: "邀请码已过期"}
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "邀请码已过期"}
 		}
 		// Only active admins own valid invite codes; regular users have no invite codes.
 		owner, err := s.store.GetUserByUID(ctx, inv.CreatedBy)
 		if err != nil || owner == nil || owner.Status != "active" || !models.IsAdminRole(owner.Role) {
-			return nil, &RegisterError{Status: http.StatusForbidden, Message: "该邀请码无效（仅管理员邀请码可用）"}
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "该邀请码无效（仅管理员邀请码可用）"}
 		}
 		matchedInv = inv
 		inviterAdmin = owner
@@ -144,9 +182,12 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 
 	if err := s.store.CreateUser(ctx, u); err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			return nil, &RegisterError{Status: http.StatusConflict, Message: "该用户名已被占用"}
+			return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该用户名已被占用"}
 		}
 		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
+	}
+	if smsVerified {
+		s.ConsumeRegisterSMSCode(phone)
 	}
 
 	res := &RegisterResult{

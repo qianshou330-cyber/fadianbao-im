@@ -1,6 +1,8 @@
 // Native 1v1 WebRTC Audio/Video & Screen Sharing Call Manager
 // Signaled over FaDianBao Go `/api/v1/calls/signal` + `/ws` `call.signal` events
 
+import { fdbFeatureFlags } from './featureFlags';
+
 export type CallPhase = 'idle' | 'outgoing' | 'incoming' | 'connecting' | 'connected' | 'ended';
 
 export interface ActiveCallState {
@@ -27,6 +29,9 @@ class FdbWebRTCCallManager {
   private state: ActiveCallState | undefined;
   private listeners = new Set<Listener>();
   private pc: RTCPeerConnection | undefined;
+  private screenStream: MediaStream | undefined;
+  private screenAddedSender: RTCRtpSender | undefined;
+  private wasVideoBeforeScreenShare = false;
   private pendingOffer: RTCSessionDescriptionInit | undefined;
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private sendSignal?: SignalSender;
@@ -54,6 +59,25 @@ class FdbWebRTCCallManager {
     this.listeners.forEach((fn) => fn(next));
   }
 
+  private async renegotiate() {
+    if (!this.pc || !this.state || !this.sendSignal) return;
+    try {
+      const offer = await this.pc.createOffer();
+      await this.pc.setLocalDescription(offer);
+      await this.sendSignal(this.state.peerUid, {
+        call_id: this.state.callId,
+        signal_type: 'offer',
+        renegotiate: true,
+        is_video: this.state.isVideo || this.state.isScreenSharing,
+        screen: this.state.isScreenSharing,
+        sdp: offer.sdp,
+        type: offer.type,
+      });
+    } catch {
+      // ignore transient renegotiation errors if peer already disconnected
+    }
+  }
+
   private async createPeerConnection(peerUid: string, callId: string): Promise<RTCPeerConnection> {
     let iceServers: RTCIceServer[] = [
       { urls: 'stun:stun.miwifi.com:3478' },
@@ -73,8 +97,12 @@ class FdbWebRTCCallManager {
     const remoteStream = new MediaStream();
 
     pc.ontrack = (ev) => {
-      ev.streams[0]?.getTracks().forEach((t) => remoteStream.addTrack(t));
-      if (!ev.streams.length && ev.track) {
+      ev.streams[0]?.getTracks().forEach((t) => {
+        if (!remoteStream.getTracks().some((existing) => existing.id === t.id)) {
+          remoteStream.addTrack(t);
+        }
+      });
+      if (!ev.streams.length && ev.track && !remoteStream.getTracks().some((existing) => existing.id === ev.track.id)) {
         remoteStream.addTrack(ev.track);
       }
       if (this.state && this.state.callId === callId) {
@@ -110,6 +138,9 @@ class FdbWebRTCCallManager {
   }
 
   async startCall(peerUid: string, peerTgId: string, peerName: string, isVideo: boolean) {
+    if (isVideo ? !fdbFeatureFlags.isAllowed('allow_video_call') : !fdbFeatureFlags.isAllowed('allow_voice_call')) {
+      return;
+    }
     if (this.state && this.state.phase !== 'idle' && this.state.phase !== 'ended') {
       return;
     }
@@ -163,6 +194,47 @@ class FdbWebRTCCallManager {
     const callId = String(payload.call_id || `call_${Date.now()}`);
 
     if (signalType === 'offer') {
+      // Handle mid-call SDP renegotiation (e.g. peer started/stopped screen share on an audio-only call)
+      if (
+        this.pc
+        && this.state
+        && this.state.callId === callId
+        && (this.state.phase === 'connected' || this.state.phase === 'connecting')
+      ) {
+        void (async () => {
+          try {
+            await this.pc!.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
+            for (const c of this.pendingCandidates) {
+              await this.pc!.addIceCandidate(c).catch(() => undefined);
+            }
+            this.pendingCandidates = [];
+            const answer = await this.pc!.createAnswer();
+            await this.pc!.setLocalDescription(answer);
+            if (this.sendSignal && this.state?.callId === callId) {
+              await this.sendSignal(fromUid, {
+                call_id: callId,
+                signal_type: 'answer',
+                renegotiate: true,
+                sdp: answer.sdp,
+                type: answer.type,
+              });
+            }
+          } catch {
+            // ignore renegotiation errors
+          }
+        })();
+        return;
+      }
+
+      const incomingIsVideo = Boolean(payload.is_video);
+      const isAllowed = incomingIsVideo
+        ? fdbFeatureFlags.isAllowed('allow_video_call')
+        : fdbFeatureFlags.isAllowed('allow_voice_call');
+      if (!isAllowed) {
+        void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'reject' });
+        return;
+      }
+
       if (this.state && this.state.phase !== 'idle' && this.state.phase !== 'ended') {
         void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'busy' });
         return;
@@ -174,10 +246,10 @@ class FdbWebRTCCallManager {
         peerUid: fromUid,
         peerTgId: fromTgId,
         peerName: fromName || fromUid,
-        isVideo: Boolean(payload.is_video),
+        isVideo: incomingIsVideo,
         isScreenSharing: false,
         isMuted: false,
-        isCameraOff: !payload.is_video,
+        isCameraOff: !incomingIsVideo,
         phase: 'incoming',
       });
       return;
@@ -189,7 +261,7 @@ class FdbWebRTCCallManager {
           await this.pc?.addIceCandidate(c).catch(() => undefined);
         }
         this.pendingCandidates = [];
-        if (this.state) {
+        if (this.state && this.state.phase !== 'connected') {
           this.emit({ ...this.state, phase: 'connecting' });
         }
       });
@@ -215,6 +287,10 @@ class FdbWebRTCCallManager {
   async acceptCall() {
     if (!this.state || this.state.phase !== 'incoming' || !this.pendingOffer) return;
     const { callId, peerUid, isVideo } = this.state;
+    if (isVideo ? !fdbFeatureFlags.isAllowed('allow_video_call') : !fdbFeatureFlags.isAllowed('allow_voice_call')) {
+      this.hangUp();
+      return;
+    }
     this.emit({ ...this.state, phase: 'connecting' });
 
     try {
@@ -267,27 +343,92 @@ class FdbWebRTCCallManager {
     this.emit({ ...this.state, isCameraOff: nextOff });
   }
 
+  private async stopScreenShare() {
+    if (this.screenStream) {
+      this.screenStream.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      this.screenStream = undefined;
+    }
+
+    if (!this.state || !this.pc) {
+      this.screenAddedSender = undefined;
+      return;
+    }
+
+    const cameraTrack = this.state.localStream?.getVideoTracks().find((t) => t.readyState === 'live');
+    const videoSender = this.screenAddedSender
+      || this.pc.getSenders().find((s) => s.track?.kind === 'video');
+
+    let needsRenegotiation = false;
+    if (videoSender) {
+      if (cameraTrack) {
+        await videoSender.replaceTrack(cameraTrack).catch(() => undefined);
+      } else if (this.screenAddedSender && videoSender === this.screenAddedSender) {
+        try {
+          this.pc.removeTrack(videoSender);
+          needsRenegotiation = true;
+        } catch {
+          await videoSender.replaceTrack(null).catch(() => undefined);
+        }
+      } else {
+        await videoSender.replaceTrack(null).catch(() => undefined);
+      }
+    }
+    this.screenAddedSender = undefined;
+
+    const restoredIsVideo = Boolean(cameraTrack) || this.wasVideoBeforeScreenShare;
+    this.emit({
+      ...this.state,
+      isScreenSharing: false,
+      isVideo: restoredIsVideo,
+    });
+
+    if (needsRenegotiation) {
+      await this.renegotiate();
+    }
+  }
+
   async toggleScreenShare() {
     if (!this.state || !this.pc) return;
     if (this.state.isScreenSharing) {
-      this.emit({ ...this.state, isScreenSharing: false });
+      await this.stopScreenShare();
+      return;
+    }
+    if (!fdbFeatureFlags.isAllowed('allow_screen_share')) {
       return;
     }
     try {
       const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
       const screenTrack = screenStream.getVideoTracks()[0];
-      const sender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
-      if (sender && screenTrack) {
-        await sender.replaceTrack(screenTrack);
-      } else if (screenTrack) {
-        this.pc.addTrack(screenTrack, screenStream);
+      if (!screenTrack || !this.state || !this.pc) {
+        screenStream.getTracks().forEach((t) => t.stop());
+        return;
       }
+
+      this.screenStream = screenStream;
+      this.wasVideoBeforeScreenShare = this.state.isVideo;
+
+      const existingVideoSender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
+      let addedNewTrack = false;
+      if (existingVideoSender) {
+        this.screenAddedSender = undefined;
+        await existingVideoSender.replaceTrack(screenTrack);
+      } else {
+        this.screenAddedSender = this.pc.addTrack(screenTrack, screenStream);
+        addedNewTrack = true;
+      }
+
       screenTrack.onended = () => {
-        if (this.state) {
-          this.emit({ ...this.state, isScreenSharing: false });
-        }
+        void this.stopScreenShare();
       };
+
       this.emit({ ...this.state, isScreenSharing: true, isVideo: true });
+
+      if (addedNewTrack) {
+        await this.renegotiate();
+      }
     } catch {
       // user cancelled screen picker
     }
@@ -305,6 +446,15 @@ class FdbWebRTCCallManager {
   }
 
   private cleanup(error?: string) {
+    if (this.screenStream) {
+      this.screenStream.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      this.screenStream = undefined;
+    }
+    this.screenAddedSender = undefined;
+    this.wasVideoBeforeScreenShare = false;
     this.state?.localStream?.getTracks().forEach((t) => t.stop());
     this.pc?.close();
     this.pc = undefined;

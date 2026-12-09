@@ -272,6 +272,9 @@ export async function dispatchFdbV34Method(
     }
 
     case 'searchMessagesGlobal': {
+      if (!fdbFeatureFlags.isAllowed('allow_global_search')) {
+        return { handled: true, value: { messages: [], topics: [], userStatusesById: {}, totalCount: 0 } };
+      }
       const qs = new URLSearchParams();
       if (p?.query) qs.set('q', String(p.query).trim());
       const mf = mapSearchTypeToMediaFilter(p?.type);
@@ -894,9 +897,8 @@ export async function dispatchFdbV34Method(
     }
 
     case 'fetchSavedChats': {
-      const res = await fdbClient.apiFetch<{ dialogs?: any[] }>('/api/v1/saved/dialogs').catch(() => ({ dialogs: [] }));
       const me = fdbClient.currentUser;
-      if (!me) {
+      if (!me || !fdbFeatureFlags.isAllowed('allow_saved_messages')) {
         return {
           handled: true,
           value: {
@@ -917,6 +919,7 @@ export async function dispatchFdbV34Method(
           },
         };
       }
+      const res = await fdbClient.apiFetch<{ dialogs?: any[] }>('/api/v1/saved/dialogs').catch(() => ({ dialogs: [] }));
       const selfChat = mapGoUserToPrivateChat(me, me.uid);
       const selfMapped = mapGoUserToApiUser(me, me.uid);
       const messages: ApiMessage[] = [];
@@ -1353,12 +1356,32 @@ export async function dispatchFdbV34Method(
       return { handled: true, value: { stories } };
     }
 
-    case 'fetchStoriesArchive':
-    case 'fetchPeerProfileStories': {
+    case 'fetchStoriesArchive': {
       if (!fdbFeatureFlags.isAllowed('allow_stories')) {
         return { handled: true, value: { count: 0, stories: {}, pinnedIds: [] } };
       }
       const res = await fdbClient.apiFetch<{ stories?: any[] }>('/api/v1/stories/archive').catch(() => ({ stories: [] }));
+      const stories: Record<number, ApiStory> = {};
+      const pinnedIds: number[] = [];
+      for (const st of res?.stories || []) {
+        const mapped = mapGoStoryToApiStory(st, meUid);
+        stories[mapped.id] = mapped;
+        if (mapped.isInProfile) pinnedIds.push(mapped.id);
+      }
+      return { handled: true, value: { count: Object.keys(stories).length, stories, pinnedIds } };
+    }
+
+    case 'fetchPeerProfileStories': {
+      if (!fdbFeatureFlags.isAllowed('allow_stories')) {
+        return { handled: true, value: { count: 0, stories: {}, pinnedIds: [] } };
+      }
+      const uid = p?.peer?.id ? tgIdToGoUserId(p.peer.id) : meUid;
+      if (!uid) {
+        return { handled: true, value: { count: 0, stories: {}, pinnedIds: [] } };
+      }
+      const res = await fdbClient.apiFetch<{ stories?: any[] }>(
+        `/api/v1/stories/peer/${encodeURIComponent(uid)}`,
+      ).catch(() => ({ stories: [] }));
       const stories: Record<number, ApiStory> = {};
       const pinnedIds: number[] = [];
       for (const st of res?.stories || []) {

@@ -1,0 +1,327 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// redactedSettings returns a shallow copy of SystemSettings with all server-only
+// secrets (TranslateAPIKey and SMS gateway credentials) stripped before sending to non-admin clients.
+func redactedSettings(s models.SystemSettings) models.SystemSettings {
+	out := s
+	out.TranslateAPIKey = ""
+	out.SMSGatewayURL = ""
+	out.SMSStatusURL = ""
+	out.SMSCallURL = ""
+	out.SMSUserID = ""
+	out.SMSAccount = ""
+	out.SMSPassword = ""
+	out.SMSPasswordConfigured = false
+	out.SMSTemplate = ""
+	out.SMSExtNo = ""
+	return out
+}
+
+// adminViewSettings prepares SystemSettings for the Admin Console, exposing non-secret
+// SMS fields (with env fallback visibility) while keeping SMSPassword write-only.
+func (s *Server) adminViewSettings(cur models.SystemSettings) models.SystemSettings {
+	out := cur
+	resolved := resolveSMSConfig(cur, s.cfg)
+	out.SMSEnabled = resolved.Enabled
+	out.SMSGatewayURL = resolved.GatewayURL
+	out.SMSStatusURL = resolved.StatusURL
+	out.SMSCallURL = resolved.CallURL
+	out.SMSUserID = resolved.UserID
+	out.SMSAccount = resolved.Account
+	out.SMSTemplate = resolved.Template
+	out.SMSExtNo = resolved.ExtNo
+	out.SMSPasswordConfigured = resolved.Password != ""
+	out.SMSPassword = ""
+	return out
+}
+
+// SetMTProtoOnlineCounter registers a callback returning unique authenticated MTProto online users
+// so /api/v1/health and the Admin Console dashboard reflect both WebSocket and Native MTProto users.
+func (s *Server) SetMTProtoOnlineCounter(fn func() int) {
+	s.mtprotoOnlineFn = fn
+}
+
+func (s *Server) totalOnlineStats() (int, int) {
+	wsUsers, wsSessions := s.hub.OnlineStats()
+	mtUsers := 0
+	if s.mtprotoOnlineFn != nil {
+		mtUsers = s.mtprotoOnlineFn()
+	}
+	return wsUsers + mtUsers, wsSessions + mtUsers
+}
+
+// claimsForUID builds a Claims object from the live DB user record (used inside WebSocket frame handlers
+// where HTTP middleware context is not present, so AdminBypassFlags works accurately).
+func (s *Server) claimsForUID(ctx context.Context, uid string) *Claims {
+	if uid == "" {
+		return nil
+	}
+	if u, err := s.store.GetUserByUID(ctx, uid); err == nil && u != nil {
+		return &Claims{
+			UID:      u.UID,
+			Username: u.Username,
+			Role:     u.Role,
+		}
+	}
+	return &Claims{UID: uid, Role: models.RoleMember}
+}
+
+// canAccessChannel checks whether claims is authorized to access targetChannelID of channelType.
+// targetChannelID may be either a raw peer UID / groupID OR a canonical DM audit key "p:<u1>:<u2>".
+func (s *Server) canAccessChannel(ctx context.Context, claims *Claims, targetChannelID string, channelType uint8) bool {
+	if claims == nil || strings.TrimSpace(targetChannelID) == "" {
+		return false
+	}
+	if models.IsAdminRole(claims.Role) {
+		return true
+	}
+	if channelType == models.ChannelTypeGroup {
+		return s.store.IsGroupMember(ctx, targetChannelID, claims.UID)
+	}
+	// Person / DM channel
+	if strings.HasPrefix(targetChannelID, "p:") {
+		parts := strings.Split(targetChannelID, ":")
+		if len(parts) == 3 {
+			return parts[1] == claims.UID || parts[2] == claims.UID
+		}
+		return false
+	}
+	// Raw peer UID: self (Saved Messages) or interacting peer
+	return true
+}
+
+func (s *Server) requireGroupMember(w http.ResponseWriter, r *http.Request, groupID string) bool {
+	claims := getClaims(r.Context())
+	if claims == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	if models.IsAdminRole(claims.Role) || s.store.IsGroupMember(r.Context(), groupID, claims.UID) {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "仅群成员可访问此群组")
+	return false
+}
+
+func (s *Server) requireGroupManager(w http.ResponseWriter, r *http.Request, groupID string) bool {
+	claims := getClaims(r.Context())
+	if claims == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	if models.IsAdminRole(claims.Role) || s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID) {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "仅群主或管理员可执行此操作")
+	return false
+}
+
+func (s *Server) requireMessageAccess(w http.ResponseWriter, r *http.Request, messageID string) (*models.AuditMessage, bool) {
+	claims := getClaims(r.Context())
+	if claims == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	msg, err := s.store.GetMessageByID(r.Context(), messageID)
+	if err != nil || msg == nil {
+		writeErr(w, http.StatusNotFound, "消息不存在")
+		return nil, false
+	}
+	if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) {
+		writeErr(w, http.StatusForbidden, "无权访问此消息")
+		return nil, false
+	}
+	return msg, true
+}
+
+// isDangerousInlineFile returns true for active document formats (by MIME type or file extension)
+// that could execute scripts if rendered inline on the same origin as the Web Client or Admin Console.
+func isDangerousInlineFile(mimeType, fileName string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch base {
+	case "text/html",
+		"application/xhtml+xml",
+		"image/svg+xml",
+		"application/javascript",
+		"text/javascript",
+		"application/ecmascript",
+		"text/xml",
+		"application/xml",
+		"text/xsl",
+		"application/x-shockwave-flash":
+		return true
+	}
+	if strings.Contains(base, "svg") || strings.Contains(base, "html") || strings.Contains(base, "script") {
+		return true
+	}
+	lowerName := strings.ToLower(strings.TrimSpace(fileName))
+	for _, ext := range []string{".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".xsl", ".js", ".mjs", ".swf"} {
+		if strings.HasSuffix(lowerName, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseOptionalMediaClaims validates a Bearer JWT (Header or ?token= query param) for /api/v1/media/{fileID}.
+func (s *Server) parseOptionalMediaClaims(r *http.Request) (*Claims, bool) {
+	raw := ""
+	if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
+		raw = strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if raw == "" {
+		return nil, false
+	}
+	claims := &Claims{}
+	tok, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+		return []byte(s.cfg.JWTSecret), nil
+	})
+	if err != nil || !tok.Valid {
+		return nil, false
+	}
+	if claims.SessionID != "" {
+		if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+			return nil, false
+		}
+	}
+	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil || u == nil || u.Status != "active" {
+		return nil, false
+	}
+	claims.Role = u.Role
+	return claims, true
+}
+
+// isBlockedIP returns true if ip is private, loopback, link-local, multicast, or unspecified.
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+// newSSRFSafeHTTPClient creates an HTTP client that verifies resolved IPs right before dialing
+// (preventing DNS rebinding) and re-checks every HTTP redirect target (preventing 302 SSRF).
+func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: timeout}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isBlockedIP(ip) {
+					return nil, errors.New("blocked private ip")
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("dns resolution failed")
+			}
+			for _, ipAddr := range ips {
+				if isBlockedIP(ipAddr.IP) {
+					return nil, errors.New("blocked private resolved ip")
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errors.New("invalid redirect scheme")
+			}
+			if isPrivateOrBlockedHost(req.URL.Hostname()) {
+				return errors.New("redirect to private host blocked")
+			}
+			return nil
+		},
+	}
+}
+
+// handleJoinPublicGroup allows an authenticated user to join a public group/channel by groupID
+// (fixes Web Client joinChannel passing numeric group ID instead of invite_slug).
+func (s *Server) handleJoinPublicGroup(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil || g == nil {
+		writeErr(w, http.StatusNotFound, "群组或频道不存在")
+		return
+	}
+	if s.store.IsGroupMember(r.Context(), gid, claims.UID) {
+		writeJSON(w, http.StatusOK, map[string]any{"group": g, "joined": true})
+		return
+	}
+	if strings.TrimSpace(g.PublicUsername) == "" && g.Kind != models.GroupKindChannel && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "私密群组需要通过邀请链接加入")
+		return
+	}
+	if g.JoinRequestRequired && !models.IsAdminRole(claims.Role) {
+		req := &models.GroupJoinRequest{
+			GroupID: gid,
+			UserUID: claims.UID,
+			Bio:     "通过公开群组申请加入",
+			Status:  "pending",
+		}
+		_ = s.store.CreateGroupJoinRequest(r.Context(), req)
+		writeJSON(w, http.StatusAccepted, map[string]any{"pending_approval": true, "group": g})
+		return
+	}
+	if err := s.store.AddGroupMembers(r.Context(), gid, []string{claims.UID}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.messenger != nil {
+		_ = s.messenger.AddSubscribers(r.Context(), gid, models.ChannelTypeGroup, []string{claims.UID})
+	}
+	s.hub.JoinGroupOnline(claims.UID, gid)
+	updated, _ := s.store.GetGroup(r.Context(), gid)
+	if updated == nil {
+		updated = g
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": updated, "joined": true})
+}
+
+// resolvedSafeBaseURL returns cfg.PublicAPIURL when configured, otherwise validates r.Host safely.
+func (s *Server) resolvedSafeBaseURL(r *http.Request) string {
+	if pub := strings.TrimRight(strings.TrimSpace(s.cfg.PublicAPIURL), "/"); pub != "" {
+		if u, err := url.Parse(pub); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			return pub
+		}
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" || strings.ContainsAny(host, " \t\r\n/@\\") {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + host
+}

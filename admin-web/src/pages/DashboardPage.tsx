@@ -159,12 +159,21 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
             <Row
               label="注册策略"
               value={
-                settings?.registration_mode === 'open'
-                  ? '开放注册'
-                  : settings?.registration_mode === 'admin_only'
-                    ? '仅管理员开号'
-                    : '仅邀请码注册'
+                settings?.registration_mode === 'sms_open'
+                  ? '短信验证码（邀请码选填）'
+                  : settings?.registration_mode === 'sms_and_invite'
+                    ? '短信验证码 + 邀请码'
+                    : settings?.registration_mode === 'open'
+                      ? '开放注册'
+                      : settings?.registration_mode === 'admin_only'
+                        ? '仅管理员开号'
+                        : '仅邀请码注册'
               }
+              ok
+            />
+            <Row
+              label="消息自动留存"
+              value={`群聊 ${settings?.group_message_retention_days === 0 ? '永久' : `${settings?.group_message_retention_days ?? 3} 天`} / 私聊 ${settings?.private_message_retention_days === 0 ? '永久' : `${settings?.private_message_retention_days ?? 30} 天`}`}
               ok
             />
             <Row
@@ -177,7 +186,11 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
               value={settings?.broadcast_policy === 'all_users' ? '全员可用' : '仅管理员可用'}
               ok
             />
-            <Row label="内置测试账号" value="test01 ⇄ test02 就绪" ok />
+            <Row
+              label="待处理举报"
+              value={stats?.pending_reports ? `${stats.pending_reports} 条待审核` : '0 条待审核'}
+              ok={!stats?.pending_reports}
+            />
           </div>
         </div>
       </div>

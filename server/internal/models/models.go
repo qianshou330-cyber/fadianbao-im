@@ -7,9 +7,11 @@ const (
 	RoleAdmin      = "admin"
 	RoleMember     = "member"
 
-	RegModeInviteOnly = "invite_only"
-	RegModeOpen       = "open"
-	RegModeAdminOnly  = "admin_only"
+	RegModeInviteOnly   = "invite_only"
+	RegModeOpen         = "open"
+	RegModeAdminOnly    = "admin_only"
+	RegModeSMSOpen      = "sms_open"
+	RegModeSMSAndInvite = "sms_and_invite"
 
 	PolicyAllUsers   = "all_users"
 	PolicyAdminsOnly = "admins_only"
@@ -175,7 +177,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowOnlinePresence:    true,
 		AllowReadReceipts:      true,
 		AllowReactions:         true,
-		AllowAddContact:        false,
+		AllowAddContact:        true,
 		AllowCreateGroup:       true,
 		AllowCreateChannel:     true,
 		AllowCreatePoll:        true,
@@ -316,15 +318,27 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 }
 
 type SystemSettings struct {
-	RegistrationMode       string       `json:"registration_mode"`
-	AntiRecallPolicy       string       `json:"anti_recall_policy"`
-	BroadcastPolicy        string       `json:"broadcast_policy"`
-	AdminBypassFlags       bool         `json:"admin_bypass_flags"`
-	InviteGreetingTemplate string       `json:"invite_greeting_template,omitempty"`
-	Features               FeatureFlags `json:"features"`
-	TranslateAPIURL        string       `json:"translate_api_url,omitempty"`
-	TranslateAPIKey        string       `json:"translate_api_key,omitempty"`
-	TranslateModel         string       `json:"translate_model,omitempty"`
+	RegistrationMode            string       `json:"registration_mode"`
+	AntiRecallPolicy            string       `json:"anti_recall_policy"`
+	BroadcastPolicy             string       `json:"broadcast_policy"`
+	AdminBypassFlags            bool         `json:"admin_bypass_flags"`
+	InviteGreetingTemplate      string       `json:"invite_greeting_template,omitempty"`
+	Features                    FeatureFlags `json:"features"`
+	TranslateAPIURL             string       `json:"translate_api_url,omitempty"`
+	TranslateAPIKey             string       `json:"translate_api_key,omitempty"`
+	TranslateModel              string       `json:"translate_model,omitempty"`
+	GroupMessageRetentionDays   int          `json:"group_message_retention_days"`
+	PrivateMessageRetentionDays int          `json:"private_message_retention_days"`
+	SMSEnabled                  bool         `json:"sms_enabled"`
+	SMSGatewayURL               string       `json:"sms_gateway_url,omitempty"`
+	SMSStatusURL                string       `json:"sms_status_url,omitempty"`
+	SMSCallURL                  string       `json:"sms_call_url,omitempty"`
+	SMSUserID                   string       `json:"sms_userid,omitempty"`
+	SMSAccount                  string       `json:"sms_account,omitempty"`
+	SMSPassword                 string       `json:"sms_password,omitempty"`
+	SMSPasswordConfigured       bool         `json:"sms_password_configured,omitempty"`
+	SMSTemplate                 string       `json:"sms_template,omitempty"`
+	SMSExtNo                    string       `json:"sms_extno,omitempty"`
 }
 
 type Contact struct {

@@ -113,6 +113,7 @@ export interface GoDialogSummary {
 export interface GoUploadedMedia {
   file_id: string;
   url: string;
+  thumb_url?: string;
   preview_url?: string;
   display_url?: string;
   poster_url?: string;
@@ -205,6 +206,7 @@ export interface GoPollOption {
 
 export interface GoPoll {
   poll_id: string;
+  message_id?: string;
   channel_id: string;
   channel_type: number;
   creator_uid: string;

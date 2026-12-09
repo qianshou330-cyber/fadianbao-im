@@ -418,6 +418,9 @@ func (m *MemoryStore) DeleteContact(_ context.Context, userUID, peerUID string) 
 	if m.friends[userUID] != nil {
 		delete(m.friends[userUID], peerUID)
 	}
+	if m.friends[peerUID] != nil {
+		delete(m.friends[peerUID], userUID)
+	}
 	return nil
 }
 
@@ -935,7 +938,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			LIMIT $3 OFFSET $4
 		)
 		SELECT
-			e.channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.marked_unread,
+			e.channel_id, e.audit_channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.marked_unread,
 			(e.pref_protect OR e.group_protect) AS protect_content,
 			e.draft_text, e.draft_reply_to, e.sort_ts,
 			e.lm_id, e.lm_from, e.lm_type, e.lm_payload, e.lm_edited, e.lm_recalled, e.lm_created,
@@ -982,6 +985,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 	out := make([]models.DialogSummary, 0, limit)
 	for rows.Next() {
 		var d models.DialogSummary
+		var auditChannelID string
 		var (
 			lmID, lmFrom, lmPayload *string
 			lmType                  *int
@@ -998,7 +1002,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			gCreated                                          *time.Time
 		)
 		if err := rows.Scan(
-			&d.ChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MarkedUnread,
+			&d.ChannelID, &auditChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MarkedUnread,
 			&d.ProtectContent, &d.DraftText, &d.DraftReplyTo, &d.LastMessageAt,
 			&lmID, &lmFrom, &lmType, &lmPayload, &lmEdited, &lmRecalled, &lmCreated,
 			&d.LastReadOutboxMsgID, &d.LastReadOutboxMsgAt,
@@ -1011,9 +1015,13 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			return nil, "", err
 		}
 		if lmID != nil && *lmID != "" {
+			msgChannelID := auditChannelID
+			if msgChannelID == "" {
+				msgChannelID = d.ChannelID
+			}
 			msg := &models.AuditMessage{
 				MessageID:   *lmID,
-				ChannelID:   d.ChannelID,
+				ChannelID:   msgChannelID,
 				ChannelType: d.ChannelType,
 				FromUID:     derefStr(lmFrom),
 				MsgType:     derefInt(lmType),
@@ -1133,7 +1141,10 @@ func (s *PostgresStore) UpdateContactRemark(ctx context.Context, userUID, peerUI
 }
 
 func (s *PostgresStore) DeleteContact(ctx context.Context, userUID, peerUID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM friendships WHERE user_uid = $1 AND peer_uid = $2`, userUID, peerUID)
+	_, err := s.pool.Exec(ctx, `
+		DELETE FROM friendships
+		WHERE (user_uid = $1 AND peer_uid = $2) OR (user_uid = $2 AND peer_uid = $1)
+	`, userUID, peerUID)
 	return err
 }
 

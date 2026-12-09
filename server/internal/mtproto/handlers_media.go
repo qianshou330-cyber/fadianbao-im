@@ -77,6 +77,11 @@ func (g *Gateway) maxUploadBytes(_ context.Context) int64 {
 	return int64(mb) * 1024 * 1024
 }
 
+const (
+	maxPerUserUploadBufBytes = 64 * 1024 * 1024
+	maxGlobalUploadBufBytes  = 256 * 1024 * 1024
+)
+
 func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileID int64, partIdx, totalParts int, data []byte) error {
 	if partIdx < 0 || partIdx > 8192 || totalParts < 0 || totalParts > 8192 {
 		return tgerr.New(400, "FILE_PART_INVALID")
@@ -86,25 +91,44 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	g.uploadsMu.Lock()
 	defer g.uploadsMu.Unlock()
 	// Evict stale incomplete uploads older than 15 minutes
+	var globalBytes int64
+	var userBytes int64
 	for k, v := range g.uploads {
 		if now.Sub(v.createdAt) > 15*time.Minute {
 			delete(g.uploads, k)
+			continue
+		}
+		globalBytes += v.totalBytes
+		if k.UploaderUID == uploaderUID {
+			userBytes += v.totalBytes
 		}
 	}
 	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
 	buf, ok := g.uploads[key]
-	if !ok {
+	var prevLen int64
+	var curFileTotal int64
+	if ok && buf != nil {
+		prevLen = int64(len(buf.parts[partIdx]))
+		curFileTotal = buf.totalBytes
+	}
+	delta := int64(len(data)) - prevLen
+	newTotal := curFileTotal + delta
+	if newTotal > maxBytes {
+		delete(g.uploads, key)
+		return tgerr.New(400, "FILE_TOO_BIG")
+	}
+	if userBytes+delta > maxPerUserUploadBufBytes {
+		return tgerr.New(400, "FILE_PART_TOO_BIG")
+	}
+	if globalBytes+delta > maxGlobalUploadBufBytes {
+		return tgerr.New(420, "FLOOD_WAIT_10")
+	}
+	if !ok || buf == nil {
 		buf = &uploadBuffer{
 			parts:     make(map[int][]byte),
 			createdAt: now,
 		}
 		g.uploads[key] = buf
-	}
-	prevLen := int64(len(buf.parts[partIdx]))
-	newTotal := buf.totalBytes - prevLen + int64(len(data))
-	if newTotal > maxBytes {
-		delete(g.uploads, key)
-		return tgerr.New(400, "FILE_TOO_BIG")
 	}
 	if totalParts > 0 {
 		buf.totalParts = totalParts
@@ -255,12 +279,53 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 	return mf, w, h, nil
 }
 
+func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
+	if media == nil {
+		return false
+	}
+	mt := strings.ToLower(strings.TrimSpace(media.MimeType))
+	if strings.HasPrefix(mt, "image/") {
+		return true
+	}
+	for _, attr := range media.Attributes {
+		switch attr.(type) {
+		case *tg.DocumentAttributeAudio, *tg.DocumentAttributeVideo, *tg.DocumentAttributeSticker:
+			return false
+		}
+	}
+	if mt != "" && mt != "application/octet-stream" {
+		return false
+	}
+	checkName := func(name string) bool {
+		switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
+		case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff", ".avif":
+			return true
+		}
+		return false
+	}
+	for _, attr := range media.Attributes {
+		if fn, ok := attr.(*tg.DocumentAttributeFilename); ok && checkName(fn.FileName) {
+			return true
+		}
+	}
+	switch f := media.File.(type) {
+	case *tg.InputFile:
+		return checkName(f.Name)
+	case *tg.InputFileBig:
+		return checkName(f.Name)
+	}
+	return false
+}
+
 // handleUploadMedia handles messages.uploadMedia#14967978 (required for official Telegram Desktop
 // multi-photo albums / sendMultiMedia and pre-uploaded media references).
 func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.MessagesUploadMediaRequest) (bin.Encoder, bool, error) {
 	dcID := g.sessionDC(r)
 	switch media := req.Media.(type) {
 	case *tg.InputMediaUploadedPhoto:
+		if err := g.checkMediaAllowed(r.ctx, me, "image"); err != nil {
+			return nil, true, err
+		}
 		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, "image", "image/jpeg")
 		if err != nil {
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
@@ -281,6 +346,14 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			case *tg.DocumentAttributeVideo:
 				kind = "video"
 			}
+		}
+		if kind == "file" && isImageUploadedDocument(media) {
+			if !g.isFeatureAllowed(r.ctx, me, "allow_send_original_image") {
+				return nil, true, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+		}
+		if err := g.checkMediaAllowed(r.ctx, me, kind); err != nil {
+			return nil, true, err
 		}
 		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, kind, media.MimeType)
 		if err != nil {
@@ -410,11 +483,19 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 	}
 
 	// 2. Standard media store path (photos, files, voice notes, videos, avatars)
+	// Note: in-chat rendering must remain functional even when allow_media_download=false;
+	// AccessHash verification prevents unauthorized arbitrary file ID enumeration.
 	var goFileID string
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
+		if loc.AccessHash != g.idMap.AccessHash("doc", loc.ID) {
+			return nil, true, tgerr.New(400, "FILE_ID_INVALID")
+		}
 		goFileID = g.idMap.ResolveGoFileID(loc.ID)
 	case *tg.InputPhotoFileLocation:
+		if loc.AccessHash != g.idMap.AccessHash("photo", loc.ID) {
+			return nil, true, tgerr.New(400, "FILE_ID_INVALID")
+		}
 		goFileID = g.idMap.ResolveGoFileID(loc.ID)
 	case *tg.InputPeerPhotoFileLocation:
 		goFileID = g.idMap.ResolveGoFileID(loc.PhotoID)
@@ -434,8 +515,19 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 	if mediaDir == "" {
 		mediaDir = "./media"
 	}
-	fullPath := filepath.Join(mediaDir, filepath.FromSlash(mf.StorageKey))
-	f, err := os.Open(fullPath)
+	absBase, err := filepath.Abs(mediaDir)
+	if err != nil {
+		return nil, true, tgerr.New(500, "FILE_READ_FAILED")
+	}
+	fullPath := filepath.Join(absBase, filepath.FromSlash(mf.StorageKey))
+	absFull, err := filepath.Abs(fullPath)
+	if err != nil {
+		return nil, true, tgerr.New(404, "FILE_PARTS_INVALID")
+	}
+	if rel, relErr := filepath.Rel(absBase, absFull); relErr != nil || strings.HasPrefix(rel, "..") {
+		return nil, true, tgerr.New(400, "FILE_ID_INVALID")
+	}
+	f, err := os.Open(absFull)
 	if err != nil {
 		return nil, true, tgerr.New(404, "FILE_PARTS_INVALID")
 	}

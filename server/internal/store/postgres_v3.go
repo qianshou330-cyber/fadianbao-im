@@ -154,7 +154,7 @@ func (s *PostgresStore) IsSessionRevoked(ctx context.Context, sessionID string) 
 	var revokedAt *time.Time
 	err := s.pool.QueryRow(ctx, `SELECT revoked_at FROM user_sessions WHERE session_id = $1`, sessionID).Scan(&revokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return true, nil
 	}
 	if err != nil {
 		return false, err
@@ -372,7 +372,7 @@ func (s *PostgresStore) ListChannelPins(ctx context.Context, channelID string, c
 
 func (s *PostgresStore) DeleteExpiredMessages(ctx context.Context, now time.Time) ([]models.AuditMessage, error) {
 	rows, err := s.pool.Query(ctx, `
-		DELETE FROM audit_messages
+		DELETE FROM message_audit_logs
 		WHERE expires_at IS NOT NULL AND expires_at <= $1
 		RETURNING message_id, channel_id, channel_type, from_uid, msg_type, payload_json, created_at
 	`, now)
@@ -391,10 +391,49 @@ func (s *PostgresStore) DeleteExpiredMessages(ctx context.Context, now time.Time
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.Time, groupDays, privateDays int) ([]models.AuditMessage, error) {
+	if groupDays <= 0 && privateDays <= 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		DELETE FROM message_audit_logs
+		WHERE message_id IN (
+			SELECT message_id FROM message_audit_logs
+			WHERE ($1 > 0 AND channel_type = 2 AND created_at <= $3 - ($1 * INTERVAL '1 day'))
+			   OR ($2 > 0 AND channel_type = 1
+			       AND NOT (channel_id LIKE 'p:%:%' AND split_part(channel_id, ':', 2) = split_part(channel_id, ':', 3))
+			       AND created_at <= $3 - ($2 * INTERVAL '1 day'))
+			LIMIT 1000
+		)
+		RETURNING message_id, channel_id, channel_type, from_uid, msg_type, payload_json, created_at
+	`, groupDays, privateDays, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.AuditMessage
+	var deletedIDs []string
+	for rows.Next() {
+		var m models.AuditMessage
+		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+		deletedIDs = append(deletedIDs, m.MessageID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(deletedIDs) > 0 {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_msg_ids WHERE message_id = ANY($1)`, deletedIDs)
+	}
+	return out, nil
+}
+
 func (s *PostgresStore) IncrementMessageViews(ctx context.Context, messageID string) (int, error) {
 	var views int
 	err := s.pool.QueryRow(ctx, `
-		UPDATE audit_messages SET views_count = views_count + 1 WHERE message_id = $1 RETURNING views_count
+		UPDATE message_audit_logs SET views_count = views_count + 1 WHERE message_id = $1 RETURNING views_count
 	`, messageID).Scan(&views)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrNotFound
@@ -410,7 +449,7 @@ func (s *PostgresStore) AddChannelComment(ctx context.Context, c *models.Channel
 	if err != nil {
 		return err
 	}
-	_, _ = s.pool.Exec(ctx, `UPDATE audit_messages SET comment_count = comment_count + 1 WHERE message_id = $1`, c.PostMsgID)
+	_, _ = s.pool.Exec(ctx, `UPDATE message_audit_logs SET comment_count = comment_count + 1 WHERE message_id = $1`, c.PostMsgID)
 	return nil
 }
 
@@ -445,7 +484,7 @@ func (s *PostgresStore) SearchAllMessages(ctx context.Context, query, fromUID, c
 	like := "%" + strings.TrimSpace(query) + "%"
 	rows, err := s.pool.Query(ctx, `
 		SELECT message_id, channel_id, channel_type, from_uid, msg_type, payload_json, is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, created_at
-		FROM audit_messages
+		FROM message_audit_logs
 		WHERE ($1 = '%%' OR payload_json ILIKE $1)
 		  AND ($2 = '' OR from_uid = $2)
 		  AND ($3 = '' OR channel_id = $3)
@@ -535,7 +574,7 @@ func (s *PostgresStore) GetDashboardStats(ctx context.Context) (models.Dashboard
 	var stats models.DashboardStats
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM users`).Scan(&stats.TotalUsers, &stats.ActiveUsers)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FILTER (WHERE kind <> 'channel'), COUNT(*) FILTER (WHERE kind = 'channel') FROM groups`).Scan(&stats.TotalGroups, &stats.TotalChannels)
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE), COUNT(*) FILTER (WHERE is_recalled) FROM audit_messages`).Scan(&stats.TotalMessages, &stats.TodayMessages, &stats.RecalledRetained)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE), COUNT(*) FILTER (WHERE is_recalled) FROM message_audit_logs`).Scan(&stats.TotalMessages, &stats.TodayMessages, &stats.RecalledRetained)
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM media_files`).Scan(&stats.TotalMediaBytes)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sticker_packs`).Scan(&stats.StickerPacks)
 
@@ -544,7 +583,7 @@ func (s *PostgresStore) GetDashboardStats(ctx context.Context) (models.Dashboard
 	for i := 6; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i).Format("2006-01-02")
 		var mc, uc int
-		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_messages WHERE TO_CHAR(created_at, 'YYYY-MM-DD') = $1`, d).Scan(&mc)
+		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM message_audit_logs WHERE TO_CHAR(created_at, 'YYYY-MM-DD') = $1`, d).Scan(&mc)
 		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE TO_CHAR(created_at, 'YYYY-MM-DD') = $1`, d).Scan(&uc)
 		stats.DailyTrend = append(stats.DailyTrend, models.DailyMetric{Date: d, Messages: mc, Users: uc})
 	}

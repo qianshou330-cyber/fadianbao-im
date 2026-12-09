@@ -65,6 +65,8 @@ export interface AuthCredentials {
   username: string;
   password: string;
   nickname?: string;
+  phone?: string;
+  smsCode?: string;
   inviteCode?: string;
   serverUrl?: string;
 }
@@ -276,7 +278,10 @@ class FdbClient {
     const timeoutMs = isFormData ? 180000 : 10000;
     const method = (init.method || 'GET').toUpperCase();
     const canAutoFailover = !path.startsWith('http') && !isFormData && (
-      method === 'GET' || path.includes('/auth/login') || path.includes('/auth/register')
+      method === 'GET'
+      || path.includes('/auth/login')
+      || path.includes('/auth/register')
+      || path.includes('/auth/sms/send')
     );
 
     const buildHeaders = () => {
@@ -315,7 +320,13 @@ class FdbClient {
       }
     }
 
-    if (rawResp.status === 401 && this.token && !path.includes('/auth/login') && !path.includes('/auth/register')) {
+    if (
+      rawResp.status === 401
+      && this.token
+      && !path.includes('/auth/login')
+      && !path.includes('/auth/register')
+      && !path.includes('/auth/sms/send')
+    ) {
       this.disconnectWS();
       this.clearAuthStorage();
       this.emit({
@@ -430,7 +441,27 @@ class FdbClient {
     return res.user;
   }
 
+  public async sendRegisterSmsCode(
+    phone: string,
+    serverUrl?: string,
+  ): Promise<{ ok: boolean; cooldown_sec: number; expires_in_sec: number }> {
+    return this.apiFetch<{ ok: boolean; cooldown_sec: number; expires_in_sec: number }>(
+      '/api/v1/auth/sms/send',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          phone: phone.trim(),
+          scene: 'register',
+        }),
+      },
+      serverUrl,
+    );
+  }
+
   public async register(creds: AuthCredentials): Promise<GoUser> {
+    const cleanUsername = (creds.username || '').trim();
+    const cleanPhone = (creds.phone || '').trim();
+    const cleanSmsCode = (creds.smsCode || '').trim();
     const res = await this.apiFetch<{
       token: string;
       session_id?: string;
@@ -439,9 +470,11 @@ class FdbClient {
     }>('/api/v1/auth/register', {
       method: 'POST',
       body: JSON.stringify({
-        username: creds.username.trim(),
+        username: cleanUsername,
+        phone: cleanPhone || undefined,
+        sms_code: cleanSmsCode || undefined,
         password: creds.password,
-        nickname: (creds.nickname || creds.username).trim(),
+        nickname: (creds.nickname || cleanUsername || cleanPhone).trim(),
         invite_code: (creds.inviteCode || '').trim(),
         device_flag: 1,
       }),
@@ -1111,16 +1144,27 @@ class FdbClient {
 
     if (msgType === 101) {
       // Message Edited
-      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
+      if (!targetGoId) return;
       const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
-      const newText = String(payload.new_text || payload.text || '');
+      const newText = String(payload.new_text ?? payload.text ?? '');
+      const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+      const updatedContent = {
+        ...(existing?.content || {}),
+        text: { text: newText },
+      };
+      if (existing) {
+        existing.content = updatedContent;
+        existing.isEdited = true;
+      }
       this.emit({
         '@type': 'updateMessage',
         chatId: tgChatId,
         id: tgMsgId,
         message: {
-          content: { text: { text: newText } },
+          content: updatedContent,
           isEdited: true,
+          editDate: payload.edited_at ? isoToUnixSec(payload.edited_at) : Math.floor(Date.now() / 1000),
         },
       });
       return;
@@ -1128,67 +1172,108 @@ class FdbClient {
 
     if (msgType === 102) {
       // Anti-Recall Retained or Redacted
-      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
+      if (!targetGoId) return;
       const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
-      const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
-      const allowOriginal = this.antiRecallPolicy === 'all_users'
-        || this.currentUser?.role === 'admin'
-        || this.currentUser?.role === 'super_admin';
-      const origText = existing?.content?.text?.text || '';
-      const updatedText = allowOriginal
-        ? (origText.includes('防撤回已保留')
-          ? origText
-          : `${origText ? `${origText}\n\n` : ''}🛡️ [对方已尝试撤回 · 发电报防撤回已保留]`)
-        : '[对方已撤回一条消息]';
-      this.emit({
-        '@type': 'updateMessage',
-        chatId: tgChatId,
-        id: tgMsgId,
-        message: {
-          content: {
-            ...(allowOriginal ? existing?.content : {}),
-            text: { text: updatedText },
-          },
-        },
-      });
+      if (payload.hard_delete === true || payload.deleted === true) {
+        this.messagesByChatTgId.get(tgChatId)?.delete(tgMsgId);
+        this.emit({
+          '@type': 'deleteMessages',
+          chatId: tgChatId,
+          ids: [tgMsgId],
+        });
+        return;
+      }
+      this.applyLocalRecall(
+        tgChatId,
+        tgMsgId,
+        payload.anti_recall_policy ? String(payload.anti_recall_policy) : undefined,
+      );
       return;
     }
 
     if (msgType === 104) {
-      // Pin / Unpin
-      const targetGoId = String(payload.target_message_id || payload.message_id || '');
+      // Pin / Unpin (supports REST `action: 'pin'|'unpin'` and MTProto `unpin: true|false`)
+      const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
+      const isUnpin = payload.action === 'unpin' || payload.unpin === true;
+      const isPinned = !isUnpin;
       if (targetGoId) {
         const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
-        const isPinned = payload.action !== 'unpin';
+        const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+        if (existing) {
+          existing.isPinned = isPinned || undefined;
+        }
         this.emit({
           '@type': 'updateMessage',
           chatId: tgChatId,
           id: tgMsgId,
           message: { isPinned },
         });
+      } else if (isUnpin) {
+        const chatMap = this.messagesByChatTgId.get(tgChatId);
+        if (chatMap) {
+          chatMap.forEach((m) => {
+            if (m.isPinned) {
+              m.isPinned = undefined;
+              this.emit({
+                '@type': 'updateMessage',
+                chatId: tgChatId,
+                id: m.id,
+                message: { isPinned: false },
+              });
+            }
+          });
+        }
       }
       return;
     }
 
     if (msgType === 105) {
-      // Reaction update
-      const targetGoId = String(payload.target_message_id || payload.message_id || '');
-      const emoji = String(payload.emoji || '👍');
-      const count = Number(payload.count || 1);
-      if (targetGoId) {
-        const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      // Reaction update (full reactions map from REST or refresh from MTProto bridge)
+      const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
+      if (!targetGoId) return;
+      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      if (payload.reactions && typeof payload.reactions === 'object' && !Array.isArray(payload.reactions)) {
+        this.applyReactionsMap(tgChatId, tgMsgId, payload.reactions as Record<string, string[]>);
+      } else if (payload.emoji) {
+        const emoji = String(payload.emoji);
+        const count = Number(payload.count ?? 1);
+        const reactions = {
+          results: count > 0 ? [{
+            reaction: { type: 'emoji' as const, emoticon: emoji },
+            count,
+            chosenOrder: evt.from_uid === this.currentUser?.uid ? 0 : undefined,
+          }] : [],
+        };
+        const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+        if (existing) {
+          existing.reactions = reactions;
+        }
         this.emit({
           '@type': 'updateMessageReactions',
           chatId: tgChatId,
           id: tgMsgId,
-          reactions: {
-            results: count > 0 ? [{
-              reaction: { type: 'emoji', emoticon: emoji },
-              count,
-              chosenOrder: evt.from_uid === this.currentUser?.uid ? 0 : undefined,
-            }] : [],
-          },
+          reactions,
         });
+      } else {
+        void this.apiFetch<{ reactions?: Record<string, string[]> | any[] }>(
+          `/api/v1/messages/${encodeURIComponent(targetGoId)}/reactions`,
+        ).then((res) => {
+          if (!res?.reactions) return;
+          if (Array.isArray(res.reactions)) {
+            const grouped: Record<string, string[]> = {};
+            for (const r of res.reactions) {
+              const em = String(r?.emoji || '');
+              const uid = String(r?.user_uid || '');
+              if (!em || !uid) continue;
+              if (!grouped[em]) grouped[em] = [];
+              if (!grouped[em].includes(uid)) grouped[em].push(uid);
+            }
+            this.applyReactionsMap(tgChatId, tgMsgId, grouped);
+          } else if (typeof res.reactions === 'object') {
+            this.applyReactionsMap(tgChatId, tgMsgId, res.reactions);
+          }
+        }).catch(() => undefined);
       }
       return;
     }
@@ -1333,6 +1418,80 @@ class FdbClient {
         if (oldestRaw) this.rawMessagesByGoId.delete(oldestRaw);
       }
     }
+  }
+
+  public applyLocalRecall(tgChatId: string, tgMsgId: number, policyOverride?: string) {
+    if (policyOverride) {
+      this.antiRecallPolicy = policyOverride;
+    }
+    const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+    const allowOriginal = this.antiRecallPolicy === 'all_users'
+      || this.currentUser?.role === 'admin'
+      || this.currentUser?.role === 'super_admin';
+    const origText = existing?.content?.text?.text || '';
+    const updatedText = allowOriginal
+      ? (origText.includes('防撤回已保留')
+        ? origText
+        : `${origText ? `${origText}\n\n` : ''}🛡️ [对方已尝试撤回 · 发电报防撤回已保留]`)
+      : '[对方已撤回一条消息]';
+    const updatedContent = {
+      ...(allowOriginal ? (existing?.content || {}) : {}),
+      text: { text: updatedText },
+    };
+    if (existing) {
+      existing.content = updatedContent;
+    }
+    this.emit({
+      '@type': 'updateMessage',
+      chatId: tgChatId,
+      id: tgMsgId,
+      message: {
+        content: updatedContent,
+      },
+    });
+  }
+
+  public applyReactionsMap(tgChatId: string, tgMsgId: number, reactionsMap: Record<string, string[]>) {
+    const myUid = this.currentUser?.uid || '';
+    const results: NonNullable<ApiMessage['reactions']>['results'] = [];
+    const recentReactions: NonNullable<ApiMessage['reactions']>['recentReactions'] = [];
+    let chosenIdx = 0;
+
+    Object.entries(reactionsMap || {}).forEach(([emoji, rawUids]) => {
+      const uids = Array.isArray(rawUids) ? rawUids.filter(Boolean) : [];
+      if (!emoji || uids.length === 0) return;
+      const isChosen = Boolean(myUid && uids.includes(myUid));
+      results.push({
+        reaction: { type: 'emoji', emoticon: emoji },
+        count: uids.length,
+        ...(isChosen ? { chosenOrder: chosenIdx++ } : {}),
+      });
+      uids.slice(0, 3).forEach((uid) => {
+        recentReactions.push({
+          peerId: goUserIdToTgId(uid),
+          reaction: { type: 'emoji', emoticon: emoji },
+          addedDate: Math.floor(Date.now() / 1000),
+        });
+      });
+    });
+
+    const apiReactions = {
+      canSeeList: true,
+      results,
+      recentReactions: recentReactions.slice(0, 10),
+    };
+
+    const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+    if (existing) {
+      existing.reactions = apiReactions;
+    }
+
+    this.emit({
+      '@type': 'updateMessageReactions',
+      chatId: tgChatId,
+      id: tgMsgId,
+      reactions: apiReactions,
+    });
   }
 
   public getGoMsgId(tgChatId: string, tgMsgId: number): string | undefined {

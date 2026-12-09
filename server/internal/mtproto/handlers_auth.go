@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,6 +23,136 @@ import (
 	"github.com/gotd/td/tgerr"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const (
+	authSignInMaxFailuresPerMin = 15
+	authSendCodeMaxPerIPPerMin  = 60
+	authSendCodeMaxPerKeyPerMin = 30
+	authRateWindow              = time.Minute
+)
+
+func (g *Gateway) sessionHash(sessionID string) int64 {
+	id := fnvPositive64("sess", sessionID, 1_000_000, 900_000_000_000)
+	return g.idMap.AccessHash("sess", id)
+}
+
+func (g *Gateway) remoteIP(r *reqCtx) string {
+	if r == nil || r.session == nil {
+		return ""
+	}
+	c := r.session.getConn()
+	if c == nil || c.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(c.RemoteAddr().String())
+	if err != nil {
+		return c.RemoteAddr().String()
+	}
+	return host
+}
+
+func pruneTimestamps(list []time.Time, cutoff time.Time) []time.Time {
+	n := 0
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			list[n] = ts
+			n++
+		}
+	}
+	return list[:n]
+}
+
+func pruneRateMapLocked(m map[string][]time.Time, cutoff time.Time) {
+	if len(m) <= 4096 {
+		return
+	}
+	for k, v := range m {
+		kept := pruneTimestamps(v, cutoff)
+		if len(kept) == 0 {
+			delete(m, k)
+		} else {
+			m[k] = kept
+		}
+	}
+}
+
+func (g *Gateway) checkSendCodeAllowed(ip, phone string) bool {
+	now := time.Now()
+	cutoff := now.Add(-authRateWindow)
+	g.authRateMu.Lock()
+	defer g.authRateMu.Unlock()
+	if g.sendCodeHits == nil {
+		g.sendCodeHits = make(map[string][]time.Time)
+	}
+	pruneRateMapLocked(g.sendCodeHits, cutoff)
+
+	ipKey := ""
+	if ip != "" {
+		ipKey = "ip:" + ip
+		hits := pruneTimestamps(g.sendCodeHits[ipKey], cutoff)
+		if len(hits) >= authSendCodeMaxPerIPPerMin {
+			g.sendCodeHits[ipKey] = hits
+			return false
+		}
+		g.sendCodeHits[ipKey] = append(hits, now)
+	}
+	if p := strings.ToLower(strings.TrimSpace(phone)); p != "" {
+		uKey := "user:" + p
+		hits := pruneTimestamps(g.sendCodeHits[uKey], cutoff)
+		if len(hits) >= authSendCodeMaxPerKeyPerMin {
+			g.sendCodeHits[uKey] = hits
+			return false
+		}
+		g.sendCodeHits[uKey] = append(hits, now)
+	}
+	return true
+}
+
+func (g *Gateway) checkSignInAllowed(ip, login string) bool {
+	now := time.Now()
+	cutoff := now.Add(-authRateWindow)
+	g.authRateMu.Lock()
+	defer g.authRateMu.Unlock()
+	if g.authFailures == nil {
+		return true
+	}
+	if ip != "" {
+		ipKey := "ip:" + ip
+		hits := pruneTimestamps(g.authFailures[ipKey], cutoff)
+		g.authFailures[ipKey] = hits
+		if len(hits) >= authSignInMaxFailuresPerMin {
+			return false
+		}
+	}
+	if u := strings.ToLower(strings.TrimSpace(login)); u != "" {
+		uKey := "user:" + u
+		hits := pruneTimestamps(g.authFailures[uKey], cutoff)
+		g.authFailures[uKey] = hits
+		if len(hits) >= authSignInMaxFailuresPerMin {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Gateway) recordSignInFailure(ip, login string) {
+	now := time.Now()
+	cutoff := now.Add(-authRateWindow)
+	g.authRateMu.Lock()
+	defer g.authRateMu.Unlock()
+	if g.authFailures == nil {
+		g.authFailures = make(map[string][]time.Time)
+	}
+	pruneRateMapLocked(g.authFailures, cutoff)
+	if ip != "" {
+		ipKey := "ip:" + ip
+		g.authFailures[ipKey] = append(pruneTimestamps(g.authFailures[ipKey], cutoff), now)
+	}
+	if u := strings.ToLower(strings.TrimSpace(login)); u != "" {
+		uKey := "user:" + u
+		g.authFailures[uKey] = append(pruneTimestamps(g.authFailures[uKey], cutoff), now)
+	}
+}
 
 func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
 	switch id {
@@ -84,6 +216,31 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		ip := g.remoteIP(r)
+		if !g.checkSendCodeAllowed(ip, req.PhoneNumber) {
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+		}
+		rawPhone := strings.TrimSpace(req.PhoneNumber)
+		if strings.HasPrefix(strings.ToLower(rawPhone), "sms:") {
+			if g.apiSrv == nil {
+				return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
+			}
+			mobile := strings.TrimSpace(rawPhone[4:])
+			cooldown, smsErr := g.apiSrv.SendRegisterSMSCode(r.ctx, ip, mobile)
+			if smsErr != nil {
+				rpcCode := smsErr.RPCCode
+				if rpcCode == "" {
+					rpcCode = "SMS_SEND_FAILED"
+				}
+				return nil, true, tgerr.New(smsErr.Status, rpcCode)
+			}
+			norm, _ := api.NormalizeChinaPhone(mobile)
+			return &tg.AuthSentCode{
+				Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
+				PhoneCodeHash: "fdb-sms:" + norm,
+				Timeout:       cooldown,
+			}, true, nil
+		}
 		return &tg.AuthSentCode{
 			Type:          &tg.AuthSentCodeTypeApp{Length: 6},
 			PhoneCodeHash: "fdb-login",
@@ -95,19 +252,27 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		ip := g.remoteIP(r)
 		login := strings.TrimSpace(req.PhoneNumber)
 		password := req.PhoneCode
+		if !g.checkSignInAllowed(ip, login) {
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+		}
 		if login == "" || password == "" {
+			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
 		u, err := g.store.GetUserByUsernameOrPhone(r.ctx, login)
 		if err != nil || u == nil {
+			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_NUMBER_UNOCCUPIED")
 		}
 		if u.Status != "active" {
+			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_NUMBER_BANNED")
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
+			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
@@ -121,10 +286,21 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, err
 		}
 		username := strings.TrimSpace(req.PhoneNumber)
-		inviteCode := strings.TrimSpace(strings.TrimPrefix(req.PhoneCodeHash, "fdb-signup:"))
+		phone := ""
+		smsCode := ""
+		inviteCode := ""
+		if strings.HasPrefix(req.PhoneCodeHash, "fdb-signup-v2:") {
+			if vals, err := url.ParseQuery(strings.TrimPrefix(req.PhoneCodeHash, "fdb-signup-v2:")); err == nil {
+				phone = strings.TrimSpace(vals.Get("phone"))
+				smsCode = strings.TrimSpace(vals.Get("code"))
+				inviteCode = strings.TrimSpace(vals.Get("invite"))
+			}
+		} else {
+			inviteCode = strings.TrimSpace(strings.TrimPrefix(req.PhoneCodeHash, "fdb-signup:"))
+		}
 		nickname := strings.TrimSpace(req.FirstName)
 		password := req.LastName
-		if username == "" {
+		if username == "" && phone == "" {
 			return nil, true, tgerr.New(400, "PHONE_NUMBER_INVALID")
 		}
 		if len(password) < 6 {
@@ -135,6 +311,8 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		res, err := g.apiSrv.RegisterUserWithInvite(r.ctx, api.RegisterInput{
 			Username:   username,
+			Phone:      phone,
+			SMSCode:    smsCode,
 			Nickname:   nickname,
 			Password:   password,
 			InviteCode: inviteCode,
@@ -142,8 +320,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err != nil {
 			var regErr *api.RegisterError
 			if errors.As(err, &regErr) {
+				if regErr.RPCCode != "" {
+					return nil, true, tgerr.New(regErr.Status, regErr.RPCCode)
+				}
 				switch {
-				case strings.Contains(regErr.Message, "已被占用"):
+				case strings.Contains(regErr.Message, "已被占用"), strings.Contains(regErr.Message, "已被注册"):
 					return nil, true, tgerr.New(400, "PHONE_NUMBER_OCCUPIED")
 				case strings.Contains(regErr.Message, "需要填写管理员邀请码"):
 					return nil, true, tgerr.New(400, "INVITE_REQUIRED")
@@ -169,10 +350,39 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		g.bindSessionUser(r.ctx, r.session, "")
 		return &tg.AuthLoggedOut{}, true, nil
 
+	case tg.AuthResetAuthorizationsRequestTypeID:
+		u, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AuthResetAuthorizationsRequest
+		_ = req.Decode(r.buf)
+		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, "")
+		if g.hub != nil {
+			if sessions, err := g.store.ListSessions(r.ctx, u.UID); err == nil {
+				for _, s := range sessions {
+					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
+				}
+			}
+		}
+		g.kickOtherUserSessions(r.ctx, u.UID, r.session)
+		return &tg.BoolTrue{}, true, nil
+
 	case tg.AuthExportLoginTokenRequestTypeID:
 		var req tg.AuthExportLoginTokenRequest
 		_ = req.Decode(r.buf)
 		return nil, true, tgerr.New(400, "QR_LOGIN_DISABLED_USE_PASSWORD")
+
+	case tg.AccountGetWebAuthorizationsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountGetWebAuthorizationsRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountWebAuthorizations{
+			Authorizations: []tg.WebAuthorization{},
+			Users:          []tg.UserClass{},
+		}, true, nil
 
 	case tg.AccountGetAuthorizationsRequestTypeID:
 		u, err := g.requireAuth(r)
@@ -205,7 +415,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				continue
 			}
 			auths = append(auths, tg.Authorization{
-				Hash:          g.idMap.AccessHash("sess", g.idMap.FileID(s.SessionID)),
+				Hash:          g.sessionHash(s.SessionID),
 				DeviceModel:   s.DeviceName,
 				Platform:      s.Platform,
 				SystemVersion: s.Platform,
@@ -237,8 +447,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			if s.RevokedAt != nil {
 				continue
 			}
-			h := g.idMap.AccessHash("sess", g.idMap.FileID(s.SessionID))
-			if h == req.Hash {
+			if g.sessionHash(s.SessionID) == req.Hash {
 				_ = g.store.RevokeSession(r.ctx, u.UID, s.SessionID)
 				if g.hub != nil {
 					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
@@ -330,7 +539,9 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		firstName = u.Username
 	}
 	var status tg.UserStatusClass
-	if g.isUserOnline(u.UID) {
+	if !isSelf && !g.isOnlinePresenceAllowedForViewer(ctx, viewerUID) {
+		status = &tg.UserStatusEmpty{}
+	} else if g.isUserOnline(u.UID) {
 		status = &tg.UserStatusOnline{Expires: int(time.Now().Unix()) + 300}
 	} else if u.LastSeenAt != nil && !u.LastSeenAt.IsZero() {
 		status = &tg.UserStatusOffline{WasOnline: int(u.LastSeenAt.Unix())}
@@ -352,16 +563,16 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	}
 
 	res := &tg.User{
-		ID:         tgID,
-		AccessHash: g.idMap.AccessHash("user", tgID),
-		Self:       isSelf,
-		Contact:    isContact && !isSelf,
+		ID:            tgID,
+		AccessHash:    g.idMap.AccessHash("user", tgID),
+		Self:          isSelf,
+		Contact:       isContact && !isSelf,
 		MutualContact: isContact && !isSelf,
-		FirstName:  firstName,
-		Username:   username,
-		Phone:      u.Phone,
-		Status:     status,
-		Verified:   models.IsAdminRole(u.Role),
+		FirstName:     firstName,
+		Username:      username,
+		Phone:         u.Phone,
+		Status:        status,
+		Verified:      models.IsAdminRole(u.Role),
 	}
 	if fileID := extractMediaFileIDFromURL(u.AvatarURL); fileID != "" {
 		pid := g.idMap.FileID(fileID)

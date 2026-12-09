@@ -106,12 +106,14 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
-		"registration_mode":        defaults.RegistrationMode,
-		"anti_recall_policy":       defaults.AntiRecallPolicy,
-		"broadcast_policy":         defaults.BroadcastPolicy,
-		"admin_bypass_flags":       strconv.FormatBool(defaults.AdminBypassFlags),
-		"invite_greeting_template": defaults.InviteGreetingTemplate,
-		"features_json":            string(featBytes),
+		"registration_mode":              defaults.RegistrationMode,
+		"anti_recall_policy":             defaults.AntiRecallPolicy,
+		"broadcast_policy":               defaults.BroadcastPolicy,
+		"admin_bypass_flags":             strconv.FormatBool(defaults.AdminBypassFlags),
+		"invite_greeting_template":       defaults.InviteGreetingTemplate,
+		"features_json":                  string(featBytes),
+		"group_message_retention_days":   strconv.Itoa(defaults.GroupMessageRetentionDays),
+		"private_message_retention_days": strconv.Itoa(defaults.PrivateMessageRetentionDays),
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -179,8 +181,10 @@ func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.U
 }
 
 func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) ([]models.User, error) {
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
+	} else if limit > 200 {
+		limit = 200
 	}
 	var rows pgx.Rows
 	var err error
@@ -384,6 +388,32 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			out.TranslateAPIKey = v
 		case "translate_model":
 			out.TranslateModel = v
+		case "group_message_retention_days":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+				out.GroupMessageRetentionDays = n
+			}
+		case "private_message_retention_days":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+				out.PrivateMessageRetentionDays = n
+			}
+		case "sms_enabled":
+			out.SMSEnabled = v == "true" || v == "1"
+		case "sms_gateway_url":
+			out.SMSGatewayURL = v
+		case "sms_status_url":
+			out.SMSStatusURL = v
+		case "sms_call_url":
+			out.SMSCallURL = v
+		case "sms_userid":
+			out.SMSUserID = v
+		case "sms_account":
+			out.SMSAccount = v
+		case "sms_password":
+			out.SMSPassword = v
+		case "sms_template":
+			out.SMSTemplate = v
+		case "sms_extno":
+			out.SMSExtNo = v
 		}
 	}
 	return out, rows.Err()
@@ -391,19 +421,52 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 
 func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSettings) error {
 	featBytes, _ := json.Marshal(set.Features)
+	groupDays := set.GroupMessageRetentionDays
+	if groupDays < 0 {
+		groupDays = 0
+	}
+	privateDays := set.PrivateMessageRetentionDays
+	if privateDays < 0 {
+		privateDays = 0
+	}
 	pairs := map[string]string{
-		"registration_mode":        set.RegistrationMode,
-		"anti_recall_policy":       set.AntiRecallPolicy,
-		"broadcast_policy":         set.BroadcastPolicy,
-		"admin_bypass_flags":       strconv.FormatBool(set.AdminBypassFlags),
-		"invite_greeting_template": set.InviteGreetingTemplate,
-		"features_json":            string(featBytes),
-		"translate_api_url":        set.TranslateAPIURL,
-		"translate_api_key":        set.TranslateAPIKey,
-		"translate_model":          set.TranslateModel,
+		"registration_mode":              set.RegistrationMode,
+		"anti_recall_policy":             set.AntiRecallPolicy,
+		"broadcast_policy":               set.BroadcastPolicy,
+		"admin_bypass_flags":             strconv.FormatBool(set.AdminBypassFlags),
+		"invite_greeting_template":       set.InviteGreetingTemplate,
+		"features_json":                  string(featBytes),
+		"translate_api_url":              set.TranslateAPIURL,
+		"translate_api_key":              set.TranslateAPIKey,
+		"translate_model":                set.TranslateModel,
+		"group_message_retention_days":   strconv.Itoa(groupDays),
+		"private_message_retention_days": strconv.Itoa(privateDays),
+		"sms_enabled":                    strconv.FormatBool(set.SMSEnabled),
+		"sms_gateway_url":                set.SMSGatewayURL,
+		"sms_status_url":                 set.SMSStatusURL,
+		"sms_call_url":                   set.SMSCallURL,
+		"sms_userid":                     set.SMSUserID,
+		"sms_account":                    set.SMSAccount,
+		"sms_password":                   set.SMSPassword,
+		"sms_template":                   set.SMSTemplate,
+		"sms_extno":                      set.SMSExtNo,
+	}
+	allowEmpty := map[string]bool{
+		"features_json":     true,
+		"translate_api_url": true,
+		"translate_api_key": true,
+		"translate_model":   true,
+		"sms_gateway_url":   true,
+		"sms_status_url":    true,
+		"sms_call_url":      true,
+		"sms_userid":        true,
+		"sms_account":       true,
+		"sms_password":      true,
+		"sms_template":      true,
+		"sms_extno":         true,
 	}
 	for k, v := range pairs {
-		if v == "" && k != "features_json" && k != "translate_api_url" && k != "translate_api_key" && k != "translate_model" {
+		if v == "" && !allowEmpty[k] {
 			continue
 		}
 		_, err := s.pool.Exec(ctx, `
@@ -1236,3 +1299,53 @@ func (s *PostgresStore) ListChannelMessagesAfterTGID(ctx context.Context, channe
 	}
 	return out, rows.Err()
 }
+
+func (s *PostgresStore) IsGroupMember(ctx context.Context, groupID, uid string) bool {
+	if groupID == "" || uid == "" {
+		return false
+	}
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM group_members WHERE group_id = $1 AND user_uid = $2)`, groupID, uid).Scan(&ok)
+	return err == nil && ok
+}
+
+func (s *PostgresStore) ListGroupMemberUIDs(ctx context.Context, groupID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT user_uid FROM group_members WHERE group_id = $1 ORDER BY joined_at ASC`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListAllUsersForSync(ctx context.Context, limit int) ([]models.User, error) {
+	if limit <= 0 || limit > 50000 {
+		limit = 20000
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at
+		FROM users ORDER BY id ASC LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.User, 0)
+	for rows.Next() {
+		var u models.User
+		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+

@@ -54,29 +54,38 @@ type Gateway struct {
 	publicPort int
 
 	mu             sync.RWMutex
-	authKeys       map[int64]*authKeyEntry         // authKeyID -> entry
-	liveSessions   map[int64]*liveSession          // sessionID -> active connection
-	sessionsByUser map[string]map[int64]*liveSession // uid -> sessionID -> liveSession
-	authExports    map[string]authExportEntry      // hex token -> exported user auth
+	authKeys       map[int64]*authKeyEntry              // authKeyID -> entry
+	liveSessions   map[sessionKey]*liveSession          // (authKeyID, sessionID) -> active connection
+	sessionsByUser map[string]map[sessionKey]*liveSession // uid -> sessionKey -> liveSession
+	authExports    map[string]authExportEntry           // hex token -> exported user auth
 
 	uploadsMu sync.Mutex
 	uploads   map[uploadKey]*uploadBuffer
 	mediaDims map[string][2]int // goFileID -> [width, height]
+
+	authRateMu   sync.Mutex
+	authFailures map[string][]time.Time // per-IP / per-username failed auth.signIn timestamps
+	sendCodeHits map[string][]time.Time // per-IP / per-username auth.sendCode timestamps
 
 	ptsMu      sync.Mutex
 	userPts    map[string]*atomic.Int64 // uid -> monotonic personal pts
 	channelPts map[string]*atomic.Int64 // groupID -> monotonic channel pts
 
 	recentSentMu     sync.Mutex
-	recentSentBySess map[string]recentOrigin // msgID -> originating MTProto sessionID + assigned channelPts
+	recentSentBySess map[string]recentOrigin // msgID -> originating MTProto sessionKey + assigned channelPts
 
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
 }
 
+type sessionKey struct {
+	authKeyID uint64
+	sessionID int64
+}
+
 type recentOrigin struct {
-	SessionID  int64
+	Key        sessionKey
 	ChannelPts int
 }
 
@@ -107,6 +116,70 @@ type liveSession struct {
 	mu          sync.Mutex
 	seqNo       int32
 	sentCreated bool
+}
+
+func (s *liveSession) key() sessionKey {
+	if s == nil {
+		return sessionKey{}
+	}
+	return sessionKey{authKeyID: uint64(s.AuthKeyID64), sessionID: s.SessionID}
+}
+
+func (s *liveSession) getConn() *mtConn {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	c := s.Conn
+	s.mu.Unlock()
+	return c
+}
+
+func (s *liveSession) setConn(c *mtConn) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.Conn = c
+	s.mu.Unlock()
+}
+
+func (s *liveSession) getUserUID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	u := s.UserUID
+	s.mu.Unlock()
+	return u
+}
+
+func (s *liveSession) setUserUID(u string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.UserUID = u
+	s.mu.Unlock()
+}
+
+func (s *liveSession) getLayer() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	l := s.Layer
+	s.mu.Unlock()
+	return l
+}
+
+func (s *liveSession) setLayer(l int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.Layer = l
+	s.mu.Unlock()
 }
 
 func (s *liveSession) nextSeqNo(contentRelated bool) int32 {
@@ -197,11 +270,13 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		publicHost:     pubHost,
 		publicPort:     pubPort,
 		authKeys:         make(map[int64]*authKeyEntry),
-		liveSessions:     make(map[int64]*liveSession),
-		sessionsByUser:   make(map[string]map[int64]*liveSession),
+		liveSessions:     make(map[sessionKey]*liveSession),
+		sessionsByUser:   make(map[string]map[sessionKey]*liveSession),
 		authExports:      make(map[string]authExportEntry),
 		uploads:          make(map[uploadKey]*uploadBuffer),
 		mediaDims:        make(map[string][2]int),
+		authFailures:     make(map[string][]time.Time),
+		sendCodeHits:     make(map[string][]time.Time),
 		userPts:          make(map[string]*atomic.Int64),
 		channelPts:       make(map[string]*atomic.Int64),
 		recentSentBySess: make(map[string]recentOrigin),
@@ -215,6 +290,19 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		hub.AddEventListener(g.onHubEvent)
 	}
 	return g, nil
+}
+
+// OnlineUserCount returns the number of unique authenticated users currently online via MTProto.
+func (g *Gateway) OnlineUserCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	count := 0
+	for uid, m := range g.sessionsByUser {
+		if uid != "" && len(m) > 0 {
+			count++
+		}
+	}
+	return count
 }
 
 type dcCtxKeyType struct{}
@@ -238,16 +326,16 @@ func (g *Gateway) dcFromCtx(ctx context.Context) int {
 }
 
 func (g *Gateway) connDC(sess *liveSession) int {
-	if sess != nil && sess.Conn != nil && sess.Conn.dcID > 0 {
-		return sess.Conn.dcID
+	if c := sess.getConn(); c != nil && c.dcID > 0 {
+		return c.dcID
 	}
 	return g.dcID
 }
 
 func (g *Gateway) sessionDC(r *reqCtx) int {
 	if r != nil {
-		if r.session != nil && r.session.Conn != nil && r.session.Conn.dcID > 0 {
-			return r.session.Conn.dcID
+		if c := r.session.getConn(); c != nil && c.dcID > 0 {
+			return c.dcID
 		}
 		if dc := g.dcFromCtx(r.ctx); dc > 0 {
 			return dc
@@ -281,6 +369,62 @@ func (g *Gateway) isFeatureAllowed(ctx context.Context, me *models.User, key str
 		return true
 	}
 	return settings.Features.IsEnabled(key)
+}
+
+func (g *Gateway) isGlobalProtectContentActiveForViewer(ctx context.Context, viewerUID string) bool {
+	if g.store == nil {
+		return false
+	}
+	settings, err := g.store.GetSettings(ctx)
+	if err != nil || !settings.Features.GlobalProtectContent {
+		return false
+	}
+	if viewerUID != "" && settings.AdminBypassFlags {
+		if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil && models.IsAdminRole(u.Role) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Gateway) isOnlinePresenceAllowedForViewer(ctx context.Context, viewerUID string) bool {
+	if g.store == nil {
+		return true
+	}
+	settings, err := g.store.GetSettings(ctx)
+	if err != nil || settings.Features.AllowOnlinePresence {
+		return true
+	}
+	if viewerUID != "" && settings.AdminBypassFlags {
+		if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil && models.IsAdminRole(u.Role) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) shouldRetainRecalledForViewer(ctx context.Context, settings models.SystemSettings, viewerUID string) bool {
+	switch settings.AntiRecallPolicy {
+	case models.PolicyAllUsers:
+		return true
+	case models.PolicyAdminsOnly:
+		if viewerUID == "" || g.store == nil {
+			return false
+		}
+		u, err := g.store.GetUserByUID(ctx, viewerUID)
+		return err == nil && u != nil && models.IsAdminRole(u.Role)
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) groupMemberUIDs(ctx context.Context, groupID string, fallback []string) []string {
+	if g.store != nil && groupID != "" {
+		if uids, err := g.store.ListGroupMemberUIDs(ctx, groupID); err == nil && len(uids) > 0 {
+			return uids
+		}
+	}
+	return fallback
 }
 
 func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
@@ -368,15 +512,15 @@ func (g *Gateway) getMediaDims(goFileID string) (int, int) {
 	return d[0], d[1]
 }
 
-func (g *Gateway) markOriginSession(msgID string, sessionID int64, channelPts int) {
-	if msgID == "" || (sessionID == 0 && channelPts == 0) {
+func (g *Gateway) markOriginSession(msgID string, sk sessionKey, channelPts int) {
+	if msgID == "" || (sk == (sessionKey{}) && channelPts == 0) {
 		return
 	}
 	g.recentSentMu.Lock()
 	if len(g.recentSentBySess) > 4096 {
 		g.recentSentBySess = make(map[string]recentOrigin, 256)
 	}
-	g.recentSentBySess[msgID] = recentOrigin{SessionID: sessionID, ChannelPts: channelPts}
+	g.recentSentBySess[msgID] = recentOrigin{Key: sk, ChannelPts: channelPts}
 	g.recentSentMu.Unlock()
 }
 
@@ -461,10 +605,10 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 	defer conn.Close()
 	_ = protoName
 
-	var connSessions []int64
+	connSessions := make(map[sessionKey]struct{})
 	defer func() {
-		for _, sid := range connSessions {
-			g.unregisterLiveSession(sid, conn)
+		for sk := range connSessions {
+			g.unregisterLiveSession(sk, conn)
 		}
 	}()
 
@@ -547,10 +691,8 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			continue
 		}
 
-		sess, isNew := g.ensureLiveSession(plain.SessionID, entry, conn)
-		if isNew {
-			connSessions = append(connSessions, plain.SessionID)
-		}
+		sess, _ := g.ensureLiveSession(plain.SessionID, entry, conn)
+		connSessions[sess.key()] = struct{}{}
 
 		sess.mu.Lock()
 		needCreated := !sess.sentCreated
@@ -573,7 +715,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			msgID:   plain.MessageID,
 			buf:     reqBuf,
 		}); err != nil {
-			log.Printf("[mtproto] dispatch err uid=%s: %v", sess.UserUID, err)
+			log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
 		}
 	}
 }
@@ -639,6 +781,10 @@ func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry,
 		}
 	}
 	g.mu.Lock()
+	if existing, ok := g.authKeys[id64]; ok {
+		g.mu.Unlock()
+		return existing, true
+	}
 	g.authKeys[id64] = entry
 	g.mu.Unlock()
 	return entry, true
@@ -661,23 +807,24 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 		tempEntry.PermAuthKeyID = permKeyID
 		layer = tempEntry.Layer
 	}
+	curUID := sess.getUserUID()
 	if permEntry != nil {
-		if permEntry.UserUID != "" && sess.UserUID == "" {
+		if permEntry.UserUID != "" && curUID == "" {
 			inheritedUID = permEntry.UserUID
-		} else if sess.UserUID != "" && permEntry.UserUID == "" {
-			propagateToPermUID = sess.UserUID
-			permEntry.UserUID = sess.UserUID
+		} else if curUID != "" && permEntry.UserUID == "" {
+			propagateToPermUID = curUID
+			permEntry.UserUID = curUID
 		}
 	}
 	if inheritedUID != "" {
-		sess.UserUID = inheritedUID
+		sess.setUserUID(inheritedUID)
 		if tempEntry != nil {
 			tempEntry.UserUID = inheritedUID
 		}
 		if g.sessionsByUser[inheritedUID] == nil {
-			g.sessionsByUser[inheritedUID] = make(map[int64]*liveSession)
+			g.sessionsByUser[inheritedUID] = make(map[sessionKey]*liveSession)
 		}
-		g.sessionsByUser[inheritedUID][sess.SessionID] = sess
+		g.sessionsByUser[inheritedUID][sess.key()] = sess
 	}
 	g.mu.Unlock()
 
@@ -698,18 +845,20 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 	}
 	var permKeyID int64
 	var siblingTempIDs []int64
+	sessKey := sess.key()
+	layer := sess.getLayer()
 
 	g.mu.Lock()
-	oldUID := sess.UserUID
+	oldUID := sess.getUserUID()
 	if oldUID != "" && oldUID != uid {
 		if m := g.sessionsByUser[oldUID]; m != nil {
-			delete(m, sess.SessionID)
+			delete(m, sessKey)
 			if len(m) == 0 {
 				delete(g.sessionsByUser, oldUID)
 			}
 		}
 	}
-	sess.UserUID = uid
+	sess.setUserUID(uid)
 	if entry, ok := g.authKeys[sess.AuthKeyID64]; ok {
 		entry.UserUID = uid
 		permKeyID = entry.PermAuthKeyID
@@ -732,16 +881,16 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 		if effectivePerm == 0 {
 			effectivePerm = sess.AuthKeyID64
 		}
-		for _, ls := range g.liveSessions {
-			if ls == sess || ls.UserUID == "" {
+		for lsKey, ls := range g.liveSessions {
+			prev := ls.getUserUID()
+			if ls == sess || prev == "" {
 				continue
 			}
 			ke := g.authKeys[ls.AuthKeyID64]
 			if ls.AuthKeyID64 == effectivePerm || (ke != nil && ke.PermAuthKeyID == effectivePerm) {
-				prev := ls.UserUID
-				ls.UserUID = ""
+				ls.setUserUID("")
 				if m := g.sessionsByUser[prev]; m != nil {
-					delete(m, ls.SessionID)
+					delete(m, lsKey)
 					if len(m) == 0 {
 						delete(g.sessionsByUser, prev)
 					}
@@ -750,9 +899,9 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 		}
 	} else {
 		if g.sessionsByUser[uid] == nil {
-			g.sessionsByUser[uid] = make(map[int64]*liveSession)
+			g.sessionsByUser[uid] = make(map[sessionKey]*liveSession)
 		}
-		g.sessionsByUser[uid][sess.SessionID] = sess
+		g.sessionsByUser[uid][sessKey] = sess
 	}
 	g.mu.Unlock()
 
@@ -763,14 +912,14 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 				effectivePerm = sess.AuthKeyID64
 			}
 			_ = g.store.UnbindMTProtoKeysByPermID(ctx, effectivePerm)
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, "", sess.Layer)
+			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, "", layer)
 		} else {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, sess.Layer)
+			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, layer)
 			if permKeyID != 0 {
-				_ = g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, sess.Layer)
+				_ = g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, layer)
 			}
 			for _, kid := range siblingTempIDs {
-				_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, uid, sess.Layer)
+				_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, uid, layer)
 			}
 		}
 	}
@@ -782,6 +931,7 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 		return 0
 	}
 	var toClose []*liveSession
+	seen := make(map[*liveSession]struct{})
 	g.mu.Lock()
 	for _, ke := range g.authKeys {
 		if ke.UserUID == uid {
@@ -790,15 +940,21 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 	}
 	if m := g.sessionsByUser[uid]; m != nil {
 		for _, sess := range m {
-			sess.UserUID = ""
-			toClose = append(toClose, sess)
+			sess.setUserUID("")
+			if _, ok := seen[sess]; !ok {
+				seen[sess] = struct{}{}
+				toClose = append(toClose, sess)
+			}
 		}
 		delete(g.sessionsByUser, uid)
 	}
 	for _, ls := range g.liveSessions {
-		if ls.UserUID == uid {
-			ls.UserUID = ""
-			toClose = append(toClose, ls)
+		if ls.getUserUID() == uid {
+			ls.setUserUID("")
+			if _, ok := seen[ls]; !ok {
+				seen[ls] = struct{}{}
+				toClose = append(toClose, ls)
+			}
 		}
 	}
 	g.mu.Unlock()
@@ -807,8 +963,90 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 		_ = g.store.UnbindMTProtoKeysByUser(ctx, uid)
 	}
 	for _, sess := range toClose {
-		if sess.Conn != nil {
-			_ = sess.Conn.Close()
+		if c := sess.getConn(); c != nil {
+			_ = c.Close()
+		}
+	}
+	return len(toClose)
+}
+
+// kickOtherUserSessions revokes and closes all MTProto sessions of uid EXCEPT keepSess and its sibling PFS keys.
+func (g *Gateway) kickOtherUserSessions(ctx context.Context, uid string, keepSess *liveSession) int {
+	if uid == "" {
+		return 0
+	}
+	var toClose []*liveSession
+	var toUnbindKeys []int64
+	seen := make(map[*liveSession]struct{})
+
+	g.mu.Lock()
+	keepPerm := int64(0)
+	keepAuthID := int64(0)
+	if keepSess != nil {
+		keepAuthID = keepSess.AuthKeyID64
+		if cur := g.authKeys[keepAuthID]; cur != nil && cur.PermAuthKeyID != 0 {
+			keepPerm = cur.PermAuthKeyID
+		} else {
+			keepPerm = keepAuthID
+		}
+	}
+	isKeptKey := func(authID int64) bool {
+		if keepAuthID == 0 {
+			return false
+		}
+		if authID == keepAuthID || authID == keepPerm {
+			return true
+		}
+		if ke := g.authKeys[authID]; ke != nil && keepPerm != 0 && ke.PermAuthKeyID == keepPerm {
+			return true
+		}
+		return false
+	}
+
+	for kid, ke := range g.authKeys {
+		if ke.UserUID == uid && !isKeptKey(kid) {
+			ke.UserUID = ""
+			toUnbindKeys = append(toUnbindKeys, kid)
+		}
+	}
+	if m := g.sessionsByUser[uid]; m != nil {
+		for sk, ls := range m {
+			if ls == keepSess || isKeptKey(ls.AuthKeyID64) {
+				continue
+			}
+			ls.setUserUID("")
+			delete(m, sk)
+			if _, ok := seen[ls]; !ok {
+				seen[ls] = struct{}{}
+				toClose = append(toClose, ls)
+			}
+		}
+		if len(m) == 0 {
+			delete(g.sessionsByUser, uid)
+		}
+	}
+	for _, ls := range g.liveSessions {
+		if ls == keepSess || isKeptKey(ls.AuthKeyID64) {
+			continue
+		}
+		if ls.getUserUID() == uid {
+			ls.setUserUID("")
+			if _, ok := seen[ls]; !ok {
+				seen[ls] = struct{}{}
+				toClose = append(toClose, ls)
+			}
+		}
+	}
+	g.mu.Unlock()
+
+	if g.store != nil {
+		for _, kid := range toUnbindKeys {
+			_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, "", tg.Layer)
+		}
+	}
+	for _, sess := range toClose {
+		if c := sess.getConn(); c != nil {
+			_ = c.Close()
 		}
 	}
 	return len(toClose)
@@ -882,16 +1120,17 @@ func (g *Gateway) consumeAuthExport(tokKey string) (string, int64, bool) {
 }
 
 func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *mtConn) (*liveSession, bool) {
+	sk := sessionKey{authKeyID: uint64(entry.KeyID64), sessionID: sessionID}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if existing, ok := g.liveSessions[sessionID]; ok {
-		existing.Conn = conn
-		if existing.UserUID == "" && entry.UserUID != "" {
-			existing.UserUID = entry.UserUID
+	if existing, ok := g.liveSessions[sk]; ok {
+		existing.setConn(conn)
+		if existing.getUserUID() == "" && entry.UserUID != "" {
+			existing.setUserUID(entry.UserUID)
 			if g.sessionsByUser[entry.UserUID] == nil {
-				g.sessionsByUser[entry.UserUID] = make(map[int64]*liveSession)
+				g.sessionsByUser[entry.UserUID] = make(map[sessionKey]*liveSession)
 			}
-			g.sessionsByUser[entry.UserUID][sessionID] = existing
+			g.sessionsByUser[entry.UserUID][sk] = existing
 		}
 		return existing, false
 	}
@@ -904,29 +1143,29 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 		Layer:       entry.Layer,
 		Conn:        conn,
 	}
-	g.liveSessions[sessionID] = sess
-	if sess.UserUID != "" {
-		if g.sessionsByUser[sess.UserUID] == nil {
-			g.sessionsByUser[sess.UserUID] = make(map[int64]*liveSession)
+	g.liveSessions[sk] = sess
+	if entry.UserUID != "" {
+		if g.sessionsByUser[entry.UserUID] == nil {
+			g.sessionsByUser[entry.UserUID] = make(map[sessionKey]*liveSession)
 		}
-		g.sessionsByUser[sess.UserUID][sessionID] = sess
+		g.sessionsByUser[entry.UserUID][sk] = sess
 	}
 	return sess, true
 }
 
-func (g *Gateway) unregisterLiveSession(sessionID int64, conn *mtConn) {
+func (g *Gateway) unregisterLiveSession(sk sessionKey, conn *mtConn) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	sess, ok := g.liveSessions[sessionID]
-	if !ok || sess.Conn != conn {
+	sess, ok := g.liveSessions[sk]
+	if !ok || sess.getConn() != conn {
 		return
 	}
-	delete(g.liveSessions, sessionID)
-	if sess.UserUID != "" {
-		if m := g.sessionsByUser[sess.UserUID]; m != nil {
-			delete(m, sessionID)
+	delete(g.liveSessions, sk)
+	if uid := sess.getUserUID(); uid != "" {
+		if m := g.sessionsByUser[uid]; m != nil {
+			delete(m, sk)
 			if len(m) == 0 {
-				delete(g.sessionsByUser, sess.UserUID)
+				delete(g.sessionsByUser, uid)
 			}
 		}
 	}
@@ -939,7 +1178,8 @@ func (g *Gateway) sendProtoError(ctx context.Context, conn *mtConn, code int32) 
 }
 
 func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType proto.MessageType, contentRelated bool, payload bin.Encoder) error {
-	if sess == nil || sess.Conn == nil {
+	conn := sess.getConn()
+	if sess == nil || conn == nil {
 		return errors.New("nil session")
 	}
 	var plain bin.Buffer
@@ -958,7 +1198,7 @@ func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType 
 	if err := g.cipher.Encrypt(sess.AuthKey, data, &out); err != nil {
 		return err
 	}
-	return sess.Conn.Send(ctx, &out)
+	return conn.Send(ctx, &out)
 }
 
 func (g *Gateway) sendResult(r *reqCtx, obj bin.Encoder) error {
@@ -1087,7 +1327,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		if layer > 0 {
-			r.session.Layer = layer
+			r.session.setLayer(layer)
 		}
 		return g.dispatchEnvelope(r)
 
@@ -1202,10 +1442,11 @@ func (initConnectionHeader) decodeHeader(b *bin.Buffer) error {
 }
 
 func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
-	if r.session == nil || r.session.UserUID == "" {
+	uid := r.session.getUserUID()
+	if uid == "" {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 	}
-	u, err := g.store.GetUserByUID(r.ctx, r.session.UserUID)
+	u, err := g.store.GetUserByUID(r.ctx, uid)
 	if err != nil || u == nil {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 	}
@@ -1278,6 +1519,6 @@ func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
 
 	// Graceful fallback for non-essential optional Telegram Desktop background queries
 	name := g.typesMap[id]
-	log.Printf("[mtproto] unhandled RPC 0x%x (%s) uid=%s", id, name, r.session.UserUID)
+	log.Printf("[mtproto] unhandled RPC 0x%x (%s) uid=%s", id, name, r.session.getUserUID())
 	return nil, tgerr.New(400, "METHOD_NOT_IMPLEMENTED_"+name)
 }

@@ -173,6 +173,11 @@ func fdbLangByCode(code string) *tg.LangPackLanguage {
 	return &l
 }
 
+func isDesktopLangPack(langPack string) bool {
+	lp := strings.ToLower(strings.TrimSpace(langPack))
+	return lp == "" || lp == "tdesktop"
+}
+
 func fdbLangStrings(langCode string, filter []string) []tg.LangPackStringClass {
 	initLangPack()
 	if !isZhHansCode(langCode) {
@@ -188,4 +193,57 @@ func fdbLangStrings(langCode string, filter []string) []tg.LangPackStringClass {
 		}
 	}
 	return out
+}
+
+func fdbLangStringsForPack(langPack, langCode string, filter []string) []tg.LangPackStringClass {
+	if !isDesktopLangPack(langPack) {
+		return nil
+	}
+	return fdbLangStrings(langCode, filter)
+}
+
+func buildLangPackResponse(langPack, langCode string) *tg.LangPackDifference {
+	code := strings.TrimSpace(langCode)
+	if code == "" {
+		code = "zh-hans"
+	}
+	if !isDesktopLangPack(langPack) {
+		return &tg.LangPackDifference{
+			LangCode:    code,
+			FromVersion: 0,
+			Version:     1,
+			Strings:     nil,
+		}
+	}
+	return &tg.LangPackDifference{
+		LangCode:    code,
+		FromVersion: 0,
+		Version:     fdbLangPackVersion,
+		Strings:     fdbLangStrings(code, nil),
+	}
+}
+
+func buildLangPackDifferenceResponse(langPack, langCode string, fromVersion int) *tg.LangPackDifference {
+	code := strings.TrimSpace(langCode)
+	if code == "" {
+		code = "zh-hans"
+	}
+	if !isDesktopLangPack(langPack) {
+		return &tg.LangPackDifference{
+			LangCode:    code,
+			FromVersion: fromVersion,
+			Version:     1,
+			Strings:     nil,
+		}
+	}
+	var strs []tg.LangPackStringClass
+	if fromVersion < fdbLangPackVersion {
+		strs = fdbLangStrings(code, nil)
+	}
+	return &tg.LangPackDifference{
+		LangCode:    code,
+		FromVersion: fromVersion,
+		Version:     fdbLangPackVersion,
+		Strings:     strs,
+	}
 }

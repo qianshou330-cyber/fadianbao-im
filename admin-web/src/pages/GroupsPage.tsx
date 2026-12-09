@@ -122,9 +122,11 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
                     {g.kind === 'channel' ? '广播频道' : g.kind === 'forum' ? '话题论坛群' : '普通群组'}
                   </span>
                 </td>
-                <td className="px-4 py-3 text-slate-300 inline-flex items-center gap-1">
-                  <Users className="w-3.5 h-3.5 text-slate-500" />
-                  {g.member_count ?? g.member_uids?.length ?? 0}
+                <td className="px-4 py-3 text-slate-300">
+                  <span className="inline-flex items-center gap-1">
+                    <Users className="w-3.5 h-3.5 text-slate-500" />
+                    {g.member_count ?? g.member_uids?.length ?? 0}
+                  </span>
                 </td>
                 <td className="px-4 py-3 font-mono text-xs text-emerald-400">{g.invite_slug || '-'}</td>
                 <td className="px-4 py-3">

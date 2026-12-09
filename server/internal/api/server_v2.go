@@ -132,6 +132,9 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
+	if req.ChannelType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, req.ChannelID) {
+		return
+	}
 	pin := &models.PinnedMessage{
 		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
 		ChannelType: req.ChannelType,
@@ -144,11 +147,13 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd, _ := json.Marshal(map[string]any{
-		"type":          models.MsgTypePin,
-		"action":        "pin",
-		"target_msg_id": req.MessageID,
-		"preview_text":  req.PreviewText,
-		"operator_uid":  claims.UID,
+		"type":              models.MsgTypePin,
+		"action":            "pin",
+		"unpin":             false,
+		"target_msg_id":     req.MessageID,
+		"target_message_id": req.MessageID,
+		"preview_text":      req.PreviewText,
+		"operator_uid":      claims.UID,
 	})
 	if s.messenger != nil {
 		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmd)
@@ -157,20 +162,34 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnpinMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_pin_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	chID := r.URL.Query().Get("channel_id")
 	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
 	}
-	if err := s.store.ClearPinnedMessage(r.Context(), auditChannelKey(claims.UID, chID, uint8(chTypeInt)), uint8(chTypeInt)); err != nil {
+	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+		return
+	}
+	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
+	prevMsgID := ""
+	if prev, err := s.store.GetPinnedMessage(r.Context(), key, uint8(chTypeInt)); err == nil && prev != nil {
+		prevMsgID = prev.MessageID
+	}
+	if err := s.store.ClearPinnedMessage(r.Context(), key, uint8(chTypeInt)); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	cmd, _ := json.Marshal(map[string]any{
-		"type":         models.MsgTypePin,
-		"action":       "unpin",
-		"operator_uid": claims.UID,
+		"type":              models.MsgTypePin,
+		"action":            "unpin",
+		"unpin":             true,
+		"target_msg_id":     prevMsgID,
+		"target_message_id": prevMsgID,
+		"operator_uid":      claims.UID,
 	})
 	if s.messenger != nil && chID != "" {
 		_ = s.messenger.SendMessage(r.Context(), claims.UID, chID, uint8(chTypeInt), cmd)
@@ -184,6 +203,9 @@ func (s *Server) handleGetPinnedMessage(w http.ResponseWriter, r *http.Request) 
 	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
+	}
+	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+		return
 	}
 	pin, err := s.store.GetPinnedMessage(r.Context(), auditChannelKey(claims.UID, chID, uint8(chTypeInt)), uint8(chTypeInt))
 	if err != nil {
@@ -215,16 +237,22 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	reactions, err := s.store.ToggleReaction(r.Context(), req.MessageID, claims.UID, strings.TrimSpace(req.Emoji))
+	if req.ChannelType == models.ChannelTypeGroup && req.ChannelID != "" && !s.requireGroupMember(w, r, req.ChannelID) {
+		return
+	}
+	emoji := strings.TrimSpace(req.Emoji)
+	reactions, err := s.store.ToggleReaction(r.Context(), req.MessageID, claims.UID, emoji)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	cmd, _ := json.Marshal(map[string]any{
-		"type":          models.MsgTypeReaction,
-		"target_msg_id": req.MessageID,
-		"reactions":     reactions,
-		"operator_uid":  claims.UID,
+		"type":              models.MsgTypeReaction,
+		"target_msg_id":     req.MessageID,
+		"target_message_id": req.MessageID,
+		"emoji":             emoji,
+		"reactions":         reactions,
+		"operator_uid":      claims.UID,
 	})
 	if s.messenger != nil && req.ChannelID != "" {
 		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmd)
@@ -260,6 +288,20 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	for _, t := range req.Targets {
+		chType := t.ChannelType
+		if chType == 0 {
+			chType = models.ChannelTypePerson
+		}
+		if chType == models.ChannelTypeGroup {
+			if !s.requireGroupMember(w, r, t.ChannelID) {
+				return
+			}
+		} else if t.ChannelID != "" && !s.canInteractWithUser(r.Context(), claims, t.ChannelID) {
+			writeErr(w, http.StatusForbidden, "当前暂不支持向非好友转发消息")
+			return
+		}
 	}
 	if len(req.Targets) == 0 || len(req.Messages) == 0 {
 		writeErr(w, http.StatusBadRequest, "targets and messages required")
@@ -374,6 +416,14 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypeGroup
 	}
+	if req.ChannelType == models.ChannelTypeGroup && req.ChannelID != "" {
+		if !s.requireGroupMember(w, r, req.ChannelID) {
+			return
+		}
+	} else if req.ChannelType == models.ChannelTypePerson && req.ChannelID != "" && !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+		writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发送投票")
+		return
+	}
 	msgID := uuid.NewString()
 	pollID := "poll_" + randomHex(6)
 	opts := make([]models.PollOption, 0, len(req.Options))
@@ -422,10 +472,15 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	pollID := chi.URLParam(r, "pollID")
 	poll, err := s.store.GetPoll(r.Context(), pollID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "poll not found")
+		return
+	}
+	if poll.ChannelID != "" && !s.canAccessChannel(r.Context(), claims, poll.ChannelID, poll.ChannelType) {
+		writeErr(w, http.StatusForbidden, "无权查看该投票")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
@@ -434,6 +489,15 @@ func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	pollID := chi.URLParam(r, "pollID")
+	existing, err := s.store.GetPoll(r.Context(), pollID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "poll not found")
+		return
+	}
+	if existing.ChannelID != "" && !s.canAccessChannel(r.Context(), claims, existing.ChannelID, existing.ChannelType) {
+		writeErr(w, http.StatusForbidden, "无权参与该投票")
+		return
+	}
 	var req struct {
 		OptionIndices []int `json:"option_indices"`
 	}
@@ -493,6 +557,14 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if !s.requireGroupMember(w, r, req.ChannelID) {
+			return
+		}
+	} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+		writeErr(w, http.StatusForbidden, "无权向目标非好友创建定时消息")
+		return
 	}
 	raw, _ := json.Marshal(req.Payload)
 	sm := &models.ScheduledMessage{
@@ -585,6 +657,9 @@ func (s *Server) handleListStickerPacks(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		PackID   string               `json:"pack_id"`
@@ -604,12 +679,12 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 	if packID == "" {
 		packID = "sp_" + uuid.NewString()[:8]
 	}
-	isPub := true
-	if req.IsPublic != nil {
-		isPub = *req.IsPublic
-	}
-	if !models.IsAdminRole(claims.Role) && req.IsPublic == nil {
-		isPub = false
+	isPub := false
+	if models.IsAdminRole(claims.Role) {
+		isPub = true
+		if req.IsPublic != nil {
+			isPub = *req.IsPublic
+		}
 	}
 	pack := &models.StickerPack{
 		PackID:   packID,

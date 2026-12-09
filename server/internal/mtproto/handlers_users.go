@@ -14,6 +14,20 @@ import (
 	"github.com/gotd/td/tgerr"
 )
 
+func isValidUsernameFormat(u string) bool {
+	if len(u) < 3 || len(u) > 32 {
+		return false
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
 	switch id {
 	case tg.UsersGetUsersRequestTypeID:
@@ -61,7 +75,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		target := me
+		var target *models.User
 		switch v := req.ID.(type) {
 		case *tg.InputUserSelf:
 			target = me
@@ -78,16 +92,29 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				}
 			}
 		}
+		if target == nil {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
 		tgUser := g.mapUser(r.ctx, target, me.UID, target.UID == me.UID)
 		blocked := g.store.IsBlocked(r.ctx, me.UID, target.UID)
 		commonGroups, _ := g.store.ListCommonGroups(r.ctx, me.UID, target.UID, 100)
+		notify := tg.PeerNotifySettings{ShowPreviews: true}
+		if target.UID != me.UID {
+			pref := g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
+			notify.Silent = pref.IsMuted
+			if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
+				notify.SetMuteUntil(int(pref.MuteUntil.Unix()))
+			} else if pref.IsMuted {
+				notify.SetMuteUntil(2147483647)
+			}
+		}
 		full := tg.UserFull{
 			ID:               tgUser.ID,
 			About:            target.Bio,
 			Blocked:          blocked,
 			CanPinMessage:    true,
 			CommonChatsCount: len(commonGroups),
-			NotifySettings:   tg.PeerNotifySettings{ShowPreviews: true},
+			NotifySettings:   notify,
 			Settings:         tg.PeerSettings{},
 		}
 		if fid := extractMediaFileIDFromURL(target.AvatarURL); fid != "" {
@@ -122,9 +149,20 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, err
 		}
 		var nickPtr, bioPtr *string
-		if fn, ok := req.GetFirstName(); ok {
-			ln, _ := req.GetLastName()
-			full := strings.TrimSpace(strings.TrimSpace(fn) + " " + strings.TrimSpace(ln))
+		fn, hasFN := req.GetFirstName()
+		ln, hasLN := req.GetLastName()
+		if hasFN || hasLN {
+			firstPart := strings.TrimSpace(fn)
+			lastPart := strings.TrimSpace(ln)
+			if !hasFN {
+				existing := strings.TrimSpace(me.Nickname)
+				if sp := strings.IndexByte(existing, ' '); sp >= 0 {
+					firstPart = strings.TrimSpace(existing[:sp])
+				} else {
+					firstPart = existing
+				}
+			}
+			full := strings.TrimSpace(strings.TrimSpace(firstPart) + " " + strings.TrimSpace(lastPart))
 			if full != "" {
 				nickPtr = &full
 			}
@@ -139,6 +177,31 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		}
 		g.broadcastProfileUpdate(r.ctx, updated)
 		return g.mapUser(r.ctx, updated, me.UID, true), true, nil
+
+	case tg.AccountCheckUsernameRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_change_username") {
+			return nil, true, tgerr.New(403, "USERNAME_EDIT_DISABLED_BY_ADMIN")
+		}
+		var req tg.AccountCheckUsernameRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+		if !isValidUsernameFormat(uname) {
+			return nil, true, tgerr.New(400, "USERNAME_INVALID")
+		}
+		if strings.EqualFold(uname, me.Username) {
+			return &tg.BoolTrue{}, true, nil
+		}
+		avail, err := g.store.IsUsernameAvailable(r.ctx, uname)
+		if err != nil || !avail {
+			return &tg.BoolFalse{}, true, nil
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountUpdateUsernameRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -213,6 +276,57 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			Users: []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
 		}, true, nil
 
+	case tg.PhotosDeletePhotosRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_change_avatar") {
+			return nil, true, tgerr.New(403, "AVATAR_EDIT_DISABLED_BY_ADMIN")
+		}
+		var req tg.PhotosDeletePhotosRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		curAvatarFID := extractMediaFileIDFromURL(me.AvatarURL)
+		var curAvatarTGID int64
+		if curAvatarFID != "" {
+			curAvatarTGID = g.idMap.FileID(curAvatarFID)
+		}
+		profilePhotos, _ := g.store.ListUserProfilePhotos(r.ctx, me.UID)
+		deletedIDs := make([]int64, 0, len(req.ID))
+		nextAvatarURL := me.AvatarURL
+		avatarCleared := false
+		for _, in := range req.ID {
+			ip, ok := in.(*tg.InputPhoto)
+			if !ok {
+				continue
+			}
+			deletedIDs = append(deletedIDs, ip.ID)
+			goFID := g.idMap.ResolveGoFileID(ip.ID)
+			matchedProfile := false
+			for _, pp := range profilePhotos {
+				ppFID := extractMediaFileIDFromURL(pp.URL)
+				if (goFID != "" && ppFID == goFID) || (ppFID != "" && g.idMap.FileID(ppFID) == ip.ID) {
+					if fallbackURL, err := g.store.DeleteUserProfilePhoto(r.ctx, me.UID, pp.PhotoID); err == nil {
+						nextAvatarURL = fallbackURL
+						avatarCleared = true
+						matchedProfile = true
+					}
+				}
+			}
+			if !matchedProfile && (ip.ID == curAvatarTGID || (goFID != "" && goFID == curAvatarFID) || len(profilePhotos) == 0) {
+				nextAvatarURL = ""
+				avatarCleared = true
+			}
+		}
+		if avatarCleared {
+			if updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &nextAvatarURL, nil); err == nil && updated != nil {
+				g.broadcastProfileUpdate(r.ctx, updated)
+			}
+		}
+		return &tg.LongVector{Elems: deletedIDs}, true, nil
+
 	case tg.PhotosGetUserPhotosRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
@@ -268,6 +382,40 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			SavedCount: len(contacts),
 			Users:      users,
 		}, true, nil
+
+	case tg.ContactsGetStatusesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsGetStatusesRequest
+		_ = req.Decode(r.buf)
+		list, _ := g.store.ListContacts(r.ctx, me.UID)
+		allowPresence := g.isOnlinePresenceAllowedForViewer(r.ctx, me.UID)
+		out := make([]tg.ContactStatus, 0, len(list))
+		now := int(time.Now().Unix())
+		for _, c := range list {
+			u, err := g.store.GetUserByUID(r.ctx, c.UID)
+			if err != nil || u == nil {
+				continue
+			}
+			tgID := g.idMap.RegisterUser(u)
+			var st tg.UserStatusClass
+			if !allowPresence {
+				st = &tg.UserStatusEmpty{}
+			} else if g.isUserOnline(u.UID) {
+				st = &tg.UserStatusOnline{Expires: now + 300}
+			} else if u.LastSeenAt != nil && !u.LastSeenAt.IsZero() {
+				st = &tg.UserStatusOffline{WasOnline: int(u.LastSeenAt.Unix())}
+			} else {
+				st = &tg.UserStatusRecently{}
+			}
+			out = append(out, tg.ContactStatus{
+				UserID: tgID,
+				Status: st,
+			})
+		}
+		return &tg.ContactStatusVector{Elems: out}, true, nil
 
 	case tg.ContactsGetTopPeersRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {
@@ -433,7 +581,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				seenTarget[target.UID] = struct{}{}
 				users = append(users, tu)
 				// Notify the newly added friend in real time so both sides see each other immediately
-				g.pushUpdatesToUsers([]string{target.UID}, 0, func(sessCtx context.Context, _ string) tg.UpdatesClass {
+				g.pushUpdatesToUsers([]string{target.UID}, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
 					meU := g.mapUser(sessCtx, me, target.UID, true)
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{&tg.UpdateUserName{UserID: meU.ID, FirstName: meU.FirstName}},
@@ -477,7 +625,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var users []tg.UserClass
 		if u != nil {
 			users = append(users, g.mapUser(r.ctx, u, me.UID, true))
-			g.pushUpdatesToUsers([]string{targetUID}, 0, func(sessCtx context.Context, _ string) tg.UpdatesClass {
+			g.pushUpdatesToUsers([]string{targetUID}, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
 				meU := g.mapUser(sessCtx, me, targetUID, true)
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{&tg.UpdateUserName{UserID: meU.ID, FirstName: meU.FirstName}},
@@ -584,15 +732,27 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 	uCopy := *u
 	uCopy.PasswordHash = ""
 	payload, _ := json.Marshal(map[string]any{"user": uCopy})
+	seen := map[string]struct{}{u.UID: {}}
 	targets := []string{u.UID}
+	addTarget := func(uid string) {
+		if uid == "" {
+			return
+		}
+		if _, ok := seen[uid]; !ok {
+			seen[uid] = struct{}{}
+			targets = append(targets, uid)
+		}
+	}
 	if contacts, err := g.store.ListContacts(ctx, u.UID); err == nil {
 		for _, c := range contacts {
-			targets = append(targets, c.UID)
+			addTarget(c.UID)
 		}
 	}
 	if groups, err := g.store.ListGroupsForUser(ctx, u.UID); err == nil {
 		for _, grp := range groups {
-			targets = append(targets, grp.MemberUIDs...)
+			for _, mUID := range g.groupMemberUIDs(ctx, grp.GroupID, grp.MemberUIDs) {
+				addTarget(mUID)
+			}
 		}
 	}
 	g.hub.PushToUIDs(targets, wshub.Event{

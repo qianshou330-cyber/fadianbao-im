@@ -73,7 +73,7 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_online_presence: true,
   allow_read_receipts: true,
   allow_reactions: true,
-  allow_add_contact: false,
+  allow_add_contact: true,
   allow_create_group: true,
   allow_create_channel: true,
   allow_create_poll: true,
@@ -114,6 +114,10 @@ export interface FdbFeatureSnapshot {
   adminBypassFlags: boolean;
   registrationMode: string;
   currentRole: string;
+  smsEnabled: boolean;
+  smsRegisterRequired: boolean;
+  groupMessageRetentionDays: number;
+  privateMessageRetentionDays: number;
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
@@ -123,6 +127,10 @@ class FdbFeatureFlagStore {
   private adminBypassFlags = true;
   private registrationMode = 'open';
   private currentRole = 'member';
+  private smsEnabled = false;
+  private smsRegisterRequired = false;
+  private groupMessageRetentionDays = 3;
+  private privateMessageRetentionDays = 30;
   private listeners = new Set<Listener>();
 
   public getSnapshot(): FdbFeatureSnapshot {
@@ -131,6 +139,10 @@ class FdbFeatureFlagStore {
       adminBypassFlags: this.adminBypassFlags,
       registrationMode: this.registrationMode,
       currentRole: this.currentRole,
+      smsEnabled: this.smsEnabled,
+      smsRegisterRequired: this.smsRegisterRequired,
+      groupMessageRetentionDays: this.groupMessageRetentionDays,
+      privateMessageRetentionDays: this.privateMessageRetentionDays,
     };
   }
 
@@ -160,6 +172,10 @@ class FdbFeatureFlagStore {
     registration_mode?: string;
     admin_bypass_flags?: boolean;
     features?: Partial<FdbFeatureFlags>;
+    sms_enabled?: boolean;
+    sms_register_required?: boolean;
+    group_message_retention_days?: number;
+    private_message_retention_days?: number;
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -167,6 +183,21 @@ class FdbFeatureFlagStore {
     }
     if (typeof settings.admin_bypass_flags === 'boolean') {
       this.adminBypassFlags = settings.admin_bypass_flags;
+    }
+    if (typeof settings.sms_enabled === 'boolean') {
+      this.smsEnabled = settings.sms_enabled;
+    }
+    if (typeof settings.sms_register_required === 'boolean') {
+      this.smsRegisterRequired = settings.sms_register_required;
+    } else if (settings.registration_mode !== undefined || typeof settings.sms_enabled === 'boolean') {
+      this.smsRegisterRequired = this.smsEnabled
+        && (this.registrationMode === 'sms_open' || this.registrationMode === 'sms_and_invite');
+    }
+    if (typeof settings.group_message_retention_days === 'number') {
+      this.groupMessageRetentionDays = settings.group_message_retention_days;
+    }
+    if (typeof settings.private_message_retention_days === 'number') {
+      this.privateMessageRetentionDays = settings.private_message_retention_days;
     }
     if (settings.features && typeof settings.features === 'object') {
       this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
@@ -184,13 +215,37 @@ class FdbFeatureFlagStore {
       });
       if (!res.ok) return;
       const data = await res.json();
-      if (data?.settings) {
-        this.applyServerSettings(data.settings);
-      } else if (data?.features) {
-        this.applyServerSettings({
-          features: data.features,
-          admin_bypass_flags: data.admin_bypass_flags,
-        });
+      const merged: {
+        registration_mode?: string;
+        admin_bypass_flags?: boolean;
+        features?: Partial<FdbFeatureFlags>;
+        sms_enabled?: boolean;
+        sms_register_required?: boolean;
+        group_message_retention_days?: number;
+        private_message_retention_days?: number;
+      } = {
+        ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
+      };
+      if (data?.features && typeof data.features === 'object') {
+        merged.features = data.features;
+      }
+      if (typeof data?.admin_bypass_flags === 'boolean') {
+        merged.admin_bypass_flags = data.admin_bypass_flags;
+      }
+      if (typeof data?.sms_enabled === 'boolean') {
+        merged.sms_enabled = data.sms_enabled;
+      }
+      if (typeof data?.sms_register_required === 'boolean') {
+        merged.sms_register_required = data.sms_register_required;
+      }
+      if (typeof data?.group_message_retention_days === 'number') {
+        merged.group_message_retention_days = data.group_message_retention_days;
+      }
+      if (typeof data?.private_message_retention_days === 'number') {
+        merged.private_message_retention_days = data.private_message_retention_days;
+      }
+      if (Object.keys(merged).length > 0) {
+        this.applyServerSettings(merged);
       }
     } catch {
       // Quietly keep defaults if server not yet reachable
@@ -240,6 +295,10 @@ export function useFdbFeatureFlags() {
     flags: snap.flags,
     registrationMode: snap.registrationMode,
     adminBypassFlags: snap.adminBypassFlags,
+    smsEnabled: snap.smsEnabled,
+    smsRegisterRequired: snap.smsRegisterRequired,
+    groupMessageRetentionDays: snap.groupMessageRetentionDays,
+    privateMessageRetentionDays: snap.privateMessageRetentionDays,
     isAllowed,
   };
 }

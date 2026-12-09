@@ -327,16 +327,24 @@ type Store interface {
 	CountChannelMessages(ctx context.Context, channelID string, channelType uint8) (int, error)
 	MaxMTProtoMsgID(ctx context.Context) (int, error)
 	ListChannelMessagesAfterTGID(ctx context.Context, channelID string, channelType uint8, afterTGID int, limit int) ([]models.AuditMessage, error)
+
+	// v4.0.4: Unbounded group member lookup & ACL checks + full user seeding (>50 users) + policy retention
+	IsGroupMember(ctx context.Context, groupID, uid string) bool
+	ListGroupMemberUIDs(ctx context.Context, groupID string) ([]string, error)
+	ListAllUsersForSync(ctx context.Context, limit int) ([]models.User, error)
+	DeleteMessagesByRetention(ctx context.Context, now time.Time, groupDays, privateDays int) ([]models.AuditMessage, error)
 }
 
 func DefaultSettings() models.SystemSettings {
 	return models.SystemSettings{
-		RegistrationMode:       models.RegModeInviteOnly,
-		AntiRecallPolicy:       models.PolicyAllUsers,
-		BroadcastPolicy:        models.PolicyAllUsers,
-		AdminBypassFlags:       true,
-		InviteGreetingTemplate: models.DefaultInviteGreetingTemplate,
-		Features:               models.DefaultFeatureFlags(),
+		RegistrationMode:            models.RegModeInviteOnly,
+		AntiRecallPolicy:            models.PolicyAllUsers,
+		BroadcastPolicy:             models.PolicyAllUsers,
+		AdminBypassFlags:            true,
+		InviteGreetingTemplate:      models.DefaultInviteGreetingTemplate,
+		Features:                    models.DefaultFeatureFlags(),
+		GroupMessageRetentionDays:   3,
+		PrivateMessageRetentionDays: 30,
 	}
 }
 

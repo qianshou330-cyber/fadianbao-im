@@ -87,14 +87,31 @@ export function registerDirectStreamUrl(key: string, url: string) {
   directStreamUrlRegistry.set(key, url);
 }
 
+function canDirectStreamUrl(url: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    if (!parsed.pathname.includes('/api/v1/media/')) {
+      return true;
+    }
+    const sig = parsed.searchParams.get('sig');
+    const exp = Number(parsed.searchParams.get('exp') || 0);
+    if (!sig || !exp) return false;
+    return exp > Math.floor(Date.now() / 1000) + 30;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveDirectStreamUrl(mediaHash: string): string | undefined {
   if (!mediaHash) return undefined;
   const exact = directStreamUrlRegistry.get(mediaHash);
-  if (exact) return exact;
+  if (exact) return canDirectStreamUrl(exact) ? exact : undefined;
   const [baseKey, qs = ''] = mediaHash.split('?');
   // Never bypass thumbnail/poster image fetches (?size=m|x|s|a|b|c|v)
   if (/(?:^|&)size=/.test(qs)) return undefined;
-  return directStreamUrlRegistry.get(baseKey);
+  const fallback = directStreamUrlRegistry.get(baseKey);
+  return fallback && canDirectStreamUrl(fallback) ? fallback : undefined;
 }
 
 export function isoToUnixSec(iso?: string): number {
@@ -597,15 +614,22 @@ export function mapGoAuditMessageToApiMessage(
 
   const mediaFileId = payload.file_id || payload.media_id || '';
   const mediaUrl = resolveMediaUrl(payload.url || mediaFileId);
-  const previewUrl = payload.preview_url ? resolveMediaUrl(payload.preview_url) : mediaUrl;
+  const previewUrl = payload.preview_url
+    ? resolveMediaUrl(payload.preview_url)
+    : (payload.thumb_url ? resolveMediaUrl(payload.thumb_url) : mediaUrl);
   const displayUrl = payload.display_url ? resolveMediaUrl(payload.display_url) : mediaUrl;
-  const posterUrl = payload.poster_url ? resolveMediaUrl(payload.poster_url) : '';
+  const posterUrl = payload.poster_url
+    ? resolveMediaUrl(payload.poster_url)
+    : (payload.thumb_url ? resolveMediaUrl(payload.thumb_url) : '');
   const thumbDataUri = typeof payload.thumb_data_uri === 'string' && payload.thumb_data_uri.startsWith('data:image/')
     ? payload.thumb_data_uri
     : undefined;
   const fileName = payload.file_name || payload.filename || 'file';
   const fileSize = Number(payload.size_bytes || payload.file_size || payload.size || 0);
   const mimeType = payload.mime_type || 'application/octet-stream';
+  // Globally unique immutable media key per message (prevents cross-chat cache collisions when tgMsgId repeats!)
+  const safeGoMsgId = String(msg.message_id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const uniqueMediaKey = safeGoMsgId || `${tgChatId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${tgMsgId}`;
 
   if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)
@@ -615,7 +639,7 @@ export function mapGoAuditMessageToApiMessage(
     content.pollId = String(payload.poll.poll_id);
   } else if (msgType === 2 && (mediaUrl || mediaFileId)) {
     // Photo (v3.2.0 3-tier pyramid: 0ms micro Base64 -> m 480px -> x 1280px -> orig lossless)
-    const photoId = `fdbp_${tgMsgId}`;
+    const photoId = `fdbp_${uniqueMediaKey}`;
     const width = Number(payload.width || 1280);
     const height = Number(payload.height || 960);
     registerMediaUrl(`photo${photoId}`, mediaUrl, mimeType || 'image/jpeg');
@@ -639,7 +663,7 @@ export function mapGoAuditMessageToApiMessage(
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 3 && (mediaUrl || mediaFileId)) {
     // Uncompressed Original File / Document
-    const docId = `fdbd_${tgMsgId}`;
+    const docId = `fdbd_${uniqueMediaKey}`;
     registerMediaUrl(`document${docId}`, mediaUrl, mimeType);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType);
     registerDirectStreamUrl(`document${docId}`, mediaUrl);
@@ -654,7 +678,7 @@ export function mapGoAuditMessageToApiMessage(
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 4 && (mediaUrl || mediaFileId)) {
     // Voice message (direct Range streaming + 1x / 1.5x / 2x speed playback!)
-    const voiceId = `fdbv_${tgMsgId}`;
+    const voiceId = `fdbv_${uniqueMediaKey}`;
     registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg');
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg');
     registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
@@ -675,7 +699,7 @@ export function mapGoAuditMessageToApiMessage(
     if (builtin) {
       content.sticker = builtin;
     } else {
-      const stickerId = `fdbs_${tgMsgId}`;
+      const stickerId = `fdbs_${uniqueMediaKey}`;
       const isLottie = String(payload.mime_type || payload.file_name || '').includes('tgs')
         || String(payload.mime_type || '').includes('tgsticker');
       if (mediaUrl) {
@@ -696,7 +720,7 @@ export function mapGoAuditMessageToApiMessage(
     }
   } else if (msgType === 9 && (mediaUrl || mediaFileId)) {
     // Video / Video Note (v3.2.0: direct HTTP 206 Range streaming + instant poster + 0ms micro blur!)
-    const vidId = `fdbvid_${tgMsgId}`;
+    const vidId = `fdbvid_${uniqueMediaKey}`;
     registerMediaUrl(`document${vidId}`, mediaUrl, mimeType || 'video/mp4');
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'video/mp4');
     registerDirectStreamUrl(`document${vidId}`, mediaUrl);

@@ -60,7 +60,7 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	onlineUsers, onlineSessions := s.hub.OnlineStats()
+	onlineUsers, onlineSessions := s.totalOnlineStats()
 	stats.OnlineUsers = onlineUsers
 	stats.OnlineSessions = onlineSessions
 	if s.hub.HasExternalCluster() {
@@ -202,6 +202,7 @@ func (s *Server) handleAdminBatchTestUsers(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	uid := chi.URLParam(r, "uid")
 	var req struct {
 		Nickname       *string `json:"nickname"`
@@ -214,6 +215,22 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	target, err := s.store.GetUserByUID(r.Context(), uid)
+	if err != nil || target == nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	isCallerSuperAdmin := claims != nil && claims.Role == models.RoleSuperAdmin
+	if target.Role == models.RoleSuperAdmin && !isCallerSuperAdmin {
+		writeErr(w, http.StatusForbidden, "仅超级管理员可修改超级管理员账号")
+		return
+	}
+	if req.Role != nil && *req.Role == models.RoleSuperAdmin && !isCallerSuperAdmin {
+		writeErr(w, http.StatusForbidden, "仅超级管理员可授予超级管理员角色")
+		return
+	}
+	prevRole := target.Role
+
 	var passHash *string
 	if req.NewPassword != nil && strings.TrimSpace(*req.NewPassword) != "" {
 		if len(*req.NewPassword) < 6 {
@@ -238,9 +255,15 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			u.PersonalInviteCode = inv.Code
 		}
 	}
-	if req.Status != nil && *req.Status != "active" {
+	roleDowngraded := req.Role != nil && models.IsAdminRole(prevRole) && !models.IsAdminRole(u.Role)
+	if (req.Status != nil && *req.Status != "active") || roleDowngraded || passHash != nil {
 		_ = s.store.RevokeAllUserSessions(r.Context(), uid)
-		s.hub.KickUser(uid, "account_disabled_by_admin")
+		_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
+		reason := "session_revoked_by_admin"
+		if req.Status != nil && *req.Status != "active" {
+			reason = "account_disabled_by_admin"
+		}
+		s.hub.KickUser(uid, reason)
 	}
 	s.recordAdminAction(r, "update_user", "user", uid, map[string]any{
 		"role": req.Role, "status": req.Status, "password_reset": passHash != nil,
@@ -378,6 +401,7 @@ func (s *Server) handleAdminSystemAnnouncement(w http.ResponseWriter, r *http.Re
 			"message_id": msgID,
 			"from_uid":   claims.UID,
 			"from_name":  "系统公告",
+			"type":       models.MsgTypeText,
 			"msg_type":   models.MsgTypeText,
 			"text":       "[官方系统公告] " + strings.TrimSpace(req.Text),
 			"created_at": time.Now().UTC().Format(time.RFC3339),
@@ -466,9 +490,8 @@ func (s *Server) handleAdminUpsertSticker(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleAdminDeleteSticker(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	packID := chi.URLParam(r, "packID")
-	if err := s.store.DeleteStickerPack(r.Context(), claims.UID, packID); err != nil {
+	if err := s.store.DeleteStickerPack(r.Context(), "", packID); err != nil {
 		writeErr(w, http.StatusNotFound, "pack not found")
 		return
 	}

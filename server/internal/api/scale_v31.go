@@ -27,15 +27,13 @@ func (s *Server) mountV31Routes(pr chi.Router) {
 	// 50K Scale Paginated Group Members, Ranks/Mutes, Invite Preview/Reset & Disband
 	pr.Get("/api/v1/groups/{groupID}/members", s.handleListGroupMembers)
 	pr.Patch("/api/v1/groups/{groupID}/members/{uid}", s.handleUpdateGroupMember)
-	pr.Delete("/api/v1/groups/{groupID}", s.handleDeleteGroupByOwner)
 	pr.Get("/api/v1/groups/invite/{inviteSlug}", s.handlePreviewGroupInvite)
 	pr.Post("/api/v1/groups/{groupID}/invite/reset", s.handleResetGroupInvite)
 	pr.Delete("/api/v1/groups/{groupID}/topics/{topicID}", s.handleDeleteForumTopic)
 
-	// Message Capabilities: Calendar Date Jump, Seen-By, Reactions List, Clear History, Unpin All
+	// Message Capabilities: Calendar Date Jump, Seen-By, Clear History, Unpin All
 	pr.Get("/api/v1/messages/by-date", s.handleFindMessageByDate)
 	pr.Get("/api/v1/messages/{messageID}/seen-by", s.handleGetMessageSeenBy)
-	pr.Get("/api/v1/messages/{messageID}/reactions", s.handleGetMessageReactions)
 	pr.Post("/api/v1/messages/clear-history", s.handleClearHistory)
 	pr.Delete("/api/v1/channels/pins", s.handleClearAllChannelPins)
 
@@ -196,6 +194,9 @@ func (s *Server) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	groupID := chi.URLParam(r, "groupID")
+	if !s.requireGroupMember(w, r, groupID) {
+		return
+	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -310,6 +311,9 @@ func (s *Server) handlePreviewGroupInvite(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleResetGroupInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_group_invite_link") {
+		return
+	}
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	g, err := s.store.GetGroup(r.Context(), gid)
@@ -359,6 +363,9 @@ func (s *Server) handleFindMessageByDate(w http.ResponseWriter, r *http.Request)
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
 	}
+	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+		return
+	}
 	tsRaw := strings.TrimSpace(r.URL.Query().Get("after_ts"))
 	var after time.Time
 	if unixSec, err := strconv.ParseInt(tsRaw, 10, 64); err == nil {
@@ -380,6 +387,12 @@ func (s *Server) handleFindMessageByDate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"message": nil})
 		return
 	}
+	if msg != nil && msg.IsRecalled {
+		settings, _ := s.store.GetSettings(r.Context())
+		if settings.AntiRecallPolicy != models.PolicyAllUsers && !models.IsAdminRole(claims.Role) {
+			msg.PayloadJSON = `{"type":1,"text":"[此消息已撤回]","redacted":true}`
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": msg})
 }
 
@@ -388,6 +401,9 @@ func (s *Server) handleGetMessageSeenBy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	msgID := chi.URLParam(r, "messageID")
+	if _, ok := s.requireMessageAccess(w, r, msgID); !ok {
+		return
+	}
 	seenBy, err := s.store.ListMessageSeenBy(r.Context(), msgID, 100)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -398,6 +414,9 @@ func (s *Server) handleGetMessageSeenBy(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleGetMessageReactions(w http.ResponseWriter, r *http.Request) {
 	msgID := chi.URLParam(r, "messageID")
+	if _, ok := s.requireMessageAccess(w, r, msgID); !ok {
+		return
+	}
 	rx, err := s.store.GetReactions(r.Context(), msgID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -439,11 +458,17 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClearAllChannelPins(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_pin_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	chID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
 	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
+	}
+	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+		return
 	}
 	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
 	if err := s.store.ClearAllChannelPins(r.Context(), key, uint8(chTypeInt)); err != nil {

@@ -121,6 +121,51 @@
   box-shadow: 0 0 0 3px rgba(51, 144, 236, 0.14);
 }
 
+.FdbAuth__smsRow {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+
+  .FdbAuth__input {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.FdbAuth__smsBtn {
+  flex-shrink: 0;
+  height: 3.15rem;
+  padding: 0 0.9rem;
+  border: 1.5px solid var(--color-primary, #3390ec);
+  border-radius: 0.75rem;
+  background: rgba(51, 144, 236, 0.08);
+  color: var(--color-primary, #3390ec);
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.FdbAuth__smsBtn:hover:not(:disabled) {
+  background: var(--color-primary, #3390ec);
+  color: #ffffff;
+}
+
+.FdbAuth__smsBtn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.FdbAuth__notice {
+  padding: 0.55rem 0.8rem;
+  border-radius: 0.6rem;
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
 .FdbAuth__error {
   padding: 0.65rem 0.85rem;
   border-radius: 0.65rem;

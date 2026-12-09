@@ -36,8 +36,14 @@ type memorySnapshot struct {
 	ForumTopics     map[string]*models.ForumTopic       `json:"forum_topics"`
 	MultiPins       map[string][]models.PinnedMessage   `json:"multi_pins"`
 	ChannelComments map[string][]models.ChannelComment  `json:"channel_comments"`
-	AuditLogs         []models.AdminAuditLog                       `json:"audit_logs"`
+	AuditLogs         []models.AdminAuditLog                        `json:"audit_logs"`
 	ChannelReadStates map[string]map[string]models.ChannelReadState `json:"channel_read_states,omitempty"`
+	MTProtoAuthKeys   map[int64]*models.MTProtoAuthKey              `json:"mtproto_auth_keys,omitempty"`
+	MTProtoMsgGoToTG  map[string]int                                `json:"mtproto_msg_go_to_tg,omitempty"`
+	MTProtoMsgTGToGo  map[int]string                                `json:"mtproto_msg_tg_to_go,omitempty"`
+	MTProtoNextMsgID  int                                           `json:"mtproto_next_msg_id,omitempty"`
+	MTProtoFileGoToTG map[string]int64                              `json:"mtproto_file_go_to_tg,omitempty"`
+	MTProtoFileTGToGo map[int64]string                              `json:"mtproto_file_tg_to_go,omitempty"`
 }
 
 // EnableSnapshot configures optional atomic JSON snapshot persistence so single-container
@@ -128,6 +134,24 @@ func (m *MemoryStore) EnableSnapshot(path string) error {
 	}
 	if snap.ChannelReadStates != nil {
 		m.channelReadStates = snap.ChannelReadStates
+	}
+	if snap.MTProtoAuthKeys != nil {
+		m.mtprotoAuthKeys = snap.MTProtoAuthKeys
+	}
+	if snap.MTProtoMsgGoToTG != nil {
+		m.mtprotoMsgGoToTG = snap.MTProtoMsgGoToTG
+	}
+	if snap.MTProtoMsgTGToGo != nil {
+		m.mtprotoMsgTGToGo = snap.MTProtoMsgTGToGo
+	}
+	if snap.MTProtoNextMsgID > 0 {
+		m.mtprotoNextMsgID = snap.MTProtoNextMsgID
+	}
+	if snap.MTProtoFileGoToTG != nil {
+		m.mtprotoFileGoToTG = snap.MTProtoFileGoToTG
+	}
+	if snap.MTProtoFileTGToGo != nil {
+		m.mtprotoFileTGToGo = snap.MTProtoFileTGToGo
 	}
 	// If snapshot predates v3.1 (all flags false), restore defaults
 	if snap.Settings.RegistrationMode != "" && !snap.Settings.Features.AllowSendImage && !snap.Settings.Features.AllowSendFile && !snap.Settings.Features.AllowUserRegister && !snap.Settings.AdminBypassFlags {
@@ -221,6 +245,12 @@ func (m *MemoryStore) saveSnapshot() {
 		ChannelComments:   m.channelComments,
 		AuditLogs:         m.auditLogs,
 		ChannelReadStates: m.channelReadStates,
+		MTProtoAuthKeys:   m.mtprotoAuthKeys,
+		MTProtoMsgGoToTG:  m.mtprotoMsgGoToTG,
+		MTProtoMsgTGToGo:  m.mtprotoMsgTGToGo,
+		MTProtoNextMsgID:  m.mtprotoNextMsgID,
+		MTProtoFileGoToTG: m.mtprotoFileGoToTG,
+		MTProtoFileTGToGo: m.mtprotoFileTGToGo,
 	}
 	raw, err := json.Marshal(snap)
 	m.mu.RUnlock()
@@ -622,6 +652,48 @@ func (m *MemoryStore) DeleteExpiredMessages(_ context.Context, now time.Time) ([
 	var expired []models.AuditMessage
 	for id, msg := range m.messages {
 		if msg.ExpiresAt != nil && !msg.ExpiresAt.After(now) {
+			expired = append(expired, *msg)
+			delete(m.messages, id)
+		}
+	}
+	if len(expired) > 0 {
+		newOrder := make([]string, 0, len(m.messageOrder))
+		for _, id := range m.messageOrder {
+			if _, ok := m.messages[id]; ok {
+				newOrder = append(newOrder, id)
+			}
+		}
+		m.messageOrder = newOrder
+	}
+	return expired, nil
+}
+
+func isSavedMessagesChannelID(channelID string) bool {
+	if !strings.HasPrefix(channelID, "p:") {
+		return false
+	}
+	parts := strings.Split(channelID, ":")
+	return len(parts) == 3 && parts[1] != "" && parts[1] == parts[2]
+}
+
+func (m *MemoryStore) DeleteMessagesByRetention(_ context.Context, now time.Time, groupDays, privateDays int) ([]models.AuditMessage, error) {
+	if groupDays <= 0 && privateDays <= 0 {
+		return nil, nil
+	}
+	groupCutoff := now.Add(-time.Duration(groupDays) * 24 * time.Hour)
+	privateCutoff := now.Add(-time.Duration(privateDays) * 24 * time.Hour)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var expired []models.AuditMessage
+	for id, msg := range m.messages {
+		shouldDelete := false
+		if groupDays > 0 && msg.ChannelType == models.ChannelTypeGroup && !msg.CreatedAt.After(groupCutoff) {
+			shouldDelete = true
+		} else if privateDays > 0 && msg.ChannelType == models.ChannelTypePerson && !isSavedMessagesChannelID(msg.ChannelID) && !msg.CreatedAt.After(privateCutoff) {
+			shouldDelete = true
+		}
+		if shouldDelete {
 			expired = append(expired, *msg)
 			delete(m.messages, id)
 		}

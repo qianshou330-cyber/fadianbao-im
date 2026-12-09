@@ -165,18 +165,57 @@ export function getBuildServerCandidates(): string[] {
   return list;
 }
 
+const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
+const STORAGE_SESSION_ID_KEY = 'fdb_session_id';
+
+function hasExistingAuthSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(
+      (localStorage.getItem(STORAGE_TOKEN_KEY) || '').trim()
+      || (localStorage.getItem(STORAGE_SESSION_ID_KEY) || '').trim(),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseSafeQueryServerUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (!parsed.hostname || parsed.username || parsed.password) return undefined;
+    if (parsed.search || parsed.hash) return undefined;
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return undefined;
+  }
+}
+
 export function bootstrapServerFromQuery(): string | undefined {
   if (typeof window === 'undefined') return undefined;
   try {
     const params = new URLSearchParams(window.location.search);
     const serverParam = params.get('server') || params.get('api');
-    if (serverParam) {
-      const normalized = normalizeBaseUrl(serverParam);
-      if (normalized) {
-        localStorage.setItem(STORAGE_SERVER_KEY, normalized);
-        return normalized;
+    if (!serverParam) return undefined;
+
+    const validated = parseSafeQueryServerUrl(serverParam);
+    if (!validated) return undefined;
+
+    // Security (B-P0-13): Never overwrite localStorage['fdb_server_url'] or redirect requests
+    // to a query-injected host while an auth token/session already exists, preventing JWT exfiltration.
+    if (hasExistingAuthSession()) {
+      const existingSaved = normalizeBaseUrl(localStorage.getItem(STORAGE_SERVER_KEY) || '');
+      if (existingSaved && existingSaved.toLowerCase() === validated.toLowerCase()) {
+        return existingSaved;
       }
+      return undefined;
     }
+
+    localStorage.setItem(STORAGE_SERVER_KEY, validated);
+    return validated;
   } catch {
     // ignore
   }

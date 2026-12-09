@@ -543,6 +543,16 @@ async fn native_install_exe_update(
   app: tauri::AppHandle,
   req: NativeInstallUpdateRequest,
 ) -> Result<String, String> {
+  // Security (B-P0-14): SHA-256 checksum is strictly mandatory before downloading or executing any installer.
+  let expected_sha256 = req
+    .sha256
+    .as_deref()
+    .map(|s| s.trim().to_lowercase())
+    .unwrap_or_default();
+  if expected_sha256.len() != 64 || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+    return Err("missing or invalid SHA-256 checksum; refusing to install unverified update".to_string());
+  }
+
   let safe_ver: String = req
     .version
     .chars()
@@ -591,12 +601,9 @@ async fn native_install_exe_update(
     "fdb-update-progress",
     json!({ "stage": "verifying", "percent": 100 }),
   );
-  if let Some(expected) = &req.sha256 {
-    let exp = expected.trim().to_lowercase();
-    if !exp.is_empty() && actual_hash.to_lowercase() != exp {
-      let _ = std::fs::remove_file(&dest);
-      return Err(format!("SHA-256 mismatch: expected {}, got {}", exp, actual_hash));
-    }
+  if actual_hash.to_lowercase() != expected_sha256 {
+    let _ = std::fs::remove_file(&dest);
+    return Err(format!("SHA-256 mismatch: expected {}, got {}", expected_sha256, actual_hash));
   }
 
   let _ = app.emit(
@@ -614,18 +621,11 @@ async fn native_install_exe_update(
       .parent()
       .map(|p| p.to_path_buf())
       .ok_or_else(|| "unable to resolve install directory".to_string())?;
-    let pid = std::process::id();
-    let bat_path = std::env::temp_dir().join(format!("fdb_self_update_{}.cmd", pid));
-    let script = format!(
-      "@echo off\r\nsetlocal\r\n:waitloop\r\ntasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >nul\r\n  goto waitloop\r\n)\r\n\"{installer}\" /S /D={install_dir}\r\nif exist \"{exe}\" start \"\" \"{exe}\"\r\ndel /f /q \"{installer}\" 2>nul\r\ndel /f /q \"%~f0\" 2>nul\r\n",
-      pid = pid,
-      installer = dest.display(),
-      install_dir = install_dir.display(),
-      exe = exe_path.display(),
-    );
-    std::fs::write(&bat_path, script).map_err(|e| format!("write update script failed: {}", e))?;
-    std::process::Command::new("cmd.exe")
-      .args(["/C", &bat_path.to_string_lossy()])
+
+    // Launch the verified installer directly without cmd.exe or batch file interpolation.
+    let dir_arg = format!("/D={}", install_dir.to_string_lossy());
+    std::process::Command::new(&dest)
+      .args(["/S", dir_arg.as_str()])
       .creation_flags(CREATE_NO_WINDOW)
       .spawn()
       .map_err(|e| format!("launch silent updater failed: {}", e))?;

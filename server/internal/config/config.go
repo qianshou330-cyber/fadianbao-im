@@ -31,10 +31,20 @@ type Config struct {
 	DefaultRegMode      string
 	MediaCDNBaseURL         string
 	XAccelMediaPrefix       string
-	MTProtoListenAddr       string
+	MTProtoListenAddr        string
 	MTProtoRSAPrivateKeyFile string
-	MTProtoPublicHost       string
-	MTProtoPublicPort       int
+	MTProtoPublicHost        string
+	MTProtoPublicPort        int
+	CORSAllowedOrigins       string
+	SMSEnabled               bool
+	SMSGatewayURL            string
+	SMSStatusURL             string
+	SMSCallURL               string
+	SMSUserID                string
+	SMSAccount               string
+	SMSPassword              string
+	SMSTemplate              string
+	SMSExtNo                 string
 }
 
 func Load() Config {
@@ -45,8 +55,9 @@ func Load() Config {
 	rlRaw := getEnv("RATE_LIMIT_ENABLED", "true")
 	rlEnabled := rlRaw != "false" && rlRaw != "0"
 
-	seedRaw := strings.ToLower(getEnv("SEED_TEST_ACCOUNTS", "true"))
-	seedTests := seedRaw != "false" && seedRaw != "0"
+	// Production-safe default: do NOT seed default test accounts unless explicitly opted in.
+	seedRaw := strings.ToLower(getEnv("SEED_TEST_ACCOUNTS", "false"))
+	seedTests := seedRaw == "true" || seedRaw == "1"
 
 	// When WUKONG_API_URL is unset or set to "builtin", run purely on the built-in Go WebSocket Hub.
 	wkURL := strings.TrimSpace(os.Getenv("WUKONG_API_URL"))
@@ -70,6 +81,9 @@ func Load() Config {
 	if pubAPI == "" {
 		pubAPI = strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
 	}
+
+	smsEnabledRaw := strings.ToLower(strings.TrimSpace(os.Getenv("SMS_ENABLED")))
+	smsEnabled := smsEnabledRaw == "true" || smsEnabledRaw == "1"
 
 	return Config{
 		Port:                     getEnv("PORT", "8080"),
@@ -100,6 +114,16 @@ func Load() Config {
 		MTProtoRSAPrivateKeyFile: getEnv("MTPROTO_RSA_PRIVATE_KEY_FILE", "/app/keys/mtproto_rsa_private.pem"),
 		MTProtoPublicHost:        strings.TrimSpace(os.Getenv("MTPROTO_PUBLIC_HOST")),
 		MTProtoPublicPort:        mtPort,
+		CORSAllowedOrigins:       strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")),
+		SMSEnabled:               smsEnabled,
+		SMSGatewayURL:            strings.TrimSpace(os.Getenv("SMS_GATEWAY_URL")),
+		SMSStatusURL:             strings.TrimSpace(os.Getenv("SMS_STATUS_URL")),
+		SMSCallURL:               strings.TrimSpace(os.Getenv("SMS_CALL_URL")),
+		SMSUserID:                strings.TrimSpace(os.Getenv("SMS_USERID")),
+		SMSAccount:               strings.TrimSpace(os.Getenv("SMS_ACCOUNT")),
+		SMSPassword:              strings.TrimSpace(os.Getenv("SMS_PASSWORD")),
+		SMSTemplate:              strings.TrimSpace(os.Getenv("SMS_TEMPLATE")),
+		SMSExtNo:                 strings.TrimSpace(os.Getenv("SMS_EXTNO")),
 	}
 }
 

@@ -144,7 +144,7 @@ func (m *IDMapper) ResolveUserUID(ctx context.Context, st store.Store, tgID int6
 	}
 	// Refresh from store if cache missed (e.g., user created via REST after startup)
 	if st != nil {
-		if users, err := st.ListUsers(ctx, "", 5000); err == nil {
+		if users, err := st.ListAllUsersForSync(ctx, 20000); err == nil {
 			for i := range users {
 				id := m.RegisterUser(&users[i])
 				if id == tgID {
@@ -398,7 +398,7 @@ func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
 	m.st = st
 	m.mu.Unlock()
 
-	if users, err := st.ListUsers(ctx, "", 5000); err == nil {
+	if users, err := st.ListAllUsersForSync(ctx, 20000); err == nil {
 		for i := range users {
 			m.RegisterUser(&users[i])
 		}

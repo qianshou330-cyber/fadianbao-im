@@ -255,6 +255,9 @@ func (s *Server) handleStartGroupCall(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetGroupActiveCall(w http.ResponseWriter, r *http.Request) {
 	gid := chi.URLParam(r, "groupID")
+	if !s.requireGroupMember(w, r, gid) {
+		return
+	}
 	gc, err := s.store.GetActiveGroupCallByGroup(r.Context(), gid)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"call": nil})
@@ -268,6 +271,9 @@ func (s *Server) handleGetGroupCallByID(w http.ResponseWriter, r *http.Request) 
 	gc, err := s.store.GetGroupCall(r.Context(), callID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "群通话房间不存在")
+		return
+	}
+	if !s.requireGroupMember(w, r, gc.GroupID) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"call": gc})
@@ -293,6 +299,9 @@ func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
 		IsVideoOn bool `json:"is_video_on"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.IsVideoOn && !s.requireFeature(w, r, "allow_video_call") {
+		return
+	}
 	updated, err := s.store.JoinGroupCall(r.Context(), callID, claims.UID, req.IsMuted, req.IsVideoOn)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -319,12 +328,18 @@ func (s *Server) handleLeaveGroupCall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateGroupCallParticipant(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_group_call") {
+		return
+	}
 	claims := getClaims(r.Context())
 	callID := chi.URLParam(r, "callID")
 	targetUID := chi.URLParam(r, "uid")
 	gc, err := s.store.GetGroupCall(r.Context(), callID)
 	if err != nil || !gc.IsActive {
 		writeErr(w, http.StatusNotFound, "群通话不存在")
+		return
+	}
+	if !s.requireGroupMember(w, r, gc.GroupID) {
 		return
 	}
 	if targetUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), gc.GroupID, claims.UID) && !models.IsAdminRole(claims.Role) {
@@ -339,6 +354,12 @@ func (s *Server) handleUpdateGroupCallParticipant(w http.ResponseWriter, r *http
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.IsPresenting != nil && *req.IsPresenting && !s.requireFeature(w, r, "allow_screen_share") {
+		return
+	}
+	if req.IsVideoOn != nil && *req.IsVideoOn && !s.requireFeature(w, r, "allow_video_call") {
 		return
 	}
 	updated, err := s.store.UpdateGroupCallParticipant(r.Context(), callID, targetUID, req.IsMuted, req.IsHandRaised, req.IsPresenting, req.IsVideoOn)
@@ -356,6 +377,14 @@ func (s *Server) handleGroupCallSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	callID := chi.URLParam(r, "callID")
+	gc, err := s.store.GetGroupCall(r.Context(), callID)
+	if err != nil || !gc.IsActive {
+		writeErr(w, http.StatusNotFound, "群通话不存在")
+		return
+	}
+	if !s.requireGroupMember(w, r, gc.GroupID) {
+		return
+	}
 	var req struct {
 		ToUID      string          `json:"to_uid"`
 		SignalType string          `json:"signal_type"` // offer | answer | ice | speaking

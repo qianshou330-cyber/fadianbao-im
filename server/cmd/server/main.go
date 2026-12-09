@@ -66,6 +66,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("init MTProto 2.0 gateway failed: %v", err)
 		}
+		srv.SetMTProtoOnlineCounter(gw.OnlineUserCount)
 		go func() {
 			if err := gw.ListenAndServe(ctx, cfg.MTProtoListenAddr); err != nil {
 				log.Fatalf("MTProto 2.0 gateway error: %v", err)

@@ -372,6 +372,21 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	m.settings.TranslateAPIURL = s.TranslateAPIURL
 	m.settings.TranslateAPIKey = s.TranslateAPIKey
 	m.settings.TranslateModel = s.TranslateModel
+	if s.GroupMessageRetentionDays >= 0 {
+		m.settings.GroupMessageRetentionDays = s.GroupMessageRetentionDays
+	}
+	if s.PrivateMessageRetentionDays >= 0 {
+		m.settings.PrivateMessageRetentionDays = s.PrivateMessageRetentionDays
+	}
+	m.settings.SMSEnabled = s.SMSEnabled
+	m.settings.SMSGatewayURL = s.SMSGatewayURL
+	m.settings.SMSStatusURL = s.SMSStatusURL
+	m.settings.SMSCallURL = s.SMSCallURL
+	m.settings.SMSUserID = s.SMSUserID
+	m.settings.SMSAccount = s.SMSAccount
+	m.settings.SMSPassword = s.SMSPassword
+	m.settings.SMSTemplate = s.SMSTemplate
+	m.settings.SMSExtNo = s.SMSExtNo
 	return nil
 }
 
@@ -1168,3 +1183,63 @@ func (m *MemoryStore) ListChannelMessagesAfterTGID(_ context.Context, channelID 
 	}
 	return out, nil
 }
+
+func (m *MemoryStore) IsGroupMember(_ context.Context, groupID, uid string) bool {
+	if groupID == "" || uid == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if set := m.groupMemberSet[groupID]; set != nil {
+		_, ok := set[uid]
+		return ok
+	}
+	if g, ok := m.groups[groupID]; ok && g != nil {
+		if g.OwnerUID == uid {
+			return true
+		}
+		for _, member := range g.MemberUIDs {
+			if member == uid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *MemoryStore) ListGroupMemberUIDs(_ context.Context, groupID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if set := m.groupMemberSet[groupID]; len(set) > 0 {
+		out := make([]string, 0, len(set))
+		for uid := range set {
+			out = append(out, uid)
+		}
+		sort.Strings(out)
+		return out, nil
+	}
+	g, ok := m.groups[groupID]
+	if !ok || g == nil {
+		return nil, ErrNotFound
+	}
+	out := make([]string, len(g.MemberUIDs))
+	copy(out, g.MemberUIDs)
+	return out, nil
+}
+
+func (m *MemoryStore) ListAllUsersForSync(_ context.Context, limit int) ([]models.User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.User, 0, len(m.users))
+	for _, u := range m.users {
+		if u != nil {
+			out = append(out, *u)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+

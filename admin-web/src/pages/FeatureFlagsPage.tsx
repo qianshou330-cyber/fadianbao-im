@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ToggleRight,
   Search,
@@ -33,6 +33,7 @@ interface FlagMeta {
   desc: string;
   category: CategoryId;
   dangerWhenOn?: boolean;
+  defaultBadge?: string;
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
@@ -60,7 +61,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
   // 3. Social, Groups & Anti-Poaching (13)
-  { key: 'allow_add_contact', label: '主动搜索与添加好友', desc: '默认关闭：关闭后普通成员无法搜索陌生人或添加好友（支持通过此开关一键放行普通号互加好友）', category: 'social' },
+  { key: 'allow_add_contact', label: '主动搜索与添加好友', desc: '默认开启：普通成员默认可互加好友，管理后台可一键关闭（关闭后仅管理员可添加成员或由邀请码自动加好友）', category: 'social', defaultBadge: '默认开启' },
   { key: 'allow_stranger_dm', label: '非好友 / 群内陌生人私聊', desc: '默认关闭（防挖人核心）：普通成员禁止私聊非好友，仍可与已有好友及系统管理员客服正常私聊', category: 'social' },
   { key: 'allow_view_group_members', label: '普通成员查看群成员列表', desc: '关闭后普通成员无法在群资料页查看群友名单，从根源阻断群内私加挖人', category: 'social' },
   { key: 'allow_group_invite_link', label: '普通成员查看/分享群邀请链接', desc: '关闭后普通成员无法导出或转发群组邀请链接，防私下拉人进群', category: 'social' },
@@ -117,7 +118,11 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
   const [translateModel, setTranslateModel] = useState('');
   const [query, setQuery] = useState('');
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const savingRef = useRef(false);
   const [toast, setToast] = useState('');
+
+  const isBusy = loading || savingKey !== null;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -125,13 +130,18 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
   };
 
   const load = async () => {
-    const res = await client.getSettings();
-    setSettings(res.settings);
-    setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
-    setAdminBypass(res.settings.admin_bypass_flags !== false);
-    setTranslateUrl(res.settings.translate_api_url || '');
-    setTranslateKey(res.settings.translate_api_key || '');
-    setTranslateModel(res.settings.translate_model || '');
+    setLoading(true);
+    try {
+      const res = await client.getSettings();
+      setSettings(res.settings);
+      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
+      setAdminBypass(res.settings.admin_bypass_flags !== false);
+      setTranslateUrl(res.settings.translate_api_url || '');
+      setTranslateKey(res.settings.translate_api_key || '');
+      setTranslateModel(res.settings.translate_model || '');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -145,16 +155,23 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     label: string,
     translateOverride?: { translate_api_url: string; translate_api_key: string; translate_model: string },
   ) => {
+    if (savingRef.current || loading) return;
+    savingRef.current = true;
     setSavingKey(keyTag);
     setFlags(nextFlags);
     setAdminBypass(nextBypass);
     try {
+      const {
+        sms_password: _ignoreSmsPassword,
+        sms_password_configured: _ignoreSmsConfigured,
+        ...baseSettings
+      } = settings || {
+        registration_mode: 'open',
+        anti_recall_policy: 'all_users',
+        broadcast_policy: 'all_users',
+      };
       const res = await client.updateSettings({
-        ...(settings || {
-          registration_mode: 'open',
-          anti_recall_policy: 'all_users',
-          broadcast_policy: 'all_users',
-        }),
+        ...baseSettings,
         admin_bypass_flags: nextBypass,
         features: nextFlags,
         translate_api_url: translateOverride ? translateOverride.translate_api_url : translateUrl,
@@ -172,11 +189,13 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`);
       await load();
     } finally {
+      savingRef.current = false;
       setSavingKey(null);
     }
   };
 
   const toggleFlag = (item: FlagMeta) => {
+    if (isBusy) return;
     const nextVal = !flags[item.key];
     const next = { ...flags, [item.key]: nextVal };
     void persist(next, adminBypass, item.key, `${item.label}已${nextVal ? '开启' : '关闭'}`);
@@ -300,24 +319,24 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={applyPresetAllOn}
-            disabled={savingKey !== null}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            disabled={isBusy}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             恢复标准全开
           </button>
           <button
             onClick={applyPresetAntiPoach}
-            disabled={savingKey !== null}
-            className="px-3.5 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            disabled={isBusy}
+            className="px-3.5 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <ShieldBan className="w-3.5 h-3.5" />
             商业防挖人运营模式
           </button>
           <button
             onClick={applyPresetStrict}
-            disabled={savingKey !== null}
-            className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            disabled={isBusy}
+            className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <ShieldAlert className="w-3.5 h-3.5" />
             一键高安全防泄密模式
@@ -355,11 +374,11 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
             type="button"
             role="switch"
             aria-checked={adminBypass}
-            disabled={savingKey === 'admin_bypass'}
+            disabled={isBusy}
             onClick={() => void persist(flags, !adminBypass, 'admin_bypass', `管理员豁免限制已${!adminBypass ? '开启' : '关闭'}`)}
-            className={`relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
+            className={`relative inline-flex h-7 w-12 shrink-0 rounded-full transition-colors ${
               adminBypass ? 'bg-sky-500' : 'bg-slate-700'
-            }`}
+            } ${isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
           >
             <span
               className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-1 ${
@@ -407,17 +426,17 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={savingKey !== null}
+                  disabled={isBusy}
                   onClick={() => toggleCategory(group.id, true)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-600/30 hover:text-sky-200 text-slate-300 text-[11px] font-medium cursor-pointer"
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-600/30 hover:text-sky-200 text-slate-300 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   本组全开
                 </button>
                 <button
                   type="button"
-                  disabled={savingKey !== null}
+                  disabled={isBusy}
                   onClick={() => toggleCategory(group.id, false)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-600/25 hover:text-rose-200 text-slate-300 text-[11px] font-medium cursor-pointer"
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-600/25 hover:text-rose-200 text-slate-300 text-[11px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   本组全关
                 </button>
@@ -428,7 +447,6 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
               {group.items.map((item) => {
                 const checked = Boolean(flags[item.key]);
-                const busy = savingKey === item.key;
                 const activeColor = item.dangerWhenOn ? 'bg-amber-500' : 'bg-sky-500';
                 return (
                   <div
@@ -444,8 +462,13 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <div className="text-sm font-semibold text-white flex items-center gap-1.5">
+                        <div className="text-sm font-semibold text-white flex items-center gap-1.5 flex-wrap">
                           <span className="truncate">{item.label}</span>
+                          {item.defaultBadge && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                              {item.defaultBadge}
+                            </span>
+                          )}
                         </div>
                         <code className="text-[11px] text-slate-500 block mt-0.5">{item.key}</code>
                       </div>
@@ -454,11 +477,11 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
                         role="switch"
                         aria-label={item.label}
                         aria-checked={checked}
-                        disabled={busy}
+                        disabled={isBusy}
                         onClick={() => toggleFlag(item)}
-                        className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                        className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors ${
                           checked ? activeColor : 'bg-slate-700'
-                        } ${busy ? 'opacity-50' : ''}`}
+                        } ${isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
                       >
                         <span
                           className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-1 ${
@@ -545,8 +568,8 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={savingKey === 'translate_engine'}
-            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            disabled={isBusy}
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Save className="w-3.5 h-3.5" />
             保存翻译引擎配置

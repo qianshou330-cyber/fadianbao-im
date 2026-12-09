@@ -11,6 +11,12 @@ import {
   Save,
   Copy,
   Check,
+  Clock,
+  Smartphone,
+  Wallet,
+  Send,
+  RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -18,38 +24,135 @@ import {
   AdminUser,
   AppRelease,
   InviteCode,
+  SmsLogItem,
+  SmsOverageResponse,
+  SmsTestResponse,
   StickerPack,
   SystemSettings,
 } from '../api';
+
+const GROUP_RETENTION_PRESETS = [
+  { label: '1天', days: 1 },
+  { label: '3天（默认）', days: 3 },
+  { label: '7天', days: 7 },
+  { label: '30天', days: 30 },
+  { label: '永久(0)', days: 0 },
+];
+
+const PRIVATE_RETENTION_PRESETS = [
+  { label: '7天', days: 7 },
+  { label: '15天', days: 15 },
+  { label: '30天（默认）', days: 30 },
+  { label: '90天', days: 90 },
+  { label: '永久(0)', days: 0 },
+];
+
+const DEFAULT_INVITE_GREETING = '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了';
+const DEFAULT_SMS_TEMPLATE_EXAMPLE = '【发电报】您的验证码是%，5分钟内有效。请勿泄露给他人。';
+
+function normalizeRetentionDays(val: unknown, fallback: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.floor(num);
+}
+
+function normalizeSettings(raw: SystemSettings): SystemSettings {
+  return {
+    ...raw,
+    group_message_retention_days:
+      typeof raw.group_message_retention_days === 'number'
+        ? normalizeRetentionDays(raw.group_message_retention_days, 3)
+        : 3,
+    private_message_retention_days:
+      typeof raw.private_message_retention_days === 'number'
+        ? normalizeRetentionDays(raw.private_message_retention_days, 30)
+        : 30,
+    sms_enabled: Boolean(raw.sms_enabled),
+    sms_gateway_url: raw.sms_gateway_url || '',
+    sms_status_url: raw.sms_status_url || '',
+    sms_call_url: raw.sms_call_url || '',
+    sms_userid: raw.sms_userid || '',
+    sms_account: raw.sms_account || '',
+    sms_password: '',
+    sms_password_configured: Boolean(raw.sms_password_configured),
+    sms_template: raw.sms_template || '',
+    sms_extno: raw.sms_extno || '',
+    invite_greeting_template: raw.invite_greeting_template || DEFAULT_INVITE_GREETING,
+  };
+}
+
+function formatSmsScene(scene: string): string {
+  if (scene === 'register') return '用户注册';
+  if (scene === 'admin_test' || scene === 'test') return '后台测试';
+  return scene || '-';
+}
 
 export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [settings, setSettings] = useState<SystemSettings>({
     registration_mode: 'invite_only',
     anti_recall_policy: 'all_users',
     broadcast_policy: 'all_users',
-    invite_greeting_template: '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了',
+    invite_greeting_template: DEFAULT_INVITE_GREETING,
+    group_message_retention_days: 3,
+    private_message_retention_days: 30,
+    sms_enabled: false,
+    sms_gateway_url: '',
+    sms_status_url: '',
+    sms_call_url: '',
+    sms_userid: '',
+    sms_account: '',
+    sms_password: '',
+    sms_password_configured: false,
+    sms_template: '',
+    sms_extno: '',
   });
+  const [smsPasswordInput, setSmsPasswordInput] = useState('');
   const [invites, setInvites] = useState<InviteCode[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [ownerUid, setOwnerUid] = useState('');
   const [customCode, setCustomCode] = useState('');
   const [maxUses, setMaxUses] = useState(999999);
+  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
+  const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
+  const [smsSavedMsg, setSmsSavedMsg] = useState('');
+  const [saveErr, setSaveErr] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
 
+  // SMS live balance, test send, and recent logs state
+  const [overageLoading, setOverageLoading] = useState(false);
+  const [overageResult, setOverageResult] = useState<SmsOverageResponse | null>(null);
+  const [overageError, setOverageError] = useState('');
+  const [testPhone, setTestPhone] = useState('');
+  const [testSending, setTestSending] = useState(false);
+  const [testResult, setTestResult] = useState<SmsTestResponse | null>(null);
+  const [testError, setTestError] = useState('');
+  const [smsLogs, setSmsLogs] = useState<SmsLogItem[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
+
+  const loadSmsLogs = async () => {
+    setLogsLoading(true);
+    try {
+      const res = await client.listSmsLogs();
+      setSmsLogs(res.logs || []);
+    } catch {
+      // Keep current logs silently if endpoint is not yet reachable
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
   const load = async () => {
-    const [s, inv, uRes] = await Promise.all([
+    const [s, inv, uRes, logsRes] = await Promise.all([
       client.getSettings(),
       client.listInvites(),
       client.listUsers('', 200),
+      client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
     ]);
-    setSettings({
-      ...s.settings,
-      invite_greeting_template:
-        s.settings.invite_greeting_template ||
-        '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了',
-    });
+    setSettings(normalizeSettings(s.settings));
+    setSmsPasswordInput('');
     setInvites(inv.invites || []);
+    setSmsLogs(logsRes.logs || []);
     const adminList = (uRes.users || []).filter(
       (u) => (u.role === 'admin' || u.role === 'super_admin') && u.status === 'active',
     );
@@ -63,10 +166,89 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     void load();
   }, [client]);
 
-  const saveSettings = async () => {
-    await client.updateSettings(settings);
-    setSavedMsg('全局安全策略与自动打招呼文案已保存并实时生效！');
-    setTimeout(() => setSavedMsg(''), 2500);
+  const persistSettings = async (section: 'policy' | 'retention' | 'sms', successText: string) => {
+    setSavingSection(section);
+    setSaveErr('');
+    try {
+      const payload: SystemSettings = {
+        ...settings,
+        group_message_retention_days: normalizeRetentionDays(settings.group_message_retention_days, 3),
+        private_message_retention_days: normalizeRetentionDays(settings.private_message_retention_days, 30),
+        sms_gateway_url: (settings.sms_gateway_url || '').trim(),
+        sms_status_url: (settings.sms_status_url || '').trim(),
+        sms_call_url: (settings.sms_call_url || '').trim(),
+        sms_userid: (settings.sms_userid || '').trim(),
+        sms_account: (settings.sms_account || '').trim(),
+        sms_template: (settings.sms_template || '').trim(),
+        sms_extno: (settings.sms_extno || '').trim(),
+      };
+      delete payload.sms_password_configured;
+      const trimmedPassword = smsPasswordInput.trim();
+      if (trimmedPassword) {
+        payload.sms_password = trimmedPassword;
+      } else {
+        delete payload.sms_password;
+      }
+
+      const res = await client.updateSettings(payload);
+      setSettings(normalizeSettings(res.settings));
+      setSmsPasswordInput('');
+
+      if (section === 'policy') {
+        setSavedMsg(successText);
+        setTimeout(() => setSavedMsg(''), 3000);
+      } else if (section === 'retention') {
+        setRetentionSavedMsg(successText);
+        setTimeout(() => setRetentionSavedMsg(''), 3000);
+      } else {
+        setSmsSavedMsg(successText);
+        setTimeout(() => setSmsSavedMsg(''), 3000);
+      }
+    } catch (err) {
+      setSaveErr(err instanceof Error ? err.message : '保存失败，请重试');
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  const handleQueryOverage = async () => {
+    setOverageLoading(true);
+    setOverageError('');
+    try {
+      const res = await client.getSmsOverage();
+      setOverageResult(res);
+      if (!res.ok) {
+        setOverageError(res.message || '余额查询返回失败状态');
+      }
+    } catch (err) {
+      setOverageResult(null);
+      setOverageError(err instanceof Error ? err.message : '查询短信余额失败');
+    } finally {
+      setOverageLoading(false);
+    }
+  };
+
+  const handleSendTestSms = async () => {
+    const phone = testPhone.trim();
+    if (!phone) {
+      setTestError('请先输入测试接收手机号');
+      return;
+    }
+    setTestSending(true);
+    setTestError('');
+    setTestResult(null);
+    try {
+      const res = await client.sendTestSms(phone);
+      setTestResult(res);
+      if (!res.ok) {
+        setTestError(res.message || '测试短信发送失败');
+      }
+      await loadSmsLogs();
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : '发送测试验证码失败');
+    } finally {
+      setTestSending(false);
+    }
   };
 
   const genInvite = async () => {
@@ -85,17 +267,33 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     }
   };
 
-  const greetingPreview = (
-    settings.invite_greeting_template ||
-    '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了'
-  )
+  const greetingPreview = (settings.invite_greeting_template || DEFAULT_INVITE_GREETING)
     .replaceAll('{nickname}', '华姐')
     .replaceAll('{username}', 'huajie')
     .replaceAll('{code}', invites[0]?.code || '457219');
 
+  const rawSmsTemplate = (settings.sms_template || '').trim() || DEFAULT_SMS_TEMPLATE_EXAMPLE;
+  const smsTemplatePreview = rawSmsTemplate.includes('{code}')
+    ? rawSmsTemplate.replaceAll('{code}', '482915')
+    : rawSmsTemplate.includes('%')
+      ? rawSmsTemplate.replace('%', '482915')
+      : `${rawSmsTemplate} 482915`;
+
+  const groupDays = settings.group_message_retention_days ?? 3;
+  const privateDays = settings.private_message_retention_days ?? 30;
+
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold text-white">全局安全策略与管理员专属邀请码中心</h2>
+      <h2 className="text-xl font-bold text-white">全局安全策略、消息留存与短信注册中心</h2>
+
+      {saveErr && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>保存失败：{saveErr}</span>
+        </div>
+      )}
+
+      {/* General Security & Registration Policy */}
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
           <Shield className="w-4 h-4 text-emerald-400" />
@@ -109,7 +307,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               onChange={(e) => setSettings({ ...settings, registration_mode: e.target.value })}
               className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
             >
-              <option value="invite_only">仅管理员邀请码注册（推荐）</option>
+              <option value="sms_open">短信验证码注册（邀请码选填，推荐）</option>
+              <option value="sms_and_invite">短信验证码 + 管理员邀请码双重注册</option>
+              <option value="invite_only">仅管理员邀请码注册</option>
               <option value="open">开放注册（填邀请码仍自动加管理员）</option>
               <option value="admin_only">关闭自助注册（仅管理员开号）</option>
             </select>
@@ -147,7 +347,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             onChange={(e) =>
               setSettings({ ...settings, invite_greeting_template: e.target.value })
             }
-            placeholder="用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了"
+            placeholder={DEFAULT_INVITE_GREETING}
             className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
           />
           <div className="mt-1.5 text-xs text-slate-400">
@@ -156,13 +356,488 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         </div>
         <div className="flex items-center gap-3">
           <button
-            onClick={() => void saveSettings()}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            disabled={savingSection !== null}
+            onClick={() =>
+              void persistSettings('policy', '全局安全策略与自动打招呼文案已保存并实时生效！')
+            }
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
-            保存策略
+            {savingSection === 'policy' ? '保存中…' : '保存策略'}
           </button>
           {savedMsg && <span className="text-xs text-emerald-400">{savedMsg}</span>}
+        </div>
+      </div>
+
+      {/* Message Auto-Retention & Scheduled Deletion Policy Card */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Clock className="w-4 h-4 text-amber-400" />
+            消息自动留存与定时删除策略
+          </div>
+          <span className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1 rounded-full">
+            当前生效：群聊 {groupDays === 0 ? '永久保存' : `${groupDays} 天`} · 私聊{' '}
+            {privateDays === 0 ? '永久保存' : `${privateDays} 天`}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {/* Group retention */}
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="group-retention-days"
+                className="text-xs font-semibold text-slate-200"
+              >
+                群聊消息默认自动保存天数
+              </label>
+              <span className="text-[11px] text-slate-500">默认 3 天 · 0 = 永久保存</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="group-retention-days"
+                type="number"
+                min={0}
+                max={3650}
+                value={groupDays}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    group_message_retention_days: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                  })
+                }
+                className="w-28 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">
+                {groupDays === 0 ? '天（永久保存，不自动删除）' : '天后自动清理过期群聊消息'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {GROUP_RETENTION_PRESETS.map((preset) => {
+                const active = groupDays === preset.days;
+                return (
+                  <button
+                    key={preset.days}
+                    type="button"
+                    onClick={() =>
+                      setSettings({ ...settings, group_message_retention_days: preset.days })
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-xs border transition cursor-pointer ${
+                      active
+                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-300 font-semibold'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Private chat retention */}
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="private-retention-days"
+                className="text-xs font-semibold text-slate-200"
+              >
+                私聊消息默认自动保存天数
+              </label>
+              <span className="text-[11px] text-slate-500">默认 30 天 · 0 = 永久保存</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="private-retention-days"
+                type="number"
+                min={0}
+                max={3650}
+                value={privateDays}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    private_message_retention_days: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                  })
+                }
+                className="w-28 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">
+                {privateDays === 0 ? '天（永久保存，不自动删除）' : '天后自动清理过期私聊消息'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {PRIVATE_RETENTION_PRESETS.map((preset) => {
+                const active = privateDays === preset.days;
+                return (
+                  <button
+                    key={preset.days}
+                    type="button"
+                    onClick={() =>
+                      setSettings({ ...settings, private_message_retention_days: preset.days })
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-xs border transition cursor-pointer ${
+                      active
+                        ? 'bg-sky-500/20 border-sky-500/40 text-sky-300 font-semibold'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 text-xs text-slate-400 leading-relaxed">
+          说明：个人「收藏夹 (Saved Messages)」自聊消息自动豁免，永久保留不参与自动删除；修改保存天数并保存后，服务端后台清理器将在{' '}
+          <span className="text-amber-300 font-medium">60 秒内</span> 自动按新策略执行并向在线客户端同步删除事件。
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            disabled={savingSection !== null}
+            onClick={() =>
+              void persistSettings(
+                'retention',
+                '消息自动留存策略已保存，服务端将在 60 秒内自动生效！',
+              )
+            }
+            className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {savingSection === 'retention' ? '保存中…' : '保存留存策略'}
+          </button>
+          {retentionSavedMsg && (
+            <span className="text-xs text-emerald-400">{retentionSavedMsg}</span>
+          )}
+        </div>
+      </div>
+
+      {/* SMS Verification Gateway Configuration & Live Balance Monitor Card */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Smartphone className="w-4 h-4 text-sky-400" />
+              短信验证码网关配置与实时余额监控
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                  settings.sms_enabled
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {settings.sms_enabled ? '短信服务已启用' : '短信服务未启用'}
+              </span>
+            </div>
+            <div className="text-xs text-slate-400 mt-1">
+              网关账号与密码仅保存在服务端数据库/环境变量，绝不下发至公开接口或客户端。
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-200 cursor-pointer select-none">
+            <span>启用短信验证码</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.sms_enabled)}
+              onClick={() =>
+                setSettings({ ...settings, sms_enabled: !settings.sms_enabled })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                settings.sms_enabled ? 'bg-emerald-500' : 'bg-slate-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-1 ${
+                  settings.sms_enabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="md:col-span-3 lg:col-span-1">
+            <label className="block text-xs text-slate-400 mb-1.5">短信发送/余额网关 URL</label>
+            <input
+              type="text"
+              value={settings.sms_gateway_url || ''}
+              onChange={(e) => setSettings({ ...settings, sms_gateway_url: e.target.value })}
+              placeholder="http://sms.example.com:8088/v2sms.aspx"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">状态报告查询 URL（可选）</label>
+            <input
+              type="text"
+              value={settings.sms_status_url || ''}
+              onChange={(e) => setSettings({ ...settings, sms_status_url: e.target.value })}
+              placeholder="http://sms.example.com:8088/v2statusApi.aspx"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">上行回执查询 URL（可选）</label>
+            <input
+              type="text"
+              value={settings.sms_call_url || ''}
+              onChange={(e) => setSettings({ ...settings, sms_call_url: e.target.value })}
+              placeholder="http://sms.example.com:8088/v2callApi.aspx"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">企业 ID (userid)</label>
+            <input
+              type="text"
+              value={settings.sms_userid || ''}
+              onChange={(e) => setSettings({ ...settings, sms_userid: e.target.value })}
+              placeholder="请输入企业 ID"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">网关账号 (account)</label>
+            <input
+              type="text"
+              value={settings.sms_account || ''}
+              onChange={(e) => setSettings({ ...settings, sms_account: e.target.value })}
+              placeholder="请输入短信网关账号"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
+              <span>网关密码 (password)</span>
+              {settings.sms_password_configured && (
+                <span className="text-[11px] text-emerald-400">已安全配置</span>
+              )}
+            </label>
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={smsPasswordInput}
+              onChange={(e) => setSmsPasswordInput(e.target.value)}
+              placeholder={
+                settings.sms_password_configured ? '已配置（留空不修改）' : '请输入短信网关密码'
+              }
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block text-xs text-slate-400 mb-1.5">
+              短信验证码内容模板（支持 <code>%</code> 或 <code>{'{code}'}</code> 占位符）
+            </label>
+            <input
+              type="text"
+              value={settings.sms_template || ''}
+              onChange={(e) => setSettings({ ...settings, sms_template: e.target.value })}
+              placeholder={DEFAULT_SMS_TEMPLATE_EXAMPLE}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
+            />
+            <div className="mt-1.5 text-xs text-slate-400">
+              6 位验证码实时渲染预览：
+              <span className="text-sky-300 font-medium">{smsTemplatePreview}</span>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">扩展子号 ExtNo（可选）</label>
+            <input
+              type="text"
+              value={settings.sms_extno || ''}
+              onChange={(e) => setSettings({ ...settings, sms_extno: e.target.value })}
+              placeholder="留空默认不附加扩展号"
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white font-mono"
+            />
+          </div>
+        </div>
+
+        {/* Save SMS Config & Live Overage Query */}
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={savingSection !== null}
+            onClick={() =>
+              void persistSettings('sms', '短信网关配置已保存（密码留空保持原值）并实时生效！')
+            }
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {savingSection === 'sms' ? '保存中…' : '保存短信配置'}
+          </button>
+
+          <button
+            type="button"
+            disabled={overageLoading}
+            onClick={() => void handleQueryOverage()}
+            className="px-4 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/35 text-emerald-300 text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Wallet className={`w-4 h-4 ${overageLoading ? 'animate-pulse' : ''}`} />
+            {overageLoading ? '查询中…' : '查询短信余额'}
+          </button>
+
+          {smsSavedMsg && <span className="text-xs text-emerald-400">{smsSavedMsg}</span>}
+        </div>
+
+        {/* Live Overage Display */}
+        {(overageResult || overageError) && (
+          <div
+            className={`p-3.5 rounded-xl border text-xs ${
+              overageResult?.ok
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+            }`}
+          >
+            {overageResult?.ok ? (
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <span>
+                  计费方式 (Payinfo)：
+                  <strong className="text-white ml-1">{overageResult.payinfo || '-'}</strong>
+                </span>
+                <span>
+                  剩余点数 (Overage)：
+                  <strong className="text-emerald-300 font-mono text-sm ml-1">
+                    {overageResult.overage ?? 0}
+                  </strong>
+                </span>
+                <span>
+                  累计发送 (SendTotal)：
+                  <strong className="text-sky-300 font-mono text-sm ml-1">
+                    {overageResult.send_total ?? 0}
+                  </strong>
+                </span>
+                {overageResult.message && (
+                  <span className="text-slate-300">说明：{overageResult.message}</span>
+                )}
+              </div>
+            ) : (
+              <div>余额查询失败：{overageError || overageResult?.message || '未知错误'}</div>
+            )}
+          </div>
+        )}
+
+        {/* Test SMS Send Row */}
+        <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
+          <div className="text-xs font-semibold text-slate-200">通道连通性实测（发送测试验证码）</div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <input
+              type="tel"
+              value={testPhone}
+              onChange={(e) => setTestPhone(e.target.value)}
+              placeholder="输入 11 位测试手机号（例如 13800138000）"
+              className="flex-1 min-w-[220px] px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white font-mono"
+            />
+            <button
+              type="button"
+              disabled={testSending}
+              onClick={() => void handleSendTestSms()}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {testSending ? '发送中…' : '发送测试验证码'}
+            </button>
+          </div>
+          {testResult?.ok && (
+            <div className="text-xs text-emerald-300">
+              测试验证码已提交成功！
+              {testResult.task_id ? ` TaskID: ${testResult.task_id}` : ''}
+              {typeof testResult.remain_point === 'number'
+                ? ` · 剩余点数: ${testResult.remain_point}`
+                : ''}
+              {testResult.message ? ` · ${testResult.message}` : ''}
+            </div>
+          )}
+          {testError && <div className="text-xs text-rose-300">发送失败：{testError}</div>}
+        </div>
+
+        {/* Recent SMS Send Logs Table */}
+        <div className="rounded-xl border border-slate-800 overflow-hidden bg-slate-950/60">
+          <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-200">
+              近期短信发送记录（脱敏展示）
+            </span>
+            <button
+              type="button"
+              disabled={logsLoading}
+              onClick={() => void loadSmsLogs()}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${logsLoading ? 'animate-spin' : ''}`} />
+              刷新日志
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="px-3.5 py-2.5">时间</th>
+                  <th className="px-3.5 py-2.5">手机号</th>
+                  <th className="px-3.5 py-2.5">场景</th>
+                  <th className="px-3.5 py-2.5">状态</th>
+                  <th className="px-3.5 py-2.5">TaskID</th>
+                  <th className="px-3.5 py-2.5">剩余点数</th>
+                  <th className="px-3.5 py-2.5">回执信息</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {smsLogs.map((log) => {
+                  const isOk =
+                    log.status === 'success' ||
+                    log.status === 'Success' ||
+                    log.status === 'sent' ||
+                    log.status === 'ok';
+                  return (
+                    <tr key={log.id}>
+                      <td className="px-3.5 py-2.5 text-slate-400 whitespace-nowrap">
+                        {log.created_at ? new Date(log.created_at).toLocaleString() : '-'}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-200 whitespace-nowrap">
+                        {log.phone_masked}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-slate-300 whitespace-nowrap">
+                        {formatSmsScene(log.scene)}
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                            isOk
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          {log.status}
+                        </span>
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">
+                        {log.task_id || '-'}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-300 whitespace-nowrap">
+                        {typeof log.remain_point === 'number' ? log.remain_point : '-'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-slate-400 max-w-xs truncate">
+                        {log.message || '-'}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {smsLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                      暂无短信发送日志，配置网关后可发送测试验证码验证连通性。
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 

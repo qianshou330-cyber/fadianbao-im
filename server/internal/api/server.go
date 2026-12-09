@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fadianbao/server/internal/config"
@@ -45,12 +46,16 @@ type Claims struct {
 }
 
 type Server struct {
-	cfg        config.Config
-	store      store.Store
-	messenger  wukong.Messenger
-	hub        *wshub.Hub
-	mediaCache *mediaMetaCache
-	router     chi.Router
+	cfg             config.Config
+	store           store.Store
+	messenger       wukong.Messenger
+	hub             *wshub.Hub
+	mediaCache      *mediaMetaCache
+	sms             *SMSManager
+	router          chi.Router
+	vapidOnce       sync.Once
+	vapidPubKey     string
+	mtprotoOnlineFn func() int
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -71,6 +76,7 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		messenger:  hub,
 		hub:        hub,
 		mediaCache: newMediaMetaCache(mediaMetaCacheCapacity),
+		sms:        newSMSManager(),
 	}
 	s.router = s.routes()
 	return s
@@ -110,7 +116,7 @@ func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
 	// Seed a personal 6-digit numeric invite code for the default admin
 	_, _ = s.store.EnsureAdminInviteCode(ctx, u.UID)
 	// Apply DEFAULT_REG_MODE on initial bootstrap when configured
-	if s.cfg.DefaultRegMode == models.RegModeOpen || s.cfg.DefaultRegMode == models.RegModeInviteOnly || s.cfg.DefaultRegMode == models.RegModeAdminOnly {
+	if s.cfg.DefaultRegMode == models.RegModeOpen || s.cfg.DefaultRegMode == models.RegModeInviteOnly || s.cfg.DefaultRegMode == models.RegModeAdminOnly || s.cfg.DefaultRegMode == models.RegModeSMSOpen || s.cfg.DefaultRegMode == models.RegModeSMSAndInvite {
 		if cur, err := s.store.GetSettings(ctx); err == nil {
 			cur.RegistrationMode = s.cfg.DefaultRegMode
 			_ = s.store.UpdateSettings(ctx, cur)
@@ -130,7 +136,7 @@ func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeadersMiddleware)
-	r.Use(corsMiddleware)
+	r.Use(s.corsMiddleware)
 	r.Use(maxBodyBytesMiddleware(100 << 20))
 
 	var authLimiter *IPRateLimiter
@@ -154,6 +160,8 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
+	r.Post("/api/v1/webhooks/sms/report", s.handleSMSReportWebhook)
+	r.Post("/api/v1/webhooks/sms/mo", s.handleSMSMOWebhook)
 	s.mountPublicV33Routes(r)
 	s.mountPublicV34Routes(r)
 
@@ -161,6 +169,7 @@ func (s *Server) routes() chi.Router {
 		if authLimiter != nil {
 			authR.Use(authLimiter.Middleware("auth"))
 		}
+		authR.Post("/api/v1/auth/sms/send", s.handleSendRegisterSMS)
 		authR.Post("/api/v1/auth/register", s.handleRegister)
 		authR.Post("/api/v1/auth/login", s.handleLogin)
 	})
@@ -177,6 +186,7 @@ func (s *Server) routes() chi.Router {
 		pr.Get("/api/v1/groups", s.handleListGroups)
 		pr.Post("/api/v1/groups", s.handleCreateGroup)
 		pr.Post("/api/v1/groups/{groupID}/members", s.handleAddGroupMembers)
+		pr.Post("/api/v1/groups/{groupID}/join", s.handleJoinPublicGroup)
 
 		// Messages, Edit, Anti-Recall & Read receipts
 		pr.Post("/api/v1/messages/send", s.handleSendMessage)
@@ -225,6 +235,10 @@ func (s *Server) routes() chi.Router {
 			ar.Post("/api/v1/admin/invites", s.handleAdminCreateInvite)
 			ar.Get("/api/v1/admin/settings", s.handleAdminGetSettings)
 			ar.Patch("/api/v1/admin/settings", s.handleAdminUpdateSettings)
+			ar.Put("/api/v1/admin/settings", s.handleAdminUpdateSettings)
+			ar.Get("/api/v1/admin/sms/overage", s.handleAdminSMSOverage)
+			ar.Post("/api/v1/admin/sms/test", s.handleAdminSMSTest)
+			ar.Get("/api/v1/admin/sms/logs", s.handleAdminSMSLogs)
 			ar.Get("/api/v1/admin/audit/recalled", s.handleAdminRecalledAudit)
 			ar.Post("/api/v1/admin/releases", s.handleAdminCreateRelease)
 			s.mountAdminV3Routes(ar)
@@ -238,9 +252,29 @@ func (s *Server) routes() chi.Router {
 	return r
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	allowedRaw := strings.TrimSpace(s.cfg.CORSAllowedOrigins)
+	var allowedList []string
+	if allowedRaw != "" && allowedRaw != "*" {
+		for _, part := range strings.Split(allowedRaw, ",") {
+			if p := strings.TrimRight(strings.TrimSpace(part), "/"); p != "" {
+				allowedList = append(allowedList, p)
+			}
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+		if len(allowedList) == 0 {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin != "" {
+			for _, a := range allowedList {
+				if strings.EqualFold(a, origin) {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Vary", "Origin")
+					break
+				}
+			}
+		}
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, X-Cache-Status, X-Content-SHA256, X-Media-Variant")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
@@ -274,10 +308,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil && u.Status != "active" {
+		u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+		if err != nil || u == nil {
+			writeErr(w, http.StatusUnauthorized, "账号不存在或已被删除")
+			return
+		}
+		if u.Status != "active" {
 			writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
 			return
 		}
+		claims.Role = u.Role
 		ctx := context.WithValue(r.Context(), ctxClaimsKey, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -345,7 +385,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.hub.HasExternalCluster() {
 		engineMode = "wukongim_cluster"
 	}
-	onlineUsers, onlineSessions := s.hub.OnlineStats()
+	onlineUsers, onlineSessions := s.totalOnlineStats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
@@ -368,19 +408,25 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	pubSettings := settings
-	pubSettings.TranslateAPIKey = ""
+	pubSettings := redactedSettings(settings)
+	resolvedSMS := resolveSMSConfig(settings, s.cfg)
+	pubSettings.SMSEnabled = resolvedSMS.Enabled
 	writeJSON(w, http.StatusOK, map[string]any{
-		"brand":                    "发电报",
-		"version":                  "4.0.0",
-		"cluster_id":               s.clusterID(),
-		"ws_url":                   s.cfg.PublicWSURL,
-		"api_url":                  s.cfg.PublicAPIURL,
-		"settings":                 pubSettings,
-		"features":                 settings.Features,
-		"admin_bypass_flags":       settings.AdminBypassFlags,
-		"translate_api_configured": strings.TrimSpace(settings.TranslateAPIURL) != "",
-		"vapid_public_key":         s.ensureVAPIDPublicKey(r.Context()),
+		"brand":                          "发电报",
+		"version":                        "4.0.0",
+		"cluster_id":                     s.clusterID(),
+		"ws_url":                         s.cfg.PublicWSURL,
+		"api_url":                        s.cfg.PublicAPIURL,
+		"settings":                       pubSettings,
+		"features":                       settings.Features,
+		"admin_bypass_flags":             settings.AdminBypassFlags,
+		"registration_mode":              settings.RegistrationMode,
+		"sms_enabled":                    resolvedSMS.Enabled,
+		"sms_register_required":          IsSMSRegisterRequired(settings, s.cfg),
+		"group_message_retention_days":   settings.GroupMessageRetentionDays,
+		"private_message_retention_days": settings.PrivateMessageRetentionDays,
+		"translate_api_configured":       strings.TrimSpace(settings.TranslateAPIURL) != "",
+		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
 	})
 }
 
@@ -412,6 +458,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username   string `json:"username"`
 		Phone      string `json:"phone"`
+		SMSCode    string `json:"sms_code"`
 		Nickname   string `json:"nickname"`
 		Password   string `json:"password"`
 		InviteCode string `json:"invite_code"`
@@ -424,6 +471,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	res, err := s.RegisterUserWithInvite(r.Context(), RegisterInput{
 		Username:   req.Username,
 		Phone:      req.Phone,
+		SMSCode:    req.SMSCode,
 		Nickname:   req.Nickname,
 		Password:   req.Password,
 		InviteCode: req.InviteCode,
@@ -522,7 +570,7 @@ func (s *Server) finishAuthResponseWithDevice(w http.ResponseWriter, r *http.Req
 		"cluster_id": s.clusterID(),
 		"ws_url":     s.resolvedWSURL(r),
 		"user":       u,
-		"settings":   settings,
+		"settings":   redactedSettings(settings),
 	})
 }
 
@@ -537,12 +585,15 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":       u,
 		"session_id": claims.SessionID,
-		"settings":   settings,
+		"settings":   redactedSettings(settings),
 		"ws_url":     s.resolvedWSURL(r),
 	})
 }
 
 func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_global_search") {
+		return
+	}
 	claims := getClaims(r.Context())
 	q := r.URL.Query().Get("q")
 	users, err := s.store.ListUsers(r.Context(), q, 50)
@@ -755,6 +806,9 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	groupID := chi.URLParam(r, "groupID")
+	if !s.requireGroupManager(w, r, groupID) {
+		return
+	}
 	var req struct {
 		MemberUIDs []string `json:"member_uids"`
 	}
@@ -809,6 +863,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
 			writeErr(w, http.StatusForbidden, "当前暂不支持私聊非好友成员")
+			return
+		}
+	} else if req.ChannelType == models.ChannelTypeGroup {
+		if !s.requireGroupMember(w, r, req.ChannelID) {
 			return
 		}
 	}
@@ -976,11 +1034,12 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmdPayload, _ := json.Marshal(map[string]any{
-		"type":          models.MsgTypeEdit,
-		"target_msg_id": req.MessageID,
-		"new_text":      req.NewText,
-		"edited_at":     time.Now().UTC().Format(time.RFC3339),
-		"operator_uid":  claims.UID,
+		"type":              models.MsgTypeEdit,
+		"target_msg_id":     req.MessageID,
+		"target_message_id": req.MessageID,
+		"new_text":          req.NewText,
+		"edited_at":         time.Now().UTC().Format(time.RFC3339),
+		"operator_uid":      claims.UID,
 	})
 	if s.messenger != nil && req.ChannelID != "" {
 		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
@@ -1020,6 +1079,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	cmdPayload, _ := json.Marshal(map[string]any{
 		"type":               models.MsgTypeRecall,
 		"target_msg_id":      req.MessageID,
+		"target_message_id":  req.MessageID,
 		"operator_uid":       claims.UID,
 		"recalled_at":        time.Now().UTC().Format(time.RFC3339),
 		"anti_recall_policy": settings.AntiRecallPolicy,
@@ -1035,10 +1095,8 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
-	if !s.requireFeature(w, r, "allow_read_receipts") {
-		return
-	}
 	claims := getClaims(r.Context())
+	allowReceipts := s.checkFeature(r.Context(), claims, "allow_read_receipts")
 	var req struct {
 		ChannelID         string   `json:"channel_id"`
 		ChannelType       uint8    `json:"channel_type"`
@@ -1085,19 +1143,24 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 
 	advancedPeerMax := false
 	if req.ChannelID != "" && lastMsgID != "" {
+		// Always update caller's own inbox read watermark so unread badges clear even when read receipts are disabled!
 		adv, err := s.store.UpsertChannelReadState(r.Context(), auditKey, req.ChannelType, claims.UID, lastMsgID, msgTS, msgSenderUID)
 		if err == nil {
 			advancedPeerMax = adv
 		}
-		_ = s.store.RecordMessageRead(r.Context(), lastMsgID, req.ChannelID, req.ChannelType, claims.UID)
+		if allowReceipts {
+			_ = s.store.RecordMessageRead(r.Context(), lastMsgID, req.ChannelID, req.ChannelType, claims.UID)
+		}
 	}
-	for _, mid := range req.MessageIDs {
-		if mid != "" && mid != lastMsgID {
-			_ = s.store.RecordMessageRead(r.Context(), mid, req.ChannelID, req.ChannelType, claims.UID)
+	if allowReceipts {
+		for _, mid := range req.MessageIDs {
+			if mid != "" && mid != lastMsgID {
+				_ = s.store.RecordMessageRead(r.Context(), mid, req.ChannelID, req.ChannelType, claims.UID)
+			}
 		}
 	}
 
-	shouldBroadcast := req.ChannelID != "" && lastMsgID != "" && (req.ChannelType == models.ChannelTypePerson || advancedPeerMax)
+	shouldBroadcast := allowReceipts && req.ChannelID != "" && lastMsgID != "" && (req.ChannelType == models.ChannelTypePerson || advancedPeerMax)
 	cmdPayload, _ := json.Marshal(map[string]any{
 		"type":                models.MsgTypeRead,
 		"channel_id":          req.ChannelID,
@@ -1112,7 +1175,7 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 			_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
 		}
 	} else if req.ChannelID != "" && lastMsgID != "" && s.hub != nil {
-		// Anti-storm: still sync unread=0 across reader's own devices without fanning out to 10,000 group members!
+		// Still sync unread=0 across reader's own devices without fanning out read receipts to peers
 		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 			Type:        "message.event",
 			ChannelID:   req.ChannelID,
@@ -1140,6 +1203,10 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 	if uint8(chTypeInt) == models.ChannelTypePerson && channelID != "" && channelID != claims.UID {
 		if !s.canInteractWithUser(r.Context(), claims, channelID) {
 			writeErr(w, http.StatusForbidden, "当前暂不支持查看非好友私聊记录")
+			return
+		}
+	} else if uint8(chTypeInt) == models.ChannelTypeGroup && channelID != "" {
+		if !s.requireGroupMember(w, r, channelID) {
 			return
 		}
 	}
@@ -1409,6 +1476,14 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 		if chType == 0 {
 			chType = models.ChannelTypePerson
 		}
+		if chType == models.ChannelTypeGroup {
+			if !s.requireGroupMember(w, r, t.ChannelID) {
+				return
+			}
+		} else if !s.canInteractWithUser(r.Context(), claims, t.ChannelID) {
+			writeErr(w, http.StatusForbidden, "无权向目标非好友发送群发消息")
+			return
+		}
 		name := t.TargetName
 		if name == "" {
 			name = t.ChannelID
@@ -1549,8 +1624,9 @@ func sanitizeMediaExt(filename string) string {
 func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	maxBytes := s.cfg.MaxUploadMB << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(2<<20))
 	if err := r.ParseMultipartForm(maxBytes); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid multipart form")
+		writeErr(w, http.StatusRequestEntityTooLarge, "invalid or oversized multipart form")
 		return
 	}
 	file, header, err := r.FormFile("file")
@@ -1582,8 +1658,12 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
 			return
 		}
-	case "avatar", "wallpaper":
-		// Profile/group avatar & wallpaper uploads are always permitted
+	case "avatar":
+		if !s.requireFeature(w, r, "allow_change_avatar") {
+			return
+		}
+	case "wallpaper":
+		// Wallpaper uploads permitted
 	default:
 		if !s.requireFeature(w, r, "allow_send_file") {
 			return
@@ -1751,12 +1831,36 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		variant = ""
 	}
 
-	// Enforce HMAC signature verification whenever signed query parameters are present
+	// Production security: require either a valid HMAC media signature (?sig=...&exp=...)
+	// OR a valid Bearer JWT / ?token= session. Bare unauthenticated requests are rejected with 401.
 	sig := strings.TrimSpace(r.URL.Query().Get("sig"))
 	expStr := strings.TrimSpace(r.URL.Query().Get("exp"))
+	hasValidSig := false
 	if sig != "" || expStr != "" {
 		if !s.verifyMediaSignature(fileID, variant, expStr, sig) {
 			writeErr(w, http.StatusForbidden, "invalid or expired media signature")
+			return
+		}
+		hasValidSig = true
+	}
+	claims, hasValidJWT := s.parseOptionalMediaClaims(r)
+	if !hasValidSig && !hasValidJWT {
+		writeErr(w, http.StatusUnauthorized, "media authentication required")
+		return
+	}
+
+	// Explicit download (?download=1 or ?dl=1) enforces allow_media_download & global_protect_content,
+	// while inline preview/bubbles keep working when allow_media_download=false.
+	isExplicitDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("dl") == "1"
+	if isExplicitDownload {
+		allowed := true
+		if claims != nil {
+			allowed = s.checkFeature(r.Context(), claims, "allow_media_download") && !s.isGlobalProtectContentActive(r.Context(), claims)
+		} else if settings, err := s.store.GetSettings(r.Context()); err == nil {
+			allowed = settings.Features.AllowMediaDownload && !settings.Features.GlobalProtectContent
+		}
+		if !allowed {
+			writeErr(w, http.StatusForbidden, "管理员已关闭媒体文件下载保存")
 			return
 		}
 	}
@@ -1809,14 +1913,22 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	etag := fmt.Sprintf("\"%s-%s\"", etagHash, etagSuffix)
 
-	// Layer 3B: Immutable CDN / Browser / Nginx Cache Headers + 0-I/O 304 Not Modified
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// Layer 3B: Private immutable cache headers + XSS mitigation on active document MIME types
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Content-SHA256", mf.SHA256)
 	w.Header().Set("X-Media-Variant", etagSuffix)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mf.FileName))
+	if isDangerousInlineFile(contentType, mf.FileName) {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", mf.FileName))
+	} else if isExplicitDownload {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", mf.FileName))
+	} else {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mf.FileName))
+	}
 
 	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == "W/"+etag) {
 		w.WriteHeader(http.StatusNotModified)
@@ -1945,12 +2057,10 @@ func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resolvedRelease := *latest
-	if strings.HasPrefix(resolvedRelease.DownloadURL, "/") && r.Host != "" {
-		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			scheme = "https"
+	if strings.HasPrefix(resolvedRelease.DownloadURL, "/") {
+		if baseURL := s.resolvedSafeBaseURL(r); baseURL != "" {
+			resolvedRelease.DownloadURL = baseURL + resolvedRelease.DownloadURL
 		}
-		resolvedRelease.DownloadURL = scheme + "://" + r.Host + resolvedRelease.DownloadURL
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -2132,7 +2242,7 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": s.adminViewSettings(settings)})
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -2148,15 +2258,26 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	// Merge partial JSON onto current settings so updating policies doesn't zero out features
 	var patch struct {
-		RegistrationMode       *string         `json:"registration_mode"`
-		AntiRecallPolicy       *string         `json:"anti_recall_policy"`
-		BroadcastPolicy        *string         `json:"broadcast_policy"`
-		AdminBypassFlags       *bool           `json:"admin_bypass_flags"`
-		InviteGreetingTemplate *string         `json:"invite_greeting_template"`
-		Features               json.RawMessage `json:"features"`
-		TranslateAPIURL        *string         `json:"translate_api_url"`
-		TranslateAPIKey        *string         `json:"translate_api_key"`
-		TranslateModel         *string         `json:"translate_model"`
+		RegistrationMode            *string         `json:"registration_mode"`
+		AntiRecallPolicy            *string         `json:"anti_recall_policy"`
+		BroadcastPolicy             *string         `json:"broadcast_policy"`
+		AdminBypassFlags            *bool           `json:"admin_bypass_flags"`
+		InviteGreetingTemplate      *string         `json:"invite_greeting_template"`
+		Features                    json.RawMessage `json:"features"`
+		TranslateAPIURL             *string         `json:"translate_api_url"`
+		TranslateAPIKey             *string         `json:"translate_api_key"`
+		TranslateModel              *string         `json:"translate_model"`
+		GroupMessageRetentionDays   *int            `json:"group_message_retention_days"`
+		PrivateMessageRetentionDays *int            `json:"private_message_retention_days"`
+		SMSEnabled                  *bool           `json:"sms_enabled"`
+		SMSGatewayURL               *string         `json:"sms_gateway_url"`
+		SMSStatusURL                *string         `json:"sms_status_url"`
+		SMSCallURL                  *string         `json:"sms_call_url"`
+		SMSUserID                   *string         `json:"sms_userid"`
+		SMSAccount                  *string         `json:"sms_account"`
+		SMSPassword                 *string         `json:"sms_password"`
+		SMSTemplate                 *string         `json:"sms_template"`
+		SMSExtNo                    *string         `json:"sms_extno"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2186,6 +2307,47 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if patch.TranslateModel != nil {
 		cur.TranslateModel = strings.TrimSpace(*patch.TranslateModel)
 	}
+	if patch.GroupMessageRetentionDays != nil {
+		days := *patch.GroupMessageRetentionDays
+		if days < 0 {
+			days = 0
+		}
+		cur.GroupMessageRetentionDays = days
+	}
+	if patch.PrivateMessageRetentionDays != nil {
+		days := *patch.PrivateMessageRetentionDays
+		if days < 0 {
+			days = 0
+		}
+		cur.PrivateMessageRetentionDays = days
+	}
+	if patch.SMSEnabled != nil {
+		cur.SMSEnabled = *patch.SMSEnabled
+	}
+	if patch.SMSGatewayURL != nil {
+		cur.SMSGatewayURL = strings.TrimSpace(*patch.SMSGatewayURL)
+	}
+	if patch.SMSStatusURL != nil {
+		cur.SMSStatusURL = strings.TrimSpace(*patch.SMSStatusURL)
+	}
+	if patch.SMSCallURL != nil {
+		cur.SMSCallURL = strings.TrimSpace(*patch.SMSCallURL)
+	}
+	if patch.SMSUserID != nil {
+		cur.SMSUserID = strings.TrimSpace(*patch.SMSUserID)
+	}
+	if patch.SMSAccount != nil {
+		cur.SMSAccount = strings.TrimSpace(*patch.SMSAccount)
+	}
+	if patch.SMSPassword != nil && strings.TrimSpace(*patch.SMSPassword) != "" {
+		cur.SMSPassword = strings.TrimSpace(*patch.SMSPassword)
+	}
+	if patch.SMSTemplate != nil {
+		cur.SMSTemplate = strings.TrimSpace(*patch.SMSTemplate)
+	}
+	if patch.SMSExtNo != nil {
+		cur.SMSExtNo = strings.TrimSpace(*patch.SMSExtNo)
+	}
 	if len(patch.Features) > 0 && string(patch.Features) != "null" {
 		mergedFeat := cur.Features
 		if err := json.Unmarshal(patch.Features, &mergedFeat); err != nil {
@@ -2199,15 +2361,20 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	updated, _ := s.store.GetSettings(r.Context())
-	pubSettings := updated
-	pubSettings.TranslateAPIKey = ""
+	pubSettings := redactedSettings(updated)
+	pubSettings.SMSEnabled = resolveSMSConfig(updated, s.cfg).Enabled
 	s.recordAdminAction(r, "update_settings", "system", "settings", pubSettings)
 
-	// Push live config.updated to ALL connected clients for <1s real-time UI sync (key redacted!)
+	// Push live config.updated to ALL connected clients for <1s real-time UI sync (secrets redacted!)
 	payload, _ := json.Marshal(map[string]any{
-		"settings":           pubSettings,
-		"features":           updated.Features,
-		"admin_bypass_flags": updated.AdminBypassFlags,
+		"settings":                       pubSettings,
+		"features":                       updated.Features,
+		"admin_bypass_flags":             updated.AdminBypassFlags,
+		"registration_mode":              updated.RegistrationMode,
+		"sms_enabled":                    pubSettings.SMSEnabled,
+		"sms_register_required":          IsSMSRegisterRequired(updated, s.cfg),
+		"group_message_retention_days":   updated.GroupMessageRetentionDays,
+		"private_message_retention_days": updated.PrivateMessageRetentionDays,
 	})
 	s.hub.BroadcastAll(wshub.Event{
 		Type:      "config.updated",
@@ -2215,7 +2382,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		Timestamp: time.Now().UnixMilli(),
 	})
 
-	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": s.adminViewSettings(updated)})
 }
 
 func (s *Server) handleAdminRecalledAudit(w http.ResponseWriter, r *http.Request) {

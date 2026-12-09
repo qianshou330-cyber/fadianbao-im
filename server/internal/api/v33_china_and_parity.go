@@ -114,6 +114,14 @@ func (s *Server) handleChannelBootstrap(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "channel_id is required")
 		return
 	}
+	if chType == models.ChannelTypeGroup {
+		if !s.requireGroupMember(w, r, targetID) {
+			return
+		}
+	} else if targetID != claims.UID && !s.canInteractWithUser(r.Context(), claims, targetID) {
+		writeErr(w, http.StatusForbidden, "当前暂不支持查看非好友私聊记录")
+		return
+	}
 
 	channelKey := auditChannelKey(claims.UID, targetID, chType)
 	msgs, err := s.store.ListChannelMessagesKeyset(r.Context(), channelKey, chType, nil, nil, limit)
@@ -787,11 +795,21 @@ func (s *Server) handleListUnreadMentions(w http.ResponseWriter, r *http.Request
 		ctRaw = models.ChannelTypePerson
 	}
 	chType := uint8(ctRaw)
+	if chType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, targetID) {
+		return
+	}
 	channelKey := auditChannelKey(claims.UID, targetID, chType)
 	msgs, err := s.store.ListUnreadMentions(r.Context(), claims.UID, claims.Username, channelKey, chType, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+	for i := range msgs {
+		if msgs[i].IsRecalled && !allowOriginal {
+			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]","redacted":true}`
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
@@ -821,11 +839,21 @@ func (s *Server) handleListUnreadReactions(w http.ResponseWriter, r *http.Reques
 		ctRaw = models.ChannelTypePerson
 	}
 	chType := uint8(ctRaw)
+	if chType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, targetID) {
+		return
+	}
 	channelKey := auditChannelKey(claims.UID, targetID, chType)
 	msgs, err := s.store.ListUnreadReactions(r.Context(), claims.UID, channelKey, chType, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+	for i := range msgs {
+		if msgs[i].IsRecalled && !allowOriginal {
+			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]","redacted":true}`
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
@@ -871,6 +899,9 @@ func (s *Server) handleListProfilePhotos(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_change_avatar") {
+		return
+	}
 	claims := getClaims(r.Context())
 	uid := chi.URLParam(r, "uid")
 	if uid != claims.UID && !models.IsAdminRole(claims.Role) {
@@ -908,6 +939,9 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_change_avatar") {
+		return
+	}
 	claims := getClaims(r.Context())
 	uid := chi.URLParam(r, "uid")
 	photoID := chi.URLParam(r, "photoID")
@@ -927,6 +961,9 @@ func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_change_avatar") {
+		return
+	}
 	claims := getClaims(r.Context())
 	uid := chi.URLParam(r, "uid")
 	photoID := chi.URLParam(r, "photoID")
@@ -971,8 +1008,14 @@ func (s *Server) handleListTopPeers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
 	for i := range peers {
-		peers[i].User.Online = s.hub.IsOnline(peers[i].User.UID)
+		if showPresence {
+			peers[i].User.Online = s.hub.IsOnline(peers[i].User.UID)
+		} else {
+			peers[i].User.Online = false
+			peers[i].User.LastSeenAt = nil
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"peers": peers})
 }
@@ -1030,6 +1073,10 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 	targetUID := strings.TrimSpace(req.TargetUID)
 	if req.MessageID != "" {
 		if msg, err := s.store.GetMessageByID(r.Context(), req.MessageID); err == nil && msg != nil {
+			if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) {
+				writeErr(w, http.StatusForbidden, "无权举报非本会话消息")
+				return
+			}
 			if targetUID == "" {
 				targetUID = msg.FromUID
 			}
@@ -1429,7 +1476,18 @@ func (s *Server) handleSetChannelTheme(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType != models.ChannelTypeGroup {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, strings.TrimSpace(req.ChannelID), req.ChannelType, req.ThemeEmoticon, req.HistoryTTLSec); err != nil {
+	channelID := strings.TrimSpace(req.ChannelID)
+	if req.ChannelType == models.ChannelTypeGroup {
+		if !s.requireGroupMember(w, r, channelID) {
+			return
+		}
+	}
+	if req.HistoryTTLSec != nil && *req.HistoryTTLSec > 0 {
+		if !s.requireFeature(w, r, "allow_auto_delete") {
+			return
+		}
+	}
+	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, channelID, req.ChannelType, req.ThemeEmoticon, req.HistoryTTLSec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}

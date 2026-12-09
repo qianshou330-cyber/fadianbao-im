@@ -126,7 +126,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_online_presence: true,
   allow_read_receipts: true,
   allow_reactions: true,
-  allow_add_contact: false,
+  allow_add_contact: true,
   allow_create_group: true,
   allow_create_channel: true,
   allow_create_poll: true,
@@ -172,6 +172,44 @@ export interface SystemSettings {
   translate_api_url?: string;
   translate_api_key?: string;
   translate_model?: string;
+  group_message_retention_days?: number;
+  private_message_retention_days?: number;
+  sms_enabled?: boolean;
+  sms_gateway_url?: string;
+  sms_status_url?: string;
+  sms_call_url?: string;
+  sms_userid?: string;
+  sms_account?: string;
+  sms_password?: string;
+  sms_password_configured?: boolean;
+  sms_template?: string;
+  sms_extno?: string;
+}
+
+export interface SmsOverageResponse {
+  ok: boolean;
+  payinfo?: string;
+  overage?: number;
+  send_total?: number;
+  message?: string;
+}
+
+export interface SmsTestResponse {
+  ok: boolean;
+  task_id?: string;
+  remain_point?: number;
+  message?: string;
+}
+
+export interface SmsLogItem {
+  id: string;
+  phone_masked: string;
+  scene: string;
+  status: string;
+  task_id?: string;
+  remain_point?: number;
+  message?: string;
+  created_at: string;
 }
 
 export interface ModerationReport {
@@ -348,8 +386,11 @@ export class AdminApiClient {
     );
   }
 
-  listUsers(q = '') {
-    return this.req<{ users: AdminUser[] }>('GET', `/api/v1/admin/users?q=${encodeURIComponent(q)}`);
+  listUsers(q = '', limit = 200) {
+    return this.req<{ users: AdminUser[] }>(
+      'GET',
+      `/api/v1/admin/users?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(String(limit))}`,
+    );
   }
 
   createUser(payload: {
@@ -412,8 +453,13 @@ export class AdminApiClient {
     return this.req<{ sent_groups: number }>('POST', '/api/v1/admin/announcements', payload);
   }
 
-  listRecalledAudit(limit = 200) {
-    return this.req<{ messages: AuditMessage[] }>('GET', `/api/v1/admin/audit/recalled?limit=${limit}`);
+  async listRecalledAudit(limit = 200): Promise<{ messages: AuditMessage[]; recalled_messages: AuditMessage[] }> {
+    const res = await this.req<{ recalled_messages?: AuditMessage[]; messages?: AuditMessage[] }>(
+      'GET',
+      `/api/v1/admin/audit/recalled?limit=${limit}`,
+    );
+    const list = res.recalled_messages || res.messages || [];
+    return { messages: list, recalled_messages: list };
   }
 
   searchMessages(q = '', fromUid = '') {
@@ -445,6 +491,18 @@ export class AdminApiClient {
 
   updateSettings(settings: SystemSettings) {
     return this.req<{ settings: SystemSettings }>('PATCH', '/api/v1/admin/settings', settings);
+  }
+
+  getSmsOverage() {
+    return this.req<SmsOverageResponse>('GET', '/api/v1/admin/sms/overage');
+  }
+
+  sendTestSms(phone: string) {
+    return this.req<SmsTestResponse>('POST', '/api/v1/admin/sms/test', { phone });
+  }
+
+  listSmsLogs() {
+    return this.req<{ logs: SmsLogItem[] }>('GET', '/api/v1/admin/sms/logs');
   }
 
   listStickers() {

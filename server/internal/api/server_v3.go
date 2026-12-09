@@ -153,34 +153,79 @@ func (s *Server) EnsureTestAccounts(ctx context.Context) error {
 }
 
 // StartExpirySweeper periodically deletes auto-delete messages past their ExpiresAt
-// and notifies online clients via WebSocket.
+// as well as group/private messages older than the configured retention days,
+// notifying online clients via WebSocket.
 func (s *Server) StartExpirySweeper(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+	tickCount := 0
+	s.runRetentionSweep(ctx, time.Now())
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			expired, err := s.store.DeleteExpiredMessages(ctx, time.Now())
-			if err != nil || len(expired) == 0 {
-				continue
+		case now := <-ticker.C:
+			tickCount++
+			if expired, err := s.store.DeleteExpiredMessages(ctx, now); err == nil && len(expired) > 0 {
+				s.broadcastDeletedMessages(ctx, expired, "auto_delete_expired")
 			}
-			for _, m := range expired {
-				payload, _ := json.Marshal(map[string]any{
-					"message_id":   m.MessageID,
-					"channel_id":   m.ChannelID,
-					"channel_type": m.ChannelType,
-					"reason":       "auto_delete_expired",
-				})
-				s.hub.BroadcastAll(wshub.Event{
-					Type:        "message.deleted",
-					ChannelID:   m.ChannelID,
-					ChannelType: m.ChannelType,
-					Payload:     payload,
-					Timestamp:   time.Now().UnixMilli(),
-				})
+			// Run global group/private retention cleanup every 60 seconds.
+			if tickCount%6 == 0 {
+				s.runRetentionSweep(ctx, now)
 			}
+		}
+	}
+}
+
+func (s *Server) runRetentionSweep(ctx context.Context, now time.Time) {
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return
+	}
+	if settings.GroupMessageRetentionDays <= 0 && settings.PrivateMessageRetentionDays <= 0 {
+		return
+	}
+	// Drain up to 5 batches (5,000 rows) per sweep cycle to stay responsive under heavy history.
+	for i := 0; i < 5; i++ {
+		deleted, err := s.store.DeleteMessagesByRetention(ctx, now, settings.GroupMessageRetentionDays, settings.PrivateMessageRetentionDays)
+		if err != nil || len(deleted) == 0 {
+			return
+		}
+		s.broadcastDeletedMessages(ctx, deleted, "retention_policy_expired")
+		if len(deleted) < 1000 {
+			return
+		}
+	}
+}
+
+func (s *Server) broadcastDeletedMessages(ctx context.Context, expired []models.AuditMessage, reason string) {
+	for _, m := range expired {
+		payload, _ := json.Marshal(map[string]any{
+			"message_id":   m.MessageID,
+			"channel_id":   m.ChannelID,
+			"channel_type": m.ChannelType,
+			"reason":       reason,
+		})
+		ev := wshub.Event{
+			Type:        "message.deleted",
+			ChannelID:   m.ChannelID,
+			ChannelType: m.ChannelType,
+			Payload:     payload,
+			Timestamp:   time.Now().UnixMilli(),
+		}
+		var recipients []string
+		if m.ChannelType == models.ChannelTypeGroup {
+			recipients, _ = s.store.ListGroupMemberUIDs(ctx, m.ChannelID)
+		} else if strings.HasPrefix(m.ChannelID, "p:") {
+			parts := strings.Split(m.ChannelID, ":")
+			if len(parts) == 3 {
+				recipients = []string{parts[1], parts[2]}
+			}
+		} else if m.FromUID != "" {
+			recipients = []string{m.FromUID}
+		}
+		if len(recipients) > 0 {
+			s.hub.PushToUIDs(recipients, ev)
 		}
 	}
 }
@@ -211,7 +256,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
-	if err != nil || u.Status != "active" {
+	if err != nil || u == nil || u.Status != "active" {
 		writeErr(w, http.StatusForbidden, "account disabled")
 		return
 	}
@@ -244,16 +289,18 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 	if err := json.Unmarshal(raw, &frame); err != nil {
 		return
 	}
+	ctx := context.Background()
 	switch frame.Type {
 	case "ping":
-		_ = s.store.TouchSession(context.Background(), sessionID)
+		_ = s.store.TouchSession(ctx, sessionID)
 		s.hub.PushToUIDs([]string{uid}, wshub.Event{
 			Type:      "pong",
 			TargetUID: uid,
 			Timestamp: time.Now().UnixMilli(),
 		})
 	case "presence.subscribe":
-		if !s.checkFeature(context.Background(), nil, "allow_online_presence") {
+		wsClaims := s.claimsForUID(ctx, uid)
+		if !s.checkFeature(ctx, wsClaims, "allow_online_presence") {
 			return
 		}
 		status := s.hub.SubscribePresence(uid, frame.UIDs)
@@ -265,12 +312,39 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 			Timestamp: time.Now().UnixMilli(),
 		})
 	case "typing":
-		if !s.checkFeature(context.Background(), nil, "allow_typing_indicator") {
+		wsClaims := s.claimsForUID(ctx, uid)
+		if !s.checkFeature(ctx, wsClaims, "allow_typing_indicator") {
 			return
 		}
 		s.broadcastTyping(uid, frame.ChannelID, frame.ChannelType, frame.Action)
 	case "call.signal":
 		if frame.TargetUID != "" {
+			wsClaims := s.claimsForUID(ctx, uid)
+			if !s.canInteractWithUser(ctx, wsClaims, frame.TargetUID) {
+				return
+			}
+			var sigMeta struct {
+				Kind       string `json:"kind"`
+				Media      string `json:"media"`
+				IsVideo    bool   `json:"is_video"`
+				Screen     bool   `json:"screen"`
+				SignalType string `json:"signal_type"`
+			}
+			_ = json.Unmarshal(frame.Payload, &sigMeta)
+			isOffer := strings.EqualFold(sigMeta.Kind, "offer") || strings.EqualFold(sigMeta.SignalType, "offer") || strings.EqualFold(sigMeta.Kind, "invite")
+			if isOffer {
+				if sigMeta.Screen || strings.EqualFold(sigMeta.Media, "screen") {
+					if !s.checkFeature(ctx, wsClaims, "allow_screen_share") {
+						return
+					}
+				} else if sigMeta.IsVideo || strings.EqualFold(sigMeta.Media, "video") {
+					if !s.checkFeature(ctx, wsClaims, "allow_video_call") {
+						return
+					}
+				} else if !s.checkFeature(ctx, wsClaims, "allow_voice_call") {
+					return
+				}
+			}
 			s.hub.PushToUIDs([]string{frame.TargetUID}, wshub.Event{
 				Type:      "call.signal",
 				FromUID:   uid,
@@ -522,6 +596,9 @@ func (s *Server) handleListChannelPins(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("channel_type")); err == nil && v > 0 {
 		chType = uint8(v)
 	}
+	if chType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+		return
+	}
 	key := auditChannelKey(claims.UID, chID, chType)
 	pins, err := s.store.ListChannelPins(r.Context(), key, chType)
 	if err != nil {
@@ -549,6 +626,9 @@ func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
+	if req.ChannelType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, req.ChannelID) {
+		return
+	}
 	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	pin := &models.PinnedMessage{
 		ChannelID:   key,
@@ -562,11 +642,26 @@ func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	cmd, _ := json.Marshal(map[string]any{
+		"type":              models.MsgTypePin,
+		"action":            "pin",
+		"unpin":             false,
+		"target_msg_id":     req.MessageID,
+		"target_message_id": req.MessageID,
+		"preview_text":      req.PreviewText,
+		"operator_uid":      claims.UID,
+	})
+	if s.messenger != nil && req.ChannelID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmd)
+	}
 	pins, _ := s.store.ListChannelPins(r.Context(), key, req.ChannelType)
 	writeJSON(w, http.StatusOK, map[string]any{"pin": pin, "pins": pins})
 }
 
 func (s *Server) handleRemoveChannelPin(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_pin_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	msgID := chi.URLParam(r, "messageID")
 	chID := r.URL.Query().Get("channel_id")
@@ -574,8 +669,22 @@ func (s *Server) handleRemoveChannelPin(w http.ResponseWriter, r *http.Request) 
 	if v, err := strconv.Atoi(r.URL.Query().Get("channel_type")); err == nil && v > 0 {
 		chType = uint8(v)
 	}
+	if chType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+		return
+	}
 	key := auditChannelKey(claims.UID, chID, chType)
 	_ = s.store.RemoveChannelPin(r.Context(), key, chType, msgID)
+	cmd, _ := json.Marshal(map[string]any{
+		"type":              models.MsgTypePin,
+		"action":            "unpin",
+		"unpin":             true,
+		"target_msg_id":     msgID,
+		"target_message_id": msgID,
+		"operator_uid":      claims.UID,
+	})
+	if s.messenger != nil && chID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, chID, chType, cmd)
+	}
 	pins, _ := s.store.ListChannelPins(r.Context(), key, chType)
 	writeJSON(w, http.StatusOK, map[string]any{"pins": pins})
 }
@@ -659,7 +768,7 @@ func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "private or loopback host blocked")
 		return
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := newSSRFSafeHTTPClient(5 * time.Second)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request")

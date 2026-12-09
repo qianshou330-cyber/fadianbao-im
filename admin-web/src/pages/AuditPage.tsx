@@ -20,11 +20,13 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
   const load = async (activeTab = tab, query = q) => {
     setLoading(true);
     try {
-      const res =
-        activeTab === 'recalled'
-          ? await client.listRecalledAudit(200)
-          : await client.searchMessages(query);
-      setMessages(res.messages || []);
+      if (activeTab === 'recalled') {
+        const res = await client.listRecalledAudit(200);
+        setMessages(res.recalled_messages || res.messages || []);
+      } else {
+        const res = await client.searchMessages(query);
+        setMessages(res.messages || []);
+      }
     } finally {
       setLoading(false);
     }
