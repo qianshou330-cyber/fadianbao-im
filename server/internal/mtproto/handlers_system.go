@@ -259,7 +259,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		ds := tg.AutoDownloadSettings{
 			PhotoSizeMax:          10 * 1024 * 1024,
 			VideoSizeMax:          20 * 1024 * 1024,
-			FileSizeMax:           10 * 1024 * 1024,
+			FileSizeMax:           0,
 			VideoUploadMaxbitrate: 100,
 		}
 		return &tg.AccountAutoDownloadSettings{Low: ds, Medium: ds, High: ds}, true, nil
