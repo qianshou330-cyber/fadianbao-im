@@ -71,7 +71,7 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats":      stats,
-		"settings":   settings,
+		"settings":   s.adminViewSettings(settings),
 		"cluster_id": s.clusterID(),
 		"ws_url":     s.resolvedWSURL(r),
 	})
