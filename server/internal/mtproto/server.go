@@ -633,18 +633,19 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		authKeyID64 := int64(binary.LittleEndian.Uint64(authKeyIDBytes[:]))
 
 		if authKeyID64 == 0 {
+			// Skip stray unencrypted TL_msgs_ack (e.g. Android tgnet acking dh_gen_ok)
+			if isUnencryptedMsgsAck(b.Buf) {
+				continue
+			}
 			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange
-			// (also cleanly handles Telegram Desktop's fake req_pq liveness probe on every new TCP socket).
+			// (also cleanly handles Telegram Desktop's fake req_pq liveness probe on every new TCP socket,
+			// Android tgnet's unencrypted msgs_ack + negative media-temp DC IDs, and iOS MTProtoKit).
 			connDC := conn.dcID
 			if connDC <= 0 {
 				connDC = g.dcID
 			}
 			buffered.push(b.Copy())
-			res, err := exchange.NewExchanger(buffered, connDC).
-				WithClock(clock.System).
-				WithRand(rand.Reader).
-				Server(exchange.PrivateKey{RSA: g.rsaKey}).
-				Run(ctx)
+			res, err := g.runServerDHExchange(ctx, buffered, connDC)
 			if err != nil {
 				// Official Telegram Desktop sends a fake req_pq ping on every new TCP connection
 				// and immediately follows with an encrypted frame once resPQ arrives.
@@ -670,6 +671,9 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 					return
 				}
 				return
+			}
+			if conn.dcID <= 0 && res.NegotiatedDC >= 1 && res.NegotiatedDC <= 5 {
+				conn.dcID = res.NegotiatedDC
 			}
 			g.saveAuthKey(ctx, res.Key, res.ServerSalt)
 			continue

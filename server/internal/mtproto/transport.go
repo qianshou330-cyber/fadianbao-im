@@ -80,14 +80,7 @@ func acceptMTProtoConn(raw net.Conn) (*mtConn, string, error) {
 	}
 	obfsRW, meta, err := obfuscated2.Accept(preConn, nil)
 	if err == nil {
-		reqDC := int(int16(meta.DC))
-		if reqDC < 0 {
-			reqDC = -reqDC
-		}
-		// Strip test-mode offset (10000) if a client sends test DC ID
-		if reqDC > 10000 {
-			reqDC -= 10000
-		}
+		reqDC := normalizeClientDC(int(int16(meta.DC)))
 		switch meta.Protocol {
 		case [4]byte{0xef, 0xef, 0xef, 0xef}:
 			c := newMTConn(raw, obfsRW, obfsRW, &codec.Abridged{})
