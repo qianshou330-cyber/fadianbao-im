@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net"
 	"net/url"
 	"strings"
@@ -276,6 +277,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
+		log.Printf("[mtproto] auth.signIn ok uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, u, u.UID, true),
 		}, true, nil
@@ -465,19 +467,23 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 // (crypto.KeysV1 + AES-256-IGE + SHA1 msg_key) under the permanent auth key.
 func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRequest) (bin.Encoder, bool, error) {
 	if r.session == nil || req.PermAuthKeyID == 0 {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=nil_session_or_perm")
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 	enc := req.EncryptedMessage
 	// Wire format: perm_auth_key_id(8) + msg_key(16) + aes_ige_blocks(>=48, multiple of 16)
 	if len(enc) < 24+48 || (len(enc)-24)%aes.BlockSize != 0 {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=bad_len len=%d perm=%d temp=%d", len(enc), req.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 	encPermID := int64(binary.LittleEndian.Uint64(enc[0:8]))
 	if encPermID != req.PermAuthKeyID {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=perm_mismatch enc=%d req=%d", encPermID, req.PermAuthKeyID)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 	permEntry, ok := g.lookupAuthKey(r.ctx, req.PermAuthKeyID)
 	if !ok || permEntry == nil {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=perm_not_found perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 
@@ -495,26 +501,31 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 	// Plaintext envelope: random(16) + msg_id(8) + seq_no(4) + msg_len(4) + body + padding(0..15)
 	msgLen := int(binary.LittleEndian.Uint32(plain[28:32]))
 	if msgLen < 40 || 32+msgLen > len(plain) || len(plain)-(32+msgLen) >= aes.BlockSize {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=bad_msglen msgLen=%d plainLen=%d perm=%d temp=%d", msgLen, len(plain), req.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 	expectedMsgKey := crypto.MessageKeyV1(plain[:32+msgLen])
 	if subtle.ConstantTimeCompare(expectedMsgKey[:], msgKey[:]) != 1 {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=mac_mismatch perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 
 	var inner crypto.BindAuthKeyInner
 	innerBuf := &bin.Buffer{Buf: plain[32 : 32+msgLen]}
 	if err := inner.Decode(innerBuf); err != nil {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=inner_decode err=%v", err)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 	if inner.Nonce != req.Nonce ||
 		inner.PermAuthKeyID != req.PermAuthKeyID ||
 		inner.TempAuthKeyID != r.session.AuthKeyID64 ||
 		inner.TempSessionID != r.session.SessionID {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=field_mismatch perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
 
 	g.linkTempToPermKey(r.ctx, r.session, req.PermAuthKeyID)
+	log.Printf("[mtproto] bindTempAuthKey ok perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
 	return &tg.BoolTrue{}, true, nil
 }
 

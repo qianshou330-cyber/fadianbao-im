@@ -600,10 +600,12 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 
 	conn, protoName, err := acceptMTProtoConn(raw)
 	if err != nil {
+		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			log.Printf("[mtproto] accept failed remote=%s err=%v", raw.RemoteAddr(), err)
+		}
 		return
 	}
 	defer conn.Close()
-	_ = protoName
 
 	connSessions := make(map[sessionKey]struct{})
 	defer func() {
@@ -675,7 +677,8 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			if conn.dcID <= 0 && res.NegotiatedDC >= 1 && res.NegotiatedDC <= 5 {
 				conn.dcID = res.NegotiatedDC
 			}
-			g.saveAuthKey(ctx, res.Key, res.ServerSalt)
+			entry := g.saveAuthKey(ctx, res.Key, res.ServerSalt)
+			log.Printf("[mtproto] dh ok remote=%s proto=%s dc=%d key=%d", conn.RemoteAddr(), protoName, res.NegotiatedDC, entry.KeyID64)
 			continue
 		}
 
