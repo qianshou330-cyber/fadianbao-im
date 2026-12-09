@@ -126,3 +126,94 @@ func TestAndroidTgnetDHWithUnencryptedMsgsAckAndNegativeTempDC(t *testing.T) {
 		t.Fatalf("Case 2 encrypted help.getConfig after media-temp DH+msgs_ack failed: %v", err)
 	}
 }
+
+func TestIOSBindTempAuthKeyZeroSaltTimeFix(t *testing.T) {
+	_, _, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	pubKeys := []exchange.PublicKey{{RSA: &privKey.PublicKey}}
+	cip := crypto.NewClientCipher(rand.Reader)
+	msgIDGen := proto.NewMessageIDGen(clock.System.Now)
+
+	// 1. Permanent DH key on DC 1
+	permConn := dialObfs2Abridged(t, addr, 1)
+	defer permConn.Close()
+	permRes, err := exchange.NewExchanger(permConn, 1).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("iOS permanent DH failed: %v", err)
+	}
+
+	// 2. Temporary DH key on DC 1, then reuse the same TCP connection for _bindMtProto
+	tempConn := dialObfs2Abridged(t, addr, 1)
+	defer tempConn.Close()
+	tempRes, err := exchange.NewExchanger(tempConn, 1).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		WithTempMode(86400).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("iOS temporary DH failed: %v", err)
+	}
+
+	// 3. Replicate MTProtoKit MTProto.m:923 + 1427: send encrypted ping with Salt=0
+	sessID := int64(0x3141592653589793)
+	pingMsgID := msgIDGen.New(proto.MessageFromClient)
+	var pingBody bin.Buffer
+	if err := (&mt.PingRequest{PingID: 987654321}).Encode(&pingBody); err != nil {
+		t.Fatalf("encode ping: %v", err)
+	}
+	var out bin.Buffer
+	if err := cip.Encrypt(tempRes.AuthKey, crypto.EncryptedMessageData{
+		SessionID:              sessID,
+		Salt:                   0, // intentionally 0 as sent by MTProtoKit _bindMtProto
+		MessageID:              pingMsgID,
+		SeqNo:                  0,
+		MessageDataLen:         int32(pingBody.Len()),
+		MessageDataWithPadding: pingBody.Copy(),
+	}, &out); err != nil {
+		t.Fatalf("encrypt salt=0 ping: %v", err)
+	}
+	if err := tempConn.Send(ctx, &out); err != nil {
+		t.Fatalf("send salt=0 ping: %v", err)
+	}
+
+	// 4. Server MUST reply with mt.BadServerSalt (error 48) carrying non-zero NewServerSalt
+	var respBuf bin.Buffer
+	if err := tempConn.Recv(ctx, &respBuf); err != nil {
+		t.Fatalf("recv after salt=0 ping: %v", err)
+	}
+	encResp := &crypto.EncryptedMessage{}
+	if err := encResp.DecodeWithoutCopy(&respBuf); err != nil {
+		t.Fatalf("decode encrypted bad_server_salt: %v", err)
+	}
+	plainResp, err := cip.Decrypt(tempRes.AuthKey, encResp)
+	if err != nil {
+		t.Fatalf("decrypt bad_server_salt: %v", err)
+	}
+	var badSalt mt.BadServerSalt
+	if err := badSalt.Decode(&bin.Buffer{Buf: plainResp.Data()}); err != nil {
+		t.Fatalf("expected mt.BadServerSalt (#edab447b) for Salt=0 ping, got decode err=%v raw=%x", err, plainResp.Data())
+	}
+	if badSalt.ErrorCode != 48 || badSalt.BadMsgID != pingMsgID || badSalt.NewServerSalt == 0 {
+		t.Fatalf("unexpected BadServerSalt payload: %+v (want code=48, badMsgID=%d, non-zero salt)", badSalt, pingMsgID)
+	}
+
+	// 5. Using the returned NewServerSalt, help.getConfig succeeds immediately on the same connection
+	var seq int32
+	_, cfgBytes := sendEncryptedRPC(t, ctx, tempConn, cip, tempRes.AuthKey, badSalt.NewServerSalt, sessID, &seq, msgIDGen, &tg.HelpGetConfigRequest{})
+	var cfg tg.Config
+	if err := cfg.Decode(&bin.Buffer{Buf: cfgBytes}); err != nil {
+		t.Fatalf("help.getConfig with adopted NewServerSalt failed: %v", err)
+	}
+	_ = permRes
+}
+

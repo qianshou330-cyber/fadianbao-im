@@ -694,12 +694,29 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		}
 		plain, err := g.cipher.Decrypt(entry.Key, encMsg)
 		if err != nil {
+			log.Printf("[mtproto] decrypt failed remote=%s key=%d err=%v", conn.RemoteAddr(), authKeyID64, err)
 			_ = g.sendProtoError(ctx, conn, codec.CodeAuthKeyNotFound)
 			continue
 		}
 
 		sess, _ := g.ensureLiveSession(plain.SessionID, entry, conn)
 		connSessions[sess.key()] = struct{}{}
+
+		// MTProto 2.0 spec: when a client sends Salt=0 (notably iOS MTProtoKit's
+		// _bindMtProto time-fix ping when initializing an explicit temporary auth key
+		// before auth.bindTempAuthKey), replying with Pong leaves the client's salt
+		// table empty and livelocks in an infinite ping/pong loop. Return
+		// bad_server_salt (#edab447b, error 48) with sess.Salt so the client adopts
+		// the server salt immediately and proceeds to bind/RPC.
+		if plain.Salt == 0 && sess.Salt != 0 {
+			_ = g.sendEncrypted(ctx, sess, proto.MessageServerResponse, false, &mt.BadServerSalt{
+				BadMsgID:      plain.MessageID,
+				BadMsgSeqno:   int(plain.SeqNo),
+				ErrorCode:     48,
+				NewServerSalt: sess.Salt,
+			})
+			continue
+		}
 
 		sess.mu.Lock()
 		needCreated := !sess.sentCreated
