@@ -276,6 +276,47 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLang(), fdbEnLang()}}, true, nil
 
+	case 0x800fd57d: // Legacy Android no-arg langpack.getLanguages
+		_, _ = r.buf.ID()
+		return &tg.LangPackLanguageVector{Elems: []tg.LangPackLanguage{fdbZhHansLang(), fdbEnLang()}}, true, nil
+
+	case tg.PremiumGetBoostsStatusRequestTypeID:
+		var req tg.PremiumGetBoostsStatusRequest
+		_ = req.Decode(r.buf)
+		res := &tg.PremiumBoostsStatus{Level: 1, Boosts: 1, CurrentLevelBoosts: 0}
+		res.SetNextLevelBoosts(1)
+		return res, true, nil
+
+	case tg.PremiumGetMyBoostsRequestTypeID:
+		var req tg.PremiumGetMyBoostsRequest
+		_ = req.Decode(r.buf)
+		return &tg.PremiumMyBoosts{}, true, nil
+
+	case tg.MessagesGetOnlinesRequestTypeID:
+		var req tg.MessagesGetOnlinesRequest
+		_ = req.Decode(r.buf)
+		return &tg.ChatOnlines{Onlines: 1}, true, nil
+
+	case tg.MessagesGetSavedHistoryRequestTypeID:
+		var req tg.MessagesGetSavedHistoryRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesMessages{}, true, nil
+
+	case tg.MessagesGetMessagesReactionsRequestTypeID:
+		var req tg.MessagesGetMessagesReactionsRequest
+		_ = req.Decode(r.buf)
+		return &tg.Updates{}, true, nil
+
+	case tg.ContactsGetBirthdaysRequestTypeID:
+		var req tg.ContactsGetBirthdaysRequest
+		_ = req.Decode(r.buf)
+		return &tg.ContactsContactBirthdays{}, true, nil
+
+	case tg.AccountGetWebBrowserSettingsRequestTypeID:
+		var req tg.AccountGetWebBrowserSettingsRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountWebBrowserSettings{Hash: 1}, true, nil
+
 	case tg.LangpackGetLanguageRequestTypeID:
 		var req tg.LangpackGetLanguageRequest
 		_ = req.Decode(r.buf)
@@ -1463,6 +1504,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
 		{Key: "wallet_enabled", Value: &tg.JSONBool{Value: false}},
+		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
 		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "todo_items_max", Value: &tg.JSONNumber{Value: 30}},
 		{Key: "todo_title_length_max", Value: &tg.JSONNumber{Value: 128}},
