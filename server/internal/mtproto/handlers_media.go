@@ -339,12 +339,16 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		kind := "file"
 		for _, attr := range media.Attributes {
 			switch a := attr.(type) {
+			case *tg.DocumentAttributeSticker:
+				kind = "sticker"
 			case *tg.DocumentAttributeAudio:
 				if a.Voice {
 					kind = "voice"
 				}
 			case *tg.DocumentAttributeVideo:
-				kind = "video"
+				if kind != "sticker" {
+					kind = "video"
+				}
 			}
 		}
 		if kind == "file" && isImageUploadedDocument(media) {
@@ -375,18 +379,20 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if w > 0 && h > 0 && strings.HasPrefix(mf.MimeType, "image/") {
 			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 		}
-		return &tg.MessageMediaDocument{
-			Document: &tg.Document{
-				ID:            did,
-				AccessHash:    g.idMap.AccessHash("doc", did),
-				FileReference: []byte("fdb"),
-				Date:          int(mf.CreatedAt.Unix()),
-				MimeType:      mf.MimeType,
-				Size:          mf.SizeBytes,
-				DCID:          dcID,
-				Attributes:    attrs,
-			},
-		}, true, nil
+		doc := &tg.Document{
+			ID:            did,
+			AccessHash:    g.idMap.AccessHash("doc", did),
+			FileReference: []byte("fdb"),
+			Date:          int(mf.CreatedAt.Unix()),
+			MimeType:      mf.MimeType,
+			Size:          mf.SizeBytes,
+			DCID:          dcID,
+			Attributes:    attrs,
+		}
+		if strings.EqualFold(mf.MimeType, "application/x-tgsticker") && len(defaultStickerVectorThumb) > 0 {
+			doc.SetThumbs([]tg.PhotoSizeClass{&tg.PhotoPathSize{Type: "j", Bytes: append([]byte(nil), defaultStickerVectorThumb...)}})
+		}
+		return &tg.MessageMediaDocument{Document: doc}, true, nil
 
 	case *tg.InputMediaPhoto:
 		if ip, ok := media.ID.(*tg.InputPhoto); ok {
@@ -404,8 +410,8 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 
 	case *tg.InputMediaDocument:
 		if idoc, ok := media.ID.(*tg.InputDocument); ok {
-			if item, ok := builtinStickerByID[idoc.ID]; ok {
-				return &tg.MessageMediaDocument{Document: g.buildStickerDocument(item, dcID)}, true, nil
+			if doc, ok := g.lookupAnyStickerDocument(r.ctx, me.UID, idoc.ID, dcID); ok {
+				return &tg.MessageMediaDocument{Document: doc}, true, nil
 			}
 			goFileID := g.idMap.ResolveGoFileID(idoc.ID)
 			if goFileID != "" {
@@ -450,12 +456,26 @@ func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
 }
 
 func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
-	// 1. Fast zero-disk RAM path for embedded 60fps animated .tgs stickers & sticker set thumbs!
+	// 1. Fast zero-disk RAM path for embedded 60fps animated .tgs stickers, DB stickers, built-in GIFs & sticker set thumbs!
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
 		if raw, ok := lookupBuiltinStickerBytes(loc.ID); ok {
 			return &tg.UploadFile{
 				Type:  &tg.StorageFilePartial{},
+				Mtime: builtinStickerInstall,
+				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+			}, true, nil
+		}
+		if raw, ok := g.lookupDBStickerBytes(ctx, loc.ID); ok {
+			return &tg.UploadFile{
+				Type:  &tg.StorageFilePartial{},
+				Mtime: builtinStickerInstall,
+				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+			}, true, nil
+		}
+		if raw, ok := g.lookupBuiltinGIFBytesByDocID(loc.ID); ok {
+			return &tg.UploadFile{
+				Type:  &tg.StorageFileGif{},
 				Mtime: builtinStickerInstall,
 				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
 			}, true, nil
@@ -468,10 +488,33 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 		case *tg.InputStickerSetShortName:
 			if p, ok := builtinPackByShort[ss.ShortName]; ok {
 				setID = p.SetID
+			} else {
+				g.refreshDBStickerCache(ctx, "")
+				g.dbStickerMu.RLock()
+				if dp, ok := g.dbStickerByShort[strings.ToLower(strings.TrimSpace(ss.ShortName))]; ok {
+					setID = dbStickerSetID(dp.PackID)
+				}
+				g.dbStickerMu.RUnlock()
+			}
+		case *tg.InputStickerSetDice:
+			if dp, ok := builtinDicePacks[strings.TrimSpace(ss.Emoticon)]; ok {
+				setID = dp.SetID
 			}
 		}
 		if p, ok := builtinPackByID[setID]; ok && len(p.Items) > 0 {
 			if raw, ok := lookupBuiltinStickerBytes(p.Items[0].DocID); ok {
+				return &tg.UploadFile{
+					Type:  &tg.StorageFilePartial{},
+					Mtime: builtinStickerInstall,
+					Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+				}, true, nil
+			}
+		}
+		g.dbStickerMu.RLock()
+		dp, hasDB := g.dbStickerBySetID[setID]
+		g.dbStickerMu.RUnlock()
+		if hasDB && len(dp.Items) > 0 {
+			if raw, _ := g.readDBStickerBytes(ctx, dp.Items[0]); len(raw) > 0 {
 				return &tg.UploadFile{
 					Type:  &tg.StorageFilePartial{},
 					Mtime: builtinStickerInstall,

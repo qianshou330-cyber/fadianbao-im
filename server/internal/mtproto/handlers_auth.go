@@ -20,6 +20,7 @@ import (
 	"github.com/gotd/ige"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"golang.org/x/crypto/bcrypt"
@@ -233,7 +234,13 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				if rpcCode == "" {
 					rpcCode = "SMS_SEND_FAILED"
 				}
-				return nil, true, tgerr.New(smsErr.Status, rpcCode)
+				code := smsErr.Status
+				if strings.HasPrefix(rpcCode, "FLOOD_WAIT_") {
+					code = 420
+				} else if rpcCode == "PHONE_NUMBER_OCCUPIED" || code == 409 {
+					code = 400
+				}
+				return nil, true, tgerr.New(code, rpcCode)
 			}
 			norm, _ := api.NormalizeChinaPhone(mobile)
 			return &tg.AuthSentCode{
@@ -265,6 +272,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		u, err := g.store.GetUserByUsernameOrPhone(r.ctx, login)
 		if err != nil || u == nil {
+			if normPhone, ok := api.NormalizeChinaPhone(login); ok && normPhone != login {
+				u, err = g.store.GetUserByUsernameOrPhone(r.ctx, normPhone)
+			}
+		}
+		if err != nil || u == nil {
 			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_NUMBER_UNOCCUPIED")
 		}
@@ -277,6 +289,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
+		g.recordMTProtoUserSession(r, u.UID)
 		log.Printf("[mtproto] auth.signIn ok uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, u, u.UID, true),
@@ -323,7 +336,13 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			var regErr *api.RegisterError
 			if errors.As(err, &regErr) {
 				if regErr.RPCCode != "" {
-					return nil, true, tgerr.New(regErr.Status, regErr.RPCCode)
+					code := regErr.Status
+					if strings.HasPrefix(regErr.RPCCode, "FLOOD_WAIT_") {
+						code = 420
+					} else if regErr.RPCCode == "PHONE_NUMBER_OCCUPIED" || code == 409 {
+						code = 400
+					}
+					return nil, true, tgerr.New(code, regErr.RPCCode)
 				}
 				switch {
 				case strings.Contains(regErr.Message, "已被占用"), strings.Contains(regErr.Message, "已被注册"):
@@ -342,6 +361,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		g.idMap.RegisterUser(res.User)
 		g.bindSessionUser(r.ctx, r.session, res.User.UID)
+		g.recordMTProtoUserSession(r, res.User.UID)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, res.User, res.User.UID, true),
 		}, true, nil
@@ -349,6 +369,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 	case tg.AuthLogOutRequestTypeID:
 		var req tg.AuthLogOutRequest
 		_ = req.Decode(r.buf)
+		if uid := r.session.getUserUID(); uid != "" {
+			_, _, _, _, _, _, dbSid := r.session.getClientMeta()
+			if dbSid != "" {
+				_ = g.store.RevokeSession(r.ctx, uid, dbSid)
+			}
+		}
 		g.bindSessionUser(r.ctx, r.session, "")
 		return &tg.AuthLoggedOut{}, true, nil
 
@@ -359,10 +385,13 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		var req tg.AuthResetAuthorizationsRequest
 		_ = req.Decode(r.buf)
-		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, "")
+		_, _, _, _, _, _, keepSid := r.session.getClientMeta()
+		// Fetch active sessions BEFORE revoking so live WS sessions are actually kicked!
+		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
+		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, keepSid)
 		if g.hub != nil {
-			if sessions, err := g.store.ListSessions(r.ctx, u.UID); err == nil {
-				for _, s := range sessions {
+			for _, s := range sessions {
+				if s.SessionID != keepSid {
 					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
 				}
 			}
@@ -370,10 +399,154 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		g.kickOtherUserSessions(r.ctx, u.UID, r.session)
 		return &tg.BoolTrue{}, true, nil
 
+	// A5: QR Code Login (Desktop exports token -> Mobile scans & accepts -> Desktop receives UpdateLoginToken & completes login)
 	case tg.AuthExportLoginTokenRequestTypeID:
 		var req tg.AuthExportLoginTokenRequest
-		_ = req.Decode(r.buf)
-		return nil, true, tgerr.New(400, "QR_LOGIN_DISABLED_USE_PASSWORD")
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		now := time.Now()
+		g.qrLoginMu.Lock()
+		// Prune expired QR tokens and check if this session already has an accepted/active token.
+		var existing *qrLoginEntry
+		for k, entry := range g.qrLoginTokens {
+			if now.After(entry.ExpiresAt) {
+				delete(g.qrLoginTokens, k)
+				continue
+			}
+			if entry.WaiterSession == r.session {
+				existing = entry
+			}
+		}
+		if existing != nil && existing.AcceptedUID != "" {
+			acceptedUID := existing.AcceptedUID
+			delete(g.qrLoginTokens, hex.EncodeToString(existing.Token))
+			g.qrLoginMu.Unlock()
+			u, err := g.store.GetUserByUID(r.ctx, acceptedUID)
+			if err != nil || u == nil || u.Status != "active" {
+				return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
+			}
+			g.bindSessionUser(r.ctx, r.session, u.UID)
+			g.recordMTProtoUserSession(r, u.UID)
+			return &tg.AuthLoginTokenSuccess{
+				Authorization: &tg.AuthAuthorization{
+					User: g.mapUser(r.ctx, u, u.UID, true),
+				},
+			}, true, nil
+		}
+		tok := make([]byte, 32)
+		if _, err := rand.Read(tok); err != nil {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(500, "AUTH_TOKEN_FAILED")
+		}
+		exp := now.Add(60 * time.Second)
+		g.qrLoginTokens[hex.EncodeToString(tok)] = &qrLoginEntry{
+			Token:         tok,
+			WaiterSession: r.session,
+			ExpiresAt:     exp,
+		}
+		g.qrLoginMu.Unlock()
+		return &tg.AuthLoginToken{
+			Expires: int(exp.Unix()),
+			Token:   tok,
+		}, true, nil
+
+	case tg.AuthAcceptLoginTokenRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AuthAcceptLoginTokenRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		tokKey := hex.EncodeToString(req.Token)
+		now := time.Now()
+		g.qrLoginMu.Lock()
+		entry, ok := g.qrLoginTokens[tokKey]
+		if !ok || entry == nil || now.After(entry.ExpiresAt) {
+			delete(g.qrLoginTokens, tokKey)
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(400, "AUTH_TOKEN_EXPIRED")
+		}
+		if entry.AcceptedUID != "" && entry.AcceptedUID != me.UID {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(400, "AUTH_TOKEN_ALREADY_ACCEPTED")
+		}
+		entry.AcceptedUID = me.UID
+		waiter := entry.WaiterSession
+		g.qrLoginMu.Unlock()
+
+		// Notify waiting Desktop session immediately via UpdateLoginToken so it calls exportLoginToken again!
+		if waiter != nil && waiter.getConn() != nil {
+			_ = g.sendEncrypted(r.ctx, waiter, proto.MessageFromServer, true, &tg.UpdateShort{
+				Update: &tg.UpdateLoginToken{},
+				Date:   int(now.Unix()),
+			})
+		}
+		var devModel, sysVer, appVer, plat string
+		var apiID int
+		if waiter != nil {
+			apiID, devModel, sysVer, appVer, plat, _, _ = waiter.getClientMeta()
+		}
+		if devModel == "" {
+			devModel = "发电报扫码客户端"
+		}
+		if plat == "" {
+			plat = "Desktop"
+		}
+		if sysVer == "" {
+			sysVer = plat
+		}
+		if appVer == "" {
+			appVer = "4.0.5"
+		}
+		if apiID <= 0 {
+			apiID = 2040
+		}
+		return &tg.Authorization{
+			OfficialApp:   true,
+			Hash:          g.sessionHash(tokKey),
+			DeviceModel:   devModel,
+			Platform:      plat,
+			SystemVersion: sysVer,
+			APIID:         apiID,
+			AppName:       "FaDianBao",
+			AppVersion:    appVer,
+			DateCreated:   int(now.Unix()),
+			DateActive:    int(now.Unix()),
+			IP:            g.remoteIP(r),
+			Country:       "私有加密节点",
+		}, true, nil
+
+	case tg.AuthImportLoginTokenRequestTypeID:
+		var req tg.AuthImportLoginTokenRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		tokKey := hex.EncodeToString(req.Token)
+		now := time.Now()
+		g.qrLoginMu.Lock()
+		entry, ok := g.qrLoginTokens[tokKey]
+		if !ok || entry == nil || now.After(entry.ExpiresAt) || entry.AcceptedUID == "" {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(400, "AUTH_TOKEN_EXPIRED")
+		}
+		acceptedUID := entry.AcceptedUID
+		delete(g.qrLoginTokens, tokKey)
+		g.qrLoginMu.Unlock()
+
+		u, err := g.store.GetUserByUID(r.ctx, acceptedUID)
+		if err != nil || u == nil || u.Status != "active" {
+			return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
+		}
+		g.bindSessionUser(r.ctx, r.session, u.UID)
+		g.recordMTProtoUserSession(r, u.UID)
+		return &tg.AuthLoginTokenSuccess{
+			Authorization: &tg.AuthAuthorization{
+				User: g.mapUser(r.ctx, u, u.UID, true),
+			},
+		}, true, nil
 
 	case tg.AccountGetWebAuthorizationsRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {
@@ -395,35 +568,67 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		_ = req.Decode(r.buf)
 		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
 		now := int(time.Now().Unix())
+		apiID, devModel, sysVer, appVer, plat, createdAt, curDBSid := r.session.getClientMeta()
+		if devModel == "" {
+			devModel = "发电报客户端"
+		}
+		if plat == "" {
+			plat = "FaDianBao"
+		}
+		if sysVer == "" {
+			sysVer = plat
+		}
+		if appVer == "" {
+			appVer = "4.0.5"
+		}
+		if apiID <= 0 {
+			apiID = 2040
+		}
+		createdTS := now
+		if !createdAt.IsZero() {
+			createdTS = int(createdAt.Unix())
+		}
+		ipAddr := g.remoteIP(r)
+		if ipAddr == "" {
+			ipAddr = "127.0.0.1"
+		}
 		auths := []tg.Authorization{
 			{
 				Current:       true,
 				OfficialApp:   true,
 				Hash:          0,
-				DeviceModel:   "发电报原生桌面端",
-				Platform:      "Windows",
-				SystemVersion: "Windows x64",
-				APIID:         2040,
+				DeviceModel:   devModel,
+				Platform:      plat,
+				SystemVersion: sysVer,
+				APIID:         apiID,
 				AppName:       "FaDianBao",
-				AppVersion:    "4.0.0",
-				DateCreated:   now,
+				AppVersion:    appVer,
+				DateCreated:   createdTS,
 				DateActive:    now,
-				IP:            "127.0.0.1",
+				IP:            ipAddr,
 				Country:       "私有加密节点",
 			},
 		}
 		for _, s := range sessions {
-			if s.RevokedAt != nil {
+			if s.RevokedAt != nil || (curDBSid != "" && s.SessionID == curDBSid) {
 				continue
+			}
+			sv := s.SystemVersion
+			if sv == "" {
+				sv = s.Platform
+			}
+			av := s.AppVersion
+			if av == "" {
+				av = "4.0.5"
 			}
 			auths = append(auths, tg.Authorization{
 				Hash:          g.sessionHash(s.SessionID),
 				DeviceModel:   s.DeviceName,
 				Platform:      s.Platform,
-				SystemVersion: s.Platform,
+				SystemVersion: sv,
 				APIID:         2040,
 				AppName:       "发电报",
-				AppVersion:    "3.4.2",
+				AppVersion:    av,
 				DateCreated:   int(s.CreatedAt.Unix()),
 				DateActive:    int(s.LastActiveAt.Unix()),
 				IP:            s.IPAddr,
@@ -460,6 +665,33 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
+}
+
+func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
+	if r == nil || r.session == nil || uid == "" || g.store == nil {
+		return
+	}
+	_, devModel, sysVer, appVer, plat, _, existingSid := r.session.getClientMeta()
+	if devModel == "" {
+		devModel = "发电报客户端"
+	}
+	if plat == "" {
+		plat = "mtproto"
+	}
+	sid := existingSid
+	if sid == "" {
+		sid = "mt_" + hex.EncodeToString(binary.LittleEndian.AppendUint64(nil, uint64(r.session.AuthKeyID64)))
+		r.session.setDBSessionID(sid)
+	}
+	_ = g.store.CreateSession(r.ctx, &models.UserSession{
+		SessionID:     sid,
+		UID:           uid,
+		DeviceName:    devModel,
+		Platform:      plat,
+		SystemVersion: sysVer,
+		AppVersion:    appVer,
+		IPAddr:        g.remoteIP(r),
+	})
 }
 
 // handleBindTempAuthKey implements MTProto 2.0 PFS temporary-to-permanent auth key binding
@@ -579,6 +811,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		Self:          isSelf,
 		Contact:       isContact && !isSelf,
 		MutualContact: isContact && !isSelf,
+		Premium:       isSelf,
 		FirstName:     firstName,
 		Username:      username,
 		Phone:         u.Phone,
@@ -587,9 +820,16 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	}
 	if fileID := extractMediaFileIDFromURL(u.AvatarURL); fileID != "" {
 		pid := g.idMap.FileID(fileID)
+		hasVideo := false
+		if g.store != nil {
+			if mf, err := g.store.GetMediaFile(ctx, fileID); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+				hasVideo = true
+			}
+		}
 		res.Photo = &tg.UserProfilePhoto{
-			PhotoID: pid,
-			DCID:    g.dcFromCtx(ctx),
+			HasVideo: hasVideo,
+			PhotoID:  pid,
+			DCID:     g.dcFromCtx(ctx),
 		}
 	}
 	return res

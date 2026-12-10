@@ -341,20 +341,85 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 	}
 	cp := *sess
 	m.sessions[sess.SessionID] = &cp
+	if sess.UID != "" {
+		// Retain at most 3 concurrent active sessions per (uid, platform, device_name).
+		if sess.Platform != "" && sess.DeviceName != "" {
+			var sameDev []*models.UserSession
+			for _, existing := range m.sessions {
+				if existing.UID == sess.UID && existing.RevokedAt == nil &&
+					existing.Platform == sess.Platform && existing.DeviceName == sess.DeviceName {
+					sameDev = append(sameDev, existing)
+				}
+			}
+			if len(sameDev) > 3 {
+				sort.Slice(sameDev, func(i, j int) bool {
+					if !sameDev[i].LastActiveAt.Equal(sameDev[j].LastActiveAt) {
+						return sameDev[i].LastActiveAt.After(sameDev[j].LastActiveAt)
+					}
+					return sameDev[i].CreatedAt.After(sameDev[j].CreatedAt)
+				})
+				for _, old := range sameDev[3:] {
+					if old.SessionID == sess.SessionID {
+						continue
+					}
+					t := now
+					old.RevokedAt = &t
+				}
+			}
+		}
+		// Cap active sessions per user at 20 (revoke oldest excess).
+		var active []*models.UserSession
+		for _, s := range m.sessions {
+			if s.UID == sess.UID && s.RevokedAt == nil {
+				active = append(active, s)
+			}
+		}
+		if len(active) > 20 {
+			sort.Slice(active, func(i, j int) bool {
+				if !active[i].LastActiveAt.Equal(active[j].LastActiveAt) {
+					return active[i].LastActiveAt.After(active[j].LastActiveAt)
+				}
+				return active[i].CreatedAt.After(active[j].CreatedAt)
+			})
+			for _, old := range active[20:] {
+				if old.SessionID == sess.SessionID {
+					continue
+				}
+				t := now
+				old.RevokedAt = &t
+			}
+		}
+	}
 	return nil
 }
 
 func (m *MemoryStore) ListSessions(_ context.Context, uid string) ([]models.UserSession, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	cutoff := time.Now().Add(-14 * 24 * time.Hour)
 	var out []models.UserSession
 	for _, s := range m.sessions {
-		if s.UID == uid && s.RevokedAt == nil {
+		if s.UID == uid && s.RevokedAt == nil && !s.LastActiveAt.Before(cutoff) {
 			out = append(out, *s)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastActiveAt.After(out[j].LastActiveAt) })
 	return out, nil
+}
+
+func (m *MemoryStore) RevokeStaleSessions(_ context.Context, cutoff time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	count := 0
+	for _, s := range m.sessions {
+		if s.RevokedAt == nil && s.LastActiveAt.Before(cutoff) {
+			t := now
+			s.RevokedAt = &t
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (m *MemoryStore) TouchSession(_ context.Context, sessionID string) error {
@@ -523,6 +588,9 @@ func (m *MemoryStore) DeleteGroup(_ context.Context, groupID string) error {
 	}
 	delete(m.groupMemberSet, groupID)
 	delete(m.groupMutedMembers, groupID)
+	delete(m.groupMemberBannedRights, groupID)
+	delete(m.groupMemberBannedUntil, groupID)
+	delete(m.groupMemberPromotedBy, groupID)
 	delete(m.groups, groupID)
 	for tid, t := range m.forumTopics {
 		if t.GroupID == groupID {
@@ -646,6 +714,86 @@ func (m *MemoryStore) ListChannelPins(_ context.Context, channelID string, chann
 
 // --- Auto-Delete Expiry, Channel Views & Comments ---
 
+func (m *MemoryStore) finalizeMemoryDeletionsLocked(expired []models.AuditMessage) {
+	if len(expired) == 0 {
+		return
+	}
+	deletedSet := make(map[string]struct{}, len(expired))
+	affectedChannels := make(map[string]struct{})
+	for i := range expired {
+		id := expired[i].MessageID
+		deletedSet[id] = struct{}{}
+		affectedChannels[memChannelKey(expired[i].ChannelID, expired[i].ChannelType)] = struct{}{}
+		// Capture existing TGMsgID BEFORE deleting mtproto_msg_ids mapping!
+		if tid, ok := m.mtprotoMsgGoToTG[id]; ok {
+			expired[i].TGMsgID = tid
+			delete(m.mtprotoMsgGoToTG, id)
+			delete(m.mtprotoMsgTGToGo, tid)
+		}
+		delete(m.reactions, id)
+		delete(m.channelComments, id)
+		delete(m.readReceipts, id)
+	}
+	// Prune m.messageOrder
+	newOrder := make([]string, 0, len(m.messageOrder))
+	for _, id := range m.messageOrder {
+		if _, ok := m.messages[id]; ok {
+			newOrder = append(newOrder, id)
+		}
+	}
+	m.messageOrder = newOrder
+	// Prune m.msgsByChannel buckets so ListChannelMessagesKeyset & ListDialogs never see stale deleted messages!
+	for ck := range affectedChannels {
+		bucket := m.msgsByChannel[ck]
+		if len(bucket) == 0 {
+			continue
+		}
+		kept := bucket[:0]
+		for _, msg := range bucket {
+			if _, dead := deletedSet[msg.MessageID]; !dead {
+				kept = append(kept, msg)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.msgsByChannel, ck)
+		} else {
+			m.msgsByChannel[ck] = kept
+		}
+	}
+	// Cascade-clean pins & polls referencing deleted messages.
+	for ck, p := range m.pinned {
+		if p != nil {
+			if _, dead := deletedSet[p.MessageID]; dead {
+				delete(m.pinned, ck)
+			}
+		}
+	}
+	for ck, list := range m.multiPins {
+		if len(list) == 0 {
+			continue
+		}
+		kept := make([]models.PinnedMessage, 0, len(list))
+		for _, p := range list {
+			if _, dead := deletedSet[p.MessageID]; !dead {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.multiPins, ck)
+		} else {
+			m.multiPins[ck] = kept
+		}
+	}
+	for pid, poll := range m.polls {
+		if poll != nil {
+			if _, dead := deletedSet[poll.MessageID]; dead {
+				delete(m.polls, pid)
+				delete(m.pollVotes, pid)
+			}
+		}
+	}
+}
+
 func (m *MemoryStore) DeleteExpiredMessages(_ context.Context, now time.Time) ([]models.AuditMessage, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -656,15 +804,7 @@ func (m *MemoryStore) DeleteExpiredMessages(_ context.Context, now time.Time) ([
 			delete(m.messages, id)
 		}
 	}
-	if len(expired) > 0 {
-		newOrder := make([]string, 0, len(m.messageOrder))
-		for _, id := range m.messageOrder {
-			if _, ok := m.messages[id]; ok {
-				newOrder = append(newOrder, id)
-			}
-		}
-		m.messageOrder = newOrder
-	}
+	m.finalizeMemoryDeletionsLocked(expired)
 	return expired, nil
 }
 
@@ -689,6 +829,10 @@ func (m *MemoryStore) DeleteMessagesByRetention(_ context.Context, now time.Time
 	for id, msg := range m.messages {
 		shouldDelete := false
 		if groupDays > 0 && msg.ChannelType == models.ChannelTypeGroup && !msg.CreatedAt.After(groupCutoff) {
+			// Exclude broadcast channels (kind == 'channel') from 3-day group retention!
+			if g := m.groups[msg.ChannelID]; g != nil && g.Kind == models.GroupKindChannel {
+				continue
+			}
 			shouldDelete = true
 		} else if privateDays > 0 && msg.ChannelType == models.ChannelTypePerson && !isSavedMessagesChannelID(msg.ChannelID) && !msg.CreatedAt.After(privateCutoff) {
 			shouldDelete = true
@@ -698,16 +842,81 @@ func (m *MemoryStore) DeleteMessagesByRetention(_ context.Context, now time.Time
 			delete(m.messages, id)
 		}
 	}
-	if len(expired) > 0 {
-		newOrder := make([]string, 0, len(m.messageOrder))
-		for _, id := range m.messageOrder {
-			if _, ok := m.messages[id]; ok {
-				newOrder = append(newOrder, id)
+	m.finalizeMemoryDeletionsLocked(expired)
+	return expired, nil
+}
+
+func (m *MemoryStore) DeleteUnreferencedMediaFiles(_ context.Context, fileIDs []string) ([]models.MediaFile, error) {
+	if len(fileIDs) == 0 {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[string]struct{}, len(fileIDs))
+	var deleted []models.MediaFile
+	for _, fid := range fileIDs {
+		fid = strings.TrimSpace(fid)
+		if fid == "" {
+			continue
+		}
+		if _, dup := seen[fid]; dup {
+			continue
+		}
+		seen[fid] = struct{}{}
+		mf, exists := m.mediaFiles[fid]
+		if !exists || mf == nil {
+			continue
+		}
+		stillUsed := false
+		for _, msg := range m.messages {
+			if strings.Contains(msg.PayloadJSON, fid) {
+				stillUsed = true
+				break
 			}
 		}
-		m.messageOrder = newOrder
+		if !stillUsed {
+			for _, u := range m.users {
+				if strings.Contains(u.AvatarURL, fid) {
+					stillUsed = true
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, g := range m.groups {
+				if strings.Contains(g.AvatarURL, fid) {
+					stillUsed = true
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, sp := range m.stickerPacks {
+				for _, it := range sp.Items {
+					if it.ID == fid || strings.Contains(it.MediaURL, fid) {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if stillUsed {
+			continue
+		}
+		deleted = append(deleted, *mf)
+		delete(m.mediaFiles, fid)
+		if mf.SHA256 != "" && m.mediaBySHA256[mf.SHA256] == fid {
+			delete(m.mediaBySHA256, mf.SHA256)
+		}
+		if tgFID, ok := m.mtprotoFileGoToTG[fid]; ok {
+			delete(m.mtprotoFileGoToTG, fid)
+			delete(m.mtprotoFileTGToGo, tgFID)
+		}
 	}
-	return expired, nil
+	return deleted, nil
 }
 
 func (m *MemoryStore) IncrementMessageViews(_ context.Context, messageID string) (int, error) {

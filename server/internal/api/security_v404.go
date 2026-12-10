@@ -32,10 +32,23 @@ func redactedSettings(s models.SystemSettings) models.SystemSettings {
 	return out
 }
 
+func maskSecretKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return "***"
+	}
+	return s[:3] + "***" + s[len(s)-4:]
+}
+
 // adminViewSettings prepares SystemSettings for the Admin Console, exposing non-secret
-// SMS fields (with env fallback visibility) while keeping SMSPassword write-only.
+// SMS fields (with env fallback visibility) while keeping SMSPassword write-only
+// and masking TranslateAPIKey.
 func (s *Server) adminViewSettings(cur models.SystemSettings) models.SystemSettings {
 	out := cur
+	out.TranslateAPIKey = maskSecretKey(cur.TranslateAPIKey)
 	resolved := resolveSMSConfig(cur, s.cfg)
 	out.SMSEnabled = resolved.Enabled
 	out.SMSGatewayURL = resolved.GatewayURL

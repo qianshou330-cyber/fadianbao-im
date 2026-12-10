@@ -68,9 +68,16 @@ import {
 import { seedMemoryBlob } from '../../util/mediaLoader';
 import { dispatchFdbV34Method } from './methodsV34';
 import {
-  BUILTIN_STICKER_SETS,
-  BUILTIN_STICKER_URL_BY_ID,
+  BUILTIN_STICKER_BY_ID,
   findBuiltinStickerSet,
+  getAllStickers,
+  getAllStickerSets,
+  getCustomEmojiSetsHash,
+  getCustomEmojiStickerSets,
+  getRegularStickerSets,
+  getStickerSetsHash,
+  loadRemoteStickerPacks,
+  resolveStickerAssetInfo,
 } from './stickers';
 import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
@@ -1689,10 +1696,19 @@ export async function dispatchFdbMethod(
 
       let uploadedVoiceBlob: Blob | undefined;
       if (sticker) {
+        const asset = resolveStickerAssetInfo('sticker', String(sticker.id || ''));
         payload.type = 7;
         payload.sticker_id = sticker.id;
         payload.emoji = sticker.emoji || '✨';
-        payload.mime_type = sticker.isLottie ? 'application/x-tgsticker' : 'image/webp';
+        payload.mime_type = asset?.mimeType
+          || (sticker.isLottie ? 'application/x-tgsticker' : (sticker.isVideo ? 'video/webm' : 'image/webp'));
+        if (asset?.format) payload.format = asset.format;
+        if (asset?.fileId) payload.file_id = asset.fileId;
+        if (asset?.fileName) payload.file_name = asset.fileName;
+        if (asset?.rawUrl && !asset.rawUrl.startsWith('./')) {
+          payload.url = asset.rawUrl;
+          payload.sticker_url = asset.rawUrl;
+        }
       } else if (attachment) {
         const blobUrl: string = attachment.blobUrl || attachment.compressedBlobUrl;
         let blob: Blob | undefined;
@@ -2394,13 +2410,13 @@ export async function dispatchFdbMethod(
       let mimeType = mediaUrlRegistry.get(url)?.mimeType || mediaUrlRegistry.get(baseKey)?.mimeType;
 
       if (!targetUrl) {
-        const stickerMatch = baseKey.match(/^(?:document|sticker|stickerSet)(\d+)$/);
+        const stickerMatch = baseKey.match(/^(?:document|sticker|stickerSet)(.+)$/);
         if (stickerMatch) {
-          const sid = stickerMatch[1];
-          const builtinUrl = BUILTIN_STICKER_URL_BY_ID.get(sid);
-          if (builtinUrl) {
-            targetUrl = builtinUrl;
-            mimeType = 'application/x-tgsticker';
+          const kind = baseKey.startsWith('stickerSet') ? 'stickerSet' : 'sticker';
+          const asset = resolveStickerAssetInfo(kind, stickerMatch[1]);
+          if (asset) {
+            targetUrl = asset.url;
+            mimeType = asset.mimeType;
           }
         }
       }
@@ -2520,22 +2536,31 @@ export async function dispatchFdbMethod(
 
     // --- Stickers & Emoji ---
     case 'fetchStickerSets': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
       return {
-        hash: 'fdb_v3',
-        sets: BUILTIN_STICKER_SETS,
+        hash: getStickerSetsHash(),
+        sets: getRegularStickerSets(),
       };
     }
     case 'fetchStickers': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
       const info = p?.stickerSet;
-      const found = findBuiltinStickerSet(info?.shortName, info?.id) || BUILTIN_STICKER_SETS[0];
+      const found = findBuiltinStickerSet(info?.shortName, info?.id) || getAllStickerSets()[0];
       return {
         set: found,
-        stickers: found.stickers || [],
-        packs: {},
+        stickers: found?.stickers || [],
+        packs: found?.packs || {},
       };
     }
     case 'fetchRecentStickers': {
-      const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
+      const all = getAllStickers();
       const res = await fdbClient.apiFetch<{ stickers?: { sticker_id: string }[] }>('/api/v1/stickers/user?kind=recent').catch(() => ({ stickers: [] }));
       const ids = (res?.stickers || []).map((x) => x.sticker_id);
       const matched = ids.length > 0
@@ -2558,7 +2583,10 @@ export async function dispatchFdbMethod(
       return true;
     }
     case 'fetchFavoriteStickers': {
-      const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
+      const all = getAllStickers();
       const res = await fdbClient.apiFetch<{ stickers?: { sticker_id: string }[] }>('/api/v1/stickers/user?kind=fave').catch(() => ({ stickers: [] }));
       if ((res?.stickers || []).length > 0) {
         faveStickerIds.clear();
@@ -2587,34 +2615,62 @@ export async function dispatchFdbMethod(
     }
     case 'searchStickers':
     case 'searchStickersGlobal': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
       const q = String(p?.query || '').trim().toLowerCase();
-      const all = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []);
+      const all = getAllStickers();
       const matched = q
-        ? all.filter((st) => (st.emoji || '').includes(q) || st.id.includes(q))
+        ? all.filter((st) => (st.emoji || '').includes(q) || st.id.toLowerCase().includes(q))
         : all;
+      const matchedSets = q
+        ? getRegularStickerSets().filter(
+          (set) => set.title.toLowerCase().includes(q) || set.shortName.toLowerCase().includes(q),
+        )
+        : [];
       const remoteRes = q
         ? await fdbClient.apiFetch<{ packs?: any[] }>(`/api/v1/stickers/search?q=${encodeURIComponent(q)}`).catch(() => ({ packs: [] }))
         : { packs: [] };
-      const remoteSets = (remoteRes?.packs || []).map((pk: any) => ({
-        id: pk.pack_id,
-        shortName: pk.pack_id,
-        title: pk.title || '自定义贴纸包',
-        count: (pk.items || []).length,
-        stickers: [],
-      }));
-      return { hash: `fdb_search_${matched.length}`, stickers: matched, sets: remoteSets };
+      const remoteSets = (remoteRes?.packs || []).map((pk: any) => {
+        const pid = String(pk.pack_id ?? pk.id ?? pk.name ?? '');
+        const existing = findBuiltinStickerSet(pk.name || pk.short_name, pid);
+        if (existing) return existing;
+        return {
+          id: pid,
+          accessHash: pid,
+          shortName: pk.name || pk.short_name || pid,
+          title: pk.title || '自定义贴纸包',
+          count: (pk.items || []).length,
+          stickers: [],
+        };
+      });
+      const mergedSets = [...matchedSets];
+      const seenSetIds = new Set(mergedSets.map((s) => s.id));
+      for (const rs of remoteSets) {
+        if (rs.id && !seenSetIds.has(rs.id)) {
+          seenSetIds.add(rs.id);
+          mergedSets.push(rs);
+        }
+      }
+      return { hash: `fdb_search_${matched.length}_${mergedSets.length}`, stickers: matched, sets: mergedSets };
     }
     case 'fetchFeaturedStickers': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
       return {
-        hash: 'fdb_feat',
+        hash: getStickerSetsHash(),
         isPremium: false,
-        sets: BUILTIN_STICKER_SETS,
+        sets: getRegularStickerSets(),
       };
     }
     case 'fetchStickersForEmoji': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
       const emoji = String(p?.emoji || '');
-      const matched = BUILTIN_STICKER_SETS.flatMap((s) => s.stickers || []).filter((st) => !emoji || st.emoji === emoji);
-      return { hash: 'fdb_emoji', stickers: matched };
+      const matched = getAllStickers().filter((st) => !emoji || st.emoji === emoji);
+      return { hash: `fdb_emoji_${matched.length}`, stickers: matched };
     }
 
     // --- Reactions & Polls ---
@@ -3577,10 +3633,21 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchCustomEmojiSets': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
       return {
-        hash: 'fdb_ce_0',
-        sets: [],
+        hash: getCustomEmojiSetsHash(),
+        sets: getCustomEmojiStickerSets(),
       };
+    }
+    case 'fetchCustomEmoji': {
+      await loadRemoteStickerPacks({
+        fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
+      });
+      const docIds: string[] = Array.isArray(p?.documentId) ? p.documentId.map(String) : [];
+      if (!docIds.length) return undefined;
+      return docIds.map((id) => BUILTIN_STICKER_BY_ID.get(id)).filter(Boolean);
     }
 
     // --- Safe Empty Returns for Non-IM / Telegram-Only Subsystems (Zero Console Errors) ---
@@ -3612,7 +3679,6 @@ export async function dispatchFdbMethod(
     case 'fetchTonConnectSessions':
     case 'fetchRecommendedChatFolders':
     case 'fetchCommunities':
-    case 'fetchCustomEmoji':
     case 'fetchFeaturedEmojiStickers':
     case 'fetchEmojiKeywords':
     case 'fetchUnreadPolls':

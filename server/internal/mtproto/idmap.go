@@ -270,6 +270,38 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 	return id
 }
 
+// LookupMsgID returns the existing MTProto message ID for goMsgID WITHOUT allocating a new ID.
+// Returns 0 if goMsgID has no assigned MTProto message ID.
+func (m *IDMapper) LookupMsgID(goMsgID string) int {
+	if goMsgID == "" {
+		return 0
+	}
+	m.mu.RLock()
+	if id, ok := m.msgGoToTG[goMsgID]; ok {
+		m.mu.RUnlock()
+		return id
+	}
+	st := m.st
+	m.mu.RUnlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		dbID, err := st.LookupMTProtoMsgID(ctx, goMsgID)
+		cancel()
+		if err == nil && dbID > 0 {
+			m.mu.Lock()
+			m.msgGoToTG[goMsgID] = dbID
+			m.msgTGToGo[dbID] = goMsgID
+			if dbID > m.nextMsgID {
+				m.nextMsgID = dbID
+			}
+			m.mu.Unlock()
+			return dbID
+		}
+	}
+	return 0
+}
+
 func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
 	if tgMsgID <= 0 {
 		return ""

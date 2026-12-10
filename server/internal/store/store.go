@@ -333,6 +333,15 @@ type Store interface {
 	ListGroupMemberUIDs(ctx context.Context, groupID string) ([]string, error)
 	ListAllUsersForSync(ctx context.Context, limit int) ([]models.User, error)
 	DeleteMessagesByRetention(ctx context.Context, now time.Time, groupDays, privateDays int) ([]models.AuditMessage, error)
+
+	// v4.0.5 (Round 3): Read-only MTProto lookup, session governance, media GC, granular group bans & read states
+	LookupMTProtoMsgID(ctx context.Context, goMsgID string) (int, error)
+	RevokeStaleSessions(ctx context.Context, cutoff time.Time) (int, error)
+	DeleteUnreferencedMediaFiles(ctx context.Context, fileIDs []string) ([]models.MediaFile, error)
+	GetGroupMemberInfo(ctx context.Context, groupID, uid string) (*models.GroupMemberInfo, error)
+	UpdateGroupMemberBannedRights(ctx context.Context, groupID, uid string, isMuted bool, bannedRightsJSON string, bannedUntil *time.Time) error
+	UpdateGroupDefaultBannedRights(ctx context.Context, groupID string, isMutedAll bool, defaultBannedRightsJSON string) (*models.Group, error)
+	GetChannelReadStates(ctx context.Context, channelKey string, channelType uint8) (map[string]models.ChannelReadState, error)
 }
 
 func DefaultSettings() models.SystemSettings {

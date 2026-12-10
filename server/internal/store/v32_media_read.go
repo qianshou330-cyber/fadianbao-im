@@ -261,3 +261,38 @@ func (s *PostgresStore) GetMessageByID(ctx context.Context, messageID string) (*
 	}
 	return &msg, err
 }
+
+func (m *MemoryStore) GetChannelReadStates(_ context.Context, channelKey string, _ uint8) (map[string]models.ChannelReadState, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	src := m.channelReadStates[channelKey]
+	out := make(map[string]models.ChannelReadState, len(src))
+	for uid, st := range src {
+		out[uid] = st
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) GetChannelReadStates(ctx context.Context, channelKey string, _ uint8) (map[string]models.ChannelReadState, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT channel_key, channel_type, user_uid, last_read_msg_id, last_read_msg_ts, updated_at
+		FROM channel_read_states
+		WHERE channel_key = $1
+	`, channelKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]models.ChannelReadState)
+	for rows.Next() {
+		var st models.ChannelReadState
+		var ct int
+		if err := rows.Scan(&st.ChannelKey, &ct, &st.UserUID, &st.LastReadMsgID, &st.LastReadMsgTS, &st.UpdatedAt); err != nil {
+			return nil, err
+		}
+		st.ChannelType = uint8(ct)
+		out[st.UserUID] = st
+	}
+	return out, rows.Err()
+}
+

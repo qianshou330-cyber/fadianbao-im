@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -451,6 +452,53 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 	}
 
 	mutedMap := m.groupMutedMembers[groupID]
+	buildInfo := func(uid string) models.GroupMemberInfo {
+		u := m.users[uid]
+		role := "member"
+		if uid == g.OwnerUID {
+			role = "owner"
+		} else if roles := m.groupMemberRoles[groupID]; roles != nil && roles[uid] != "" {
+			role = roles[uid]
+		}
+		var rights map[string]bool
+		if rm := m.groupAdminRights[groupID]; rm != nil && rm[uid] != nil {
+			rights = make(map[string]bool, len(rm[uid]))
+			for k, v := range rm[uid] {
+				rights[k] = v
+			}
+		}
+		var promotedBy, bannedJSON string
+		var bannedUntil *time.Time
+		if pm := m.groupMemberPromotedBy[groupID]; pm != nil {
+			promotedBy = pm[uid]
+		}
+		if bm := m.groupMemberBannedRights[groupID]; bm != nil {
+			bannedJSON = bm[uid]
+		}
+		if um := m.groupMemberBannedUntil[groupID]; um != nil && um[uid] != nil {
+			t := *um[uid]
+			bannedUntil = &t
+		}
+		info := models.GroupMemberInfo{
+			UID:              uid,
+			Role:             role,
+			CustomTitle:      g.MemberTitles[uid],
+			IsMuted:          mutedMap[uid],
+			AdminRights:      rights,
+			PromotedBy:       promotedBy,
+			BannedRightsJSON: bannedJSON,
+			BannedUntil:      bannedUntil,
+			JoinedAt:         g.CreatedAt,
+		}
+		if u != nil {
+			info.Username = u.Username
+			info.Nickname = u.Nickname
+			info.AvatarURL = u.AvatarURL
+			info.Bio = u.Bio
+			info.LastSeenAt = u.LastSeenAt
+		}
+		return info
+	}
 	if q == "" {
 		total := len(g.MemberUIDs)
 		if offset >= total {
@@ -462,27 +510,7 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 		}
 		out := make([]models.GroupMemberInfo, 0, end-offset)
 		for i := offset; i < end; i++ {
-			uid := g.MemberUIDs[i]
-			u := m.users[uid]
-			role := "member"
-			if uid == g.OwnerUID {
-				role = "owner"
-			}
-			info := models.GroupMemberInfo{
-				UID:         uid,
-				Role:        role,
-				CustomTitle: g.MemberTitles[uid],
-				IsMuted:     mutedMap[uid],
-				JoinedAt:    g.CreatedAt,
-			}
-			if u != nil {
-				info.Username = u.Username
-				info.Nickname = u.Nickname
-				info.AvatarURL = u.AvatarURL
-				info.Bio = u.Bio
-				info.LastSeenAt = u.LastSeenAt
-			}
-			out = append(out, info)
+			out = append(out, buildInfo(g.MemberUIDs[i]))
 		}
 		next := ""
 		if end < total {
@@ -499,22 +527,7 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 		}
 		if strings.Contains(strings.ToLower(u.Username), q) ||
 			strings.Contains(strings.ToLower(u.Nickname), q) {
-			role := "member"
-			if uid == g.OwnerUID {
-				role = "owner"
-			}
-			matched = append(matched, models.GroupMemberInfo{
-				UID:         uid,
-				Username:    u.Username,
-				Nickname:    u.Nickname,
-				AvatarURL:   u.AvatarURL,
-				Bio:         u.Bio,
-				Role:        role,
-				CustomTitle: g.MemberTitles[uid],
-				IsMuted:     mutedMap[uid],
-				LastSeenAt:  u.LastSeenAt,
-				JoinedAt:    g.CreatedAt,
-			})
+			matched = append(matched, buildInfo(uid))
 		}
 	}
 	total := len(matched)
@@ -530,6 +543,105 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 		next = strconv.Itoa(end)
 	}
 	return matched[offset:end], next, total, nil
+}
+
+func (m *MemoryStore) GetGroupMemberInfo(_ context.Context, groupID, uid string) (*models.GroupMemberInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if _, member := m.groupMemberSet[groupID][uid]; !member && g.OwnerUID != uid {
+		return nil, ErrNotFound
+	}
+	role := "member"
+	if uid == g.OwnerUID {
+		role = "owner"
+	} else if roles := m.groupMemberRoles[groupID]; roles != nil && roles[uid] != "" {
+		role = roles[uid]
+	}
+	var rights map[string]bool
+	if rm := m.groupAdminRights[groupID]; rm != nil && rm[uid] != nil {
+		rights = make(map[string]bool, len(rm[uid]))
+		for k, v := range rm[uid] {
+			rights[k] = v
+		}
+	}
+	var promotedBy, bannedJSON string
+	var bannedUntil *time.Time
+	if pm := m.groupMemberPromotedBy[groupID]; pm != nil {
+		promotedBy = pm[uid]
+	}
+	if bm := m.groupMemberBannedRights[groupID]; bm != nil {
+		bannedJSON = bm[uid]
+	}
+	if um := m.groupMemberBannedUntil[groupID]; um != nil && um[uid] != nil {
+		t := *um[uid]
+		bannedUntil = &t
+	}
+	info := &models.GroupMemberInfo{
+		UID:              uid,
+		Role:             role,
+		CustomTitle:      g.MemberTitles[uid],
+		IsMuted:          m.groupMutedMembers[groupID][uid],
+		AdminRights:      rights,
+		PromotedBy:       promotedBy,
+		BannedRightsJSON: bannedJSON,
+		BannedUntil:      bannedUntil,
+		JoinedAt:         g.CreatedAt,
+	}
+	if u := m.users[uid]; u != nil {
+		info.Username = u.Username
+		info.Nickname = u.Nickname
+		info.AvatarURL = u.AvatarURL
+		info.Bio = u.Bio
+		info.LastSeenAt = u.LastSeenAt
+	}
+	return info, nil
+}
+
+func (m *MemoryStore) UpdateGroupMemberBannedRights(_ context.Context, groupID, uid string, isMuted bool, bannedRightsJSON string, bannedUntil *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.groups[groupID]; !ok {
+		return ErrNotFound
+	}
+	if m.groupMutedMembers[groupID] == nil {
+		m.groupMutedMembers[groupID] = make(map[string]bool)
+	}
+	m.groupMutedMembers[groupID][uid] = isMuted
+	if m.groupMemberBannedRights[groupID] == nil {
+		m.groupMemberBannedRights[groupID] = make(map[string]string)
+	}
+	m.groupMemberBannedRights[groupID][uid] = bannedRightsJSON
+	if m.groupMemberBannedUntil[groupID] == nil {
+		m.groupMemberBannedUntil[groupID] = make(map[string]*time.Time)
+	}
+	if bannedUntil != nil {
+		t := *bannedUntil
+		m.groupMemberBannedUntil[groupID][uid] = &t
+	} else {
+		delete(m.groupMemberBannedUntil[groupID], uid)
+	}
+	return nil
+}
+
+func (m *MemoryStore) UpdateGroupDefaultBannedRights(_ context.Context, groupID string, isMutedAll bool, defaultBannedRightsJSON string) (*models.Group, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.groups[groupID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	g.IsMutedAll = isMutedAll
+	g.DefaultBannedRightsJSON = defaultBannedRightsJSON
+	cp := *g
+	cp.MemberCount = len(g.MemberUIDs)
+	if len(g.MemberUIDs) > 200 {
+		cp.MemberUIDs = nil
+	}
+	return &cp, nil
 }
 
 func (m *MemoryStore) UpdateGroupMember(_ context.Context, groupID, uid string, customTitle *string, isMuted *bool) error {
@@ -557,7 +669,13 @@ func (m *MemoryStore) UpdateGroupMember(_ context.Context, groupID, uid string, 
 func (m *MemoryStore) IsGroupMemberMuted(_ context.Context, groupID, uid string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.groupMutedMembers[groupID][uid]
+	if !m.groupMutedMembers[groupID][uid] {
+		return false
+	}
+	if um := m.groupMemberBannedUntil[groupID]; um != nil && um[uid] != nil && !um[uid].IsZero() && time.Now().After(*um[uid]) {
+		return false
+	}
+	return true
 }
 
 func (m *MemoryStore) UpdateGroupExtra(_ context.Context, groupID string, avatarURL, kind *string, protectContent *bool) (*models.Group, error) {
@@ -1184,7 +1302,9 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted, u.last_seen_at, gm.joined_at
+		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
+		       COALESCE(gm.admin_rights_json, '{}'), COALESCE(gm.promoted_by, ''), COALESCE(gm.banned_rights_json, ''), gm.banned_until,
+		       u.last_seen_at, gm.joined_at
 		FROM group_members gm
 		JOIN users u ON u.uid = gm.user_uid
 		WHERE gm.group_id = $1
@@ -1200,8 +1320,17 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 	out := make([]models.GroupMemberInfo, 0, limit)
 	for rows.Next() {
 		var item models.GroupMemberInfo
-		if err := rows.Scan(&item.UID, &item.Username, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted, &item.LastSeenAt, &item.JoinedAt); err != nil {
+		var adminRightsRaw string
+		if err := rows.Scan(&item.UID, &item.Username, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted,
+			&adminRightsRaw, &item.PromotedBy, &item.BannedRightsJSON, &item.BannedUntil,
+			&item.LastSeenAt, &item.JoinedAt); err != nil {
 			return nil, "", 0, err
+		}
+		if adminRightsRaw != "" && adminRightsRaw != "{}" {
+			var rights map[string]bool
+			if json.Unmarshal([]byte(adminRightsRaw), &rights) == nil {
+				item.AdminRights = rights
+			}
 		}
 		out = append(out, item)
 	}
@@ -1213,6 +1342,62 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 		next = strconv.Itoa(offset + len(out))
 	}
 	return out, next, total, nil
+}
+
+func (s *PostgresStore) GetGroupMemberInfo(ctx context.Context, groupID, uid string) (*models.GroupMemberInfo, error) {
+	var item models.GroupMemberInfo
+	var adminRightsRaw string
+	err := s.pool.QueryRow(ctx, `
+		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
+		       COALESCE(gm.admin_rights_json, '{}'), COALESCE(gm.promoted_by, ''), COALESCE(gm.banned_rights_json, ''), gm.banned_until,
+		       u.last_seen_at, gm.joined_at
+		FROM group_members gm
+		JOIN users u ON u.uid = gm.user_uid
+		WHERE gm.group_id = $1 AND gm.user_uid = $2
+	`, groupID, uid).Scan(&item.UID, &item.Username, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted,
+		&adminRightsRaw, &item.PromotedBy, &item.BannedRightsJSON, &item.BannedUntil,
+		&item.LastSeenAt, &item.JoinedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if adminRightsRaw != "" && adminRightsRaw != "{}" {
+		var rights map[string]bool
+		if json.Unmarshal([]byte(adminRightsRaw), &rights) == nil {
+			item.AdminRights = rights
+		}
+	}
+	return &item, nil
+}
+
+func (s *PostgresStore) UpdateGroupMemberBannedRights(ctx context.Context, groupID, uid string, isMuted bool, bannedRightsJSON string, bannedUntil *time.Time) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE group_members
+		SET is_muted = $3, banned_rights_json = $4, banned_until = $5
+		WHERE group_id = $1 AND user_uid = $2
+	`, groupID, uid, isMuted, bannedRightsJSON, bannedUntil)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) UpdateGroupDefaultBannedRights(ctx context.Context, groupID string, isMutedAll bool, defaultBannedRightsJSON string) (*models.Group, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE groups SET is_muted_all = $2, default_banned_rights_json = $3 WHERE group_id = $1
+	`, groupID, isMutedAll, defaultBannedRightsJSON)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetGroup(ctx, groupID)
 }
 
 func (s *PostgresStore) UpdateGroupMember(ctx context.Context, groupID, uid string, customTitle *string, isMuted *bool) error {
@@ -1244,8 +1429,15 @@ func (s *PostgresStore) UpdateGroupMember(ctx context.Context, groupID, uid stri
 
 func (s *PostgresStore) IsGroupMemberMuted(ctx context.Context, groupID, uid string) bool {
 	var muted bool
-	err := s.pool.QueryRow(ctx, `SELECT is_muted FROM group_members WHERE group_id = $1 AND user_uid = $2`, groupID, uid).Scan(&muted)
-	return err == nil && muted
+	var until *time.Time
+	err := s.pool.QueryRow(ctx, `SELECT is_muted, banned_until FROM group_members WHERE group_id = $1 AND user_uid = $2`, groupID, uid).Scan(&muted, &until)
+	if err != nil || !muted {
+		return false
+	}
+	if until != nil && !until.IsZero() && time.Now().After(*until) {
+		return false
+	}
+	return true
 }
 
 func (s *PostgresStore) UpdateGroupExtra(ctx context.Context, groupID string, avatarURL, kind *string, protectContent *bool) (*models.Group, error) {

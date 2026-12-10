@@ -54,6 +54,7 @@ func main() {
 		wk = wukong.NewClient(cfg.WuKongAPIURL)
 	}
 	srv := api.NewServer(cfg, st, wk)
+	srv.SetBuiltinStickers(mtproto.BuiltinStickersFS(), mtproto.BuiltinStickerPacksForAPI)
 	if err := srv.EnsureDefaultAdmin(ctx); err != nil {
 		log.Fatalf("ensure default admin failed: %v", err)
 	}

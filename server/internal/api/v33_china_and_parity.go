@@ -1294,6 +1294,57 @@ func translateWithBuiltin(text, targetLang string) (string, string) {
 	return fmt.Sprintf("[EN] %s", trimmed), "builtin"
 }
 
+// TranslateText translates text into targetLang using configured upstream LLM/API translator,
+// falling back cleanly to the built-in offline bilingual translator when unconfigured or unreachable.
+func (s *Server) TranslateText(ctx context.Context, text, targetLang string) (string, string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", "builtin"
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err == nil && strings.TrimSpace(settings.TranslateAPIURL) != "" {
+		if translated, upErr := translateWithUpstream(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang); upErr == nil && strings.TrimSpace(translated) != "" {
+			return strings.TrimSpace(translated), "upstream"
+		}
+	}
+	return translateWithBuiltin(trimmed, targetLang)
+}
+
+// SearchBuiltinGIFs returns built-in animated GIF items matching query (or all items if query is empty).
+func SearchBuiltinGIFs(query string) []models.SavedGIF {
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]models.SavedGIF, 0, len(builtinGIFCatalog))
+	for _, spec := range builtinGIFCatalog {
+		if q != "" && !strings.Contains(strings.ToLower(spec.Title+" "+spec.Tags+" "+spec.ID), q) {
+			continue
+		}
+		data := renderBuiltinGIFBytes(spec)
+		out = append(out, models.SavedGIF{
+			GifID:     "builtin_" + spec.ID,
+			Title:     spec.Title,
+			Tags:      spec.Tags,
+			URL:       "/api/v1/gifs/builtin/" + spec.ID + ".gif",
+			ThumbURL:  "/api/v1/gifs/builtin/" + spec.ID + ".gif",
+			MimeType:  "image/gif",
+			Width:     160,
+			Height:    120,
+			SizeBytes: int64(len(data)),
+		})
+	}
+	return out
+}
+
+// RenderBuiltinGIFBytes returns the rendered animated GIF bytes for a built-in GIF ID (with or without "builtin_" prefix).
+func RenderBuiltinGIFBytes(id string) ([]byte, bool) {
+	clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(id), ".gif"), "builtin_")
+	for _, spec := range builtinGIFCatalog {
+		if spec.ID == clean {
+			return renderBuiltinGIFBytes(spec), true
+		}
+	}
+	return nil, false
+}
+
 func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (string, error) {
 	client := &http.Client{Timeout: 8 * time.Second}
 	u := strings.TrimRight(strings.TrimSpace(apiURL), "/")

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Shield,
   Ticket,
@@ -17,6 +17,13 @@ import {
   Send,
   RefreshCw,
   AlertCircle,
+  Upload,
+  Link2,
+  Sparkles,
+  Lock,
+  Film,
+  Image as ImageIcon,
+  X,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -27,6 +34,7 @@ import {
   SmsLogItem,
   SmsOverageResponse,
   SmsTestResponse,
+  StickerItem,
   StickerPack,
   SystemSettings,
 } from '../api';
@@ -84,6 +92,8 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
 function formatSmsScene(scene: string): string {
   if (scene === 'register') return '用户注册';
   if (scene === 'admin_test' || scene === 'test') return '后台测试';
+  if (scene === 'status_report') return '状态报告';
+  if (scene === 'mo_reply') return '上行回复';
   return scene || '-';
 }
 
@@ -277,7 +287,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     ? rawSmsTemplate.replaceAll('{code}', '482915')
     : rawSmsTemplate.includes('%')
       ? rawSmsTemplate.replace('%', '482915')
-      : `${rawSmsTemplate} 482915`;
+      : `${rawSmsTemplate}482915`;
 
   const groupDays = settings.group_message_retention_days ?? 3;
   const privateDays = settings.private_message_retention_days ?? 30;
@@ -793,7 +803,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                     log.status === 'success' ||
                     log.status === 'Success' ||
                     log.status === 'sent' ||
-                    log.status === 'ok';
+                    log.status === 'ok' ||
+                    log.status === 'report_ok' ||
+                    log.status === 'received';
                   return (
                     <tr key={log.id}>
                       <td className="px-3.5 py-2.5 text-slate-400 whitespace-nowrap">
@@ -941,89 +953,809 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   );
 }
 
+type StickerFileFormat = 'tgs' | 'webp' | 'png' | 'webm' | 'gif';
+
+interface DraftStickerItem {
+  localKey: string;
+  id: string;
+  emoji: string;
+  file_id?: string;
+  url: string;
+  format: StickerFileFormat;
+  file_name?: string;
+  size_bytes?: number;
+  previewUrl?: string;
+  isObjectUrl?: boolean;
+}
+
+const SUPPORTED_STICKER_FORMATS: StickerFileFormat[] = ['tgs', 'webp', 'png', 'webm', 'gif'];
+const DEFAULT_DRAFT_EMOJIS = ['🎉', '🔥', '❤️', '😂', '👍', '✨', '🥳', '😎', '🤩', '🚀', '💯', '👏'];
+
+function detectStickerFileFormat(nameOrUrl: string, mimeType = ''): StickerFileFormat | null {
+  const cleanPath = (nameOrUrl || '').split('?')[0].split('#')[0].trim().toLowerCase();
+  const mime = (mimeType || '').trim().toLowerCase();
+  if (cleanPath.endsWith('.tgs') || mime.includes('tgsticker') || mime.includes('lottie')) return 'tgs';
+  if (cleanPath.endsWith('.webp') || mime === 'image/webp') return 'webp';
+  if (cleanPath.endsWith('.png') || mime === 'image/png') return 'png';
+  if (cleanPath.endsWith('.webm') || mime === 'video/webm') return 'webm';
+  if (cleanPath.endsWith('.gif') || mime === 'image/gif') return 'gif';
+  return null;
+}
+
+function formatBytesShort(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function StickerItemPreview({
+  item,
+  client,
+  sizeClass = 'w-12 h-12',
+}: {
+  item: { format?: string; emoji?: string; url?: string; media_url?: string; previewUrl?: string };
+  client: AdminApiClient;
+  sizeClass?: string;
+}) {
+  const rawUrl = item.previewUrl || item.url || item.media_url || '';
+  const fmt =
+    (SUPPORTED_STICKER_FORMATS.includes((item.format || '').toLowerCase() as StickerFileFormat)
+      ? ((item.format || '').toLowerCase() as StickerFileFormat)
+      : detectStickerFileFormat(rawUrl)) || 'webp';
+  const src = item.previewUrl || client.resolveAssetUrl(rawUrl);
+
+  if (fmt === 'tgs') {
+    return (
+      <div
+        className={`${sizeClass} rounded-xl bg-gradient-to-br from-amber-500/20 via-slate-900 to-indigo-500/20 border border-amber-500/30 flex flex-col items-center justify-center shrink-0`}
+        title="Lottie .tgs 矢量动效贴纸"
+      >
+        <span className="text-lg leading-none">{item.emoji || '✨'}</span>
+        <span className="text-[9px] font-mono font-bold text-amber-300 mt-0.5">TGS</span>
+      </div>
+    );
+  }
+  if (fmt === 'webm' && src) {
+    return (
+      <div
+        className={`${sizeClass} rounded-xl bg-slate-950 border border-sky-500/30 overflow-hidden flex items-center justify-center shrink-0 relative`}
+      >
+        <video
+          src={src}
+          autoPlay
+          loop
+          muted
+          playsInline
+          className="w-full h-full object-contain"
+        />
+      </div>
+    );
+  }
+  if (src) {
+    return (
+      <div
+        className={`${sizeClass} rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center shrink-0`}
+      >
+        <img src={src} alt={item.emoji || 'sticker'} className="w-full h-full object-contain" />
+      </div>
+    );
+  }
+  return (
+    <div
+      className={`${sizeClass} rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-lg shrink-0`}
+    >
+      {item.emoji || '✨'}
+    </div>
+  );
+}
+
 export function StickersPage({ client }: { client: AdminApiClient }) {
   const [packs, setPacks] = useState<StickerPack[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  // Pack metadata form state
   const [title, setTitle] = useState('');
-  const [emoji, setEmoji] = useState('🎉');
-  const [mediaUrl, setMediaUrl] = useState('');
+  const [shortName, setShortName] = useState('');
+  const [isCustomEmoji, setIsCustomEmoji] = useState(false);
+
+  // Input mode tab: primary drag-and-drop multi-upload vs secondary manual URL
+  const [inputMode, setInputMode] = useState<'upload' | 'url'>('upload');
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploadingStatus, setUploadingStatus] = useState('');
+  const [draftItems, setDraftItems] = useState<DraftStickerItem[]>([]);
+
+  // Secondary manual URL inputs
+  const [manualEmoji, setManualEmoji] = useState('🎉');
+  const [manualFormat, setManualFormat] = useState<'auto' | StickerFileFormat>('auto');
+  const [manualUrl, setManualUrl] = useState('');
+
+  // Feedback & mutation states
+  const [submitting, setSubmitting] = useState(false);
+  const [deletingPackId, setDeletingPackId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeObjectUrl = (url?: string) => {
+    if (url && objectUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      objectUrlsRef.current.delete(url);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      objectUrlsRef.current.clear();
+    };
+  }, []);
 
   const load = async () => {
-    const res = await client.listStickers();
-    setPacks(res.packs || []);
+    setLoading(true);
+    try {
+      const res = await client.listStickers();
+      setPacks(res.packs || []);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载贴纸包列表失败');
+    } finally {
+      setLoading(false);
+    }
   };
+
   useEffect(() => {
     void load();
   }, [client]);
 
-  const addPack = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim()) return;
-    await client.upsertStickerPack({
-      title: title.trim(),
-      is_public: true,
-      items: mediaUrl.trim()
-        ? [{ id: `st_${Date.now()}`, emoji, format: mediaUrl.endsWith('.tgs') ? 'tgs' : 'webp', media_url: mediaUrl.trim() }]
-        : [],
-    });
-    setTitle('');
-    setMediaUrl('');
-    await load();
+  const handleUploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    setErrorMsg('');
+    setSuccessMsg('');
+    const failedNames: string[] = [];
+    const uploadedItems: DraftStickerItem[] = [];
+    const baseOffset = draftItems.length;
+
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      const detectedFmt = detectStickerFileFormat(file.name, file.type);
+      if (!detectedFmt) {
+        failedNames.push(`${file.name}（不支持的格式，仅支持 .tgs/.webp/.png/.webm/.gif）`);
+        continue;
+      }
+      setUploadingStatus(`正在上传第 ${i + 1} / ${files.length} 个文件：${file.name}`);
+      try {
+        const uploaded = await client.uploadMedia(file, 'sticker');
+        const resolvedUrl = uploaded.url || `/api/v1/media/${encodeURIComponent(uploaded.file_id)}`;
+        let previewUrl: string | undefined;
+        let isObjectUrl = false;
+        if (detectedFmt !== 'tgs') {
+          previewUrl = URL.createObjectURL(file);
+          objectUrlsRef.current.add(previewUrl);
+          isObjectUrl = true;
+        }
+        const defaultEmoji =
+          DEFAULT_DRAFT_EMOJIS[(baseOffset + uploadedItems.length) % DEFAULT_DRAFT_EMOJIS.length];
+        uploadedItems.push({
+          localKey: `up_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+          id: uploaded.file_id || `st_${Date.now()}_${i}`,
+          emoji: defaultEmoji,
+          file_id: uploaded.file_id,
+          url: resolvedUrl,
+          format: detectedFmt,
+          file_name: uploaded.file_name || file.name,
+          size_bytes: uploaded.size_bytes || file.size,
+          previewUrl,
+          isObjectUrl,
+        });
+      } catch (err) {
+        failedNames.push(
+          `${file.name}（${err instanceof Error ? err.message : '上传失败'}）`,
+        );
+      }
+    }
+
+    setUploadingStatus('');
+    if (uploadedItems.length > 0) {
+      setDraftItems((prev) => [...prev, ...uploadedItems]);
+    }
+    if (failedNames.length > 0) {
+      setErrorMsg(`部分文件上传失败：${failedNames.join('；')}`);
+    }
   };
 
-  return (
-    <div className="space-y-5">
-      <h2 className="text-xl font-bold text-white flex items-center gap-2">
-        <Smile className="w-5 h-5 text-amber-400" />
-        全站公共贴纸包管理
-      </h2>
-      <form onSubmit={addPack} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 flex flex-wrap gap-3">
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="贴纸包名称（如：团队专属动效包）"
-          className="px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white flex-1 min-w-[200px]"
-        />
-        <input
-          value={emoji}
-          onChange={(e) => setEmoji(e.target.value)}
-          className="w-16 px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-center text-white"
-        />
-        <input
-          value={mediaUrl}
-          onChange={(e) => setMediaUrl(e.target.value)}
-          placeholder="首枚 .tgs / .webp 贴纸 URL（可选）"
-          className="px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white flex-1 min-w-[220px]"
-        />
-        <button className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold cursor-pointer">
-          发布全员同步贴纸包
-        </button>
-      </form>
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    if (uploadingStatus) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void handleUploadFiles(e.dataTransfer.files);
+    }
+  };
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {packs.map((p) => (
-          <div key={p.pack_id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex items-center justify-between">
-            <div>
-              <div className="font-semibold text-white">{p.title}</div>
-              <div className="text-xs text-slate-400">
-                ID: {p.pack_id} · 共 {p.items?.length ?? 0} 枚贴纸 · {p.is_public ? '全站可见' : '私有'}
-              </div>
-            </div>
+  const handleAddManualUrl = () => {
+    setErrorMsg('');
+    const trimmedUrl = manualUrl.trim();
+    if (!trimmedUrl) {
+      setErrorMsg('请输入贴纸资源 URL');
+      return;
+    }
+    const detected =
+      manualFormat === 'auto'
+        ? detectStickerFileFormat(trimmedUrl) || 'webp'
+        : manualFormat;
+    const fileNameFromUrl = trimmedUrl.split('?')[0].split('/').pop() || `sticker.${detected}`;
+    const nextItem: DraftStickerItem = {
+      localKey: `url_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: `st_${Date.now()}_${draftItems.length + 1}`,
+      emoji: manualEmoji.trim() || '✨',
+      url: trimmedUrl,
+      format: detected,
+      file_name: fileNameFromUrl,
+    };
+    setDraftItems((prev) => [...prev, nextItem]);
+    setManualUrl('');
+  };
+
+  const updateDraftEmoji = (localKey: string, nextEmoji: string) => {
+    setDraftItems((prev) =>
+      prev.map((it) => (it.localKey === localKey ? { ...it, emoji: nextEmoji } : it)),
+    );
+  };
+
+  const removeDraftItem = (localKey: string) => {
+    setDraftItems((prev) => {
+      const target = prev.find((it) => it.localKey === localKey);
+      if (target?.isObjectUrl) revokeObjectUrl(target.previewUrl);
+      return prev.filter((it) => it.localKey !== localKey);
+    });
+  };
+
+  const clearDraftItems = () => {
+    draftItems.forEach((it) => {
+      if (it.isObjectUrl) revokeObjectUrl(it.previewUrl);
+    });
+    setDraftItems([]);
+  };
+
+  const handlePublishPack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const cleanTitle = title.trim();
+    if (!cleanTitle) {
+      setErrorMsg('请输入贴纸包标题（例如：团队专属动效包）');
+      return;
+    }
+    if (draftItems.length === 0) {
+      setErrorMsg('请先拖拽上传至少 1 枚贴纸文件，或通过手动 URL 添加贴纸');
+      return;
+    }
+
+    const cleanName = shortName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+
+    setSubmitting(true);
+    try {
+      await client.upsertStickerPack({
+        name: cleanName || undefined,
+        short_name: cleanName || undefined,
+        title: cleanTitle,
+        is_public: true,
+        is_custom_emoji: isCustomEmoji,
+        items: draftItems.map((it) => ({
+          id: it.id,
+          emoji: it.emoji.trim() || '✨',
+          file_id: it.file_id || undefined,
+          url: it.url,
+          media_url: it.url,
+          format: it.format,
+          file_name: it.file_name || undefined,
+        })),
+      });
+      clearDraftItems();
+      setTitle('');
+      setShortName('');
+      setIsCustomEmoji(false);
+      setSuccessMsg(`贴纸包「${cleanTitle}」已发布成功，并向全站客户端同步！`);
+      setTimeout(() => setSuccessMsg(''), 4000);
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '发布贴纸包失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeletePack = async (pack: StickerPack) => {
+    if (pack.is_builtin) return;
+    if (!window.confirm(`确定要删除公共贴纸包「${pack.title}」吗？删除后客户端将不再拉取此包。`)) {
+      return;
+    }
+    setDeletingPackId(pack.pack_id);
+    setErrorMsg('');
+    try {
+      await client.deleteStickerPack(pack.pack_id);
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '删除贴纸包失败');
+    } finally {
+      setDeletingPackId(null);
+    }
+  };
+
+  const builtinPacks = packs.filter((p) => Boolean(p.is_builtin));
+  const customPacks = packs.filter((p) => !p.is_builtin);
+  const builtinTotalCount = builtinPacks.reduce(
+    (acc, p) => acc + (p.items?.length ?? p.count ?? 0),
+    0,
+  );
+  const customTotalCount = customPacks.reduce(
+    (acc, p) => acc + (p.items?.length ?? p.count ?? 0),
+    0,
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-white flex items-center gap-2">
+            <Smile className="w-5 h-5 text-amber-400" />
+            全站公共贴纸与动态 Emoji 包管理
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            支持批量上传 .tgs (Lottie)、.webp、.png、.webm、.gif 贴纸，发布后实时同步至 Web / 桌面 / 移动端。
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300">
+            官方内置：{builtinPacks.length} 套 · {builtinTotalCount} 枚
+          </span>
+          <span className="px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300">
+            管理员发布：{customPacks.length} 套 · {customTotalCount} 枚
+          </span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+      {successMsg && (
+        <div className="px-4 py-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs flex items-center gap-2">
+          <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>{successMsg}</span>
+        </div>
+      )}
+
+      {/* Pack Creation Form */}
+      <form
+        onSubmit={handlePublishPack}
+        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Sparkles className="w-4 h-4 text-emerald-400" />
+            新建并发布全站公共贴纸包
+          </div>
+
+          {/* Pack Type Toggle: Normal Animated Sticker Pack vs Custom Dynamic Emoji Pack */}
+          <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-1 text-xs">
             <button
-              onClick={async () => {
-                await client.deleteStickerPack(p.pack_id);
-                await load();
-              }}
-              className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-400 cursor-pointer"
+              type="button"
+              onClick={() => setIsCustomEmoji(false)}
+              className={`px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+                !isCustomEmoji
+                  ? 'bg-emerald-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
             >
-              <Trash2 className="w-4 h-4" />
+              普通动态贴纸包
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsCustomEmoji(true)}
+              className={`px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+                isCustomEmoji
+                  ? 'bg-indigo-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              自定义动态 Emoji 包
             </button>
           </div>
-        ))}
-        {packs.length === 0 && (
-          <div className="col-span-2 p-8 text-center text-slate-500 bg-slate-900/50 border border-slate-800 rounded-2xl text-sm">
-            客户端已内置 30 枚高清矢量动态贴纸；此处可发布额外云端同步公共贴纸包。
+        </div>
+
+        {/* Metadata row */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">
+              贴纸包标题（title，必填）
+            </label>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例如：团队专属动效包 / 节日祝福表情"
+              className="w-full px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1.5">
+              短名称（name，可选，英文/数字/下划线）
+            </label>
+            <input
+              type="text"
+              value={shortName}
+              onChange={(e) => setShortName(e.target.value)}
+              placeholder="例如：team_custom_pack（留空自动生成）"
+              className="w-full px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm font-mono text-white"
+            />
+          </div>
+        </div>
+
+        {/* Source mode tabs: Drag & Drop Upload (Primary) vs Manual URL (Secondary) */}
+        <div className="space-y-3">
+          <div className="flex items-center gap-2 border-b border-slate-800/80 pb-2">
+            <button
+              type="button"
+              onClick={() => setInputMode('upload')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                inputMode === 'upload'
+                  ? 'bg-sky-500/20 border border-sky-500/40 text-sky-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              拖拽 / 批量上传文件（推荐）
+            </button>
+            <button
+              type="button"
+              onClick={() => setInputMode('url')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                inputMode === 'url'
+                  ? 'bg-sky-500/20 border border-sky-500/40 text-sky-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              手动输入贴纸 URL
+            </button>
+          </div>
+
+          {inputMode === 'upload' ? (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(false);
+              }}
+              onDrop={handleDrop}
+              onClick={() => !uploadingStatus && fileInputRef.current?.click()}
+              className={`rounded-2xl border-2 border-dashed p-6 text-center transition cursor-pointer ${
+                isDragging
+                  ? 'border-emerald-400 bg-emerald-500/10'
+                  : 'border-slate-700/80 bg-slate-950/60 hover:border-sky-500/60 hover:bg-slate-950'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".tgs,.webp,.png,.webm,.gif,image/webp,image/png,image/gif,video/webm,application/x-tgsticker"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void handleUploadFiles(e.target.files);
+                    e.target.value = '';
+                  }
+                }}
+              />
+              <Upload
+                className={`w-8 h-8 mx-auto mb-2 ${
+                  isDragging ? 'text-emerald-400' : 'text-sky-400'
+                }`}
+              />
+              {uploadingStatus ? (
+                <div className="text-sm font-medium text-sky-300 animate-pulse">
+                  {uploadingStatus}
+                </div>
+              ) : (
+                <>
+                  <div className="text-sm font-semibold text-white">
+                    拖拽贴纸文件到此区域，或点击选择多个文件批量上传
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">
+                    支持格式：<span className="font-mono text-amber-300">.tgs</span>（Telegram Lottie 矢量动效）、
+                    <span className="font-mono text-sky-300">.webm</span>（视频贴纸）、
+                    <span className="font-mono text-emerald-300">.webp</span> /{' '}
+                    <span className="font-mono text-emerald-300">.png</span> /{' '}
+                    <span className="font-mono text-emerald-300">.gif</span>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 flex flex-wrap items-center gap-2.5">
+              <input
+                type="text"
+                value={manualEmoji}
+                onChange={(e) => setManualEmoji(e.target.value)}
+                title="对应 Emoji"
+                className="w-16 px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm text-center text-white"
+              />
+              <select
+                value={manualFormat}
+                onChange={(e) => setManualFormat(e.target.value as 'auto' | StickerFileFormat)}
+                className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white"
+              >
+                <option value="auto">格式：自动识别</option>
+                <option value="tgs">TGS (Lottie)</option>
+                <option value="webp">WEBP</option>
+                <option value="png">PNG</option>
+                <option value="webm">WEBM (视频)</option>
+                <option value="gif">GIF (动图)</option>
+              </select>
+              <input
+                type="text"
+                value={manualUrl}
+                onChange={(e) => setManualUrl(e.target.value)}
+                placeholder="贴纸资源 URL（例如 /api/v1/media/f_xxx 或 https://...）"
+                className="flex-1 min-w-[240px] px-3.5 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs font-mono text-white"
+              />
+              <button
+                type="button"
+                onClick={handleAddManualUrl}
+                className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                添加到列表
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Uploaded / Staged Sticker Items Preview & Emoji Mapping Grid */}
+        {draftItems.length > 0 && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-200">
+                待发布贴纸预览与 Emoji 映射（已就绪 {draftItems.length} 枚）
+              </div>
+              <button
+                type="button"
+                onClick={clearDraftItems}
+                className="text-xs text-slate-400 hover:text-rose-300 cursor-pointer"
+              >
+                清空全部
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {draftItems.map((item, idx) => (
+                <div
+                  key={item.localKey}
+                  className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3"
+                >
+                  <StickerItemPreview item={item} client={client} sizeClass="w-12 h-12" />
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono uppercase text-sky-300">
+                        {item.format}
+                      </span>
+                      <span className="text-xs text-slate-300 truncate" title={item.file_name || item.url}>
+                        {item.file_name || `#${idx + 1}`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] text-slate-500 shrink-0">Emoji:</label>
+                      <input
+                        type="text"
+                        value={item.emoji}
+                        onChange={(e) => updateDraftEmoji(item.localKey, e.target.value)}
+                        className="w-14 px-2 py-0.5 bg-slate-900 border border-slate-700 rounded-lg text-sm text-center text-white"
+                      />
+                      {item.size_bytes ? (
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          {formatBytesShort(item.size_bytes)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    title="移除该贴纸"
+                    onClick={() => removeDraftItem(item.localKey)}
+                    className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+          <div className="text-xs text-slate-400">
+            类型：
+            <span className={isCustomEmoji ? 'text-indigo-300 font-medium' : 'text-emerald-300 font-medium'}>
+              {isCustomEmoji ? '自定义动态 Emoji 包（全站公共）' : '普通动态贴纸包（全站公共）'}
+            </span>
+          </div>
+          <button
+            type="submit"
+            disabled={submitting || Boolean(uploadingStatus)}
+            className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <Upload className="w-4 h-4" />
+            {submitting
+              ? '正在发布…'
+              : `发布全员同步贴纸包${draftItems.length > 0 ? `（${draftItems.length} 枚）` : ''}`}
+          </button>
+        </div>
+      </form>
+
+      {/* Section 1: Admin-uploaded Custom DB Public Packs */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <ImageIcon className="w-4 h-4 text-emerald-400" />
+            管理员发布的公共贴纸包（{customPacks.length} 套 · 共 {customTotalCount} 枚）
+          </h3>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {customPacks.map((p) => {
+            const items: StickerItem[] = p.items || [];
+            const itemCount = items.length || p.count || 0;
+            const packShort = p.name || p.short_name;
+            return (
+              <div
+                key={p.pack_id}
+                className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-white truncate">{p.title}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                          p.is_custom_emoji
+                            ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                            : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                        }`}
+                      >
+                        {p.is_custom_emoji ? '自定义动态 Emoji' : '公共贴纸包'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-mono text-slate-300">
+                        {packShort ? `${packShort} · ` : ''}
+                        {p.pack_id}
+                      </span>
+                      <span>· 共 {itemCount} 枚贴纸</span>
+                      <span>· {p.is_public ? '全站可见' : '私有'}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deletingPackId === p.pack_id}
+                    onClick={() => void handleDeletePack(p)}
+                    title="删除该自定义贴纸包"
+                    className="p-2 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-rose-400 cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {items.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {items.slice(0, 8).map((it, idx) => (
+                      <div key={it.id || `${p.pack_id}_${idx}`} className="relative group">
+                        <StickerItemPreview item={it} client={client} sizeClass="w-10 h-10" />
+                      </div>
+                    ))}
+                    {items.length > 8 && (
+                      <span className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400 font-mono">
+                        +{items.length - 8}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {customPacks.length === 0 && (
+            <div className="md:col-span-2 p-6 text-center text-slate-500 bg-slate-900/50 border border-slate-800 rounded-2xl text-xs">
+              尚未发布管理员自定义公共贴纸包，可在上方拖拽上传 .tgs / .webp / .png / .webm / .gif 贴纸并一键全员同步。
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Section 2: Built-in Official Packs (Read-Only) */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Film className="w-4 h-4 text-amber-400" />
+            官方内置贴纸包（只读 · {builtinPacks.length} 套 · 共 {builtinTotalCount} 枚）
+          </h3>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {builtinPacks.map((p) => {
+            const items: StickerItem[] = p.items || [];
+            const itemCount = items.length || p.count || 0;
+            const packShort = p.name || p.short_name;
+            return (
+              <div
+                key={p.pack_id}
+                className="bg-slate-900/70 border border-slate-800/90 rounded-2xl p-4 space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-white text-sm truncate">{p.title}</div>
+                    <div className="text-[11px] text-slate-400 font-mono mt-0.5 truncate">
+                      {packShort || p.pack_id} · 共 {itemCount} 枚
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-medium shrink-0">
+                    <Lock className="w-2.5 h-2.5" />
+                    官方内置 · 只读
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {p.is_custom_emoji && (
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 text-[10px]">
+                      动态 Emoji
+                    </span>
+                  )}
+                  {items.slice(0, 12).map((it, idx) => (
+                    <span
+                      key={it.id || `${p.pack_id}_e_${idx}`}
+                      className="w-7 h-7 rounded-lg bg-slate-950 border border-slate-800 inline-flex items-center justify-center text-sm"
+                      title={it.file_name || it.id}
+                    >
+                      {it.emoji || '✨'}
+                    </span>
+                  ))}
+                  {items.length > 12 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-[10px] text-slate-400 font-mono">
+                      +{items.length - 12}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {builtinPacks.length === 0 && (
+            <div className="md:col-span-2 lg:col-span-3 p-6 text-center text-slate-500 bg-slate-900/40 border border-slate-800 rounded-2xl text-xs">
+              服务端内置官方贴纸包加载中或尚未在当前服务端版本公开返回（客户端仍自动提供本地内置动效贴纸）。
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

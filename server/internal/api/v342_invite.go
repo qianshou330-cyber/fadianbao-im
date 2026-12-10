@@ -113,8 +113,19 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 		return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "当前仅允许管理员创建账号"}
 	}
 
+	// Serialize concurrent registration attempts for the same phone to prevent SMS replay / duplicate races.
+	if phone != "" {
+		unlockPhone := s.lockPhoneReg(phone)
+		defer unlockPhone()
+	}
+
 	smsVerified := false
-	if IsSMSRegisterRequired(settings, s.cfg) {
+	modeNeedsSMS := settings.RegistrationMode == models.RegModeSMSOpen || settings.RegistrationMode == models.RegModeSMSAndInvite
+	if modeNeedsSMS {
+		smsCfg := resolveSMSConfig(settings, s.cfg)
+		if !smsCfg.Enabled || !smsCfg.isConfigured() {
+			return nil, &RegisterError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "短信验证服务暂未启用或未配置，请联系管理员"}
+		}
 		if phone == "" || smsCode == "" {
 			return nil, &RegisterError{Status: http.StatusBadRequest, RPCCode: "SMS_REQUIRED", Message: "请先输入手机号并填写 6 位短信验证码"}
 		}
@@ -136,6 +147,9 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 
 	if phone != "" {
 		if existing, err := s.store.GetUserByUsernameOrPhone(ctx, phone); err == nil && existing != nil {
+			return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册"}
+		}
+		if existing, err := s.store.GetUserByPhone(ctx, phone); err == nil && existing != nil {
 			return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册"}
 		}
 	}
@@ -182,7 +196,7 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 
 	if err := s.store.CreateUser(ctx, u); err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该用户名已被占用"}
+			return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该用户名或手机号已被占用"}
 		}
 		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
 	}

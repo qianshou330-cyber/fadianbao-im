@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,9 +75,27 @@ type Gateway struct {
 	recentSentMu     sync.Mutex
 	recentSentBySess map[string]recentOrigin // msgID -> originating MTProto sessionKey + assigned channelPts
 
+	dbStickerMu      sync.RWMutex
+	dbStickerByDocID map[int64]dbStickerRef
+	dbStickerBySetID map[int64]models.StickerPack
+	dbStickerByShort map[string]models.StickerPack
+
+	qrLoginMu     sync.Mutex
+	qrLoginTokens map[string]*qrLoginEntry
+
+	slowModeMu       sync.Mutex
+	slowModeLastSent map[string]time.Time // "groupID:uid" -> last message time
+
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
+}
+
+type qrLoginEntry struct {
+	Token         []byte
+	WaiterSession *liveSession
+	AcceptedUID   string
+	ExpiresAt     time.Time
 }
 
 type sessionKey struct {
@@ -105,17 +124,87 @@ type authKeyEntry struct {
 }
 
 type liveSession struct {
-	SessionID   int64
-	AuthKeyID64 int64
-	AuthKey     crypto.AuthKey
-	Salt        int64
-	UserUID     string
-	Layer       int
-	Conn        *mtConn
+	SessionID     int64
+	AuthKeyID64   int64
+	AuthKey       crypto.AuthKey
+	Salt          int64
+	UserUID       string
+	Layer         int
+	Conn          *mtConn
+	APIID         int
+	DeviceModel   string
+	SystemVersion string
+	AppVersion    string
+	LangPack      string
+	Platform      string
+	CreatedAt     time.Time
+	DBSessionID   string
 
 	mu          sync.Mutex
 	seqNo       int32
 	sentCreated bool
+}
+
+func (s *liveSession) setClientMeta(apiID int, deviceModel, systemVersion, appVersion, langPack string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if apiID > 0 {
+		s.APIID = apiID
+	}
+	if deviceModel != "" {
+		s.DeviceModel = deviceModel
+	}
+	if systemVersion != "" {
+		s.SystemVersion = systemVersion
+	}
+	if appVersion != "" {
+		s.AppVersion = appVersion
+	}
+	if langPack != "" {
+		s.LangPack = langPack
+	}
+	if s.Platform == "" {
+		lp := strings.ToLower(langPack)
+		sv := strings.ToLower(systemVersion)
+		switch {
+		case lp == "ios" || strings.Contains(sv, "ios") || strings.Contains(sv, "iphone") || strings.Contains(sv, "ipad"):
+			s.Platform = "iOS"
+		case lp == "android" || strings.Contains(sv, "android") || strings.Contains(sv, "sdk"):
+			s.Platform = "Android"
+		case strings.Contains(sv, "mac") || strings.Contains(sv, "darwin"):
+			s.Platform = "macOS"
+		case strings.Contains(sv, "linux"):
+			s.Platform = "Linux"
+		case strings.Contains(sv, "win"):
+			s.Platform = "Windows"
+		case lp == "tdesktop":
+			s.Platform = "Desktop"
+		}
+	}
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = time.Now()
+	}
+	s.mu.Unlock()
+}
+
+func (s *liveSession) getClientMeta() (apiID int, deviceModel, systemVersion, appVersion, platform string, createdAt time.Time, dbSessID string) {
+	if s == nil {
+		return 0, "", "", "", "", time.Time{}, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.APIID, s.DeviceModel, s.SystemVersion, s.AppVersion, s.Platform, s.CreatedAt, s.DBSessionID
+}
+
+func (s *liveSession) setDBSessionID(sid string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.DBSessionID = sid
+	s.mu.Unlock()
 }
 
 func (s *liveSession) key() sessionKey {
@@ -257,18 +346,18 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	}
 
 	g := &Gateway{
-		cfg:            cfg,
-		store:          st,
-		hub:            hub,
-		apiSrv:         apiSrv,
-		rsaKey:         priv,
-		cipher:         crypto.NewServerCipher(rand.Reader),
-		msgIDGen:       proto.NewMessageIDGen(clock.System.Now),
-		idMap:          NewIDMapper(cfg.JWTSecret),
-		typesMap:       tg.TypesMap(),
-		dcID:           dcID,
-		publicHost:     pubHost,
-		publicPort:     pubPort,
+		cfg:              cfg,
+		store:            st,
+		hub:              hub,
+		apiSrv:           apiSrv,
+		rsaKey:           priv,
+		cipher:           crypto.NewServerCipher(rand.Reader),
+		msgIDGen:         proto.NewMessageIDGen(clock.System.Now),
+		idMap:            NewIDMapper(cfg.JWTSecret),
+		typesMap:         tg.TypesMap(),
+		dcID:             dcID,
+		publicHost:       pubHost,
+		publicPort:       pubPort,
 		authKeys:         make(map[int64]*authKeyEntry),
 		liveSessions:     make(map[sessionKey]*liveSession),
 		sessionsByUser:   make(map[string]map[sessionKey]*liveSession),
@@ -280,10 +369,15 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		userPts:          make(map[string]*atomic.Int64),
 		channelPts:       make(map[string]*atomic.Int64),
 		recentSentBySess: make(map[string]recentOrigin),
+		dbStickerByDocID: make(map[int64]dbStickerRef),
+		dbStickerBySetID: make(map[int64]models.StickerPack),
+		dbStickerByShort: make(map[string]models.StickerPack),
+		qrLoginTokens:    make(map[string]*qrLoginEntry),
+		slowModeLastSent: make(map[string]time.Time),
 	}
 	g.ptsCounter.Store(100)
 	g.seqCounter.Store(1)
-	g.qtsCounter.Store(1)
+	g.qtsCounter.Store(0)
 
 	g.idMap.SeedFromStore(context.Background(), st)
 	if hub != nil {
@@ -1360,6 +1454,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err := rawInit.decodeHeader(r.buf); err != nil {
 			return err
 		}
+		if r.session != nil {
+			r.session.setClientMeta(rawInit.apiID, rawInit.deviceModel, rawInit.systemVersion, rawInit.appVersion, rawInit.langPack)
+		}
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeWithoutUpdatesRequestTypeID:
@@ -1433,9 +1530,17 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 
 // initConnectionHeader decodes the fixed prefix fields of initConnection#c1cd5ea9
 // leaving r.buf positioned directly at the nested query TL object.
-type initConnectionHeader struct{}
+type initConnectionHeader struct {
+	apiID          int
+	deviceModel    string
+	systemVersion  string
+	appVersion     string
+	systemLangCode string
+	langPack       string
+	langCode       string
+}
 
-func (initConnectionHeader) decodeHeader(b *bin.Buffer) error {
+func (h *initConnectionHeader) decodeHeader(b *bin.Buffer) error {
 	if _, err := b.ID(); err != nil {
 		return err
 	}
@@ -1443,13 +1548,18 @@ func (initConnectionHeader) decodeHeader(b *bin.Buffer) error {
 	if err := flags.Decode(b); err != nil {
 		return err
 	}
-	if _, err := b.Int(); err != nil { // api_id
+	apiID, err := b.Int()
+	if err != nil {
 		return err
 	}
-	for i := 0; i < 6; i++ { // device_model, system_version, app_version, system_lang_code, lang_pack, lang_code
-		if _, err := b.String(); err != nil {
+	h.apiID = apiID
+	fields := []*string{&h.deviceModel, &h.systemVersion, &h.appVersion, &h.systemLangCode, &h.langPack, &h.langCode}
+	for _, dst := range fields {
+		s, err := b.String()
+		if err != nil {
 			return err
 		}
+		*dst = s
 	}
 	if flags.Has(0) { // proxy:InputClientProxy
 		var proxy tg.InputClientProxy

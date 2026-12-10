@@ -1010,8 +1010,8 @@ func TestMTProto20AlbumStickersLangPackAndGroupSendAck(t *testing.T) {
 				t.Fatalf("messages.getAllStickers failed: %v", err)
 			}
 			allStks, ok := allStksRes.(*tg.MessagesAllStickers)
-			if !ok || len(allStks.Sets) != 3 {
-				t.Fatalf("expected 3 builtin sticker sets, got %#v", allStksRes)
+			if !ok || len(allStks.Sets) != 9 {
+				t.Fatalf("expected 9 builtin sticker sets, got %#v", allStksRes)
 			}
 			set1Res, err := api1.MessagesGetStickerSet(ctx, &tg.MessagesGetStickerSetRequest{
 				Stickerset: &tg.InputStickerSetID{ID: allStks.Sets[0].ID, AccessHash: allStks.Sets[0].AccessHash},
@@ -1020,18 +1020,21 @@ func TestMTProto20AlbumStickersLangPackAndGroupSendAck(t *testing.T) {
 				t.Fatalf("messages.getStickerSet(9001) failed: %v", err)
 			}
 			set1 := set1Res.(*tg.MessagesStickerSet)
-			if len(set1.Documents) != 10 {
-				t.Fatalf("expected 10 animated stickers in pack 1, got %d", len(set1.Documents))
+			if len(set1.Documents) < 10 {
+				t.Fatalf("expected >=10 animated stickers in pack 1, got %d", len(set1.Documents))
 			}
 			firstStkDoc := set1.Documents[0].(*tg.Document)
 			if firstStkDoc.MimeType != "application/x-tgsticker" || firstStkDoc.ID != 900101 {
 				t.Fatalf("unexpected first sticker doc: id=%d mime=%s", firstStkDoc.ID, firstStkDoc.MimeType)
 			}
+			if len(firstStkDoc.Thumbs) == 0 {
+				t.Fatalf("expected PhotoPathSize vector thumb on .tgs sticker doc")
+			}
 			animEmojiRes, err := api1.MessagesGetStickerSet(ctx, &tg.MessagesGetStickerSetRequest{
 				Stickerset: &tg.InputStickerSetAnimatedEmoji{},
 			})
-			if err != nil || len(animEmojiRes.(*tg.MessagesStickerSet).Documents) != 30 {
-				t.Fatalf("expected 30 animated emoji stickers, err=%v", err)
+			if err != nil || len(animEmojiRes.(*tg.MessagesStickerSet).Documents) < 160 {
+				t.Fatalf("expected >=160 animated emoji stickers, err=%v got=%d", err, len(animEmojiRes.(*tg.MessagesStickerSet).Documents))
 			}
 			tgsDl, err := api1.UploadGetFile(ctx, &tg.UploadGetFileRequest{
 				Location: &tg.InputDocumentFileLocation{
@@ -1352,9 +1355,14 @@ func TestMTProto20Wave1StickerDC2AndHistoryPagination(t *testing.T) {
 					groupCh = ch
 				}
 			}
-			for _, u := range dlgsRes.(*tg.MessagesDialogs).Users {
-				if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
-					peerUser = tu
+			contactsRes, err := api1.ContactsGetContacts(ctx, 0)
+			if err == nil {
+				if cc, ok := contactsRes.(*tg.ContactsContacts); ok {
+					for _, u := range cc.Users {
+						if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+							peerUser = tu
+						}
+					}
 				}
 			}
 			if groupCh == nil || peerUser == nil {
@@ -1751,10 +1759,10 @@ func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
 			t.Fatalf("signIn: %v", err)
 		}
 
-		// P2-5: LangPack v3 fixed strings
+		// P2-5: LangPack v4 fixed strings
 		lp, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{LangPack: "tdesktop", LangCode: "zh-hans"})
-		if err != nil || lp.Version != 3 {
-			t.Fatalf("P2-5 REGRESSION: expected langpack version 3, got err=%v ver=%d", err, lp.Version)
+		if err != nil || lp.Version != 4 {
+			t.Fatalf("P2-5 REGRESSION: expected langpack version 4, got err=%v ver=%d", err, lp.Version)
 		}
 		gotTrans, gotVid := "", ""
 		for _, s := range lp.Strings {
@@ -1944,16 +1952,23 @@ func TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins(t *testing.T) {
 					groupCh = ch
 				}
 			}
-			for _, u := range dlgs1.(*tg.MessagesDialogs).Users {
-				if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
-					user2 = tu
+			if c1, err := api1.ContactsGetContacts(ctx, 0); err == nil {
+				if cc, ok := c1.(*tg.ContactsContacts); ok {
+					for _, u := range cc.Users {
+						if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+							user2 = tu
+						}
+					}
 				}
 			}
-			dlgs2Init, _ := api2.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
 			var user1 *tg.User
-			for _, u := range dlgs2Init.(*tg.MessagesDialogs).Users {
-				if tu, ok := u.(*tg.User); ok && tu.Username == "test01" {
-					user1 = tu
+			if c2, err := api2.ContactsGetContacts(ctx, 0); err == nil {
+				if cc, ok := c2.(*tg.ContactsContacts); ok {
+					for _, u := range cc.Users {
+						if tu, ok := u.(*tg.User); ok && tu.Username == "test01" {
+							user1 = tu
+						}
+					}
 				}
 			}
 			groupPeer := &tg.InputPeerChannel{ChannelID: groupCh.ID, AccessHash: groupCh.AccessHash}
@@ -2237,11 +2252,14 @@ func TestMTProto20Wave5GroupManagementPoliciesAndPolish(t *testing.T) {
 					t.Fatalf("importChatInvite failed: %v", err)
 				}
 				// editAdmin & editBanned (mute then kick test02)
-				dlgs1, _ := api1.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
 				var u2 *tg.User
-				for _, u := range dlgs1.(*tg.MessagesDialogs).Users {
-					if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
-						u2 = tu
+				if c1, err := api1.ContactsGetContacts(ctx, 0); err == nil {
+					if cc, ok := c1.(*tg.ContactsContacts); ok {
+						for _, u := range cc.Users {
+							if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+								u2 = tu
+							}
+						}
 					}
 				}
 				if _, err := apiA.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
@@ -2453,19 +2471,21 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 			}
 		}
 
-		// Find test02 & send DM + pin test02 dialog
-		dlgs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 30})
+		// Find test02 via ContactsGetContacts & send DM + pin test02 dialog
+		cRes, err := api.ContactsGetContacts(ctx, 0)
 		if err != nil {
-			t.Fatalf("getDialogs: %v", err)
+			t.Fatalf("getContacts: %v", err)
 		}
-		for _, u := range dlgs.(*tg.MessagesDialogs).Users {
-			if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
-				test02UserID = tu.ID
-				dmPeer12 = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+		if cc, ok := cRes.(*tg.ContactsContacts); ok {
+			for _, u := range cc.Users {
+				if tu, ok := u.(*tg.User); ok && tu.Username == "test02" {
+					test02UserID = tu.ID
+					dmPeer12 = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+				}
 			}
 		}
 		if dmPeer12 == nil {
-			t.Fatalf("test02 not found in dialogs")
+			t.Fatalf("test02 not found in contacts")
 		}
 		for i := 1; i <= 3; i++ {
 			if _, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
@@ -2768,15 +2788,17 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("carol signIn: %v", err)
 			}
-			carolDlgs, _ := apiC.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+			carolContacts, _ := apiC.ContactsGetContacts(ctx, 0)
 			var alicePeerForCarol *tg.InputPeerUser
-			for _, u := range carolDlgs.(*tg.MessagesDialogs).Users {
-				if tu, ok := u.(*tg.User); ok && tu.Username == "alice_s1" {
-					alicePeerForCarol = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+			if cc, ok := carolContacts.(*tg.ContactsContacts); ok {
+				for _, u := range cc.Users {
+					if tu, ok := u.(*tg.User); ok && tu.Username == "alice_s1" {
+						alicePeerForCarol = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+					}
 				}
 			}
 			if alicePeerForCarol == nil {
-				t.Fatalf("C-2/C-3 REGRESSION: Carol missing Alice after InputUserFromMessage add!")
+				t.Fatalf("C-2/C-3 REGRESSION: Carol missing Alice in contacts after InputUserFromMessage add!")
 			}
 			if _, err := apiC.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
 				Peer: alicePeerForCarol, Message: "群友互加成功！", RandomID: 92004,

@@ -94,17 +94,52 @@ func (s *PostgresStore) UpdateUserLastSeen(ctx context.Context, uid string, ts t
 
 func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSession) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO user_sessions (session_id, uid, device_name, platform, ip_addr, user_agent)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (session_id) DO UPDATE SET last_active_at = NOW(), revoked_at = NULL
-	`, sess.SessionID, sess.UID, sess.DeviceName, sess.Platform, sess.IPAddr, sess.UserAgent)
-	return err
+		INSERT INTO user_sessions (session_id, uid, device_name, platform, system_version, app_version, ip_addr, user_agent)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (session_id) DO UPDATE SET
+			device_name = CASE WHEN EXCLUDED.device_name <> '' THEN EXCLUDED.device_name ELSE user_sessions.device_name END,
+			platform = CASE WHEN EXCLUDED.platform <> '' THEN EXCLUDED.platform ELSE user_sessions.platform END,
+			system_version = CASE WHEN EXCLUDED.system_version <> '' THEN EXCLUDED.system_version ELSE user_sessions.system_version END,
+			app_version = CASE WHEN EXCLUDED.app_version <> '' THEN EXCLUDED.app_version ELSE user_sessions.app_version END,
+			ip_addr = CASE WHEN EXCLUDED.ip_addr <> '' THEN EXCLUDED.ip_addr ELSE user_sessions.ip_addr END,
+			last_active_at = NOW(),
+			revoked_at = NULL
+	`, sess.SessionID, sess.UID, sess.DeviceName, sess.Platform, sess.SystemVersion, sess.AppVersion, sess.IPAddr, sess.UserAgent)
+	if err != nil {
+		return err
+	}
+	if sess.UID != "" {
+		// Retain at most 3 concurrent active sessions per (uid, platform, device_name) to avoid kicking active tabs while preventing session bloat.
+		if sess.Platform != "" && sess.DeviceName != "" {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE user_sessions SET revoked_at = NOW()
+				WHERE session_id IN (
+					SELECT session_id FROM user_sessions
+					WHERE uid = $1 AND platform = $2 AND device_name = $3 AND revoked_at IS NULL
+					ORDER BY last_active_at DESC, created_at DESC
+					OFFSET 3
+				)
+			`, sess.UID, sess.Platform, sess.DeviceName)
+		}
+		// Cap active sessions per user at 20 (revoke oldest excess).
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE user_sessions SET revoked_at = NOW()
+			WHERE session_id IN (
+				SELECT session_id FROM user_sessions
+				WHERE uid = $1 AND revoked_at IS NULL
+				ORDER BY last_active_at DESC, created_at DESC
+				OFFSET 20
+			)
+		`, sess.UID)
+	}
+	return nil
 }
 
 func (s *PostgresStore) ListSessions(ctx context.Context, uid string) ([]models.UserSession, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT session_id, uid, device_name, platform, ip_addr, user_agent, created_at, last_active_at, revoked_at
-		FROM user_sessions WHERE uid = $1 AND revoked_at IS NULL
+		SELECT session_id, uid, device_name, platform, COALESCE(system_version, ''), COALESCE(app_version, ''), ip_addr, user_agent, created_at, last_active_at, revoked_at
+		FROM user_sessions
+		WHERE uid = $1 AND revoked_at IS NULL AND last_active_at >= NOW() - INTERVAL '14 days'
 		ORDER BY last_active_at DESC
 	`, uid)
 	if err != nil {
@@ -114,12 +149,23 @@ func (s *PostgresStore) ListSessions(ctx context.Context, uid string) ([]models.
 	var out []models.UserSession
 	for rows.Next() {
 		var item models.UserSession
-		if err := rows.Scan(&item.SessionID, &item.UID, &item.DeviceName, &item.Platform, &item.IPAddr, &item.UserAgent, &item.CreatedAt, &item.LastActiveAt, &item.RevokedAt); err != nil {
+		if err := rows.Scan(&item.SessionID, &item.UID, &item.DeviceName, &item.Platform, &item.SystemVersion, &item.AppVersion, &item.IPAddr, &item.UserAgent, &item.CreatedAt, &item.LastActiveAt, &item.RevokedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) RevokeStaleSessions(ctx context.Context, cutoff time.Time) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE user_sessions SET revoked_at = NOW()
+		WHERE revoked_at IS NULL AND last_active_at < $1
+	`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 func (s *PostgresStore) TouchSession(ctx context.Context, sessionID string) error {
@@ -370,10 +416,50 @@ func (s *PostgresStore) ListChannelPins(ctx context.Context, channelID string, c
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) cleanupDeletedMessages(ctx context.Context, out []models.AuditMessage) {
+	if len(out) == 0 {
+		return
+	}
+	deletedIDs := make([]string, 0, len(out))
+	for _, m := range out {
+		deletedIDs = append(deletedIDs, m.MessageID)
+	}
+	// Resolve existing tg_msg_id BEFORE deleting mtproto_msg_ids!
+	tgByMsg := make(map[string]int, len(deletedIDs))
+	if rows, err := s.pool.Query(ctx, `SELECT message_id, tg_msg_id FROM mtproto_msg_ids WHERE message_id = ANY($1)`, deletedIDs); err == nil {
+		for rows.Next() {
+			var mid string
+			var tid int
+			if rows.Scan(&mid, &tid) == nil {
+				tgByMsg[mid] = tid
+			}
+		}
+		rows.Close()
+	}
+	for i := range out {
+		if tid, ok := tgByMsg[out[i].MessageID]; ok {
+			out[i].TGMsgID = tid
+		}
+	}
+	_, _ = s.pool.Exec(ctx, `DELETE FROM pinned_messages WHERE message_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM channel_pins WHERE message_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM message_reactions WHERE message_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM channel_comments WHERE post_msg_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM message_read_receipts WHERE message_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM poll_votes WHERE poll_id IN (SELECT poll_id FROM polls WHERE message_id = ANY($1))`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM poll_options WHERE poll_id IN (SELECT poll_id FROM polls WHERE message_id = ANY($1))`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM polls WHERE message_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_msg_ids WHERE message_id = ANY($1)`, deletedIDs)
+}
+
 func (s *PostgresStore) DeleteExpiredMessages(ctx context.Context, now time.Time) ([]models.AuditMessage, error) {
 	rows, err := s.pool.Query(ctx, `
 		DELETE FROM message_audit_logs
-		WHERE expires_at IS NOT NULL AND expires_at <= $1
+		WHERE message_id IN (
+			SELECT message_id FROM message_audit_logs
+			WHERE expires_at IS NOT NULL AND expires_at <= $1
+			LIMIT 1000
+		)
 		RETURNING message_id, channel_id, channel_type, from_uid, msg_type, payload_json, created_at
 	`, now)
 	if err != nil {
@@ -388,7 +474,11 @@ func (s *PostgresStore) DeleteExpiredMessages(ctx context.Context, now time.Time
 		}
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.cleanupDeletedMessages(ctx, out)
+	return out, nil
 }
 
 func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.Time, groupDays, privateDays int) ([]models.AuditMessage, error) {
@@ -398,11 +488,13 @@ func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.
 	rows, err := s.pool.Query(ctx, `
 		DELETE FROM message_audit_logs
 		WHERE message_id IN (
-			SELECT message_id FROM message_audit_logs
-			WHERE ($1 > 0 AND channel_type = 2 AND created_at <= $3 - ($1 * INTERVAL '1 day'))
-			   OR ($2 > 0 AND channel_type = 1
-			       AND NOT (channel_id LIKE 'p:%:%' AND split_part(channel_id, ':', 2) = split_part(channel_id, ':', 3))
-			       AND created_at <= $3 - ($2 * INTERVAL '1 day'))
+			SELECT a.message_id FROM message_audit_logs a
+			WHERE ($1 > 0 AND a.channel_type = 2
+			       AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.group_id = a.channel_id AND g.kind = 'channel')
+			       AND a.created_at <= $3 - ($1 * INTERVAL '1 day'))
+			   OR ($2 > 0 AND a.channel_type = 1
+			       AND NOT (a.channel_id LIKE 'p:%:%' AND split_part(a.channel_id, ':', 2) = split_part(a.channel_id, ':', 3))
+			       AND a.created_at <= $3 - ($2 * INTERVAL '1 day'))
 			LIMIT 1000
 		)
 		RETURNING message_id, channel_id, channel_type, from_uid, msg_type, payload_json, created_at
@@ -412,22 +504,60 @@ func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.
 	}
 	defer rows.Close()
 	var out []models.AuditMessage
-	var deletedIDs []string
 	for rows.Next() {
 		var m models.AuditMessage
 		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
-		deletedIDs = append(deletedIDs, m.MessageID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(deletedIDs) > 0 {
-		_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_msg_ids WHERE message_id = ANY($1)`, deletedIDs)
-	}
+	s.cleanupDeletedMessages(ctx, out)
 	return out, nil
+}
+
+func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileIDs []string) ([]models.MediaFile, error) {
+	if len(fileIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(fileIDs))
+	var deleted []models.MediaFile
+	for _, fid := range fileIDs {
+		fid = strings.TrimSpace(fid)
+		if fid == "" {
+			continue
+		}
+		if _, dup := seen[fid]; dup {
+			continue
+		}
+		seen[fid] = struct{}{}
+		// Skip if still referenced by any remaining message, avatar, or sticker pack.
+		like := "%" + fid + "%"
+		var stillUsed bool
+		_ = s.pool.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM message_audit_logs WHERE payload_json LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM users WHERE avatar_url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM groups WHERE avatar_url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM sticker_packs WHERE items_json LIKE $1 LIMIT 1)
+		`, like).Scan(&stillUsed)
+		if stillUsed {
+			continue
+		}
+		var mf models.MediaFile
+		err := s.pool.QueryRow(ctx, `
+			DELETE FROM media_files WHERE file_id = $1
+			RETURNING file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256, ''), storage_key,
+			          COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''), duration_ms, created_at
+		`, fid).Scan(&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
+			&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.DurationMS, &mf.CreatedAt)
+		if err == nil {
+			_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_file_ids WHERE file_id = $1`, fid)
+			deleted = append(deleted, mf)
+		}
+	}
+	return deleted, nil
 }
 
 func (s *PostgresStore) IncrementMessageViews(ctx context.Context, messageID string) (int, error) {

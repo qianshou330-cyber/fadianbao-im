@@ -51,6 +51,8 @@ func encodeMessageEntities(entities []tg.MessageEntityClass) []map[string]any {
 			out = append(out, map[string]any{"t": "url", "o": v.Offset, "l": v.Length})
 		case *tg.MessageEntityEmail:
 			out = append(out, map[string]any{"t": "email", "o": v.Offset, "l": v.Length})
+		case *tg.MessageEntityCustomEmoji:
+			out = append(out, map[string]any{"t": "custom_emoji", "o": v.Offset, "l": v.Length, "doc_id": v.DocumentID})
 		}
 	}
 	if len(out) == 0 {
@@ -112,6 +114,11 @@ func decodeMessageEntities(raw any) []tg.MessageEntityClass {
 			out = append(out, &tg.MessageEntityURL{Offset: off, Length: length})
 		case "email":
 			out = append(out, &tg.MessageEntityEmail{Offset: off, Length: length})
+		case "custom_emoji":
+			docID := asInt64(m["doc_id"])
+			if docID > 0 {
+				out = append(out, &tg.MessageEntityCustomEmoji{Offset: off, Length: length, DocumentID: docID})
+			}
 		}
 	}
 	return out

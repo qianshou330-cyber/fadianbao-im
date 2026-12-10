@@ -693,17 +693,23 @@ export function mapGoAuditMessageToApiMessage(
     };
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 7) {
-    // Animated .tgs or custom sticker
+    // Animated .tgs / .webm / .webp / .png / .gif built-in or public DB sticker
     const sid = String(payload.sticker_id || payload.file_id || '900101');
     const builtin = BUILTIN_STICKER_BY_ID.get(sid);
     if (builtin) {
       content.sticker = builtin;
     } else {
-      const stickerId = `fdbs_${uniqueMediaKey}`;
-      const isLottie = String(payload.mime_type || payload.file_name || '').includes('tgs')
-        || String(payload.mime_type || '').includes('tgsticker');
-      if (mediaUrl) {
-        registerMediaUrl(`sticker${stickerId}`, mediaUrl, isLottie ? 'application/x-tgsticker' : (mimeType || 'image/webp'));
+      const stickerMediaUrl = mediaUrl || resolveMediaUrl(String(payload.sticker_url || payload.media_url || ''));
+      const stickerId = stickerMediaUrl ? `fdbs_${uniqueMediaKey}` : sid;
+      const hint = `${payload.mime_type || ''} ${payload.file_name || ''} ${payload.format || ''} ${stickerMediaUrl}`.toLowerCase();
+      const isLottie = hint.includes('tgs') || hint.includes('tgsticker') || hint.includes('lottie');
+      const isVideo = !isLottie && (hint.includes('webm') || hint.includes('video/'));
+      const resolvedMime = isLottie
+        ? 'application/x-tgsticker'
+        : (isVideo ? 'video/webm' : (mimeType !== 'application/octet-stream' ? mimeType : 'image/webp'));
+      if (stickerMediaUrl) {
+        registerMediaUrl(`document${stickerId}`, stickerMediaUrl, resolvedMime);
+        registerMediaUrl(`sticker${stickerId}`, stickerMediaUrl, resolvedMime);
       }
       const sticker: ApiSticker = {
         mediaType: 'sticker',
@@ -711,9 +717,9 @@ export function mapGoAuditMessageToApiMessage(
         stickerSetInfo: { shortName: 'fdb_official_tgs' },
         emoji: payload.emoji || '✨',
         isLottie,
-        isVideo: false,
-        width: 512,
-        height: 512,
+        isVideo,
+        width: Number(payload.width || 512),
+        height: Number(payload.height || 512),
         isFree: true,
       };
       content.sticker = sticker;

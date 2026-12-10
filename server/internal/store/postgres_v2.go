@@ -84,11 +84,15 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 		return err
 	}
 	defer tx.Rollback(ctx)
+	correctOpt := poll.CorrectOption
+	if !poll.IsQuiz {
+		correctOpt = -1
+	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO polls (poll_id, message_id, channel_id, channel_type, creator_uid, question, allow_multiple, is_anonymous)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO polls (poll_id, message_id, channel_id, channel_type, creator_uid, question, allow_multiple, is_anonymous, is_quiz, correct_option, solution, close_period, close_date)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING created_at
-	`, poll.PollID, poll.MessageID, poll.ChannelID, poll.ChannelType, poll.CreatorUID, poll.Question, poll.AllowMultiple, poll.IsAnonymous).Scan(&poll.CreatedAt); err != nil {
+	`, poll.PollID, poll.MessageID, poll.ChannelID, poll.ChannelType, poll.CreatorUID, poll.Question, poll.AllowMultiple, poll.IsAnonymous, poll.IsQuiz, correctOpt, poll.Solution, poll.ClosePeriod, poll.CloseDate).Scan(&poll.CreatedAt); err != nil {
 		return err
 	}
 	for i, opt := range poll.Options {
@@ -106,9 +110,11 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Poll, error) {
 	var p models.Poll
 	err := s.pool.QueryRow(ctx, `
-		SELECT poll_id, message_id, channel_id, channel_type, creator_uid, question, allow_multiple, is_anonymous, is_closed, created_at
+		SELECT poll_id, message_id, channel_id, channel_type, creator_uid, question, allow_multiple, is_anonymous, is_closed,
+		       COALESCE(is_quiz, FALSE), COALESCE(correct_option, -1), COALESCE(solution, ''), COALESCE(close_period, 0), close_date, created_at
 		FROM polls WHERE poll_id = $1
-	`, pollID).Scan(&p.PollID, &p.MessageID, &p.ChannelID, &p.ChannelType, &p.CreatorUID, &p.Question, &p.AllowMultiple, &p.IsAnonymous, &p.IsClosed, &p.CreatedAt)
+	`, pollID).Scan(&p.PollID, &p.MessageID, &p.ChannelID, &p.ChannelType, &p.CreatorUID, &p.Question, &p.AllowMultiple, &p.IsAnonymous, &p.IsClosed,
+		&p.IsQuiz, &p.CorrectOption, &p.Solution, &p.ClosePeriod, &p.CloseDate, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -140,6 +146,7 @@ func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Pol
 	}
 	defer voteRows.Close()
 	voters := make(map[string]bool)
+	p.UserVotes = make(map[string][]int)
 	for voteRows.Next() {
 		var uid string
 		var idx int
@@ -148,6 +155,7 @@ func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Pol
 		}
 		voters[uid] = true
 		if idx >= 0 && idx < len(p.Options) {
+			p.UserVotes[uid] = append(p.UserVotes[uid], idx)
 			p.Options[idx].VoteCount++
 			if !p.IsAnonymous {
 				p.Options[idx].VoterUIDs = append(p.Options[idx].VoterUIDs, uid)
@@ -327,19 +335,21 @@ func (s *PostgresStore) UpsertStickerPack(ctx context.Context, pack *models.Stic
 		pack.CreatedAt = time.Now()
 	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sticker_packs (pack_id, owner_uid, title, is_public, items_json, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO sticker_packs (pack_id, owner_uid, title, short_name, is_public, is_custom_emoji, items_json, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (pack_id) DO UPDATE
 		SET title = EXCLUDED.title,
+		    short_name = EXCLUDED.short_name,
 		    is_public = EXCLUDED.is_public,
+		    is_custom_emoji = EXCLUDED.is_custom_emoji,
 		    items_json = EXCLUDED.items_json
-	`, pack.PackID, pack.OwnerUID, pack.Title, pack.IsPublic, string(raw), pack.CreatedAt)
+	`, pack.PackID, pack.OwnerUID, pack.Title, pack.ShortName, pack.IsPublic, pack.IsCustomEmoji, string(raw), pack.CreatedAt)
 	return err
 }
 
 func (s *PostgresStore) ListStickerPacks(ctx context.Context, userUID string) ([]models.StickerPack, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT pack_id, owner_uid, title, is_public, items_json, created_at
+		SELECT pack_id, owner_uid, title, COALESCE(short_name, ''), is_public, COALESCE(is_custom_emoji, FALSE), items_json, created_at
 		FROM sticker_packs
 		WHERE is_public = TRUE OR owner_uid = $1
 		ORDER BY created_at ASC
@@ -352,7 +362,7 @@ func (s *PostgresStore) ListStickerPacks(ctx context.Context, userUID string) ([
 	for rows.Next() {
 		var p models.StickerPack
 		var itemsRaw string
-		if err := rows.Scan(&p.PackID, &p.OwnerUID, &p.Title, &p.IsPublic, &itemsRaw, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.PackID, &p.OwnerUID, &p.Title, &p.ShortName, &p.IsPublic, &p.IsCustomEmoji, &itemsRaw, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(itemsRaw), &p.Items)

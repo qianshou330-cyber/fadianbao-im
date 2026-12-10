@@ -2,18 +2,23 @@ package mtproto
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/wshub"
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
@@ -175,9 +180,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		userMap[meTG.ID] = meTG
 
 		summaryByKey := map[string]models.DialogSummary{}
-		if sums, _, err := g.store.ListDialogs(r.ctx, me.UID, false, "", 200); err == nil {
-			for _, s := range sums {
-				summaryByKey[strconv.Itoa(int(s.ChannelType))+":"+s.ChannelID] = s
+		for _, arch := range []bool{false, true} {
+			if sums, _, err := g.store.ListDialogs(r.ctx, me.UID, arch, "", 200); err == nil {
+				for _, s := range sums {
+					summaryByKey[strconv.Itoa(int(s.ChannelType))+":"+s.ChannelID] = s
+				}
 			}
 		}
 
@@ -206,10 +213,29 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					chatMap[ch.ID] = ch
 				}
 			} else if u, err := g.store.GetUserByUID(r.ctx, rp.TargetID); err == nil && u != nil {
-				tu := g.mapUser(r.ctx, u, me.UID, false)
+				tu := g.mapUser(r.ctx, u, me.UID, u.UID == me.UID)
 				userMap[tu.ID] = tu
 			}
-			dlg := g.buildTGDialog(rp.TGPeer, topMsgID, summaryByKey[strconv.Itoa(int(rp.ChannelType))+":"+rp.TargetID], rp.ChannelType == models.ChannelTypeGroup, rp.ChannelKey)
+			summary := summaryByKey[strconv.Itoa(int(rp.ChannelType))+":"+rp.TargetID]
+			if summary.LastReadInboxMsgID == "" || summary.LastReadOutboxMsgID == "" {
+				if states, err := g.store.GetChannelReadStates(r.ctx, rp.ChannelKey, rp.ChannelType); err == nil {
+					var bestOutAt time.Time
+					for _, st := range states {
+						if st.UserUID == me.UID {
+							if summary.LastReadInboxMsgID == "" {
+								summary.LastReadInboxMsgID = st.LastReadMsgID
+							}
+						} else if st.LastReadMsgID != "" && st.LastReadMsgTS.After(bestOutAt) {
+							bestOutAt = st.LastReadMsgTS
+							if summary.LastReadOutboxMsgID == "" {
+								summary.LastReadOutboxMsgID = st.LastReadMsgID
+							}
+						}
+					}
+				}
+			}
+			isSaved := rp.ChannelType == models.ChannelTypePerson && rp.TargetID == me.UID
+			dlg := g.buildTGDialog(rp.TGPeer, topMsgID, summary, rp.ChannelType == models.ChannelTypeGroup, rp.ChannelKey, isSaved)
 			dialogs = append(dialogs, dlg)
 		}
 		return &tg.MessagesPeerDialogs{
@@ -293,6 +319,56 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		// A3: Save Quick Reply shortcut message when QuickReplyShortcut is provided
+		if qrs, hasQR := req.GetQuickReplyShortcut(); hasQR && qrs != nil {
+			if !g.isFeatureAllowed(r.ctx, me, "allow_quick_replies") {
+				return nil, true, tgerr.New(403, "QUICK_REPLIES_DISABLED")
+			}
+			title := ""
+			switch qv := qrs.(type) {
+			case *tg.InputQuickReplyShortcut:
+				title = strings.TrimSpace(qv.Shortcut)
+			case *tg.InputQuickReplyShortcutID:
+				if list, err := g.store.ListQuickReplies(r.ctx, me.UID); err == nil {
+					for _, item := range list {
+						if quickReplyShortcutID(item.ID) == qv.ShortcutID {
+							title = item.Title
+							break
+						}
+					}
+				}
+			}
+			if title == "" {
+				title = "quick"
+			}
+			qr := &models.QuickReply{
+				ID:        "qr_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
+				OwnerUID:  me.UID,
+				Category:  "mtproto",
+				Title:     title,
+				Content:   req.Message,
+				CreatedAt: time.Now(),
+			}
+			_ = g.store.CreateQuickReply(r.ctx, qr)
+			sid := quickReplyShortcutID(qr.ID)
+			meTG := g.mapUser(r.ctx, me, me.UID, true)
+			m := &tg.Message{
+				ID:      sid,
+				Out:     true,
+				PeerID:  &tg.PeerUser{UserID: meTG.ID},
+				FromID:  &tg.PeerUser{UserID: meTG.ID},
+				Date:    int(time.Now().Unix()),
+				Message: qr.Content,
+			}
+			m.SetQuickReplyShortcutID(sid)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateQuickReplyMessage{Message: m}},
+				Users:   []tg.UserClass{meTG},
+				Date:    int(time.Now().Unix()),
+				Seq:     0,
+			}, true, nil
+		}
+
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -300,11 +376,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
 			return nil, true, err
 		}
-		var replyGoID string
-		if rt, ok := req.GetReplyTo(); ok {
-			if rtm, ok := rt.(*tg.InputReplyToMessage); ok && rtm.ReplyToMsgID > 0 {
-				replyGoID = g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID)
-			}
+		hasLink := strings.Contains(req.Message, "http://") || strings.Contains(req.Message, "https://")
+		if err := g.checkGroupGranularMediaAllowed(r.ctx, me, rp, "text", hasLink); err != nil {
+			return nil, true, err
 		}
 		msgID := uuid.NewString()
 		payload := map[string]any{
@@ -316,12 +390,22 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			"from_username": me.Username,
 			"sent_at":       time.Now().UTC().Format(time.RFC3339),
 		}
-		if replyGoID != "" {
-			payload["reply_to_msg_id"] = replyGoID
+		if rt, ok := req.GetReplyTo(); ok {
+			g.applyReplyToPayload(payload, rt)
 		}
 		if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
 			payload["entities"] = ents
 		}
+		if req.Silent {
+			payload["silent"] = true
+		}
+		if eff, ok := req.GetEffect(); ok && eff != 0 {
+			payload["effect_id"] = strconv.FormatInt(eff, 10)
+		}
+		if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
+			return g.scheduleMTProtoMessage(r.ctx, me, rp, msgID, models.MsgTypeText, payload, schedDate, req.RandomID)
+		}
+		g.recordSlowModeSend(rp, me.UID)
 		return g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
 
 	case tg.MessagesUploadMediaRequestTypeID:
@@ -422,12 +506,6 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if sys, err := g.store.GetSettings(r.ctx); err == nil {
-			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
-			if !bypass && !sys.Features.AllowMessageEdit {
-				return nil, true, tgerr.New(403, "MESSAGE_EDIT_TIME_EXPIRED")
-			}
-		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -451,6 +529,48 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		payload := map[string]any{}
 		_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
+
+		// S9: Close Poll via messages.editMessage(media=InputMediaPoll{Poll.Closed: true})
+		if mediaIn, hasMedia := req.GetMedia(); hasMedia {
+			if imp, ok := mediaIn.(*tg.InputMediaPoll); ok && imp.Poll.Closed {
+				if pollMap, ok := payload["poll"].(map[string]any); ok {
+					if pid, _ := pollMap["poll_id"].(string); pid != "" {
+						closedPoll, err := g.store.ClosePoll(r.ctx, pid, me.UID)
+						if err != nil || closedPoll == nil {
+							return nil, true, tgerr.New(400, "POLL_CLOSE_FAILED")
+						}
+						g.markOriginSession("poll:"+pid, r.session.key(), 0)
+						if g.hub != nil {
+							cmd, _ := json.Marshal(map[string]any{
+								"type":    models.MsgTypePollVote,
+								"poll_id": pid,
+								"poll":    closedPoll,
+							})
+							_ = g.hub.SendMessage(r.ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
+						}
+						tgPoll, tgResults := g.mapPoll(r.ctx, closedPoll, me.UID)
+						return &tg.Updates{
+							Updates: []tg.UpdateClass{
+								&tg.UpdateMessagePoll{
+									PollID:  tgPoll.ID,
+									Poll:    *tgPoll,
+									Results: *tgResults,
+								},
+							},
+							Date: int(time.Now().Unix()),
+							Seq:  0,
+						}, true, nil
+					}
+				}
+			}
+		}
+
+		if sys, err := g.store.GetSettings(r.ctx); err == nil {
+			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
+			if !bypass && !sys.Features.AllowMessageEdit {
+				return nil, true, tgerr.New(403, "MESSAGE_EDIT_TIME_EXPIRED")
+			}
+		}
 		oldText := payload["text"]
 		nowISO := time.Now().UTC().Format(time.RFC3339)
 
@@ -524,12 +644,19 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		advanced := false
 		if rp, err := g.resolveInputPeer(r.ctx, me, req.Peer); err == nil && g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
-			g.markReadAndNotify(r.ctx, me, rp, req.MaxID)
+			advanced = g.markReadAndNotify(r.ctx, me, rp, req.MaxID)
+		}
+		if advanced {
+			return &tg.MessagesAffectedMessages{
+				Pts:      g.nextUserPts(me.UID),
+				PtsCount: 1,
+			}, true, nil
 		}
 		return &tg.MessagesAffectedMessages{
-			Pts:      g.nextUserPts(me.UID),
-			PtsCount: 1,
+			Pts:      g.currentUserPts(me.UID),
+			PtsCount: 0,
 		}, true, nil
 
 	case tg.ChannelsReadHistoryRequestTypeID:
@@ -705,14 +832,34 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			}
 			return g.wrapSearchResults(r.ctx, me, pinnedMsgs, len(pinnedMsgs), rp.ChannelType == models.ChannelTypeGroup, rp.ChannelKey), true, nil
 		}
-		found, total, _ := g.store.SearchMessagesV34(r.ctx, models.MessageSearchFilter{
+		flt := models.MessageSearchFilter{
 			UserUID:     me.UID,
 			ChannelKey:  rp.ChannelKey,
 			ChannelType: rp.ChannelType,
 			Query:       req.Q,
 			MediaFilter: mediaFilter,
 			Limit:       limit,
-		})
+		}
+		if req.MinDate > 0 {
+			t := time.Unix(int64(req.MinDate), 0)
+			flt.MinDate = &t
+		}
+		if req.MaxDate > 0 {
+			t := time.Unix(int64(req.MaxDate), 0)
+			flt.MaxDate = &t
+		}
+		if fromPeer, ok := req.GetFromID(); ok && fromPeer != nil {
+			if fromRP, err := g.resolveInputPeer(r.ctx, me, fromPeer); err == nil && fromRP.ChannelType == models.ChannelTypePerson {
+				flt.FromUID = fromRP.TargetID
+			}
+		}
+		if req.OffsetID > 0 {
+			if anchorGo := g.idMap.ResolveGoMsgID(req.OffsetID); anchorGo != "" {
+				flt.AnchorID = anchorGo
+				flt.Direction = "before"
+			}
+		}
+		found, total, _ := g.store.SearchMessagesV34(r.ctx, flt)
 		return g.wrapSearchResults(r.ctx, me, found, total, rp.ChannelType == models.ChannelTypeGroup, rp.ChannelKey), true, nil
 
 	case tg.MessagesSearchGlobalRequestTypeID:
@@ -739,13 +886,28 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if unsupported {
 			return &tg.MessagesMessages{}, true, nil
 		}
-		found, total, _ := g.store.SearchMessagesV34(r.ctx, models.MessageSearchFilter{
+		flt := models.MessageSearchFilter{
 			UserUID:     me.UID,
 			Query:       req.Q,
 			MediaFilter: mediaFilter,
 			AllowedKeys: allowed,
 			Limit:       limit,
-		})
+		}
+		if req.MinDate > 0 {
+			t := time.Unix(int64(req.MinDate), 0)
+			flt.MinDate = &t
+		}
+		if req.MaxDate > 0 {
+			t := time.Unix(int64(req.MaxDate), 0)
+			flt.MaxDate = &t
+		}
+		if req.OffsetID > 0 {
+			if anchorGo := g.idMap.ResolveGoMsgID(req.OffsetID); anchorGo != "" {
+				flt.AnchorID = anchorGo
+				flt.Direction = "before"
+			}
+		}
+		found, total, _ := g.store.SearchMessagesV34(r.ctx, flt)
 		return g.wrapSearchResults(r.ctx, me, found, total, false, ""), true, nil
 
 	case tg.MessagesUpdatePinnedMessageRequestTypeID:
@@ -892,12 +1054,54 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			return nil, true, err
 		}
 		if rp, err := g.resolveInputPeer(r.ctx, me, req.Peer); err == nil && g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			replyGoID := ""
+			replyTGID := 0
+			if rt, ok := req.GetReplyTo(); ok {
+				if rtm, ok := rt.(*tg.InputReplyToMessage); ok && rtm.ReplyToMsgID > 0 {
+					replyTGID = rtm.ReplyToMsgID
+					replyGoID = g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID)
+				}
+			}
 			_ = g.store.UpsertDraft(r.ctx, models.UserDraft{
-				UserUID:     me.UID,
-				ChannelID:   rp.TargetID,
-				ChannelType: rp.ChannelType,
-				Text:        req.Message,
+				UserUID:      me.UID,
+				ChannelID:    rp.TargetID,
+				ChannelType:  rp.ChannelType,
+				Text:         req.Message,
+				ReplyToMsgID: replyGoID,
 			})
+			// S6: Push UpdateDraftMessage to user's other online MTProto devices
+			var draftObj tg.DraftMessageClass
+			if strings.TrimSpace(req.Message) == "" && replyTGID == 0 {
+				draftObj = &tg.DraftMessageEmpty{}
+			} else {
+				dm := &tg.DraftMessage{
+					Message: req.Message,
+					Date:    int(time.Now().Unix()),
+				}
+				if replyTGID > 0 {
+					dm.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: replyTGID})
+				}
+				draftObj = dm
+			}
+			originKey := r.session.key()
+			g.mu.RLock()
+			var others []*liveSession
+			for sk, ls := range g.sessionsByUser[me.UID] {
+				if sk != originKey && ls != nil {
+					others = append(others, ls)
+				}
+			}
+			g.mu.RUnlock()
+			if len(others) > 0 {
+				upds := &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateDraftMessage{Peer: rp.TGPeer, Draft: draftObj}},
+					Date:    int(time.Now().Unix()),
+					Seq:     0,
+				}
+				for _, ls := range others {
+					_ = g.sendEncrypted(r.ctx, ls, proto.MessageFromServer, true, upds)
+				}
+			}
 		}
 		return &tg.BoolTrue{}, true, nil
 
@@ -913,7 +1117,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		userMap := map[int64]*tg.User{}
 		chatMap := map[int64]*tg.Channel{}
 		for _, dr := range drafts {
-			if strings.TrimSpace(dr.Text) == "" {
+			if strings.TrimSpace(dr.Text) == "" && dr.ReplyToMsgID == "" {
 				continue
 			}
 			var peer tg.PeerClass
@@ -925,7 +1129,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 			} else {
 				if u, err := g.store.GetUserByUID(r.ctx, dr.ChannelID); err == nil && u != nil {
-					tu := g.mapUser(r.ctx, u, me.UID, false)
+					tu := g.mapUser(r.ctx, u, me.UID, u.UID == me.UID)
 					userMap[tu.ID] = tu
 					peer = &tg.PeerUser{UserID: tu.ID}
 				}
@@ -939,6 +1143,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			}
 			if dm.Date <= 0 {
 				dm.Date = int(time.Now().Unix())
+			}
+			if dr.ReplyToMsgID != "" {
+				if replyNum := g.idMap.LookupMsgID(dr.ReplyToMsgID); replyNum > 0 {
+					dm.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: replyNum})
+				}
 			}
 			upds = append(upds, &tg.UpdateDraftMessage{
 				Peer:  peer,
@@ -1032,7 +1241,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			chatPhoto = g.buildPhotoForDC(g.idMap.FileID(fid), grp.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
 		}
 		pref := g.loadChannelPref(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup)
-		notify := tg.PeerNotifySettings{ShowPreviews: true, Silent: pref.IsMuted}
+		notify := tg.PeerNotifySettings{}
+		notify.SetShowPreviews(true)
+		notify.SetSilent(pref.IsMuted)
 		if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
 			notify.SetMuteUntil(int(pref.MuteUntil.Unix()))
 		} else if pref.IsMuted {
@@ -1048,6 +1259,36 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			ChatPhoto:           chatPhoto,
 			Pts:                 g.currentChannelPts(gid),
 		}
+		// Emit group message retention TTL (exclude broadcast channels)
+		if grp.Kind != models.GroupKindChannel {
+			days := 3
+			if sys, err := g.store.GetSettings(r.ctx); err == nil && sys.GroupMessageRetentionDays > 0 {
+				days = sys.GroupMessageRetentionDays
+			}
+			fullChat.SetTTLPeriod(days * 86400)
+		}
+		if grp.SlowModeSec > 0 {
+			fullChat.SetSlowmodeSeconds(grp.SlowModeSec)
+		}
+		userMap := map[int64]*tg.User{}
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		userMap[meTG.ID] = meTG
+		if g.isGroupManager(r.ctx, grp, me) {
+			if pendingReqs, err := g.store.ListGroupJoinRequests(r.ctx, gid, "pending", 10); err == nil && len(pendingReqs) > 0 {
+				fullChat.SetRequestsPending(len(pendingReqs))
+				var recIDs []int64
+				for _, jr := range pendingReqs {
+					tgUID := g.idMap.UserID(r.ctx, g.store, jr.UserUID)
+					if u, err := g.store.GetUserByUID(r.ctx, jr.UserUID); err == nil && u != nil {
+						tu := g.mapUser(r.ctx, u, me.UID, false)
+						userMap[tu.ID] = tu
+						tgUID = tu.ID
+					}
+					recIDs = append(recIDs, tgUID)
+				}
+				fullChat.SetRecentRequesters(recIDs)
+			}
+		}
 		if pins, err := g.store.ListChannelPins(r.ctx, gid, models.ChannelTypeGroup); err == nil && len(pins) > 0 {
 			if pid := g.idMap.MsgID(pins[0].MessageID); pid > 0 {
 				fullChat.SetPinnedMsgID(pid)
@@ -1060,7 +1301,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		return &tg.MessagesChatFull{
 			FullChat: fullChat,
 			Chats:    []tg.ChatClass{ch},
-			Users:    []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
+			Users:    mapValuesUsers(userMap),
 		}, true, nil
 
 	case tg.ChannelsGetSendAsRequestTypeID:
@@ -1204,37 +1445,40 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			Updates: &tg.Updates{Date: int(time.Now().Unix()), Seq: 0},
 		}, true, nil
 
-	// Stickers & GIFs (30 embedded 60fps Lottie .tgs stickers across 3 official packs + animated emoji)
+	// Stickers, Custom Emojis, Fave/Recent, GIFs & @gif Inline Search, ReadMessageContents, Scheduled Messages
 	case tg.MessagesGetAllStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetAllStickersRequest
 		_ = req.Decode(r.buf)
-		const allStickersHash int64 = 900130
-		if req.Hash == allStickersHash {
+		sets, hashVal := g.buildAllStickerSetsMerged(r.ctx, me.UID, g.sessionDC(r), false)
+		if req.Hash != 0 && req.Hash == hashVal {
 			return &tg.MessagesAllStickersNotModified{}, true, nil
 		}
 		return &tg.MessagesAllStickers{
-			Hash: allStickersHash,
-			Sets: g.buildAllStickerSets(g.sessionDC(r)),
+			Hash: hashVal,
+			Sets: sets,
 		}, true, nil
 
 	case tg.MessagesGetStickerSetRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetStickerSetRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if set, ok := g.resolveStickerSetRequest(req.Stickerset, g.sessionDC(r)); ok {
+		if set, ok := g.resolveStickerSetRequest(r.ctx, me.UID, req.Stickerset, g.sessionDC(r)); ok {
 			return set, true, nil
 		}
 		return nil, true, tgerr.New(400, "STICKERSET_INVALID")
 
 	case tg.MessagesGetStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetStickersRequest
@@ -1244,41 +1488,126 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		dcID := g.sessionDC(r)
 		targetEmoji := strings.TrimSpace(req.Emoticon)
 		var matched []tg.DocumentClass
+		h := fnv.New64a()
 		for _, p := range builtinStickerPacks {
 			for _, item := range p.Items {
 				if targetEmoji == "" || item.Emoji == targetEmoji {
 					matched = append(matched, g.buildStickerDocument(item, dcID))
+					_, _ = h.Write([]byte(strconv.FormatInt(item.DocID, 10) + ","))
 				}
 			}
 		}
+		for _, pack := range g.refreshDBStickerCache(r.ctx, me.UID) {
+			if pack.IsCustomEmoji {
+				continue
+			}
+			setID := dbStickerSetID(pack.PackID)
+			for _, it := range pack.Items {
+				if targetEmoji == "" || strings.TrimSpace(it.Emoji) == targetEmoji {
+					ref := dbStickerRef{
+						DocID:  dbStickerDocID(pack.PackID, it.ID),
+						SetID:  setID,
+						PackID: pack.PackID,
+						Item:   it,
+					}
+					matched = append(matched, g.buildDBStickerDocument(r.ctx, ref, dcID))
+					_, _ = h.Write([]byte(strconv.FormatInt(ref.DocID, 10) + ","))
+				}
+			}
+		}
+		hashVal := int64(h.Sum64()&0x7fffffffffffffff) + 1
 		return &tg.MessagesStickers{
-			Hash:     900130,
+			Hash:     hashVal,
 			Stickers: matched,
 		}, true, nil
 
 	case tg.MessagesGetFeaturedStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetFeaturedStickersRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesFeaturedStickers{Hash: 1}, true, nil
+		dcID := g.sessionDC(r)
+		covered := g.buildCoveredStickerSets(r.ctx, me.UID, dcID, false, "")
+		h := hashCoveredSets(covered)
+		if req.Hash != 0 && req.Hash == h {
+			return &tg.MessagesFeaturedStickersNotModified{Count: len(covered)}, true, nil
+		}
+		return &tg.MessagesFeaturedStickers{
+			Hash:  h,
+			Count: len(covered),
+			Sets:  covered,
+		}, true, nil
+
+	case tg.MessagesSearchStickerSetsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSearchStickerSetsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		dcID := g.sessionDC(r)
+		covered := g.buildCoveredStickerSets(r.ctx, me.UID, dcID, false, req.Q)
+		return &tg.MessagesFoundStickerSets{
+			Hash: hashCoveredSets(covered),
+			Sets: covered,
+		}, true, nil
 
 	case tg.MessagesGetEmojiStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetEmojiStickersRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesAllStickers{Hash: 1}, true, nil
+		sets, hashVal := g.buildAllStickerSetsMerged(r.ctx, me.UID, g.sessionDC(r), true)
+		if req.Hash != 0 && req.Hash == hashVal {
+			return &tg.MessagesAllStickersNotModified{}, true, nil
+		}
+		return &tg.MessagesAllStickers{
+			Hash: hashVal,
+			Sets: sets,
+		}, true, nil
 
 	case tg.MessagesGetFeaturedEmojiStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetFeaturedEmojiStickersRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesFeaturedStickers{Hash: 1}, true, nil
+		dcID := g.sessionDC(r)
+		covered := g.buildCoveredStickerSets(r.ctx, me.UID, dcID, true, "")
+		h := hashCoveredSets(covered)
+		if req.Hash != 0 && req.Hash == h {
+			return &tg.MessagesFeaturedStickersNotModified{Count: len(covered)}, true, nil
+		}
+		return &tg.MessagesFeaturedStickers{
+			Hash:  h,
+			Count: len(covered),
+			Sets:  covered,
+		}, true, nil
+
+	case tg.MessagesGetCustomEmojiDocumentsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetCustomEmojiDocumentsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		dcID := g.sessionDC(r)
+		docs := make([]tg.DocumentClass, 0, len(req.DocumentID))
+		for _, docID := range req.DocumentID {
+			if doc, ok := g.lookupAnyStickerDocument(r.ctx, me.UID, docID, dcID); ok && doc != nil {
+				docs = append(docs, doc)
+			}
+		}
+		return &tg.DocumentClassVector{Elems: docs}, true, nil
 
 	case tg.MessagesGetArchivedStickersRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {
@@ -1289,28 +1618,593 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		return &tg.MessagesArchivedStickers{Count: 0}, true, nil
 
 	case tg.MessagesGetFavedStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetFavedStickersRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesFavedStickers{Hash: 1}, true, nil
+		dcID := g.sessionDC(r)
+		list, _ := g.store.ListUserStickers(r.ctx, me.UID, "fave", 50)
+		docs := make([]tg.DocumentClass, 0, len(list))
+		packs := make([]tg.StickerPack, 0, len(list))
+		h := fnv.New64a()
+		for _, us := range list {
+			docID, err := strconv.ParseInt(strings.TrimSpace(us.StickerID), 10, 64)
+			if err != nil || docID <= 0 {
+				continue
+			}
+			if doc, ok := g.lookupAnyStickerDocument(r.ctx, me.UID, docID, dcID); ok && doc != nil {
+				docs = append(docs, doc)
+				emo := strings.TrimSpace(us.Emoji)
+				if emo == "" {
+					emo = "⭐"
+				}
+				packs = append(packs, tg.StickerPack{Emoticon: emo, Documents: []int64{docID}})
+				_, _ = h.Write([]byte(us.StickerID + ","))
+			}
+		}
+		hashVal := int64(h.Sum64()&0x7fffffffffffffff) + 1
+		if req.Hash != 0 && req.Hash == hashVal {
+			return &tg.MessagesFavedStickersNotModified{}, true, nil
+		}
+		return &tg.MessagesFavedStickers{
+			Hash:     hashVal,
+			Packs:    packs,
+			Stickers: docs,
+		}, true, nil
+
+	case tg.MessagesFaveStickerRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesFaveStickerRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		idoc, ok := req.ID.(*tg.InputDocument)
+		if !ok || idoc.ID <= 0 {
+			return nil, true, tgerr.New(400, "STICKER_ID_INVALID")
+		}
+		sid := strconv.FormatInt(idoc.ID, 10)
+		if req.Unfave {
+			_ = g.store.DeleteUserSticker(r.ctx, me.UID, "fave", sid)
+		} else {
+			emo := "⭐"
+			if item, ok := builtinStickerByID[idoc.ID]; ok {
+				emo = item.Emoji
+			}
+			_ = g.store.UpsertUserSticker(r.ctx, &models.UserSticker{
+				UserUID:   me.UID,
+				StickerID: sid,
+				Kind:      "fave",
+				Emoji:     emo,
+				UpdatedAt: time.Now(),
+			})
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetRecentStickersRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetRecentStickersRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesRecentStickers{Hash: 1}, true, nil
+		dcID := g.sessionDC(r)
+		list, _ := g.store.ListUserStickers(r.ctx, me.UID, "recent", 50)
+		docs := make([]tg.DocumentClass, 0, len(list))
+		packs := make([]tg.StickerPack, 0, len(list))
+		dates := make([]int, 0, len(list))
+		h := fnv.New64a()
+		for _, us := range list {
+			docID, err := strconv.ParseInt(strings.TrimSpace(us.StickerID), 10, 64)
+			if err != nil || docID <= 0 {
+				continue
+			}
+			if doc, ok := g.lookupAnyStickerDocument(r.ctx, me.UID, docID, dcID); ok && doc != nil {
+				docs = append(docs, doc)
+				emo := strings.TrimSpace(us.Emoji)
+				if emo == "" {
+					emo = "😊"
+				}
+				packs = append(packs, tg.StickerPack{Emoticon: emo, Documents: []int64{docID}})
+				ts := int(us.UpdatedAt.Unix())
+				if ts <= 0 {
+					ts = int(time.Now().Unix())
+				}
+				dates = append(dates, ts)
+				_, _ = h.Write([]byte(us.StickerID + ","))
+			}
+		}
+		hashVal := int64(h.Sum64()&0x7fffffffffffffff) + 1
+		if req.Hash != 0 && req.Hash == hashVal {
+			return &tg.MessagesRecentStickersNotModified{}, true, nil
+		}
+		return &tg.MessagesRecentStickers{
+			Hash:     hashVal,
+			Packs:    packs,
+			Stickers: docs,
+			Dates:    dates,
+		}, true, nil
 
+	case tg.MessagesSaveRecentStickerRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSaveRecentStickerRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		idoc, ok := req.ID.(*tg.InputDocument)
+		if !ok || idoc.ID <= 0 {
+			return nil, true, tgerr.New(400, "STICKER_ID_INVALID")
+		}
+		sid := strconv.FormatInt(idoc.ID, 10)
+		if req.Unsave {
+			_ = g.store.DeleteUserSticker(r.ctx, me.UID, "recent", sid)
+		} else {
+			emo := "😊"
+			if item, ok := builtinStickerByID[idoc.ID]; ok {
+				emo = item.Emoji
+			}
+			_ = g.store.UpsertUserSticker(r.ctx, &models.UserSticker{
+				UserUID:   me.UID,
+				StickerID: sid,
+				Kind:      "recent",
+				Emoji:     emo,
+				UpdatedAt: time.Now(),
+			})
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesClearRecentStickersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesClearRecentStickersRequest
+		_ = req.Decode(r.buf)
+		_ = g.store.ClearUserStickers(r.ctx, me.UID, "recent")
+		return &tg.BoolTrue{}, true, nil
+
+	// S8: Saved GIFs & @gif Inline Bot Search
 	case tg.MessagesGetSavedGifsRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.MessagesGetSavedGifsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesSavedGifs{Hash: 1}, true, nil
+		dcID := g.sessionDC(r)
+		list, _ := g.store.ListUserGIFs(r.ctx, me.UID, 200)
+		gifs := make([]tg.DocumentClass, 0, len(list))
+		h := fnv.New64a()
+		for _, sg := range list {
+			if doc := g.buildSavedGIFDocument(r.ctx, sg, dcID); doc != nil {
+				gifs = append(gifs, doc)
+				_, _ = h.Write([]byte(sg.GifID + ","))
+			}
+		}
+		hashVal := int64(h.Sum64()&0x7fffffffffffffff) + 1
+		if req.Hash != 0 && req.Hash == hashVal {
+			return &tg.MessagesSavedGifsNotModified{}, true, nil
+		}
+		return &tg.MessagesSavedGifs{
+			Hash: hashVal,
+			Gifs: gifs,
+		}, true, nil
+
+	case tg.MessagesSaveGifRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSaveGifRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		idoc, ok := req.ID.(*tg.InputDocument)
+		if !ok || idoc.ID <= 0 {
+			return nil, true, tgerr.New(400, "GIF_ID_INVALID")
+		}
+		gifID := strconv.FormatInt(idoc.ID, 10)
+		var builtinItem *models.SavedGIF
+		if bi, ok := lookupBuiltinGIFByDocID(idoc.ID); ok {
+			builtinItem = &bi
+			gifID = bi.GifID
+		} else if goFID := g.idMap.ResolveGoFileID(idoc.ID); goFID != "" {
+			gifID = goFID
+		}
+		if req.Unsave {
+			_ = g.store.DeleteUserGIF(r.ctx, me.UID, gifID)
+		} else if builtinItem != nil {
+			cp := *builtinItem
+			cp.UserUID = me.UID
+			cp.SavedAt = time.Now()
+			_ = g.store.SaveUserGIF(r.ctx, &cp)
+		} else if goFID := g.idMap.ResolveGoFileID(idoc.ID); goFID != "" {
+			if mf, err := g.store.GetMediaFile(r.ctx, goFID); err == nil && mf != nil {
+				w, h := g.getMediaDims(mf.FileID)
+				if w <= 0 {
+					w = 320
+				}
+				if h <= 0 {
+					h = 240
+				}
+				_ = g.store.SaveUserGIF(r.ctx, &models.SavedGIF{
+					UserUID:   me.UID,
+					GifID:     mf.FileID,
+					Title:     mf.FileName,
+					URL:       "/api/v1/media/" + mf.FileID,
+					MimeType:  mf.MimeType,
+					Width:     w,
+					Height:    h,
+					SizeBytes: mf.SizeBytes,
+					SavedAt:   time.Now(),
+				})
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesGetInlineBotResultsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_gif_search") {
+			return &tg.MessagesBotResults{Gallery: true, QueryID: time.Now().UnixNano(), CacheTime: 60}, true, nil
+		}
+		var req tg.MessagesGetInlineBotResultsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		dcID := g.sessionDC(r)
+		q := strings.TrimSpace(req.Query)
+		items := api.SearchBuiltinGIFs(q)
+		seen := make(map[string]bool, len(items))
+		results := make([]tg.BotInlineResultClass, 0, len(items)+8)
+		for _, item := range items {
+			seen[item.GifID] = true
+			doc := g.buildBuiltinGIFDocument(item, dcID)
+			res := &tg.BotInlineMediaResult{
+				ID:          "builtin:" + item.GifID,
+				Type:        "gif",
+				SendMessage: &tg.BotInlineMessageMediaAuto{},
+			}
+			res.SetDocument(doc)
+			res.SetTitle(item.Title)
+			results = append(results, res)
+		}
+		// Include user's saved GIFs matching query
+		if saved, err := g.store.ListUserGIFs(r.ctx, me.UID, 50); err == nil {
+			lq := strings.ToLower(q)
+			for _, sg := range saved {
+				if seen[sg.GifID] {
+					continue
+				}
+				if lq != "" && !strings.Contains(strings.ToLower(sg.Title+" "+sg.Tags), lq) {
+					continue
+				}
+				if doc := g.buildSavedGIFDocument(r.ctx, sg, dcID); doc != nil {
+					res := &tg.BotInlineMediaResult{
+						ID:          "saved:" + sg.GifID,
+						Type:        "gif",
+						SendMessage: &tg.BotInlineMessageMediaAuto{},
+					}
+					res.SetDocument(doc)
+					res.SetTitle(sg.Title)
+					results = append(results, res)
+				}
+			}
+		}
+		return &tg.MessagesBotResults{
+			Gallery:   true,
+			QueryID:   time.Now().UnixNano(),
+			Results:   results,
+			CacheTime: 300,
+			Users:     []tg.UserClass{g.virtualGifBotUser()},
+		}, true, nil
+
+	case tg.MessagesSendInlineBotResultRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSendInlineBotResultRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+			return nil, true, err
+		}
+		if err := g.checkMediaAllowed(r.ctx, me, "sticker"); err != nil {
+			return nil, true, err
+		}
+		if err := g.checkGroupGranularMediaAllowed(r.ctx, me, rp, "gif", false); err != nil {
+			return nil, true, err
+		}
+		msgID := uuid.NewString()
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		var payload map[string]any
+		if strings.HasPrefix(req.ID, "builtin:") {
+			gid := strings.TrimPrefix(req.ID, "builtin:")
+			if bi, ok := lookupBuiltinGIFByID(gid); ok {
+				payload = map[string]any{
+					"type":           models.MsgTypeFile,
+					"message_id":     msgID,
+					"from_uid":       me.UID,
+					"from_name":      me.Nickname,
+					"from_username":  me.Username,
+					"text":           "",
+					"builtin_gif_id": bi.GifID,
+					"file_name":      bi.GifID + ".gif",
+					"mime_type":      "image/gif",
+					"width":          bi.Width,
+					"height":         bi.Height,
+					"size_bytes":     bi.SizeBytes,
+					"is_animated":    true,
+					"sent_at":        nowISO,
+				}
+			}
+		} else if strings.HasPrefix(req.ID, "saved:") {
+			fid := strings.TrimPrefix(req.ID, "saved:")
+			if bi, ok := lookupBuiltinGIFByID(fid); ok {
+				payload = map[string]any{
+					"type":           models.MsgTypeFile,
+					"message_id":     msgID,
+					"from_uid":       me.UID,
+					"from_name":      me.Nickname,
+					"from_username":  me.Username,
+					"text":           "",
+					"builtin_gif_id": bi.GifID,
+					"file_name":      bi.GifID + ".gif",
+					"mime_type":      "image/gif",
+					"width":          bi.Width,
+					"height":         bi.Height,
+					"size_bytes":     bi.SizeBytes,
+					"is_animated":    true,
+					"sent_at":        nowISO,
+				}
+			} else if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil {
+				w, h := g.getMediaDims(mf.FileID)
+				payload = map[string]any{
+					"type":          models.MsgTypeFile,
+					"message_id":    msgID,
+					"from_uid":      me.UID,
+					"from_name":     me.Nickname,
+					"from_username": me.Username,
+					"text":          "",
+					"file_id":       mf.FileID,
+					"url":           "/api/v1/media/" + mf.FileID,
+					"file_name":     mf.FileName,
+					"mime_type":     mf.MimeType,
+					"width":         w,
+					"height":        h,
+					"size_bytes":    mf.SizeBytes,
+					"is_animated":   true,
+					"sent_at":       nowISO,
+				}
+			}
+		}
+		if payload == nil {
+			return nil, true, tgerr.New(400, "RESULT_ID_INVALID")
+		}
+		if rt, ok := req.GetReplyTo(); ok {
+			g.applyReplyToPayload(payload, rt)
+		}
+		if req.Silent {
+			payload["silent"] = true
+		}
+		if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
+			return g.scheduleMTProtoMessage(r.ctx, me, rp, msgID, models.MsgTypeFile, payload, schedDate, req.RandomID)
+		}
+		g.recordSlowModeSend(rp, me.UID)
+		return g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeFile, payload, req.RandomID)
+
+	// S6: Read Message Contents (voice / round video / view-once TTL media)
+	case tg.MessagesReadMessageContentsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesReadMessageContentsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		readCount := 0
+		for _, mid := range req.ID {
+			goID := g.idMap.ResolveGoMsgID(mid)
+			if goID == "" {
+				continue
+			}
+			audit, err := g.store.GetAuditMessage(r.ctx, goID)
+			if err != nil || audit == nil || !g.canAccessChannel(r.ctx, me.UID, audit.ChannelID, audit.ChannelType) {
+				continue
+			}
+			readCount++
+			if audit.FromUID != me.UID {
+				_ = g.store.RecordMessageRead(r.ctx, audit.MessageID, audit.ChannelID, audit.ChannelType, me.UID)
+			}
+			var pm map[string]any
+			if json.Unmarshal([]byte(audit.PayloadJSON), &pm) == nil && pm != nil {
+				if ttl := int(asFloat(pm["ttl_seconds"])); ttl > 0 {
+					pm["ttl_read"] = true
+					if b, err := json.Marshal(pm); err == nil {
+						_ = g.store.MarkMessageEdited(r.ctx, audit.MessageID, string(b), audit.EditHistoryJSON)
+					}
+				}
+			}
+		}
+		if readCount > 0 {
+			return &tg.MessagesAffectedMessages{
+				Pts:      g.nextUserPts(me.UID),
+				PtsCount: 1,
+			}, true, nil
+		}
+		return &tg.MessagesAffectedMessages{
+			Pts:      g.currentUserPts(me.UID),
+			PtsCount: 0,
+		}, true, nil
+
+	// S7: Scheduled Messages (getScheduledHistory, getScheduledMessages, sendScheduledMessages, deleteScheduledMessages)
+	case tg.MessagesGetScheduledHistoryRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetScheduledHistoryRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		return g.buildScheduledMessagesResponse(r.ctx, me, rp, nil), true, nil
+
+	case tg.MessagesGetScheduledMessagesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetScheduledMessagesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		return g.buildScheduledMessagesResponse(r.ctx, me, rp, req.ID), true, nil
+
+	case tg.MessagesSendScheduledMessagesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSendScheduledMessagesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+			return nil, true, err
+		}
+		idSet := make(map[int]bool, len(req.ID))
+		for _, id := range req.ID {
+			idSet[id] = true
+		}
+		allSched, _ := g.store.ListScheduledMessages(r.ctx, me.UID)
+		var allUpdates []tg.UpdateClass
+		var deletedIDs []int
+		var sentIDs []int
+		userMap := map[int64]*tg.User{}
+		chatMap := map[int64]*tg.Channel{}
+		for _, sm := range allSched {
+			if sm.Status != "pending" || sm.ChannelType != rp.ChannelType || sm.ChannelID != rp.TargetID {
+				continue
+			}
+			schedTGID := g.idMap.MsgID(sm.ID)
+			if len(idSet) > 0 && !idSet[schedTGID] {
+				continue
+			}
+			var pm map[string]any
+			if json.Unmarshal([]byte(sm.PayloadJSON), &pm) != nil || pm == nil {
+				pm = map[string]any{"type": models.MsgTypeText, "text": sm.PayloadJSON}
+			}
+			msgID := uuid.NewString()
+			pm["message_id"] = msgID
+			pm["from_uid"] = me.UID
+			pm["from_name"] = me.Nickname
+			pm["from_username"] = me.Username
+			pm["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+			msgType := int(asFloat(pm["type"]))
+			if msgType <= 0 {
+				msgType = models.MsgTypeText
+			}
+			resUpds, _, sendErr := g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, msgType, pm, 0)
+			if sendErr == nil && resUpds != nil {
+				_ = g.store.MarkScheduledMessageResult(r.ctx, sm.ID, "sent", "")
+				deletedIDs = append(deletedIDs, schedTGID)
+				sentIDs = append(sentIDs, g.idMap.MsgID(msgID))
+				allUpdates = append(allUpdates, resUpds.Updates...)
+				collectUsersAndChats(userMap, chatMap, resUpds.Users, resUpds.Chats)
+			}
+		}
+		if len(deletedIDs) > 0 {
+			delUpd := &tg.UpdateDeleteScheduledMessages{
+				Peer:     rp.TGPeer,
+				Messages: deletedIDs,
+			}
+			delUpd.SetSentMessages(sentIDs)
+			allUpdates = append([]tg.UpdateClass{delUpd}, allUpdates...)
+		}
+		return &tg.Updates{
+			Updates: allUpdates,
+			Users:   mapValuesUsers(userMap),
+			Chats:   mapValuesChats(chatMap),
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
+
+	case tg.MessagesDeleteScheduledMessagesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesDeleteScheduledMessagesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		idSet := make(map[int]bool, len(req.ID))
+		for _, id := range req.ID {
+			idSet[id] = true
+		}
+		allSched, _ := g.store.ListScheduledMessages(r.ctx, me.UID)
+		var deletedIDs []int
+		for _, sm := range allSched {
+			if sm.Status != "pending" || sm.ChannelType != rp.ChannelType || sm.ChannelID != rp.TargetID {
+				continue
+			}
+			schedTGID := g.idMap.MsgID(sm.ID)
+			if len(idSet) == 0 || idSet[schedTGID] {
+				if err := g.store.CancelScheduledMessage(r.ctx, me.UID, sm.ID); err == nil {
+					deletedIDs = append(deletedIDs, schedTGID)
+				}
+			}
+		}
+		var upds []tg.UpdateClass
+		if len(deletedIDs) > 0 {
+			upds = append(upds, &tg.UpdateDeleteScheduledMessages{
+				Peer:     rp.TGPeer,
+				Messages: deletedIDs,
+			})
+		}
+		return &tg.Updates{
+			Updates: upds,
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
 
 	// Live HK & Layer 236 Read Receipts, Search Counters, Views, Reactions List, Saved Dialogs, History TTL, Translate, Report
 	case tg.MessagesGetMessageReadParticipantsRequestTypeID:
@@ -1577,9 +2471,21 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		doTranslate := func(src string) string {
+			if strings.TrimSpace(src) == "" || g.apiSrv == nil {
+				return src
+			}
+			translated, _ := g.apiSrv.TranslateText(r.ctx, src, req.ToLang)
+			if strings.TrimSpace(translated) == "" {
+				return src
+			}
+			return translated
+		}
 		var out []tg.TextWithEntities
 		if texts, ok := req.GetText(); ok && len(texts) > 0 {
-			out = append(out, texts...)
+			for _, tw := range texts {
+				out = append(out, tg.TextWithEntities{Text: doTranslate(tw.Text)})
+			}
 		} else if ids, ok := req.GetID(); ok && len(ids) > 0 {
 			var expectedRP *resolvedPeer
 			if peerIn, hasPeer := req.GetPeer(); hasPeer && peerIn != nil {
@@ -1604,10 +2510,18 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 						}
 					}
 				}
-				out = append(out, tg.TextWithEntities{Text: txt})
+				out = append(out, tg.TextWithEntities{Text: doTranslate(txt)})
 			}
 		}
 		return &tg.MessagesTranslateResult{Result: out}, true, nil
+
+	case tg.MessagesTogglePeerTranslationsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesTogglePeerTranslationsRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesReportRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -2050,11 +2964,40 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 		if !g.store.IsGroupMember(ctx, rp.TargetID, me.UID) {
 			return tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		if grp.IsMutedAll && grp.OwnerUID != me.UID && !adminBypass && !g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID) {
-			return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
-		}
-		if g.store.IsGroupMemberMuted(ctx, rp.TargetID, me.UID) && !adminBypass {
-			return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		isMgr := grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID)
+		if !isMgr {
+			if grp.IsMutedAll {
+				return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+			if defBR, hasDef := decodeChatBannedRights(grp.DefaultBannedRightsJSON, grp.IsMutedAll, nil); hasDef && defBR.SendMessages {
+				return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+			if g.store.IsGroupMemberMuted(ctx, rp.TargetID, me.UID) {
+				return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+			if info, err := g.store.GetGroupMemberInfo(ctx, rp.TargetID, me.UID); err == nil && info != nil {
+				if mbr, hasM := decodeChatBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); hasM && mbr.SendMessages {
+					return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+				}
+			}
+			// A1: Per-user Slow Mode cooldown enforcement
+			if grp.SlowModeSec > 0 {
+				key := grp.GroupID + ":" + me.UID
+				g.slowModeMu.Lock()
+				lastSent, hasLast := g.slowModeLastSent[key]
+				g.slowModeMu.Unlock()
+				if hasLast {
+					elapsed := time.Since(lastSent)
+					limit := time.Duration(grp.SlowModeSec) * time.Second
+					if elapsed < limit {
+						remain := int((limit - elapsed + time.Second - 1) / time.Second)
+						if remain < 1 {
+							remain = 1
+						}
+						return tgerr.New(420, fmt.Sprintf("SLOWMODE_WAIT_%d", remain))
+					}
+				}
+			}
 		}
 		return nil
 	}
@@ -2074,6 +3017,438 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 		return tgerr.New(403, "PEER_STRANGER_DM_DISABLED")
 	}
 	return nil
+}
+
+func (g *Gateway) recordSlowModeSend(rp *resolvedPeer, uid string) {
+	if rp == nil || rp.ChannelType != models.ChannelTypeGroup || rp.TargetID == "" || uid == "" {
+		return
+	}
+	g.slowModeMu.Lock()
+	g.slowModeLastSent[rp.TargetID+":"+uid] = time.Now()
+	g.slowModeMu.Unlock()
+}
+
+func (g *Gateway) checkGroupGranularMediaAllowed(ctx context.Context, me *models.User, rp *resolvedPeer, kind string, hasLink bool) error {
+	if rp == nil || rp.ChannelType != models.ChannelTypeGroup {
+		return nil
+	}
+	settings, _ := g.store.GetSettings(ctx)
+	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+	grp, err := g.store.GetGroup(ctx, rp.TargetID)
+	if err != nil || grp == nil {
+		return nil
+	}
+	if grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID) {
+		return nil
+	}
+	checkBR := func(br tg.ChatBannedRights) error {
+		if hasLink && br.EmbedLinks {
+			return tgerr.New(403, "CHAT_SEND_WEBPAGE_FORBIDDEN")
+		}
+		switch kind {
+		case "text":
+			if br.SendPlain {
+				return tgerr.New(403, "CHAT_SEND_PLAIN_FORBIDDEN")
+			}
+		case "image":
+			if br.SendMedia || br.SendPhotos {
+				return tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
+			}
+		case "video":
+			if br.SendMedia || br.SendVideos || br.SendRoundvideos {
+				return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+			}
+		case "voice":
+			if br.SendMedia || br.SendVoices || br.SendAudios {
+				return tgerr.New(403, "CHAT_SEND_VOICES_FORBIDDEN")
+			}
+		case "file":
+			if br.SendMedia || br.SendDocs {
+				return tgerr.New(403, "CHAT_SEND_DOCS_FORBIDDEN")
+			}
+		case "sticker":
+			if br.SendStickers {
+				return tgerr.New(403, "CHAT_SEND_STICKERS_FORBIDDEN")
+			}
+		case "gif":
+			if br.SendGifs || br.SendStickers {
+				return tgerr.New(403, "CHAT_SEND_GIFS_FORBIDDEN")
+			}
+		case "poll":
+			if br.SendPolls {
+				return tgerr.New(403, "CHAT_SEND_POLL_FORBIDDEN")
+			}
+		}
+		return nil
+	}
+	if defBR, ok := decodeChatBannedRights(grp.DefaultBannedRightsJSON, grp.IsMutedAll, nil); ok {
+		if err := checkBR(defBR); err != nil {
+			return err
+		}
+	}
+	if info, err := g.store.GetGroupMemberInfo(ctx, rp.TargetID, me.UID); err == nil && info != nil {
+		if mbr, ok := decodeChatBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); ok {
+			if err := checkBR(mbr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyToClass) {
+	rtm, ok := rt.(*tg.InputReplyToMessage)
+	if !ok || rtm == nil {
+		return
+	}
+	if rtm.ReplyToMsgID > 0 {
+		if replyGoID := g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID); replyGoID != "" {
+			payload["reply_to_msg_id"] = replyGoID
+		}
+	}
+	if qt, ok := rtm.GetQuoteText(); ok && qt != "" {
+		payload["reply_quote_text"] = qt
+		if qEnts, ok := rtm.GetQuoteEntities(); ok && len(qEnts) > 0 {
+			if encoded := encodeMessageEntities(qEnts); len(encoded) > 0 {
+				payload["reply_quote_entities"] = encoded
+			}
+		}
+		if qOff, ok := rtm.GetQuoteOffset(); ok && qOff > 0 {
+			payload["reply_quote_offset"] = qOff
+		}
+	}
+}
+
+func (g *Gateway) scheduleMTProtoMessage(
+	ctx context.Context,
+	me *models.User,
+	rp *resolvedPeer,
+	msgID string,
+	msgType int,
+	payload map[string]any,
+	schedDate int,
+	randomID int64,
+) (*tg.Updates, bool, error) {
+	payload["type"] = msgType
+	rawBytes, _ := json.Marshal(payload)
+	sm := &models.ScheduledMessage{
+		ID:          "sched_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		OwnerUID:    me.UID,
+		ChannelID:   rp.TargetID,
+		ChannelType: rp.ChannelType,
+		PayloadJSON: string(rawBytes),
+		SendAt:      time.Unix(int64(schedDate), 0),
+		Status:      "pending",
+		CreatedAt:   time.Now(),
+	}
+	if err := g.store.CreateScheduledMessage(ctx, sm); err != nil {
+		return nil, true, tgerr.New(500, "SCHEDULE_CREATE_FAILED")
+	}
+	tgMsg, users, chats := g.mapScheduledMessage(ctx, sm, me, rp)
+	var upds []tg.UpdateClass
+	if randomID != 0 {
+		upds = append(upds, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: randomID})
+	}
+	upds = append(upds, &tg.UpdateNewScheduledMessage{Message: tgMsg})
+	return &tg.Updates{
+		Updates: upds,
+		Users:   users,
+		Chats:   chats,
+		Date:    int(time.Now().Unix()),
+		Seq:     0,
+	}, true, nil
+}
+
+func (g *Gateway) mapScheduledMessage(ctx context.Context, sm *models.ScheduledMessage, me *models.User, rp *resolvedPeer) (*tg.Message, []tg.UserClass, []tg.ChatClass) {
+	var pm map[string]any
+	_ = json.Unmarshal([]byte(sm.PayloadJSON), &pm)
+	msgType := int(asFloat(pm["type"]))
+	if msgType <= 0 {
+		msgType = models.MsgTypeText
+	}
+	channelKey := rp.ChannelKey
+	if channelKey == "" {
+		if sm.ChannelType == models.ChannelTypeGroup {
+			channelKey = sm.ChannelID
+		} else {
+			channelKey = auditChannelKey(me.UID, sm.ChannelID, models.ChannelTypePerson)
+		}
+	}
+	fakeAudit := &models.AuditMessage{
+		MessageID:   sm.ID,
+		ChannelID:   channelKey,
+		ChannelType: sm.ChannelType,
+		FromUID:     sm.OwnerUID,
+		MsgType:     msgType,
+		PayloadJSON: sm.PayloadJSON,
+		CreatedAt:   sm.SendAt,
+	}
+	tgMsg, users, chats := g.mapAuditMessage(ctx, fakeAudit, me.UID)
+	tgMsg.FromScheduled = true
+	tgMsg.Date = int(sm.SendAt.Unix())
+	return tgMsg, users, chats
+}
+
+func (g *Gateway) buildScheduledMessagesResponse(ctx context.Context, me *models.User, rp *resolvedPeer, filterIDs []int) *tg.MessagesMessages {
+	idSet := make(map[int]bool, len(filterIDs))
+	for _, id := range filterIDs {
+		idSet[id] = true
+	}
+	allSched, _ := g.store.ListScheduledMessages(ctx, me.UID)
+	var msgs []tg.MessageClass
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+	for i := range allSched {
+		sm := &allSched[i]
+		if sm.Status != "pending" || sm.ChannelType != rp.ChannelType || sm.ChannelID != rp.TargetID {
+			continue
+		}
+		tgID := g.idMap.MsgID(sm.ID)
+		if len(idSet) > 0 && !idSet[tgID] {
+			continue
+		}
+		m, us, cs := g.mapScheduledMessage(ctx, sm, me, rp)
+		msgs = append(msgs, m)
+		collectUsersAndChats(userMap, chatMap, us, cs)
+	}
+	return &tg.MessagesMessages{
+		Messages: msgs,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+	}
+}
+
+func (g *Gateway) buildCoveredStickerSets(ctx context.Context, userUID string, dcID int, customEmojiOnly bool, query string) []tg.StickerSetCoveredClass {
+	lq := strings.ToLower(strings.TrimSpace(query))
+	var out []tg.StickerSetCoveredClass
+	matchPack := func(title, shortName string, emojis []string) bool {
+		if lq == "" {
+			return true
+		}
+		if strings.Contains(strings.ToLower(title), lq) || strings.Contains(strings.ToLower(shortName), lq) {
+			return true
+		}
+		for _, em := range emojis {
+			if strings.Contains(strings.ToLower(em), lq) {
+				return true
+			}
+		}
+		return false
+	}
+	if customEmojiOnly {
+		p := builtinCustomEmojiPack
+		if len(p.Items) > 0 {
+			out = append(out, &tg.StickerSetCovered{
+				Set:   g.buildStickerSetMeta(p, dcID),
+				Cover: g.buildStickerDocument(p.Items[0], dcID),
+			})
+		}
+	} else {
+		for _, p := range builtinStickerPacks {
+			if len(p.Items) == 0 {
+				continue
+			}
+			emos := make([]string, 0, len(p.Items))
+			for _, it := range p.Items {
+				emos = append(emos, it.Emoji)
+			}
+			if !matchPack(p.Title, p.ShortName, emos) {
+				continue
+			}
+			out = append(out, &tg.StickerSetCovered{
+				Set:   g.buildStickerSetMeta(p, dcID),
+				Cover: g.buildStickerDocument(p.Items[0], dcID),
+			})
+		}
+	}
+	for _, pack := range g.refreshDBStickerCache(ctx, userUID) {
+		if pack.IsCustomEmoji != customEmojiOnly || len(pack.Items) == 0 {
+			continue
+		}
+		emos := make([]string, 0, len(pack.Items))
+		for _, it := range pack.Items {
+			emos = append(emos, it.Emoji)
+		}
+		sn := dbStickerShortName(pack)
+		if !matchPack(pack.Title, sn, emos) {
+			continue
+		}
+		setID := dbStickerSetID(pack.PackID)
+		firstDocID := dbStickerDocID(pack.PackID, pack.Items[0].ID)
+		ref := dbStickerRef{
+			DocID:         firstDocID,
+			SetID:         setID,
+			PackID:        pack.PackID,
+			Item:          pack.Items[0],
+			IsCustomEmoji: pack.IsCustomEmoji,
+		}
+		out = append(out, &tg.StickerSetCovered{
+			Set:   g.buildDBStickerSetMeta(pack, setID, firstDocID, dcID),
+			Cover: g.buildDBStickerDocument(ctx, ref, dcID),
+		})
+	}
+	return out
+}
+
+func hashCoveredSets(sets []tg.StickerSetCoveredClass) int64 {
+	h := fnv.New64a()
+	for _, sc := range sets {
+		if c, ok := sc.(*tg.StickerSetCovered); ok {
+			_, _ = h.Write([]byte(fmt.Sprintf("%d:%d;", c.Set.ID, c.Set.Count)))
+		}
+	}
+	return int64(h.Sum64()&0x7fffffffffffffff) + 1
+}
+
+const virtualGifBotID int64 = 999001
+
+func (g *Gateway) virtualGifBotUser() *tg.User {
+	u := &tg.User{
+		Bot:        true,
+		Verified:   true,
+		ID:         virtualGifBotID,
+		AccessHash: g.idMap.AccessHash("user", virtualGifBotID),
+		FirstName:  "发电报 GIF 动图",
+		Username:   "gif",
+	}
+	u.SetBotInlinePlaceholder("搜索动图...")
+	return u
+}
+
+func builtinGIFDocID(gifID string) int64 {
+	return fnvPositive64("builtingif", gifID, 9_000_000_000, 900_000_000)
+}
+
+func lookupBuiltinGIFByID(gifID string) (models.SavedGIF, bool) {
+	for _, item := range api.SearchBuiltinGIFs("") {
+		if item.GifID == gifID {
+			return item, true
+		}
+	}
+	return models.SavedGIF{}, false
+}
+
+func lookupBuiltinGIFByDocID(docID int64) (models.SavedGIF, bool) {
+	for _, item := range api.SearchBuiltinGIFs("") {
+		if builtinGIFDocID(item.GifID) == docID {
+			return item, true
+		}
+	}
+	return models.SavedGIF{}, false
+}
+
+func (g *Gateway) lookupBuiltinGIFBytesByDocID(docID int64) ([]byte, bool) {
+	item, ok := lookupBuiltinGIFByDocID(docID)
+	if !ok {
+		return nil, false
+	}
+	return api.RenderBuiltinGIFBytes(item.GifID)
+}
+
+func (g *Gateway) buildBuiltinGIFDocument(item models.SavedGIF, dcID int) *tg.Document {
+	if dcID <= 0 {
+		dcID = g.dcID
+	}
+	did := builtinGIFDocID(item.GifID)
+	sizeBytes := item.SizeBytes
+	if raw, ok := api.RenderBuiltinGIFBytes(item.GifID); ok && len(raw) > 0 {
+		sizeBytes = int64(len(raw))
+	}
+	if sizeBytes <= 0 {
+		sizeBytes = 2048
+	}
+	w, h := item.Width, item.Height
+	if w <= 0 {
+		w = 240
+	}
+	if h <= 0 {
+		h = 180
+	}
+	return &tg.Document{
+		ID:            did,
+		AccessHash:    g.idMap.AccessHash("doc", did),
+		FileReference: []byte("fdb-gif"),
+		Date:          builtinStickerInstall,
+		MimeType:      "image/gif",
+		Size:          sizeBytes,
+		DCID:          dcID,
+		Attributes: []tg.DocumentAttributeClass{
+			&tg.DocumentAttributeImageSize{W: w, H: h},
+			&tg.DocumentAttributeAnimated{},
+			&tg.DocumentAttributeFilename{FileName: item.GifID + ".gif"},
+		},
+	}
+}
+
+func (g *Gateway) buildSavedGIFDocument(ctx context.Context, sg models.SavedGIF, dcID int) *tg.Document {
+	if bi, ok := lookupBuiltinGIFByID(sg.GifID); ok {
+		return g.buildBuiltinGIFDocument(bi, dcID)
+	}
+	if dcID <= 0 {
+		dcID = g.dcID
+	}
+	fid := sg.GifID
+	if extracted := extractMediaFileIDFromURL(sg.URL); extracted != "" {
+		fid = extracted
+	}
+	if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+		did := g.idMap.FileID(mf.FileID)
+		w, h := sg.Width, sg.Height
+		if w <= 0 || h <= 0 {
+			w, h = g.getMediaDims(mf.FileID)
+		}
+		if w <= 0 {
+			w = 320
+		}
+		if h <= 0 {
+			h = 240
+		}
+		mime := mf.MimeType
+		if mime == "" {
+			mime = "image/gif"
+		}
+		attrs := []tg.DocumentAttributeClass{
+			&tg.DocumentAttributeAnimated{},
+			&tg.DocumentAttributeFilename{FileName: mf.FileName},
+		}
+		if strings.HasPrefix(strings.ToLower(mime), "video/") {
+			attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: 3, W: w, H: h, SupportsStreaming: true})
+		} else {
+			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
+		}
+		return &tg.Document{
+			ID:            did,
+			AccessHash:    g.idMap.AccessHash("doc", did),
+			FileReference: []byte("fdb-gif"),
+			Date:          int(mf.CreatedAt.Unix()),
+			MimeType:      mime,
+			Size:          mf.SizeBytes,
+			DCID:          dcID,
+			Attributes:    attrs,
+		}
+	}
+	return nil
+}
+
+func drawDiceOutcome(emoticon string) (string, int) {
+	emo := strings.TrimSpace(emoticon)
+	maxVal := 6
+	switch emo {
+	case "🎲", "🎯", "🎳":
+		maxVal = 6
+	case "🏀", "⚽":
+		maxVal = 5
+	case "🎰":
+		maxVal = 64
+	default:
+		emo = "🎲"
+		maxVal = 6
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(maxVal)))
+	if err != nil {
+		return emo, 1
+	}
+	return emo, int(n.Int64()) + 1
 }
 
 func (g *Gateway) checkMediaAllowed(ctx context.Context, me *models.User, kind string) error {
@@ -2099,7 +3474,7 @@ func (g *Gateway) checkMediaAllowed(ctx context.Context, me *models.User, kind s
 		if !settings.Features.AllowSendFile {
 			return tgerr.New(403, "CHAT_SEND_DOCS_FORBIDDEN")
 		}
-	case "sticker":
+	case "sticker", "gif":
 		if !settings.Features.AllowStickersAndGIF {
 			return tgerr.New(403, "CHAT_SEND_STICKERS_FORBIDDEN")
 		}
@@ -2203,6 +3578,12 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			payload["width"] = w
 			payload["height"] = h
 		}
+		if media.Spoiler {
+			payload["spoiler"] = true
+		}
+		if ttl, ok := media.GetTTLSeconds(); ok && ttl > 0 {
+			payload["ttl_seconds"] = ttl
+		}
 		return models.MsgTypeImage, payload, nil
 
 	case *tg.InputMediaPhoto:
@@ -2240,25 +3621,58 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			payload["width"] = w
 			payload["height"] = h
 		}
+		if media.Spoiler {
+			payload["spoiler"] = true
+		}
+		if ttl, ok := media.GetTTLSeconds(); ok && ttl > 0 {
+			payload["ttl_seconds"] = ttl
+		}
 		return models.MsgTypeImage, payload, nil
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
 		msgType := models.MsgTypeFile
 		var durationMS int64
+		var isSticker, isAnimated, roundMessage bool
+		var stickerEmoji string
+		var attrW, attrH int
 		for _, attr := range media.Attributes {
 			switch a := attr.(type) {
-			case *tg.DocumentAttributeAudio:
-				if a.Voice {
-					kind = "voice"
-					msgType = models.MsgTypeVoice
+			case *tg.DocumentAttributeSticker:
+				isSticker = true
+				stickerEmoji = strings.TrimSpace(a.Alt)
+				kind = "sticker"
+				msgType = models.MsgTypeSticker
+			case *tg.DocumentAttributeAnimated:
+				isAnimated = true
+			case *tg.DocumentAttributeImageSize:
+				if a.W > 0 && a.H > 0 {
+					attrW, attrH = a.W, a.H
 				}
-				durationMS = int64(a.Duration) * 1000
+			case *tg.DocumentAttributeAudio:
+				if !isSticker {
+					if a.Voice {
+						kind = "voice"
+						msgType = models.MsgTypeVoice
+					}
+					durationMS = int64(a.Duration) * 1000
+				}
 			case *tg.DocumentAttributeVideo:
-				kind = "video"
-				msgType = models.MsgTypeVideoNote
-				durationMS = int64(a.Duration * 1000)
+				if !isSticker {
+					kind = "video"
+					msgType = models.MsgTypeVideoNote
+					durationMS = int64(a.Duration * 1000)
+					roundMessage = a.RoundMessage
+					if a.W > 0 && a.H > 0 {
+						attrW, attrH = a.W, a.H
+					}
+				}
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
+			isSticker = true
+			kind = "sticker"
+			msgType = models.MsgTypeSticker
 		}
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
@@ -2271,6 +3685,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		mf, w, h, err := g.commitInputFile(ctx, me.UID, media.File, kind, media.MimeType)
 		if err != nil {
 			return 0, nil, tgerr.New(400, "FILE_INVALID")
+		}
+		if w <= 0 && attrW > 0 {
+			w, h = attrW, attrH
 		}
 		payload := map[string]any{
 			"type":          msgType,
@@ -2286,6 +3703,30 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"size_bytes":    mf.SizeBytes,
 			"duration_ms":   durationMS,
 			"sent_at":       nowISO,
+		}
+		if isSticker {
+			if stickerEmoji == "" {
+				stickerEmoji = "😊"
+			}
+			payload["emoji"] = stickerEmoji
+			if caption == "" {
+				payload["text"] = stickerEmoji
+			}
+			isTGS := strings.EqualFold(mf.MimeType, "application/x-tgsticker") || strings.HasSuffix(strings.ToLower(mf.FileName), ".tgs")
+			payload["is_tgs"] = isTGS
+			payload["is_lottie"] = isTGS
+		}
+		if isAnimated {
+			payload["is_animated"] = true
+		}
+		if roundMessage {
+			payload["round_message"] = true
+		}
+		if media.Spoiler {
+			payload["spoiler"] = true
+		}
+		if ttl, ok := media.GetTTLSeconds(); ok && ttl > 0 {
+			payload["ttl_seconds"] = ttl
 		}
 		if w > 0 && h > 0 {
 			payload["width"] = w
@@ -2312,13 +3753,76 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				"text":          item.Emoji,
 				"emoji":         item.Emoji,
 				"sticker_id":    strconv.FormatInt(item.DocID, 10),
-				"sticker_url":   "./stickers/tg_placeholder/" + item.FileName,
+				"sticker_url":   "/api/v1/stickers/builtin/" + item.FileName,
 				"is_lottie":     true,
 				"sent_at":       nowISO,
 			}
 			return models.MsgTypeSticker, payload, nil
 		}
-		// 2. Pre-uploaded document reference (via messages.uploadMedia or forward)
+		// 2. Check Admin/DB sticker packs!
+		g.dbStickerMu.RLock()
+		dbRef, hasDB := g.dbStickerByDocID[idoc.ID]
+		g.dbStickerMu.RUnlock()
+		if !hasDB {
+			g.refreshDBStickerCache(ctx, me.UID)
+			g.dbStickerMu.RLock()
+			dbRef, hasDB = g.dbStickerByDocID[idoc.ID]
+			g.dbStickerMu.RUnlock()
+		}
+		if hasDB {
+			if err := g.checkMediaAllowed(ctx, me, "sticker"); err != nil {
+				return 0, nil, err
+			}
+			emo := strings.TrimSpace(dbRef.Item.Emoji)
+			if emo == "" {
+				emo = "😀"
+			}
+			payload := map[string]any{
+				"type":              models.MsgTypeSticker,
+				"message_id":        msgID,
+				"from_uid":          me.UID,
+				"from_name":         me.Nickname,
+				"from_username":     me.Username,
+				"text":              emo,
+				"emoji":             emo,
+				"sticker_id":        strconv.FormatInt(dbRef.DocID, 10),
+				"db_sticker_doc_id": strconv.FormatInt(dbRef.DocID, 10),
+				"sticker_url":       dbRef.Item.MediaURL,
+				"is_lottie":         strings.EqualFold(dbRef.Item.Format, "tgs"),
+				"sent_at":           nowISO,
+			}
+			return models.MsgTypeSticker, payload, nil
+		}
+		// 3. Check built-in GIFs!
+		if bi, ok := lookupBuiltinGIFByDocID(idoc.ID); ok {
+			if err := g.checkMediaAllowed(ctx, me, "gif"); err != nil {
+				return 0, nil, err
+			}
+			payload := map[string]any{
+				"type":           models.MsgTypeFile,
+				"message_id":     msgID,
+				"from_uid":       me.UID,
+				"from_name":      me.Nickname,
+				"from_username":  me.Username,
+				"text":           caption,
+				"builtin_gif_id": bi.GifID,
+				"file_name":      bi.GifID + ".gif",
+				"mime_type":      "image/gif",
+				"width":          bi.Width,
+				"height":         bi.Height,
+				"size_bytes":     bi.SizeBytes,
+				"is_animated":    true,
+				"sent_at":        nowISO,
+			}
+			if media.Spoiler {
+				payload["spoiler"] = true
+			}
+			if ttl, ok := media.GetTTLSeconds(); ok && ttl > 0 {
+				payload["ttl_seconds"] = ttl
+			}
+			return models.MsgTypeFile, payload, nil
+		}
+		// 4. Pre-uploaded document reference (via messages.uploadMedia or forward)
 		goFileID := g.idMap.ResolveGoFileID(idoc.ID)
 		if goFileID == "" {
 			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
@@ -2336,6 +3840,8 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			msgType = models.MsgTypeVideoNote
 		case "image":
 			msgType = models.MsgTypeImage
+		case "sticker":
+			msgType = models.MsgTypeSticker
 		default:
 			kind = "file"
 		}
@@ -2362,6 +3868,12 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"size_bytes":    mf.SizeBytes,
 			"sent_at":       nowISO,
 		}
+		if media.Spoiler {
+			payload["spoiler"] = true
+		}
+		if ttl, ok := media.GetTTLSeconds(); ok && ttl > 0 {
+			payload["ttl_seconds"] = ttl
+		}
 		if w > 0 && h > 0 {
 			payload["width"] = w
 			payload["height"] = h
@@ -2369,6 +3881,28 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		return msgType, payload, nil
 	}
 	return 0, nil, nil
+}
+
+func mediaKindFromMsgType(msgType int, payload map[string]any) string {
+	if anim, _ := payload["is_animated"].(bool); anim && msgType != models.MsgTypeSticker {
+		return "gif"
+	}
+	switch msgType {
+	case models.MsgTypeImage:
+		return "image"
+	case models.MsgTypeVoice:
+		return "voice"
+	case models.MsgTypeVideoNote:
+		return "video"
+	case models.MsgTypeSticker:
+		return "sticker"
+	case models.MsgTypePoll:
+		return "poll"
+	case models.MsgTypeFile:
+		return "file"
+	default:
+		return "text"
+	}
 }
 
 func (g *Gateway) handleSendMedia(
@@ -2381,35 +3915,88 @@ func (g *Gateway) handleSendMedia(
 	msgID := uuid.NewString()
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 
-	var replyGoID string
-	if rt, ok := req.GetReplyTo(); ok {
-		if rtm, ok := rt.(*tg.InputReplyToMessage); ok && rtm.ReplyToMsgID > 0 {
-			replyGoID = g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID)
+	attachCommon := func(payload map[string]any) {
+		if rt, ok := req.GetReplyTo(); ok {
+			g.applyReplyToPayload(payload, rt)
 		}
+		if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
+			payload["entities"] = ents
+		}
+		if req.Silent {
+			payload["silent"] = true
+		}
+		if eff, ok := req.GetEffect(); ok && eff != 0 {
+			payload["effect_id"] = strconv.FormatInt(eff, 10)
+		}
+	}
+
+	dispatchOrSchedule := func(msgType int, payload map[string]any) (*tg.Updates, bool, error) {
+		attachCommon(payload)
+		if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
+			return g.scheduleMTProtoMessage(ctx, me, rp, msgID, msgType, payload, schedDate, req.RandomID)
+		}
+		g.recordSlowModeSend(rp, me.UID)
+		return g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, msgType, payload, req.RandomID)
 	}
 
 	if msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, req.Message, req.Media, nowISO); err != nil {
 		return nil, true, err
 	} else if payload != nil {
-		if replyGoID != "" {
-			payload["reply_to_msg_id"] = replyGoID
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKindFromMsgType(msgType, payload), false); err != nil {
+			return nil, true, err
 		}
-		if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
-			payload["entities"] = ents
-		}
-		return g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, msgType, payload, req.RandomID)
+		return dispatchOrSchedule(msgType, payload)
 	}
 
 	switch media := req.Media.(type) {
+	// S2: Official Interactive Dice / Sports / Slot Machine Games (🎲 🎯 🏀 ⚽ 🎳 🎰)
+	case *tg.InputMediaDice:
+		if err := g.checkMediaAllowed(ctx, me, "sticker"); err != nil {
+			return nil, true, err
+		}
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "sticker", false); err != nil {
+			return nil, true, err
+		}
+		emo, val := drawDiceOutcome(media.Emoticon)
+		payload := map[string]any{
+			"type":          models.MsgTypeDice,
+			"message_id":    msgID,
+			"from_uid":      me.UID,
+			"from_name":     me.Nickname,
+			"from_username": me.Username,
+			"text":          fmt.Sprintf("%s %d", emo, val),
+			"dice_emoticon": emo,
+			"dice_value":    val,
+			"sent_at":       nowISO,
+		}
+		return dispatchOrSchedule(models.MsgTypeDice, payload)
+
 	case *tg.InputMediaPoll:
 		if !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
 			return nil, true, tgerr.New(403, "CHAT_SEND_POLL_FORBIDDEN")
+		}
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "poll", false); err != nil {
+			return nil, true, err
 		}
 		opts := make([]models.PollOption, 0, len(media.Poll.Answers))
 		for i, ans := range media.Poll.Answers {
 			if pa, ok := ans.(*tg.PollAnswer); ok {
 				opts = append(opts, models.PollOption{Index: i, Text: pa.Text.Text})
 			}
+		}
+		correctOpt := 0
+		if corr, ok := media.GetCorrectAnswers(); ok && len(corr) > 0 {
+			correctOpt = corr[0]
+		}
+		sol, _ := media.GetSolution()
+		closePeriod, _ := media.Poll.GetClosePeriod()
+		var closeDate *time.Time
+		if cd, ok := media.Poll.GetCloseDate(); ok && cd > 0 {
+			t := time.Unix(int64(cd), 0)
+			closeDate = &t
+		} else if closePeriod > 0 {
+			t := time.Now().Add(time.Duration(closePeriod) * time.Second)
+			closeDate = &t
 		}
 		poll := &models.Poll{
 			PollID:        "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
@@ -2418,8 +4005,13 @@ func (g *Gateway) handleSendMedia(
 			ChannelType:   rp.ChannelType,
 			CreatorUID:    me.UID,
 			Question:      media.Poll.Question.Text,
-			AllowMultiple: media.Poll.MultipleChoice,
+			AllowMultiple: media.Poll.MultipleChoice && !media.Poll.Quiz,
 			IsAnonymous:   !media.Poll.PublicVoters,
+			IsQuiz:        media.Poll.Quiz,
+			CorrectOption: correctOpt,
+			Solution:      sol,
+			ClosePeriod:   closePeriod,
+			CloseDate:     closeDate,
 			Options:       opts,
 			CreatedAt:     time.Now(),
 		}
@@ -2434,10 +4026,7 @@ func (g *Gateway) handleSendMedia(
 			"poll":       poll,
 			"sent_at":    nowISO,
 		}
-		if replyGoID != "" {
-			payload["reply_to_msg_id"] = replyGoID
-		}
-		return g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, models.MsgTypePoll, payload, req.RandomID)
+		return dispatchOrSchedule(models.MsgTypePoll, payload)
 
 	case *tg.InputMediaTodo:
 		if !g.isFeatureAllowed(ctx, me, "allow_todo_lists") {
@@ -2473,10 +4062,7 @@ func (g *Gateway) handleSendMedia(
 			"todo":       todo,
 			"sent_at":    nowISO,
 		}
-		if replyGoID != "" {
-			payload["reply_to_msg_id"] = replyGoID
-		}
-		return g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, models.MsgTypeTodoList, payload, req.RandomID)
+		return dispatchOrSchedule(models.MsgTypeTodoList, payload)
 
 	default:
 		// Graceful fallback to caption text
@@ -2487,13 +4073,7 @@ func (g *Gateway) handleSendMedia(
 			"text":       req.Message,
 			"sent_at":    nowISO,
 		}
-		if replyGoID != "" {
-			payload["reply_to_msg_id"] = replyGoID
-		}
-		if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
-			payload["entities"] = ents
-		}
-		return g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
+		return dispatchOrSchedule(models.MsgTypeText, payload)
 	}
 }
 
@@ -2883,7 +4463,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 	}, true, nil
 }
 
-func (g *Gateway) markReadAndNotify(ctx context.Context, me *models.User, rp *resolvedPeer, maxID int) {
+func (g *Gateway) markReadAndNotify(ctx context.Context, me *models.User, rp *resolvedPeer, maxID int) bool {
 	goMsgID := g.idMap.ResolveGoMsgID(maxID)
 	if goMsgID == "" {
 		if latest, err := g.store.GetChannelLatestMessage(ctx, rp.ChannelKey, rp.ChannelType); err == nil && latest != nil {
@@ -2891,23 +4471,23 @@ func (g *Gateway) markReadAndNotify(ctx context.Context, me *models.User, rp *re
 		}
 	}
 	if goMsgID == "" {
-		return
+		return false
 	}
 	msg, err := g.store.GetAuditMessage(ctx, goMsgID)
 	if err != nil || msg == nil {
-		return
+		return false
 	}
 	if msg.FromUID != me.UID {
 		_ = g.store.RecordMessageRead(ctx, msg.MessageID, rp.ChannelKey, rp.ChannelType, me.UID)
 	}
 	advanced, _ := g.store.UpsertChannelReadState(ctx, rp.ChannelKey, rp.ChannelType, me.UID, msg.MessageID, msg.CreatedAt, msg.FromUID)
 	if !advanced || g.hub == nil {
-		return
+		return advanced
 	}
 	if sys, err := g.store.GetSettings(ctx); err == nil {
 		bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
 		if !bypass && !sys.Features.AllowReadReceipts {
-			return
+			return advanced
 		}
 	}
 	cmd, _ := json.Marshal(map[string]any{
@@ -2917,18 +4497,35 @@ func (g *Gateway) markReadAndNotify(ctx context.Context, me *models.User, rp *re
 		"last_msg_created_at": msg.CreatedAt.UTC().Format(time.RFC3339),
 	})
 	_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
+	return advanced
 }
 
-func (g *Gateway) buildTGDialog(peer tg.PeerClass, topMsgID int, d models.DialogSummary, isGroup bool, channelKey string) *tg.Dialog {
+func (g *Gateway) buildTGDialog(peer tg.PeerClass, topMsgID int, d models.DialogSummary, isGroup bool, channelKey string, isSaved bool) *tg.Dialog {
 	readInID := 0
 	if d.LastReadInboxMsgID != "" {
-		readInID = g.idMap.MsgID(d.LastReadInboxMsgID)
+		readInID = g.idMap.LookupMsgID(d.LastReadInboxMsgID)
 	}
 	readOutID := 0
 	if d.LastReadOutboxMsgID != "" {
-		readOutID = g.idMap.MsgID(d.LastReadOutboxMsgID)
+		readOutID = g.idMap.LookupMsgID(d.LastReadOutboxMsgID)
 	}
-	notify := tg.PeerNotifySettings{ShowPreviews: true, Silent: d.IsMuted}
+	if topMsgID > 0 {
+		if readInID > topMsgID {
+			readInID = topMsgID
+		}
+		if readOutID > topMsgID {
+			readOutID = topMsgID
+		}
+		if isSaved {
+			readOutID = topMsgID
+		}
+	} else {
+		readInID = 0
+		readOutID = 0
+	}
+	notify := tg.PeerNotifySettings{}
+	notify.SetShowPreviews(true)
+	notify.SetSilent(d.IsMuted)
 	if d.IsMuted {
 		notify.SetMuteUntil(2147483647)
 	}
@@ -2945,8 +4542,14 @@ func (g *Gateway) buildTGDialog(peer tg.PeerClass, topMsgID int, d models.Dialog
 	if d.IsArchived {
 		dlg.SetFolderID(1)
 	}
-	if d.DraftText != "" {
-		dlg.SetDraft(&tg.DraftMessage{Message: d.DraftText, Date: int(time.Now().Unix())})
+	if d.DraftText != "" || d.DraftReplyTo != "" {
+		dm := &tg.DraftMessage{Message: d.DraftText, Date: int(time.Now().Unix())}
+		if d.DraftReplyTo != "" {
+			if replyNum := g.idMap.LookupMsgID(d.DraftReplyTo); replyNum > 0 {
+				dm.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: replyNum})
+			}
+		}
+		dlg.SetDraft(dm)
 	}
 	if isGroup && channelKey != "" {
 		dlg.SetPts(g.currentChannelPts(channelKey))
@@ -3013,7 +4616,7 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, req
 				cs = append(cs, mcs...)
 			}
 			entries = append(entries, dialogEntry{
-				dialog:   g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ID}, topID, d, true, grp.GroupID),
+				dialog:   g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ID}, topID, d, true, grp.GroupID, false),
 				msg:      mappedMsg,
 				users:    us,
 				chats:    cs,
@@ -3042,8 +4645,13 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, req
 				us = append(us, mus...)
 				cs = append(cs, mcs...)
 			}
+			// Skip silent zero-message private dialogs so Windows/Android/iOS show identical chat lists
+			// (silent contacts remain accessible via contacts.getContacts).
+			if topID == 0 && d.DraftText == "" && !d.IsPinned {
+				continue
+			}
 			entries = append(entries, dialogEntry{
-				dialog:   g.buildTGDialog(&tg.PeerUser{UserID: tu.ID}, topID, d, false, ""),
+				dialog:   g.buildTGDialog(&tg.PeerUser{UserID: tu.ID}, topID, d, false, "", u.UID == me.UID),
 				msg:      mappedMsg,
 				users:    us,
 				chats:    cs,
@@ -3055,35 +4663,21 @@ func (g *Gateway) buildDialogsResponse(ctx context.Context, me *models.User, req
 		}
 	}
 
-	// Only append silent contacts/groups to the main (non-archived) folder
+	// Only append silent joined groups to the main (non-archived) folder.
+	// Silent zero-message contacts stay in contacts.getContacts instead of polluting empty chat dialogs.
 	if !archived {
-		if contacts, err := g.store.ListContacts(ctx, me.UID); err == nil {
-			for _, c := range contacts {
-				if _, ok := seenPeers["u:"+c.UID]; ok {
-					continue
-				}
-				if u, err := g.store.GetUserByUID(ctx, c.UID); err == nil && u != nil {
-					tu := g.mapUser(ctx, u, me.UID, true)
-					entries = append(entries, dialogEntry{
-						dialog: &tg.Dialog{
-							Peer:           &tg.PeerUser{UserID: tu.ID},
-							NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
-						},
-						users:   []tg.UserClass{tu},
-						peerKey: "u:" + strconv.FormatInt(tu.ID, 10),
-					})
-				}
-			}
-		}
 		if groups, err := g.store.ListGroupsForUser(ctx, me.UID); err == nil {
 			for i := range groups {
 				if _, ok := seenPeers["g:"+groups[i].GroupID]; ok {
 					continue
 				}
 				ch := g.mapChannel(ctx, &groups[i], me.UID)
+				notify := tg.PeerNotifySettings{}
+				notify.SetShowPreviews(true)
+				notify.SetSilent(false)
 				dlg := &tg.Dialog{
 					Peer:           &tg.PeerChannel{ChannelID: ch.ID},
-					NotifySettings: tg.PeerNotifySettings{ShowPreviews: true},
+					NotifySettings: notify,
 				}
 				dlg.SetPts(g.currentChannelPts(groups[i].GroupID))
 				entries = append(entries, dialogEntry{
@@ -3227,7 +4821,7 @@ func (g *Gateway) buildPinnedDialogsResponse(ctx context.Context, me *models.Use
 				messages = append(messages, m)
 				collectUsersAndChats(userMap, chatMap, us, cs)
 			}
-			dialogs = append(dialogs, g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ID}, topID, d, true, grp.GroupID))
+			dialogs = append(dialogs, g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ID}, topID, d, true, grp.GroupID, false))
 		} else {
 			u, err := g.store.GetUserByUID(ctx, d.ChannelID)
 			if err != nil || u == nil {
@@ -3242,7 +4836,7 @@ func (g *Gateway) buildPinnedDialogsResponse(ctx context.Context, me *models.Use
 				messages = append(messages, m)
 				collectUsersAndChats(userMap, chatMap, us, cs)
 			}
-			dialogs = append(dialogs, g.buildTGDialog(&tg.PeerUser{UserID: tu.ID}, topID, d, false, ""))
+			dialogs = append(dialogs, g.buildTGDialog(&tg.PeerUser{UserID: tu.ID}, topID, d, false, "", u.UID == me.UID))
 		}
 	}
 
@@ -3359,24 +4953,19 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 		ParticipantsCount: memberCnt,
 		Photo:             photo,
 	}
-	if viewerUID != "" && (grp.OwnerUID == viewerUID || g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, viewerUID)) {
-		ch.SetAdminRights(tg.ChatAdminRights{
-			ChangeInfo:     true,
-			PostMessages:   true,
-			EditMessages:   true,
-			DeleteMessages: true,
-			BanUsers:       true,
-			InviteUsers:    true,
-			PinMessages:    true,
-			AddAdmins:      grp.OwnerUID == viewerUID,
-			ManageCall:     true,
-		})
+	if viewerUID != "" {
+		if grp.OwnerUID == viewerUID {
+			ch.SetAdminRights(adminRightsFromMap(nil, true))
+		} else if g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, viewerUID) {
+			var rights map[string]bool
+			if info, err := g.store.GetGroupMemberInfo(ctx, grp.GroupID, viewerUID); err == nil && info != nil {
+				rights = info.AdminRights
+			}
+			ch.SetAdminRights(adminRightsFromMap(rights, false))
+		}
 	}
-	if grp.IsMutedAll {
-		ch.SetDefaultBannedRights(tg.ChatBannedRights{
-			SendMessages: true,
-			UntilDate:    2147483647,
-		})
+	if defBR, hasDef := decodeChatBannedRights(grp.DefaultBannedRightsJSON, grp.IsMutedAll, nil); hasDef {
+		ch.SetDefaultBannedRights(defBR)
 	}
 	return ch
 }
@@ -3446,6 +5035,12 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 		Date:    int(audit.CreatedAt.Unix()),
 		Message: text,
 	}
+	if silent, _ := payload["silent"].(bool); silent {
+		msg.SetSilent(true)
+	}
+	if effID := asInt64(payload["effect_id"]); effID != 0 {
+		msg.SetEffect(effID)
+	}
 	if g.isGlobalProtectContentActiveForViewer(ctx, viewerUID) || groupProtectContent {
 		msg.SetNoforwards(true)
 	}
@@ -3499,7 +5094,19 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 	}
 	if replyGo, _ := payload["reply_to_msg_id"].(string); replyGo != "" {
 		if replyNum := g.idMap.MsgID(replyGo); replyNum > 0 {
-			msg.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: replyNum}
+			rh := &tg.MessageReplyHeader{}
+			rh.SetReplyToMsgID(replyNum)
+			if qt, _ := payload["reply_quote_text"].(string); qt != "" {
+				rh.SetQuote(true)
+				rh.SetQuoteText(qt)
+				if qEnts := decodeMessageEntities(payload["reply_quote_entities"]); len(qEnts) > 0 {
+					rh.SetQuoteEntities(qEnts)
+				}
+				if qOff := int(asFloat(payload["reply_quote_offset"])); qOff > 0 {
+					rh.SetQuoteOffset(qOff)
+				}
+			}
+			msg.ReplyTo = rh
 		}
 	}
 	if recalledHidden {
@@ -3520,7 +5127,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 		msg.SetFwdFrom(fwd)
 	}
 
-	// Map Media attachments (Photo, File, Voice, Video, Sticker, Poll, TodoList)
+	// Map Media attachments (Photo, File, Voice, Video, Sticker, Dice, Poll, TodoList)
 	dcID := g.dcFromCtx(ctx)
 	fileIDStr, _ := payload["file_id"].(string)
 	if fileIDStr == "" {
@@ -3528,9 +5135,32 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 			fileIDStr = extractMediaFileIDFromURL(uStr)
 		}
 	}
+	spoiler, _ := payload["spoiler"].(bool)
+	ttlSec := int(asFloat(payload["ttl_seconds"]))
+	ttlRead, _ := payload["ttl_read"].(bool)
+
 	switch audit.MsgType {
+	case models.MsgTypeDice:
+		emo, _ := payload["dice_emoticon"].(string)
+		if emo == "" {
+			emo = "🎲"
+		}
+		val := int(asFloat(payload["dice_value"]))
+		if val <= 0 {
+			val = 1
+		}
+		msg.Media = &tg.MessageMediaDice{
+			Value:    val,
+			Emoticon: emo,
+		}
+		msg.Message = ""
+
 	case models.MsgTypeImage:
-		if fileIDStr != "" {
+		if ttlSec > 0 && ttlRead {
+			mPhoto := &tg.MessageMediaPhoto{}
+			mPhoto.SetTTLSeconds(ttlSec)
+			msg.Media = mPhoto
+		} else if fileIDStr != "" {
 			pid := g.idMap.FileID(fileIDStr)
 			sizeBytes := int(asFloat(payload["size_bytes"]))
 			w := int(asFloat(payload["width"]))
@@ -3538,19 +5168,106 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 			if w <= 0 || h <= 0 {
 				w, h = g.getMediaDims(fileIDStr)
 			}
-			msg.Media = &tg.MessageMediaPhoto{
+			mPhoto := &tg.MessageMediaPhoto{
 				Photo: g.buildPhotoForDC(pid, audit.CreatedAt, w, h, sizeBytes, dcID),
 			}
+			if spoiler {
+				mPhoto.SetSpoiler(true)
+			}
+			if ttlSec > 0 {
+				mPhoto.SetTTLSeconds(ttlSec)
+				if !msg.Out {
+					msg.SetMediaUnread(true)
+				}
+			}
+			msg.Media = mPhoto
 		}
+
 	case models.MsgTypeSticker:
 		if item, ok := lookupBuiltinStickerByPayload(payload); ok {
 			msg.Media = &tg.MessageMediaDocument{
 				Document: g.buildStickerDocument(item, dcID),
 			}
 			msg.Message = ""
+		} else if dbDocID := asInt64(payload["db_sticker_doc_id"]); dbDocID > 0 {
+			if doc, ok := g.lookupAnyStickerDocument(ctx, viewerUID, dbDocID, dcID); ok && doc != nil {
+				msg.Media = &tg.MessageMediaDocument{Document: doc}
+				msg.Message = ""
+			}
+		} else if stkID := asInt64(payload["sticker_id"]); stkID > 0 {
+			if doc, ok := g.lookupAnyStickerDocument(ctx, viewerUID, stkID, dcID); ok && doc != nil {
+				msg.Media = &tg.MessageMediaDocument{Document: doc}
+				msg.Message = ""
+			}
 		}
+		if msg.Media == nil && fileIDStr != "" {
+			did := g.idMap.FileID(fileIDStr)
+			fileName, _ := payload["file_name"].(string)
+			if fileName == "" {
+				fileName = "sticker.tgs"
+			}
+			mimeType, _ := payload["mime_type"].(string)
+			isTGS, _ := payload["is_tgs"].(bool)
+			if mimeType == "" {
+				if isTGS || strings.HasSuffix(strings.ToLower(fileName), ".tgs") {
+					mimeType = "application/x-tgsticker"
+					isTGS = true
+				} else {
+					mimeType = "image/webp"
+				}
+			}
+			if strings.EqualFold(mimeType, "application/x-tgsticker") {
+				isTGS = true
+			}
+			emoji, _ := payload["emoji"].(string)
+			if emoji == "" {
+				emoji = "😊"
+			}
+			w := int(asFloat(payload["width"]))
+			h := int(asFloat(payload["height"]))
+			if w <= 0 || h <= 0 {
+				w, h = 512, 512
+			}
+			doc := &tg.Document{
+				ID:            did,
+				AccessHash:    g.idMap.AccessHash("doc", did),
+				FileReference: []byte("fdb-stk"),
+				Date:          int(audit.CreatedAt.Unix()),
+				MimeType:      mimeType,
+				Size:          int64(asFloat(payload["size_bytes"])),
+				DCID:          dcID,
+				Attributes: []tg.DocumentAttributeClass{
+					&tg.DocumentAttributeImageSize{W: w, H: h},
+					&tg.DocumentAttributeSticker{Alt: emoji, Stickerset: &tg.InputStickerSetEmpty{}},
+					&tg.DocumentAttributeFilename{FileName: fileName},
+				},
+			}
+			if isTGS && len(defaultStickerVectorThumb) > 0 {
+				doc.SetThumbs([]tg.PhotoSizeClass{
+					&tg.PhotoPathSize{Type: "j", Bytes: append([]byte(nil), defaultStickerVectorThumb...)},
+				})
+			}
+			msg.Media = &tg.MessageMediaDocument{Document: doc}
+			msg.Message = ""
+		}
+
 	case models.MsgTypeFile, models.MsgTypeVoice, models.MsgTypeVideoNote:
-		if fileIDStr != "" {
+		if ttlSec > 0 && ttlRead {
+			mDoc := &tg.MessageMediaDocument{}
+			mDoc.SetTTLSeconds(ttlSec)
+			msg.Media = mDoc
+		} else if bgid, _ := payload["builtin_gif_id"].(string); bgid != "" {
+			if bi, ok := lookupBuiltinGIFByID(bgid); ok {
+				mDoc := &tg.MessageMediaDocument{Document: g.buildBuiltinGIFDocument(bi, dcID)}
+				if spoiler {
+					mDoc.SetSpoiler(true)
+				}
+				if ttlSec > 0 {
+					mDoc.SetTTLSeconds(ttlSec)
+				}
+				msg.Media = mDoc
+			}
+		} else if fileIDStr != "" {
 			did := g.idMap.FileID(fileIDStr)
 			fileName, _ := payload["file_name"].(string)
 			if fileName == "" {
@@ -3561,6 +5278,10 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 				mimeType = "application/octet-stream"
 			}
 			sizeBytes := int64(asFloat(payload["size_bytes"]))
+			isAnimated, _ := payload["is_animated"].(bool)
+			roundMsg, _ := payload["round_message"].(bool)
+			w := int(asFloat(payload["width"]))
+			h := int(asFloat(payload["height"]))
 			attrs := []tg.DocumentAttributeClass{
 				&tg.DocumentAttributeFilename{FileName: fileName},
 			}
@@ -3575,9 +5296,28 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 				if dur <= 0 {
 					dur = 5
 				}
-				attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: dur, W: 640, H: 360, SupportsStreaming: true})
+				vw, vh := w, h
+				if vw <= 0 || vh <= 0 {
+					if roundMsg {
+						vw, vh = 384, 384
+					} else {
+						vw, vh = 640, 360
+					}
+				}
+				attrs = append(attrs, &tg.DocumentAttributeVideo{
+					RoundMessage:      roundMsg,
+					SupportsStreaming: true,
+					Duration:          dur,
+					W:                 vw,
+					H:                 vh,
+				})
+			} else if w > 0 && h > 0 {
+				attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 			}
-			msg.Media = &tg.MessageMediaDocument{
+			if isAnimated {
+				attrs = append(attrs, &tg.DocumentAttributeAnimated{})
+			}
+			mDoc := &tg.MessageMediaDocument{
 				Document: &tg.Document{
 					ID:            did,
 					AccessHash:    g.idMap.AccessHash("doc", did),
@@ -3589,6 +5329,19 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 					Attributes:    attrs,
 				},
 			}
+			if roundMsg {
+				mDoc.SetRound(true)
+			}
+			if spoiler {
+				mDoc.SetSpoiler(true)
+			}
+			if ttlSec > 0 {
+				mDoc.SetTTLSeconds(ttlSec)
+				if !msg.Out {
+					msg.SetMediaUnread(true)
+				}
+			}
+			msg.Media = mDoc
 		}
 	case models.MsgTypeAlbum:
 		if items, ok := payload["items"].([]any); ok && len(items) > 0 {
@@ -3722,27 +5475,39 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 	answers := make([]tg.PollAnswerClass, 0, len(p.Options))
 	results := make([]tg.PollAnswerVoters, 0, len(p.Options))
 	uniqueVoters := map[string]struct{}{}
+	viewerChosen := map[int]bool{}
+	if p.UserVotes != nil && viewerUID != "" {
+		for _, idx := range p.UserVotes[viewerUID] {
+			viewerChosen[idx] = true
+		}
+	}
+	viewerVoted := len(viewerChosen) > 0
+	for _, opt := range p.Options {
+		for _, uid := range opt.VoterUIDs {
+			uniqueVoters[uid] = struct{}{}
+			if uid == viewerUID {
+				viewerVoted = true
+				viewerChosen[opt.Index] = true
+			}
+		}
+	}
+	revealQuiz := p.IsQuiz && (viewerVoted || p.IsClosed)
 	for _, opt := range p.Options {
 		optBytes := []byte(strconv.Itoa(opt.Index))
 		answers = append(answers, &tg.PollAnswer{
 			Text:   tg.TextWithEntities{Text: opt.Text},
 			Option: optBytes,
 		})
-		chosen := false
-		for _, uid := range opt.VoterUIDs {
-			uniqueVoters[uid] = struct{}{}
-			if uid == viewerUID {
-				chosen = true
-			}
-		}
+		chosen := viewerChosen[opt.Index]
 		voters := opt.VoteCount
 		if len(opt.VoterUIDs) > voters {
 			voters = len(opt.VoterUIDs)
 		}
 		results = append(results, tg.PollAnswerVoters{
-			Chosen: chosen,
-			Option: optBytes,
-			Voters: voters,
+			Chosen:  chosen,
+			Correct: revealQuiz && opt.Index == p.CorrectOption,
+			Option:  optBytes,
+			Voters:  voters,
 		})
 	}
 	totalVoters := len(uniqueVoters)
@@ -3758,18 +5523,31 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 			}
 		}
 	}
-	return &tg.Poll{
-			ID:             tgPollID,
-			Closed:         p.IsClosed,
-			PublicVoters:   !p.IsAnonymous,
-			MultipleChoice: p.AllowMultiple,
-			Question:       tg.TextWithEntities{Text: p.Question},
-			Answers:        answers,
-		}, &tg.PollResults{
-			Results:      results,
-			TotalVoters:  totalVoters,
-			RecentVoters: recent,
-		}
+	tgPoll := &tg.Poll{
+		ID:             tgPollID,
+		Closed:         p.IsClosed,
+		PublicVoters:   !p.IsAnonymous,
+		MultipleChoice: p.AllowMultiple,
+		Quiz:           p.IsQuiz,
+		Question:       tg.TextWithEntities{Text: p.Question},
+		Answers:        answers,
+	}
+	if p.ClosePeriod > 0 {
+		tgPoll.SetClosePeriod(p.ClosePeriod)
+	}
+	if p.CloseDate != nil {
+		tgPoll.SetCloseDate(int(p.CloseDate.Unix()))
+	}
+	tgRes := &tg.PollResults{
+		Results:      results,
+		TotalVoters:  totalVoters,
+		RecentVoters: recent,
+	}
+	if revealQuiz && strings.TrimSpace(p.Solution) != "" {
+		tgRes.SetSolution(strings.TrimSpace(p.Solution))
+		tgRes.SetSolutionEntities([]tg.MessageEntityClass{})
+	}
+	return tgPoll, tgRes
 }
 
 func asFloat(v any) float64 {

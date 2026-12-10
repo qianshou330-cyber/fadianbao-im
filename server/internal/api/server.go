@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net/http"
@@ -46,16 +47,20 @@ type Claims struct {
 }
 
 type Server struct {
-	cfg             config.Config
-	store           store.Store
-	messenger       wukong.Messenger
-	hub             *wshub.Hub
-	mediaCache      *mediaMetaCache
-	sms             *SMSManager
-	router          chi.Router
-	vapidOnce       sync.Once
-	vapidPubKey     string
-	mtprotoOnlineFn func() int
+	cfg                   config.Config
+	store                 store.Store
+	messenger             wukong.Messenger
+	hub                   *wshub.Hub
+	mediaCache            *mediaMetaCache
+	sms                   *SMSManager
+	router                chi.Router
+	vapidOnce             sync.Once
+	vapidPubKey           string
+	mtprotoOnlineFn       func() int
+	phoneRegMu            sync.Mutex
+	phoneRegLocks         map[string]*sync.Mutex
+	builtinStickersFS     fs.FS
+	builtinStickerPacksFn func() []models.StickerPack
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -71,15 +76,39 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		}
 	})
 	s := &Server{
-		cfg:        cfg,
-		store:      st,
-		messenger:  hub,
-		hub:        hub,
-		mediaCache: newMediaMetaCache(mediaMetaCacheCapacity),
-		sms:        newSMSManager(),
+		cfg:           cfg,
+		store:         st,
+		messenger:     hub,
+		hub:           hub,
+		mediaCache:    newMediaMetaCache(mediaMetaCacheCapacity),
+		sms:           newSMSManager(),
+		phoneRegLocks: make(map[string]*sync.Mutex),
 	}
 	s.router = s.routes()
 	return s
+}
+
+func (s *Server) lockPhoneReg(phone string) func() {
+	s.phoneRegMu.Lock()
+	if s.phoneRegLocks == nil {
+		s.phoneRegLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.phoneRegLocks[phone]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.phoneRegLocks[phone] = mu
+	}
+	s.phoneRegMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// SetBuiltinStickers registers the embedded `.tgs` sticker FS and built-in pack metadata provider
+// so HTTP clients can load built-in animated stickers from /api/v1/stickers/builtin/{file}
+// without creating an api -> mtproto import cycle.
+func (s *Server) SetBuiltinStickers(fsys fs.FS, listFn func() []models.StickerPack) {
+	s.builtinStickersFS = fsys
+	s.builtinStickerPacksFn = listFn
 }
 
 func (s *Server) Hub() *wshub.Hub {
@@ -160,6 +189,8 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
+	r.Get("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
+	r.Head("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
 	r.Post("/api/v1/webhooks/sms/report", s.handleSMSReportWebhook)
 	r.Post("/api/v1/webhooks/sms/mo", s.handleSMSMOWebhook)
 	s.mountPublicV33Routes(r)
@@ -177,6 +208,7 @@ func (s *Server) routes() chi.Router {
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.authMiddleware)
 		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Post("/api/v1/auth/logout", s.handleLogout)
 		pr.Get("/api/v1/auth/my-invite-code", s.handleMyInviteCode)
 		pr.Get("/api/v1/users/search", s.handleSearchUsers)
 
@@ -507,6 +539,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.store.GetUserByUsernameOrPhone(r.Context(), login)
 	if err != nil {
+		if normPhone, ok := NormalizeChinaPhone(login); ok && normPhone != login {
+			u, err = s.store.GetUserByUsernameOrPhone(r.Context(), normPhone)
+		}
+	}
+	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 		return
 	}
@@ -523,6 +560,54 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.finishAuthResponseWithDevice(w, r, u, req.DeviceFlag, req.DeviceName, req.Platform)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	if claims != nil && claims.SessionID != "" {
+		_ = s.store.RevokeSession(r.Context(), claims.UID, claims.SessionID)
+		if s.hub != nil {
+			s.hub.KickSession(claims.UID, claims.SessionID, "logout")
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBuiltinStickerFile(w http.ResponseWriter, r *http.Request) {
+	if s.builtinStickersFS == nil {
+		writeErr(w, http.StatusNotFound, "builtin stickers unavailable")
+		return
+	}
+	name := strings.TrimSpace(chi.URLParam(r, "file"))
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+		writeErr(w, http.StatusBadRequest, "invalid sticker file")
+		return
+	}
+	data, err := fs.ReadFile(s.builtinStickersFS, name)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "sticker not found")
+		return
+	}
+	ct := "application/x-tgsticker"
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".webp":
+		ct = "image/webp"
+	case ".png":
+		ct = "image/png"
+	case ".gif":
+		ct = "image/gif"
+	case ".webm":
+		ct = "video/webm"
+	case ".json":
+		ct = "application/json"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
 }
 
 func (s *Server) finishAuthResponse(w http.ResponseWriter, r *http.Request, u *models.User, deviceFlag uint8) {
@@ -2302,7 +2387,10 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		cur.TranslateAPIURL = strings.TrimSpace(*patch.TranslateAPIURL)
 	}
 	if patch.TranslateAPIKey != nil {
-		cur.TranslateAPIKey = strings.TrimSpace(*patch.TranslateAPIKey)
+		trimmedKey := strings.TrimSpace(*patch.TranslateAPIKey)
+		if trimmedKey != "" && !strings.Contains(trimmedKey, "***") {
+			cur.TranslateAPIKey = trimmedKey
+		}
 	}
 	if patch.TranslateModel != nil {
 		cur.TranslateModel = strings.TrimSpace(*patch.TranslateModel)

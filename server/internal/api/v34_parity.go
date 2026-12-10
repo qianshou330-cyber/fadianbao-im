@@ -407,6 +407,7 @@ func (s *Server) handleSetBirthday(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
+		OldPassword     string `json:"old_password"`
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
 	}
@@ -414,12 +415,16 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	curPW := req.CurrentPassword
+	if curPW == "" {
+		curPW = req.OldPassword
+	}
 	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "账号不存在")
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(curPW)); err != nil {
 		writeErr(w, http.StatusUnauthorized, "当前登录密码不正确")
 		return
 	}

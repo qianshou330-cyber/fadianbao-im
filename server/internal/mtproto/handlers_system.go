@@ -2,6 +2,8 @@ package mtproto
 
 import (
 	"context"
+	"fmt"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,10 +12,14 @@ import (
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 
+	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"golang.org/x/crypto/bcrypt"
 )
+
+const helpTestRequestTypeID uint32 = 0xc0e202f7
 
 func privacyKeyName(k tg.InputPrivacyKeyClass) string {
 	switch k.(type) {
@@ -180,6 +186,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			LangPackVersion:         fdbLangPackVersion,
 			BaseLangPackVersion:     fdbLangPackVersion,
 		}
+		cfg.SetGifSearchUsername("gif")
 		return cfg, true, nil
 
 	case tg.HelpGetAppConfigRequestTypeID:
@@ -292,14 +299,16 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.AccountGetNotifySettingsRequestTypeID:
 		var req tg.AccountGetNotifySettingsRequest
 		_ = req.Decode(r.buf)
-		res := &tg.PeerNotifySettings{ShowPreviews: true, Silent: false}
+		res := &tg.PeerNotifySettings{}
+		res.SetShowPreviews(true)
+		res.SetSilent(false)
 		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
 			if me, err := g.store.GetUserByUID(r.ctx, uid); err == nil && me != nil {
 				switch p := req.Peer.(type) {
 				case *tg.InputNotifyPeer:
 					if rp, err := g.resolveInputPeer(r.ctx, me, p.Peer); err == nil {
 						pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
-						res.Silent = pref.IsMuted
+						res.SetSilent(pref.IsMuted)
 						if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
 							res.SetMuteUntil(int(pref.MuteUntil.Unix()))
 						} else if pref.IsMuted {
@@ -308,24 +317,24 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					}
 				case *tg.InputNotifyUsers:
 					if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
-						res.ShowPreviews = ns.Private.ShowPreviews
-						res.Silent = ns.Private.Silent
+						res.SetShowPreviews(ns.Private.ShowPreviews)
+						res.SetSilent(ns.Private.Silent)
 						if ns.Private.MuteUntil > 0 {
 							res.SetMuteUntil(ns.Private.MuteUntil)
 						}
 					}
 				case *tg.InputNotifyChats:
 					if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
-						res.ShowPreviews = ns.Group.ShowPreviews
-						res.Silent = ns.Group.Silent
+						res.SetShowPreviews(ns.Group.ShowPreviews)
+						res.SetSilent(ns.Group.Silent)
 						if ns.Group.MuteUntil > 0 {
 							res.SetMuteUntil(ns.Group.MuteUntil)
 						}
 					}
 				case *tg.InputNotifyBroadcasts:
 					if ns, err := g.store.GetUserNotificationSettings(r.ctx, me.UID); err == nil {
-						res.ShowPreviews = ns.Channels.ShowPreviews
-						res.Silent = ns.Channels.Silent
+						res.SetShowPreviews(ns.Channels.ShowPreviews)
+						res.SetSilent(ns.Channels.Silent)
 						if ns.Channels.MuteUntil > 0 {
 							res.SetMuteUntil(ns.Channels.MuteUntil)
 						}
@@ -521,6 +530,35 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			NewSecureAlgo: &tg.SecurePasswordKdfAlgoUnknown{},
 		}, true, nil
 
+	case tg.AccountUpdatePasswordSettingsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountUpdatePasswordSettingsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if req.NewSettings.Hint != "fdb-change-pw" {
+			return nil, true, tgerr.New(400, "PASSWORD_HASH_INVALID")
+		}
+		oldPw := req.NewSettings.Email
+		if bcrypt.CompareHashAndPassword([]byte(me.PasswordHash), []byte(oldPw)) != nil {
+			return nil, true, tgerr.New(400, "PASSWORD_HASH_INVALID")
+		}
+		newPw := string(req.NewSettings.NewPasswordHash)
+		if len(newPw) < 6 {
+			return nil, true, tgerr.New(400, "PASSWORD_TOO_SHORT")
+		}
+		hashed, err := bcrypt.GenerateFromPassword([]byte(newPw), bcrypt.DefaultCost)
+		if err != nil {
+			return nil, true, tgerr.New(500, "PASSWORD_UPDATE_FAILED")
+		}
+		if err := g.store.UpdateUserPasswordHash(r.ctx, me.UID, string(hashed)); err != nil {
+			return nil, true, tgerr.New(500, "PASSWORD_UPDATE_FAILED")
+		}
+		return &tg.BoolTrue{}, true, nil
+
 	case tg.AccountGetThemesRequestTypeID:
 		var req tg.AccountGetThemesRequest
 		_ = req.Decode(r.buf)
@@ -562,7 +600,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetAvailableEffectsRequestTypeID:
 		var req tg.MessagesGetAvailableEffectsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesAvailableEffects{Hash: 1}, true, nil
+		return g.buildAvailableEffects(g.sessionDC(r), req.Hash), true, nil
 
 	// Voice / Video Call RPCs: respect Admin feature flags and return clean MTProto errors instead of METHOD_NOT_IMPLEMENTED
 	case tg.PhoneGetCallConfigRequestTypeID:
@@ -798,27 +836,282 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetSavedReactionTagsRequestTypeID:
 		var req tg.MessagesGetSavedReactionTagsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesSavedReactionTags{Hash: 1}, true, nil
+		var out []tg.SavedReactionTag
+		h := fnv.New64a()
+		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
+			if tags, err := g.store.ListSavedReactionTags(r.ctx, uid); err == nil {
+				for _, t := range tags {
+					var reaction tg.ReactionClass = &tg.ReactionEmoji{Emoticon: t.Emoji}
+					if strings.HasPrefix(t.Emoji, "custom:") {
+						if docID, err := strconv.ParseInt(strings.TrimPrefix(t.Emoji, "custom:"), 10, 64); err == nil && docID > 0 {
+							reaction = &tg.ReactionCustomEmoji{DocumentID: docID}
+						}
+					}
+					item := tg.SavedReactionTag{
+						Reaction: reaction,
+						Count:    t.Count,
+					}
+					if t.Title != "" {
+						item.SetTitle(t.Title)
+					}
+					out = append(out, item)
+					_, _ = h.Write([]byte(fmt.Sprintf("%s:%s:%d;", t.Emoji, t.Title, t.Count)))
+				}
+			}
+		}
+		hashVal := int64(h.Sum64()&0x7fffffffffffffff) + 1
+		if req.Hash != 0 && req.Hash == hashVal {
+			return &tg.MessagesSavedReactionTagsNotModified{}, true, nil
+		}
+		return &tg.MessagesSavedReactionTags{Tags: out, Hash: hashVal}, true, nil
+
+	case tg.MessagesUpdateSavedReactionTagRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesUpdateSavedReactionTagRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		var emoji string
+		switch rx := req.Reaction.(type) {
+		case *tg.ReactionEmoji:
+			emoji = strings.TrimSpace(rx.Emoticon)
+		case *tg.ReactionCustomEmoji:
+			if rx.DocumentID > 0 {
+				emoji = "custom:" + strconv.FormatInt(rx.DocumentID, 10)
+			}
+		}
+		if emoji == "" {
+			return nil, true, tgerr.New(400, "REACTION_INVALID")
+		}
+		if err := g.store.UpsertSavedReactionTag(r.ctx, me.UID, emoji, strings.TrimSpace(req.Title)); err != nil {
+			return nil, true, tgerr.New(500, "TAG_UPDATE_FAILED")
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetDefaultTagReactionsRequestTypeID:
 		var req tg.MessagesGetDefaultTagReactionsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesReactions{Hash: 1}, true, nil
+		return &tg.MessagesReactions{
+			Hash: 9001,
+			Reactions: []tg.ReactionClass{
+				&tg.ReactionEmoji{Emoticon: "👍"},
+				&tg.ReactionEmoji{Emoticon: "❤️"},
+				&tg.ReactionEmoji{Emoticon: "🔥"},
+				&tg.ReactionEmoji{Emoticon: "⭐"},
+				&tg.ReactionEmoji{Emoticon: "🎉"},
+			},
+		}, true, nil
 
 	case tg.MessagesGetQuickRepliesRequestTypeID:
 		var req tg.MessagesGetQuickRepliesRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesQuickReplies{}, true, nil
+		uid := r.session.getUserUID()
+		if uid == "" || g.store == nil {
+			return &tg.MessagesQuickReplies{}, true, nil
+		}
+		me, err := g.store.GetUserByUID(r.ctx, uid)
+		if err != nil || me == nil {
+			return &tg.MessagesQuickReplies{}, true, nil
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_quick_replies") {
+			return &tg.MessagesQuickReplies{}, true, nil
+		}
+		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		qrs := make([]tg.QuickReply, 0, len(list))
+		msgs := make([]tg.MessageClass, 0, len(list))
+		for _, item := range list {
+			sid := quickReplyShortcutID(item.ID)
+			shortcut := strings.TrimSpace(item.Title)
+			if shortcut == "" {
+				shortcut = "qr_" + strconv.Itoa(sid)
+			}
+			qrs = append(qrs, tg.QuickReply{
+				ShortcutID: sid,
+				Shortcut:   shortcut,
+				TopMessage: sid,
+				Count:      1,
+			})
+			ts := int(item.CreatedAt.Unix())
+			if ts <= 0 {
+				ts = int(time.Now().Unix())
+			}
+			m := &tg.Message{
+				ID:      sid,
+				Out:     true,
+				PeerID:  &tg.PeerUser{UserID: meTG.ID},
+				FromID:  &tg.PeerUser{UserID: meTG.ID},
+				Date:    ts,
+				Message: item.Content,
+			}
+			m.SetQuickReplyShortcutID(sid)
+			msgs = append(msgs, m)
+		}
+		return &tg.MessagesQuickReplies{
+			QuickReplies: qrs,
+			Messages:     msgs,
+			Users:        []tg.UserClass{meTG},
+		}, true, nil
+
+	case tg.MessagesGetQuickReplyMessagesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetQuickReplyMessagesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
+		var msgs []tg.MessageClass
+		for _, item := range list {
+			sid := quickReplyShortcutID(item.ID)
+			if req.ShortcutID > 0 && sid != req.ShortcutID {
+				continue
+			}
+			ts := int(item.CreatedAt.Unix())
+			if ts <= 0 {
+				ts = int(time.Now().Unix())
+			}
+			m := &tg.Message{
+				ID:      sid,
+				Out:     true,
+				PeerID:  &tg.PeerUser{UserID: meTG.ID},
+				FromID:  &tg.PeerUser{UserID: meTG.ID},
+				Date:    ts,
+				Message: item.Content,
+			}
+			m.SetQuickReplyShortcutID(sid)
+			msgs = append(msgs, m)
+		}
+		return &tg.MessagesMessages{
+			Messages: msgs,
+			Users:    []tg.UserClass{meTG},
+		}, true, nil
+
+	case tg.MessagesSendQuickReplyMessagesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_quick_replies") {
+			return nil, true, tgerr.New(403, "QUICK_REPLIES_DISABLED")
+		}
+		var req tg.MessagesSendQuickReplyMessagesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+			return nil, true, err
+		}
+		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
+		var matched *models.QuickReply
+		for i := range list {
+			sid := quickReplyShortcutID(list[i].ID)
+			if sid == req.ShortcutID {
+				matched = &list[i]
+				break
+			}
+			for _, idReq := range req.ID {
+				if sid == idReq {
+					matched = &list[i]
+					break
+				}
+			}
+			if matched != nil {
+				break
+			}
+		}
+		if matched == nil {
+			return nil, true, tgerr.New(400, "SHORTCUT_INVALID")
+		}
+		var randID int64
+		if len(req.RandomID) > 0 {
+			randID = req.RandomID[0]
+		}
+		msgID := uuid.NewString()
+		payload := map[string]any{
+			"type":          models.MsgTypeText,
+			"text":          matched.Content,
+			"message_id":    msgID,
+			"from_uid":      me.UID,
+			"from_name":     me.Nickname,
+			"from_username": me.Username,
+			"sent_at":       time.Now().UTC().Format(time.RFC3339),
+		}
+		return g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeText, payload, randID)
+
+	case tg.MessagesEditQuickReplyShortcutRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesEditQuickReplyShortcutRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		newShortcut := strings.TrimSpace(req.Shortcut)
+		if newShortcut == "" {
+			return nil, true, tgerr.New(400, "SHORTCUT_INVALID")
+		}
+		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
+		for _, item := range list {
+			if quickReplyShortcutID(item.ID) == req.ShortcutID {
+				_ = g.store.DeleteQuickReply(r.ctx, me.UID, item.ID)
+				item.Title = newShortcut
+				_ = g.store.CreateQuickReply(r.ctx, &item)
+				return &tg.BoolTrue{}, true, nil
+			}
+		}
+		return nil, true, tgerr.New(400, "SHORTCUT_INVALID")
+
+	case tg.MessagesDeleteQuickReplyShortcutRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesDeleteQuickReplyShortcutRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
+		for _, item := range list {
+			if quickReplyShortcutID(item.ID) == req.ShortcutID {
+				_ = g.store.DeleteQuickReply(r.ctx, me.UID, item.ID)
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesDeleteQuickReplyMessagesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesDeleteQuickReplyMessagesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		list, _ := g.store.ListQuickReplies(r.ctx, me.UID)
+		for _, item := range list {
+			sid := quickReplyShortcutID(item.ID)
+			if sid == req.ShortcutID {
+				_ = g.store.DeleteQuickReply(r.ctx, me.UID, item.ID)
+			}
+		}
+		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
 
 	case tg.MessagesGetWebPageRequestTypeID:
 		var req tg.MessagesGetWebPageRequest
 		_ = req.Decode(r.buf)
 		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}, true, nil
-
-	case tg.MessagesGetScheduledHistoryRequestTypeID:
-		var req tg.MessagesGetScheduledHistoryRequest
-		_ = req.Decode(r.buf)
-		return &tg.MessagesMessages{}, true, nil
 
 	case tg.MessagesGetSponsoredMessagesRequestTypeID:
 		var req tg.MessagesGetSponsoredMessagesRequest
@@ -855,16 +1148,45 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
 
+	case tg.MessagesGetEmojiProfilePhotoGroupsRequestTypeID:
+		var req tg.MessagesGetEmojiProfilePhotoGroupsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+
+	case tg.MessagesGetEmojiStatusGroupsRequestTypeID:
+		var req tg.MessagesGetEmojiStatusGroupsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+
 	case tg.MessagesGetDefaultHistoryTTLRequestTypeID:
 		var req tg.MessagesGetDefaultHistoryTTLRequest
 		_ = req.Decode(r.buf)
-		period := 0
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if p, err := g.store.GetUserDefaultHistoryTTL(r.ctx, uid); err == nil && p > 0 {
-				period = p
-			}
+		return &tg.DefaultHistoryTTL{Period: g.effectiveDefaultHistoryTTL(r.ctx, r.session.getUserUID())}, true, nil
+
+	case tg.MessagesSetDefaultHistoryTTLRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
 		}
-		return &tg.DefaultHistoryTTL{Period: period}, true, nil
+		if !g.isFeatureAllowed(r.ctx, me, "allow_auto_delete") {
+			return nil, true, tgerr.New(403, "AUTO_DELETE_DISABLED_BY_ADMIN")
+		}
+		var req tg.MessagesSetDefaultHistoryTTLRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		siteTTL := g.sitePrivateRetentionSec(r.ctx)
+		period := req.Period
+		if period < 0 {
+			period = 0
+		}
+		if siteTTL > 0 && (period == 0 || period > siteTTL) {
+			period = siteTTL
+		}
+		if err := g.store.SetUserDefaultHistoryTTL(r.ctx, me.UID, period); err != nil {
+			return nil, true, tgerr.New(500, "TTL_UPDATE_FAILED")
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetEmojiKeywordsLanguagesRequestTypeID:
 		var req tg.MessagesGetEmojiKeywordsLanguagesRequest
@@ -894,6 +1216,104 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			FromVersion: req.FromVersion,
 			Version:     1,
 		}, true, nil
+
+	// Post-login iOS / Mobile / Desktop bootstrap RPCs (prevents retryRequest loops & "正在刷新...")
+	case tg.MessagesGetOldFeaturedStickersRequestTypeID:
+		var req tg.MessagesGetOldFeaturedStickersRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesFeaturedStickers{Hash: 1}, true, nil
+
+	case tg.MessagesReceivedQueueRequestTypeID:
+		var req tg.MessagesReceivedQueueRequest
+		_ = req.Decode(r.buf)
+		return &tg.LongVector{}, true, nil
+
+	case tg.StoriesGetPeerMaxIDsRequestTypeID:
+		var req tg.StoriesGetPeerMaxIDsRequest
+		_ = req.Decode(r.buf)
+		elems := make([]tg.RecentStory, len(req.ID))
+		return &tg.RecentStoryVector{Elems: elems}, true, nil
+
+	case tg.UsersGetRequirementsToContactRequestTypeID:
+		var req tg.UsersGetRequirementsToContactRequest
+		_ = req.Decode(r.buf)
+		elems := make([]tg.RequirementToContactClass, len(req.ID))
+		for i := range elems {
+			elems[i] = &tg.RequirementToContactEmpty{}
+		}
+		return &tg.RequirementToContactClassVector{Elems: elems}, true, nil
+
+	case tg.AccountUpdateDeviceLockedRequestTypeID:
+		var req tg.AccountUpdateDeviceLockedRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
+	case helpTestRequestTypeID:
+		_, _ = r.buf.ID()
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesGetMaskStickersRequestTypeID:
+		var req tg.MessagesGetMaskStickersRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesAllStickers{Hash: 1}, true, nil
+
+	case tg.MessagesGetPinnedSavedDialogsRequestTypeID:
+		var req tg.MessagesGetPinnedSavedDialogsRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesSavedDialogs{}, true, nil
+
+	case tg.MessagesGetEmojiGameInfoRequestTypeID:
+		var req tg.MessagesGetEmojiGameInfoRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesEmojiGameUnavailable{}, true, nil
+
+	case tg.AccountGetRecentEmojiStatusesRequestTypeID:
+		var req tg.AccountGetRecentEmojiStatusesRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountEmojiStatuses{Hash: 1}, true, nil
+
+	case tg.AccountGetChannelDefaultEmojiStatusesRequestTypeID:
+		var req tg.AccountGetChannelDefaultEmojiStatusesRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountEmojiStatuses{Hash: 1}, true, nil
+
+	case tg.AccountGetCollectibleEmojiStatusesRequestTypeID:
+		var req tg.AccountGetCollectibleEmojiStatusesRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountEmojiStatuses{Hash: 1}, true, nil
+
+	case tg.AccountGetDefaultProfilePhotoEmojisRequestTypeID:
+		var req tg.AccountGetDefaultProfilePhotoEmojisRequest
+		_ = req.Decode(r.buf)
+		return &tg.EmojiList{Hash: 1}, true, nil
+
+	case tg.AccountGetDefaultGroupPhotoEmojisRequestTypeID:
+		var req tg.AccountGetDefaultGroupPhotoEmojisRequest
+		_ = req.Decode(r.buf)
+		return &tg.EmojiList{Hash: 1}, true, nil
+
+	case tg.AccountGetDefaultBackgroundEmojisRequestTypeID:
+		var req tg.AccountGetDefaultBackgroundEmojisRequest
+		_ = req.Decode(r.buf)
+		return &tg.EmojiList{Hash: 1}, true, nil
+
+	case tg.AccountGetChannelRestrictedStatusEmojisRequestTypeID:
+		var req tg.AccountGetChannelRestrictedStatusEmojisRequest
+		_ = req.Decode(r.buf)
+		return &tg.EmojiList{Hash: 1}, true, nil
+
+	case tg.AccountSetContactSignUpNotificationRequestTypeID:
+		var req tg.AccountSetContactSignUpNotificationRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.AccountSetReactionsNotifySettingsRequestTypeID:
+		var req tg.AccountSetReactionsNotifySettingsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		res := req.Settings
+		return &res, true, nil
 
 	case tg.StoriesGetAllStoriesRequestTypeID:
 		var req tg.StoriesGetAllStoriesRequest
@@ -943,6 +1363,80 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	return nil, false, nil
 }
 
+func quickReplyShortcutID(qrID string) int {
+	return int(fnvPositive64("qr", qrID, 900_000, 1000))
+}
+
+func (g *Gateway) sitePrivateRetentionSec(ctx context.Context) int {
+	days := 30
+	if g.store != nil {
+		if sys, err := g.store.GetSettings(ctx); err == nil && sys.PrivateMessageRetentionDays > 0 {
+			days = sys.PrivateMessageRetentionDays
+		}
+	}
+	return days * 86400
+}
+
+func (g *Gateway) effectiveDefaultHistoryTTL(ctx context.Context, uid string) int {
+	siteTTL := g.sitePrivateRetentionSec(ctx)
+	if uid != "" && g.store != nil {
+		if p, err := g.store.GetUserDefaultHistoryTTL(ctx, uid); err == nil && p > 0 {
+			if siteTTL <= 0 || p <= siteTTL {
+				return p
+			}
+		}
+	}
+	return siteTTL
+}
+
+type builtinEffectDef struct {
+	ID       int64
+	Emoticon string
+	DocID    int64
+}
+
+var builtinEffects = []builtinEffectDef{
+	{ID: 5104841245755180586, Emoticon: "❤️", DocID: 900104},
+	{ID: 5104841245755180587, Emoticon: "🎉", DocID: 900316},
+	{ID: 5104841245755180588, Emoticon: "🔥", DocID: 900314},
+	{ID: 5104841245755180589, Emoticon: "👍", DocID: 900611},
+	{ID: 5104841245755180590, Emoticon: "⭐", DocID: 900313},
+	{ID: 5104841245755180591, Emoticon: "💎", DocID: 900106},
+}
+
+func (g *Gateway) buildAvailableEffects(dcID int, reqHash int) tg.MessagesAvailableEffectsClass {
+	const effectsHash = 900406
+	if reqHash == effectsHash {
+		return &tg.MessagesAvailableEffectsNotModified{}
+	}
+	effects := make([]tg.AvailableEffect, 0, len(builtinEffects))
+	docs := make([]tg.DocumentClass, 0, len(builtinEffects))
+	seenDocs := make(map[int64]bool, len(builtinEffects))
+	for _, ef := range builtinEffects {
+		item, ok := builtinStickerByID[ef.DocID]
+		if !ok {
+			continue
+		}
+		ae := tg.AvailableEffect{
+			PremiumRequired: false,
+			ID:              ef.ID,
+			Emoticon:        ef.Emoticon,
+			EffectStickerID: item.DocID,
+		}
+		ae.SetEffectAnimationID(item.DocID)
+		effects = append(effects, ae)
+		if !seenDocs[item.DocID] {
+			seenDocs[item.DocID] = true
+			docs = append(docs, g.buildStickerDocument(item, dcID))
+		}
+	}
+	return &tg.MessagesAvailableEffects{
+		Hash:      effectsHash,
+		Effects:   effects,
+		Documents: docs,
+	}
+}
+
 func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 	settings, err := g.store.GetSettings(r.ctx)
 	if err != nil {
@@ -975,6 +1469,39 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "todo_items_max", Value: &tg.JSONNumber{Value: 30}},
 		{Key: "todo_title_length_max", Value: &tg.JSONNumber{Value: 128}},
 		{Key: "todo_item_length_max", Value: &tg.JSONNumber{Value: 256}},
+		// S2: Enable all 6 official interactive dice/game animations
+		{Key: "emojies_send_dice", Value: &tg.JSONArray{Value: []tg.JSONValueClass{
+			&tg.JSONString{Value: "🎲"},
+			&tg.JSONString{Value: "🎯"},
+			&tg.JSONString{Value: "🏀"},
+			&tg.JSONString{Value: "⚽"},
+			&tg.JSONString{Value: "🎳"},
+			&tg.JSONString{Value: "🎰"},
+		}}},
+		// S4: Free Enterprise Premium Unlocked Quotas (no paid subscription required)
+		{Key: "dialogs_pinned_limit_default", Value: &tg.JSONNumber{Value: 10}},
+		{Key: "dialogs_pinned_limit_premium", Value: &tg.JSONNumber{Value: 10}},
+		{Key: "dialog_filters_limit_default", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "dialog_filters_limit_premium", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "dialog_filters_chats_limit_default", Value: &tg.JSONNumber{Value: 200}},
+		{Key: "dialog_filters_chats_limit_premium", Value: &tg.JSONNumber{Value: 200}},
+		{Key: "caption_length_limit_default", Value: &tg.JSONNumber{Value: 4096}},
+		{Key: "caption_length_limit_premium", Value: &tg.JSONNumber{Value: 4096}},
+		{Key: "message_length_limit_default", Value: &tg.JSONNumber{Value: 8192}},
+		{Key: "message_length_limit_premium", Value: &tg.JSONNumber{Value: 8192}},
+		{Key: "about_length_limit_default", Value: &tg.JSONNumber{Value: 140}},
+		{Key: "about_length_limit_premium", Value: &tg.JSONNumber{Value: 140}},
+		{Key: "reactions_user_max_default", Value: &tg.JSONNumber{Value: 3}},
+		{Key: "reactions_user_max_premium", Value: &tg.JSONNumber{Value: 3}},
+		{Key: "saved_gifs_limit_default", Value: &tg.JSONNumber{Value: 400}},
+		{Key: "saved_gifs_limit_premium", Value: &tg.JSONNumber{Value: 400}},
+		{Key: "stickers_faved_limit_default", Value: &tg.JSONNumber{Value: 15}},
+		{Key: "stickers_faved_limit_premium", Value: &tg.JSONNumber{Value: 15}},
+		{Key: "chatlists_joined_limit_default", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "chatlists_joined_limit_premium", Value: &tg.JSONNumber{Value: 20}},
+		{Key: "channels_limit_default", Value: &tg.JSONNumber{Value: 500}},
+		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
+
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
 		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.0.4"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
@@ -1045,11 +1572,13 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 
 func storeDefaultSettings() models.SystemSettings {
 	return models.SystemSettings{
-		RegistrationMode:       models.RegModeInviteOnly,
-		AntiRecallPolicy:       models.PolicyAllUsers,
-		BroadcastPolicy:        models.PolicyAllUsers,
-		AdminBypassFlags:       true,
-		InviteGreetingTemplate: models.DefaultInviteGreetingTemplate,
-		Features:               models.DefaultFeatureFlags(),
+		RegistrationMode:            models.RegModeInviteOnly,
+		AntiRecallPolicy:            models.PolicyAllUsers,
+		BroadcastPolicy:             models.PolicyAllUsers,
+		AdminBypassFlags:            true,
+		InviteGreetingTemplate:      models.DefaultInviteGreetingTemplate,
+		GroupMessageRetentionDays:   3,
+		PrivateMessageRetentionDays: 30,
+		Features:                    models.DefaultFeatureFlags(),
 	}
 }

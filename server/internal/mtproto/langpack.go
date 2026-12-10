@@ -13,7 +13,7 @@ import (
 //go:embed langpack_zh_hans.json
 var embeddedZhHansLangJSON []byte
 
-const fdbLangPackVersion = 3
+const fdbLangPackVersion = 4
 
 type langEntryJSON struct {
 	ZH     string `json:"zh"`
@@ -38,6 +38,7 @@ func initLangPack() {
 			"lng_switch_to_this":        {ZH: "切换为简体中文", Plural: false},
 			"lng_intro_about":           {ZH: "欢迎使用发电报原生桌面端。\n极速、安全、稳定加密。", Plural: false},
 			"lng_start_msgs":            {ZH: "开始使用发电报", Plural: false},
+			"lng_willbe_history":        {ZH: "选择一个聊天开始发送消息", Plural: false},
 			"lng_menu_my_profile":       {ZH: "我的资料", Plural: false},
 			"lng_menu_contacts":         {ZH: "联系人", Plural: false},
 			"lng_menu_calls":            {ZH: "通话记录", Plural: false},
@@ -48,7 +49,7 @@ func initLangPack() {
 			"lng_menu_change_status":    {ZH: "更换状态表情", Plural: false},
 			"lng_create_group_title":    {ZH: "新建群组", Plural: false},
 			"lng_create_channel_title":  {ZH: "新建频道", Plural: false},
-			"lng_saved_messages":        {ZH: "收藏夹", Plural: false},
+			"lng_saved_messages":        {ZH: "我的收藏", Plural: false},
 			"lng_archived_name":         {ZH: "已归档对话", Plural: false},
 			"lng_message_ph":            {ZH: "输入消息...", Plural: false},
 			"lng_dlg_filter":            {ZH: "搜索", Plural: false},

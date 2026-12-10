@@ -232,6 +232,9 @@ class FdbFeatureFlagStore {
       if (typeof data?.admin_bypass_flags === 'boolean') {
         merged.admin_bypass_flags = data.admin_bypass_flags;
       }
+      if (typeof data?.registration_mode === 'string' && data.registration_mode) {
+        merged.registration_mode = data.registration_mode;
+      }
       if (typeof data?.sms_enabled === 'boolean') {
         merged.sms_enabled = data.sms_enabled;
       }

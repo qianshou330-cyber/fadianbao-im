@@ -12,7 +12,7 @@ import {
   MEDIA_CACHE_NAME_AVATARS,
 } from '../config';
 import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
-import { BUILTIN_STICKER_URL_BY_ID } from '../api/fadianbao/stickers';
+import { resolveStickerAssetInfo } from '../api/fadianbao/stickers';
 import { callApi, cancelApiProgress } from '../api/gramjs';
 import {
   IS_OPUS_SUPPORTED, IS_PROGRESSIVE_SUPPORTED,
@@ -43,18 +43,23 @@ let memoryCacheGeneration = 0;
 
 function resolveBuiltinStickerAsset(url: string): { matched: boolean; resolvedUrl?: string } {
   const [baseKey, qs = ''] = url.split('?');
-  const m = baseKey.match(/^(?:document|sticker|stickerSet)(\d+)$/);
+  const m = baseKey.match(/^(?:document|sticker|stickerSet)(.+)$/);
   if (!m) return { matched: false };
-  const relPath = BUILTIN_STICKER_URL_BY_ID.get(m[1]);
-  if (!relPath) return { matched: false };
-  // Built-in .tgs Lottie files are not raster thumbnails — skip ?size=m <img> preview downloads!
-  if (/(?:^|&)size=/.test(qs)) {
+  const kind = baseKey.startsWith('stickerSet') ? 'stickerSet' : 'sticker';
+  const asset = resolveStickerAssetInfo(kind, m[1]);
+  if (!asset) return { matched: false };
+  // Lottie (.tgs) and video (.webm) stickers are not raster thumbnails — skip ?size=m <img> preview downloads!
+  if (/(?:^|&)size=/.test(qs) && (asset.isLottie || asset.isVideo)) {
     return { matched: true, resolvedUrl: undefined };
   }
-  const absUrl = typeof window !== 'undefined'
-    ? new URL(relPath, window.location.href).href
-    : relPath;
-  return { matched: true, resolvedUrl: absUrl };
+  // Zero-copy direct asset URL for bundled local fallback files; remote API URLs go through downloadMedia for auth/cache
+  if (asset.url.startsWith('./')) {
+    const absUrl = typeof window !== 'undefined'
+      ? new URL(asset.url, window.location.href).href
+      : asset.url;
+    return { matched: true, resolvedUrl: absUrl };
+  }
+  return { matched: false };
 }
 
 export function fetch<T extends ApiMediaFormat>(

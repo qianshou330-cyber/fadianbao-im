@@ -34,6 +34,7 @@ const (
 	MsgTypeVideoNote     = 9
 	MsgTypeCall          = 10
 	MsgTypeTodoList      = 11
+	MsgTypeDice          = 12
 	MsgTypeEdit          = 101
 	MsgTypeRecall        = 102
 	MsgTypeRead          = 103
@@ -72,15 +73,17 @@ type User struct {
 }
 
 type UserSession struct {
-	SessionID    string     `json:"session_id"`
-	UID          string     `json:"uid"`
-	DeviceName   string     `json:"device_name"`
-	Platform     string     `json:"platform"`
-	IPAddr       string     `json:"ip_addr"`
-	UserAgent    string     `json:"user_agent"`
-	CreatedAt    time.Time  `json:"created_at"`
-	LastActiveAt time.Time  `json:"last_active_at"`
-	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	SessionID     string     `json:"session_id"`
+	UID           string     `json:"uid"`
+	DeviceName    string     `json:"device_name"`
+	Platform      string     `json:"platform"`
+	SystemVersion string     `json:"system_version,omitempty"`
+	AppVersion    string     `json:"app_version,omitempty"`
+	IPAddr        string     `json:"ip_addr"`
+	UserAgent     string     `json:"user_agent"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastActiveAt  time.Time  `json:"last_active_at"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
 }
 
 const DefaultInviteGreetingTemplate = "用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了"
@@ -376,6 +379,7 @@ type Group struct {
 	LinkedDiscussionGroupID string            `json:"linked_discussion_group_id,omitempty"`
 	JoinToSend              bool              `json:"join_to_send"`
 	ViewForumAsMessages     bool              `json:"view_forum_as_messages"`
+	DefaultBannedRightsJSON string            `json:"default_banned_rights_json,omitempty"`
 	MemberCount             int               `json:"member_count"`
 	MemberUIDs              []string          `json:"member_uids,omitempty"`
 	MemberTitles            map[string]string `json:"member_titles,omitempty"`
@@ -383,18 +387,21 @@ type Group struct {
 }
 
 type GroupMemberInfo struct {
-	UID         string          `json:"uid"`
-	Username    string          `json:"username"`
-	Nickname    string          `json:"nickname"`
-	AvatarURL   string          `json:"avatar_url"`
-	Bio         string          `json:"bio"`
-	Role        string          `json:"role"` // owner | admin | member
-	AdminRights map[string]bool `json:"admin_rights,omitempty"`
-	CustomTitle string          `json:"custom_title,omitempty"`
-	IsMuted     bool            `json:"is_muted"`
-	Online      bool            `json:"online"`
-	LastSeenAt  *time.Time      `json:"last_seen_at,omitempty"`
-	JoinedAt    time.Time       `json:"joined_at"`
+	UID              string          `json:"uid"`
+	Username         string          `json:"username"`
+	Nickname         string          `json:"nickname"`
+	AvatarURL        string          `json:"avatar_url"`
+	Bio              string          `json:"bio"`
+	Role             string          `json:"role"` // owner | admin | member
+	PromotedBy       string          `json:"promoted_by,omitempty"`
+	AdminRights      map[string]bool `json:"admin_rights,omitempty"`
+	CustomTitle      string          `json:"custom_title,omitempty"`
+	IsMuted          bool            `json:"is_muted"`
+	BannedRightsJSON string          `json:"banned_rights_json,omitempty"`
+	BannedUntil      *time.Time      `json:"banned_until,omitempty"`
+	Online           bool            `json:"online"`
+	LastSeenAt       *time.Time      `json:"last_seen_at,omitempty"`
+	JoinedAt         time.Time       `json:"joined_at"`
 }
 
 type UserDraft struct {
@@ -475,6 +482,7 @@ type AuditMessage struct {
 	ViewsCount      int        `json:"views_count"`
 	CommentCount    int        `json:"comment_count"`
 	LinkPreviewJSON string     `json:"link_preview_json,omitempty"`
+	TGMsgID         int        `json:"tg_msg_id,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
@@ -605,9 +613,15 @@ type Poll struct {
 	AllowMultiple bool         `json:"allow_multiple"`
 	IsAnonymous   bool         `json:"is_anonymous"`
 	IsClosed      bool         `json:"is_closed"`
-	Options       []PollOption `json:"options"`
-	TotalVoters   int          `json:"total_voters"`
-	CreatedAt     time.Time    `json:"created_at"`
+	IsQuiz        bool         `json:"is_quiz,omitempty"`
+	CorrectOption int          `json:"correct_option,omitempty"`
+	Solution      string       `json:"solution,omitempty"`
+	ClosePeriod   int          `json:"close_period,omitempty"`
+	CloseDate     *time.Time   `json:"close_date,omitempty"`
+	Options       []PollOption     `json:"options"`
+	TotalVoters   int              `json:"total_voters"`
+	UserVotes     map[string][]int `json:"-"`
+	CreatedAt     time.Time        `json:"created_at"`
 }
 
 type ScheduledMessage struct {
@@ -641,18 +655,20 @@ type ChannelPref struct {
 type StickerItem struct {
 	ID       string `json:"id"`
 	Emoji    string `json:"emoji"`
-	Format   string `json:"format"` // tgs | lottie_json | webp | png
+	Format   string `json:"format"` // tgs | lottie_json | webp | png | webm | gif
 	MediaURL string `json:"media_url"`
 	FileName string `json:"file_name,omitempty"`
 }
 
 type StickerPack struct {
-	PackID    string        `json:"pack_id"`
-	OwnerUID  string        `json:"owner_uid"`
-	Title     string        `json:"title"`
-	IsPublic  bool          `json:"is_public"`
-	Items     []StickerItem `json:"items"`
-	CreatedAt time.Time     `json:"created_at"`
+	PackID        string        `json:"pack_id"`
+	OwnerUID      string        `json:"owner_uid"`
+	Title         string        `json:"title"`
+	ShortName     string        `json:"short_name,omitempty"`
+	IsPublic      bool          `json:"is_public"`
+	IsCustomEmoji bool          `json:"is_custom_emoji,omitempty"`
+	Items         []StickerItem `json:"items"`
+	CreatedAt     time.Time     `json:"created_at"`
 }
 
 type LinkPreview struct {

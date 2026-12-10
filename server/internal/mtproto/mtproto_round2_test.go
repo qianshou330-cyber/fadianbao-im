@@ -968,7 +968,7 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 			t.Fatalf("expected mtproto_engine_rust_disabled=true in appConfig, got ok=%v val=%v", ok, v)
 		}
 
-		// LangPack: tdesktop gets full zh-hans keys (v3), while ios & android get empty delta (v1)!
+		// LangPack: tdesktop gets full zh-hans keys (v4), while ios & android get empty delta (v1)!
 		lpDesktop, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{
 			LangPack: "tdesktop",
 			LangCode: "zh-hans",
@@ -976,8 +976,8 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LangpackGetLangPack(tdesktop) failed: %v", err)
 		}
-		if lpDesktop.Version != 3 || len(lpDesktop.Strings) < 4000 {
-			t.Fatalf("expected tdesktop zh-hans v3 with >4000 keys, got v=%d len=%d", lpDesktop.Version, len(lpDesktop.Strings))
+		if lpDesktop.Version != 4 || len(lpDesktop.Strings) < 4000 {
+			t.Fatalf("expected tdesktop zh-hans v4 with >4000 keys, got v=%d len=%d", lpDesktop.Version, len(lpDesktop.Strings))
 		}
 		for _, mobPack := range []string{"ios", "android"} {
 			lpMob, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{

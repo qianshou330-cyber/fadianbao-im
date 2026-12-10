@@ -100,8 +100,21 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 			tg_file_id BIGINT PRIMARY KEY,
 			file_id TEXT UNIQUE NOT NULL
 		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users(phone) WHERE phone <> '';
+		ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS system_version TEXT NOT NULL DEFAULT '';
+		ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '';
+		ALTER TABLE groups ADD COLUMN IF NOT EXISTS default_banned_rights_json TEXT NOT NULL DEFAULT '';
+		ALTER TABLE group_members ADD COLUMN IF NOT EXISTS banned_rights_json TEXT NOT NULL DEFAULT '';
+		ALTER TABLE group_members ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ;
+		ALTER TABLE polls ADD COLUMN IF NOT EXISTS is_quiz BOOLEAN NOT NULL DEFAULT FALSE;
+		ALTER TABLE polls ADD COLUMN IF NOT EXISTS correct_option INT NOT NULL DEFAULT -1;
+		ALTER TABLE polls ADD COLUMN IF NOT EXISTS solution TEXT NOT NULL DEFAULT '';
+		ALTER TABLE polls ADD COLUMN IF NOT EXISTS close_period INT NOT NULL DEFAULT 0;
+		ALTER TABLE polls ADD COLUMN IF NOT EXISTS close_date TIMESTAMPTZ;
+		ALTER TABLE sticker_packs ADD COLUMN IF NOT EXISTS short_name TEXT NOT NULL DEFAULT '';
+		ALTER TABLE sticker_packs ADD COLUMN IF NOT EXISTS is_custom_emoji BOOLEAN NOT NULL DEFAULT FALSE;
 	`); err != nil {
-		return fmt.Errorf("init v3.4.2/v4.0.0 schema: %w", err)
+		return fmt.Errorf("init v3.4.2/v4.0.5 schema: %w", err)
 	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
@@ -600,7 +613,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 		       g.announcement, g.invite_slug, g.public_username, g.slow_mode_sec, g.is_muted_all, g.protect_content,
 		       g.participants_hidden, g.signatures_enabled, g.join_request_required,
 		       g.pre_history_hidden, g.enabled_reactions_json, g.linked_discussion_group_id,
-		       g.join_to_send, g.view_forum_as_messages,
+		       g.join_to_send, g.view_forum_as_messages, COALESCE(g.default_banned_rights_json, ''),
 		       g.member_count, g.created_at
 		FROM groups g
 		JOIN group_members gm ON gm.group_id = g.group_id
@@ -618,7 +631,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 			&g.Announcement, &g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
 			&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 			&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
-			&g.JoinToSend, &g.ViewForumAsMessages,
+			&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON,
 			&g.MemberCount, &g.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -634,13 +647,13 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		       invite_slug, public_username, slow_mode_sec, is_muted_all, protect_content,
 		       participants_hidden, signatures_enabled, join_request_required,
 		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
-		       join_to_send, view_forum_as_messages, member_count, created_at
+		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''), member_count, created_at
 		FROM groups WHERE group_id = $1
 	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement,
 		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
 		&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
-		&g.JoinToSend, &g.ViewForumAsMessages, &g.MemberCount, &g.CreatedAt)
+		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON, &g.MemberCount, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1167,6 +1180,18 @@ func (s *PostgresStore) GetOrCreateMTProtoMsgID(ctx context.Context, goMsgID str
 	}
 	_, _ = s.pool.Exec(ctx, `INSERT INTO mtproto_msg_ids (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING`, goMsgID)
 	err := s.pool.QueryRow(ctx, `SELECT tg_msg_id FROM mtproto_msg_ids WHERE message_id = $1`, goMsgID).Scan(&id)
+	return id, err
+}
+
+func (s *PostgresStore) LookupMTProtoMsgID(ctx context.Context, goMsgID string) (int, error) {
+	if goMsgID == "" {
+		return 0, ErrNotFound
+	}
+	var id int
+	err := s.pool.QueryRow(ctx, `SELECT tg_msg_id FROM mtproto_msg_ids WHERE message_id = $1`, goMsgID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
 	return id, err
 }
 

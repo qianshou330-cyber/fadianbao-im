@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -12,6 +13,125 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
+
+type storedBannedRights struct {
+	ViewMessages    bool `json:"view_messages,omitempty"`
+	SendMessages    bool `json:"send_messages,omitempty"`
+	SendMedia       bool `json:"send_media,omitempty"`
+	SendStickers    bool `json:"send_stickers,omitempty"`
+	SendGifs        bool `json:"send_gifs,omitempty"`
+	SendGames       bool `json:"send_games,omitempty"`
+	SendInline      bool `json:"send_inline,omitempty"`
+	EmbedLinks      bool `json:"embed_links,omitempty"`
+	SendPolls       bool `json:"send_polls,omitempty"`
+	ChangeInfo      bool `json:"change_info,omitempty"`
+	InviteUsers     bool `json:"invite_users,omitempty"`
+	PinMessages     bool `json:"pin_messages,omitempty"`
+	ManageTopics    bool `json:"manage_topics,omitempty"`
+	SendPhotos      bool `json:"send_photos,omitempty"`
+	SendVideos      bool `json:"send_videos,omitempty"`
+	SendRoundvideos bool `json:"send_roundvideos,omitempty"`
+	SendAudios      bool `json:"send_audios,omitempty"`
+	SendVoices      bool `json:"send_voices,omitempty"`
+	SendDocs        bool `json:"send_docs,omitempty"`
+	SendPlain       bool `json:"send_plain,omitempty"`
+	UntilDate       int  `json:"until_date,omitempty"`
+}
+
+func encodeChatBannedRights(br tg.ChatBannedRights) (string, *time.Time) {
+	s := storedBannedRights{
+		ViewMessages:    br.ViewMessages,
+		SendMessages:    br.SendMessages,
+		SendMedia:       br.SendMedia,
+		SendStickers:    br.SendStickers,
+		SendGifs:        br.SendGifs,
+		SendGames:       br.SendGames,
+		SendInline:      br.SendInline,
+		EmbedLinks:      br.EmbedLinks,
+		SendPolls:       br.SendPolls,
+		ChangeInfo:      br.ChangeInfo,
+		InviteUsers:     br.InviteUsers,
+		PinMessages:     br.PinMessages,
+		ManageTopics:    br.ManageTopics,
+		SendPhotos:      br.SendPhotos,
+		SendVideos:      br.SendVideos,
+		SendRoundvideos: br.SendRoundvideos,
+		SendAudios:      br.SendAudios,
+		SendVoices:      br.SendVoices,
+		SendDocs:        br.SendDocs,
+		SendPlain:       br.SendPlain,
+		UntilDate:       br.UntilDate,
+	}
+	hasAny := s.ViewMessages || s.SendMessages || s.SendMedia || s.SendStickers ||
+		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
+		s.ChangeInfo || s.InviteUsers || s.PinMessages || s.ManageTopics ||
+		s.SendPhotos || s.SendVideos || s.SendRoundvideos || s.SendAudios ||
+		s.SendVoices || s.SendDocs || s.SendPlain
+	if !hasAny {
+		return "", nil
+	}
+	raw, _ := json.Marshal(s)
+	var until *time.Time
+	if br.UntilDate > 0 && br.UntilDate < 2147483600 {
+		t := time.Unix(int64(br.UntilDate), 0)
+		until = &t
+	}
+	return string(raw), until
+}
+
+func decodeChatBannedRights(raw string, isMuted bool, until *time.Time) (tg.ChatBannedRights, bool) {
+	now := time.Now()
+	if until != nil && !until.After(now) {
+		return tg.ChatBannedRights{}, false
+	}
+	var s storedBannedRights
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &s)
+		if s.UntilDate > 0 && s.UntilDate < 2147483600 && time.Unix(int64(s.UntilDate), 0).Before(now) {
+			return tg.ChatBannedRights{}, false
+		}
+	}
+	if isMuted {
+		s.SendMessages = true
+	}
+	hasAny := s.ViewMessages || s.SendMessages || s.SendMedia || s.SendStickers ||
+		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
+		s.ChangeInfo || s.InviteUsers || s.PinMessages || s.ManageTopics ||
+		s.SendPhotos || s.SendVideos || s.SendRoundvideos || s.SendAudios ||
+		s.SendVoices || s.SendDocs || s.SendPlain
+	if !hasAny {
+		return tg.ChatBannedRights{}, false
+	}
+	untilDate := s.UntilDate
+	if until != nil {
+		untilDate = int(until.Unix())
+	} else if untilDate == 0 {
+		untilDate = 2147483647
+	}
+	return tg.ChatBannedRights{
+		ViewMessages:    s.ViewMessages,
+		SendMessages:    s.SendMessages,
+		SendMedia:       s.SendMedia,
+		SendStickers:    s.SendStickers,
+		SendGifs:        s.SendGifs,
+		SendGames:       s.SendGames,
+		SendInline:      s.SendInline,
+		EmbedLinks:      s.EmbedLinks,
+		SendPolls:       s.SendPolls,
+		ChangeInfo:      s.ChangeInfo,
+		InviteUsers:     s.InviteUsers,
+		PinMessages:     s.PinMessages,
+		ManageTopics:    s.ManageTopics,
+		SendPhotos:      s.SendPhotos,
+		SendVideos:      s.SendVideos,
+		SendRoundvideos: s.SendRoundvideos,
+		SendAudios:      s.SendAudios,
+		SendVoices:      s.SendVoices,
+		SendDocs:        s.SendDocs,
+		SendPlain:       s.SendPlain,
+		UntilDate:       untilDate,
+	}, true
+}
 
 func (g *Gateway) loadChannelPref(ctx context.Context, userUID, channelID string, channelType uint8) models.ChannelPref {
 	pref := models.ChannelPref{
@@ -78,43 +198,111 @@ func (g *Gateway) mapGroupInvite(ctx context.Context, inv *models.GroupInvite) *
 	return res
 }
 
+func adminRightsFromMap(rights map[string]bool, isCreator bool) tg.ChatAdminRights {
+	if isCreator {
+		return tg.ChatAdminRights{
+			ChangeInfo:     true,
+			PostMessages:   true,
+			EditMessages:   true,
+			DeleteMessages: true,
+			BanUsers:       true,
+			InviteUsers:    true,
+			PinMessages:    true,
+			AddAdmins:      true,
+			ManageCall:     true,
+			Other:          true,
+			ManageTopics:   true,
+		}
+	}
+	if len(rights) == 0 {
+		return tg.ChatAdminRights{
+			ChangeInfo:     true,
+			PostMessages:   true,
+			EditMessages:   true,
+			DeleteMessages: true,
+			BanUsers:       true,
+			InviteUsers:    true,
+			PinMessages:    true,
+			ManageCall:     true,
+		}
+	}
+	return tg.ChatAdminRights{
+		ChangeInfo:     rights["change_info"],
+		PostMessages:   rights["post_messages"],
+		EditMessages:   rights["edit_messages"],
+		DeleteMessages: rights["delete_messages"],
+		BanUsers:       rights["ban_users"],
+		InviteUsers:    rights["invite_users"],
+		PinMessages:    rights["pin_messages"],
+		AddAdmins:      rights["add_admins"],
+		Anonymous:      rights["anonymous"],
+		ManageCall:     rights["manage_call"],
+		Other:          rights["other"],
+		ManageTopics:   rights["manage_topics"],
+	}
+}
+
 func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, memberUID string, me *models.User, tu *tg.User) tg.ChannelParticipantClass {
+	info, _ := g.store.GetGroupMemberInfo(ctx, grp.GroupID, memberUID)
+	joinDate := int(grp.CreatedAt.Unix())
+	if info != nil && !info.JoinedAt.IsZero() {
+		joinDate = int(info.JoinedAt.Unix())
+	}
 	if memberUID == grp.OwnerUID {
-		return &tg.ChannelParticipantCreator{
-			UserID: tu.ID,
-			AdminRights: tg.ChatAdminRights{
-				ChangeInfo:     true,
-				PostMessages:   true,
-				EditMessages:   true,
-				DeleteMessages: true,
-				BanUsers:       true,
-				InviteUsers:    true,
-				PinMessages:    true,
-				AddAdmins:      true,
-				ManageCall:     true,
-			},
+		creator := &tg.ChannelParticipantCreator{
+			UserID:      tu.ID,
+			AdminRights: adminRightsFromMap(nil, true),
+		}
+		if info != nil && strings.TrimSpace(info.CustomTitle) != "" {
+			creator.SetRank(strings.TrimSpace(info.CustomTitle))
+		}
+		return creator
+	}
+	isAdmin := (info != nil && info.Role == "admin") || g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, memberUID)
+	if isAdmin {
+		promotedByUID := grp.OwnerUID
+		var rightsMap map[string]bool
+		var customTitle string
+		if info != nil {
+			if info.PromotedBy != "" {
+				promotedByUID = info.PromotedBy
+			}
+			rightsMap = info.AdminRights
+			customTitle = strings.TrimSpace(info.CustomTitle)
+		}
+		adm := &tg.ChannelParticipantAdmin{
+			CanEdit:     me != nil && (grp.OwnerUID == me.UID || models.IsAdminRole(me.Role)),
+			Self:        me != nil && memberUID == me.UID,
+			UserID:      tu.ID,
+			PromotedBy:  g.idMap.UserID(ctx, g.store, promotedByUID),
+			Date:        joinDate,
+			AdminRights: adminRightsFromMap(rightsMap, false),
+		}
+		if customTitle != "" {
+			adm.SetRank(customTitle)
+		}
+		return adm
+	}
+	if info != nil {
+		if br, restricted := decodeChatBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); restricted {
+			banned := &tg.ChannelParticipantBanned{
+				Left:         false,
+				Peer:         &tg.PeerUser{UserID: tu.ID},
+				KickedBy:     g.idMap.UserID(ctx, g.store, grp.OwnerUID),
+				Date:         joinDate,
+				BannedRights: br,
+			}
+			if strings.TrimSpace(info.CustomTitle) != "" {
+				banned.SetRank(strings.TrimSpace(info.CustomTitle))
+			}
+			return banned
 		}
 	}
-	if g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, memberUID) {
-		return &tg.ChannelParticipantAdmin{
-			CanEdit:    me != nil && (grp.OwnerUID == me.UID || models.IsAdminRole(me.Role)),
-			Self:       me != nil && memberUID == me.UID,
-			UserID:     tu.ID,
-			PromotedBy: g.idMap.UserID(ctx, g.store, grp.OwnerUID),
-			Date:       int(grp.CreatedAt.Unix()),
-			AdminRights: tg.ChatAdminRights{
-				ChangeInfo:     true,
-				PostMessages:   true,
-				EditMessages:   true,
-				DeleteMessages: true,
-				BanUsers:       true,
-				InviteUsers:    true,
-				PinMessages:    true,
-				ManageCall:     true,
-			},
-		}
+	p := &tg.ChannelParticipant{UserID: tu.ID, Date: joinDate}
+	if info != nil && strings.TrimSpace(info.CustomTitle) != "" {
+		p.SetRank(strings.TrimSpace(info.CustomTitle))
 	}
-	return &tg.ChannelParticipant{UserID: tu.ID, Date: int(grp.CreatedAt.Unix())}
+	return p
 }
 
 // handleGroupsRPC handles Group/Channel management, Invites, History Clear, Dialog Pin/Archive/Unread & Join RPCs.
@@ -372,7 +560,8 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		mutedAll := req.BannedRights.SendMessages
-		updated, err := g.store.UpdateGroupSettings(r.ctx, grp.GroupID, nil, nil, nil, nil, nil, &mutedAll)
+		brJSON, _ := encodeChatBannedRights(req.BannedRights)
+		updated, err := g.store.UpdateGroupDefaultBannedRights(r.ctx, grp.GroupID, mutedAll, brJSON)
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "CHAT_EDIT_FAILED")
 		}
@@ -463,9 +652,10 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			// Kick / ban from group
 			_ = g.store.RemoveGroupMember(r.ctx, gid, targetRP.TargetID)
 		} else {
-			// Mute or unmute in group
+			// Granular restrictions (mute, no media, no stickers, no links, timed until_date)
 			muted := req.BannedRights.SendMessages
-			_ = g.store.UpdateGroupMember(r.ctx, gid, targetRP.TargetID, nil, &muted)
+			brJSON, until := encodeChatBannedRights(req.BannedRights)
+			_ = g.store.UpdateGroupMemberBannedRights(r.ctx, gid, targetRP.TargetID, muted, brJSON, until)
 		}
 		grpAfter, _ := g.store.GetGroup(r.ctx, gid)
 		var chats []tg.ChatClass
@@ -506,29 +696,80 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
 		case *tg.InputUserFromMessage:
 			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		case *tg.InputUserSelf:
+			targetUID = me.UID
 		}
 		if targetUID == "" {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		ar := req.AdminRights
 		hasAny := ar.ChangeInfo || ar.PostMessages || ar.EditMessages || ar.DeleteMessages ||
-			ar.BanUsers || ar.InviteUsers || ar.PinMessages || ar.AddAdmins || ar.ManageCall
+			ar.BanUsers || ar.InviteUsers || ar.PinMessages || ar.AddAdmins || ar.ManageCall ||
+			ar.Anonymous || ar.Other || ar.ManageTopics
 		role := "member"
-		if hasAny {
+		if targetUID == grp.OwnerUID {
+			role = "owner"
+		} else if hasAny {
 			role = "admin"
 		}
 		rights := map[string]bool{
 			"change_info":     ar.ChangeInfo,
+			"post_messages":   ar.PostMessages,
+			"edit_messages":   ar.EditMessages,
 			"delete_messages": ar.DeleteMessages,
 			"ban_users":       ar.BanUsers,
 			"invite_users":    ar.InviteUsers,
 			"pin_messages":    ar.PinMessages,
 			"add_admins":      ar.AddAdmins,
+			"anonymous":       ar.Anonymous,
+			"manage_call":     ar.ManageCall,
+			"other":           ar.Other,
+			"manage_topics":   ar.ManageTopics,
 		}
 		if err := g.store.SetGroupAdmin(r.ctx, gid, targetUID, me.UID, role, rights, strings.TrimSpace(req.Rank)); err != nil {
 			return nil, true, tgerr.New(500, "ADMIN_EDIT_FAILED")
 		}
 		ch := g.mapChannel(r.ctx, grp, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
+
+	case tg.ChannelsToggleSlowModeRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsToggleSlowModeRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		sec := req.Seconds
+		if sec < 0 {
+			sec = 0
+		}
+		if sec > 3600 {
+			sec = 3600
+		}
+		updated, err := g.store.UpdateGroupSettings(r.ctx, gid, nil, nil, nil, nil, &sec, nil)
+		if err != nil || updated == nil {
+			return nil, true, tgerr.New(500, "SLOWMODE_UPDATE_FAILED")
+		}
+		ch := g.mapChannel(r.ctx, updated, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
 			Chats:   []tg.ChatClass{ch},
@@ -1026,6 +1267,197 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 		}
 		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
+
+	// A2: Join Request Queue & Invite Importers
+	case tg.MessagesGetChatInviteImportersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetChatInviteImportersRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		slugFilter := ""
+		if link, ok := req.GetLink(); ok && strings.TrimSpace(link) != "" {
+			slugFilter = extractInviteSlug(link)
+		}
+		var importers []tg.ChatInviteImporter
+		userMap := map[int64]*tg.User{}
+		if req.Requested {
+			reqs, _ := g.store.ListGroupJoinRequests(r.ctx, grp.GroupID, "pending", limit)
+			for _, jr := range reqs {
+				if slugFilter != "" && jr.InviteSlug != slugFilter {
+					continue
+				}
+				tgUID := g.idMap.UserID(r.ctx, g.store, jr.UserUID)
+				if u, err := g.store.GetUserByUID(r.ctx, jr.UserUID); err == nil && u != nil {
+					tu := g.mapUser(r.ctx, u, me.UID, false)
+					userMap[tu.ID] = tu
+					tgUID = tu.ID
+				}
+				imp := tg.ChatInviteImporter{
+					Requested: true,
+					UserID:    tgUID,
+					Date:      int(jr.CreatedAt.Unix()),
+				}
+				if strings.TrimSpace(jr.Bio) != "" {
+					imp.SetAbout(strings.TrimSpace(jr.Bio))
+				}
+				importers = append(importers, imp)
+			}
+		} else {
+			var slugs []string
+			if slugFilter != "" {
+				slugs = []string{slugFilter}
+			} else if invs, err := g.store.ListGroupInvites(r.ctx, grp.GroupID, true); err == nil {
+				for _, inv := range invs {
+					slugs = append(slugs, inv.Slug)
+				}
+			}
+			for _, sl := range slugs {
+				uses, _ := g.store.ListGroupInviteUses(r.ctx, sl, limit)
+				for _, use := range uses {
+					tgUID := g.idMap.UserID(r.ctx, g.store, use.UserUID)
+					if u, err := g.store.GetUserByUID(r.ctx, use.UserUID); err == nil && u != nil {
+						tu := g.mapUser(r.ctx, u, me.UID, false)
+						userMap[tu.ID] = tu
+						tgUID = tu.ID
+					}
+					importers = append(importers, tg.ChatInviteImporter{
+						UserID: tgUID,
+						Date:   int(use.JoinedAt.Unix()),
+					})
+					if len(importers) >= limit {
+						break
+					}
+				}
+				if len(importers) >= limit {
+					break
+				}
+			}
+		}
+		return &tg.MessagesChatInviteImporters{
+			Count:     len(importers),
+			Importers: importers,
+			Users:     mapValuesUsers(userMap),
+		}, true, nil
+
+	case tg.MessagesHideChatJoinRequestRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesHideChatJoinRequestRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		var targetUID string
+		switch iu := req.UserID.(type) {
+		case *tg.InputUser:
+			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		case *tg.InputUserFromMessage:
+			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		}
+		if targetUID == "" {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		if err := g.store.ReviewGroupJoinRequest(r.ctx, grp.GroupID, targetUID, me.UID, req.Approved); err != nil {
+			return nil, true, tgerr.New(400, "HIDE_REQUESTER_MISSING")
+		}
+		updatedGrp, _ := g.store.GetGroup(r.ctx, grp.GroupID)
+		if updatedGrp == nil {
+			updatedGrp = grp
+		}
+		ch := g.mapChannel(r.ctx, updatedGrp, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
+
+	case tg.MessagesHideAllChatJoinRequestsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesHideAllChatJoinRequestsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		_, _ = g.store.ReviewAllGroupJoinRequests(r.ctx, grp.GroupID, me.UID, req.Approved)
+		updatedGrp, _ := g.store.GetGroup(r.ctx, grp.GroupID)
+		if updatedGrp == nil {
+			updatedGrp = grp
+		}
+		ch := g.mapChannel(r.ctx, updatedGrp, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
+
+	case tg.MessagesDeleteRevokedExportedChatInvitesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesDeleteRevokedExportedChatInvitesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		_ = g.store.DeleteRevokedGroupInvites(r.ctx, grp.GroupID)
+		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
 }

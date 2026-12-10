@@ -59,7 +59,14 @@ func (m *MemoryStore) SetGroupAdmin(_ context.Context, groupID, targetUID, promo
 			g.MemberTitles[targetUID] = customTitle
 		}
 	}
-	_ = promotedBy
+	if m.groupMemberPromotedBy[groupID] == nil {
+		m.groupMemberPromotedBy[groupID] = make(map[string]string)
+	}
+	if role == "member" {
+		delete(m.groupMemberPromotedBy[groupID], targetUID)
+	} else if promotedBy != "" {
+		m.groupMemberPromotedBy[groupID][targetUID] = promotedBy
+	}
 	return nil
 }
 

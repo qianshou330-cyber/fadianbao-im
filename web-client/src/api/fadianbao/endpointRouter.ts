@@ -335,10 +335,13 @@ export function resolveMediaUrl(fileIdOrUrl: string, baseUrl = getServerBaseUrl(
   if (fileIdOrUrl.startsWith('./') || fileIdOrUrl.startsWith('blob:') || fileIdOrUrl.startsWith('data:')) {
     return fileIdOrUrl;
   }
-  // Preserve query parameters (?v=m&exp=...&sig=...) for signed media URLs & built-in GIFs!
-  const signedMatch = fileIdOrUrl.match(/(\/api\/v1\/(?:media|gifs\/builtin)\/[^\s]+)/);
+  // Preserve query parameters (?v=m&exp=...&sig=...) for signed media URLs, built-in GIFs & built-in stickers!
+  const signedMatch = fileIdOrUrl.match(/(\/api\/v1\/(?:media|gifs\/builtin|stickers\/builtin)\/[^\s]+)/);
   if (signedMatch) {
     return `${normalizeBaseUrl(baseUrl)}${signedMatch[1]}`;
+  }
+  if (fileIdOrUrl.startsWith('/')) {
+    return `${normalizeBaseUrl(baseUrl)}${fileIdOrUrl}`;
   }
   if (/^https?:\/\//i.test(fileIdOrUrl)) {
     return fileIdOrUrl;

@@ -461,32 +461,85 @@ func (s *Server) handleAdminListReleases(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdminListStickers(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	packs, err := s.store.ListStickerPacks(r.Context(), claims.UID)
+	dbPacks, err := s.store.ListStickerPacks(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"packs": packs})
+	var builtin []models.StickerPack
+	if s.builtinStickerPacksFn != nil {
+		builtin = s.builtinStickerPacksFn()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"packs":         dbPacks,
+		"builtin_packs": builtin,
+	})
 }
 
 func (s *Server) handleAdminUpsertSticker(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	var req models.StickerPack
+	var req struct {
+		PackID        string               `json:"pack_id"`
+		Title         string               `json:"title"`
+		ShortName     string               `json:"short_name"`
+		IsPublic      *bool                `json:"is_public"`
+		IsCustomEmoji bool                 `json:"is_custom_emoji"`
+		AppendItems   bool                 `json:"append_items"`
+		Items         []models.StickerItem `json:"items"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.PackID == "" {
-		req.PackID = "pack_" + randomHex(5)
+	packID := strings.TrimSpace(req.PackID)
+	if packID == "" {
+		packID = "pack_" + randomHex(5)
 	}
-	req.OwnerUID = claims.UID
-	req.IsPublic = true
-	if err := s.store.UpsertStickerPack(r.Context(), &req); err != nil {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "平台公共贴纸包"
+	}
+	items := normalizeStickerItems(req.Items)
+	if req.AppendItems {
+		if existingPacks, err := s.store.ListStickerPacks(r.Context(), claims.UID); err == nil {
+			for _, ep := range existingPacks {
+				if ep.PackID == packID {
+					items = append(ep.Items, items...)
+					if req.Title == "" && ep.Title != "" {
+						title = ep.Title
+					}
+					if req.ShortName == "" && ep.ShortName != "" {
+						req.ShortName = ep.ShortName
+					}
+					break
+				}
+			}
+		}
+	}
+	isPub := true
+	if req.IsPublic != nil {
+		isPub = *req.IsPublic
+	}
+	pack := models.StickerPack{
+		PackID:        packID,
+		OwnerUID:      claims.UID,
+		Title:         title,
+		ShortName:     strings.TrimSpace(req.ShortName),
+		IsPublic:      isPub,
+		IsCustomEmoji: req.IsCustomEmoji,
+		Items:         items,
+	}
+	if err := s.store.UpsertStickerPack(r.Context(), &pack); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAdminAction(r, "upsert_public_sticker_pack", "sticker_pack", req.PackID, map[string]any{"title": req.Title, "items": len(req.Items)})
-	writeJSON(w, http.StatusOK, map[string]any{"pack": req})
+	s.recordAdminAction(r, "upsert_public_sticker_pack", "sticker_pack", pack.PackID, map[string]any{
+		"title":           pack.Title,
+		"items":           len(pack.Items),
+		"is_custom_emoji": pack.IsCustomEmoji,
+	})
+	s.broadcastStickerPackEvent("sticker_pack.updated", pack.PackID, &pack)
+	writeJSON(w, http.StatusOK, map[string]any{"pack": pack})
 }
 
 func (s *Server) handleAdminDeleteSticker(w http.ResponseWriter, r *http.Request) {
@@ -496,5 +549,6 @@ func (s *Server) handleAdminDeleteSticker(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.recordAdminAction(r, "delete_sticker_pack", "sticker_pack", packID, nil)
+	s.broadcastStickerPackEvent("sticker_pack.deleted", packID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

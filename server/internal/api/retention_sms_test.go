@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -303,7 +304,7 @@ func TestRetentionFriendsDefaultAndSMSRegistration(t *testing.T) {
 	}
 
 	// Verify SMS webhook status report signature & "OK" reply
-	tsStr := "1700000000"
+	tsStr := fmt.Sprintf("%d", time.Now().Unix())
 	whRec := doReq(t, h, http.MethodPost, "/api/v1/webhooks/sms/report", "", map[string]any{
 		"Account": "demoacct",
 		"Time":    tsStr,

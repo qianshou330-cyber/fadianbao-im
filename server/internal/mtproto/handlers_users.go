@@ -98,14 +98,22 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		tgUser := g.mapUser(r.ctx, target, me.UID, target.UID == me.UID)
 		blocked := g.store.IsBlocked(r.ctx, me.UID, target.UID)
 		commonGroups, _ := g.store.ListCommonGroups(r.ctx, me.UID, target.UID, 100)
-		notify := tg.PeerNotifySettings{ShowPreviews: true}
+		notify := tg.PeerNotifySettings{}
+		notify.SetShowPreviews(true)
+		ttlPeriod := 0
 		if target.UID != me.UID {
 			pref := g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
-			notify.Silent = pref.IsMuted
+			notify.SetSilent(pref.IsMuted)
 			if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
 				notify.SetMuteUntil(int(pref.MuteUntil.Unix()))
 			} else if pref.IsMuted {
 				notify.SetMuteUntil(2147483647)
+			}
+			ttlPeriod = pref.HistoryTTLSec
+			if ttlPeriod <= 0 {
+				ttlPeriod = g.effectiveDefaultHistoryTTL(r.ctx, me.UID)
+			} else if siteTTL := g.sitePrivateRetentionSec(r.ctx); siteTTL > 0 && ttlPeriod > siteTTL {
+				ttlPeriod = siteTTL
 			}
 		}
 		full := tg.UserFull{
@@ -117,9 +125,27 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			NotifySettings:   notify,
 			Settings:         tg.PeerSettings{},
 		}
+		if ttlPeriod > 0 {
+			full.SetTTLPeriod(ttlPeriod)
+		}
 		if fid := extractMediaFileIDFromURL(target.AvatarURL); fid != "" {
 			w, h := g.getMediaDims(fid)
-			full.SetProfilePhoto(g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx)))
+			photo := g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+			if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+				vw, vh := w, h
+				if vw <= 0 || vh <= 0 {
+					vw, vh = 640, 640
+				}
+				photo.SetVideoSizes([]tg.VideoSizeClass{
+					&tg.VideoSize{
+						Type: "u",
+						W:    vw,
+						H:    vh,
+						Size: int(mf.SizeBytes),
+					},
+				})
+			}
+			full.SetProfilePhoto(photo)
 		}
 		dmKey := auditChannelKey(me.UID, target.UID, models.ChannelTypePerson)
 		if pins, err := g.store.ListChannelPins(r.ctx, dmKey, models.ChannelTypePerson); err == nil && len(pins) > 0 {
@@ -251,6 +277,36 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var req tg.PhotosUploadProfilePhotoRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if videoObj, ok := req.GetVideo(); ok && videoObj != nil {
+			mf, w, h, err := g.commitInputFile(r.ctx, me.UID, videoObj, "video", "video/mp4")
+			if err != nil {
+				return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
+			}
+			if w <= 0 || h <= 0 {
+				w, h = 640, 640
+			}
+			avatarURL := "/api/v1/media/" + mf.FileID
+			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
+			if err == nil && updated != nil {
+				g.broadcastProfileUpdate(r.ctx, updated)
+				pid := g.idMap.FileID(mf.FileID)
+				photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
+				vs := &tg.VideoSize{
+					Type: "u",
+					W:    w,
+					H:    h,
+					Size: int(mf.SizeBytes),
+				}
+				if ts, hasTS := req.GetVideoStartTs(); hasTS && ts > 0 {
+					vs.SetVideoStartTs(ts)
+				}
+				photo.SetVideoSizes([]tg.VideoSizeClass{vs})
+				return &tg.PhotosPhoto{
+					Photo: photo,
+					Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
+				}, true, nil
+			}
 		}
 		if fileObj, ok := req.GetFile(); ok && fileObj != nil {
 			mf, w, h, err := g.commitInputFile(r.ctx, me.UID, fileObj, "avatar", "image/jpeg")
@@ -435,6 +491,14 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, err
 		}
 		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+		// S8: Virtual @gif inline bot so Telegram clients' built-in GIF search works natively!
+		if strings.EqualFold(uname, "gif") {
+			botUser := g.virtualGifBotUser()
+			return &tg.ContactsResolvedPeer{
+				Peer:  &tg.PeerUser{UserID: botUser.ID},
+				Users: []tg.UserClass{botUser},
+			}, true, nil
+		}
 		if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, uname); err == nil && u != nil {
 			settings, _ := g.store.GetSettings(r.ctx)
 			allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)

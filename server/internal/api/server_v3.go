@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -154,12 +156,14 @@ func (s *Server) EnsureTestAccounts(ctx context.Context) error {
 
 // StartExpirySweeper periodically deletes auto-delete messages past their ExpiresAt
 // as well as group/private messages older than the configured retention days,
-// notifying online clients via WebSocket.
+// revokes stale 14-day sessions, prunes SMS maps, and notifies online clients via WebSocket.
 func (s *Server) StartExpirySweeper(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	tickCount := 0
-	s.runRetentionSweep(ctx, time.Now())
+	nowInit := time.Now()
+	s.runRetentionSweep(ctx, nowInit)
+	_, _ = s.store.RevokeStaleSessions(ctx, nowInit.Add(-14*24*time.Hour))
 	for {
 		select {
 		case <-ctx.Done():
@@ -172,6 +176,13 @@ func (s *Server) StartExpirySweeper(ctx context.Context) {
 			// Run global group/private retention cleanup every 60 seconds.
 			if tickCount%6 == 0 {
 				s.runRetentionSweep(ctx, now)
+			}
+			// Revoke 14-day stale sessions and prune SMS memory maps every 10 minutes.
+			if tickCount%60 == 0 {
+				_, _ = s.store.RevokeStaleSessions(ctx, now.Add(-14*24*time.Hour))
+				if s.sms != nil {
+					s.sms.Prune()
+				}
 			}
 		}
 	}
@@ -198,33 +209,145 @@ func (s *Server) runRetentionSweep(ctx context.Context, now time.Time) {
 	}
 }
 
-func (s *Server) broadcastDeletedMessages(ctx context.Context, expired []models.AuditMessage, reason string) {
+var mediaFileIDRe = regexp.MustCompile(`/api/v1/media/([A-Za-z0-9_-]+)`)
+
+func extractMediaFileIDsFromPayload(payloadJSON string) []string {
+	if payloadJSON == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var ids []string
+	add := func(fid string) {
+		fid = strings.TrimSpace(fid)
+		if fid == "" {
+			return
+		}
+		if _, dup := seen[fid]; dup {
+			return
+		}
+		seen[fid] = struct{}{}
+		ids = append(ids, fid)
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(payloadJSON), &obj) == nil {
+		for _, k := range []string{"file_id", "media_file_id", "thumb_file_id"} {
+			if v, ok := obj[k].(string); ok {
+				add(v)
+			}
+		}
+	}
+	for _, match := range mediaFileIDRe.FindAllStringSubmatch(payloadJSON, -1) {
+		if len(match) >= 2 {
+			add(match[1])
+		}
+	}
+	return ids
+}
+
+func (s *Server) cleanupUnreferencedMediaForMessages(ctx context.Context, expired []models.AuditMessage) {
+	if len(expired) == 0 {
+		return
+	}
+	var candidateIDs []string
 	for _, m := range expired {
-		payload, _ := json.Marshal(map[string]any{
-			"message_id":   m.MessageID,
-			"channel_id":   m.ChannelID,
-			"channel_type": m.ChannelType,
+		candidateIDs = append(candidateIDs, extractMediaFileIDsFromPayload(m.PayloadJSON)...)
+	}
+	if len(candidateIDs) == 0 {
+		return
+	}
+	deletedFiles, err := s.store.DeleteUnreferencedMediaFiles(ctx, candidateIDs)
+	if err != nil || len(deletedFiles) == 0 {
+		return
+	}
+	mediaDir := strings.TrimSpace(s.cfg.MediaDir)
+	for _, mf := range deletedFiles {
+		if mediaDir == "" {
+			continue
+		}
+		for _, rel := range []string{mf.StorageKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey} {
+			rel = strings.TrimSpace(rel)
+			if rel == "" {
+				continue
+			}
+			full := filepath.Join(mediaDir, filepath.Base(rel))
+			_ = os.Remove(full)
+		}
+	}
+}
+
+func (s *Server) broadcastDeletedMessages(ctx context.Context, expired []models.AuditMessage, reason string) {
+	if len(expired) == 0 {
+		return
+	}
+	// Clean up unreferenced media records & disk files for deleted messages.
+	s.cleanupUnreferencedMediaForMessages(ctx, expired)
+
+	type batchKey struct {
+		channelID   string
+		channelType uint8
+	}
+	type batchData struct {
+		msgIDs   []string
+		tgMsgIDs []int
+		fromUID  string
+	}
+	order := make([]batchKey, 0)
+	batches := make(map[batchKey]*batchData)
+	for _, m := range expired {
+		k := batchKey{channelID: m.ChannelID, channelType: m.ChannelType}
+		b, ok := batches[k]
+		if !ok {
+			b = &batchData{fromUID: m.FromUID}
+			batches[k] = b
+			order = append(order, k)
+		}
+		b.msgIDs = append(b.msgIDs, m.MessageID)
+		if m.TGMsgID > 0 {
+			b.tgMsgIDs = append(b.tgMsgIDs, m.TGMsgID)
+		}
+	}
+
+	nowMS := time.Now().UnixMilli()
+	for _, k := range order {
+		b := batches[k]
+		firstID := ""
+		if len(b.msgIDs) > 0 {
+			firstID = b.msgIDs[0]
+		}
+		payloadMap := map[string]any{
+			"message_id":   firstID,
+			"message_ids":  b.msgIDs,
+			"channel_id":   k.channelID,
+			"channel_type": k.channelType,
 			"reason":       reason,
-		})
+		}
+		if len(b.tgMsgIDs) > 0 {
+			payloadMap["tg_msg_ids"] = b.tgMsgIDs
+		}
+		payload, _ := json.Marshal(payloadMap)
 		ev := wshub.Event{
 			Type:        "message.deleted",
-			ChannelID:   m.ChannelID,
-			ChannelType: m.ChannelType,
+			ChannelID:   k.channelID,
+			ChannelType: k.channelType,
 			Payload:     payload,
-			Timestamp:   time.Now().UnixMilli(),
+			Timestamp:   nowMS,
 		}
 		var recipients []string
-		if m.ChannelType == models.ChannelTypeGroup {
-			recipients, _ = s.store.ListGroupMemberUIDs(ctx, m.ChannelID)
-		} else if strings.HasPrefix(m.ChannelID, "p:") {
-			parts := strings.Split(m.ChannelID, ":")
+		if k.channelType == models.ChannelTypeGroup {
+			recipients, _ = s.store.ListGroupMemberUIDs(ctx, k.channelID)
+		} else if strings.HasPrefix(k.channelID, "p:") {
+			parts := strings.Split(k.channelID, ":")
 			if len(parts) == 3 {
-				recipients = []string{parts[1], parts[2]}
+				if parts[1] == parts[2] {
+					recipients = []string{parts[1]}
+				} else {
+					recipients = []string{parts[1], parts[2]}
+				}
 			}
-		} else if m.FromUID != "" {
-			recipients = []string{m.FromUID}
+		} else if b.fromUID != "" {
+			recipients = []string{b.fromUID}
 		}
-		if len(recipients) > 0 {
+		if len(recipients) > 0 && s.hub != nil {
 			s.hub.PushToUIDs(recipients, ev)
 		}
 	}

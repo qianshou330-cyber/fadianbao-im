@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -84,6 +86,19 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
 
 		rawBytes, _ := json.Marshal(payload)
+		msgType := models.MsgTypeText
+		if t, ok := payload["type"].(float64); ok {
+			msgType = int(t)
+		}
+		audit := &models.AuditMessage{
+			MessageID:   msgID,
+			ChannelID:   auditChannelKey(sm.OwnerUID, sm.ChannelID, sm.ChannelType),
+			ChannelType: sm.ChannelType,
+			FromUID:     sm.OwnerUID,
+			MsgType:     msgType,
+			PayloadJSON: string(rawBytes),
+		}
+		_ = s.store.SaveAuditMessage(ctx, audit)
 		var sendErr error
 		if s.messenger != nil {
 			sendErr = s.messenger.SendMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, rawBytes)
@@ -92,19 +107,23 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", sendErr.Error())
 			continue
 		}
-		msgType := models.MsgTypeText
-		if t, ok := payload["type"].(float64); ok {
-			msgType = int(t)
-		}
-		_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
-			MessageID:   msgID,
-			ChannelID:   auditChannelKey(sm.OwnerUID, sm.ChannelID, sm.ChannelType),
-			ChannelType: sm.ChannelType,
-			FromUID:     sm.OwnerUID,
-			MsgType:     msgType,
-			PayloadJSON: string(rawBytes),
-		})
 		_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "sent", "")
+		if s.hub != nil {
+			evPayload, _ := json.Marshal(map[string]any{
+				"scheduled_id": sm.ID,
+				"message_id":   msgID,
+				"channel_id":   sm.ChannelID,
+				"channel_type": sm.ChannelType,
+			})
+			s.hub.PushToUIDs([]string{sm.OwnerUID}, wshub.Event{
+				Type:        "scheduled.sent",
+				ChannelID:   sm.ChannelID,
+				ChannelType: sm.ChannelType,
+				FromUID:     sm.OwnerUID,
+				Payload:     evPayload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
 		dispatched++
 	}
 	return dispatched
@@ -646,14 +665,95 @@ func (s *Server) handleListChannelPrefs(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"prefs": prefs})
 }
 
+func (s *Server) listAllStickerPacks(ctx context.Context, userUID string) ([]models.StickerPack, error) {
+	dbPacks, err := s.store.ListStickerPacks(ctx, userUID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.StickerPack, 0, len(dbPacks)+10)
+	seen := make(map[string]struct{}, len(dbPacks)+10)
+	if s.builtinStickerPacksFn != nil {
+		for _, bp := range s.builtinStickerPacksFn() {
+			if _, dup := seen[bp.PackID]; dup {
+				continue
+			}
+			seen[bp.PackID] = struct{}{}
+			out = append(out, bp)
+		}
+	}
+	for _, dp := range dbPacks {
+		if _, dup := seen[dp.PackID]; dup {
+			continue
+		}
+		seen[dp.PackID] = struct{}{}
+		out = append(out, dp)
+	}
+	return out, nil
+}
+
+func (s *Server) broadcastStickerPackEvent(eventType, packID string, pack *models.StickerPack) {
+	if s.hub == nil {
+		return
+	}
+	payloadMap := map[string]any{"pack_id": packID}
+	if pack != nil {
+		payloadMap["pack"] = pack
+	}
+	payload, _ := json.Marshal(payloadMap)
+	s.hub.BroadcastAll(wshub.Event{
+		Type:      eventType,
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
 func (s *Server) handleListStickerPacks(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	packs, err := s.store.ListStickerPacks(r.Context(), claims.UID)
+	packs, err := s.listAllStickerPacks(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"packs": packs})
+}
+
+func normalizeStickerItems(items []models.StickerItem) []models.StickerItem {
+	out := make([]models.StickerItem, 0, len(items))
+	for i, it := range items {
+		it.MediaURL = strings.TrimSpace(it.MediaURL)
+		if it.MediaURL == "" {
+			continue
+		}
+		if strings.TrimSpace(it.ID) == "" {
+			it.ID = fmt.Sprintf("stk_%s_%d", randomHex(4), i+1)
+		}
+		if strings.TrimSpace(it.Emoji) == "" {
+			it.Emoji = "😀"
+		}
+		fmtLower := strings.ToLower(strings.TrimSpace(it.Format))
+		switch fmtLower {
+		case "tgs", "lottie_json", "webp", "png", "webm", "gif":
+			it.Format = fmtLower
+		default:
+			uLower := strings.ToLower(it.MediaURL + " " + it.FileName)
+			switch {
+			case strings.Contains(uLower, ".tgs"):
+				it.Format = "tgs"
+			case strings.Contains(uLower, ".webm"):
+				it.Format = "webm"
+			case strings.Contains(uLower, ".gif"):
+				it.Format = "gif"
+			case strings.Contains(uLower, ".webp"):
+				it.Format = "webp"
+			case strings.Contains(uLower, ".json"):
+				it.Format = "lottie_json"
+			default:
+				it.Format = "png"
+			}
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request) {
@@ -662,10 +762,13 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		PackID   string               `json:"pack_id"`
-		Title    string               `json:"title"`
-		IsPublic *bool                `json:"is_public"`
-		Items    []models.StickerItem `json:"items"`
+		PackID        string               `json:"pack_id"`
+		Title         string               `json:"title"`
+		ShortName     string               `json:"short_name"`
+		IsPublic      *bool                `json:"is_public"`
+		IsCustomEmoji bool                 `json:"is_custom_emoji"`
+		AppendItems   bool                 `json:"append_items"`
+		Items         []models.StickerItem `json:"items"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -686,16 +789,32 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 			isPub = *req.IsPublic
 		}
 	}
+	items := normalizeStickerItems(req.Items)
+	if req.AppendItems {
+		if existingPacks, err := s.store.ListStickerPacks(r.Context(), claims.UID); err == nil {
+			for _, ep := range existingPacks {
+				if ep.PackID == packID {
+					items = append(ep.Items, items...)
+					break
+				}
+			}
+		}
+	}
 	pack := &models.StickerPack{
-		PackID:   packID,
-		OwnerUID: claims.UID,
-		Title:    req.Title,
-		IsPublic: isPub,
-		Items:    req.Items,
+		PackID:        packID,
+		OwnerUID:      claims.UID,
+		Title:         req.Title,
+		ShortName:     strings.TrimSpace(req.ShortName),
+		IsPublic:      isPub,
+		IsCustomEmoji: req.IsCustomEmoji,
+		Items:         items,
 	}
 	if err := s.store.UpsertStickerPack(r.Context(), pack); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if pack.IsPublic {
+		s.broadcastStickerPackEvent("sticker_pack.updated", pack.PackID, pack)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack})
 }
@@ -711,5 +830,6 @@ func (s *Server) handleDeleteStickerPack(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	s.broadcastStickerPackEvent("sticker_pack.deleted", packID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }

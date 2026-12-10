@@ -52,6 +52,7 @@ import { seedMemoryBlob } from '../../util/mediaLoader';
 import { fdbAppUpdater } from './appUpdater';
 import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
+import { loadRemoteStickerPacks, resetRemoteStickerPacks } from './stickers';
 import { webrtcCallManager } from './webrtcCall';
 
 const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
@@ -169,6 +170,7 @@ class FdbClient {
     this.rawMessagesByGoId.clear();
     clearKnownContacts();
     clearIdMappings();
+    resetRemoteStickerPacks();
     void clearAllLocalCache();
     try {
       localStorage.removeItem(STORAGE_TOKEN_KEY);
@@ -525,6 +527,11 @@ class FdbClient {
     this.connectWS();
     fdbAppUpdater.startMonitor();
     void this.refreshContactsCache();
+    void loadRemoteStickerPacks({
+      force: true,
+      fetcher: () => this.apiFetch('/api/v1/stickers/packs'),
+      baseUrl: getServerBaseUrl(),
+    });
   }
 
   public async refreshContactsCache() {

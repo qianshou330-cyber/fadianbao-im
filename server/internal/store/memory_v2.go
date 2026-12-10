@@ -114,7 +114,9 @@ func (m *MemoryStore) computePollLocked(pollID string) (*models.Poll, error) {
 	}
 	votesByUser := m.pollVotes[pollID]
 	cp.TotalVoters = len(votesByUser)
+	cp.UserVotes = make(map[string][]int, len(votesByUser))
 	for uid, indices := range votesByUser {
+		cp.UserVotes[uid] = append([]int(nil), indices...)
 		for _, idx := range indices {
 			if idx >= 0 && idx < len(cp.Options) {
 				cp.Options[idx].VoteCount++

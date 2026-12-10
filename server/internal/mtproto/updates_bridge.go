@@ -51,47 +51,53 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 			return nil, true, err
 		}
 		curPts := g.currentUserPts(me.UID)
+		now := int(time.Now().Unix())
 		// If client pts is wildly stale (e.g., pre-v4.0.1 restart) or far behind, instruct client to reload dialogs/history cleanly
 		if req.Pts > 0 && curPts-req.Pts > 100 {
 			return &tg.UpdatesDifferenceTooLong{Pts: curPts}, true, nil
 		}
-		if req.Pts > 0 && req.Pts < curPts {
-			// Gather any missed DM / Saved Messages across the user's active person dialogs
+		if req.Pts < curPts {
+			// Gather any missed DM / Saved Messages across the user's active person dialogs.
 			sums, _, _ := g.store.ListDialogs(r.ctx, me.UID, false, "", 50)
 			var newMsgs []tg.MessageClass
 			userMap := map[int64]*tg.User{}
 			chatMap := map[int64]*tg.Channel{}
-			for _, d := range sums {
-				if d.ChannelType != models.ChannelTypePerson {
-					continue
-				}
-				chKey := auditChannelKey(me.UID, d.ChannelID, models.ChannelTypePerson)
-				missed, err := g.store.ListChannelMessagesAfterTGID(r.ctx, chKey, models.ChannelTypePerson, req.Pts, 50)
-				if err != nil || len(missed) == 0 {
-					continue
-				}
-				for i := range missed {
-					m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
-					newMsgs = append(newMsgs, m)
-					collectUsersAndChats(userMap, chatMap, us, cs)
+			meTG := g.mapUser(r.ctx, me, me.UID, true)
+			userMap[meTG.ID] = meTG
+			if req.Pts > 0 {
+				for _, d := range sums {
+					if d.ChannelType != models.ChannelTypePerson {
+						continue
+					}
+					chKey := auditChannelKey(me.UID, d.ChannelID, models.ChannelTypePerson)
+					missed, err := g.store.ListChannelMessagesAfterTGID(r.ctx, chKey, models.ChannelTypePerson, req.Pts, 50)
+					if err != nil || len(missed) == 0 {
+						continue
+					}
+					for i := range missed {
+						m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
+						newMsgs = append(newMsgs, m)
+						collectUsersAndChats(userMap, chatMap, us, cs)
+						g.ensureMessagePeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
+					}
 				}
 			}
-			if len(newMsgs) > 0 {
-				return &tg.UpdatesDifference{
-					NewMessages: newMsgs,
-					Chats:       mapValuesChats(chatMap),
-					Users:       mapValuesUsers(userMap),
-					State: tg.UpdatesState{
-						Pts:  curPts,
-						Qts:  int(g.qtsCounter.Load()),
-						Date: int(time.Now().Unix()),
-						Seq:  0,
-					},
-				}, true, nil
-			}
+			// ALWAYS return UpdatesDifference advancing State.Pts to curPts whenever req.Pts < curPts,
+			// even when len(newMsgs) == 0, so iOS never gets stuck in an infinite "正在刷新..." loop!
+			return &tg.UpdatesDifference{
+				NewMessages: newMsgs,
+				Chats:       mapValuesChats(chatMap),
+				Users:       mapValuesUsers(userMap),
+				State: tg.UpdatesState{
+					Pts:  curPts,
+					Qts:  int(g.qtsCounter.Load()),
+					Date: now,
+					Seq:  0,
+				},
+			}, true, nil
 		}
 		return &tg.UpdatesDifferenceEmpty{
-			Date: int(time.Now().Unix()),
+			Date: now,
 			Seq:  0,
 		}, true, nil
 
@@ -127,11 +133,14 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 						m, us, cs := g.mapAuditMessage(r.ctx, &recent[i], me.UID)
 						topMsgs = append(topMsgs, m)
 						collectUsersAndChats(userMap, chatMap, us, cs)
+						g.ensureMessagePeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
 					}
 				}
+				notify := tg.PeerNotifySettings{}
+				notify.SetShowPreviews(true)
 				res := &tg.UpdatesChannelDifferenceTooLong{
 					Final:    true,
-					Dialog:   &tg.Dialog{Peer: &tg.PeerChannel{ChannelID: ch.ChannelID}, NotifySettings: tg.PeerNotifySettings{ShowPreviews: true}},
+					Dialog:   &tg.Dialog{Peer: &tg.PeerChannel{ChannelID: ch.ChannelID}, NotifySettings: notify},
 					Messages: topMsgs,
 					Chats:    mapValuesChats(chatMap),
 					Users:    mapValuesUsers(userMap),
@@ -156,6 +165,7 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 						m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
 						newMsgs = append(newMsgs, m)
 						collectUsersAndChats(userMap, chatMap, us, cs)
+						g.ensureMessagePeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
 					}
 					return &tg.UpdatesChannelDifference{
 						Final:       len(missed) < limit,
@@ -173,6 +183,40 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		}, true, nil
 	}
 	return nil, false, nil
+}
+
+func (g *Gateway) ensureMessagePeersPopulated(ctx context.Context, viewerUID string, m *tg.Message, userMap map[int64]*tg.User, chatMap map[int64]*tg.Channel) {
+	if m == nil {
+		return
+	}
+	addPeer := func(p tg.PeerClass) {
+		switch v := p.(type) {
+		case *tg.PeerUser:
+			if v.UserID > 0 {
+				if _, ok := userMap[v.UserID]; !ok {
+					if uid := g.idMap.ResolveUserUID(ctx, g.store, v.UserID); uid != "" {
+						if u, err := g.store.GetUserByUID(ctx, uid); err == nil && u != nil {
+							userMap[v.UserID] = g.mapUser(ctx, u, viewerUID, false)
+						}
+					}
+				}
+			}
+		case *tg.PeerChannel:
+			if v.ChannelID > 0 {
+				if _, ok := chatMap[v.ChannelID]; !ok {
+					if gid := g.idMap.ResolveGroupID(ctx, g.store, v.ChannelID); gid != "" {
+						if grp, err := g.store.GetGroup(ctx, gid); err == nil && grp != nil {
+							chatMap[v.ChannelID] = g.mapChannel(ctx, grp, viewerUID)
+						}
+					}
+				}
+			}
+		}
+	}
+	addPeer(m.PeerID)
+	if m.FromID != nil {
+		addPeer(m.FromID)
+	}
 }
 
 // pushUpdatesToUsers pushes an MTProto Updates object to all active desktop/mobile sessions of targetUIDs.
@@ -466,22 +510,108 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 			}
 		})
 
+	case "sticker_pack.updated":
+		var p struct {
+			Pack *models.StickerPack `json:"pack"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		g.refreshDBStickerCache(ctx, "")
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(nil, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
+			dcID := g.dcFromCtx(sessCtx)
+			if p.Pack != nil && p.Pack.IsPublic && len(p.Pack.Items) > 0 {
+				set := g.buildDBMessagesStickerSet(sessCtx, *p.Pack, dcID)
+				return &tg.UpdateShort{
+					Update: &tg.UpdateNewStickerSet{Stickerset: set},
+					Date:   now,
+				}
+			}
+			return &tg.UpdateShort{
+				Update: &tg.UpdateStickerSets{},
+				Date:   now,
+			}
+		})
+		return
+
+	case "sticker_pack.deleted":
+		g.dbStickerMu.Lock()
+		g.dbStickerByDocID = make(map[int64]dbStickerRef)
+		g.dbStickerBySetID = make(map[int64]models.StickerPack)
+		g.dbStickerByShort = make(map[string]models.StickerPack)
+		g.dbStickerMu.Unlock()
+		g.refreshDBStickerCache(ctx, "")
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(nil, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.UpdateShort{
+				Update: &tg.UpdateStickerSets{},
+				Date:   now,
+			}
+		})
+		return
+
+	case "scheduled.sent":
+		var p struct {
+			ScheduledID string `json:"scheduled_id"`
+			ChannelID   string `json:"channel_id"`
+			ChannelType uint8  `json:"channel_type"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.ScheduledID == "" || evt.FromUID == "" {
+			return
+		}
+		schedMsgID := g.idMap.LookupMsgID("sch:" + p.ScheduledID)
+		if schedMsgID <= 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers([]string{evt.FromUID}, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
+			var peer tg.PeerClass
+			if p.ChannelType == models.ChannelTypeGroup {
+				peer = &tg.PeerChannel{ChannelID: g.idMap.GroupID(sessCtx, g.store, p.ChannelID)}
+			} else {
+				peer = &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, p.ChannelID)}
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateDeleteScheduledMessages{
+						Peer:     peer,
+						Messages: []int{schedMsgID},
+					},
+				},
+				Date: now,
+				Seq:  0,
+			}
+		})
+		return
+
 	case "message.deleted":
 		var p struct {
 			MessageID  string   `json:"message_id"`
 			MessageIDs []string `json:"message_ids"`
+			TGMsgIDs   []int    `json:"tg_msg_ids"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
+		seenIDs := make(map[int]struct{})
 		var ids []int
-		if p.MessageID != "" {
-			if mid := g.idMap.MsgID(p.MessageID); mid > 0 {
-				ids = append(ids, mid)
+		addID := func(mid int) {
+			if mid <= 0 {
+				return
 			}
+			if _, dup := seenIDs[mid]; dup {
+				return
+			}
+			seenIDs[mid] = struct{}{}
+			ids = append(ids, mid)
+		}
+		for _, tid := range p.TGMsgIDs {
+			addID(tid)
+		}
+		// Use read-only LookupMsgID — NEVER allocate brand-new tg_msg_ids for already-deleted messages!
+		if p.MessageID != "" {
+			addID(g.idMap.LookupMsgID(p.MessageID))
 		}
 		for _, midStr := range p.MessageIDs {
-			if mid := g.idMap.MsgID(midStr); mid > 0 {
-				ids = append(ids, mid)
-			}
+			addID(g.idMap.LookupMsgID(midStr))
 		}
 		if len(ids) == 0 {
 			return

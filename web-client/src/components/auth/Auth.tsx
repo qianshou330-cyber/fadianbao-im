@@ -39,7 +39,14 @@ function formatFriendlyError(err: any): string {
 }
 
 function normalizeCnPhone(raw: string): string {
-  return raw.replace(/[\s-]/g, '').replace(/^(\+86|86)/, '');
+  const stripped = raw.replace(/[\s-]/g, '').replace(/^\+/, '');
+  if (stripped.startsWith('0086') && stripped.length === 15) {
+    return stripped.slice(4);
+  }
+  if (stripped.startsWith('86') && stripped.length === 13) {
+    return stripped.slice(2);
+  }
+  return stripped;
 }
 
 const Auth = (_props: StateProps) => {
@@ -50,7 +57,8 @@ const Auth = (_props: StateProps) => {
     smsRegisterRequired,
   } = useFdbFeatureFlags();
   const canRegister = isAllowed('allow_user_register') && registrationMode !== 'admin_only';
-  const showSmsRegister = smsRegisterRequired || smsEnabled;
+  const isSmsRegistrationMode = registrationMode === 'sms_open' || registrationMode === 'sms_and_invite';
+  const showSmsRegister = isSmsRegistrationMode && (smsRegisterRequired || smsEnabled);
   const needsInvite = registrationMode === 'invite_only' || registrationMode === 'sms_and_invite';
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -204,7 +212,7 @@ const Auth = (_props: StateProps) => {
     const cleanCode = smsCode.trim();
     const cleanUsername = username.trim();
 
-    if (smsRegisterRequired) {
+    if (showSmsRegister && smsRegisterRequired) {
       if (!/^1[3-9]\d{9}$/.test(cleanPhone)) {
         setErrorMsg('请输入正确的 11 位中国大陆手机号');
         return;
@@ -213,8 +221,8 @@ const Auth = (_props: StateProps) => {
         setErrorMsg('请输入 6 位短信验证码');
         return;
       }
-    } else if (!cleanUsername && !cleanPhone) {
-      setErrorMsg('请输入账号或手机号');
+    } else if (!cleanUsername && (!showSmsRegister || !cleanPhone)) {
+      setErrorMsg(showSmsRegister ? '请输入账号或手机号' : '请输入账号 / 用户名');
       return;
     }
 
@@ -314,7 +322,7 @@ const Auth = (_props: StateProps) => {
                     type="tel"
                     inputMode="numeric"
                     autoComplete="tel"
-                    maxLength={16}
+                    maxLength={20}
                     className="FdbAuth__input"
                     placeholder="请输入 11 位手机号"
                     value={phone}
@@ -366,7 +374,7 @@ const Auth = (_props: StateProps) => {
           <div className="FdbAuth__field">
             <label className="FdbAuth__label" htmlFor="fdb-username">
               {isRegisterMode
-                ? (smsRegisterRequired ? '账号 / 用户名（选填）' : '账号 / 用户名 / 手机号')
+                ? (showSmsRegister && smsRegisterRequired ? '账号 / 用户名（选填）' : '账号 / 用户名 / 手机号')
                 : '账号 / 用户名 / 手机号'}
             </label>
             <input
@@ -376,7 +384,7 @@ const Auth = (_props: StateProps) => {
               autoComplete="username"
               className="FdbAuth__input"
               placeholder={
-                isRegisterMode && smsRegisterRequired
+                isRegisterMode && showSmsRegister && smsRegisterRequired
                   ? '账号/用户名（留空默认用手机号）'
                   : '账号 / 用户名 / 手机号'
               }
@@ -479,7 +487,7 @@ const Auth = (_props: StateProps) => {
             className="FdbAuth__versionBtn"
             onClick={handleVersionTap}
           >
-            发电报 v3.4.1
+            发电报 v4.0.5
           </button>
         </div>
       </div>

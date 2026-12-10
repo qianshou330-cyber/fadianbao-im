@@ -57,19 +57,22 @@ type MemoryStore struct {
 	mediaBySHA256     map[string]string                             // sha256 -> fileID
 
 	// v3.3.0: Multi-admin, join requests, multi-invites, GIFs/stickers, multi-avatars, reports & attention marks
-	groupMemberRoles     map[string]map[string]string                // groupID -> uid -> owner|admin|member
-	groupAdminRights     map[string]map[string]map[string]bool       // groupID -> uid -> rights
-	groupJoinRequests    map[string]map[string]*models.GroupJoinRequest // groupID -> uid -> req
-	groupInvites         map[string]*models.GroupInvite              // slug -> invite
-	groupInviteUses      map[string][]models.GroupInviteUse          // slug -> uses
-	userSavedGIFs        map[string]map[string]models.SavedGIF       // uid -> gifID -> gif
-	userStickers         map[string]map[string]models.UserSticker    // uid -> "kind:stickerID" -> sticker
-	userProfilePhotos    map[string][]models.UserProfilePhoto        // uid -> photos
-	contactNotes         map[string]map[string]string                // uid -> peerUID -> note
-	hiddenTopPeers       map[string]map[string]bool                  // uid -> peerUID -> hidden
-	moderationReports    map[string]*models.ModerationReport         // reportID -> report
-	attentionMentionsAt  map[string]time.Time                        // "uid:type:channelKey" -> readAt
-	attentionReactionsAt map[string]time.Time                        // "uid:type:channelKey" -> readAt
+	groupMemberRoles        map[string]map[string]string                // groupID -> uid -> owner|admin|member
+	groupAdminRights        map[string]map[string]map[string]bool       // groupID -> uid -> rights
+	groupMemberPromotedBy   map[string]map[string]string                // groupID -> uid -> promoterUID
+	groupMemberBannedRights map[string]map[string]string                // groupID -> uid -> JSON
+	groupMemberBannedUntil  map[string]map[string]*time.Time            // groupID -> uid -> until
+	groupJoinRequests       map[string]map[string]*models.GroupJoinRequest // groupID -> uid -> req
+	groupInvites            map[string]*models.GroupInvite              // slug -> invite
+	groupInviteUses         map[string][]models.GroupInviteUse          // slug -> uses
+	userSavedGIFs           map[string]map[string]models.SavedGIF       // uid -> gifID -> gif
+	userStickers            map[string]map[string]models.UserSticker    // uid -> "kind:stickerID" -> sticker
+	userProfilePhotos       map[string][]models.UserProfilePhoto        // uid -> photos
+	contactNotes            map[string]map[string]string                // uid -> peerUID -> note
+	hiddenTopPeers          map[string]map[string]bool                  // uid -> peerUID -> hidden
+	moderationReports       map[string]*models.ModerationReport         // reportID -> report
+	attentionMentionsAt     map[string]time.Time                        // "uid:type:channelKey" -> readAt
+	attentionReactionsAt    map[string]time.Time                        // "uid:type:channelKey" -> readAt
 
 	// v3.4.0: Privacy, notifications, wallpapers, contact photos, saved tags, todos, chatlists, stories, group calls, web push, KV
 	userPrivacy        map[string]map[string]models.PrivacyRule          // uid -> key -> rule
@@ -96,66 +99,69 @@ type MemoryStore struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		nextID:               1,
-		users:                make(map[string]*models.User),
-		usersByUsername:      make(map[string]string),
-		usersByPhone:         make(map[string]string),
-		invites:              make(map[string]*models.InviteCode),
-		settings:             DefaultSettings(),
-		friends:              make(map[string]map[string]string),
-		groups:               make(map[string]*models.Group),
-		messages:             make(map[string]*models.AuditMessage),
-		folders:              make(map[string]*models.Folder),
-		quickReplies:         make(map[string]*models.QuickReply),
-		broadcastTasks:       make(map[string]*models.BroadcastTask),
-		mediaFiles:           make(map[string]*models.MediaFile),
-		pinned:               make(map[string]*models.PinnedMessage),
-		reactions:            make(map[string]map[string][]string),
-		polls:                make(map[string]*models.Poll),
-		pollVotes:            make(map[string]map[string][]int),
-		scheduled:            make(map[string]*models.ScheduledMessage),
-		channelPrefs:         make(map[string]models.ChannelPref),
-		stickerPacks:         make(map[string]*models.StickerPack),
-		sessions:             make(map[string]*models.UserSession),
-		forumTopics:          make(map[string]*models.ForumTopic),
-		multiPins:            make(map[string][]models.PinnedMessage),
-		channelComments:      make(map[string][]models.ChannelComment),
-		msgsByChannel:        make(map[string][]*models.AuditMessage),
-		userGroups:           make(map[string]map[string]struct{}),
-		groupMemberSet:       make(map[string]map[string]struct{}),
-		groupMutedMembers:    make(map[string]map[string]bool),
-		drafts:               make(map[string]models.UserDraft),
-		blocks:               make(map[string]map[string]time.Time),
-		readReceipts:         make(map[string]map[string]time.Time),
-		channelReadStates:    make(map[string]map[string]models.ChannelReadState),
-		mediaBySHA256:        make(map[string]string),
-		groupMemberRoles:     make(map[string]map[string]string),
-		groupAdminRights:     make(map[string]map[string]map[string]bool),
-		groupJoinRequests:    make(map[string]map[string]*models.GroupJoinRequest),
-		groupInvites:         make(map[string]*models.GroupInvite),
-		groupInviteUses:      make(map[string][]models.GroupInviteUse),
-		userSavedGIFs:        make(map[string]map[string]models.SavedGIF),
-		userStickers:         make(map[string]map[string]models.UserSticker),
-		userProfilePhotos:    make(map[string][]models.UserProfilePhoto),
-		contactNotes:         make(map[string]map[string]string),
-		hiddenTopPeers:       make(map[string]map[string]bool),
-		moderationReports:    make(map[string]*models.ModerationReport),
-		attentionMentionsAt:  make(map[string]time.Time),
-		attentionReactionsAt: make(map[string]time.Time),
-		userPrivacy:          make(map[string]map[string]models.PrivacyRule),
-		userGlobalPrivacy:    make(map[string]models.GlobalPrivacySettings),
-		userNotifications:    make(map[string]models.NotificationSettings),
-		userWallpapers:       make(map[string][]models.UserWallpaper),
-		contactPhotos:        make(map[string]map[string]string),
-		savedReactionTags:    make(map[string]map[string]string),
-		todoLists:            make(map[string]*models.TodoList),
-		chatlistInvites:      make(map[string]*models.ChatlistInvite),
-		stories:              make(map[string]*models.UserStory),
-		storyViews:           make(map[string]map[string]models.StoryViewer),
-		groupCalls:           make(map[string]*models.GroupCall),
-		groupCallMembers:     make(map[string]map[string]models.GroupCallParticipant),
-		webPushSubs:          make(map[string]*models.WebPushSubscription),
-		systemKV:             make(map[string]string),
+		nextID:                  1,
+		users:                   make(map[string]*models.User),
+		usersByUsername:         make(map[string]string),
+		usersByPhone:            make(map[string]string),
+		invites:                 make(map[string]*models.InviteCode),
+		settings:                DefaultSettings(),
+		friends:                 make(map[string]map[string]string),
+		groups:                  make(map[string]*models.Group),
+		messages:                make(map[string]*models.AuditMessage),
+		folders:                 make(map[string]*models.Folder),
+		quickReplies:            make(map[string]*models.QuickReply),
+		broadcastTasks:          make(map[string]*models.BroadcastTask),
+		mediaFiles:              make(map[string]*models.MediaFile),
+		pinned:                  make(map[string]*models.PinnedMessage),
+		reactions:               make(map[string]map[string][]string),
+		polls:                   make(map[string]*models.Poll),
+		pollVotes:               make(map[string]map[string][]int),
+		scheduled:               make(map[string]*models.ScheduledMessage),
+		channelPrefs:            make(map[string]models.ChannelPref),
+		stickerPacks:            make(map[string]*models.StickerPack),
+		sessions:                make(map[string]*models.UserSession),
+		forumTopics:             make(map[string]*models.ForumTopic),
+		multiPins:               make(map[string][]models.PinnedMessage),
+		channelComments:         make(map[string][]models.ChannelComment),
+		msgsByChannel:           make(map[string][]*models.AuditMessage),
+		userGroups:              make(map[string]map[string]struct{}),
+		groupMemberSet:          make(map[string]map[string]struct{}),
+		groupMutedMembers:       make(map[string]map[string]bool),
+		drafts:                  make(map[string]models.UserDraft),
+		blocks:                  make(map[string]map[string]time.Time),
+		readReceipts:            make(map[string]map[string]time.Time),
+		channelReadStates:       make(map[string]map[string]models.ChannelReadState),
+		mediaBySHA256:           make(map[string]string),
+		groupMemberRoles:        make(map[string]map[string]string),
+		groupAdminRights:        make(map[string]map[string]map[string]bool),
+		groupMemberPromotedBy:   make(map[string]map[string]string),
+		groupMemberBannedRights: make(map[string]map[string]string),
+		groupMemberBannedUntil:  make(map[string]map[string]*time.Time),
+		groupJoinRequests:       make(map[string]map[string]*models.GroupJoinRequest),
+		groupInvites:            make(map[string]*models.GroupInvite),
+		groupInviteUses:         make(map[string][]models.GroupInviteUse),
+		userSavedGIFs:           make(map[string]map[string]models.SavedGIF),
+		userStickers:            make(map[string]map[string]models.UserSticker),
+		userProfilePhotos:       make(map[string][]models.UserProfilePhoto),
+		contactNotes:            make(map[string]map[string]string),
+		hiddenTopPeers:          make(map[string]map[string]bool),
+		moderationReports:       make(map[string]*models.ModerationReport),
+		attentionMentionsAt:     make(map[string]time.Time),
+		attentionReactionsAt:    make(map[string]time.Time),
+		userPrivacy:             make(map[string]map[string]models.PrivacyRule),
+		userGlobalPrivacy:       make(map[string]models.GlobalPrivacySettings),
+		userNotifications:       make(map[string]models.NotificationSettings),
+		userWallpapers:          make(map[string][]models.UserWallpaper),
+		contactPhotos:           make(map[string]map[string]string),
+		savedReactionTags:       make(map[string]map[string]string),
+		todoLists:               make(map[string]*models.TodoList),
+		chatlistInvites:         make(map[string]*models.ChatlistInvite),
+		stories:                 make(map[string]*models.UserStory),
+		storyViews:              make(map[string]map[string]models.StoryViewer),
+		groupCalls:              make(map[string]*models.GroupCall),
+		groupCallMembers:        make(map[string]map[string]models.GroupCallParticipant),
+		webPushSubs:             make(map[string]*models.WebPushSubscription),
+		systemKV:                make(map[string]string),
 	}
 }
 
@@ -168,9 +174,18 @@ func (m *MemoryStore) CreateUser(_ context.Context, u *models.User) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	lk := strings.ToLower(strings.TrimSpace(u.Username))
-	if _, exists := m.usersByUsername[lk]; exists {
-		return ErrConflict
+	if lk != "" {
+		if _, exists := m.usersByUsername[lk]; exists {
+			return ErrConflict
+		}
 	}
+	phone := strings.TrimSpace(u.Phone)
+	if phone != "" {
+		if _, exists := m.usersByPhone[phone]; exists {
+			return ErrConflict
+		}
+	}
+	u.Phone = phone
 	u.ID = m.nextID
 	m.nextID++
 	u.CreatedAt = time.Now()
@@ -179,8 +194,8 @@ func (m *MemoryStore) CreateUser(_ context.Context, u *models.User) error {
 	if lk != "" {
 		m.usersByUsername[lk] = u.UID
 	}
-	if u.Phone != "" {
-		m.usersByPhone[u.Phone] = u.UID
+	if phone != "" {
+		m.usersByPhone[phone] = u.UID
 	}
 	return nil
 }
@@ -1242,4 +1257,17 @@ func (m *MemoryStore) ListAllUsersForSync(_ context.Context, limit int) ([]model
 	}
 	return out, nil
 }
+
+func (m *MemoryStore) LookupMTProtoMsgID(_ context.Context, goMsgID string) (int, error) {
+	if goMsgID == "" {
+		return 0, ErrNotFound
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if id, ok := m.mtprotoMsgGoToTG[goMsgID]; ok && id > 0 {
+		return id, nil
+	}
+	return 0, ErrNotFound
+}
+
 

@@ -254,13 +254,64 @@ export interface DashboardStats {
   daily_trend: DailyMetric[];
 }
 
+export interface UploadedMediaFile {
+  file_id: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  url: string;
+  preview_url?: string;
+  display_url?: string;
+  thumb_data_uri?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface StickerItem {
+  id?: string;
+  emoji: string;
+  file_id?: string;
+  url?: string;
+  media_url?: string;
+  format: string;
+  file_name?: string;
+}
+
 export interface StickerPack {
   pack_id: string;
-  owner_uid: string;
+  id?: string;
+  name?: string;
+  short_name?: string;
+  owner_uid?: string;
   title: string;
   is_public: boolean;
-  items: { id: string; emoji: string; format: string; media_url: string; file_name?: string }[];
-  created_at: string;
+  is_builtin?: boolean;
+  builtin?: boolean;
+  is_official?: boolean;
+  is_custom_emoji?: boolean;
+  is_emoji?: boolean;
+  count?: number;
+  items: StickerItem[];
+  stickers?: StickerItem[];
+  created_at?: string;
+}
+
+export interface UpsertStickerPackPayload {
+  pack_id?: string;
+  name?: string;
+  short_name?: string;
+  title: string;
+  is_public: boolean;
+  is_custom_emoji: boolean;
+  items: {
+    id?: string;
+    emoji: string;
+    file_id?: string;
+    url: string;
+    media_url?: string;
+    format: string;
+    file_name?: string;
+  }[];
 }
 
 export interface AppRelease {
@@ -505,11 +556,129 @@ export class AdminApiClient {
     return this.req<{ logs: SmsLogItem[] }>('GET', '/api/v1/admin/sms/logs');
   }
 
-  listStickers() {
-    return this.req<{ packs: StickerPack[] }>('GET', '/api/v1/admin/stickers');
+  resolveAssetUrl(rawUrl?: string): string {
+    const trimmed = (rawUrl || '').trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('blob:') || trimmed.startsWith('data:')) return trimmed;
+    let resolved = trimmed;
+    if (trimmed.startsWith('/')) {
+      resolved = this.url(trimmed);
+    } else if (!/^https?:\/\//i.test(trimmed)) {
+      resolved = this.url(`/api/v1/media/${encodeURIComponent(trimmed)}`);
+    }
+    if (
+      this.token &&
+      resolved.includes('/api/v1/media/') &&
+      !resolved.includes('sig=') &&
+      !resolved.includes('token=')
+    ) {
+      const sep = resolved.includes('?') ? '&' : '?';
+      return `${resolved}${sep}token=${encodeURIComponent(this.token)}`;
+    }
+    return resolved;
   }
 
-  upsertStickerPack(pack: Partial<StickerPack>) {
+  async uploadMedia(file: File, kind = 'sticker'): Promise<UploadedMediaFile> {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('kind', kind);
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const res = await fetch(this.url('/api/v1/media/upload'), {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(data.error || `上传失败 (HTTP ${res.status})`);
+    }
+    const uploaded = (data.file || data) as UploadedMediaFile;
+    if (!uploaded || (!uploaded.file_id && !uploaded.url)) {
+      throw new Error('媒体上传响应缺少文件信息');
+    }
+    return uploaded;
+  }
+
+  private normalizeStickerPack(raw: Partial<StickerPack>, forceBuiltin = false): StickerPack {
+    const rawItems = Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(raw.stickers)
+        ? raw.stickers
+        : [];
+    const items: StickerItem[] = rawItems.map((it, idx) => ({
+      id: it.id !== undefined ? String(it.id) : it.file_id || `item_${idx + 1}`,
+      emoji: it.emoji || '✨',
+      file_id: it.file_id,
+      url: it.url || it.media_url || '',
+      media_url: it.media_url || it.url || '',
+      format: (it.format || '').toLowerCase(),
+      file_name: it.file_name,
+    }));
+    const packId = String(raw.pack_id || raw.id || raw.name || raw.short_name || '');
+    const inferredBuiltin =
+      forceBuiltin ||
+      Boolean(raw.is_builtin || raw.builtin || raw.is_official) ||
+      /^90\d{2}$/.test(packId) ||
+      items.some((it) => String(it.url || it.media_url || '').includes('/stickers/builtin/'));
+    return {
+      pack_id: packId,
+      id: raw.id !== undefined ? String(raw.id) : packId,
+      name: raw.name || raw.short_name || '',
+      short_name: raw.short_name || raw.name || '',
+      owner_uid: raw.owner_uid || '',
+      title: raw.title || raw.name || raw.short_name || packId || '未命名贴纸包',
+      is_public: raw.is_public !== undefined ? Boolean(raw.is_public) : true,
+      is_builtin: inferredBuiltin,
+      is_custom_emoji: Boolean(raw.is_custom_emoji || raw.is_emoji),
+      count: typeof raw.count === 'number' ? raw.count : items.length,
+      items,
+      created_at: raw.created_at,
+    };
+  }
+
+  async listStickers(): Promise<{ packs: StickerPack[] }> {
+    const adminRes = await this.req<{ packs?: StickerPack[]; builtin_packs?: StickerPack[] }>(
+      'GET',
+      '/api/v1/admin/stickers',
+    );
+    const combined: StickerPack[] = [];
+    const seen = new Set<string>();
+    const pushPack = (raw: StickerPack, forceBuiltin = false) => {
+      const normalized = this.normalizeStickerPack(raw, forceBuiltin);
+      const dedupeKey = normalized.pack_id || normalized.name || normalized.title;
+      if (!dedupeKey || seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      combined.push(normalized);
+    };
+
+    for (const bp of adminRes.builtin_packs || []) {
+      pushPack(bp, true);
+    }
+    for (const p of adminRes.packs || []) {
+      pushPack(p, false);
+    }
+
+    // If /api/v1/admin/stickers only returned DB packs, merge official built-in packs from /api/v1/stickers/packs
+    if (!combined.some((p) => p.is_builtin)) {
+      try {
+        const pubRes = await this.req<{ packs?: StickerPack[] }>('GET', '/api/v1/stickers/packs');
+        for (const p of pubRes.packs || []) {
+          const normalized = this.normalizeStickerPack(p, false);
+          if (normalized.is_builtin) {
+            pushPack(p, true);
+          }
+        }
+      } catch {
+        // Silently ignore if public packs endpoint is unavailable
+      }
+    }
+
+    return { packs: combined };
+  }
+
+  upsertStickerPack(pack: UpsertStickerPackPayload) {
     return this.req<{ pack: StickerPack }>('POST', '/api/v1/admin/stickers', pack);
   }
 

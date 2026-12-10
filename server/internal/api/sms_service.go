@@ -60,6 +60,7 @@ type smsCodeEntry struct {
 	SentAt    time.Time
 	ExpiresAt time.Time
 	Attempts  int
+	InFlight  bool
 }
 
 type SMSManager struct {
@@ -88,6 +89,36 @@ func (m *SMSManager) now() time.Time {
 		return m.nowFn()
 	}
 	return time.Now()
+}
+
+// Prune removes expired verification codes and stale rate-limit windows so memory remains bounded.
+func (m *SMSManager) Prune() {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for phone, entry := range m.codes {
+		if entry == nil || (!entry.InFlight && now.After(entry.ExpiresAt)) || (entry.InFlight && now.Sub(entry.SentAt) > 2*time.Minute) {
+			delete(m.codes, phone)
+		}
+	}
+	dayCutoff := now.Add(-24 * time.Hour)
+	for phone, hits := range m.phoneDaily {
+		kept := pruneTimeWindow(hits, dayCutoff)
+		if len(kept) == 0 {
+			delete(m.phoneDaily, phone)
+		} else {
+			m.phoneDaily[phone] = kept
+		}
+	}
+	hourCutoff := now.Add(-time.Hour)
+	for ip, hits := range m.ipHourly {
+		kept := pruneTimeWindow(hits, hourCutoff)
+		if len(kept) == 0 {
+			delete(m.ipHourly, ip)
+		} else {
+			m.ipHourly[ip] = kept
+		}
+	}
 }
 
 // NormalizeChinaPhone trims spaces/hyphens and optional +86/86/0086 prefix, validating a 11-digit mainland mobile.
@@ -382,20 +413,28 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 	if !settings.Features.AllowUserRegister || settings.RegistrationMode == models.RegModeAdminOnly {
 		return 0, &SMSError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "管理员已关闭自助注册功能"}
 	}
+	if settings.RegistrationMode != models.RegModeSMSOpen && settings.RegistrationMode != models.RegModeSMSAndInvite {
+		return 0, &SMSError{Status: http.StatusForbidden, RPCCode: "SMS_NOT_REQUIRED", Message: "当前注册模式不需要短信验证码"}
+	}
 	smsCfg := resolveSMSConfig(settings, s.cfg)
 	if !smsCfg.Enabled || !smsCfg.isConfigured() {
-		return 0, &SMSError{Status: http.StatusBadRequest, RPCCode: "SMS_DISABLED", Message: "服务端未启用或未完整配置短信验证码通道"}
+		return 0, &SMSError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "服务端未启用或未完整配置短信验证码通道"}
 	}
 	// Reject already-registered mobile numbers before spending SMS balance.
 	if existing, err := s.store.GetUserByUsernameOrPhone(ctx, phone); err == nil && existing != nil {
 		return 0, &SMSError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册，请直接登录或更换手机号"}
 	}
+	if existing, err := s.store.GetUserByPhone(ctx, phone); err == nil && existing != nil {
+		return 0, &SMSError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册，请直接登录或更换手机号"}
+	}
 
 	now := s.sms.now()
+	ip := strings.TrimSpace(clientIP)
 	s.sms.mu.Lock()
-	if cur, exists := s.sms.codes[phone]; exists {
-		elapsed := now.Sub(cur.SentAt)
-		if elapsed < smsCooldownDuration {
+	prevEntry, hadPrev := s.sms.codes[phone]
+	if hadPrev && prevEntry != nil {
+		elapsed := now.Sub(prevEntry.SentAt)
+		if prevEntry.InFlight || elapsed < smsCooldownDuration {
 			remainSec := int((smsCooldownDuration - elapsed).Seconds())
 			if remainSec < 1 {
 				remainSec = 1
@@ -415,7 +454,7 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 		s.sms.mu.Unlock()
 		return 0, &SMSError{Status: http.StatusTooManyRequests, RPCCode: "FLOOD_WAIT_3600", Message: "该手机号今日获取验证码次数已达上限，请明天再试", RetryAfterSec: 3600}
 	}
-	if ip := strings.TrimSpace(clientIP); ip != "" {
+	if ip != "" {
 		ipHits := pruneTimeWindow(s.sms.ipHourly[ip], now.Add(-time.Hour))
 		s.sms.ipHourly[ip] = ipHits
 		if len(ipHits) >= smsMaxIPPerHour {
@@ -423,12 +462,31 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 			return 0, &SMSError{Status: http.StatusTooManyRequests, RPCCode: "FLOOD_WAIT_600", Message: "当前网络请求验证码过于频繁，请稍后再试", RetryAfterSec: 600}
 		}
 	}
+	// Reserve in-flight cooldown slot BEFORE calling the remote SMS gateway to prevent concurrent bombing!
+	placeholder := &smsCodeEntry{
+		Scene:     "register",
+		SentAt:    now,
+		ExpiresAt: now.Add(smsCodeTTL),
+		InFlight:  true,
+	}
+	s.sms.codes[phone] = placeholder
 	s.sms.mu.Unlock()
 
 	code := generateNumericSMSCode()
 	content := RenderSMSTemplate(smsCfg.Template, code)
 	taskID, remain, sendErr := s.sms.dispatchGatewaySMS(ctx, smsCfg, phone, content)
 	if sendErr != nil {
+		// Roll back reserved slot so legitimate user can retry cleanly after transient gateway failure.
+		s.sms.mu.Lock()
+		if s.sms.codes[phone] == placeholder {
+			if hadPrev && prevEntry != nil {
+				s.sms.codes[phone] = prevEntry
+			} else {
+				delete(s.sms.codes, phone)
+			}
+		}
+		s.sms.mu.Unlock()
+
 		s.sms.appendLog(SMSLogEntry{
 			PhoneMasked: MaskPhone(phone),
 			Scene:       "register",
@@ -438,7 +496,7 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 			Message:     sendErr.Error(),
 		})
 		log.Printf("[SMS] send register code to %s failed: %v", MaskPhone(phone), sendErr)
-		return 0, &SMSError{Status: http.StatusBadGateway, RPCCode: "SMS_SEND_FAILED", Message: "短信验证码发送失败：" + sendErr.Error()}
+		return 0, &SMSError{Status: http.StatusBadGateway, RPCCode: "SMS_SEND_FAILED", Message: "短信验证码发送失败，请稍后重试"}
 	}
 
 	s.sms.mu.Lock()
@@ -448,9 +506,10 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 		SentAt:    now,
 		ExpiresAt: now.Add(smsCodeTTL),
 		Attempts:  0,
+		InFlight:  false,
 	}
 	s.sms.phoneDaily[phone] = append(s.sms.phoneDaily[phone], now)
-	if ip := strings.TrimSpace(clientIP); ip != "" {
+	if ip != "" {
 		s.sms.ipHourly[ip] = append(s.sms.ipHourly[ip], now)
 	}
 	s.sms.mu.Unlock()
@@ -480,8 +539,10 @@ func (s *Server) VerifyRegisterSMSCode(rawPhone, code string) *SMSError {
 	s.sms.mu.Lock()
 	defer s.sms.mu.Unlock()
 	entry, exists := s.sms.codes[phone]
-	if !exists || now.After(entry.ExpiresAt) {
-		delete(s.sms.codes, phone)
+	if !exists || entry == nil || entry.InFlight || entry.Code == "" || now.After(entry.ExpiresAt) {
+		if exists && entry != nil && !entry.InFlight {
+			delete(s.sms.codes, phone)
+		}
 		return &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_CODE_EXPIRED", Message: "短信验证码已过期或未发送，请重新获取"}
 	}
 	if entry.Attempts >= smsMaxVerifyTries {
@@ -564,9 +625,10 @@ func (s *Server) handleAdminSMSOverage(w http.ResponseWriter, r *http.Request) {
 
 	body, err := s.sms.postForm(r.Context(), baseURL, form)
 	if err != nil {
+		log.Printf("[SMS] query overage failed: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":      false,
-			"message": "查询短信余额失败：" + err.Error(),
+			"message": "查询短信余额失败，请检查网关网络连通性",
 		})
 		return
 	}
@@ -574,7 +636,7 @@ func (s *Server) handleAdminSMSOverage(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":      false,
-			"message": "解析余额响应失败：" + err.Error(),
+			"message": "解析余额响应失败",
 		})
 		return
 	}
@@ -629,9 +691,10 @@ func (s *Server) handleAdminSMSTest(w http.ResponseWriter, r *http.Request) {
 			RemainPoint: remain,
 			Message:     sendErr.Error(),
 		})
+		log.Printf("[SMS] admin test send to %s failed: %v", MaskPhone(phone), sendErr)
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":      false,
-			"message": "测试短信发送失败：" + sendErr.Error(),
+			"message": "测试短信发送失败，请查看短信日志与网关配置",
 		})
 		return
 	}
@@ -657,8 +720,45 @@ func (s *Server) handleAdminSMSLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const smsWebhookMaxSkew = 10 * time.Minute
+
+func isFreshSMSWebhookTime(timeStr string, now time.Time) bool {
+	ts := strings.TrimSpace(timeStr)
+	if ts == "" {
+		return false
+	}
+	var parsed time.Time
+	if len(ts) == 14 {
+		if t, err := time.ParseInLocation("20060102150405", ts, chinaTimeZone); err == nil {
+			parsed = t
+		}
+	}
+	if parsed.IsZero() {
+		if n, err := strconv.ParseInt(ts, 10, 64); err == nil {
+			if n > 1e12 {
+				parsed = time.UnixMilli(n)
+			} else {
+				parsed = time.Unix(n, 0)
+			}
+		}
+	}
+	if parsed.IsZero() {
+		if t, err := time.Parse(time.RFC3339, ts); err == nil {
+			parsed = t
+		}
+	}
+	if parsed.IsZero() {
+		return false
+	}
+	diff := now.Sub(parsed)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= smsWebhookMaxSkew
+}
+
 // handleSMSReportWebhook receives status report callbacks (POST JSON) from the SMS gateway,
-// verifying Sign == MD5_UPPER(Account + Time + Account) and replying literal "OK".
+// verifying Sign == MD5_UPPER(Account + Time + Account) + +-10m timestamp freshness and replying literal "OK".
 func (s *Server) handleSMSReportWebhook(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Account string          `json:"Account"`
@@ -680,6 +780,10 @@ func (s *Server) handleSMSReportWebhook(w http.ResponseWriter, r *http.Request) 
 	timeStr := parseFlexString(body.Time)
 	expected := smsWebhookSign(smsCfg.Account, timeStr)
 	if smsCfg.Account == "" || !strings.EqualFold(strings.TrimSpace(body.Sign), expected) || strings.TrimSpace(body.Account) != smsCfg.Account {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if !isFreshSMSWebhookTime(timeStr, s.sms.now()) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -722,6 +826,10 @@ func (s *Server) handleSMSMOWebhook(w http.ResponseWriter, r *http.Request) {
 	timeStr := parseFlexString(body.Time)
 	expected := smsWebhookSign(smsCfg.Account, timeStr)
 	if smsCfg.Account == "" || !strings.EqualFold(strings.TrimSpace(body.Sign), expected) || strings.TrimSpace(body.Account) != smsCfg.Account {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if !isFreshSMSWebhookTime(timeStr, s.sms.now()) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
