@@ -171,6 +171,7 @@ export interface SystemSettings {
   features?: FeatureFlags;
   translate_api_url?: string;
   translate_api_key?: string;
+  translate_api_key_configured?: boolean;
   translate_model?: string;
   group_message_retention_days?: number;
   private_message_retention_days?: number;
@@ -184,6 +185,25 @@ export interface SystemSettings {
   sms_password_configured?: boolean;
   sms_template?: string;
   sms_extno?: string;
+}
+
+export interface TranslateTestResponse {
+  ok?: boolean;
+  engine?: string;
+  provider?: string;
+  model?: string;
+  source_text?: string;
+  translated?: string;
+  translated_text?: string;
+  translation?: string;
+  text?: string;
+  latency_ms?: number;
+  fallback?: boolean;
+  fallback_used?: boolean;
+  detail?: string;
+  warning?: string;
+  message?: string;
+  error?: string;
 }
 
 export interface SmsOverageResponse {
@@ -542,6 +562,16 @@ export class AdminApiClient {
 
   updateSettings(settings: SystemSettings) {
     return this.req<{ settings: SystemSettings }>('PATCH', '/api/v1/admin/settings', settings);
+  }
+
+  testTranslateEngine(payload: {
+    text?: string;
+    target_lang?: string;
+    translate_api_url?: string;
+    translate_api_key?: string;
+    translate_model?: string;
+  }) {
+    return this.req<TranslateTestResponse>('POST', '/api/v1/admin/translate/test', payload);
   }
 
   getSmsOverage() {

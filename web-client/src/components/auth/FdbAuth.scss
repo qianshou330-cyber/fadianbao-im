@@ -121,6 +121,141 @@
   box-shadow: 0 0 0 3px rgba(51, 144, 236, 0.14);
 }
 
+.FdbAuth__phoneGroup {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 3.15rem;
+  border: 1.5px solid var(--color-borders-input, #dadce0);
+  border-radius: 0.75rem;
+  background: var(--color-background, #ffffff);
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+
+  &:focus-within {
+    border-color: var(--color-primary, #3390ec);
+    box-shadow: 0 0 0 3px rgba(51, 144, 236, 0.14);
+  }
+}
+
+.FdbAuth__phonePrefix {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 0.85rem;
+  font-size: 0.975rem;
+  font-weight: 600;
+  color: var(--color-text, #000000);
+  background: var(--color-chat-hover, #f4f4f5);
+  border-right: 1px solid var(--color-borders-input, #dadce0);
+  user-select: none;
+}
+
+.FdbAuth__phoneInput {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 0.9rem;
+  border: none;
+  background: transparent;
+  color: var(--color-text, #000000);
+  font-size: 1rem;
+  letter-spacing: 0.03em;
+  outline: none;
+}
+
+.FdbAuth__phonePill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.6rem 0.9rem;
+  border-radius: 0.75rem;
+  background: var(--color-chat-hover, #f4f4f5);
+  font-size: 0.875rem;
+}
+
+.FdbAuth__phonePillNum {
+  font-weight: 600;
+  color: var(--color-text, #000000);
+  letter-spacing: 0.02em;
+}
+
+.FdbAuth__otpInput {
+  text-align: center;
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: 0.45em;
+  padding-left: 1.4rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.FdbAuth__otpMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+  padding: 0 0.15rem;
+}
+
+.FdbAuth__otpHint {
+  font-size: 0.775rem;
+  color: var(--color-text-secondary, #707579);
+  line-height: 1.35;
+}
+
+.FdbAuth__inlineLink {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-primary, #3390ec);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  padding: 0.15rem 0.25rem;
+  cursor: pointer;
+
+  &:disabled {
+    color: var(--color-text-secondary, #9aa0a6);
+    cursor: not-allowed;
+  }
+}
+
+.FdbAuth__switchRow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 0.2rem;
+}
+
+.FdbAuth__linkBtn {
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary, #707579);
+  font-size: 0.84rem;
+  font-weight: 500;
+  padding: 0.35rem 0.65rem;
+  border-radius: 0.5rem;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    color: var(--color-primary, #3390ec);
+    background: rgba(51, 144, 236, 0.07);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+.FdbAuth__diagBtn {
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+}
+
 .FdbAuth__smsRow {
   display: flex;
   align-items: center;
@@ -205,7 +340,7 @@
 
 .FdbAuth__footer {
   width: 100%;
-  margin-top: 1.75rem;
+  margin-top: 1.5rem;
   display: flex;
   align-items: center;
   justify-content: center;

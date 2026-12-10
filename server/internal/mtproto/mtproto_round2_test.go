@@ -968,7 +968,7 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 			t.Fatalf("expected mtproto_engine_rust_disabled=true in appConfig, got ok=%v val=%v", ok, v)
 		}
 
-		// LangPack: tdesktop gets full zh-hans keys (v4), while ios & android get empty delta (v1)!
+		// LangPack: tdesktop gets full zh-hans keys (fdbLangPackVersion), while ios & android get empty delta (v1)!
 		lpDesktop, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{
 			LangPack: "tdesktop",
 			LangCode: "zh-hans",
@@ -976,8 +976,8 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LangpackGetLangPack(tdesktop) failed: %v", err)
 		}
-		if lpDesktop.Version != 4 || len(lpDesktop.Strings) < 4000 {
-			t.Fatalf("expected tdesktop zh-hans v4 with >4000 keys, got v=%d len=%d", lpDesktop.Version, len(lpDesktop.Strings))
+		if lpDesktop.Version != fdbLangPackVersion || len(lpDesktop.Strings) < 4000 {
+			t.Fatalf("expected tdesktop zh-hans v%d with >4000 keys, got v=%d len=%d", fdbLangPackVersion, lpDesktop.Version, len(lpDesktop.Strings))
 		}
 		for _, mobPack := range []string{"ios", "android"} {
 			lpMob, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{
@@ -1221,7 +1221,9 @@ func TestRound2LiveSessionsConcurrencyAndAuthKeyIsolation(t *testing.T) {
 	}
 	wg.Wait()
 
-	// 3. P0-4: Verify per-user 64 MB upload buffer cap in storeUploadPart!
+	// 3. P0-4: Verify per-user upload buffer cap (2 * MaxUploadMB = 64 MB when MaxUploadMB=32) in storeUploadPart!
+	gw.cfg.MaxUploadMB = 32
+	defer gw.cleanupAllUploads()
 	chunk := make([]byte, 1024*1024) // 1 MB
 	var capErr error
 	for part := 0; part < 70; part++ {

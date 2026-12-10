@@ -1759,10 +1759,10 @@ func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
 			t.Fatalf("signIn: %v", err)
 		}
 
-		// P2-5: LangPack v4 fixed strings
+		// P2-5: LangPack fixed strings (version tracks fdbLangPackVersion)
 		lp, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{LangPack: "tdesktop", LangCode: "zh-hans"})
-		if err != nil || lp.Version != 4 {
-			t.Fatalf("P2-5 REGRESSION: expected langpack version 4, got err=%v ver=%d", err, lp.Version)
+		if err != nil || lp.Version != fdbLangPackVersion {
+			t.Fatalf("P2-5 REGRESSION: expected langpack version %d, got err=%v ver=%d", fdbLangPackVersion, err, lp.Version)
 		}
 		gotTrans, gotVid := "", ""
 		for _, s := range lp.Strings {

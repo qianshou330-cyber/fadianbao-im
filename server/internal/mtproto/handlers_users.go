@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -127,6 +128,27 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		}
 		if ttlPeriod > 0 {
 			full.SetTTLPeriod(ttlPeriod)
+		}
+		// Emit Birthday if configured on user profile (stored as YYYY-MM-DD or 0000-MM-DD)
+		if bParts := strings.Split(strings.TrimSpace(target.Birthday), "-"); len(bParts) == 3 {
+			yr, _ := strconv.Atoi(bParts[0])
+			mo, _ := strconv.Atoi(bParts[1])
+			dy, _ := strconv.Atoi(bParts[2])
+			if mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+				bday := tg.Birthday{Day: dy, Month: mo}
+				if yr >= 1900 && yr <= 2100 {
+					bday.SetYear(yr)
+				}
+				full.SetBirthday(bday)
+			}
+		}
+		// Emit per-chat ThemeEmoticon and custom Wallpaper
+		dmPref := g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
+		if strings.TrimSpace(dmPref.ThemeEmoticon) != "" {
+			full.SetTheme(&tg.ChatTheme{Emoticon: strings.TrimSpace(dmPref.ThemeEmoticon)})
+		}
+		if wp := g.loadChatWallpaper(r.ctx, me.UID, target.UID, models.ChannelTypePerson); wp != nil {
+			full.SetWallpaper(wp)
 		}
 		if fid := extractMediaFileIDFromURL(target.AvatarURL); fid != "" {
 			w, h := g.getMediaDims(fid)
@@ -287,6 +309,13 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				w, h = 640, 640
 			}
 			avatarURL := "/api/v1/media/" + mf.FileID
+			_ = g.store.AddUserProfilePhoto(r.ctx, &models.UserProfilePhoto{
+				PhotoID:   mf.FileID,
+				UserUID:   me.UID,
+				URL:       avatarURL,
+				IsPrimary: true,
+				CreatedAt: mf.CreatedAt,
+			})
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
 			if err == nil && updated != nil {
 				g.broadcastProfileUpdate(r.ctx, updated)
@@ -317,6 +346,13 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				w, h = 512, 512
 			}
 			avatarURL := "/api/v1/media/" + mf.FileID
+			_ = g.store.AddUserProfilePhoto(r.ctx, &models.UserProfilePhoto{
+				PhotoID:   mf.FileID,
+				UserUID:   me.UID,
+				URL:       avatarURL,
+				IsPrimary: true,
+				CreatedAt: mf.CreatedAt,
+			})
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
 			if err == nil && updated != nil {
 				g.broadcastProfileUpdate(r.ctx, updated)
@@ -403,13 +439,49 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var photos []tg.PhotoClass
 		var users []tg.UserClass
 		if u != nil {
-			users = append(users, g.mapUser(r.ctx, u, me.UID, false))
-			if fid := extractMediaFileIDFromURL(u.AvatarURL); fid != "" {
+			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
+			seenFID := map[string]struct{}{}
+			dcID := g.dcFromCtx(r.ctx)
+			appendAvatarByURL := func(rawURL string, createdAt time.Time) {
+				fid := extractMediaFileIDFromURL(rawURL)
+				if fid == "" {
+					return
+				}
+				if _, dup := seenFID[fid]; dup {
+					return
+				}
+				seenFID[fid] = struct{}{}
 				w, h := g.getMediaDims(fid)
 				if w <= 0 || h <= 0 {
 					w, h = 512, 512
 				}
-				photos = append(photos, g.buildPhotoForDC(g.idMap.FileID(fid), u.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx)))
+				if createdAt.IsZero() {
+					createdAt = u.CreatedAt
+				}
+				photo := g.buildPhotoForDC(g.idMap.FileID(fid), createdAt, w, h, 0, dcID)
+				if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+					photo.SetVideoSizes([]tg.VideoSizeClass{&tg.VideoSize{Type: "u", W: w, H: h, Size: int(mf.SizeBytes)}})
+				}
+				photos = append(photos, photo)
+			}
+			// Primary avatar first, then full historical multi-avatar gallery from store.ListUserProfilePhotos
+			if u.AvatarURL != "" {
+				appendAvatarByURL(u.AvatarURL, u.CreatedAt)
+			}
+			if history, err := g.store.ListUserProfilePhotos(r.ctx, targetUID); err == nil {
+				for _, pp := range history {
+					appendAvatarByURL(pp.URL, pp.CreatedAt)
+				}
+			}
+			if req.Offset > 0 {
+				if req.Offset >= len(photos) {
+					photos = nil
+				} else {
+					photos = photos[req.Offset:]
+				}
+			}
+			if req.Limit > 0 && req.Limit < len(photos) {
+				photos = photos[:req.Limit]
 			}
 		}
 		return &tg.PhotosPhotos{Photos: photos, Users: users}, true, nil

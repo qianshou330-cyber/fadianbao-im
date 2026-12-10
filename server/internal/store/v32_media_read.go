@@ -162,7 +162,7 @@ func (s *PostgresStore) GetMediaFileBySHA256(ctx context.Context, sha256 string)
 		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
 		       duration_ms, created_at
 		FROM media_files WHERE sha256 = $1
-		ORDER BY created_at ASC LIMIT 1
+		ORDER BY created_at DESC LIMIT 1
 	`, sha256).Scan(
 		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
 		&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,

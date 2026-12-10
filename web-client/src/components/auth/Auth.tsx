@@ -46,42 +46,60 @@ function normalizeCnPhone(raw: string): string {
   if (stripped.startsWith('86') && stripped.length === 13) {
     return stripped.slice(2);
   }
-  return stripped;
+  return stripped.replace(/\D/g, '').slice(0, 11);
+}
+
+function maskCnPhone(cleanPhone: string): string {
+  if (cleanPhone.length === 11) {
+    return `${cleanPhone.slice(0, 3)}****${cleanPhone.slice(-4)}`;
+  }
+  return cleanPhone;
 }
 
 const Auth = (_props: StateProps) => {
   const {
     isAllowed,
     registrationMode,
-    smsEnabled,
     smsRegisterRequired,
   } = useFdbFeatureFlags();
-  const canRegister = isAllowed('allow_user_register') && registrationMode !== 'admin_only';
-  const isSmsRegistrationMode = registrationMode === 'sms_open' || registrationMode === 'sms_and_invite';
-  const showSmsRegister = isSmsRegistrationMode && (smsRegisterRequired || smsEnabled);
+  const canPasswordRegister = isAllowed('allow_user_register')
+    && registrationMode !== 'admin_only'
+    && !smsRegisterRequired;
   const needsInvite = registrationMode === 'invite_only' || registrationMode === 'sms_and_invite';
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [username, setUsername] = useState('');
+  // Default consumer flow: minimalist +86 SMS login-or-auto-register
+  const [authMode, setAuthMode] = useState<'sms' | 'password'>('sms');
+  const [smsStep, setSmsStep] = useState<'phone' | 'code'>('phone');
+  const [passwordSubMode, setPasswordSubMode] = useState<'login' | 'register'>('login');
+
+  // SMS flow state
   const [phone, setPhone] = useState('');
+  const [lastSentPhone, setLastSentPhone] = useState('');
   const [smsCode, setSmsCode] = useState('');
   const [smsCooldown, setSmsCooldown] = useState(0);
   const [isSendingSms, setIsSendingSms] = useState(false);
   const [smsNotice, setSmsNotice] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+
+  // Password flow state (admins / legacy accounts)
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [nickname, setNickname] = useState('');
-  const [inviteCode, setInviteCode] = useState('');
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isNetError, setIsNetError] = useState(false);
 
-  // Hidden 5-tap version route modal (invisible to ordinary commercial users; also reachable via network-error diagnose button)
+  // Hidden 5-tap version route modal
   const [showRouteModal, setShowRouteModal] = useState(false);
   const [serverUrl, setServerUrl] = useState(() => getServerBaseUrl());
   const [health, setHealth] = useState<RouteHealthResult | undefined>();
   const [isChecking, setIsChecking] = useState(false);
+
   const tapCountRef = useRef(0);
   const tapTimerRef = useRef<number | undefined>(undefined);
+  const lastSubmittedCodeRef = useRef('');
+  const otpInputRef = useRef<HTMLInputElement>();
 
   useEffect(() => {
     const initial = getServerBaseUrl();
@@ -90,10 +108,10 @@ const Auth = (_props: StateProps) => {
   }, []);
 
   useEffect(() => {
-    if (!canRegister && mode === 'register') {
-      setMode('login');
+    if (!canPasswordRegister && passwordSubMode === 'register') {
+      setPasswordSubMode('login');
     }
-  }, [canRegister, mode]);
+  }, [canPasswordRegister, passwordSubMode]);
 
   useEffect(() => {
     if (smsCooldown <= 0) return undefined;
@@ -102,6 +120,14 @@ const Auth = (_props: StateProps) => {
     }, 1000);
     return () => window.clearTimeout(timer);
   }, [smsCooldown]);
+
+  useEffect(() => {
+    if (authMode === 'sms' && smsStep === 'code') {
+      window.setTimeout(() => {
+        otpInputRef.current?.focus();
+      }, 60);
+    }
+  }, [authMode, smsStep]);
 
   const handleVersionTap = () => {
     tapCountRef.current += 1;
@@ -150,11 +176,10 @@ const Auth = (_props: StateProps) => {
     setIsChecking(false);
   };
 
-  const handleSendSmsCode = async () => {
-    if (isSendingSms || smsCooldown > 0 || isSubmitting) return;
+  const requestSmsCode = async (advanceStep = true) => {
+    if (isSendingSms || isSubmitting) return;
     setErrorMsg('');
     setIsNetError(false);
-    setSmsNotice('');
 
     const cleanPhone = normalizeCnPhone(phone);
     if (!/^1[3-9]\d{9}$/.test(cleanPhone)) {
@@ -162,15 +187,29 @@ const Auth = (_props: StateProps) => {
       return;
     }
 
+    // If a valid code was already just sent to this exact phone, advance straight to code entry
+    if (advanceStep && smsCooldown > 0 && lastSentPhone === cleanPhone) {
+      setPhone(cleanPhone);
+      setSmsStep('code');
+      return;
+    }
+    if (smsCooldown > 0) return;
+
     const activeServer = getServerBaseUrl();
     setIsSendingSms(true);
     try {
-      const res = await fdbClient.sendRegisterSmsCode(cleanPhone, activeServer);
+      const res = await fdbClient.sendRegisterSmsCode(cleanPhone, activeServer, 'login_or_register');
       const cooldown = res?.cooldown_sec && res.cooldown_sec > 0 ? res.cooldown_sec : 60;
       const expireMins = Math.max(1, Math.round((res?.expires_in_sec || 300) / 60));
       setPhone(cleanPhone);
+      setLastSentPhone(cleanPhone);
       setSmsCooldown(cooldown);
-      setSmsNotice(`验证码已发送至 ${cleanPhone.slice(0, 3)}****${cleanPhone.slice(-4)}，${expireMins} 分钟内有效`);
+      setSmsCode('');
+      lastSubmittedCodeRef.current = '';
+      setSmsNotice(`验证码已发送至 +86 ${maskCnPhone(cleanPhone)}，${expireMins} 分钟内有效`);
+      if (advanceStep) {
+        setSmsStep('code');
+      }
     } catch (err: any) {
       setIsNetError(isLikelyNetworkError(err));
       setErrorMsg(formatFriendlyError(err));
@@ -179,15 +218,76 @@ const Auth = (_props: StateProps) => {
     }
   };
 
-  const handleSubmit = async (e: FormEvent) => {
+  const submitSmsVerification = async (codeOverride?: string) => {
+    if (isSubmitting) return;
+    const cleanPhone = normalizeCnPhone(phone);
+    const cleanCode = (codeOverride ?? smsCode).replace(/\D/g, '').slice(0, 6);
+
+    if (!/^1[3-9]\d{9}$/.test(cleanPhone)) {
+      setErrorMsg('请输入正确的 11 位中国大陆手机号');
+      setSmsStep('phone');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setErrorMsg('请输入完整的 6 位短信验证码');
+      return;
+    }
+
+    lastSubmittedCodeRef.current = cleanCode;
+    setErrorMsg('');
+    setIsNetError(false);
+    setIsSubmitting(true);
+    try {
+      await fdbClient.smsLoginOrRegister({
+        phone: cleanPhone,
+        code: cleanCode,
+        inviteCode: inviteCode.trim() || undefined,
+        serverUrl: getServerBaseUrl(),
+      });
+    } catch (err: any) {
+      lastSubmittedCodeRef.current = '';
+      setIsNetError(isLikelyNetworkError(err));
+      setErrorMsg(formatFriendlyError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSmsPhoneSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void requestSmsCode(true);
+  };
+
+  const handleSmsCodeSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitSmsVerification();
+  };
+
+  const handleOtpInput = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 6);
+    setSmsCode(digits);
+    if (errorMsg) {
+      setErrorMsg('');
+      setIsNetError(false);
+    }
+    if (digits.length < 6) {
+      lastSubmittedCodeRef.current = '';
+      return;
+    }
+    if (digits.length === 6 && !isSubmitting && lastSubmittedCodeRef.current !== digits) {
+      void submitSmsVerification(digits);
+    }
+  };
+
+  const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setIsNetError(false);
 
     const activeServer = getServerBaseUrl();
-    const isRegisterMode = canRegister && mode === 'register';
+    const isRegister = canPasswordRegister && passwordSubMode === 'register';
 
-    if (!isRegisterMode) {
+    if (!isRegister) {
       if (!username.trim() || !password) {
         setErrorMsg('请输入账号和密码');
         return;
@@ -208,29 +308,15 @@ const Auth = (_props: StateProps) => {
       return;
     }
 
-    const cleanPhone = normalizeCnPhone(phone);
-    const cleanCode = smsCode.trim();
     const cleanUsername = username.trim();
-
-    if (showSmsRegister && smsRegisterRequired) {
-      if (!/^1[3-9]\d{9}$/.test(cleanPhone)) {
-        setErrorMsg('请输入正确的 11 位中国大陆手机号');
-        return;
-      }
-      if (!/^\d{6}$/.test(cleanCode)) {
-        setErrorMsg('请输入 6 位短信验证码');
-        return;
-      }
-    } else if (!cleanUsername && (!showSmsRegister || !cleanPhone)) {
-      setErrorMsg(showSmsRegister ? '请输入账号或手机号' : '请输入账号 / 用户名');
+    if (!cleanUsername) {
+      setErrorMsg('请输入账号或用户名');
       return;
     }
-
     if (!password) {
       setErrorMsg('请输入登录密码');
       return;
     }
-
     if (needsInvite && !inviteCode.trim()) {
       setErrorMsg('请输入管理员 6 位邀请码');
       return;
@@ -240,10 +326,8 @@ const Auth = (_props: StateProps) => {
     try {
       await fdbClient.register({
         username: cleanUsername,
-        phone: showSmsRegister && cleanPhone ? cleanPhone : undefined,
-        smsCode: showSmsRegister && cleanCode ? cleanCode : undefined,
         password,
-        nickname: nickname.trim() || cleanUsername || cleanPhone,
+        nickname: nickname.trim() || cleanUsername,
         inviteCode: inviteCode.trim(),
         serverUrl: activeServer,
       });
@@ -255,7 +339,21 @@ const Auth = (_props: StateProps) => {
     }
   };
 
-  const isRegisterMode = canRegister && mode === 'register';
+  const switchToPasswordMode = () => {
+    setAuthMode('password');
+    setPasswordSubMode('login');
+    setErrorMsg('');
+    setIsNetError(false);
+  };
+
+  const switchToSmsMode = () => {
+    setAuthMode('sms');
+    setSmsStep('phone');
+    setErrorMsg('');
+    setIsNetError(false);
+  };
+
+  const cleanPhonePreview = normalizeCnPhone(phone);
 
   return (
     <div
@@ -271,215 +369,344 @@ const Auth = (_props: StateProps) => {
           />
         </div>
 
-        <h1 className="FdbAuth__title">发电报</h1>
+        <h1 className="FdbAuth__title">
+          {authMode === 'sms' && smsStep === 'code' ? '输入验证码' : '发电报'}
+        </h1>
         <p className="FdbAuth__subtitle">
-          安全、极速的私有加密即时通讯
+          {authMode === 'sms'
+            ? (smsStep === 'phone'
+              ? '输入手机号快捷登录，未注册将自动创建账号'
+              : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`)
+            : (passwordSubMode === 'register' && canPasswordRegister
+              ? '创建您的发电报专属账号'
+              : '管理员与老用户账号密码登录')}
         </p>
 
-        {canRegister && (
-          <div className="FdbAuth__tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'login'}
-              className={`FdbAuth__tab ${mode === 'login' ? 'FdbAuth__tab--active' : ''}`}
-              onClick={() => {
-                setMode('login');
-                setErrorMsg('');
-                setSmsNotice('');
-                setIsNetError(false);
-              }}
-            >
-              账号登录
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'register'}
-              className={`FdbAuth__tab ${mode === 'register' ? 'FdbAuth__tab--active' : ''}`}
-              onClick={() => {
-                setMode('register');
-                setErrorMsg('');
-                setIsNetError(false);
-              }}
-            >
-              注册新号
-            </button>
-          </div>
-        )}
-
-        <form className="FdbAuth__form" onSubmit={handleSubmit}>
-          {isRegisterMode && showSmsRegister && (
-            <>
-              <div className="FdbAuth__field">
-                <label className="FdbAuth__label" htmlFor="fdb-phone">
-                  {smsRegisterRequired ? '手机号（必填）' : '手机号（接收短信验证码）'}
-                </label>
-                <div className="FdbAuth__smsRow">
-                  <input
-                    id="fdb-phone"
-                    name="phone"
-                    type="tel"
-                    inputMode="numeric"
-                    autoComplete="tel"
-                    maxLength={20}
-                    className="FdbAuth__input"
-                    placeholder="请输入 11 位手机号"
-                    value={phone}
-                    onInput={(e) => setPhone((e.target as HTMLInputElement).value)}
-                    disabled={isSubmitting}
-                  />
-                  <button
-                    type="button"
-                    className="FdbAuth__smsBtn"
-                    onClick={() => void handleSendSmsCode()}
-                    disabled={isSubmitting || isSendingSms || smsCooldown > 0}
-                  >
-                    {isSendingSms
-                      ? '发送中…'
-                      : (smsCooldown > 0 ? `${smsCooldown}s 后重发` : '获取验证码')}
-                  </button>
-                </div>
-              </div>
-
-              <div className="FdbAuth__field">
-                <label className="FdbAuth__label" htmlFor="fdb-sms-code">
-                  {smsRegisterRequired ? '6 位短信验证码（必填）' : '6 位短信验证码'}
-                </label>
-                <input
-                  id="fdb-sms-code"
-                  name="smsCode"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={6}
-                  className="FdbAuth__input"
-                  placeholder="请输入 6 位短信验证码"
-                  value={smsCode}
-                  onInput={(e) => {
-                    const digits = (e.target as HTMLInputElement).value.replace(/\D/g, '').slice(0, 6);
-                    setSmsCode(digits);
-                  }}
-                  disabled={isSubmitting}
-                />
-                {smsNotice && (
-                  <div className="FdbAuth__notice" role="status">
-                    {smsNotice}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-
-          <div className="FdbAuth__field">
-            <label className="FdbAuth__label" htmlFor="fdb-username">
-              {isRegisterMode
-                ? (showSmsRegister && smsRegisterRequired ? '账号 / 用户名（选填）' : '账号 / 用户名 / 手机号')
-                : '账号 / 用户名 / 手机号'}
-            </label>
-            <input
-              id="fdb-username"
-              name="username"
-              type="text"
-              autoComplete="username"
-              className="FdbAuth__input"
-              placeholder={
-                isRegisterMode && showSmsRegister && smsRegisterRequired
-                  ? '账号/用户名（留空默认用手机号）'
-                  : '账号 / 用户名 / 手机号'
-              }
-              value={username}
-              onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
-              disabled={isSubmitting}
-            />
-          </div>
-
-          {isRegisterMode && (
+        {authMode === 'sms' && smsStep === 'phone' && (
+          <form className="FdbAuth__form" onSubmit={handleSmsPhoneSubmit}>
             <div className="FdbAuth__field">
-              <label className="FdbAuth__label" htmlFor="fdb-nickname">显示昵称</label>
-              <input
-                id="fdb-nickname"
-                name="nickname"
-                type="text"
-                className="FdbAuth__input"
-                placeholder="聊天中展示的昵称"
-                value={nickname}
-                onInput={(e) => setNickname((e.target as HTMLInputElement).value)}
-                disabled={isSubmitting}
-              />
+              <label className="FdbAuth__label" htmlFor="fdb-phone">
+                手机号码
+              </label>
+              <div className="FdbAuth__phoneGroup">
+                <span className="FdbAuth__phonePrefix" aria-hidden="true">+86</span>
+                <input
+                  id="fdb-phone"
+                  name="phone"
+                  type="tel"
+                  inputMode="numeric"
+                  autoComplete="tel"
+                  maxLength={20}
+                  className="FdbAuth__phoneInput"
+                  placeholder="请输入 11 位手机号"
+                  value={phone}
+                  onInput={(e) => {
+                    setPhone((e.target as HTMLInputElement).value);
+                    if (errorMsg) {
+                      setErrorMsg('');
+                      setIsNetError(false);
+                    }
+                  }}
+                  disabled={isSendingSms || isSubmitting}
+                />
+              </div>
             </div>
-          )}
 
-          <div className="FdbAuth__field">
-            <label className="FdbAuth__label" htmlFor="fdb-password">登录密码</label>
-            <input
-              id="fdb-password"
-              name="password"
-              type="password"
-              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-              className="FdbAuth__input"
-              placeholder="请输入登录密码"
-              value={password}
-              onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
-              disabled={isSubmitting}
-            />
-          </div>
-
-          {isRegisterMode && (
             <div className="FdbAuth__field">
               <label className="FdbAuth__label" htmlFor="fdb-invite">
-                {needsInvite
-                  ? '管理员 6 位邀请码（必填）'
-                  : '管理员 6 位邀请码（选填，填了自动加管理员）'}
+                {needsInvite ? '邀请码（必填）' : '邀请码（选填）'}
               </label>
               <input
                 id="fdb-invite"
                 name="inviteCode"
                 type="text"
+                maxLength={16}
                 className="FdbAuth__input"
-                placeholder={
-                  needsInvite
-                    ? '请输入管理员的 6 位专属邀请码'
-                    : '填写后注册成功自动加该管理员为好友'
-                }
+                placeholder={needsInvite ? '请输入 6 位邀请码' : '选填，填写后自动关联专属联系人'}
                 value={inviteCode}
                 onInput={(e) => setInviteCode((e.target as HTMLInputElement).value)}
+                disabled={isSendingSms || isSubmitting}
+              />
+            </div>
+
+            {errorMsg && (
+              <div className="FdbAuth__error" role="alert">
+                <div>{errorMsg}</div>
+                {isNetError && (
+                  <button
+                    type="button"
+                    className="FdbAuth__smallBtn FdbAuth__diagBtn"
+                    onClick={() => {
+                      const cur = getServerBaseUrl();
+                      setServerUrl(cur);
+                      setShowRouteModal(true);
+                      void handleAutoDiscover();
+                    }}
+                  >
+                    一键测速诊断
+                  </button>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="FdbAuth__submit"
+              disabled={isSendingSms || isSubmitting}
+            >
+              {isSendingSms ? '正在发送验证码…' : '下一步 / 获取验证码'}
+            </button>
+
+            <div className="FdbAuth__switchRow">
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToPasswordMode}
+                disabled={isSendingSms || isSubmitting}
+              >
+                使用账号密码登录
+              </button>
+            </div>
+          </form>
+        )}
+
+        {authMode === 'sms' && smsStep === 'code' && (
+          <form className="FdbAuth__form" onSubmit={handleSmsCodeSubmit}>
+            <div className="FdbAuth__phonePill">
+              <span className="FdbAuth__phonePillNum">+86 {maskCnPhone(cleanPhonePreview)}</span>
+              <button
+                type="button"
+                className="FdbAuth__inlineLink"
+                onClick={() => {
+                  setSmsStep('phone');
+                  setSmsCode('');
+                  lastSubmittedCodeRef.current = '';
+                  setErrorMsg('');
+                  setIsNetError(false);
+                }}
+                disabled={isSubmitting}
+              >
+                修改手机号
+              </button>
+            </div>
+
+            <div className="FdbAuth__field">
+              <label className="FdbAuth__label" htmlFor="fdb-sms-otp">
+                6 位短信验证码
+              </label>
+              <input
+                ref={otpInputRef}
+                id="fdb-sms-otp"
+                name="smsCode"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                className="FdbAuth__input FdbAuth__otpInput"
+                placeholder="• • • • • •"
+                value={smsCode}
+                onInput={(e) => handleOtpInput((e.target as HTMLInputElement).value)}
+                disabled={isSubmitting}
+              />
+              <div className="FdbAuth__otpMeta">
+                <span className="FdbAuth__otpHint">
+                  {smsNotice || '输入第 6 位验证码后自动登录'}
+                </span>
+                <button
+                  type="button"
+                  className="FdbAuth__inlineLink"
+                  onClick={() => void requestSmsCode(false)}
+                  disabled={isSendingSms || isSubmitting || smsCooldown > 0}
+                >
+                  {isSendingSms
+                    ? '发送中…'
+                    : (smsCooldown > 0 ? `${smsCooldown}s 后重发` : '重新获取')}
+                </button>
+              </div>
+            </div>
+
+            {errorMsg && (
+              <div className="FdbAuth__error" role="alert">
+                <div>{errorMsg}</div>
+                {isNetError && (
+                  <button
+                    type="button"
+                    className="FdbAuth__smallBtn FdbAuth__diagBtn"
+                    onClick={() => {
+                      const cur = getServerBaseUrl();
+                      setServerUrl(cur);
+                      setShowRouteModal(true);
+                      void handleAutoDiscover();
+                    }}
+                  >
+                    一键测速诊断
+                  </button>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="FdbAuth__submit"
+              disabled={isSubmitting || smsCode.length < 6}
+            >
+              {isSubmitting ? '正在验证并进入…' : '确认登录'}
+            </button>
+
+            <div className="FdbAuth__switchRow">
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToPasswordMode}
+                disabled={isSubmitting}
+              >
+                使用账号密码登录
+              </button>
+            </div>
+          </form>
+        )}
+
+        {authMode === 'password' && (
+          <form className="FdbAuth__form" onSubmit={handlePasswordSubmit}>
+            {canPasswordRegister && (
+              <div className="FdbAuth__tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={passwordSubMode === 'login'}
+                  className={`FdbAuth__tab ${passwordSubMode === 'login' ? 'FdbAuth__tab--active' : ''}`}
+                  onClick={() => {
+                    setPasswordSubMode('login');
+                    setErrorMsg('');
+                    setIsNetError(false);
+                  }}
+                >
+                  账号登录
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={passwordSubMode === 'register'}
+                  className={`FdbAuth__tab ${passwordSubMode === 'register' ? 'FdbAuth__tab--active' : ''}`}
+                  onClick={() => {
+                    setPasswordSubMode('register');
+                    setErrorMsg('');
+                    setIsNetError(false);
+                  }}
+                >
+                  密码注册
+                </button>
+              </div>
+            )}
+
+            <div className="FdbAuth__field">
+              <label className="FdbAuth__label" htmlFor="fdb-username">
+                账号 / 用户名 / 手机号
+              </label>
+              <input
+                id="fdb-username"
+                name="username"
+                type="text"
+                autoComplete="username"
+                className="FdbAuth__input"
+                placeholder="请输入账号、用户名或手机号"
+                value={username}
+                onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
                 disabled={isSubmitting}
               />
             </div>
-          )}
 
-          {errorMsg && (
-            <div className="FdbAuth__error" role="alert">
-              <div>{errorMsg}</div>
-              {isNetError && (
-                <button
-                  type="button"
-                  className="FdbAuth__smallBtn"
-                  style="margin-top: 8px; font-size: 12px;"
-                  onClick={() => {
-                    const cur = getServerBaseUrl();
-                    setServerUrl(cur);
-                    setShowRouteModal(true);
-                    void handleAutoDiscover();
-                  }}
-                >
-                  一键测速诊断
-                </button>
-              )}
+            {canPasswordRegister && passwordSubMode === 'register' && (
+              <div className="FdbAuth__field">
+                <label className="FdbAuth__label" htmlFor="fdb-nickname">显示昵称</label>
+                <input
+                  id="fdb-nickname"
+                  name="nickname"
+                  type="text"
+                  className="FdbAuth__input"
+                  placeholder="聊天中展示的昵称"
+                  value={nickname}
+                  onInput={(e) => setNickname((e.target as HTMLInputElement).value)}
+                  disabled={isSubmitting}
+                />
+              </div>
+            )}
+
+            <div className="FdbAuth__field">
+              <label className="FdbAuth__label" htmlFor="fdb-password">登录密码</label>
+              <input
+                id="fdb-password"
+                name="password"
+                type="password"
+                autoComplete={passwordSubMode === 'login' ? 'current-password' : 'new-password'}
+                className="FdbAuth__input"
+                placeholder="请输入登录密码"
+                value={password}
+                onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+                disabled={isSubmitting}
+              />
             </div>
-          )}
 
-          <button
-            type="submit"
-            className="FdbAuth__submit"
-            disabled={isSubmitting}
-          >
-            {isSubmitting
-              ? (mode === 'login' ? '正在安全登录…' : '正在创建账号…')
-              : (mode === 'login' ? '登录发电报' : '注册并进入聊天')}
-          </button>
-        </form>
+            {canPasswordRegister && passwordSubMode === 'register' && (
+              <div className="FdbAuth__field">
+                <label className="FdbAuth__label" htmlFor="fdb-pwd-invite">
+                  {needsInvite ? '邀请码（必填）' : '邀请码（选填）'}
+                </label>
+                <input
+                  id="fdb-pwd-invite"
+                  name="inviteCode"
+                  type="text"
+                  className="FdbAuth__input"
+                  placeholder={needsInvite ? '请输入管理员 6 位邀请码' : '选填，填写后自动关联专属联系人'}
+                  value={inviteCode}
+                  onInput={(e) => setInviteCode((e.target as HTMLInputElement).value)}
+                  disabled={isSubmitting}
+                />
+              </div>
+            )}
+
+            {errorMsg && (
+              <div className="FdbAuth__error" role="alert">
+                <div>{errorMsg}</div>
+                {isNetError && (
+                  <button
+                    type="button"
+                    className="FdbAuth__smallBtn FdbAuth__diagBtn"
+                    onClick={() => {
+                      const cur = getServerBaseUrl();
+                      setServerUrl(cur);
+                      setShowRouteModal(true);
+                      void handleAutoDiscover();
+                    }}
+                  >
+                    一键测速诊断
+                  </button>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="FdbAuth__submit"
+              disabled={isSubmitting}
+            >
+              {isSubmitting
+                ? (passwordSubMode === 'register' && canPasswordRegister ? '正在创建账号…' : '正在安全登录…')
+                : (passwordSubMode === 'register' && canPasswordRegister ? '注册并进入聊天' : '登录发电报')}
+            </button>
+
+            <div className="FdbAuth__switchRow">
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToSmsMode}
+                disabled={isSubmitting}
+              >
+                使用手机号验证码登录
+              </button>
+            </div>
+          </form>
+        )}
 
         <div className="FdbAuth__footer">
           <button
@@ -487,7 +714,7 @@ const Auth = (_props: StateProps) => {
             className="FdbAuth__versionBtn"
             onClick={handleVersionTap}
           >
-            发电报 v4.0.5
+            发电报 v4.0.6
           </button>
         </div>
       </div>

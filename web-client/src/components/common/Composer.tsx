@@ -2003,13 +2003,16 @@ const Composer = ({
     if (activeVoiceRecording) {
       const record = await stopRecordingVoice();
       const ttlSeconds = isViewOnceEnabled ? ONE_TIME_MEDIA_TTL_SECONDS : undefined;
-      if (record) {
+      if (record && record.blob && record.blob.size > 0) {
         const { blob, duration, waveform } = record;
         currentAttachments = [await buildAttachment(
           VOICE_RECORDING_FILENAME,
           blob,
           { voice: { duration, waveform }, ttlSeconds },
         )];
+      } else {
+        showNotification({ message: '录音时间太短或麦克风不可用，请重试' });
+        return;
       }
     }
 

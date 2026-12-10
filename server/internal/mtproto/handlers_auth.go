@@ -223,31 +223,62 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
 		}
 		rawPhone := strings.TrimSpace(req.PhoneNumber)
-		if strings.HasPrefix(strings.ToLower(rawPhone), "sms:") {
+		lowPhone := strings.ToLower(rawPhone)
+		mapSMSErr := func(smsErr *api.SMSError) error {
+			rpcCode := smsErr.RPCCode
+			if rpcCode == "" {
+				rpcCode = "SMS_SEND_FAILED"
+			}
+			code := smsErr.Status
+			if strings.HasPrefix(rpcCode, "FLOOD_WAIT_") {
+				code = 420
+			} else if rpcCode == "PHONE_NUMBER_OCCUPIED" || code == 409 {
+				code = 400
+			}
+			return tgerr.New(code, rpcCode)
+		}
+		sendUnifiedSMS := func(mobile, inviteCode string) (bin.Encoder, bool, error) {
 			if g.apiSrv == nil {
 				return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
 			}
-			mobile := strings.TrimSpace(rawPhone[4:])
-			cooldown, smsErr := g.apiSrv.SendRegisterSMSCode(r.ctx, ip, mobile)
+			cooldown, smsErr := g.apiSrv.SendAuthSMSCode(r.ctx, ip, mobile)
 			if smsErr != nil {
-				rpcCode := smsErr.RPCCode
-				if rpcCode == "" {
-					rpcCode = "SMS_SEND_FAILED"
-				}
-				code := smsErr.Status
-				if strings.HasPrefix(rpcCode, "FLOOD_WAIT_") {
-					code = 420
-				} else if rpcCode == "PHONE_NUMBER_OCCUPIED" || code == 409 {
-					code = 400
-				}
-				return nil, true, tgerr.New(code, rpcCode)
+				return nil, true, mapSMSErr(smsErr)
 			}
 			norm, _ := api.NormalizeChinaPhone(mobile)
+			return &tg.AuthSentCode{
+				Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
+				PhoneCodeHash: "fdb-sms-auth:" + norm + "|" + strings.TrimSpace(inviteCode),
+				Timeout:       cooldown,
+			}, true, nil
+		}
+		if strings.HasPrefix(lowPhone, "sms-auth:") {
+			rest := strings.TrimSpace(rawPhone[len("sms-auth:"):])
+			mobile, inviteCode, _ := strings.Cut(rest, "|")
+			return sendUnifiedSMS(strings.TrimSpace(mobile), strings.TrimSpace(inviteCode))
+		}
+		if strings.HasPrefix(lowPhone, "sms:") {
+			rest := strings.TrimSpace(rawPhone[len("sms:"):])
+			if strings.Contains(rest, "|") {
+				mobile, inviteCode, _ := strings.Cut(rest, "|")
+				return sendUnifiedSMS(strings.TrimSpace(mobile), strings.TrimSpace(inviteCode))
+			}
+			if g.apiSrv == nil {
+				return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
+			}
+			cooldown, smsErr := g.apiSrv.SendRegisterSMSCode(r.ctx, ip, rest)
+			if smsErr != nil {
+				return nil, true, mapSMSErr(smsErr)
+			}
+			norm, _ := api.NormalizeChinaPhone(rest)
 			return &tg.AuthSentCode{
 				Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
 				PhoneCodeHash: "fdb-sms:" + norm,
 				Timeout:       cooldown,
 			}, true, nil
+		}
+		if norm, ok := api.NormalizeChinaPhone(rawPhone); ok {
+			return sendUnifiedSMS(norm, "")
 		}
 		return &tg.AuthSentCode{
 			Type:          &tg.AuthSentCodeTypeApp{Length: 6},
@@ -261,6 +292,51 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, err
 		}
 		ip := g.remoteIP(r)
+		if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms-auth:") {
+			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms-auth:")
+			normPhone, inviteCode, _ := strings.Cut(rest, "|")
+			normPhone = strings.TrimSpace(normPhone)
+			if normPhone == "" {
+				normPhone = strings.TrimSpace(req.PhoneNumber)
+			}
+			if !g.checkSignInAllowed(ip, normPhone) {
+				return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+			}
+			if g.apiSrv == nil {
+				return nil, true, tgerr.New(500, "SIGNUP_SERVICE_UNAVAILABLE")
+			}
+			res, err := g.apiSrv.LoginOrRegisterWithSMS(r.ctx, api.SMSAuthInput{
+				Phone:      normPhone,
+				SMSCode:    strings.TrimSpace(req.PhoneCode),
+				InviteCode: strings.TrimSpace(inviteCode),
+			})
+			if err != nil {
+				g.recordSignInFailure(ip, normPhone)
+				var regErr *api.RegisterError
+				if errors.As(err, &regErr) {
+					rpcCode := regErr.RPCCode
+					if rpcCode == "" {
+						rpcCode = "PHONE_CODE_INVALID"
+					}
+					code := regErr.Status
+					if strings.HasPrefix(rpcCode, "FLOOD_WAIT_") {
+						code = 420
+					} else if rpcCode == "PHONE_NUMBER_OCCUPIED" || code == 409 {
+						code = 400
+					}
+					return nil, true, tgerr.New(code, rpcCode)
+				}
+				return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
+			}
+			g.idMap.RegisterUser(res.User)
+			g.bindSessionUser(r.ctx, r.session, res.User.UID)
+			g.recordMTProtoUserSession(r, res.User.UID)
+			log.Printf("[mtproto] auth.signIn(sms-auth) ok uid=%s new=%v remote=%s key=%d", res.User.UID, res.IsNewUser, ip, r.session.AuthKeyID64)
+			return &tg.AuthAuthorization{
+				User: g.mapUser(r.ctx, res.User, res.User.UID, true),
+			}, true, nil
+		}
+
 		login := strings.TrimSpace(req.PhoneNumber)
 		password := req.PhoneCode
 		if !g.checkSignInAllowed(ip, login) {

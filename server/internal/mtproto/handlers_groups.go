@@ -505,6 +505,13 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "CHAT_EDIT_FAILED")
 		}
+		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+			GroupID:   gid,
+			ActorUID:  me.UID,
+			Action:    "change_title",
+			PrevValue: grp.Name,
+			NewValue:  title,
+		})
 		ch := g.mapChannel(r.ctx, updated, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
@@ -537,6 +544,13 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if _, err := g.store.UpdateGroupSettings(r.ctx, grp.GroupID, nil, &about, nil, nil, nil, nil); err != nil {
 			return nil, true, tgerr.New(500, "CHAT_ABOUT_FAILED")
 		}
+		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+			GroupID:   grp.GroupID,
+			ActorUID:  me.UID,
+			Action:    "change_about",
+			PrevValue: grp.Description,
+			NewValue:  about,
+		})
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesEditChatDefaultBannedRightsRequestTypeID:
@@ -612,6 +626,13 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "CHAT_PHOTO_FAILED")
 		}
+		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+			GroupID:   gid,
+			ActorUID:  me.UID,
+			Action:    "change_photo",
+			PrevValue: grp.AvatarURL,
+			NewValue:  avatarURL,
+		})
 		ch := g.mapChannel(r.ctx, updated, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
@@ -651,11 +672,24 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if req.BannedRights.ViewMessages {
 			// Kick / ban from group
 			_ = g.store.RemoveGroupMember(r.ctx, gid, targetRP.TargetID)
+			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+				GroupID:   gid,
+				ActorUID:  me.UID,
+				Action:    "kick",
+				TargetUID: targetRP.TargetID,
+			})
 		} else {
 			// Granular restrictions (mute, no media, no stickers, no links, timed until_date)
 			muted := req.BannedRights.SendMessages
 			brJSON, until := encodeChatBannedRights(req.BannedRights)
 			_ = g.store.UpdateGroupMemberBannedRights(r.ctx, gid, targetRP.TargetID, muted, brJSON, until)
+			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+				GroupID:   gid,
+				ActorUID:  me.UID,
+				Action:    "ban",
+				TargetUID: targetRP.TargetID,
+				NewValue:  brJSON,
+			})
 		}
 		grpAfter, _ := g.store.GetGroup(r.ctx, gid)
 		var chats []tg.ChatClass

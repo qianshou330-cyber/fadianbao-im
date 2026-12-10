@@ -297,11 +297,37 @@ type uploadKey struct {
 	FileID      int64
 }
 
+type uploadPartLoc struct {
+	offset int64
+	length int
+}
+
 type uploadBuffer struct {
-	parts      map[int][]byte
-	totalParts int
-	totalBytes int64
-	createdAt  time.Time
+	parts         map[int][]byte
+	partLocs      map[int]uploadPartLoc
+	spillFile     *os.File
+	spillPath     string
+	spillWriteOff int64
+	totalParts    int
+	totalBytes    int64
+	committing    int
+	createdAt     time.Time
+}
+
+func (b *uploadBuffer) cleanup() {
+	if b == nil {
+		return
+	}
+	b.parts = nil
+	b.partLocs = nil
+	if b.spillFile != nil {
+		_ = b.spillFile.Close()
+		b.spillFile = nil
+	}
+	if b.spillPath != "" {
+		_ = os.Remove(b.spillPath)
+		b.spillPath = ""
+	}
 }
 
 // Options configures optional overrides (used in tests and embedded startup).
@@ -664,6 +690,7 @@ func (g *Gateway) ListenAndServe(ctx context.Context, addr string) error {
 
 func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 	defer ln.Close()
+	defer g.cleanupAllUploads()
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -1640,6 +1667,10 @@ func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
 	}
 	// 4b. Group/Channel Management, Invites, History Clear & Dialog Pin/Archive RPCs
 	if res, handled, err := g.handleGroupsRPC(r, id); handled {
+		return res, err
+	}
+	// 4c. Round 4 Parity RPCs (chatlists.*, forum topics, stories.*, wallpapers/themes, birthday, adminLog)
+	if res, handled, err := g.handleParityRPC(r, id); handled {
 		return res, err
 	}
 	// 5. Media Upload & Download RPCs

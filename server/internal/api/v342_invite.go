@@ -211,62 +211,227 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 
 	if matchedInv != nil && inviterAdmin != nil {
 		res.InviteCodeUsed = matchedInv.Code
-		// Consume invite code AFTER CreateUser succeeds so username conflicts never waste uses.
-		if err := s.store.ConsumeInviteCode(ctx, matchedInv.Code); err != nil {
-			// Best-effort: if concurrent race exhausted max_uses, still keep registration consistent.
-			_ = err
-		}
-		// 1. Automatically establish mutual friendship with the admin (bypassing allow_add_contact=false).
-		_ = s.store.AddFriend(ctx, u.UID, inviterAdmin.UID, "")
-
-		// Push new user profile to online admin so admin client resolves name/avatar immediately.
-		if s.hub != nil {
-			uCopy := *u
-			uCopy.PasswordHash = ""
-			userPayload, _ := json.Marshal(map[string]any{
-				"user":              uCopy,
-				"auto_added_friend": true,
-				"invite_code":       matchedInv.Code,
-			})
-			s.hub.PushToUIDs([]string{inviterAdmin.UID}, wshub.Event{
-				Type:      "user.updated",
-				FromUID:   u.UID,
-				Payload:   userPayload,
-				Timestamp: time.Now().UnixMilli(),
-			})
-		}
-
-		// 2. Automatically send greeting DM from the newly registered user to the admin.
-		greetingText := renderInviteGreeting(settings.InviteGreetingTemplate, u, matchedInv.Code)
-		msgID := uuid.NewString()
-		payloadMap := map[string]any{
-			"type":              models.MsgTypeText,
-			"text":              greetingText,
-			"message_id":        msgID,
-			"from_uid":          u.UID,
-			"from_name":         u.Nickname,
-			"from_username":     u.Username,
-			"auto_added_friend": true,
-			"invite_code":       matchedInv.Code,
-			"sent_at":           time.Now().UTC().Format(time.RFC3339),
-		}
-		payloadBytes, _ := json.Marshal(payloadMap)
-		audit := &models.AuditMessage{
-			MessageID:   msgID,
-			ChannelID:   auditChannelKey(u.UID, inviterAdmin.UID, models.ChannelTypePerson),
-			ChannelType: models.ChannelTypePerson,
-			FromUID:     u.UID,
-			MsgType:     models.MsgTypeText,
-			PayloadJSON: string(payloadBytes),
-		}
-		if err := s.store.SaveAuditMessage(ctx, audit); err == nil {
-			res.GreetingMessage = audit
-			if s.messenger != nil {
-				_ = s.messenger.SendMessage(ctx, u.UID, inviterAdmin.UID, models.ChannelTypePerson, payloadBytes)
-			}
-		}
+		res.GreetingMessage = s.applyPostInviteRegistration(ctx, settings, u, matchedInv, inviterAdmin)
 	}
 
+	return res, nil
+}
+
+// SMSAuthInput is shared by REST (/api/v1/auth/sms/login-or-register) and MTProto auth.signIn (fdb-sms-auth:*).
+type SMSAuthInput struct {
+	Phone      string
+	SMSCode    string
+	InviteCode string
+}
+
+// SMSAuthResult returns the authenticated (or auto-registered) user and invite metadata.
+type SMSAuthResult struct {
+	User            *models.User
+	IsNewUser       bool
+	InviterAdmin    *models.User
+	InviteCodeUsed  string
+	GreetingMessage *models.AuditMessage
+}
+
+func generateRandomPassword(length int) string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$"
+	if length < 12 {
+		length = 16
+	}
+	out := make([]byte, length)
+	max := big.NewInt(int64(len(alphabet)))
+	for i := 0; i < length; i++ {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			out[i] = alphabet[int(time.Now().UnixNano()+int64(i))%len(alphabet)]
+		} else {
+			out[i] = alphabet[n.Int64()]
+		}
+	}
+	return string(out)
+}
+
+func (s *Server) applyPostInviteRegistration(ctx context.Context, settings models.SystemSettings, u *models.User, matchedInv *models.InviteCode, inviterAdmin *models.User) *models.AuditMessage {
+	if matchedInv == nil || inviterAdmin == nil || u == nil {
+		return nil
+	}
+	if err := s.store.ConsumeInviteCode(ctx, matchedInv.Code); err != nil {
+		_ = err
+	}
+	_ = s.store.AddFriend(ctx, u.UID, inviterAdmin.UID, "")
+
+	if s.hub != nil {
+		uCopy := *u
+		uCopy.PasswordHash = ""
+		userPayload, _ := json.Marshal(map[string]any{
+			"user":              uCopy,
+			"auto_added_friend": true,
+			"invite_code":       matchedInv.Code,
+		})
+		s.hub.PushToUIDs([]string{inviterAdmin.UID}, wshub.Event{
+			Type:      "user.updated",
+			FromUID:   u.UID,
+			Payload:   userPayload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+
+	greetingText := renderInviteGreeting(settings.InviteGreetingTemplate, u, matchedInv.Code)
+	msgID := uuid.NewString()
+	payloadMap := map[string]any{
+		"type":              models.MsgTypeText,
+		"text":              greetingText,
+		"message_id":        msgID,
+		"from_uid":          u.UID,
+		"from_name":         u.Nickname,
+		"from_username":     u.Username,
+		"auto_added_friend": true,
+		"invite_code":       matchedInv.Code,
+		"sent_at":           time.Now().UTC().Format(time.RFC3339),
+	}
+	payloadBytes, _ := json.Marshal(payloadMap)
+	audit := &models.AuditMessage{
+		MessageID:   msgID,
+		ChannelID:   auditChannelKey(u.UID, inviterAdmin.UID, models.ChannelTypePerson),
+		ChannelType: models.ChannelTypePerson,
+		FromUID:     u.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: string(payloadBytes),
+	}
+	if err := s.store.SaveAuditMessage(ctx, audit); err == nil {
+		if s.messenger != nil {
+			_ = s.messenger.SendMessage(ctx, u.UID, inviterAdmin.UID, models.ChannelTypePerson, payloadBytes)
+		}
+		return audit
+	}
+	return nil
+}
+
+// LoginOrRegisterWithSMS verifies a 6-digit SMS OTP and either logs in the existing mobile user
+// or automatically creates a clean account (with optional admin invite binding & welcome greeting).
+func (s *Server) LoginOrRegisterWithSMS(ctx context.Context, in SMSAuthInput) (*SMSAuthResult, error) {
+	phone, ok := NormalizeChinaPhone(in.Phone)
+	if !ok {
+		return nil, &RegisterError{Status: http.StatusBadRequest, RPCCode: "PHONE_NUMBER_INVALID", Message: "请输入正确的 11 位中国大陆手机号"}
+	}
+	smsCode := strings.TrimSpace(in.SMSCode)
+	inviteCode := strings.TrimSpace(in.InviteCode)
+	if smsCode == "" {
+		return nil, &RegisterError{Status: http.StatusBadRequest, RPCCode: "SMS_REQUIRED", Message: "请输入 6 位短信验证码"}
+	}
+
+	unlockPhone := s.lockPhoneReg(phone)
+	defer unlockPhone()
+
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
+	}
+	smsCfg := resolveSMSConfig(settings, s.cfg)
+	if !smsCfg.Enabled || !smsCfg.isConfigured() {
+		return nil, &RegisterError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "短信验证服务暂未启用或未配置，请联系管理员"}
+	}
+
+	if smsErr := s.VerifyRegisterSMSCode(phone, smsCode); smsErr != nil {
+		return nil, &RegisterError{Status: smsErr.Status, RPCCode: smsErr.RPCCode, Message: smsErr.Message}
+	}
+
+	// 1. Existing user -> consume OTP and log straight in!
+	var existing *models.User
+	if u, err := s.store.GetUserByPhone(ctx, phone); err == nil && u != nil {
+		existing = u
+	} else if u, err := s.store.GetUserByUsernameOrPhone(ctx, phone); err == nil && u != nil {
+		existing = u
+	}
+	if existing != nil {
+		if existing.Status != "active" {
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "PHONE_NUMBER_BANNED", Message: "账号已被管理员禁用"}
+		}
+		s.ConsumeRegisterSMSCode(phone)
+		return &SMSAuthResult{
+			User:      existing,
+			IsNewUser: false,
+		}, nil
+	}
+
+	// 2. Unregistered mobile -> auto-register cleanly!
+	if !settings.Features.AllowUserRegister || settings.RegistrationMode == models.RegModeAdminOnly {
+		return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "管理员已关闭自助注册功能"}
+	}
+	if (settings.RegistrationMode == models.RegModeInviteOnly || settings.RegistrationMode == models.RegModeSMSAndInvite) && inviteCode == "" {
+		return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_REQUIRED", Message: "需要填写管理员邀请码才能注册"}
+	}
+
+	var matchedInv *models.InviteCode
+	var inviterAdmin *models.User
+	if inviteCode != "" {
+		inv, err := s.store.GetInviteCode(ctx, inviteCode)
+		if err != nil || inv == nil || !inv.Enabled || inv.UsedCount >= inv.MaxUses {
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "邀请码无效、已过期或已用完"}
+		}
+		if inv.ExpiresAt != nil && inv.ExpiresAt.Before(time.Now()) {
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "邀请码已过期"}
+		}
+		owner, err := s.store.GetUserByUID(ctx, inv.CreatedBy)
+		if err != nil || owner == nil || owner.Status != "active" || !models.IsAdminRole(owner.Role) {
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "该邀请码无效（仅管理员邀请码可用）"}
+		}
+		matchedInv = inv
+		inviterAdmin = owner
+	}
+
+	randomPw := generateRandomPassword(16)
+	hash, err := bcrypt.GenerateFromPassword([]byte(randomPw), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: "hash error"}
+	}
+
+	username := "u" + phone
+	for attempt := 0; attempt < 5; attempt++ {
+		if cand, err := s.store.GetUserByUsernameOrPhone(ctx, username); err != nil || cand == nil {
+			break
+		}
+		username = "u" + phone + "_" + randomHex(2)
+	}
+	defaultNick := "用户" + phone[len(phone)-4:]
+
+	u := &models.User{
+		UID:           "u_" + randomHex(6),
+		Username:      username,
+		Phone:         phone,
+		Nickname:      defaultNick,
+		PasswordHash:  string(hash),
+		Role:          models.RoleMember,
+		Status:        "active",
+		OnlinePrivacy: "everyone",
+	}
+	if matchedInv != nil && inviterAdmin != nil {
+		u.InvitedByUID = inviterAdmin.UID
+		u.InvitedByCode = matchedInv.Code
+	}
+
+	if err := s.store.CreateUser(ctx, u); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			// Retry once with random username suffix in case of username collision
+			u.Username = "u" + phone + "_" + randomHex(3)
+			if err2 := s.store.CreateUser(ctx, u); err2 != nil {
+				return nil, &RegisterError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被占用"}
+			}
+		} else {
+			return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
+		}
+	}
+	s.ConsumeRegisterSMSCode(phone)
+
+	res := &SMSAuthResult{
+		User:         u,
+		IsNewUser:    true,
+		InviterAdmin: inviterAdmin,
+	}
+	if matchedInv != nil && inviterAdmin != nil {
+		res.InviteCodeUsed = matchedInv.Code
+		res.GreetingMessage = s.applyPostInviteRegistration(ctx, settings, u, matchedInv, inviterAdmin)
+	}
 	return res, nil
 }
 

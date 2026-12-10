@@ -92,9 +92,11 @@ type MemoryStore struct {
 	mtprotoAuthKeys    map[int64]*models.MTProtoAuthKey                  // authKeyID -> key
 	mtprotoMsgGoToTG   map[string]int                                    // goMsgID -> tgMsgID
 	mtprotoMsgTGToGo   map[int]string                                    // tgMsgID -> goMsgID
-	mtprotoNextMsgID   int
-	mtprotoFileGoToTG  map[string]int64                                  // goFileID -> tgFileID
-	mtprotoFileTGToGo  map[int64]string                                  // tgFileID -> goFileID
+	mtprotoNextMsgID      int
+	mtprotoFileGoToTG     map[string]int64                       // goFileID -> tgFileID
+	mtprotoFileTGToGo     map[int64]string                       // tgFileID -> goFileID
+	channelAdminLogs      map[string][]models.ChannelAdminLog    // groupID -> events
+	nextChannelAdminLogID int64
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -861,8 +863,13 @@ func (m *MemoryStore) SaveMediaFile(_ context.Context, mf *models.MediaFile) err
 		if m.mediaBySHA256 == nil {
 			m.mediaBySHA256 = make(map[string]string)
 		}
-		if _, exists := m.mediaBySHA256[mf.SHA256]; !exists {
+		prevID, exists := m.mediaBySHA256[mf.SHA256]
+		if !exists {
 			m.mediaBySHA256[mf.SHA256] = mf.FileID
+		} else if mf.Kind == "voice" && strings.HasPrefix(strings.ToLower(mf.MimeType), "audio/") {
+			if prev, ok := m.mediaFiles[prevID]; !ok || prev == nil || !strings.HasPrefix(strings.ToLower(prev.MimeType), "audio/") {
+				m.mediaBySHA256[mf.SHA256] = mf.FileID
+			}
 		}
 	}
 	return nil

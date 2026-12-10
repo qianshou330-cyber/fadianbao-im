@@ -201,6 +201,7 @@ func (s *Server) routes() chi.Router {
 			authR.Use(authLimiter.Middleware("auth"))
 		}
 		authR.Post("/api/v1/auth/sms/send", s.handleSendRegisterSMS)
+		authR.Post("/api/v1/auth/sms/login-or-register", s.handleSMSLoginOrRegister)
 		authR.Post("/api/v1/auth/register", s.handleRegister)
 		authR.Post("/api/v1/auth/login", s.handleLogin)
 	})
@@ -562,6 +563,44 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.finishAuthResponseWithDevice(w, r, u, req.DeviceFlag, req.DeviceName, req.Platform)
 }
 
+func (s *Server) handleSMSLoginOrRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Phone      string `json:"phone"`
+		SMSCode    string `json:"sms_code"`
+		InviteCode string `json:"invite_code"`
+		DeviceFlag uint8  `json:"device_flag"`
+		DeviceName string `json:"device_name"`
+		Platform   string `json:"platform"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	res, err := s.LoginOrRegisterWithSMS(r.Context(), SMSAuthInput{
+		Phone:      req.Phone,
+		SMSCode:    req.SMSCode,
+		InviteCode: req.InviteCode,
+	})
+	if err != nil {
+		var regErr *RegisterError
+		if errors.As(err, &regErr) {
+			payload := map[string]any{
+				"error": regErr.Message,
+			}
+			if regErr.RPCCode != "" {
+				payload["code"] = regErr.RPCCode
+			}
+			writeJSON(w, regErr.Status, payload)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.finishAuthResponseWithExtra(w, r, res.User, req.DeviceFlag, req.DeviceName, req.Platform, map[string]any{
+		"is_new_user": res.IsNewUser,
+	})
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	if claims != nil && claims.SessionID != "" {
@@ -615,6 +654,10 @@ func (s *Server) finishAuthResponse(w http.ResponseWriter, r *http.Request, u *m
 }
 
 func (s *Server) finishAuthResponseWithDevice(w http.ResponseWriter, r *http.Request, u *models.User, deviceFlag uint8, deviceName, platform string) {
+	s.finishAuthResponseWithExtra(w, r, u, deviceFlag, deviceName, platform, nil)
+}
+
+func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Request, u *models.User, deviceFlag uint8, deviceName, platform string, extra map[string]any) {
 	sid := "sess_" + randomHex(8)
 	if strings.TrimSpace(platform) == "" {
 		platform = "web"
@@ -648,7 +691,7 @@ func (s *Server) finishAuthResponseWithDevice(w http.ResponseWriter, r *http.Req
 		}
 	}
 	settings, _ := s.store.GetSettings(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"token":      jwtToken,
 		"session_id": sid,
 		"im_token":   imToken,
@@ -656,7 +699,11 @@ func (s *Server) finishAuthResponseWithDevice(w http.ResponseWriter, r *http.Req
 		"ws_url":     s.resolvedWSURL(r),
 		"user":       u,
 		"settings":   redactedSettings(settings),
-	})
+	}
+	for k, v := range extra {
+		resp[k] = v
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {

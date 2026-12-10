@@ -36,7 +36,7 @@ import {
   goTopicIdToTgId,
   goUserIdToTgId,
 } from './idMap';
-import { BUILTIN_STICKER_BY_ID } from './stickers';
+import { BUILTIN_STICKER_BY_ID, isBundledBuiltinStickerId } from './stickers';
 
 export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
 export const directStreamUrlRegistry = new Map<string, string>();
@@ -698,6 +698,18 @@ export function mapGoAuditMessageToApiMessage(
     const builtin = BUILTIN_STICKER_BY_ID.get(sid);
     if (builtin) {
       content.sticker = builtin;
+    } else if (isBundledBuiltinStickerId(sid)) {
+      content.sticker = {
+        mediaType: 'sticker',
+        id: sid,
+        stickerSetInfo: { shortName: 'fdb_official_tgs' },
+        emoji: payload.emoji || '✨',
+        isLottie: true,
+        isVideo: false,
+        width: Number(payload.width || 512),
+        height: Number(payload.height || 512),
+        isFree: true,
+      };
     } else {
       const stickerMediaUrl = mediaUrl || resolveMediaUrl(String(payload.sticker_url || payload.media_url || ''));
       const stickerId = stickerMediaUrl ? `fdbs_${uniqueMediaKey}` : sid;

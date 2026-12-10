@@ -731,7 +731,41 @@ export function safeReplaceViewportIds<T extends GlobalState>(
   ...[tabId = getCurrentTabId()]: TabArgs<T>
 ): T {
   const currentIds = selectViewportIds(global, chatId, threadId, tabId) || [];
-  const newIds = orderHistoryIds(newViewportIds);
+  const chatMessages = selectChatMessages(global, chatId);
+  const preservedLocalIds: number[] = [];
+
+  if (chatMessages) {
+    const seenIds = new Set(newViewportIds);
+    const shouldPreserve = (id: number, msg?: ApiMessage) => {
+      if (seenIds.has(id) || !msg || msg.isDeleting) return false;
+      const isLocalOrUnsent = id % 1 !== 0
+        || msg.sendingState === 'messageSendingStatePending'
+        || msg.sendingState === 'messageSendingStateFailed';
+      if (!isLocalOrUnsent) return false;
+      if (threadId !== MAIN_THREAD_ID) {
+        const msgThreadId = selectThreadIdFromMessage(global, msg);
+        if (msgThreadId && msgThreadId !== threadId) return false;
+      }
+      return true;
+    };
+
+    for (const id of currentIds) {
+      if (shouldPreserve(id, chatMessages[id])) {
+        preservedLocalIds.push(id);
+        seenIds.add(id);
+      }
+    }
+    for (const msg of Object.values(chatMessages)) {
+      if (shouldPreserve(msg.id, msg)) {
+        preservedLocalIds.push(msg.id);
+        seenIds.add(msg.id);
+      }
+    }
+  }
+
+  const newIds = orderHistoryIds(
+    preservedLocalIds.length ? [...newViewportIds, ...preservedLocalIds] : newViewportIds,
+  );
 
   return replaceTabThreadParam(
     global,

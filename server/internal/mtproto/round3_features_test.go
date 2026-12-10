@@ -309,8 +309,8 @@ func TestRound3TTLPasswordLangPackV4AuthorizationsAndDialogs(t *testing.T) {
 		t.Fatalf("LangpackGetLangPack: %v", err)
 	}
 	lp := lpRes.(*tg.LangPackDifference)
-	if lp.Version != 4 {
-		t.Fatalf("expected langpack version 4, got %d", lp.Version)
+	if lp.Version != fdbLangPackVersion {
+		t.Fatalf("expected langpack version %d, got %d", fdbLangPackVersion, lp.Version)
 	}
 	kv := map[string]string{}
 	for _, s := range lp.Strings {

@@ -342,6 +342,13 @@ type Store interface {
 	UpdateGroupMemberBannedRights(ctx context.Context, groupID, uid string, isMuted bool, bannedRightsJSON string, bannedUntil *time.Time) error
 	UpdateGroupDefaultBannedRights(ctx context.Context, groupID string, isMutedAll bool, defaultBannedRightsJSON string) (*models.Group, error)
 	GetChannelReadStates(ctx context.Context, channelKey string, channelType uint8) (map[string]models.ChannelReadState, error)
+
+	// v4.0.6 (Round 4): Full DialogFilter flags, audio transcription payload caching, story pin toggle & group admin audit logs
+	UpdateFolderFilterJSON(ctx context.Context, ownerUID, folderID, filterJSON string) error
+	UpdateAuditMessagePayload(ctx context.Context, messageID, payloadJSON string) error
+	SetStoryPinned(ctx context.Context, userUID, storyID string, pinned bool) error
+	AppendChannelAdminLog(ctx context.Context, entry *models.ChannelAdminLog) error
+	ListChannelAdminLogs(ctx context.Context, groupID, query string, maxID, minID int64, limit int) ([]models.ChannelAdminLog, error)
 }
 
 func DefaultSettings() models.SystemSettings {

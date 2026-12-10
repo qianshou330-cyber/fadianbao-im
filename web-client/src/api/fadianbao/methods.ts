@@ -66,6 +66,8 @@ import {
   registerMediaUrl,
 } from './mappers';
 import { seedMemoryBlob } from '../../util/mediaLoader';
+import buildUploadingMedia from '../../util/buildUploadingMedia';
+import { getMessageKey } from '../../util/keys/messageKey';
 import { dispatchFdbV34Method } from './methodsV34';
 import {
   BUILTIN_STICKER_BY_ID,
@@ -83,12 +85,15 @@ import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
 
 const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝'];
+const DEFAULT_VOICE_WAVEFORM = [4, 12, 22, 16, 28, 19, 10, 24, 30, 18, 14, 22, 26, 15, 9, 18, 25, 19, 12, 8];
+const SEND_FAILED_TOAST = '发送失败，请点击消息旁重试';
 const folderTgToGoId = new Map<number, string>();
 const dialogsCursorByFolder = new Map<string, string>();
 const faveStickerIds = new Set<string>(['900101', '900102', '900103', '900104']);
 const uploadedWallpapers: any[] = [];
 let defaultQuickReaction = '👍';
 let defaultHistoryTtlSec = 0;
+let localMessageSeq = 0;
 
 function buildDefaultAppConfig() {
   const allowStories = fdbFeatureFlags.isAllowed('allow_stories');
@@ -289,7 +294,91 @@ async function captureVideoPoster(
 
 async function fetchBlobFromUrl(url: string): Promise<Blob> {
   const res = await fetch(url);
-  return res.blob();
+  if (!res.ok) {
+    throw new Error(`读取本地附件失败 (${res.status})`);
+  }
+  const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('附件内容为空');
+  }
+  return blob;
+}
+
+function buildAndEmitLocalMessage(p: any): ApiMessage | undefined {
+  const chat: ApiChat = p?.chat;
+  if (!chat?.id) return undefined;
+
+  let maxCachedId = 0;
+  const chatMap = fdbClient.messagesByChatTgId.get(chat.id);
+  if (chatMap) {
+    chatMap.forEach((_m, id) => {
+      const floorId = Math.floor(id);
+      if (floorId > maxCachedId) maxCachedId = floorId;
+    });
+  }
+  const baseId = Math.max(Math.floor(Number(p?.lastMessageId || 0)), maxCachedId, 100);
+  localMessageSeq = (localMessageSeq % 899_999) + 1;
+  const localId = Number((baseId + 0.0001 + localMessageSeq / 1_000_000).toFixed(6));
+
+  let uploadingMedia: ApiMessage['content'] | undefined;
+  if (p?.attachment) {
+    const rawAttachment = p.attachment;
+    const normalizedAttachment = rawAttachment.voice
+      ? {
+        ...rawAttachment,
+        voice: {
+          ...rawAttachment.voice,
+          duration: Math.max(1, Math.round(Number(rawAttachment.voice.duration || 1))),
+          waveform: Array.isArray(rawAttachment.voice.waveform) && rawAttachment.voice.waveform.length > 0
+            ? rawAttachment.voice.waveform
+            : DEFAULT_VOICE_WAVEFORM,
+        },
+      }
+      : rawAttachment;
+    uploadingMedia = buildUploadingMedia(normalizedAttachment);
+  }
+
+  const content: ApiMessage['content'] = {
+    ...(uploadingMedia || {}),
+    ...(p?.text ? { text: { text: String(p.text), ...(p?.entities ? { entities: p.entities } : {}) } } : {}),
+    ...(p?.sticker ? { sticker: p.sticker } : {}),
+    ...(p?.gif ? { video: p.gif } : {}),
+    ...(p?.audio ? { audio: p.audio } : {}),
+    ...(p?.contact ? { contact: p.contact } : {}),
+  };
+
+  const replyInfo: ApiMessage['replyInfo'] = p?.replyInfo?.replyToMsgId
+    ? {
+      type: 'message',
+      replyToMsgId: Number(p.replyInfo.replyToMsgId),
+      replyToTopId: p.replyInfo.replyToTopId ? Number(p.replyInfo.replyToTopId) : undefined,
+      isForumTopic: chat.isForum || undefined,
+    }
+    : undefined;
+
+  const isScheduled = Boolean(p?.scheduledAt);
+  const groupedId = p?.groupedId ? String(p.groupedId) : undefined;
+  const localMsg: ApiMessage = {
+    id: localId,
+    chatId: chat.id,
+    content,
+    date: isScheduled ? Number(p.scheduledAt) : Math.floor(Date.now() / 1000),
+    isOutgoing: chat.type !== 'chatTypeChannel',
+    senderId: fdbClient.currentUser ? goUserIdToTgId(fdbClient.currentUser.uid) : undefined,
+    sendingState: 'messageSendingStatePending',
+    replyInfo,
+    groupedId,
+    ...(groupedId && uploadingMedia && (uploadingMedia.photo || uploadingMedia.video) ? { isInAlbum: true } : {}),
+    ...(isScheduled ? { isScheduled: true } : {}),
+  };
+
+  fdbClient.emit({
+    '@type': isScheduled ? 'newScheduledMessage' : 'newMessage',
+    id: localMsg.id,
+    chatId: chat.id,
+    message: localMsg,
+  });
+  return localMsg;
 }
 
 export async function dispatchFdbMethod(
@@ -351,7 +440,7 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: 0,
-        version: 341,
+        version: 406,
         strings: langCode === 'en' ? {} : ZH_HANS_STRINGS,
         keysToRemove: [],
       };
@@ -362,8 +451,8 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: fromV,
-        version: 341,
-        strings: (langCode !== 'en' && fromV < 341) ? ZH_HANS_STRINGS : {},
+        version: 406,
+        strings: (langCode !== 'en' && fromV < 406) ? ZH_HANS_STRINGS : {},
         keysToRemove: [],
       };
     }
@@ -1553,70 +1642,65 @@ export async function dispatchFdbMethod(
     }
 
     case 'sendMessageLocal': {
-      const chat: ApiChat = p?.chat;
-      if (!chat?.id) return undefined;
-      const baseId = Math.max(Number(p?.lastMessageId || 0), 100);
-      const localId = Number((baseId + 0.001 + (Date.now() % 899) / 1_000_000).toFixed(6));
-      const localMsg: ApiMessage = {
-        id: localId,
-        chatId: chat.id,
-        content: {
-          ...(p?.text ? { text: { text: String(p.text) } } : {}),
-          ...(p?.sticker ? { sticker: p.sticker } : {}),
-        },
-        date: Math.floor(Date.now() / 1000),
-        isOutgoing: true,
-        senderId: fdbClient.currentUser ? goUserIdToTgId(fdbClient.currentUser.uid) : undefined,
-        sendingState: 'messageSendingStatePending',
-        groupedId: p?.groupedId ? String(p.groupedId) : undefined,
-      };
-      fdbClient.emit({
-        '@type': 'newMessage',
-        id: localMsg.id,
-        chatId: chat.id,
-        message: localMsg,
-      });
-      return localMsg;
+      return buildAndEmitLocalMessage(p);
     }
 
     case 'sendMessage':
     case 'sendApiMessage': {
       const chat: ApiChat = p?.chat;
       if (!chat?.id) return undefined;
-      const localMessageArg: ApiMessage | undefined = p?.localMessage || (args[1]?.id ? args[1] : undefined);
-      const peer = resolveGoPeer(chat.id);
-      if (!peer) return undefined;
+      const isScheduled = Boolean(p?.scheduledAt);
+      const existingLocal: ApiMessage | undefined = p?.localMessage || (args[1]?.id ? args[1] : undefined);
+      const localMessageArg: ApiMessage | undefined = existingLocal
+        || (!isScheduled ? buildAndEmitLocalMessage(p) : undefined);
 
-      const text = String(p?.text || '');
-      const attachment = p?.attachment;
-      const sticker = p?.sticker;
-      const poll = p?.poll;
-      const todo = p?.todo;
-      const groupedId = p?.groupedId ? String(p.groupedId) : undefined;
-      const groupId = peer.channelType === 2 ? peer.channelId : undefined;
-      const topicId = (groupId && p?.replyInfo?.replyToTopId)
-        ? tgTopicIdToGoId(groupId, Number(p.replyInfo.replyToTopId))
-        : undefined;
+      const reportProgress = (progress: number) => {
+        if (!onProgress) return;
+        if (localMessageArg) {
+          onProgress(progress, getMessageKey(localMessageArg));
+        } else {
+          onProgress(progress);
+        }
+      };
 
-      const replyToGoMsgId = p?.replyInfo?.replyToMsgId
-        ? tgMsgNumToGoId(chat.id, Number(p.replyInfo.replyToMsgId))
-        : undefined;
+      try {
+        const peer = resolveGoPeer(chat.id);
+        if (!peer) {
+          throw new Error('无法解析目标会话');
+        }
 
-      // 0. Collaborative TodoList (Checklist) creation
-      if (todo) {
-        const todoObj = todo.todo || todo;
-        const todoRes = await fdbClient.apiFetch<{ todo?: any; message_id?: string }>('/api/v1/todos', {
-          method: 'POST',
-          body: JSON.stringify({
-            channel_id: peer.channelId,
-            channel_type: peer.channelType,
-            title: todoObj?.title?.text || String(todoObj?.title || '协作待办清单'),
-            items: (todoObj?.items || []).map((it: any) => it?.title?.text || String(it?.title || '')).filter(Boolean),
-            others_can_append: Boolean(todoObj?.othersCanAppend ?? true),
-            others_can_complete: Boolean(todoObj?.othersCanComplete ?? true),
-          }),
-        });
-        if (todoRes?.todo && todoRes.message_id) {
+        const text = String(p?.text || '');
+        const attachment = p?.attachment;
+        const sticker = p?.sticker;
+        const poll = p?.poll;
+        const todo = p?.todo;
+        const groupedId = p?.groupedId ? String(p.groupedId) : undefined;
+        const groupId = peer.channelType === 2 ? peer.channelId : undefined;
+        const topicId = (groupId && p?.replyInfo?.replyToTopId)
+          ? tgTopicIdToGoId(groupId, Number(p.replyInfo.replyToTopId))
+          : undefined;
+
+        const replyToGoMsgId = p?.replyInfo?.replyToMsgId
+          ? tgMsgNumToGoId(chat.id, Number(p.replyInfo.replyToMsgId))
+          : undefined;
+
+        // 0. Collaborative TodoList (Checklist) creation
+        if (todo) {
+          const todoObj = todo.todo || todo;
+          const todoRes = await fdbClient.apiFetch<{ todo?: any; message_id?: string }>('/api/v1/todos', {
+            method: 'POST',
+            body: JSON.stringify({
+              channel_id: peer.channelId,
+              channel_type: peer.channelType,
+              title: todoObj?.title?.text || String(todoObj?.title || '协作待办清单'),
+              items: (todoObj?.items || []).map((it: any) => it?.title?.text || String(it?.title || '')).filter(Boolean),
+              others_can_append: Boolean(todoObj?.othersCanAppend ?? true),
+              others_can_complete: Boolean(todoObj?.othersCanComplete ?? true),
+            }),
+          });
+          if (!todoRes?.todo || !todoRes.message_id) {
+            throw new Error('创建待办清单失败');
+          }
           const msgNum = goMsgIdToTgNum(chat.id, todoRes.message_id);
           const apiMsg: ApiMessage = {
             id: msgNum,
@@ -1625,6 +1709,7 @@ export async function dispatchFdbMethod(
             date: Math.floor(Date.now() / 1000),
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
+            sendingState: undefined,
             areReactionsPossible: true,
           };
           fdbClient.rememberMessage(chat.id, apiMsg);
@@ -1634,26 +1719,27 @@ export async function dispatchFdbMethod(
             fdbClient.emit({ '@type': 'newMessage', chatId: chat.id, id: apiMsg.id, message: apiMsg });
           }
           fdbClient.emit({ '@type': 'updateChatLastMessage', id: chat.id, lastMessage: apiMsg });
+          return undefined;
         }
-        return undefined;
-      }
 
-      // 1. Poll creation
-      if (poll) {
-        const pollRes = await fdbClient.apiFetch<{ poll: any; message_id?: string; message?: GoAuditMessage }>('/api/v1/polls', {
-          method: 'POST',
-          body: JSON.stringify({
-            channel_id: peer.channelId,
-            channel_type: peer.channelType,
-            question: poll.summary?.question?.text || '投票',
-            options: (poll.summary?.answers || []).map((a: any) => a.text?.text || String(a.text || '')),
-            multi_select: Boolean(poll.summary?.isMultipleChoice),
-            allow_multiple: Boolean(poll.summary?.isMultipleChoice),
-            anonymous: !poll.summary?.isPublic,
-            is_anonymous: !poll.summary?.isPublic,
-          }),
-        });
-        if (pollRes?.poll) {
+        // 1. Poll creation
+        if (poll) {
+          const pollRes = await fdbClient.apiFetch<{ poll: any; message_id?: string; message?: GoAuditMessage }>('/api/v1/polls', {
+            method: 'POST',
+            body: JSON.stringify({
+              channel_id: peer.channelId,
+              channel_type: peer.channelType,
+              question: poll.summary?.question?.text || '投票',
+              options: (poll.summary?.answers || []).map((a: any) => a.text?.text || String(a.text || '')),
+              multi_select: Boolean(poll.summary?.isMultipleChoice),
+              allow_multiple: Boolean(poll.summary?.isMultipleChoice),
+              anonymous: !poll.summary?.isPublic,
+              is_anonymous: !poll.summary?.isPublic,
+            }),
+          });
+          if (!pollRes?.poll) {
+            throw new Error('发起投票失败');
+          }
           const apiPoll = mapGoPollToApiPoll(pollRes.poll, fdbClient.currentUser?.uid);
           const realGoMsgId = String(
             pollRes.message_id || pollRes.message?.message_id || pollRes.poll.message_id || `poll_${pollRes.poll.poll_id}`,
@@ -1667,6 +1753,7 @@ export async function dispatchFdbMethod(
             date: isoToUnixSec(createdAt),
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
+            sendingState: undefined,
             areReactionsPossible: true,
           };
           fdbClient.rememberMessage(chat.id, apiMsg, pollRes.message);
@@ -1682,102 +1769,125 @@ export async function dispatchFdbMethod(
             fdbClient.emit({ '@type': 'newMessage', chatId: chat.id, id: apiMsg.id, message: apiMsg });
           }
           fdbClient.emit({ '@type': 'updateChatLastMessage', id: chat.id, lastMessage: apiMsg });
+          return undefined;
         }
-        return undefined;
-      }
 
-      // 2. Build payload (Text / Compressed Photo / Original Uncompressed File / Voice / Video / Sticker)
-      const payload: Record<string, any> = {
-        type: 1,
-        text,
-        ...(groupedId ? { grouped_id: groupedId } : {}),
-        ...(replyToGoMsgId ? { reply_to_msg_id: replyToGoMsgId } : {}),
-      };
+        // 2. Build payload (Text / Compressed Photo / Original Uncompressed File / Voice / Video / Sticker)
+        const payload: Record<string, any> = {
+          type: 1,
+          text,
+          ...(groupedId ? { grouped_id: groupedId } : {}),
+          ...(replyToGoMsgId ? { reply_to_msg_id: replyToGoMsgId } : {}),
+        };
 
-      let uploadedVoiceBlob: Blob | undefined;
-      if (sticker) {
-        const asset = resolveStickerAssetInfo('sticker', String(sticker.id || ''));
-        payload.type = 7;
-        payload.sticker_id = sticker.id;
-        payload.emoji = sticker.emoji || '✨';
-        payload.mime_type = asset?.mimeType
-          || (sticker.isLottie ? 'application/x-tgsticker' : (sticker.isVideo ? 'video/webm' : 'image/webp'));
-        if (asset?.format) payload.format = asset.format;
-        if (asset?.fileId) payload.file_id = asset.fileId;
-        if (asset?.fileName) payload.file_name = asset.fileName;
-        if (asset?.rawUrl && !asset.rawUrl.startsWith('./')) {
-          payload.url = asset.rawUrl;
-          payload.sticker_url = asset.rawUrl;
-        }
-      } else if (attachment) {
-        const blobUrl: string = attachment.blobUrl || attachment.compressedBlobUrl;
-        let blob: Blob | undefined;
-        if (blobUrl) {
-          blob = await fetchBlobFromUrl(blobUrl);
-        }
-        if (blob) {
-          const isVoice = Boolean(attachment.voice);
-          if (isVoice) uploadedVoiceBlob = blob;
-          const isImage = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('image/');
-          const isVideo = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('video/');
-          const kind = isVoice ? 'voice' : isImage ? 'image' : isVideo ? 'video' : 'file';
-          const fname = attachment.filename || (isVoice ? 'voice.ogg' : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
-          const durationMs = attachment.voice?.duration ? attachment.voice.duration * 1000 : 0;
-
-          let videoMeta: { poster?: Blob; width?: number; height?: number; duration?: number } = {};
-          if (isVideo) {
-            videoMeta = await captureVideoPoster(blob);
+        let uploadedVoiceBlob: Blob | undefined;
+        if (sticker) {
+          const asset = resolveStickerAssetInfo('sticker', String(sticker.id || ''));
+          payload.type = 7;
+          payload.sticker_id = sticker.id;
+          payload.emoji = sticker.emoji || '✨';
+          payload.mime_type = asset?.mimeType
+            || (sticker.isLottie ? 'application/x-tgsticker' : (sticker.isVideo ? 'video/webm' : 'image/webp'));
+          if (asset?.format) payload.format = asset.format;
+          if (asset?.fileId) payload.file_id = asset.fileId;
+          if (asset?.fileName) payload.file_name = asset.fileName;
+          if (asset?.rawUrl && !asset.rawUrl.startsWith('./')) {
+            payload.url = asset.rawUrl;
+            payload.sticker_url = asset.rawUrl;
           }
-
-          if (onProgress) onProgress(0.25);
-          const uploaded = await fdbClient.uploadFile(blob, fname, kind, durationMs, videoMeta.poster);
-          if (onProgress) onProgress(0.95);
-
-          payload.file_id = uploaded.file_id;
-          payload.url = uploaded.url;
-          if (uploaded.thumb_url) payload.thumb_url = uploaded.thumb_url;
-          if (uploaded.preview_url) payload.preview_url = uploaded.preview_url;
-          if (uploaded.display_url) payload.display_url = uploaded.display_url;
-          if (uploaded.poster_url) payload.poster_url = uploaded.poster_url;
-          if (uploaded.thumb_data_uri) payload.thumb_data_uri = uploaded.thumb_data_uri;
-          payload.file_name = uploaded.file_name || fname;
-          payload.mime_type = uploaded.mime_type || attachment.mimeType || blob.type;
-          payload.size_bytes = uploaded.size_bytes || blob.size;
-
-          if (isVoice) {
-            payload.type = 4;
-            payload.duration_ms = durationMs || 3000;
-            if (attachment.voice?.waveform) payload.waveform = attachment.voice.waveform;
-          } else if (isImage) {
-            payload.type = 2;
-            const dims = attachment.quick || await getImageDimensions(blob);
-            payload.width = uploaded.width || dims.width || 1280;
-            payload.height = uploaded.height || dims.height || 960;
-          } else if (isVideo) {
-            payload.type = 9;
-            payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || 640;
-            payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || 360;
-            payload.duration_ms = ((videoMeta.duration || attachment.quick?.duration || 5) * 1000);
+        } else if (attachment) {
+          const blobUrl: string = attachment.blobUrl || attachment.compressedBlobUrl;
+          let blob: Blob | undefined;
+          if (blobUrl) {
+            blob = await fetchBlobFromUrl(blobUrl);
+          }
+          if (!blob || blob.size === 0) {
+            if (attachment.gif) {
+              const gifId = String(attachment.gif.id || '');
+              const reg = gifId ? mediaUrlRegistry.get(`document${gifId}`) : undefined;
+              if (reg?.url) {
+                payload.type = 9;
+                payload.url = reg.url;
+                payload.file_name = attachment.gif.fileName || `${gifId}.gif`;
+                payload.mime_type = attachment.gif.mimeType || 'image/gif';
+                payload.width = attachment.gif.width || 160;
+                payload.height = attachment.gif.height || 120;
+              } else {
+                throw new Error('附件内容不可用');
+              }
+            } else {
+              throw new Error('附件内容为空或无法读取');
+            }
           } else {
-            // Uncompressed original image OR arbitrary file (1:1 "Send as File" parity!)
-            payload.type = 3;
+            const isVoice = Boolean(attachment.voice);
+            if (isVoice) {
+              uploadedVoiceBlob = blob;
+              if (localMessageArg?.id) {
+                seedMemoryBlob(`msg${chat.id}-${localMessageArg.id}`, blob);
+              }
+            }
+            const isImage = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('image/');
+            const isVideo = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('video/');
+            const kind = isVoice ? 'voice' : isImage ? 'image' : isVideo ? 'video' : 'file';
+            const fname = attachment.filename || (isVoice ? 'voice.ogg' : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
+            const durationMs = attachment.voice?.duration ? Math.max(1000, Math.round(attachment.voice.duration * 1000)) : 0;
+
+            let videoMeta: { poster?: Blob; width?: number; height?: number; duration?: number } = {};
+            if (isVideo) {
+              videoMeta = await captureVideoPoster(blob);
+            }
+
+            reportProgress(0.25);
+            const uploaded = await fdbClient.uploadFile(blob, fname, kind, durationMs, videoMeta.poster);
+            reportProgress(0.95);
+
+            payload.file_id = uploaded.file_id;
+            payload.url = uploaded.url;
+            if (uploaded.thumb_url) payload.thumb_url = uploaded.thumb_url;
+            if (uploaded.preview_url) payload.preview_url = uploaded.preview_url;
+            if (uploaded.display_url) payload.display_url = uploaded.display_url;
+            if (uploaded.poster_url) payload.poster_url = uploaded.poster_url;
+            if (uploaded.thumb_data_uri) payload.thumb_data_uri = uploaded.thumb_data_uri;
+            payload.file_name = uploaded.file_name || fname;
+            payload.mime_type = uploaded.mime_type || attachment.mimeType || blob.type;
+            payload.size_bytes = uploaded.size_bytes || blob.size;
+
+            if (isVoice) {
+              payload.type = 4;
+              payload.duration_ms = durationMs || 3000;
+              if (attachment.voice?.waveform) payload.waveform = attachment.voice.waveform;
+            } else if (isImage) {
+              payload.type = 2;
+              const dims = attachment.quick || await getImageDimensions(blob);
+              payload.width = uploaded.width || dims.width || 1280;
+              payload.height = uploaded.height || dims.height || 960;
+            } else if (isVideo) {
+              payload.type = 9;
+              payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || 640;
+              payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || 360;
+              payload.duration_ms = ((videoMeta.duration || attachment.quick?.duration || 5) * 1000);
+            } else {
+              // Uncompressed original image OR arbitrary file (1:1 "Send as File" parity!)
+              payload.type = 3;
+            }
           }
         }
-      }
 
-      // Support Scheduled Messages when `scheduledAt` is specified
-      if (p?.scheduledAt) {
-        const sendAtIso = new Date(Number(p.scheduledAt) * 1000).toISOString();
-        const schedRes = await fdbClient.apiFetch<{ scheduled?: { id: string; send_at: string } }>('/api/v1/scheduled', {
-          method: 'POST',
-          body: JSON.stringify({
-            channel_id: peer.channelId,
-            channel_type: peer.channelType,
-            payload,
-            send_at: sendAtIso,
-          }),
-        });
-        if (schedRes?.scheduled) {
+        // Support Scheduled Messages when `scheduledAt` is specified
+        if (isScheduled) {
+          const sendAtIso = new Date(Number(p.scheduledAt) * 1000).toISOString();
+          const schedRes = await fdbClient.apiFetch<{ scheduled?: { id: string; send_at: string } }>('/api/v1/scheduled', {
+            method: 'POST',
+            body: JSON.stringify({
+              channel_id: peer.channelId,
+              channel_type: peer.channelType,
+              payload,
+              send_at: sendAtIso,
+            }),
+          });
+          if (!schedRes?.scheduled) {
+            throw new Error('创建定时消息失败');
+          }
           const msgNum = goMsgIdToTgNum(chat.id, `sched_${schedRes.scheduled.id}`);
           const apiMsg: ApiMessage = {
             id: msgNum,
@@ -1786,6 +1896,7 @@ export async function dispatchFdbMethod(
             date: Number(p.scheduledAt),
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
+            sendingState: undefined,
           };
           fdbClient.emit({
             '@type': 'newScheduledMessage',
@@ -1793,29 +1904,36 @@ export async function dispatchFdbMethod(
             id: apiMsg.id,
             message: apiMsg,
           });
+          return undefined;
         }
-        return undefined;
-      }
 
-      const sendRes = await fdbClient.apiFetch<{ message: GoAuditMessage }>('/api/v1/messages/send', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel_id: peer.channelId,
-          channel_type: peer.channelType,
-          topic_id: topicId || '',
-          ttl_sec: p?.chat?.ttlPeriod || 0,
-          payload,
-        }),
-      });
+        const sendRes = await fdbClient.apiFetch<{ message?: GoAuditMessage }>('/api/v1/messages/send', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel_id: peer.channelId,
+            channel_type: peer.channelType,
+            topic_id: topicId || '',
+            ttl_sec: p?.chat?.ttlPeriod || 0,
+            payload,
+          }),
+        });
 
-      if (sendRes?.message) {
-        const apiMsg = mapGoAuditMessageToApiMessage(sendRes.message, chat.id, fdbClient.currentUser?.uid, groupId);
+        if (!sendRes?.message) {
+          throw new Error('服务端未确认消息发送');
+        }
+
+        const mappedMsg = mapGoAuditMessageToApiMessage(sendRes.message, chat.id, fdbClient.currentUser?.uid, groupId);
+        // Explicitly clear sendingState so updateMessageSendSucceeded never inherits local pending state
+        const apiMsg: ApiMessage = {
+          ...mappedMsg,
+          sendingState: undefined,
+        };
         if (uploadedVoiceBlob && apiMsg.content.voice) {
           seedMemoryBlob(`msg${chat.id}-${apiMsg.id}`, uploadedVoiceBlob);
           seedMemoryBlob(`document${apiMsg.content.voice.id}`, uploadedVoiceBlob);
         }
         fdbClient.rememberMessage(chat.id, apiMsg, sendRes.message);
-        if (onProgress) onProgress(1);
+        reportProgress(1);
 
         if (localMessageArg?.id) {
           fdbClient.emit({
@@ -1837,8 +1955,25 @@ export async function dispatchFdbMethod(
           id: chat.id,
           lastMessage: apiMsg,
         });
+        return undefined;
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.warn('[FaDianBao] sendMessage failed:', err);
+        if (localMessageArg?.id) {
+          fdbClient.emit({
+            '@type': localMessageArg.isScheduled ? 'updateScheduledMessageSendFailed' : 'updateMessageSendFailed',
+            chatId: chat.id,
+            localId: localMessageArg.id,
+            error: SEND_FAILED_TOAST,
+          });
+        } else {
+          fdbClient.emit({
+            '@type': 'error',
+            error: { message: SEND_FAILED_TOAST, isSlowMode: false },
+          });
+        }
+        return undefined;
       }
-      return undefined;
     }
 
     case 'fetchScheduledHistory': {

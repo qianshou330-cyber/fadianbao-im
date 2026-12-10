@@ -34,6 +34,7 @@ const useVoiceRecording = () => {
         getActions().showNotification({ message: { key: 'VoiceRecordMicError' } });
         return;
       }
+      getActions().showNotification({ message: '录音时间太短或麦克风不可用，请重试' });
       // eslint-disable-next-line no-console
       console.error(err);
     }
@@ -67,14 +68,26 @@ const useVoiceRecording = () => {
     setIsRecordingPaused(false);
 
     try {
-      return activeVoiceRecording.stop(shouldSkipMinTime).catch((err): undefined => {
+      return activeVoiceRecording.stop(shouldSkipMinTime).then((result) => {
+        if (!shouldSkipMinTime && (!result?.blob || result.blob.size === 0)) {
+          getActions().showNotification({ message: '录音时间太短或麦克风不可用，请重试' });
+          return undefined;
+        }
+        return result;
+      }).catch((err): undefined => {
         // eslint-disable-next-line no-console
         console.error(err);
+        if (!shouldSkipMinTime) {
+          getActions().showNotification({ message: '录音时间太短或麦克风不可用，请重试' });
+        }
         return undefined;
       });
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error(err);
+      if (!shouldSkipMinTime) {
+        getActions().showNotification({ message: '录音时间太短或麦克风不可用，请重试' });
+      }
       return undefined;
     }
   });

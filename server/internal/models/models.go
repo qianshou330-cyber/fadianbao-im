@@ -502,14 +502,15 @@ type FolderItem struct {
 }
 
 type Folder struct {
-	ID        string       `json:"id"`
-	OwnerUID  string       `json:"owner_uid"`
-	Name      string       `json:"name"`
-	ColorHex  string       `json:"color_hex"`
-	IconName  string       `json:"icon_name"`
-	SortOrder int          `json:"sort_order"`
-	Items     []FolderItem `json:"items"`
-	CreatedAt time.Time    `json:"created_at"`
+	ID         string       `json:"id"`
+	OwnerUID   string       `json:"owner_uid"`
+	Name       string       `json:"name"`
+	ColorHex   string       `json:"color_hex"`
+	IconName   string       `json:"icon_name"`
+	SortOrder  int          `json:"sort_order"`
+	FilterJSON string       `json:"filter_json,omitempty"`
+	Items      []FolderItem `json:"items"`
+	CreatedAt  time.Time    `json:"created_at"`
 }
 
 type QuickReply struct {
@@ -1005,4 +1006,18 @@ type MTProtoAuthKey struct {
 	UserUID       string    `json:"user_uid"`
 	Layer         int       `json:"layer"`
 	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// ChannelAdminLog records group/channel administrative actions served via channels.getAdminLog.
+type ChannelAdminLog struct {
+	ID          int64     `json:"id"`
+	GroupID     string    `json:"group_id"`
+	ActorUID    string    `json:"actor_uid"`
+	Action      string    `json:"action"` // delete_message | edit_message | kick | ban | pin | unpin | change_title | change_about | change_photo | toggle_forum | edit_admin
+	TargetUID   string    `json:"target_uid,omitempty"`
+	MessageID   string    `json:"message_id,omitempty"`
+	PrevValue   string    `json:"prev_value,omitempty"`
+	NewValue    string    `json:"new_value,omitempty"`
+	PayloadJSON string    `json:"payload_json,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }

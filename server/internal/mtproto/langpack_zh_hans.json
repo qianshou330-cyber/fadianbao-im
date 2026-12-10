@@ -29,7 +29,7 @@
   },
   "lng_about_text1_api": {
     "plural": false,
-    "zh": "发电报 API"
+    "zh": "发电报服务"
   },
   "lng_about_text2": {
     "plural": false,
@@ -3125,7 +3125,7 @@
   },
   "lng_bot_languages_file_syntax": {
     "plural": false,
-    "zh": "第 {line} 行第 {column} 列存在无效 JSON：{error}。"
+    "zh": "第 {line} 行第 {column} 列文件格式有误：{error}。"
   },
   "lng_bot_languages_file_write": {
     "plural": false,
@@ -7349,7 +7349,7 @@
   },
   "lng_export_option_json": {
     "plural": false,
-    "zh": "机器可读的 JSON"
+    "zh": "通用数据格式"
   },
   "lng_export_option_location": {
     "plural": false,
@@ -10445,7 +10445,7 @@
   },
   "lng_launch_svg_warning": {
     "plural": false,
-    "zh": "打开此文件可能会向文件创建者暴露您的 IP 地址，确定继续吗？"
+    "zh": "打开此文件可能会向发送方暴露您的网络位置，确定继续吗？"
   },
   "lng_leave_next_owner_box_about": {
     "plural": false,
@@ -10641,7 +10641,7 @@
   },
   "lng_local_storage_title": {
     "plural": false,
-    "zh": "本地存储"
+    "zh": "本机缓存与存储"
   },
   "lng_local_storage_voice": {
     "plural": true,
@@ -14425,7 +14425,7 @@
   },
   "lng_proxy_check_ip_warning": {
     "plural": false,
-    "zh": "此操作会将您的 IP 地址暴露给代理服务器管理员。"
+    "zh": "此操作会将您的网络位置提供给网络加速服务方。"
   },
   "lng_proxy_check_ip_warning_title": {
     "plural": false,
@@ -14477,7 +14477,7 @@
   },
   "lng_proxy_incorrect_secret": {
     "plural": false,
-    "zh": "此代理链接使用了无效的 **secret** 参数。请联系代理提供方，请其更新 MTProxy 源码并配置正确的 **secret** 值后重新提供链接。"
+    "zh": "此安全网络加速链接无效，请联系服务提供方重新获取有效链接。"
   },
   "lng_proxy_invalid": {
     "plural": false,
@@ -16209,7 +16209,7 @@
   },
   "lng_sessions_ip": {
     "plural": false,
-    "zh": "IP 地址"
+    "zh": "网络位置"
   },
   "lng_sessions_location": {
     "plural": false,
@@ -16217,7 +16217,7 @@
   },
   "lng_sessions_location_about": {
     "plural": false,
-    "zh": "此位置信息基于 IP 地址估算，可能并非完全准确。"
+    "zh": "此位置信息基于当前网络估算，可能并非完全准确。"
   },
   "lng_sessions_other_desc": {
     "plural": false,
@@ -16277,23 +16277,23 @@
   },
   "lng_settings_angle_backend": {
     "plural": false,
-    "zh": "ANGLE 图形后端"
+    "zh": "画面渲染模式"
   },
   "lng_settings_angle_backend_auto": {
     "plural": false,
-    "zh": "自动检测"
+    "zh": "自动推荐"
   },
   "lng_settings_angle_backend_d3d11": {
     "plural": false,
-    "zh": "Direct3D 11"
+    "zh": "高性能渲染"
   },
   "lng_settings_angle_backend_d3d11on12": {
     "plural": false,
-    "zh": "D3D11on12"
+    "zh": "增强兼容模式"
   },
   "lng_settings_angle_backend_d3d9": {
     "plural": false,
-    "zh": "Direct3D 9"
+    "zh": "兼容模式"
   },
   "lng_settings_angle_backend_disabled": {
     "plural": false,
@@ -16969,15 +16969,15 @@
   },
   "lng_settings_edit_ip_confirm_about": {
     "plural": false,
-    "zh": "打开可能泄露您 IP 地址的文件时显示确认提示。"
+    "zh": "打开可能泄露您网络位置的文件时显示确认提示。"
   },
   "lng_settings_enable_hwaccel": {
     "plural": false,
-    "zh": "硬件加速视频解码"
+    "zh": "视频流畅播放加速"
   },
   "lng_settings_enable_opengl": {
     "plural": false,
-    "zh": "启用 OpenGL 媒体渲染"
+    "zh": "启用高清画面加速"
   },
   "lng_settings_error_email_not_alowed": {
     "plural": false,
@@ -16997,11 +16997,11 @@
   },
   "lng_settings_experimental": {
     "plural": false,
-    "zh": "实验性功能"
+    "zh": "实验室功能"
   },
   "lng_settings_experimental_about": {
     "plural": false,
-    "zh": "警告！以下为实验性设置，部分功能可能无法正常工作，或导致应用异常，也可能在后续版本中被随时移除。请谨慎开启。"
+    "zh": "以下为实验室体验设置，部分新功能仍在完善中，如遇异常可随时关闭或恢复默认。"
   },
   "lng_settings_experimental_irrelevant": {
     "plural": false,
@@ -17137,7 +17137,7 @@
   },
   "lng_settings_manage_local_storage": {
     "plural": false,
-    "zh": "管理本地存储"
+    "zh": "管理本机缓存与存储"
   },
   "lng_settings_manage_remove_dictionary": {
     "plural": false,
@@ -17349,7 +17349,7 @@
   },
   "lng_settings_peer_to_peer_about": {
     "plural": false,
-    "zh": "关闭点对点后，所有通话都将通过发电报服务器中转以避免泄露您的 IP 地址，但可能会降低音视频质量。"
+    "zh": "关闭直连后，所有通话都将通过发电报服务器中转以保护您的网络隐私，但可能会略微影响音视频质量。"
   },
   "lng_settings_performance": {
     "plural": false,
@@ -19649,7 +19649,7 @@
   },
   "lng_url_auth_ip_label": {
     "plural": false,
-    "zh": "IP 地址"
+    "zh": "网络位置"
   },
   "lng_url_auth_phone_sure_title": {
     "plural": false,

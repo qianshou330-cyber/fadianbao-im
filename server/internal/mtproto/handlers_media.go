@@ -6,15 +6,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -72,29 +75,98 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 func (g *Gateway) maxUploadBytes(_ context.Context) int64 {
 	mb := g.cfg.MaxUploadMB
 	if mb <= 0 {
-		mb = 50
+		mb = 500
+	}
+	if mb > 2048 {
+		mb = 2048
 	}
 	return int64(mb) * 1024 * 1024
 }
 
 const (
-	maxPerUserUploadBufBytes = 64 * 1024 * 1024
-	maxGlobalUploadBufBytes  = 256 * 1024 * 1024
+	uploadSpillThresholdBytes = 4 * 1024 * 1024
+	maxPerUserUploadBufBytes  = 2 * 1024 * 1024 * 1024 // 2 GB per user hard cap (spilled to temp disk files > 4 MB)
+	maxGlobalUploadBufBytes   = 8 * 1024 * 1024 * 1024 // 8 GB global in-flight disk/RAM cap
+	maxUploadPartIndex        = 65536
 )
 
+func (g *Gateway) maxPerUserUploadBytes(ctx context.Context) int64 {
+	single := g.maxUploadBytes(ctx)
+	capBytes := single * 2
+	if capBytes > maxPerUserUploadBufBytes {
+		capBytes = maxPerUserUploadBufBytes
+	}
+	if capBytes < single {
+		capBytes = single
+	}
+	return capBytes
+}
+
+func (g *Gateway) cleanupAllUploads() {
+	g.uploadsMu.Lock()
+	defer g.uploadsMu.Unlock()
+	for k, v := range g.uploads {
+		if v != nil {
+			v.cleanup()
+		}
+		delete(g.uploads, k)
+	}
+}
+
+func (b *uploadBuffer) spillToDiskLocked() error {
+	if b.spillFile != nil {
+		return nil
+	}
+	tmp, err := os.CreateTemp("", "fdb-upload-*.tmp")
+	if err != nil {
+		return err
+	}
+	locs := make(map[int]uploadPartLoc, len(b.parts))
+	idxs := make([]int, 0, len(b.parts))
+	for idx := range b.parts {
+		idxs = append(idxs, idx)
+	}
+	sort.Ints(idxs)
+	var off int64
+	for _, idx := range idxs {
+		chunk := b.parts[idx]
+		if len(chunk) > 0 {
+			if _, err := tmp.WriteAt(chunk, off); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmp.Name())
+				return err
+			}
+		}
+		locs[idx] = uploadPartLoc{offset: off, length: len(chunk)}
+		off += int64(len(chunk))
+	}
+	b.spillFile = tmp
+	b.spillPath = tmp.Name()
+	b.spillWriteOff = off
+	b.partLocs = locs
+	b.parts = nil
+	return nil
+}
+
 func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileID int64, partIdx, totalParts int, data []byte) error {
-	if partIdx < 0 || partIdx > 8192 || totalParts < 0 || totalParts > 8192 {
+	// Allow totalParts == -1 (legitimate streaming voice/big-file uploads from Android FileUploadOperation & iOS Download.swift).
+	if partIdx < 0 || partIdx > maxUploadPartIndex || totalParts < -1 || totalParts > maxUploadPartIndex || (totalParts > 0 && partIdx >= totalParts) {
 		return tgerr.New(400, "FILE_PART_INVALID")
 	}
 	maxBytes := g.maxUploadBytes(ctx)
 	now := time.Now()
 	g.uploadsMu.Lock()
 	defer g.uploadsMu.Unlock()
-	// Evict stale incomplete uploads older than 15 minutes
+	// Evict stale incomplete uploads older than 15 minutes (never evict actively committing buffers)
 	var globalBytes int64
 	var userBytes int64
 	for k, v := range g.uploads {
-		if now.Sub(v.createdAt) > 15*time.Minute {
+		if v == nil {
+			delete(g.uploads, k)
+			continue
+		}
+		if v.committing == 0 && now.Sub(v.createdAt) > 15*time.Minute {
+			v.cleanup()
 			delete(g.uploads, k)
 			continue
 		}
@@ -108,16 +180,25 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	var prevLen int64
 	var curFileTotal int64
 	if ok && buf != nil {
-		prevLen = int64(len(buf.parts[partIdx]))
+		if buf.spillFile != nil {
+			if loc, exists := buf.partLocs[partIdx]; exists {
+				prevLen = int64(loc.length)
+			}
+		} else if existing, exists := buf.parts[partIdx]; exists {
+			prevLen = int64(len(existing))
+		}
 		curFileTotal = buf.totalBytes
 	}
 	delta := int64(len(data)) - prevLen
 	newTotal := curFileTotal + delta
 	if newTotal > maxBytes {
-		delete(g.uploads, key)
+		if buf != nil && buf.committing == 0 {
+			buf.cleanup()
+			delete(g.uploads, key)
+		}
 		return tgerr.New(400, "FILE_TOO_BIG")
 	}
-	if userBytes+delta > maxPerUserUploadBufBytes {
+	if userBytes+delta > g.maxPerUserUploadBytes(ctx) {
 		return tgerr.New(400, "FILE_PART_TOO_BIG")
 	}
 	if globalBytes+delta > maxGlobalUploadBufBytes {
@@ -133,7 +214,26 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	if totalParts > 0 {
 		buf.totalParts = totalParts
 	}
-	buf.parts[partIdx] = append([]byte(nil), data...)
+	if buf.spillFile == nil && newTotal > uploadSpillThresholdBytes {
+		if err := buf.spillToDiskLocked(); err != nil {
+			return tgerr.New(500, "FILE_PART_WRITE_FAILED")
+		}
+	}
+	if buf.spillFile != nil {
+		if buf.spillWriteOff+int64(len(data)) > maxBytes*2+uploadSpillThresholdBytes {
+			return tgerr.New(400, "FILE_TOO_BIG")
+		}
+		off := buf.spillWriteOff
+		if len(data) > 0 {
+			if _, err := buf.spillFile.WriteAt(data, off); err != nil {
+				return tgerr.New(500, "FILE_PART_WRITE_FAILED")
+			}
+		}
+		buf.partLocs[partIdx] = uploadPartLoc{offset: off, length: len(data)}
+		buf.spillWriteOff = off + int64(len(data))
+	} else {
+		buf.parts[partIdx] = append([]byte(nil), data...)
+	}
 	buf.totalBytes = newTotal
 	return nil
 }
@@ -143,6 +243,19 @@ func detectImageDims(data []byte) (int, int) {
 		return 0, 0
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
+func detectImageDimsFromFile(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return 0, 0
 	}
@@ -167,74 +280,291 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		return nil, 0, 0, errors.New("unsupported input file type")
 	}
 
-	g.uploadsMu.Lock()
 	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
-	buf, ok := g.uploads[key]
-	delete(g.uploads, key)
-	g.uploadsMu.Unlock()
 
+	// Acquire buffer reference WITHOUT deleting g.uploads[key] yet so network retries never lose parts on error!
+	g.uploadsMu.Lock()
+	buf, ok := g.uploads[key]
 	if !ok || buf == nil {
-		return nil, 0, 0, errors.New("uploaded file parts not found")
+		g.uploadsMu.Unlock()
+		return nil, 0, 0, fmt.Errorf("uploaded file parts not found (file_id=%d)", fileID)
+	}
+	buf.committing++
+	isSpilled := buf.spillFile != nil
+	var memParts [][]byte
+	var diskLocs []uploadPartLoc
+	var spillFile *os.File
+	var totalLen int64
+
+	if partsCount <= 0 {
+		if isSpilled {
+			partsCount = len(buf.partLocs)
+		} else {
+			partsCount = len(buf.parts)
+		}
 	}
 	if partsCount <= 0 {
-		partsCount = len(buf.parts)
+		buf.committing--
+		g.uploadsMu.Unlock()
+		return nil, 0, 0, fmt.Errorf("empty upload (file_id=%d)", fileID)
 	}
-	var totalLen int64
-	for i := 0; i < partsCount; i++ {
-		chunk, exists := buf.parts[i]
-		if !exists {
-			return nil, 0, 0, errors.New("missing upload part")
+
+	if isSpilled {
+		spillFile = buf.spillFile
+		diskLocs = make([]uploadPartLoc, partsCount)
+		for i := 0; i < partsCount; i++ {
+			loc, exists := buf.partLocs[i]
+			if !exists {
+				buf.committing--
+				g.uploadsMu.Unlock()
+				return nil, 0, 0, fmt.Errorf("missing upload part %d/%d (file_id=%d)", i, partsCount, fileID)
+			}
+			diskLocs[i] = loc
+			totalLen += int64(loc.length)
 		}
-		totalLen += int64(len(chunk))
+	} else {
+		memParts = make([][]byte, partsCount)
+		for i := 0; i < partsCount; i++ {
+			chunk, exists := buf.parts[i]
+			if !exists {
+				buf.committing--
+				g.uploadsMu.Unlock()
+				return nil, 0, 0, fmt.Errorf("missing upload part %d/%d (file_id=%d)", i, partsCount, fileID)
+			}
+			memParts[i] = chunk
+			totalLen += int64(len(chunk))
+		}
 	}
+	g.uploadsMu.Unlock()
+
+	committed := false
+	defer func() {
+		g.uploadsMu.Lock()
+		buf.committing--
+		if committed && buf.committing == 0 && g.uploads[key] == buf {
+			buf.cleanup()
+			delete(g.uploads, key)
+		}
+		g.uploadsMu.Unlock()
+	}()
+
 	if totalLen > g.maxUploadBytes(ctx) {
 		return nil, 0, 0, tgerr.New(400, "FILE_TOO_BIG")
-	}
-	assembled := make([]byte, 0, totalLen)
-	for i := 0; i < partsCount; i++ {
-		assembled = append(assembled, buf.parts[i]...)
-	}
-
-	w, h := detectImageDims(assembled)
-	sum := sha256.Sum256(assembled)
-	shaHex := hex.EncodeToString(sum[:])
-
-	// Reuse existing file on SHA-256 deduplication hit!
-	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
-		if w <= 0 || h <= 0 {
-			w, h = existing.Width, existing.Height
-		}
-		g.setMediaDims(existing.FileID, w, h)
-		return existing, w, h, nil
-	}
-
-	if strings.TrimSpace(fileName) == "" {
-		if kind == "image" {
-			fileName = "photo.jpg"
-		} else {
-			fileName = "file.bin"
-		}
-	}
-	mimeType := defaultMime
-	if ext := filepath.Ext(fileName); ext != "" {
-		if detected := mime.TypeByExtension(ext); detected != "" {
-			mimeType = detected
-		}
-	}
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if len(assembled) > 0 {
-			mimeType = http.DetectContentType(assembled)
-		} else {
-			mimeType = "application/octet-stream"
-		}
 	}
 
 	mediaDir := g.cfg.MediaDir
 	if mediaDir == "" {
 		mediaDir = "./media"
 	}
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		return nil, 0, 0, err
+	}
+
+	// Stream assembled data to a staging file while computing SHA-256 & sniffing the header (O(1) RAM for large files).
+	var assembled []byte
+	var headBytes []byte
+	var stagingPath string
+	hasher := sha256.New()
+
+	if isSpilled {
+		stageFile, err := os.CreateTemp(mediaDir, ".fdb-stage-*.tmp")
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		stagingPath = stageFile.Name()
+		cleanupStage := true
+		defer func() {
+			if cleanupStage && stagingPath != "" {
+				_ = os.Remove(stagingPath)
+			}
+		}()
+
+		copyBuf := make([]byte, 256*1024)
+		mw := io.MultiWriter(stageFile, hasher)
+		for _, loc := range diskLocs {
+			if loc.length == 0 {
+				continue
+			}
+			sr := io.NewSectionReader(spillFile, loc.offset, int64(loc.length))
+			if len(headBytes) < 512 {
+				need := 512 - len(headBytes)
+				if loc.length < need {
+					need = loc.length
+				}
+				hb := make([]byte, need)
+				if _, err := io.ReadFull(sr, hb); err != nil {
+					_ = stageFile.Close()
+					return nil, 0, 0, err
+				}
+				headBytes = append(headBytes, hb...)
+				if _, err := mw.Write(hb); err != nil {
+					_ = stageFile.Close()
+					return nil, 0, 0, err
+				}
+			}
+			if _, err := io.CopyBuffer(mw, sr, copyBuf); err != nil {
+				_ = stageFile.Close()
+				return nil, 0, 0, err
+			}
+		}
+		if err := stageFile.Close(); err != nil {
+			return nil, 0, 0, err
+		}
+		defer func() {
+			// cleanupStage toggled off only when renamed to final destination
+		}()
+		shaHex := hex.EncodeToString(hasher.Sum(nil))
+		var w, h int
+		if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" {
+			w, h = detectImageDimsFromFile(stagingPath)
+		}
+
+		// SHA-256 deduplication hit (guard against poisoned non-audio rows for voice uploads)
+		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
+			poisonedVoice := kind == "voice" && (!strings.HasPrefix(strings.ToLower(existing.MimeType), "audio/") || !strings.HasSuffix(strings.ToLower(existing.StorageKey), ".ogg"))
+			if !poisonedVoice {
+				if w <= 0 || h <= 0 {
+					w, h = existing.Width, existing.Height
+				}
+				g.setMediaDims(existing.FileID, w, h)
+				committed = true
+				return existing, w, h, nil
+			}
+		}
+
+		finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
+		goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		relKey := goFileID + ext
+		fullPath := filepath.Join(mediaDir, relKey)
+		if err := os.Chmod(stagingPath, 0o644); err != nil {
+			_ = err
+		}
+		if err := os.Rename(stagingPath, fullPath); err != nil {
+			return nil, 0, 0, err
+		}
+		cleanupStage = false
+
+		mf := &models.MediaFile{
+			FileID:      goFileID,
+			UploaderUID: uploaderUID,
+			Kind:        kind,
+			FileName:    finalName,
+			MimeType:    mimeType,
+			SizeBytes:   totalLen,
+			SHA256:      shaHex,
+			StorageKey:  relKey,
+			Width:       w,
+			Height:      h,
+			CreatedAt:   time.Now(),
+		}
+		if err := g.store.SaveMediaFile(ctx, mf); err != nil {
+			_ = os.Remove(fullPath)
+			return nil, 0, 0, err
+		}
+		g.setMediaDims(mf.FileID, w, h)
+		committed = true
+		return mf, w, h, nil
+	}
+
+	// Fast in-RAM path for files <= 4 MB (avatars, photos, voice notes, stickers, small docs)
+	assembled = make([]byte, 0, totalLen)
+	for _, chunk := range memParts {
+		assembled = append(assembled, chunk...)
+	}
+	if len(assembled) > 512 {
+		headBytes = assembled[:512]
+	} else {
+		headBytes = assembled
+	}
+
+	var w, h int
+	if kind != "voice" {
+		w, h = detectImageDims(assembled)
+	}
+	sum := sha256.Sum256(assembled)
+	shaHex := hex.EncodeToString(sum[:])
+
+	// Reuse existing file on SHA-256 deduplication hit — but NEVER return a poisoned non-audio row for voice!
+	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
+		poisonedVoice := kind == "voice" && (!strings.HasPrefix(strings.ToLower(existing.MimeType), "audio/") || !strings.HasSuffix(strings.ToLower(existing.StorageKey), ".ogg"))
+		if !poisonedVoice {
+			if w <= 0 || h <= 0 {
+				w, h = existing.Width, existing.Height
+			}
+			g.setMediaDims(existing.FileID, w, h)
+			committed = true
+			return existing, w, h, nil
+		}
+	}
+
+	finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
 	goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	ext := filepath.Ext(fileName)
+	relKey := goFileID + ext
+	fullPath := filepath.Join(mediaDir, relKey)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		return nil, 0, 0, err
+	}
+	if err := os.WriteFile(fullPath, assembled, 0o644); err != nil {
+		return nil, 0, 0, err
+	}
+
+	mf := &models.MediaFile{
+		FileID:      goFileID,
+		UploaderUID: uploaderUID,
+		Kind:        kind,
+		FileName:    finalName,
+		MimeType:    mimeType,
+		SizeBytes:   int64(len(assembled)),
+		SHA256:      shaHex,
+		StorageKey:  relKey,
+		Width:       w,
+		Height:      h,
+		CreatedAt:   time.Now(),
+	}
+	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
+		_ = os.Remove(fullPath)
+		return nil, 0, 0, err
+	}
+	g.setMediaDims(mf.FileID, w, h)
+	committed = true
+	return mf, w, h, nil
+}
+
+// normalizeCommittedMediaMeta enforces safe MIME types and extensions.
+// For voice messages, ALWAYS force audio/ogg + .ogg and never allow iOS's hardcoded "file.jpg" to poison MIME!
+// For non-voice files, only consult mime.TypeByExtension when defaultMime is empty or application/octet-stream.
+func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes []byte) (finalName, mimeType, ext string) {
+	finalName = strings.TrimSpace(fileName)
+	if kind == "voice" {
+		if finalName == "" || !strings.HasSuffix(strings.ToLower(finalName), ".ogg") {
+			finalName = "voice.ogg"
+		}
+		return finalName, "audio/ogg", ".ogg"
+	}
+
+	if finalName == "" {
+		if kind == "image" || kind == "avatar" {
+			finalName = "photo.jpg"
+		} else {
+			finalName = "file.bin"
+		}
+	}
+	mimeType = strings.TrimSpace(defaultMime)
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if e := filepath.Ext(finalName); e != "" {
+			if detected := mime.TypeByExtension(e); detected != "" {
+				mimeType = detected
+			}
+		}
+	}
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if len(headBytes) > 0 {
+			mimeType = http.DetectContentType(headBytes)
+		} else {
+			mimeType = "application/octet-stream"
+		}
+	}
+	ext = filepath.Ext(finalName)
 	if len(ext) > 12 {
 		ext = ""
 	}
@@ -250,33 +580,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 			ext = ".jpg"
 		}
 	}
-	relKey := goFileID + ext
-	fullPath := filepath.Join(mediaDir, relKey)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		return nil, 0, 0, err
-	}
-	if err := os.WriteFile(fullPath, assembled, 0o644); err != nil {
-		return nil, 0, 0, err
-	}
-
-	mf := &models.MediaFile{
-		FileID:      goFileID,
-		UploaderUID: uploaderUID,
-		Kind:        kind,
-		FileName:    fileName,
-		MimeType:    mimeType,
-		SizeBytes:   int64(len(assembled)),
-		SHA256:      shaHex,
-		StorageKey:  relKey,
-		Width:       w,
-		Height:      h,
-		CreatedAt:   time.Now(),
-	}
-	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
-		return nil, 0, 0, err
-	}
-	g.setMediaDims(mf.FileID, w, h)
-	return mf, w, h, nil
+	return finalName, mimeType, ext
 }
 
 func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
@@ -328,6 +632,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}
 		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, "image", "image/jpeg")
 		if err != nil {
+			log.Printf("[mtproto] handleUploadMedia photo commitInputFile failed uid=%s err=%v", me.UID, err)
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
 		}
 		pid := g.idMap.FileID(mf.FileID)
@@ -361,20 +666,28 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}
 		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, kind, media.MimeType)
 		if err != nil {
+			log.Printf("[mtproto] handleUploadMedia doc commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			return nil, true, tgerr.New(400, "FILE_INVALID")
 		}
 		did := g.idMap.FileID(mf.FileID)
 		attrs := make([]tg.DocumentAttributeClass, 0, len(media.Attributes)+2)
-		attrs = append(attrs, media.Attributes...)
 		hasFilename := false
-		for _, a := range attrs {
+		for _, a := range media.Attributes {
 			if _, ok := a.(*tg.DocumentAttributeFilename); ok {
 				hasFilename = true
-				break
+				if kind == "voice" {
+					attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: "voice.ogg"})
+					continue
+				}
 			}
+			attrs = append(attrs, a)
 		}
 		if !hasFilename {
-			attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: mf.FileName})
+			fn := mf.FileName
+			if kind == "voice" {
+				fn = "voice.ogg"
+			}
+			attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: fn})
 		}
 		if w > 0 && h > 0 && strings.HasPrefix(mf.MimeType, "image/") {
 			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
@@ -392,7 +705,11 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if strings.EqualFold(mf.MimeType, "application/x-tgsticker") && len(defaultStickerVectorThumb) > 0 {
 			doc.SetThumbs([]tg.PhotoSizeClass{&tg.PhotoPathSize{Type: "j", Bytes: append([]byte(nil), defaultStickerVectorThumb...)}})
 		}
-		return &tg.MessageMediaDocument{Document: doc}, true, nil
+		mDoc := &tg.MessageMediaDocument{Document: doc}
+		if kind == "voice" {
+			mDoc.SetVoice(true)
+		}
+		return mDoc, true, nil
 
 	case *tg.InputMediaPhoto:
 		if ip, ok := media.ID.(*tg.InputPhoto); ok {

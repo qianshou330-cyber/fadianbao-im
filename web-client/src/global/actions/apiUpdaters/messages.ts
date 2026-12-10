@@ -1267,7 +1267,8 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
     case 'updateMessageSendFailed': {
       const { chatId, localId, error } = update;
 
-      if (error.match(/CHAT_SEND_.+?FORBIDDEN/)) {
+      const isForbiddenError = Boolean(error && error.match(/CHAT_SEND_.+?FORBIDDEN/));
+      if (isForbiddenError) {
         Object.values(global.byTabId).forEach(({ id: tabId }) => {
           actions.showAllowedMessageTypesNotification({ chatId, tabId });
         });
@@ -1284,7 +1285,25 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
       handlePaidMessageSendError(global, actions, chatId, error);
 
       global = updateChatMessage(global, chatId, localId, { sendingState: 'messageSendingStateFailed' });
+      global = {
+        ...global,
+        fileUploads: {
+          byMessageKey: omit(global.fileUploads.byMessageKey, [buildMessageKey(chatId, localId)]),
+        },
+      };
       setGlobal(global);
+
+      if (
+        error
+        && !isForbiddenError
+        && !error.startsWith('ALLOW_PAYMENT_REQUIRED')
+        && error !== 'VIDEO_PROCESSING_FAILED'
+      ) {
+        actions.showNotification({
+          message: error,
+          tabId: getCurrentTabId(),
+        });
+      }
       break;
     }
 

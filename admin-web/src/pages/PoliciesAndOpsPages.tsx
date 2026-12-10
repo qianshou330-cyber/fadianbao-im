@@ -17,6 +17,11 @@ import {
   Send,
   RefreshCw,
   AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Languages,
   Upload,
   Link2,
   Sparkles,
@@ -37,6 +42,7 @@ import {
   StickerItem,
   StickerPack,
   SystemSettings,
+  TranslateTestResponse,
 } from '../api';
 
 const GROUP_RETENTION_PRESETS = [
@@ -57,6 +63,22 @@ const PRIVATE_RETENTION_PRESETS = [
 
 const DEFAULT_INVITE_GREETING = '用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了';
 const DEFAULT_SMS_TEMPLATE_EXAMPLE = '【发电报】您的验证码是%，5分钟内有效。请勿泄露给他人。';
+const DEFAULT_GEMINI_API_URL = 'https://generativelanguage.googleapis.com';
+const DEFAULT_TRANSLATE_MODEL = 'gemini-flash-lite-latest';
+const DEFAULT_TRANSLATE_TEST_TEXT = "Hello! Welcome to FaDianBao, today's team meeting is confirmed.";
+
+const TRANSLATE_MODEL_OPTIONS = [
+  { value: 'gemini-flash-lite-latest', label: 'gemini-flash-lite-latest（Google Gemini 默认·极速低成本）' },
+  { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash（Google Gemini 2.5 均衡高精）' },
+  { value: 'gemini-2.0-flash-lite', label: 'gemini-2.0-flash-lite（Google Gemini 2.0 轻量）' },
+  { value: 'gemini-2.0-flash', label: 'gemini-2.0-flash（Google Gemini 2.0 标准）' },
+  { value: 'deepseek-chat', label: 'deepseek-chat（DeepSeek 兼容接口）' },
+  { value: 'gpt-4o-mini', label: 'gpt-4o-mini（OpenAI 兼容接口）' },
+];
+
+function isPresetTranslateModel(model: string): boolean {
+  return TRANSLATE_MODEL_OPTIONS.some((opt) => opt.value === model);
+}
 
 function normalizeRetentionDays(val: unknown, fallback: number): number {
   const num = Number(val);
@@ -65,8 +87,14 @@ function normalizeRetentionDays(val: unknown, fallback: number): number {
 }
 
 function normalizeSettings(raw: SystemSettings): SystemSettings {
+  const rawKey = (raw.translate_api_key || '').trim();
+  const translateKeyConfigured = Boolean(raw.translate_api_key_configured || rawKey.length > 0);
   return {
     ...raw,
+    translate_api_url: raw.translate_api_url || '',
+    translate_api_key: '',
+    translate_api_key_configured: translateKeyConfigured,
+    translate_model: (raw.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
     group_message_retention_days:
       typeof raw.group_message_retention_days === 'number'
         ? normalizeRetentionDays(raw.group_message_retention_days, 3)
@@ -91,6 +119,7 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
 
 function formatSmsScene(scene: string): string {
   if (scene === 'register') return '用户注册';
+  if (scene === 'login_or_register') return '快捷登录/注册';
   if (scene === 'admin_test' || scene === 'test') return '后台测试';
   if (scene === 'status_report') return '状态报告';
   if (scene === 'mo_reply') return '上行回复';
@@ -103,6 +132,10 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     anti_recall_policy: 'all_users',
     broadcast_policy: 'all_users',
     invite_greeting_template: DEFAULT_INVITE_GREETING,
+    translate_api_url: '',
+    translate_api_key: '',
+    translate_api_key_configured: false,
+    translate_model: DEFAULT_TRANSLATE_MODEL,
     group_message_retention_days: 3,
     private_message_retention_days: 30,
     sms_enabled: false,
@@ -117,17 +150,28 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     sms_extno: '',
   });
   const [smsPasswordInput, setSmsPasswordInput] = useState('');
+  const [translateApiKeyInput, setTranslateApiKeyInput] = useState('');
+  const [showTranslateKey, setShowTranslateKey] = useState(false);
+  const [useCustomTranslateModel, setUseCustomTranslateModel] = useState(false);
   const [invites, setInvites] = useState<InviteCode[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [ownerUid, setOwnerUid] = useState('');
   const [customCode, setCustomCode] = useState('');
   const [maxUses, setMaxUses] = useState(999999);
-  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | null>(null);
+  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | 'translate' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
   const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
   const [smsSavedMsg, setSmsSavedMsg] = useState('');
+  const [translateSavedMsg, setTranslateSavedMsg] = useState('');
   const [saveErr, setSaveErr] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
+
+  // AI Translation & Voice-to-Text live test state
+  const [translateTestText, setTranslateTestText] = useState(DEFAULT_TRANSLATE_TEST_TEXT);
+  const [translateTestLang, setTranslateTestLang] = useState('zh-CN');
+  const [translateTesting, setTranslateTesting] = useState(false);
+  const [translateTestResult, setTranslateTestResult] = useState<TranslateTestResponse | null>(null);
+  const [translateTestError, setTranslateTestError] = useState('');
 
   // SMS live balance, test send, and recent logs state
   const [overageLoading, setOverageLoading] = useState(false);
@@ -159,8 +203,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       client.listUsers('', 200),
       client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
     ]);
-    setSettings(normalizeSettings(s.settings));
+    const normalized = normalizeSettings(s.settings);
+    setSettings(normalized);
     setSmsPasswordInput('');
+    setTranslateApiKeyInput('');
+    setUseCustomTranslateModel(
+      Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
+    );
     setInvites(inv.invites || []);
     setSmsLogs(logsRes.logs || []);
     const adminList = (uRes.users || []).filter(
@@ -176,12 +225,17 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     void load();
   }, [client]);
 
-  const persistSettings = async (section: 'policy' | 'retention' | 'sms', successText: string) => {
+  const persistSettings = async (
+    section: 'policy' | 'retention' | 'sms' | 'translate',
+    successText: string,
+  ) => {
     setSavingSection(section);
     setSaveErr('');
     try {
       const payload: SystemSettings = {
         ...settings,
+        translate_api_url: (settings.translate_api_url || '').trim(),
+        translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
         group_message_retention_days: normalizeRetentionDays(settings.group_message_retention_days, 3),
         private_message_retention_days: normalizeRetentionDays(settings.private_message_retention_days, 30),
         sms_gateway_url: (settings.sms_gateway_url || '').trim(),
@@ -193,6 +247,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         sms_extno: (settings.sms_extno || '').trim(),
       };
       delete payload.sms_password_configured;
+      delete payload.translate_api_key_configured;
+
       const trimmedPassword = smsPasswordInput.trim();
       if (trimmedPassword) {
         payload.sms_password = trimmedPassword;
@@ -200,9 +256,21 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         delete payload.sms_password;
       }
 
+      const trimmedTranslateKey = translateApiKeyInput.trim();
+      if (trimmedTranslateKey) {
+        payload.translate_api_key = trimmedTranslateKey;
+      } else {
+        delete payload.translate_api_key;
+      }
+
       const res = await client.updateSettings(payload);
-      setSettings(normalizeSettings(res.settings));
+      const normalized = normalizeSettings(res.settings);
+      setSettings(normalized);
       setSmsPasswordInput('');
+      setTranslateApiKeyInput('');
+      setUseCustomTranslateModel(
+        Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
+      );
 
       if (section === 'policy') {
         setSavedMsg(successText);
@@ -210,6 +278,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       } else if (section === 'retention') {
         setRetentionSavedMsg(successText);
         setTimeout(() => setRetentionSavedMsg(''), 3000);
+      } else if (section === 'translate') {
+        setTranslateSavedMsg(successText);
+        setTimeout(() => setTranslateSavedMsg(''), 3500);
       } else {
         setSmsSavedMsg(successText);
         setTimeout(() => setSmsSavedMsg(''), 3000);
@@ -218,6 +289,40 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       setSaveErr(err instanceof Error ? err.message : '保存失败，请重试');
     } finally {
       setSavingSection(null);
+    }
+  };
+
+  const handleTestTranslateEngine = async () => {
+    const sample = translateTestText.trim() || DEFAULT_TRANSLATE_TEST_TEXT;
+    setTranslateTesting(true);
+    setTranslateTestError('');
+    setTranslateTestResult(null);
+    try {
+      const payload: {
+        text: string;
+        target_lang: string;
+        translate_api_url?: string;
+        translate_api_key?: string;
+        translate_model?: string;
+      } = {
+        text: sample,
+        target_lang: translateTestLang,
+        translate_api_url: (settings.translate_api_url || '').trim(),
+        translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
+      };
+      const trimmedKey = translateApiKeyInput.trim();
+      if (trimmedKey) {
+        payload.translate_api_key = trimmedKey;
+      }
+      const res = await client.testTranslateEngine(payload);
+      setTranslateTestResult(res);
+      if (res.ok === false || res.error) {
+        setTranslateTestError(res.error || res.message || '翻译引擎测试未通过');
+      }
+    } catch (err) {
+      setTranslateTestError(err instanceof Error ? err.message : '翻译引擎测试请求失败');
+    } finally {
+      setTranslateTesting(false);
     }
   };
 
@@ -291,6 +396,34 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
 
   const groupDays = settings.group_message_retention_days ?? 3;
   const privateDays = settings.private_message_retention_days ?? 30;
+  const activeTranslateUrl = (settings.translate_api_url || '').trim();
+  const activeTranslateModel = (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL;
+  const isGeminiConfigured =
+    activeTranslateUrl.toLowerCase().includes('googleapis.com') ||
+    activeTranslateUrl.toLowerCase().includes('gemini') ||
+    activeTranslateModel.toLowerCase().startsWith('gemini');
+  const translateOutputText =
+    translateTestResult?.translated ||
+    translateTestResult?.translated_text ||
+    translateTestResult?.translation ||
+    translateTestResult?.text ||
+    '';
+  const translateEngineLabel =
+    translateTestResult?.provider || translateTestResult?.engine || '';
+  const isTranslateTestFallbackOrWarn = Boolean(
+    translateTestError ||
+      translateTestResult?.ok === false ||
+      translateTestResult?.fallback_used ||
+      translateTestResult?.fallback ||
+      translateTestResult?.warning ||
+      (translateEngineLabel.toLowerCase() === 'builtin' && activeTranslateUrl.length > 0),
+  );
+  const translateDetailText =
+    translateTestError ||
+    translateTestResult?.detail ||
+    translateTestResult?.warning ||
+    translateTestResult?.message ||
+    '';
 
   return (
     <div className="space-y-6">
@@ -850,6 +983,278 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      {/* AI Auto-Translation & Voice-to-Text Configuration Card */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Languages className="w-4 h-4 text-violet-400" />
+              AI 自动翻译与语音转文字配置
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                  activeTranslateUrl || settings.translate_api_key_configured
+                    ? isGeminiConfigured
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {activeTranslateUrl || settings.translate_api_key_configured
+                  ? isGeminiConfigured
+                    ? 'Google Gemini AI 引擎'
+                    : '自定义上游 AI 引擎'
+                  : '内置零密钥引擎'}
+              </span>
+            </div>
+            <div className="text-xs text-slate-400 mt-1">
+              原生支持 Google Gemini（<code className="text-violet-300">generativelanguage.googleapis.com</code> 或自定义中转 Relay）以及 OpenAI / DeepSeek 兼容接口，用于全端消息实时翻译与语音消息转文字；API Key 仅保存在服务端，绝不下发至客户端。
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSettings({
+                  ...settings,
+                  translate_api_url: DEFAULT_GEMINI_API_URL,
+                  translate_model: DEFAULT_TRANSLATE_MODEL,
+                });
+                setUseCustomTranslateModel(false);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/30 text-violet-200 text-[11px] font-medium cursor-pointer"
+            >
+              填入 Gemini 官方默认
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSettings({
+                  ...settings,
+                  translate_api_url: '',
+                  translate_model: DEFAULT_TRANSLATE_MODEL,
+                });
+                setUseCustomTranslateModel(false);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium cursor-pointer"
+            >
+              恢复内置零密钥
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label htmlFor="translate-api-url" className="block text-xs text-slate-400 mb-1.5">
+              接口地址 / 自定义中转 Relay URL
+            </label>
+            <input
+              id="translate-api-url"
+              type="text"
+              value={settings.translate_api_url || ''}
+              onChange={(e) => setSettings({ ...settings, translate_api_url: e.target.value })}
+              placeholder={DEFAULT_GEMINI_API_URL}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-violet-500"
+            />
+            <div className="mt-1 text-[11px] text-slate-500">
+              留空使用内置翻译；填写 <code className="text-slate-400">generativelanguage.googleapis.com</code> 或兼容中转地址自动启用大模型翻译与语音转文字。
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="translate-model-select" className="block text-xs text-slate-400 mb-1.5">
+              AI 模型选择（默认 <code className="text-violet-300">{DEFAULT_TRANSLATE_MODEL}</code>）
+            </label>
+            <select
+              id="translate-model-select"
+              value={
+                useCustomTranslateModel || !isPresetTranslateModel(activeTranslateModel)
+                  ? '__custom__'
+                  : activeTranslateModel
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === '__custom__') {
+                  setUseCustomTranslateModel(true);
+                } else {
+                  setUseCustomTranslateModel(false);
+                  setSettings({ ...settings, translate_model: val });
+                }
+              }}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-violet-500"
+            >
+              {TRANSLATE_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+              <option value="__custom__">自定义模型名称…</option>
+            </select>
+            {(useCustomTranslateModel || !isPresetTranslateModel(activeTranslateModel)) && (
+              <input
+                type="text"
+                value={settings.translate_model || ''}
+                onChange={(e) => setSettings({ ...settings, translate_model: e.target.value })}
+                placeholder="例如 gemini-flash-lite-latest"
+                className="mt-2 w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-violet-500"
+              />
+            )}
+          </div>
+
+          <div>
+            <label
+              htmlFor="translate-api-key"
+              className="flex items-center justify-between text-xs text-slate-400 mb-1.5"
+            >
+              <span>API Key（掩码输入·服务端保密）</span>
+              {settings.translate_api_key_configured && (
+                <span className="text-[11px] text-emerald-400">已安全配置</span>
+              )}
+            </label>
+            <div className="relative">
+              <input
+                id="translate-api-key"
+                type={showTranslateKey ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={translateApiKeyInput}
+                onChange={(e) => setTranslateApiKeyInput(e.target.value)}
+                placeholder={
+                  settings.translate_api_key_configured
+                    ? '已配置（留空保持原密钥不变）'
+                    : '请输入 Gemini / 上游 API Key'
+                }
+                className="w-full pl-3 pr-9 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-violet-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowTranslateKey((prev) => !prev)}
+                title={showTranslateKey ? '隐藏密钥' : '显示密钥'}
+                aria-label={showTranslateKey ? '隐藏密钥' : '显示密钥'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                {showTranslateKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              密钥经服务端存储后自动脱敏展示，切勿在公开前端暴露明文密钥。
+            </div>
+          </div>
+        </div>
+
+        {/* Save AI Translate Config */}
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={savingSection !== null}
+            onClick={() =>
+              void persistSettings(
+                'translate',
+                'AI 自动翻译与语音转文字配置已保存并实时生效！',
+              )
+            }
+            className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {savingSection === 'translate' ? '保存中…' : '保存 AI 翻译配置'}
+          </button>
+          {translateSavedMsg && (
+            <span className="text-xs text-emerald-400">{translateSavedMsg}</span>
+          )}
+        </div>
+
+        {/* Live Translation Engine Verification Panel */}
+        <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-200">
+              实时连通性检测（测试当前配置 / 已保存翻译引擎）
+            </span>
+            <span className="text-[11px] text-slate-500">
+              调用 <code className="text-slate-400">POST /api/v1/admin/translate/test</code>
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <input
+              type="text"
+              value={translateTestText}
+              onChange={(e) => setTranslateTestText(e.target.value)}
+              placeholder={DEFAULT_TRANSLATE_TEST_TEXT}
+              className="flex-1 min-w-[240px] px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white"
+            />
+            <select
+              value={translateTestLang}
+              onChange={(e) => setTranslateTestLang(e.target.value)}
+              aria-label="目标翻译语言"
+              className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white"
+            >
+              <option value="zh-CN">译为简体中文 (zh-CN)</option>
+              <option value="en">译为英语 (en)</option>
+              <option value="ja">译为日语 (ja)</option>
+              <option value="ko">译为韩语 (ko)</option>
+            </select>
+            <button
+              type="button"
+              disabled={translateTesting}
+              onClick={() => void handleTestTranslateEngine()}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${translateTesting ? 'animate-spin' : ''}`} />
+              {translateTesting ? '测试中…' : '测试翻译引擎'}
+            </button>
+          </div>
+
+          {(translateTestResult || translateTestError) && (
+            <div
+              className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                isTranslateTestFallbackOrWarn
+                  ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                  : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-semibold">
+                {isTranslateTestFallbackOrWarn ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                )}
+                <span>
+                  {isTranslateTestFallbackOrWarn
+                    ? '检测提示（已降级或上游异常）'
+                    : '翻译引擎检测通过'}
+                </span>
+                {translateEngineLabel && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-black/25 font-mono">
+                    引擎: {translateEngineLabel}
+                  </span>
+                )}
+                {translateTestResult?.model && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-black/25 font-mono">
+                    模型: {translateTestResult.model}
+                  </span>
+                )}
+                {typeof translateTestResult?.latency_ms === 'number' && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-black/25 font-mono">
+                    耗时: {translateTestResult.latency_ms}ms
+                  </span>
+                )}
+              </div>
+
+              {translateOutputText && (
+                <div className="pt-1 text-slate-100">
+                  <span className="text-slate-400">译文输出：</span>
+                  <span className="font-medium">{translateOutputText}</span>
+                </div>
+              )}
+
+              {translateDetailText && (
+                <div className={isTranslateTestFallbackOrWarn ? 'text-amber-300' : 'text-emerald-300/90'}>
+                  {translateDetailText}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

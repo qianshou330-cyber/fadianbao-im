@@ -19,6 +19,7 @@ import type {
 
 import {
   discoverHealthyEndpoint,
+  getAllCandidateEndpoints,
   getPlatformTag,
   getServerBaseUrl,
   getWebSocketUrl,
@@ -275,15 +276,25 @@ class FdbClient {
     }
   }
 
+  private cloneFormData(src: FormData): FormData {
+    const copy = new FormData();
+    src.forEach((value, key) => {
+      copy.append(key, value);
+    });
+    return copy;
+  }
+
   public async apiFetch<T = any>(path: string, init: RequestInit = {}, overrideBase?: string): Promise<T> {
     const isFormData = init.body instanceof FormData;
     const timeoutMs = isFormData ? 180000 : 10000;
     const method = (init.method || 'GET').toUpperCase();
-    const canAutoFailover = !path.startsWith('http') && !isFormData && (
-      method === 'GET'
+    const canAutoFailover = !path.startsWith('http') && (
+      isFormData
+      || method === 'GET'
       || path.includes('/auth/login')
       || path.includes('/auth/register')
       || path.includes('/auth/sms/send')
+      || path.includes('/auth/sms/login-or-register')
     );
 
     const buildHeaders = () => {
@@ -300,17 +311,53 @@ class FdbClient {
     const base = overrideBase || getServerBaseUrl();
     const url = path.startsWith('http') ? path : `${base}${path}`;
 
-    let rawResp: { status: number; ok: boolean; text: string };
+    let rawResp: { status: number; ok: boolean; text: string } | undefined;
     try {
       rawResp = await this.executeRawRequest(url, init, buildHeaders(), timeoutMs);
     } catch (firstErr) {
       if (!canAutoFailover) {
         throw firstErr;
       }
-      // Auto-race all compiled endpoints + beacons to self-heal stale/unreachable routes!
+      // Auto-race all compiled endpoints + beacons to self-heal stale/unreachable routes (including FormData uploads)!
       const best = await discoverHealthyEndpoint().catch(() => undefined);
-      const retryBase = best?.ok ? best.url : base;
-      rawResp = await this.executeRawRequest(`${retryBase}${path}`, init, buildHeaders(), timeoutMs);
+      const retryBases: string[] = [];
+      const addRetryBase = (candidate?: string) => {
+        if (candidate && !retryBases.includes(candidate)) {
+          retryBases.push(candidate);
+        }
+      };
+      if (best?.ok && best.url !== base) {
+        addRetryBase(best.url);
+      }
+      for (const cand of getAllCandidateEndpoints()) {
+        if (cand !== base) {
+          addRetryBase(cand);
+        }
+      }
+      if (best?.ok && best.url === base) {
+        addRetryBase(base);
+      } else if (retryBases.length === 0) {
+        addRetryBase(base);
+      }
+
+      let lastErr: unknown = firstErr;
+      for (const retryBase of retryBases.slice(0, 3)) {
+        try {
+          const retryInit: RequestInit = isFormData
+            ? { ...init, body: this.cloneFormData(init.body as FormData) }
+            : init;
+          rawResp = await this.executeRawRequest(`${retryBase}${path}`, retryInit, buildHeaders(), timeoutMs);
+          if (retryBase !== base && !overrideBase) {
+            setServerBaseUrl(retryBase);
+          }
+          break;
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      }
+      if (!rawResp) {
+        throw lastErr;
+      }
     }
 
     let data: any = {};
@@ -328,6 +375,7 @@ class FdbClient {
       && !path.includes('/auth/login')
       && !path.includes('/auth/register')
       && !path.includes('/auth/sms/send')
+      && !path.includes('/auth/sms/login-or-register')
     ) {
       this.disconnectWS();
       this.clearAuthStorage();
@@ -361,10 +409,13 @@ class FdbClient {
     if (poster) {
       fd.append('poster', poster, 'poster.jpg');
     }
-    const res = await this.apiFetch<{ file: GoUploadedMedia }>(
+    const res = await this.apiFetch<{ file?: GoUploadedMedia }>(
       '/api/v1/media/upload',
       { method: 'POST', body: fd },
     );
+    if (!res?.file || (!res.file.file_id && !res.file.url)) {
+      throw new Error('媒体上传响应异常');
+    }
     return res.file;
   }
 
@@ -446,6 +497,7 @@ class FdbClient {
   public async sendRegisterSmsCode(
     phone: string,
     serverUrl?: string,
+    scene = 'login_or_register',
   ): Promise<{ ok: boolean; cooldown_sec: number; expires_in_sec: number }> {
     return this.apiFetch<{ ok: boolean; cooldown_sec: number; expires_in_sec: number }>(
       '/api/v1/auth/sms/send',
@@ -453,11 +505,56 @@ class FdbClient {
         method: 'POST',
         body: JSON.stringify({
           phone: phone.trim(),
-          scene: 'register',
+          scene,
         }),
       },
       serverUrl,
     );
+  }
+
+  public async smsLoginOrRegister(params: {
+    phone: string;
+    code: string;
+    inviteCode?: string;
+    nickname?: string;
+    serverUrl?: string;
+  }): Promise<GoUser> {
+    const cleanPhone = params.phone.trim();
+    const cleanCode = params.code.trim();
+    const cleanInvite = (params.inviteCode || '').trim();
+    const res = await this.apiFetch<{
+      token: string;
+      session_id?: string;
+      user: GoUser;
+      settings?: any;
+      is_new_user?: boolean;
+    }>('/api/v1/auth/sms/login-or-register', {
+      method: 'POST',
+      body: JSON.stringify({
+        phone: cleanPhone,
+        code: cleanCode,
+        sms_code: cleanCode,
+        invite_code: cleanInvite || undefined,
+        nickname: (params.nickname || '').trim() || undefined,
+        device_flag: 1,
+        platform: getPlatformTag(),
+        device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
+      }),
+    }, params.serverUrl);
+
+    if (params.serverUrl) {
+      setServerBaseUrl(params.serverUrl);
+    }
+    fdbFeatureFlags.setCurrentRole(res.user.role);
+    if (res.settings) {
+      if (res.settings.anti_recall_policy) {
+        this.antiRecallPolicy = res.settings.anti_recall_policy;
+      }
+      fdbFeatureFlags.applyServerSettings(res.settings);
+    }
+    this.saveAuthToStorage(res.token, res.user, res.session_id);
+    this.finishAuthenticatedBootstrap(res.user);
+    return res.user;
   }
 
   public async register(creds: AuthCredentials): Promise<GoUser> {

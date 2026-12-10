@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -564,11 +565,6 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return &tg.AccountThemes{Hash: 1}, true, nil
 
-	case tg.AccountGetWallPapersRequestTypeID:
-		var req tg.AccountGetWallPapersRequest
-		_ = req.Decode(r.buf)
-		return &tg.AccountWallPapers{Hash: 1}, true, nil
-
 	case tg.AccountGetSavedRingtonesRequestTypeID:
 		var req tg.AccountGetSavedRingtonesRequest
 		_ = req.Decode(r.buf)
@@ -656,6 +652,14 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		filters := []tg.DialogFilterClass{&tg.DialogFilterDefault{}}
 		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
+			inviteByFolder := map[string]bool{}
+			if invs, err := g.store.ListChatlistInvites(r.ctx, uid); err == nil {
+				for _, inv := range invs {
+					if inv.FolderID != "" {
+						inviteByFolder[inv.FolderID] = true
+					}
+				}
+			}
 			if folders, err := g.store.ListFolders(r.ctx, uid); err == nil && len(folders) > 0 {
 				sort.Slice(folders, func(i, j int) bool {
 					if folders[i].SortOrder != folders[j].SortOrder {
@@ -673,37 +677,22 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					} else {
 						nextAutoID++
 					}
-					inc := make([]tg.InputPeerClass, 0, len(f.Items))
-					for _, it := range f.Items {
-						if it.ChannelType == models.ChannelTypeGroup {
-							chID := g.idMap.GroupID(r.ctx, g.store, it.ChannelID)
-							inc = append(inc, &tg.InputPeerChannel{
-								ChannelID:  chID,
-								AccessHash: g.idMap.AccessHash("channel", chID),
-							})
-						} else {
-							uID := g.idMap.UserID(r.ctx, g.store, it.ChannelID)
-							inc = append(inc, &tg.InputPeerUser{
-								UserID:     uID,
-								AccessHash: g.idMap.AccessHash("user", uID),
-							})
-						}
-					}
-					df := &tg.DialogFilter{
-						ID:           fid,
-						Title:        tg.TextWithEntities{Text: f.Name},
-						IncludePeers: inc,
-					}
-					if f.IconName != "" {
-						df.SetEmoticon(f.IconName)
-					}
-					filters = append(filters, df)
+					filters = append(filters, g.buildDialogFilterClass(r.ctx, f, fid, inviteByFolder[f.ID]))
 				}
 			}
 		}
 		return &tg.MessagesDialogFilters{
-			Filters: filters,
+			TagsEnabled: true,
+			Filters:     filters,
 		}, true, nil
+
+	case tg.MessagesToggleDialogFilterTagsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesToggleDialogFilterTagsRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesUpdateDialogFilterRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -725,15 +714,43 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var title, emoticon string
 		var includePeers []tg.InputPeerClass
+		var meta storedDialogFilterMeta
 		switch v := flt.(type) {
 		case *tg.DialogFilter:
 			title = strings.TrimSpace(v.Title.Text)
 			emoticon = v.Emoticon
 			includePeers = v.IncludePeers
+			meta = storedDialogFilterMeta{
+				Contacts:        v.Contacts,
+				NonContacts:     v.NonContacts,
+				Groups:          v.Groups,
+				Broadcasts:      v.Broadcasts,
+				Bots:            v.Bots,
+				ExcludeMuted:    v.ExcludeMuted,
+				ExcludeRead:     v.ExcludeRead,
+				ExcludeArchived: v.ExcludeArchived,
+				TitleNoanimate:  v.TitleNoanimate,
+				PinnedPeers:     g.inputPeersToFolderItems(r.ctx, me, v.PinnedPeers),
+				ExcludePeers:    g.inputPeersToFolderItems(r.ctx, me, v.ExcludePeers),
+			}
+			if col, hasCol := v.GetColor(); hasCol {
+				meta.HasColor = true
+				meta.Color = col
+			}
 		case *tg.DialogFilterChatlist:
 			title = strings.TrimSpace(v.Title.Text)
 			emoticon = v.Emoticon
 			includePeers = v.IncludePeers
+			meta = storedDialogFilterMeta{
+				IsChatlist:     true,
+				HasMyInvites:   v.HasMyInvites,
+				TitleNoanimate: v.TitleNoanimate,
+				PinnedPeers:    g.inputPeersToFolderItems(r.ctx, me, v.PinnedPeers),
+			}
+			if col, hasCol := v.GetColor(); hasCol {
+				meta.HasColor = true
+				meta.Color = col
+			}
 		case *tg.DialogFilterDefault:
 			return &tg.BoolTrue{}, true, nil
 		default:
@@ -742,6 +759,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if title == "" {
 			title = "分组 " + strconv.Itoa(req.ID)
 		}
+		metaBytes, _ := json.Marshal(meta)
+		filterJSON := string(metaBytes)
 		exists := false
 		sortOrder := req.ID
 		if folders, err := g.store.ListFolders(r.ctx, me.UID); err == nil {
@@ -755,25 +774,19 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		if exists {
 			_ = g.store.UpdateFolder(r.ctx, me.UID, folderID, title, "", emoticon, sortOrder)
+			_ = g.store.UpdateFolderFilterJSON(r.ctx, me.UID, folderID, filterJSON)
 		} else {
 			_ = g.store.CreateFolder(r.ctx, &models.Folder{
-				ID:        folderID,
-				OwnerUID:  me.UID,
-				Name:      title,
-				IconName:  emoticon,
-				SortOrder: sortOrder,
-				CreatedAt: time.Now(),
+				ID:         folderID,
+				OwnerUID:   me.UID,
+				Name:       title,
+				IconName:   emoticon,
+				SortOrder:  sortOrder,
+				FilterJSON: filterJSON,
+				CreatedAt:  time.Now(),
 			})
 		}
-		items := make([]models.FolderItem, 0, len(includePeers))
-		for _, ip := range includePeers {
-			if rp, err := g.resolveInputPeer(r.ctx, me, ip); err == nil {
-				items = append(items, models.FolderItem{
-					ChannelID:   rp.TargetID,
-					ChannelType: rp.ChannelType,
-				})
-			}
-		}
+		items := g.inputPeersToFolderItems(r.ctx, me, includePeers)
 		_ = g.store.SetFolderItems(r.ctx, me.UID, folderID, items)
 		return &tg.BoolTrue{}, true, nil
 
@@ -1315,25 +1328,10 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		res := req.Settings
 		return &res, true, nil
 
-	case tg.StoriesGetAllStoriesRequestTypeID:
-		var req tg.StoriesGetAllStoriesRequest
-		_ = req.Decode(r.buf)
-		return &tg.StoriesAllStories{State: "1"}, true, nil
-
 	case tg.StoriesGetAllReadPeerStoriesRequestTypeID:
 		var req tg.StoriesGetAllReadPeerStoriesRequest
 		_ = req.Decode(r.buf)
 		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
-
-	case tg.StoriesGetStoriesArchiveRequestTypeID:
-		var req tg.StoriesGetStoriesArchiveRequest
-		_ = req.Decode(r.buf)
-		return &tg.StoriesStories{}, true, nil
-
-	case tg.StoriesGetPinnedStoriesRequestTypeID:
-		var req tg.StoriesGetPinnedStoriesRequest
-		_ = req.Decode(r.buf)
-		return &tg.StoriesStories{}, true, nil
 
 	case tg.StoriesGetAlbumsRequestTypeID:
 		var req tg.StoriesGetAlbumsRequest

@@ -3,14 +3,20 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"io"
+	"log"
 	"math"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -82,8 +88,9 @@ func (s *Server) mountV33Routes(pr chi.Router) {
 	// 9. Moderation Reports Submission
 	pr.Post("/api/v1/reports", s.handleCreateReport)
 
-	// 10. Message Translation (Zero-Key Built-in + Configurable Upstream AI/Translate API)
+	// 10. Message Translation & Voice-to-Text Transcription (Gemini + Geo-Fallback + Offline Dictionary)
 	pr.Post("/api/v1/messages/translate", s.handleTranslateMessage)
+	pr.Post("/api/v1/messages/{id}/transcribe", s.handleTranscribeMessage)
 
 	// 11. Account Auto-Delete TTL & Channel Theme / History TTL
 	pr.Get("/api/v1/account/ttl", s.handleGetAccountTTL)
@@ -94,6 +101,7 @@ func (s *Server) mountV33Routes(pr chi.Router) {
 func (s *Server) mountAdminV33Routes(ar chi.Router) {
 	ar.Get("/api/v1/admin/reports", s.handleAdminListReports)
 	ar.Post("/api/v1/admin/reports/{reportID}/resolve", s.handleAdminResolveReport)
+	ar.Post("/api/v1/admin/translate/test", s.handleAdminTestTranslate)
 }
 
 // ==================== 1. Single-RTT Channel Bootstrap ====================
@@ -1294,17 +1302,19 @@ func translateWithBuiltin(text, targetLang string) (string, string) {
 	return fmt.Sprintf("[EN] %s", trimmed), "builtin"
 }
 
-// TranslateText translates text into targetLang using configured upstream LLM/API translator,
-// falling back cleanly to the built-in offline bilingual translator when unconfigured or unreachable.
+// TranslateText translates text into targetLang using configured upstream LLM/API translator
+// (native Google Gemini, OpenAI/DeepSeek, LibreTranslate), with transparent geo-block fallback
+// to MyMemory and built-in offline bilingual dictionary.
 func (s *Server) TranslateText(ctx context.Context, text, targetLang string) (string, string) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return "", "builtin"
 	}
 	settings, err := s.store.GetSettings(ctx)
-	if err == nil && strings.TrimSpace(settings.TranslateAPIURL) != "" {
-		if translated, upErr := translateWithUpstream(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang); upErr == nil && strings.TrimSpace(translated) != "" {
-			return strings.TrimSpace(translated), "upstream"
+	if err == nil {
+		out, prov, _, _ := translateWithPipeline(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang)
+		if strings.TrimSpace(out) != "" {
+			return strings.TrimSpace(out), prov
 		}
 	}
 	return translateWithBuiltin(trimmed, targetLang)
@@ -1345,14 +1355,201 @@ func RenderBuiltinGIFBytes(id string) ([]byte, bool) {
 	return nil, false
 }
 
+const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
+const defaultGeminiModel = "gemini-flash-lite-latest"
+
+var (
+	errGeminiGeoBlocked      = errors.New("gemini user location is not supported")
+	myMemoryTranslateBaseURL = "https://api.mymemory.translated.net/get"
+)
+
+func isGeminiProvider(apiURL, apiKey string) bool {
+	lowURL := strings.ToLower(strings.TrimSpace(apiURL))
+	key := strings.TrimSpace(apiKey)
+	return strings.Contains(lowURL, "generativelanguage.googleapis.com") ||
+		strings.Contains(lowURL, "gemini") ||
+		strings.HasPrefix(key, "AQ.") ||
+		strings.HasPrefix(key, "AIza")
+}
+
+func buildGeminiEndpoint(apiURL, model, apiKey string) string {
+	base := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	if base == "" {
+		base = defaultGeminiBaseURL
+	}
+	mdl := strings.TrimSpace(model)
+	mdl = strings.TrimPrefix(mdl, "models/")
+	if mdl == "" {
+		mdl = defaultGeminiModel
+	}
+	var endpoint string
+	switch {
+	case strings.Contains(base, ":generateContent"):
+		endpoint = base
+	case strings.Contains(base, "/v1beta/models/") || strings.Contains(base, "/v1/models/"):
+		endpoint = base + ":generateContent"
+	case strings.HasSuffix(base, "/v1beta") || strings.HasSuffix(base, "/v1"):
+		endpoint = fmt.Sprintf("%s/models/%s:generateContent", base, url.PathEscape(mdl))
+	default:
+		endpoint = fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, url.PathEscape(mdl))
+	}
+	if key := strings.TrimSpace(apiKey); key != "" && !strings.Contains(endpoint, "key=") {
+		sep := "?"
+		if strings.Contains(endpoint, "?") {
+			sep = "&"
+		}
+		endpoint += sep + "key=" + url.QueryEscape(key)
+	}
+	return endpoint
+}
+
+func parseGeminiTextResponse(raw []byte) (string, error) {
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("invalid gemini json response")
+	}
+	if len(parsed.Candidates) == 0 {
+		return "", fmt.Errorf("empty gemini candidates")
+	}
+	var parts []string
+	for _, p := range parsed.Candidates[0].Content.Parts {
+		if t := strings.TrimSpace(p.Text); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	out := strings.TrimSpace(strings.Join(parts, "\n"))
+	if out == "" {
+		return "", fmt.Errorf("empty gemini text")
+	}
+	return out, nil
+}
+
+func callGeminiGenerateContent(ctx context.Context, timeout time.Duration, apiURL, apiKey, model string, parts []map[string]any, temperature float64) (string, error) {
+	endpoint := buildGeminiEndpoint(apiURL, model, apiKey)
+	reqBody, _ := json.Marshal(map[string]any{
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": parts,
+			},
+		},
+		"generationConfig": map[string]any{
+			"temperature": temperature,
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	if err != nil {
+		return "", fmt.Errorf("gemini request build failed")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		// Never leak URL query string (which carries ?key=...) in error messages or logs!
+		return "", fmt.Errorf("gemini request transport error")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 300 {
+		bodyLower := strings.ToLower(string(raw))
+		if resp.StatusCode == http.StatusBadRequest && (strings.Contains(bodyLower, "failed_precondition") || strings.Contains(bodyLower, "user location is not supported")) {
+			log.Printf("[translate] gemini geo-blocked (HTTP %d FAILED_PRECONDITION), falling back to mymemory/builtin", resp.StatusCode)
+			return "", errGeminiGeoBlocked
+		}
+		if resp.StatusCode == http.StatusForbidden && strings.Contains(bodyLower, "location") {
+			log.Printf("[translate] gemini geo-blocked (HTTP %d), falling back to mymemory/builtin", resp.StatusCode)
+			return "", errGeminiGeoBlocked
+		}
+		return "", fmt.Errorf("gemini upstream status %d", resp.StatusCode)
+	}
+	return parseGeminiTextResponse(raw)
+}
+
+func normalizeMyMemoryLang(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch {
+	case l == "" || l == "zh" || l == "zh-cn" || l == "zh-hans":
+		return "zh-CN"
+	case l == "zh-tw" || l == "zh-hant":
+		return "zh-TW"
+	case strings.HasPrefix(l, "en"):
+		return "en"
+	default:
+		return l
+	}
+}
+
+func translateWithMyMemory(ctx context.Context, text, targetLang string) (string, error) {
+	dst := normalizeMyMemoryLang(targetLang)
+	src := "en"
+	if isMostlyChinese(text) {
+		src = "zh-CN"
+		if strings.HasPrefix(strings.ToLower(dst), "zh") {
+			dst = "en"
+		}
+	} else if strings.EqualFold(src, dst) {
+		src = "autodetect"
+	}
+	u := fmt.Sprintf("%s?q=%s&langpair=%s", myMemoryTranslateBaseURL, url.QueryEscape(text), url.QueryEscape(src+"|"+dst))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", err
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("mymemory status %d", resp.StatusCode)
+	}
+	var parsed struct {
+		ResponseStatus int `json:"responseStatus"`
+		ResponseData   struct {
+			TranslatedText string `json:"translatedText"`
+		} `json:"responseData"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	res := strings.TrimSpace(parsed.ResponseData.TranslatedText)
+	if parsed.ResponseStatus != 200 || res == "" || strings.Contains(strings.ToUpper(res), "MYMEMORY WARNING") {
+		return "", fmt.Errorf("mymemory invalid response")
+	}
+	return res, nil
+}
+
 func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (string, error) {
-	client := &http.Client{Timeout: 8 * time.Second}
 	u := strings.TrimRight(strings.TrimSpace(apiURL), "/")
 	if targetLang == "" {
 		targetLang = "zh-CN"
 	}
 
-	// OpenAI / DeepSeek Chat Completions compatible endpoint
+	// 1. Native Google Gemini provider (official API or custom Cloudflare Worker / SG / JP reverse proxy)
+	if isGeminiProvider(u, apiKey) {
+		prompt := fmt.Sprintf("Translate the following text into %s. Output ONLY the translated text without quotes or explanations.\n\n%s", targetLang, text)
+		return callGeminiGenerateContent(ctx, 10*time.Second, u, apiKey, model, []map[string]any{
+			{"text": prompt},
+		}, 0.1)
+	}
+
+	if u == "" {
+		return "", fmt.Errorf("upstream translate url not configured")
+	}
+
+	client := &http.Client{Timeout: 8 * time.Second}
+
+	// 2. OpenAI / DeepSeek Chat Completions compatible endpoint
 	if strings.Contains(u, "/chat/completions") || strings.Contains(u, "deepseek") || strings.Contains(u, "openai") {
 		if !strings.HasSuffix(u, "/chat/completions") {
 			u += "/chat/completions"
@@ -1398,7 +1595,7 @@ func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, tar
 		return "", fmt.Errorf("empty openai response")
 	}
 
-	// Generic / LibreTranslate compatible JSON endpoint
+	// 3. Generic / LibreTranslate compatible JSON endpoint
 	reqBody, _ := json.Marshal(map[string]any{
 		"q":       text,
 		"source":  "auto",
@@ -1438,6 +1635,45 @@ func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, tar
 	return "", fmt.Errorf("empty translate response")
 }
 
+func detectTranslateProviderName(apiURL, apiKey string) string {
+	u := strings.ToLower(strings.TrimSpace(apiURL))
+	if isGeminiProvider(apiURL, apiKey) {
+		return "gemini"
+	}
+	if strings.Contains(u, "/chat/completions") || strings.Contains(u, "deepseek") || strings.Contains(u, "openai") {
+		return "openai"
+	}
+	if u != "" {
+		return "custom_upstream"
+	}
+	return "builtin"
+}
+
+func translateWithPipeline(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (translated, provider string, fallbackUsed bool, detail string) {
+	wantUpstream := strings.TrimSpace(apiURL) != "" || isGeminiProvider(apiURL, apiKey)
+	if wantUpstream {
+		prov := detectTranslateProviderName(apiURL, apiKey)
+		res, err := translateWithUpstream(ctx, apiURL, apiKey, model, text, targetLang)
+		if err == nil && strings.TrimSpace(res) != "" {
+			return strings.TrimSpace(res), prov, false, "ok"
+		}
+		if errors.Is(err, errGeminiGeoBlocked) {
+			if mm, mmErr := translateWithMyMemory(ctx, text, targetLang); mmErr == nil && strings.TrimSpace(mm) != "" {
+				return strings.TrimSpace(mm), "mymemory", true, "Gemini 当前节点区域受限，已自动切换至公共翻译通道"
+			}
+			fb, _ := translateWithBuiltin(text, targetLang)
+			return fb, "builtin", true, "Gemini 当前节点区域受限，已自动回退至内置离线翻译"
+		}
+		if err != nil {
+			detail = err.Error()
+		}
+		fb, _ := translateWithBuiltin(text, targetLang)
+		return fb, "builtin", true, detail
+	}
+	fb, _ := translateWithBuiltin(text, targetLang)
+	return fb, "builtin", false, "未配置外部翻译引擎，使用内置离线翻译"
+}
+
 func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_message_translate") {
 		return
@@ -1468,19 +1704,214 @@ func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) 
 	engine := "builtin"
 
 	for i, txt := range inputs {
-		if strings.TrimSpace(settings.TranslateAPIURL) != "" {
-			if res, err := translateWithUpstream(r.Context(), settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, txt, req.TargetLang); err == nil && res != "" {
-				out[i] = res
-				engine = "custom_upstream"
-				continue
-			}
+		res, prov, _, _ := translateWithPipeline(r.Context(), settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, txt, req.TargetLang)
+		out[i] = res
+		if prov != "builtin" {
+			engine = prov
 		}
-		out[i], _ = translateWithBuiltin(txt, req.TargetLang)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"translations": out,
 		"text":         out[0],
 		"engine":       engine,
+	})
+}
+
+func (s *Server) handleAdminTestTranslate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text            string `json:"text"`
+		TargetLang      string `json:"target_lang"`
+		TranslateAPIURL string `json:"translate_api_url"`
+		TranslateAPIKey string `json:"translate_api_key"`
+		TranslateModel  string `json:"translate_model"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	apiURL := strings.TrimSpace(req.TranslateAPIURL)
+	if apiURL == "" {
+		apiURL = strings.TrimSpace(settings.TranslateAPIURL)
+	}
+	apiKey := strings.TrimSpace(req.TranslateAPIKey)
+	if apiKey == "" || apiKey == "********" {
+		apiKey = strings.TrimSpace(settings.TranslateAPIKey)
+	}
+	model := strings.TrimSpace(req.TranslateModel)
+	if model == "" {
+		model = strings.TrimSpace(settings.TranslateModel)
+	}
+	sample := strings.TrimSpace(req.Text)
+	if sample == "" {
+		sample = "Hello, welcome to FaDianBao!"
+	}
+	targetLang := strings.TrimSpace(req.TargetLang)
+	if targetLang == "" {
+		targetLang = "zh-CN"
+	}
+
+	translated, provider, fallbackUsed, detail := translateWithPipeline(r.Context(), apiURL, apiKey, model, sample, targetLang)
+	// Ensure API key is NEVER echoed in detail or any response field.
+	if apiKey != "" && strings.Contains(detail, apiKey) {
+		detail = strings.ReplaceAll(detail, apiKey, "[REDACTED]")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            strings.TrimSpace(translated) != "",
+		"provider":      provider,
+		"translated":    translated,
+		"fallback_used": fallbackUsed,
+		"detail":        detail,
+	})
+}
+
+// TranscribeAudio uses the configured Google Gemini multimodal API to transcribe audio bytes into text.
+func (s *Server) TranscribeAudio(ctx context.Context, oggBytes []byte, mimeType string) (string, error) {
+	if len(oggBytes) == 0 {
+		return "", fmt.Errorf("empty audio payload")
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return "", err
+	}
+	apiURL := strings.TrimSpace(settings.TranslateAPIURL)
+	apiKey := strings.TrimSpace(settings.TranslateAPIKey)
+	model := strings.TrimSpace(settings.TranslateModel)
+	if !isGeminiProvider(apiURL, apiKey) || (apiKey == "" && apiURL == "") {
+		return "", fmt.Errorf("语音转文字服务暂未配置，请在管理后台配置翻译接口")
+	}
+	mt := strings.TrimSpace(mimeType)
+	if mt == "" || !strings.HasPrefix(strings.ToLower(mt), "audio/") {
+		mt = "audio/ogg"
+	}
+	parts := []map[string]any{
+		{
+			"inline_data": map[string]any{
+				"mime_type": mt,
+				"data":      base64.StdEncoding.EncodeToString(oggBytes),
+			},
+		},
+		{
+			"text": "Transcribe this voice message accurately in its original spoken language. Output ONLY the transcription text.",
+		},
+	}
+	text, err := callGeminiGenerateContent(ctx, 25*time.Second, apiURL, apiKey, model, parts, 0.0)
+	if err != nil {
+		if errors.Is(err, errGeminiGeoBlocked) {
+			return "", fmt.Errorf("当前服务器区域受限，请在后台配置翻译中转代理地址以使用语音转文字")
+		}
+		return "", err
+	}
+	return strings.TrimSpace(text), nil
+}
+
+// TranscribeMessageByID locates a voice/audio message, returns cached transcription if present,
+// or loads the audio bytes from disk, transcribes via Gemini, and caches the result in payload_json.
+func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (string, bool, error) {
+	msg, err := s.store.GetAuditMessage(ctx, msgID)
+	if err != nil || msg == nil {
+		return "", false, store.ErrNotFound
+	}
+	payload := map[string]any{}
+	if err := json.Unmarshal([]byte(msg.PayloadJSON), &payload); err != nil {
+		return "", false, fmt.Errorf("invalid message payload")
+	}
+	if cached, _ := payload["transcription"].(string); strings.TrimSpace(cached) != "" {
+		return strings.TrimSpace(cached), true, nil
+	}
+	fileID, _ := payload["file_id"].(string)
+	if fileID == "" {
+		if uStr, _ := payload["url"].(string); uStr != "" {
+			if idx := strings.LastIndex(uStr, "/"); idx >= 0 {
+				fileID = strings.TrimSpace(uStr[idx+1:])
+				if qIdx := strings.IndexByte(fileID, '?'); qIdx >= 0 {
+					fileID = fileID[:qIdx]
+				}
+			}
+		}
+	}
+	if fileID == "" {
+		return "", false, fmt.Errorf("message has no audio attachment")
+	}
+	mf, err := s.store.GetMediaFile(ctx, fileID)
+	if err != nil || mf == nil {
+		return "", false, fmt.Errorf("audio file metadata not found")
+	}
+	mediaDir := s.cfg.MediaDir
+	if mediaDir == "" {
+		mediaDir = "./media"
+	}
+	absBase, err := filepath.Abs(mediaDir)
+	if err != nil {
+		return "", false, err
+	}
+	absFull, err := filepath.Abs(filepath.Join(absBase, filepath.FromSlash(mf.StorageKey)))
+	if err != nil {
+		return "", false, err
+	}
+	if rel, relErr := filepath.Rel(absBase, absFull); relErr != nil || strings.HasPrefix(rel, "..") {
+		return "", false, fmt.Errorf("invalid audio storage path")
+	}
+	audioBytes, err := os.ReadFile(absFull)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to read audio file")
+	}
+	mimeType := mf.MimeType
+	if !strings.HasPrefix(strings.ToLower(mimeType), "audio/") {
+		mimeType = "audio/ogg"
+	}
+	text, err := s.TranscribeAudio(ctx, audioBytes, mimeType)
+	if err != nil {
+		return "", false, err
+	}
+	payload["transcription"] = text
+	if updatedBytes, mErr := json.Marshal(payload); mErr == nil {
+		_ = s.store.UpdateAuditMessagePayload(ctx, msgID, string(updatedBytes))
+	}
+	return text, false, nil
+}
+
+func (s *Server) handleTranscribeMessage(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	msgID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if msgID == "" {
+		writeErr(w, http.StatusBadRequest, "message id is required")
+		return
+	}
+	msg, err := s.store.GetAuditMessage(r.Context(), msgID)
+	if err != nil || msg == nil {
+		writeErr(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	// Channel ACL verification
+	if msg.ChannelType == models.ChannelTypeGroup {
+		if !s.store.IsGroupMember(r.Context(), msg.ChannelID, claims.UID) && !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "无权访问该群消息")
+			return
+		}
+	} else {
+		// Person channel key is "p:<uidA>:<uidB>"
+		parts := strings.Split(msg.ChannelID, ":")
+		allowed := models.IsAdminRole(claims.Role) || msg.FromUID == claims.UID
+		if !allowed && len(parts) == 3 && parts[0] == "p" && (parts[1] == claims.UID || parts[2] == claims.UID) {
+			allowed = true
+		}
+		if !allowed {
+			writeErr(w, http.StatusForbidden, "无权访问该私聊消息")
+			return
+		}
+	}
+	text, cached, err := s.TranscribeMessageByID(r.Context(), msgID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"text":   text,
+		"cached": cached,
 	})
 }
 

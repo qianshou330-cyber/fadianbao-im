@@ -113,8 +113,22 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		ALTER TABLE polls ADD COLUMN IF NOT EXISTS close_date TIMESTAMPTZ;
 		ALTER TABLE sticker_packs ADD COLUMN IF NOT EXISTS short_name TEXT NOT NULL DEFAULT '';
 		ALTER TABLE sticker_packs ADD COLUMN IF NOT EXISTS is_custom_emoji BOOLEAN NOT NULL DEFAULT FALSE;
+		ALTER TABLE folders ADD COLUMN IF NOT EXISTS filter_json TEXT NOT NULL DEFAULT '';
+		CREATE TABLE IF NOT EXISTS channel_admin_logs (
+			id BIGSERIAL PRIMARY KEY,
+			group_id TEXT NOT NULL,
+			actor_uid TEXT NOT NULL,
+			action TEXT NOT NULL,
+			target_uid TEXT NOT NULL DEFAULT '',
+			message_id TEXT NOT NULL DEFAULT '',
+			prev_value TEXT NOT NULL DEFAULT '',
+			new_value TEXT NOT NULL DEFAULT '',
+			payload_json TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_channel_admin_logs_group_id ON channel_admin_logs(group_id, id DESC);
 	`); err != nil {
-		return fmt.Errorf("init v3.4.2/v4.0.5 schema: %w", err)
+		return fmt.Errorf("init v3.4.2/v4.0.6 schema: %w", err)
 	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
@@ -801,10 +815,10 @@ func (s *PostgresStore) ListRecalledMessages(ctx context.Context, limit int) ([]
 
 func (s *PostgresStore) CreateFolder(ctx context.Context, f *models.Folder) error {
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO folders (id, owner_uid, name, color_hex, icon_name, sort_order)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO folders (id, owner_uid, name, color_hex, icon_name, sort_order, filter_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING created_at
-	`, f.ID, f.OwnerUID, f.Name, f.ColorHex, f.IconName, f.SortOrder).Scan(&f.CreatedAt)
+	`, f.ID, f.OwnerUID, f.Name, f.ColorHex, f.IconName, f.SortOrder, f.FilterJSON).Scan(&f.CreatedAt)
 }
 
 func (s *PostgresStore) UpdateFolder(ctx context.Context, ownerUID, folderID, name, colorHex, iconName string, sortOrder int) error {
@@ -861,7 +875,7 @@ func (s *PostgresStore) SetFolderItems(ctx context.Context, ownerUID, folderID s
 
 func (s *PostgresStore) ListFolders(ctx context.Context, ownerUID string) ([]models.Folder, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, owner_uid, name, color_hex, icon_name, sort_order, created_at
+		SELECT id, owner_uid, name, color_hex, icon_name, sort_order, COALESCE(filter_json, ''), created_at
 		FROM folders WHERE owner_uid = $1 ORDER BY sort_order ASC, created_at ASC
 	`, ownerUID)
 	if err != nil {
@@ -871,7 +885,7 @@ func (s *PostgresStore) ListFolders(ctx context.Context, ownerUID string) ([]mod
 	folders := make([]models.Folder, 0)
 	for rows.Next() {
 		var f models.Folder
-		if err := rows.Scan(&f.ID, &f.OwnerUID, &f.Name, &f.ColorHex, &f.IconName, &f.SortOrder, &f.CreatedAt); err != nil {
+		if err := rows.Scan(&f.ID, &f.OwnerUID, &f.Name, &f.ColorHex, &f.IconName, &f.SortOrder, &f.FilterJSON, &f.CreatedAt); err != nil {
 			return nil, err
 		}
 		f.Items = make([]models.FolderItem, 0)

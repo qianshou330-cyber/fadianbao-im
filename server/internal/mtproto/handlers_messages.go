@@ -3,9 +3,11 @@ package mtproto
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"math/big"
 	"sort"
 	"strconv"
@@ -604,6 +606,16 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if rp.ChannelType == models.ChannelTypeGroup {
 			pts = g.nextChannelPts(rp.ChannelKey)
 			g.markOriginSession("edit:"+goMsgID, r.session.key(), pts)
+			oldStr, _ := oldText.(string)
+			newStr, _ := payload["text"].(string)
+			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+				GroupID:   rp.TargetID,
+				ActorUID:  me.UID,
+				Action:    "edit_message",
+				MessageID: goMsgID,
+				PrevValue: oldStr,
+				NewValue:  newStr,
+			})
 		} else {
 			pts = g.nextUserPts(me.UID)
 			g.markOriginSession("edit:"+goMsgID, r.session.key(), 0)
@@ -963,6 +975,16 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if rp.ChannelType == models.ChannelTypeGroup {
 			pts := g.nextChannelPts(rp.ChannelKey)
 			g.markOriginSession("pin:"+goMsgID, r.session.key(), pts)
+			pinAct := "pin"
+			if req.Unpin {
+				pinAct = "unpin"
+			}
+			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+				GroupID:   rp.TargetID,
+				ActorUID:  me.UID,
+				Action:    pinAct,
+				MessageID: goMsgID,
+			})
 			upd = &tg.UpdatePinnedChannelMessages{
 				Pinned:    !req.Unpin,
 				ChannelID: g.idMap.GroupID(r.ctx, g.store, rp.TargetID),
@@ -1269,6 +1291,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		if grp.SlowModeSec > 0 {
 			fullChat.SetSlowmodeSeconds(grp.SlowModeSec)
+		}
+		if strings.TrimSpace(pref.ThemeEmoticon) != "" {
+			fullChat.SetThemeEmoticon(strings.TrimSpace(pref.ThemeEmoticon))
+		}
+		if wp := g.loadChatWallpaper(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup); wp != nil {
+			fullChat.SetWallpaper(wp)
 		}
 		userMap := map[int64]*tg.User{}
 		meTG := g.mapUser(r.ctx, me, me.UID, true)
@@ -2523,6 +2551,51 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		_ = req.Decode(r.buf)
 		return &tg.BoolTrue{}, true, nil
 
+	case tg.MessagesTranscribeAudioRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesTranscribeAudioRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
+		if goMsgID == "" {
+			return nil, true, tgerr.New(400, "MSG_ID_INVALID")
+		}
+		audit, err := g.store.GetAuditMessage(r.ctx, goMsgID)
+		if err != nil || audit == nil || audit.ChannelID != rp.ChannelKey || audit.ChannelType != rp.ChannelType {
+			return nil, true, tgerr.New(400, "MSG_ID_INVALID")
+		}
+		if g.apiSrv == nil {
+			return nil, true, tgerr.New(500, "TRANSCRIPTION_FAILED")
+		}
+		text, _, err := g.apiSrv.TranscribeMessageByID(r.ctx, goMsgID)
+		if err != nil {
+			log.Printf("[mtproto] transcribeAudio failed uid=%s msg=%d err=%v", me.UID, req.MsgID, err)
+			return nil, true, tgerr.New(400, "TRANSCRIPTION_FAILED")
+		}
+		return &tg.MessagesTranscribedAudio{
+			TranscriptionID: int64(req.MsgID),
+			Text:            text,
+		}, true, nil
+
+	case tg.MessagesRateTranscribedAudioRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesRateTranscribedAudioRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
 	case tg.MessagesReportRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
@@ -3104,6 +3177,18 @@ func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyTo
 	if rtm.ReplyToMsgID > 0 {
 		if replyGoID := g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID); replyGoID != "" {
 			payload["reply_to_msg_id"] = replyGoID
+			if strings.HasPrefix(replyGoID, "top_") {
+				payload["topic_id"] = replyGoID
+				payload["reply_to_top_id"] = rtm.ReplyToMsgID
+			}
+		}
+	}
+	if topID, ok := rtm.GetTopMsgID(); ok && topID > 0 {
+		payload["reply_to_top_id"] = topID
+		if topGoID := g.idMap.ResolveGoMsgID(topID); topGoID != "" {
+			payload["topic_id"] = topGoID
+		} else {
+			payload["topic_id"] = "top_" + strconv.Itoa(topID)
 		}
 	}
 	if qt, ok := rtm.GetQuoteText(); ok && qt != "" {
@@ -3493,10 +3578,12 @@ func (g *Gateway) persistAndFanoutMessage(
 	randomID int64,
 ) (*tg.Updates, bool, error) {
 	rawBytes, _ := json.Marshal(payload)
+	topicID, _ := payload["topic_id"].(string)
 	audit := &models.AuditMessage{
 		MessageID:   msgID,
 		ChannelID:   rp.ChannelKey,
 		ChannelType: rp.ChannelType,
+		TopicID:     topicID,
 		FromUID:     me.UID,
 		MsgType:     msgType,
 		PayloadJSON: string(rawBytes),
@@ -3636,6 +3723,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		var isSticker, isAnimated, roundMessage bool
 		var stickerEmoji string
 		var attrW, attrH int
+		var audioWaveform []byte
 		for _, attr := range media.Attributes {
 			switch a := attr.(type) {
 			case *tg.DocumentAttributeSticker:
@@ -3656,6 +3744,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 						msgType = models.MsgTypeVoice
 					}
 					durationMS = int64(a.Duration) * 1000
+					if wf, ok := a.GetWaveform(); ok && len(wf) > 0 {
+						audioWaveform = append([]byte(nil), wf...)
+					}
 				}
 			case *tg.DocumentAttributeVideo:
 				if !isSticker {
@@ -3684,10 +3775,19 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		}
 		mf, w, h, err := g.commitInputFile(ctx, me.UID, media.File, kind, media.MimeType)
 		if err != nil {
+			log.Printf("[mtproto] buildMediaPayloadFromInput commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			return 0, nil, tgerr.New(400, "FILE_INVALID")
 		}
 		if w <= 0 && attrW > 0 {
 			w, h = attrW, attrH
+		}
+		fileName := mf.FileName
+		mimeType := mf.MimeType
+		if msgType == models.MsgTypeVoice {
+			fileName = "voice.ogg"
+			if !strings.HasPrefix(strings.ToLower(mimeType), "audio/") {
+				mimeType = "audio/ogg"
+			}
 		}
 		payload := map[string]any{
 			"type":          msgType,
@@ -3698,11 +3798,17 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"text":          caption,
 			"file_id":       mf.FileID,
 			"url":           "/api/v1/media/" + mf.FileID,
-			"file_name":     mf.FileName,
-			"mime_type":     mf.MimeType,
+			"file_name":     fileName,
+			"mime_type":     mimeType,
 			"size_bytes":    mf.SizeBytes,
 			"duration_ms":   durationMS,
 			"sent_at":       nowISO,
+		}
+		if msgType == models.MsgTypeVoice {
+			payload["voice"] = true
+			if len(audioWaveform) > 0 {
+				payload["waveform"] = base64.StdEncoding.EncodeToString(audioWaveform)
+			}
 		}
 		if isSticker {
 			if stickerEmoji == "" {
@@ -4376,6 +4482,16 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 
 		_ = g.store.MarkMessageRecalled(ctx, goID, me.UID)
 		deletedGoIDs = append(deletedGoIDs, goID)
+		if audit.ChannelType == models.ChannelTypeGroup {
+			_ = g.store.AppendChannelAdminLog(ctx, &models.ChannelAdminLog{
+				GroupID:     audit.ChannelID,
+				ActorUID:    me.UID,
+				Action:      "delete_message",
+				TargetUID:   audit.FromUID,
+				MessageID:   goID,
+				PayloadJSON: audit.PayloadJSON,
+			})
+		}
 
 		var targetID string
 		if audit.ChannelType == models.ChannelTypeGroup {
@@ -4948,6 +5064,7 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 		Creator:           grp.OwnerUID == viewerUID,
 		Megagroup:         !isBroadcast,
 		Broadcast:         isBroadcast,
+		Forum:             grp.Kind == models.GroupKindForum,
 		Noforwards:        noForwards,
 		Date:              int(grp.CreatedAt.Unix()),
 		ParticipantsCount: memberCnt,
@@ -5092,10 +5209,33 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 	if gid := asInt64(payload["grouped_id"]); gid != 0 {
 		msg.SetGroupedID(gid)
 	}
-	if replyGo, _ := payload["reply_to_msg_id"].(string); replyGo != "" {
-		if replyNum := g.idMap.MsgID(replyGo); replyNum > 0 {
-			rh := &tg.MessageReplyHeader{}
-			rh.SetReplyToMsgID(replyNum)
+	replyGo, _ := payload["reply_to_msg_id"].(string)
+	topicGo := strings.TrimSpace(audit.TopicID)
+	if topicGo == "" {
+		topicGo, _ = payload["topic_id"].(string)
+	}
+	replyTopID := int(asFloat(payload["reply_to_top_id"]))
+	if replyTopID <= 0 && topicGo != "" {
+		replyTopID = g.idMap.MsgID(topicGo)
+	}
+	if replyGo != "" || replyTopID > 0 {
+		rh := &tg.MessageReplyHeader{}
+		hasHeader := false
+		if replyGo != "" {
+			if replyNum := g.idMap.MsgID(replyGo); replyNum > 0 {
+				rh.SetReplyToMsgID(replyNum)
+				hasHeader = true
+			}
+		}
+		if replyTopID > 0 {
+			rh.SetForumTopic(true)
+			rh.SetReplyToTopID(replyTopID)
+			if _, hasReplyID := rh.GetReplyToMsgID(); !hasReplyID {
+				rh.SetReplyToMsgID(replyTopID)
+			}
+			hasHeader = true
+		}
+		if hasHeader {
 			if qt, _ := payload["reply_quote_text"].(string); qt != "" {
 				rh.SetQuote(true)
 				rh.SetQuoteText(qt)
@@ -5277,6 +5417,12 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 			if mimeType == "" {
 				mimeType = "application/octet-stream"
 			}
+			if audit.MsgType == models.MsgTypeVoice {
+				fileName = "voice.ogg"
+				if !strings.HasPrefix(strings.ToLower(mimeType), "audio/") {
+					mimeType = "audio/ogg"
+				}
+			}
 			sizeBytes := int64(asFloat(payload["size_bytes"]))
 			isAnimated, _ := payload["is_animated"].(bool)
 			roundMsg, _ := payload["round_message"].(bool)
@@ -5290,7 +5436,13 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 				if dur <= 0 {
 					dur = 2
 				}
-				attrs = append(attrs, &tg.DocumentAttributeAudio{Voice: true, Duration: dur})
+				audioAttr := &tg.DocumentAttributeAudio{Voice: true, Duration: dur}
+				if wfB64, _ := payload["waveform"].(string); wfB64 != "" {
+					if wf, err := base64.StdEncoding.DecodeString(wfB64); err == nil && len(wf) > 0 {
+						audioAttr.SetWaveform(wf)
+					}
+				}
+				attrs = append(attrs, audioAttr)
 			} else if audit.MsgType == models.MsgTypeVideoNote {
 				dur := asFloat(payload["duration_ms"]) / 1000
 				if dur <= 0 {
@@ -5328,6 +5480,9 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 					DCID:          dcID,
 					Attributes:    attrs,
 				},
+			}
+			if audit.MsgType == models.MsgTypeVoice {
+				mDoc.SetVoice(true)
 			}
 			if roundMsg {
 				mDoc.SetRound(true)

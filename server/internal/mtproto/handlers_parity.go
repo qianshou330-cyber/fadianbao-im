@@ -1,0 +1,1880 @@
+package mtproto
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+
+	"github.com/google/uuid"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+)
+
+// storedDialogFilterMeta persists full MTProto DialogFilter / DialogFilterChatlist flags in Folder.FilterJSON.
+type storedDialogFilterMeta struct {
+	Contacts        bool                `json:"contacts,omitempty"`
+	NonContacts     bool                `json:"non_contacts,omitempty"`
+	Groups          bool                `json:"groups,omitempty"`
+	Broadcasts      bool                `json:"broadcasts,omitempty"`
+	Bots            bool                `json:"bots,omitempty"`
+	ExcludeMuted    bool                `json:"exclude_muted,omitempty"`
+	ExcludeRead     bool                `json:"exclude_read,omitempty"`
+	ExcludeArchived bool                `json:"exclude_archived,omitempty"`
+	TitleNoanimate  bool                `json:"title_noanimate,omitempty"`
+	HasColor        bool                `json:"has_color,omitempty"`
+	Color           int                 `json:"color,omitempty"`
+	IsChatlist      bool                `json:"is_chatlist,omitempty"`
+	HasMyInvites    bool                `json:"has_my_invites,omitempty"`
+	ChatlistSlug    string              `json:"chatlist_slug,omitempty"`
+	PinnedPeers     []models.FolderItem `json:"pinned_peers,omitempty"`
+	ExcludePeers    []models.FolderItem `json:"exclude_peers,omitempty"`
+}
+
+func (g *Gateway) folderItemsToInputPeers(ctx context.Context, items []models.FolderItem) []tg.InputPeerClass {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]tg.InputPeerClass, 0, len(items))
+	for _, it := range items {
+		if it.ChannelType == models.ChannelTypeGroup {
+			chID := g.idMap.GroupID(ctx, g.store, it.ChannelID)
+			out = append(out, &tg.InputPeerChannel{
+				ChannelID:  chID,
+				AccessHash: g.idMap.AccessHash("channel", chID),
+			})
+		} else {
+			uID := g.idMap.UserID(ctx, g.store, it.ChannelID)
+			out = append(out, &tg.InputPeerUser{
+				UserID:     uID,
+				AccessHash: g.idMap.AccessHash("user", uID),
+			})
+		}
+	}
+	return out
+}
+
+func (g *Gateway) inputPeersToFolderItems(ctx context.Context, me *models.User, peers []tg.InputPeerClass) []models.FolderItem {
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]models.FolderItem, 0, len(peers))
+	for _, ip := range peers {
+		if rp, err := g.resolveInputPeer(ctx, me, ip); err == nil {
+			out = append(out, models.FolderItem{
+				ChannelID:   rp.TargetID,
+				ChannelType: rp.ChannelType,
+			})
+		}
+	}
+	return out
+}
+
+func (g *Gateway) buildDialogFilterClass(ctx context.Context, f models.Folder, fid int, hasMyInvites bool) tg.DialogFilterClass {
+	var meta storedDialogFilterMeta
+	if strings.TrimSpace(f.FilterJSON) != "" {
+		_ = json.Unmarshal([]byte(f.FilterJSON), &meta)
+	}
+	inc := g.folderItemsToInputPeers(ctx, f.Items)
+	pinned := g.folderItemsToInputPeers(ctx, meta.PinnedPeers)
+	excl := g.folderItemsToInputPeers(ctx, meta.ExcludePeers)
+
+	if meta.IsChatlist {
+		dfc := &tg.DialogFilterChatlist{
+			HasMyInvites:   meta.HasMyInvites || hasMyInvites,
+			TitleNoanimate: meta.TitleNoanimate,
+			ID:             fid,
+			Title:          tg.TextWithEntities{Text: f.Name},
+			PinnedPeers:    pinned,
+			IncludePeers:   inc,
+		}
+		if f.IconName != "" {
+			dfc.SetEmoticon(f.IconName)
+		}
+		if meta.HasColor {
+			dfc.SetColor(meta.Color)
+		}
+		return dfc
+	}
+
+	df := &tg.DialogFilter{
+		Contacts:        meta.Contacts,
+		NonContacts:     meta.NonContacts,
+		Groups:          meta.Groups,
+		Broadcasts:      meta.Broadcasts,
+		Bots:            meta.Bots,
+		ExcludeMuted:    meta.ExcludeMuted,
+		ExcludeRead:     meta.ExcludeRead,
+		ExcludeArchived: meta.ExcludeArchived,
+		TitleNoanimate:  meta.TitleNoanimate,
+		ID:              fid,
+		Title:           tg.TextWithEntities{Text: f.Name},
+		PinnedPeers:     pinned,
+		IncludePeers:    inc,
+		ExcludePeers:    excl,
+	}
+	if f.IconName != "" {
+		df.SetEmoticon(f.IconName)
+	}
+	if meta.HasColor {
+		df.SetColor(meta.Color)
+	}
+	return df
+}
+
+func extractChatlistSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, p := range []string{"https://fdb.im/addlist/", "http://fdb.im/addlist/", "https://t.me/addlist/", "http://t.me/addlist/", "https://fadianbao.local/addlist/"} {
+		if strings.HasPrefix(s, p) {
+			s = strings.TrimPrefix(s, p)
+			break
+		}
+	}
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+type builtinWallpaperDef struct {
+	ID            int64
+	Slug          string
+	Dark          bool
+	BgColor       int
+	SecondBgColor int
+	ThirdBgColor  int
+	Rotation      int
+	Emoticon      string
+}
+
+var builtinWallpapers = []builtinWallpaperDef{
+	{ID: 800001, Slug: "fdb_classic_mint", Dark: false, BgColor: 0xDBDDDA, SecondBgColor: 0xE5EDE0, ThirdBgColor: 0xC8DEC5, Rotation: 45, Emoticon: "🌿"},
+	{ID: 800002, Slug: "fdb_ocean_blue", Dark: false, BgColor: 0xD4E8F9, SecondBgColor: 0xB8DDF7, ThirdBgColor: 0xE8F3FC, Rotation: 135, Emoticon: "🌊"},
+	{ID: 800003, Slug: "fdb_sakura_pink", Dark: false, BgColor: 0xFCE4EC, SecondBgColor: 0xF8BBD0, ThirdBgColor: 0xFFF1F5, Rotation: 45, Emoticon: "🌸"},
+	{ID: 800004, Slug: "fdb_obsidian_night", Dark: true, BgColor: 0x0F172A, SecondBgColor: 0x1E293B, ThirdBgColor: 0x090D16, Rotation: 90, Emoticon: "🌙"},
+	{ID: 800005, Slug: "fdb_sunset_amber", Dark: false, BgColor: 0xFFF3E0, SecondBgColor: 0xFFE0B2, ThirdBgColor: 0xFFCC80, Rotation: 45, Emoticon: "☀️"},
+	{ID: 800006, Slug: "fdb_violet_dusk", Dark: true, BgColor: 0x1E1B4B, SecondBgColor: 0x312E81, ThirdBgColor: 0x17153B, Rotation: 135, Emoticon: "💜"},
+}
+
+type builtinChatThemeDef struct {
+	ID          int64
+	Slug        string
+	Title       string
+	Emoticon    string
+	AccentDay   int
+	AccentNight int
+	BgDay       int
+	BgNight     int
+}
+
+var builtinChatThemes = []builtinChatThemeDef{
+	{ID: 810001, Slug: "fdb_theme_ocean", Title: "碧海微风", Emoticon: "🌊", AccentDay: 0x0EA5E9, AccentNight: 0x38BDF8, BgDay: 0xE0F2FE, BgNight: 0x0C4A6E},
+	{ID: 810002, Slug: "fdb_theme_sakura", Title: "樱花物语", Emoticon: "🌸", AccentDay: 0xEC4899, AccentNight: 0xF472B6, BgDay: 0xFCE7F3, BgNight: 0x500724},
+	{ID: 810003, Slug: "fdb_theme_forest", Title: "森系青翠", Emoticon: "🌲", AccentDay: 0x10B981, AccentNight: 0x34D399, BgDay: 0xD1FAE5, BgNight: 0x064E3B},
+	{ID: 810004, Slug: "fdb_theme_flame", Title: "炽热晚霞", Emoticon: "🔥", AccentDay: 0xF97316, AccentNight: 0xFB923C, BgDay: 0xFFEDD5, BgNight: 0x431407},
+	{ID: 810005, Slug: "fdb_theme_night", Title: "曜石星夜", Emoticon: "🌙", AccentDay: 0x6366F1, AccentNight: 0x818CF8, BgDay: 0xE0E7FF, BgNight: 0x0F172A},
+	{ID: 810006, Slug: "fdb_theme_violet", Title: "紫罗兰梦", Emoticon: "💜", AccentDay: 0x8B5CF6, AccentNight: 0xA78BFA, BgDay: 0xEDE9FE, BgNight: 0x2E1065},
+}
+
+func buildBuiltinWallPaperNoFile(def builtinWallpaperDef) *tg.WallPaperNoFile {
+	ws := tg.WallPaperSettings{
+		BackgroundColor:       def.BgColor,
+		SecondBackgroundColor: def.SecondBgColor,
+		ThirdBackgroundColor:  def.ThirdBgColor,
+		Rotation:              def.Rotation,
+	}
+	ws.SetBackgroundColor(def.BgColor)
+	ws.SetSecondBackgroundColor(def.SecondBgColor)
+	ws.SetThirdBackgroundColor(def.ThirdBgColor)
+	ws.SetRotation(def.Rotation)
+	if def.Emoticon != "" {
+		ws.SetEmoticon(def.Emoticon)
+	}
+	wp := &tg.WallPaperNoFile{
+		ID:      def.ID,
+		Default: def.ID == 800001,
+		Dark:    def.Dark,
+	}
+	wp.SetSettings(ws)
+	return wp
+}
+
+type storedChatWallpaper struct {
+	ID       int64  `json:"id,omitempty"`
+	Slug     string `json:"slug,omitempty"`
+	Dark     bool   `json:"dark,omitempty"`
+	BgColor  int    `json:"bg_color,omitempty"`
+	BgColor2 int    `json:"bg_color2,omitempty"`
+	BgColor3 int    `json:"bg_color3,omitempty"`
+	Rotation int    `json:"rotation,omitempty"`
+	Emoticon string `json:"emoticon,omitempty"`
+	Blur     bool   `json:"blur,omitempty"`
+	Motion   bool   `json:"motion,omitempty"`
+}
+
+func chatWallpaperKVKey(uid, targetID string, channelType uint8) string {
+	return fmt.Sprintf("chat_wp:%s:%d:%s", uid, channelType, targetID)
+}
+
+func (g *Gateway) loadChatWallpaper(ctx context.Context, uid, targetID string, channelType uint8) tg.WallPaperClass {
+	if g.store == nil || uid == "" || targetID == "" {
+		return nil
+	}
+	raw, err := g.store.GetSystemKV(ctx, chatWallpaperKVKey(uid, targetID, channelType))
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var sw storedChatWallpaper
+	if err := json.Unmarshal([]byte(raw), &sw); err != nil {
+		return nil
+	}
+	if sw.ID == 0 && sw.Slug == "" && sw.BgColor == 0 {
+		return nil
+	}
+	for _, bw := range builtinWallpapers {
+		if (sw.ID != 0 && bw.ID == sw.ID) || (sw.Slug != "" && bw.Slug == sw.Slug) {
+			return buildBuiltinWallPaperNoFile(bw)
+		}
+	}
+	ws := tg.WallPaperSettings{
+		Blur:   sw.Blur,
+		Motion: sw.Motion,
+	}
+	if sw.BgColor != 0 {
+		ws.SetBackgroundColor(sw.BgColor)
+	}
+	if sw.BgColor2 != 0 {
+		ws.SetSecondBackgroundColor(sw.BgColor2)
+	}
+	if sw.BgColor3 != 0 {
+		ws.SetThirdBackgroundColor(sw.BgColor3)
+	}
+	if sw.Rotation != 0 {
+		ws.SetRotation(sw.Rotation)
+	}
+	if sw.Emoticon != "" {
+		ws.SetEmoticon(sw.Emoticon)
+	}
+	id := sw.ID
+	if id == 0 {
+		id = 800999
+	}
+	wp := &tg.WallPaperNoFile{
+		ID:   id,
+		Dark: sw.Dark,
+	}
+	wp.SetSettings(ws)
+	return wp
+}
+
+func (g *Gateway) buildWallPaperFromUserModel(ctx context.Context, uw models.UserWallpaper) tg.WallPaperClass {
+	for _, bw := range builtinWallpapers {
+		if bw.Slug == uw.Slug {
+			return buildBuiltinWallPaperNoFile(bw)
+		}
+	}
+	fid := extractMediaFileIDFromURL(uw.URL)
+	if fid != "" {
+		if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+			did := g.idMap.FileID(mf.FileID)
+			doc := &tg.Document{
+				ID:            did,
+				AccessHash:    g.idMap.AccessHash("doc", did),
+				FileReference: []byte("fdb"),
+				Date:          int(mf.CreatedAt.Unix()),
+				MimeType:      mf.MimeType,
+				Size:          mf.SizeBytes,
+				DCID:          g.dcFromCtx(ctx),
+				Attributes:    []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: mf.FileName}},
+			}
+			wpID := int64(fnvPositive64("wp", uw.ID, 1_000_000, 820_000))
+			return &tg.WallPaper{
+				ID:         wpID,
+				Creator:    true,
+				Dark:       uw.IsDark,
+				AccessHash: g.idMap.AccessHash("wp", wpID),
+				Slug:       uw.Slug,
+				Document:   doc,
+			}
+		}
+	}
+	wpID := int64(fnvPositive64("wp", uw.ID, 1_000_000, 820_000))
+	wp := &tg.WallPaperNoFile{ID: wpID, Dark: uw.IsDark}
+	ws := tg.WallPaperSettings{}
+	ws.SetBackgroundColor(0xD4E8F9)
+	wp.SetSettings(ws)
+	return wp
+}
+
+func parseTopicIconColor(hexStr string) int {
+	s := strings.TrimPrefix(strings.TrimSpace(hexStr), "#")
+	if v, err := strconv.ParseInt(s, 16, 32); err == nil && v > 0 {
+		return int(v)
+	}
+	return 0x6FB9F0
+}
+
+func (g *Gateway) mapForumTopic(ctx context.Context, t models.ForumTopic, grp *models.Group, me *models.User, topMsgID int) *tg.ForumTopic {
+	topicIntID := g.idMap.MsgID(t.TopicID)
+	if topMsgID <= 0 {
+		topMsgID = topicIntID
+	}
+	chID := g.idMap.GroupID(ctx, g.store, grp.GroupID)
+	creatorTGID := g.idMap.UserID(ctx, g.store, t.CreatorUID)
+	notify := tg.PeerNotifySettings{}
+	notify.SetShowPreviews(true)
+	ft := &tg.ForumTopic{
+		My:             me != nil && t.CreatorUID == me.UID,
+		Closed:         t.IsClosed,
+		Pinned:         t.IsPinned,
+		ID:             topicIntID,
+		Date:           int(t.CreatedAt.Unix()),
+		Peer:           &tg.PeerChannel{ChannelID: chID},
+		Title:          t.Title,
+		IconColor:      parseTopicIconColor(t.IconColor),
+		TopMessage:     topMsgID,
+		ReadInboxMaxID: topMsgID,
+		ReadOutboxMaxID: topMsgID,
+		FromID:         &tg.PeerUser{UserID: creatorTGID},
+		NotifySettings: notify,
+	}
+	if eid, err := strconv.ParseInt(strings.TrimSpace(t.IconEmoji), 10, 64); err == nil && eid > 0 {
+		ft.SetIconEmojiID(eid)
+	}
+	return ft
+}
+
+func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerUID string) *tg.StoryItem {
+	storyIntID := g.idMap.MsgID(st.StoryID)
+	dcID := g.dcFromCtx(ctx)
+	var media tg.MessageMediaClass = &tg.MessageMediaEmpty{}
+	if fid := extractMediaFileIDFromURL(st.MediaURL); fid != "" {
+		if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+			if st.MediaType == "video" || strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+				did := g.idMap.FileID(mf.FileID)
+				w, h := mf.Width, mf.Height
+				if w <= 0 || h <= 0 {
+					w, h = 720, 1280
+				}
+				mDoc := &tg.MessageMediaDocument{
+					Document: &tg.Document{
+						ID:            did,
+						AccessHash:    g.idMap.AccessHash("doc", did),
+						FileReference: []byte("fdb"),
+						Date:          int(mf.CreatedAt.Unix()),
+						MimeType:      mf.MimeType,
+						Size:          mf.SizeBytes,
+						DCID:          dcID,
+						Attributes: []tg.DocumentAttributeClass{
+							&tg.DocumentAttributeFilename{FileName: mf.FileName},
+							&tg.DocumentAttributeVideo{SupportsStreaming: true, Duration: 10, W: w, H: h},
+						},
+					},
+				}
+				mDoc.SetVideo(true)
+				media = mDoc
+			} else {
+				pid := g.idMap.FileID(mf.FileID)
+				w, h := mf.Width, mf.Height
+				if w <= 0 || h <= 0 {
+					w, h = g.getMediaDims(mf.FileID)
+				}
+				media = &tg.MessageMediaPhoto{
+					Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
+				}
+			}
+		}
+	}
+	var privacy []tg.PrivacyRuleClass
+	switch st.Privacy {
+	case "contacts":
+		privacy = []tg.PrivacyRuleClass{&tg.PrivacyValueAllowContacts{}}
+	case "close_friends":
+		privacy = []tg.PrivacyRuleClass{&tg.PrivacyValueAllowCloseFriends{}}
+	default:
+		privacy = []tg.PrivacyRuleClass{&tg.PrivacyValueAllowAll{}}
+	}
+	item := &tg.StoryItem{
+		Pinned:        st.IsPinned,
+		Public:        st.Privacy == "everybody" || st.Privacy == "",
+		Contacts:      st.Privacy == "contacts",
+		CloseFriends:  st.Privacy == "close_friends",
+		Out:           st.UserUID == viewerUID,
+		ID:            storyIntID,
+		Date:          int(st.CreatedAt.Unix()),
+		ExpireDate:    int(st.ExpiresAt.Unix()),
+		Media:         media,
+	}
+	if st.UserUID != "" {
+		item.SetFromID(&tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, st.UserUID)})
+	}
+	if strings.TrimSpace(st.Caption) != "" {
+		item.SetCaption(st.Caption)
+	}
+	if len(privacy) > 0 {
+		item.SetPrivacy(privacy)
+	}
+	if st.ViewsCount > 0 || st.UserUID == viewerUID {
+		sv := tg.StoryViews{
+			HasViewers: st.ViewsCount > 0,
+			ViewsCount: st.ViewsCount,
+		}
+		item.SetViews(sv)
+	}
+	if st.MyReaction != "" {
+		item.SetSentReaction(&tg.ReactionEmoji{Emoticon: st.MyReaction})
+	}
+	return item
+}
+
+// handleParityRPC handles Round 4 full open-source parity RPCs:
+// chatlists.*, forum topics, stories.*, wallpapers/chatThemes, account.updateBirthday, and channels.getAdminLog.
+func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
+	switch id {
+
+	// ==================== 1. Shared Folder Links (chatlists.*) ====================
+
+	case tg.ChatlistsExportChatlistInviteRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_shared_folders") {
+			return nil, true, tgerr.New(403, "CHATLISTS_DISABLED_BY_ADMIN")
+		}
+		var req tg.ChatlistsExportChatlistInviteRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		filterID := req.Chatlist.FilterID
+		if filterID < 2 {
+			return nil, true, tgerr.New(400, "FILTER_ID_INVALID")
+		}
+		folderID := "tgf_" + strconv.Itoa(filterID)
+		folders, _ := g.store.ListFolders(r.ctx, me.UID)
+		var folder *models.Folder
+		for i := range folders {
+			if folders[i].ID == folderID {
+				folder = &folders[i]
+				break
+			}
+		}
+		if folder == nil {
+			return nil, true, tgerr.New(400, "FILTER_ID_INVALID")
+		}
+		groupIDs := make([]string, 0)
+		seen := map[string]struct{}{}
+		tgPeers := make([]tg.PeerClass, 0)
+		addGroup := func(gid string) {
+			if gid == "" {
+				return
+			}
+			if _, dup := seen[gid]; dup {
+				return
+			}
+			if !g.store.IsGroupMember(r.ctx, gid, me.UID) {
+				return
+			}
+			seen[gid] = struct{}{}
+			groupIDs = append(groupIDs, gid)
+			tgPeers = append(tgPeers, &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, gid)})
+		}
+		for _, ip := range req.Peers {
+			if rp, err := g.resolveInputPeer(r.ctx, me, ip); err == nil && rp.ChannelType == models.ChannelTypeGroup {
+				addGroup(rp.TargetID)
+			}
+		}
+		if len(groupIDs) == 0 {
+			for _, it := range folder.Items {
+				if it.ChannelType == models.ChannelTypeGroup {
+					addGroup(it.ChannelID)
+				}
+			}
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = folder.Name
+		}
+		slug := "cl_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+		inv := &models.ChatlistInvite{
+			Slug:      slug,
+			OwnerUID:  me.UID,
+			FolderID:  folderID,
+			Title:     title,
+			GroupIDs:  groupIDs,
+			CreatedAt: time.Now(),
+		}
+		if err := g.store.CreateChatlistInvite(r.ctx, inv); err != nil {
+			return nil, true, tgerr.New(500, "CHATLIST_EXPORT_FAILED")
+		}
+		// Mark folder as chatlist with active invites
+		var meta storedDialogFilterMeta
+		if strings.TrimSpace(folder.FilterJSON) != "" {
+			_ = json.Unmarshal([]byte(folder.FilterJSON), &meta)
+		}
+		meta.IsChatlist = true
+		meta.HasMyInvites = true
+		if rawMeta, err := json.Marshal(meta); err == nil {
+			folder.FilterJSON = string(rawMeta)
+			_ = g.store.UpdateFolderFilterJSON(r.ctx, me.UID, folderID, folder.FilterJSON)
+		}
+		return &tg.ChatlistsExportedChatlistInvite{
+			Filter: g.buildDialogFilterClass(r.ctx, *folder, filterID, true),
+			Invite: tg.ExportedChatlistInvite{
+				Title: title,
+				URL:   "https://fdb.im/addlist/" + slug,
+				Peers: tgPeers,
+			},
+		}, true, nil
+
+	case tg.ChatlistsCheckChatlistInviteRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsCheckChatlistInviteRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		slug := extractChatlistSlug(req.Slug)
+		inv, err := g.store.GetChatlistInvite(r.ctx, slug)
+		if err != nil || inv == nil {
+			return nil, true, tgerr.New(400, "INVITE_SLUG_EXPIRED")
+		}
+		var allPeers, alreadyPeers, missingPeers []tg.PeerClass
+		var chats []tg.ChatClass
+		for _, gid := range inv.GroupIDs {
+			grp, err := g.store.GetGroup(r.ctx, gid)
+			if err != nil || grp == nil {
+				continue
+			}
+			ch := g.mapChannel(r.ctx, grp, me.UID)
+			peer := &tg.PeerChannel{ChannelID: ch.ID}
+			allPeers = append(allPeers, peer)
+			chats = append(chats, ch)
+			if g.store.IsGroupMember(r.ctx, gid, me.UID) {
+				alreadyPeers = append(alreadyPeers, peer)
+			} else {
+				missingPeers = append(missingPeers, peer)
+			}
+		}
+		// Check if user already imported this chatlist slug
+		if folders, err := g.store.ListFolders(r.ctx, me.UID); err == nil {
+			for _, f := range folders {
+				var meta storedDialogFilterMeta
+				if strings.TrimSpace(f.FilterJSON) != "" && json.Unmarshal([]byte(f.FilterJSON), &meta) == nil && meta.ChatlistSlug == slug {
+					fid := 2
+					if strings.HasPrefix(f.ID, "tgf_") {
+						if parsed, err := strconv.Atoi(strings.TrimPrefix(f.ID, "tgf_")); err == nil && parsed >= 2 {
+							fid = parsed
+						}
+					}
+					return &tg.ChatlistsChatlistInviteAlready{
+						FilterID:     fid,
+						MissingPeers: missingPeers,
+						AlreadyPeers: alreadyPeers,
+						Chats:        chats,
+					}, true, nil
+				}
+			}
+		}
+		return &tg.ChatlistsChatlistInvite{
+			Title: tg.TextWithEntities{Text: inv.Title},
+			Peers: allPeers,
+			Chats: chats,
+		}, true, nil
+
+	case tg.ChatlistsJoinChatlistInviteRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_shared_folders") {
+			return nil, true, tgerr.New(403, "CHATLISTS_DISABLED_BY_ADMIN")
+		}
+		var req tg.ChatlistsJoinChatlistInviteRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		slug := extractChatlistSlug(req.Slug)
+		inv, err := g.store.GetChatlistInvite(r.ctx, slug)
+		if err != nil || inv == nil {
+			return nil, true, tgerr.New(400, "INVITE_SLUG_EXPIRED")
+		}
+		allowedSet := make(map[string]bool, len(inv.GroupIDs))
+		for _, gid := range inv.GroupIDs {
+			allowedSet[gid] = true
+		}
+		var targetGIDs []string
+		if len(req.Peers) > 0 {
+			for _, ip := range req.Peers {
+				if rp, err := g.resolveInputPeer(r.ctx, me, ip); err == nil && rp.ChannelType == models.ChannelTypeGroup && allowedSet[rp.TargetID] {
+					targetGIDs = append(targetGIDs, rp.TargetID)
+				}
+			}
+		} else {
+			targetGIDs = append(targetGIDs, inv.GroupIDs...)
+		}
+		var chats []tg.ChatClass
+		items := make([]models.FolderItem, 0, len(targetGIDs))
+		for _, gid := range targetGIDs {
+			if !g.store.IsGroupMember(r.ctx, gid, me.UID) {
+				_ = g.store.AddGroupMembers(r.ctx, gid, []string{me.UID})
+			}
+			if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
+				chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
+				items = append(items, models.FolderItem{ChannelID: gid, ChannelType: models.ChannelTypeGroup})
+			}
+		}
+		// Pick next free folder ID >= 2
+		nextFID := 2
+		if folders, err := g.store.ListFolders(r.ctx, me.UID); err == nil {
+			used := map[int]bool{}
+			for _, f := range folders {
+				if strings.HasPrefix(f.ID, "tgf_") {
+					if n, err := strconv.Atoi(strings.TrimPrefix(f.ID, "tgf_")); err == nil {
+						used[n] = true
+					}
+				}
+			}
+			for used[nextFID] {
+				nextFID++
+			}
+		}
+		folderID := "tgf_" + strconv.Itoa(nextFID)
+		metaBytes, _ := json.Marshal(storedDialogFilterMeta{
+			IsChatlist:   true,
+			ChatlistSlug: slug,
+		})
+		f := &models.Folder{
+			ID:         folderID,
+			OwnerUID:   me.UID,
+			Name:       inv.Title,
+			SortOrder:  nextFID,
+			FilterJSON: string(metaBytes),
+			Items:      items,
+			CreatedAt:  time.Now(),
+		}
+		_ = g.store.CreateFolder(r.ctx, f)
+		_ = g.store.SetFolderItems(r.ctx, me.UID, folderID, items)
+		upd := &tg.UpdateDialogFilter{ID: nextFID}
+		upd.SetFilter(g.buildDialogFilterClass(r.ctx, *f, nextFID, false))
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{upd},
+			Chats:   chats,
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	case tg.ChatlistsGetExportedInvitesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsGetExportedInvitesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		folderID := "tgf_" + strconv.Itoa(req.Chatlist.FilterID)
+		all, _ := g.store.ListChatlistInvites(r.ctx, me.UID)
+		var out []tg.ExportedChatlistInvite
+		chatMap := map[int64]tg.ChatClass{}
+		for _, inv := range all {
+			if req.Chatlist.FilterID > 0 && inv.FolderID != "" && inv.FolderID != folderID {
+				continue
+			}
+			var peers []tg.PeerClass
+			for _, gid := range inv.GroupIDs {
+				if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
+					ch := g.mapChannel(r.ctx, grp, me.UID)
+					chatMap[ch.ID] = ch
+					peers = append(peers, &tg.PeerChannel{ChannelID: ch.ID})
+				}
+			}
+			out = append(out, tg.ExportedChatlistInvite{
+				Title: inv.Title,
+				URL:   "https://fdb.im/addlist/" + inv.Slug,
+				Peers: peers,
+			})
+		}
+		chats := make([]tg.ChatClass, 0, len(chatMap))
+		for _, ch := range chatMap {
+			chats = append(chats, ch)
+		}
+		return &tg.ChatlistsExportedInvites{
+			Invites: out,
+			Chats:   chats,
+		}, true, nil
+
+	case tg.ChatlistsDeleteExportedInviteRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsDeleteExportedInviteRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		slug := extractChatlistSlug(req.Slug)
+		_ = g.store.DeleteChatlistInvite(r.ctx, me.UID, slug)
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.ChatlistsLeaveChatlistRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChatlistsLeaveChatlistRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		folderID := "tgf_" + strconv.Itoa(req.Chatlist.FilterID)
+		_ = g.store.DeleteFolder(r.ctx, me.UID, folderID)
+		for _, ip := range req.Peers {
+			if rp, err := g.resolveInputPeer(r.ctx, me, ip); err == nil && rp.ChannelType == models.ChannelTypeGroup {
+				_ = g.store.RemoveGroupMember(r.ctx, rp.TargetID, me.UID)
+			}
+		}
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateDialogFilter{ID: req.Chatlist.FilterID}},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	// ==================== 2. Forum Topics ====================
+
+	case tg.ChannelsToggleForumRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_forum_topics") {
+			return nil, true, tgerr.New(403, "FORUM_DISABLED_BY_ADMIN")
+		}
+		var req tg.ChannelsToggleForumRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		newKind := models.GroupKindGroup
+		if req.Enabled {
+			newKind = models.GroupKindForum
+		}
+		updated, err := g.store.UpdateGroupExtra(r.ctx, gid, nil, &newKind, nil)
+		if err != nil || updated == nil {
+			return nil, true, tgerr.New(500, "FORUM_UPDATE_FAILED")
+		}
+		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+			GroupID:   gid,
+			ActorUID:  me.UID,
+			Action:    "toggle_forum",
+			PrevValue: strconv.FormatBool(grp.Kind == models.GroupKindForum),
+			NewValue:  strconv.FormatBool(req.Enabled),
+		})
+		ch := g.mapChannel(r.ctx, updated, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	case tg.MessagesCreateForumTopicRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_forum_topics") {
+			return nil, true, tgerr.New(403, "FORUM_DISABLED_BY_ADMIN")
+		}
+		var req tg.MessagesCreateForumTopicRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			return nil, true, tgerr.New(400, "TOPIC_TITLE_EMPTY")
+		}
+		iconColor := req.IconColor
+		if iconColor == 0 {
+			iconColor = 0x6FB9F0
+		}
+		iconEmoji := ""
+		if eid, ok := req.GetIconEmojiID(); ok && eid > 0 {
+			iconEmoji = strconv.FormatInt(eid, 10)
+		}
+		topic := &models.ForumTopic{
+			TopicID:       "top_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
+			GroupID:       grp.GroupID,
+			Title:         title,
+			IconEmoji:     iconEmoji,
+			IconColor:     fmt.Sprintf("#%06X", iconColor&0xFFFFFF),
+			CreatorUID:    me.UID,
+			LastMessageAt: time.Now(),
+			CreatedAt:     time.Now(),
+		}
+		if err := g.store.CreateForumTopic(r.ctx, topic); err != nil {
+			return nil, true, tgerr.New(500, "TOPIC_CREATE_FAILED")
+		}
+		topicIntID := g.idMap.MsgID(topic.TopicID)
+		ch := g.mapChannel(r.ctx, grp, me.UID)
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		action := &tg.MessageActionTopicCreate{
+			Title:     title,
+			IconColor: iconColor,
+		}
+		if eid, ok := req.GetIconEmojiID(); ok && eid > 0 {
+			action.SetIconEmojiID(eid)
+		}
+		svcMsg := &tg.MessageService{
+			Out:    true,
+			ID:     topicIntID,
+			FromID: &tg.PeerUser{UserID: meTG.ID},
+			PeerID: &tg.PeerChannel{ChannelID: ch.ID},
+			Date:   int(topic.CreatedAt.Unix()),
+			Action: action,
+		}
+		pts := g.nextChannelPts(grp.GroupID)
+		var upds []tg.UpdateClass
+		if req.RandomID != 0 {
+			upds = append(upds, &tg.UpdateMessageID{ID: topicIntID, RandomID: req.RandomID})
+		}
+		upds = append(upds, &tg.UpdateNewChannelMessage{Message: svcMsg, Pts: pts, PtsCount: 1})
+		return &tg.Updates{
+			Updates: upds,
+			Chats:   []tg.ChatClass{ch},
+			Users:   []tg.UserClass{meTG},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	case tg.MessagesGetForumTopicsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetForumTopicsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		list, _ := g.store.ListForumTopics(r.ctx, grp.GroupID)
+		q := strings.ToLower(strings.TrimSpace(req.Q))
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		// Compute latest message per topic for TopMessage & Messages
+		latestByTopic := map[string]*models.AuditMessage{}
+		if msgs, err := g.store.ListChannelMessages(r.ctx, grp.GroupID, models.ChannelTypeGroup, 200); err == nil {
+			for i := range msgs {
+				tid := strings.TrimSpace(msgs[i].TopicID)
+				if tid != "" {
+					if prev, ok := latestByTopic[tid]; !ok || msgs[i].CreatedAt.After(prev.CreatedAt) {
+						mCopy := msgs[i]
+						latestByTopic[tid] = &mCopy
+					}
+				}
+			}
+		}
+		topics := make([]tg.ForumTopicClass, 0, len(list))
+		topMsgs := make([]tg.MessageClass, 0, len(list))
+		userMap := map[int64]*tg.User{}
+		for _, t := range list {
+			if q != "" && !strings.Contains(strings.ToLower(t.Title), q) {
+				continue
+			}
+			if req.Closed && !t.IsClosed {
+				continue
+			}
+			topMsgID := g.idMap.MsgID(t.TopicID)
+			if lm, ok := latestByTopic[t.TopicID]; ok {
+				tgM, us, _ := g.mapAuditMessage(r.ctx, lm, me.UID)
+				topMsgID = tgM.ID
+				topMsgs = append(topMsgs, tgM)
+				for _, u := range us {
+					if tu, ok := u.(*tg.User); ok {
+						userMap[tu.ID] = tu
+					}
+				}
+			}
+			topics = append(topics, g.mapForumTopic(r.ctx, t, grp, me, topMsgID))
+			if t.CreatorUID != "" {
+				if u, err := g.store.GetUserByUID(r.ctx, t.CreatorUID); err == nil && u != nil {
+					tu := g.mapUser(r.ctx, u, me.UID, false)
+					userMap[tu.ID] = tu
+				}
+			}
+			if len(topics) >= limit {
+				break
+			}
+		}
+		ch := g.mapChannel(r.ctx, grp, me.UID)
+		return &tg.MessagesForumTopics{
+			Count:    len(topics),
+			Topics:   topics,
+			Messages: topMsgs,
+			Chats:    []tg.ChatClass{ch},
+			Users:    mapValuesUsers(userMap),
+			Pts:      g.currentChannelPts(grp.GroupID),
+		}, true, nil
+
+	case tg.MessagesGetForumTopicsByIDRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetForumTopicsByIDRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		list, _ := g.store.ListForumTopics(r.ctx, grp.GroupID)
+		byIntID := map[int]models.ForumTopic{}
+		for _, t := range list {
+			byIntID[g.idMap.MsgID(t.TopicID)] = t
+		}
+		topics := make([]tg.ForumTopicClass, 0, len(req.Topics))
+		userMap := map[int64]*tg.User{}
+		for _, tid := range req.Topics {
+			if t, ok := byIntID[tid]; ok {
+				topics = append(topics, g.mapForumTopic(r.ctx, t, grp, me, tid))
+				if u, err := g.store.GetUserByUID(r.ctx, t.CreatorUID); err == nil && u != nil {
+					tu := g.mapUser(r.ctx, u, me.UID, false)
+					userMap[tu.ID] = tu
+				}
+			} else {
+				topics = append(topics, &tg.ForumTopicDeleted{ID: tid})
+			}
+		}
+		return &tg.MessagesForumTopics{
+			Count:  len(topics),
+			Topics: topics,
+			Chats:  []tg.ChatClass{g.mapChannel(r.ctx, grp, me.UID)},
+			Users:  mapValuesUsers(userMap),
+			Pts:    g.currentChannelPts(grp.GroupID),
+		}, true, nil
+
+	case tg.MessagesEditForumTopicRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesEditForumTopicRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		list, _ := g.store.ListForumTopics(r.ctx, grp.GroupID)
+		var matched *models.ForumTopic
+		for i := range list {
+			if g.idMap.MsgID(list[i].TopicID) == req.TopicID {
+				matched = &list[i]
+				break
+			}
+		}
+		if matched == nil {
+			return nil, true, tgerr.New(400, "TOPIC_ID_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) && matched.CreatorUID != me.UID {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		var titlePtr *string
+		if t, ok := req.GetTitle(); ok && strings.TrimSpace(t) != "" {
+			trimmed := strings.TrimSpace(t)
+			titlePtr = &trimmed
+		}
+		var closedPtr *bool
+		if c, ok := req.GetClosed(); ok {
+			closedPtr = &c
+		}
+		if _, err := g.store.UpdateForumTopic(r.ctx, grp.GroupID, matched.TopicID, titlePtr, nil, closedPtr); err != nil {
+			return nil, true, tgerr.New(500, "TOPIC_EDIT_FAILED")
+		}
+		ch := g.mapChannel(r.ctx, grp, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	case tg.MessagesUpdatePinnedForumTopicRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesUpdatePinnedForumTopicRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		list, _ := g.store.ListForumTopics(r.ctx, grp.GroupID)
+		var matched *models.ForumTopic
+		for i := range list {
+			if g.idMap.MsgID(list[i].TopicID) == req.TopicID {
+				matched = &list[i]
+				break
+			}
+		}
+		if matched == nil {
+			return nil, true, tgerr.New(400, "TOPIC_ID_INVALID")
+		}
+		pinned := req.Pinned
+		if _, err := g.store.UpdateForumTopic(r.ctx, grp.GroupID, matched.TopicID, nil, &pinned, nil); err != nil {
+			return nil, true, tgerr.New(500, "TOPIC_PIN_FAILED")
+		}
+		ch := g.mapChannel(r.ctx, grp, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    int(time.Now().Unix()),
+		}, true, nil
+
+	// ==================== 3. 24h Stories / Moments (stories.*) ====================
+
+	case tg.StoriesCanSendStoryRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesCanSendStoryRequest
+		_ = req.Decode(r.buf)
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
+		return &tg.StoriesCanSendStoryCount{CountRemains: 100}, true, nil
+
+	case tg.StoriesSendStoryRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
+		var req tg.StoriesSendStoryRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		mediaURL := ""
+		mediaType := "photo"
+		switch m := req.Media.(type) {
+		case *tg.InputMediaUploadedPhoto:
+			mf, _, _, err := g.commitInputFile(r.ctx, me.UID, m.File, "image", "image/jpeg")
+			if err != nil {
+				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
+			}
+			_ = g.idMap.FileID(mf.FileID)
+			mediaURL = "/api/v1/media/" + mf.FileID
+			mediaType = "photo"
+		case *tg.InputMediaUploadedDocument:
+			kind := "image"
+			if strings.HasPrefix(strings.ToLower(m.MimeType), "video/") {
+				kind = "video"
+				mediaType = "video"
+			} else {
+				for _, a := range m.Attributes {
+					if _, ok := a.(*tg.DocumentAttributeVideo); ok {
+						kind = "video"
+						mediaType = "video"
+						break
+					}
+				}
+			}
+			mf, _, _, err := g.commitInputFile(r.ctx, me.UID, m.File, kind, m.MimeType)
+			if err != nil {
+				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
+			}
+			_ = g.idMap.FileID(mf.FileID)
+			mediaURL = "/api/v1/media/" + mf.FileID
+		case *tg.InputMediaPhoto:
+			if ip, ok := m.ID.(*tg.InputPhoto); ok {
+				if goFID := g.idMap.ResolveGoFileID(ip.ID); goFID != "" {
+					mediaURL = "/api/v1/media/" + goFID
+				}
+			}
+		case *tg.InputMediaDocument:
+			if idoc, ok := m.ID.(*tg.InputDocument); ok {
+				if goFID := g.idMap.ResolveGoFileID(idoc.ID); goFID != "" {
+					mediaURL = "/api/v1/media/" + goFID
+					mediaType = "video"
+				}
+			}
+		}
+		privacy := "everybody"
+		for _, pr := range req.PrivacyRules {
+			switch pr.(type) {
+			case *tg.InputPrivacyValueAllowContacts:
+				privacy = "contacts"
+			case *tg.InputPrivacyValueAllowCloseFriends:
+				privacy = "close_friends"
+			}
+		}
+		periodSec := 86400
+		if p, ok := req.GetPeriod(); ok && p > 0 {
+			periodSec = p
+		}
+		now := time.Now().UTC()
+		st := &models.UserStory{
+			StoryID:   "st_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+			UserUID:   me.UID,
+			MediaURL:  mediaURL,
+			MediaType: mediaType,
+			Caption:   strings.TrimSpace(req.Caption),
+			Privacy:   privacy,
+			IsPinned:  req.Pinned,
+			CreatedAt: now,
+			ExpiresAt: now.Add(time.Duration(periodSec) * time.Second),
+		}
+		if err := g.store.CreateStory(r.ctx, st); err != nil {
+			return nil, true, tgerr.New(500, "STORY_SEND_FAILED")
+		}
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		item := g.mapStoryItem(r.ctx, *st, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateStory{
+					Peer:  &tg.PeerUser{UserID: meTG.ID},
+					Story: item,
+				},
+			},
+			Users: []tg.UserClass{meTG},
+			Date:  int(now.Unix()),
+		}, true, nil
+
+	case tg.StoriesDeleteStoriesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesDeleteStoriesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		deleted := make([]int, 0, len(req.ID))
+		for _, sid := range req.ID {
+			if goID := g.idMap.ResolveGoMsgID(sid); goID != "" {
+				if err := g.store.DeleteStory(r.ctx, me.UID, goID); err == nil {
+					deleted = append(deleted, sid)
+				}
+			}
+		}
+		return &tg.IntVector{Elems: deleted}, true, nil
+
+	case tg.StoriesTogglePinnedRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesTogglePinnedRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		toggled := make([]int, 0, len(req.ID))
+		for _, sid := range req.ID {
+			if goID := g.idMap.ResolveGoMsgID(sid); goID != "" {
+				if err := g.store.SetStoryPinned(r.ctx, me.UID, goID, req.Pinned); err == nil {
+					toggled = append(toggled, sid)
+				}
+			}
+		}
+		return &tg.IntVector{Elems: toggled}, true, nil
+
+	case tg.StoriesGetAllStoriesRequestTypeID:
+		var req tg.StoriesGetAllStoriesRequest
+		_ = req.Decode(r.buf)
+		uid := r.session.getUserUID()
+		if uid == "" || g.store == nil {
+			return &tg.StoriesAllStories{State: "0"}, true, nil
+		}
+		list, _ := g.store.ListActiveStories(r.ctx, uid)
+		byUser := map[string][]models.UserStory{}
+		order := make([]string, 0)
+		for _, st := range list {
+			if _, ok := byUser[st.UserUID]; !ok {
+				order = append(order, st.UserUID)
+			}
+			byUser[st.UserUID] = append(byUser[st.UserUID], st)
+		}
+		peerStories := make([]tg.PeerStories, 0, len(order))
+		userMap := map[int64]*tg.User{}
+		for _, ownerUID := range order {
+			ownerStories := byUser[ownerUID]
+			sort.Slice(ownerStories, func(i, j int) bool { return ownerStories[i].CreatedAt.Before(ownerStories[j].CreatedAt) })
+			tgUID := g.idMap.UserID(r.ctx, g.store, ownerUID)
+			if u, err := g.store.GetUserByUID(r.ctx, ownerUID); err == nil && u != nil {
+				tu := g.mapUser(r.ctx, u, uid, ownerUID == uid)
+				userMap[tu.ID] = tu
+				tgUID = tu.ID
+			}
+			items := make([]tg.StoryItemClass, 0, len(ownerStories))
+			maxRead := 0
+			for _, st := range ownerStories {
+				it := g.mapStoryItem(r.ctx, st, uid)
+				items = append(items, it)
+				if st.ViewedByMe && it.ID > maxRead {
+					maxRead = it.ID
+				}
+			}
+			ps := tg.PeerStories{
+				Peer:    &tg.PeerUser{UserID: tgUID},
+				Stories: items,
+			}
+			if maxRead > 0 {
+				ps.SetMaxReadID(maxRead)
+			}
+			peerStories = append(peerStories, ps)
+		}
+		return &tg.StoriesAllStories{
+			Count:       len(peerStories),
+			State:       strconv.Itoa(len(list)),
+			PeerStories: peerStories,
+			Users:       mapValuesUsers(userMap),
+		}, true, nil
+
+	case tg.StoriesGetPeerStoriesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetPeerStoriesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		targetUID := rp.TargetID
+		if targetUID == "" {
+			targetUID = me.UID
+		}
+		list, _ := g.store.ListUserStories(r.ctx, targetUID, me.UID, false)
+		sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt.Before(list[j].CreatedAt) })
+		items := make([]tg.StoryItemClass, 0, len(list))
+		maxRead := 0
+		for _, st := range list {
+			it := g.mapStoryItem(r.ctx, st, me.UID)
+			items = append(items, it)
+			if st.ViewedByMe && it.ID > maxRead {
+				maxRead = it.ID
+			}
+		}
+		tgUID := g.idMap.UserID(r.ctx, g.store, targetUID)
+		var users []tg.UserClass
+		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
+			tu := g.mapUser(r.ctx, u, me.UID, targetUID == me.UID)
+			tgUID = tu.ID
+			users = append(users, tu)
+		}
+		ps := tg.PeerStories{
+			Peer:    &tg.PeerUser{UserID: tgUID},
+			Stories: items,
+		}
+		if maxRead > 0 {
+			ps.SetMaxReadID(maxRead)
+		}
+		return &tg.StoriesPeerStories{
+			Stories: ps,
+			Users:   users,
+		}, true, nil
+
+	case tg.StoriesGetPinnedStoriesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetPinnedStoriesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		targetUID := me.UID
+		if rp, err := g.resolveInputPeer(r.ctx, me, req.Peer); err == nil && rp.TargetID != "" {
+			targetUID = rp.TargetID
+		}
+		list, _ := g.store.ListUserStories(r.ctx, targetUID, me.UID, true)
+		var items []tg.StoryItemClass
+		for _, st := range list {
+			if st.IsPinned {
+				items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
+			}
+		}
+		var users []tg.UserClass
+		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
+			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
+		}
+		return &tg.StoriesStories{
+			Count:   len(items),
+			Stories: items,
+			Users:   users,
+		}, true, nil
+
+	case tg.StoriesGetStoriesArchiveRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetStoriesArchiveRequest
+		_ = req.Decode(r.buf)
+		list, _ := g.store.ListUserStories(r.ctx, me.UID, me.UID, true)
+		items := make([]tg.StoryItemClass, 0, len(list))
+		for _, st := range list {
+			items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
+		}
+		return &tg.StoriesStories{
+			Count:   len(items),
+			Stories: items,
+			Users:   []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
+		}, true, nil
+
+	case tg.StoriesReadStoriesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesReadStoriesRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		list, _ := g.store.ListUserStories(r.ctx, rp.TargetID, me.UID, false)
+		readIDs := make([]int, 0)
+		for _, st := range list {
+			sid := g.idMap.MsgID(st.StoryID)
+			if req.MaxID == 0 || sid <= req.MaxID {
+				_ = g.store.MarkStoryViewed(r.ctx, st.StoryID, me.UID)
+				readIDs = append(readIDs, sid)
+			}
+		}
+		return &tg.IntVector{Elems: readIDs}, true, nil
+
+	case tg.StoriesIncrementStoryViewsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesIncrementStoryViewsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		for _, sid := range req.ID {
+			if goID := g.idMap.ResolveGoMsgID(sid); goID != "" {
+				_ = g.store.MarkStoryViewed(r.ctx, goID, me.UID)
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.StoriesGetStoryViewsListRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetStoryViewsListRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		goID := g.idMap.ResolveGoMsgID(req.ID)
+		if goID == "" {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		st, err := g.store.GetStory(r.ctx, goID)
+		if err != nil || st == nil {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		if st.UserUID != me.UID && !models.IsAdminRole(me.Role) {
+			return nil, true, tgerr.New(403, "STORY_NOT_FOUND")
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		viewers, _ := g.store.ListStoryViewers(r.ctx, goID, limit)
+		views := make([]tg.StoryViewClass, 0, len(viewers))
+		userMap := map[int64]*tg.User{}
+		reactCount := 0
+		for _, v := range viewers {
+			tgUID := g.idMap.UserID(r.ctx, g.store, v.UID)
+			if u, err := g.store.GetUserByUID(r.ctx, v.UID); err == nil && u != nil {
+				tu := g.mapUser(r.ctx, u, me.UID, false)
+				userMap[tu.ID] = tu
+				tgUID = tu.ID
+			}
+			sv := &tg.StoryView{
+				UserID: tgUID,
+				Date:   int(v.ViewedAt.Unix()),
+			}
+			if strings.TrimSpace(v.Reaction) != "" {
+				sv.SetReaction(&tg.ReactionEmoji{Emoticon: v.Reaction})
+				reactCount++
+			}
+			views = append(views, sv)
+		}
+		return &tg.StoriesStoryViewsList{
+			Count:          len(views),
+			ViewsCount:     len(views),
+			ReactionsCount: reactCount,
+			Views:          views,
+			Users:          mapValuesUsers(userMap),
+		}, true, nil
+
+	// ==================== 4. Wallpapers, Chat Themes & Birthday ====================
+
+	case tg.AccountGetWallPapersRequestTypeID:
+		var req tg.AccountGetWallPapersRequest
+		_ = req.Decode(r.buf)
+		out := make([]tg.WallPaperClass, 0, len(builtinWallpapers)+4)
+		for _, bw := range builtinWallpapers {
+			out = append(out, buildBuiltinWallPaperNoFile(bw))
+		}
+		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
+			if userWPs, err := g.store.ListUserWallpapers(r.ctx, uid); err == nil {
+				for _, uw := range userWPs {
+					out = append(out, g.buildWallPaperFromUserModel(r.ctx, uw))
+				}
+			}
+		}
+		return &tg.AccountWallPapers{
+			Hash:       int64(len(out) + 406),
+			Wallpapers: out,
+		}, true, nil
+
+	case tg.AccountGetChatThemesRequestTypeID:
+		var req tg.AccountGetChatThemesRequest
+		_ = req.Decode(r.buf)
+		themes := make([]tg.Theme, 0, len(builtinChatThemes))
+		for _, ct := range builtinChatThemes {
+			dayWS := tg.WallPaperSettings{}
+			dayWS.SetBackgroundColor(ct.BgDay)
+			dayWP := &tg.WallPaperNoFile{ID: ct.ID * 10}
+			dayWP.SetSettings(dayWS)
+			daySet := tg.ThemeSettings{
+				BaseTheme:   &tg.BaseThemeClassic{},
+				AccentColor: ct.AccentDay,
+			}
+			daySet.SetWallpaper(dayWP)
+
+			nightWS := tg.WallPaperSettings{}
+			nightWS.SetBackgroundColor(ct.BgNight)
+			nightWP := &tg.WallPaperNoFile{ID: ct.ID*10 + 1, Dark: true}
+			nightWP.SetSettings(nightWS)
+			nightSet := tg.ThemeSettings{
+				BaseTheme:   &tg.BaseThemeNight{},
+				AccentColor: ct.AccentNight,
+			}
+			nightSet.SetWallpaper(nightWP)
+
+			th := tg.Theme{
+				Default:    true,
+				ForChat:    true,
+				ID:         ct.ID,
+				AccessHash: g.idMap.AccessHash("theme", ct.ID),
+				Slug:       ct.Slug,
+				Title:      ct.Title,
+			}
+			th.SetEmoticon(ct.Emoticon)
+			th.SetSettings([]tg.ThemeSettings{daySet, nightSet})
+			themes = append(themes, th)
+		}
+		const chatThemesHash int64 = 406001
+		if req.Hash == chatThemesHash {
+			return &tg.AccountThemesNotModified{}, true, nil
+		}
+		return &tg.AccountThemes{
+			Hash:   chatThemesHash,
+			Themes: themes,
+		}, true, nil
+
+	case tg.MessagesSetChatWallPaperRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSetChatWallPaperRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		if req.Revert {
+			_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(me.UID, rp.TargetID, rp.ChannelType), "")
+			if req.ForBoth && rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
+				_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(rp.TargetID, me.UID, rp.ChannelType), "")
+			}
+			return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		}
+		sw := storedChatWallpaper{}
+		if wpIn, ok := req.GetWallpaper(); ok && wpIn != nil {
+			switch v := wpIn.(type) {
+			case *tg.InputWallPaperSlug:
+				sw.Slug = strings.TrimSpace(v.Slug)
+			case *tg.InputWallPaper:
+				sw.ID = v.ID
+			case *tg.InputWallPaperNoFile:
+				sw.ID = v.ID
+			}
+		}
+		if s, ok := req.GetSettings(); ok {
+			sw.Blur = s.Blur
+			sw.Motion = s.Motion
+			sw.BgColor = s.BackgroundColor
+			sw.BgColor2 = s.SecondBackgroundColor
+			sw.BgColor3 = s.ThirdBackgroundColor
+			sw.Rotation = s.Rotation
+			sw.Emoticon = s.Emoticon
+		}
+		rawBytes, _ := json.Marshal(sw)
+		_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(me.UID, rp.TargetID, rp.ChannelType), string(rawBytes))
+		if req.ForBoth && rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
+			_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(rp.TargetID, me.UID, rp.ChannelType), string(rawBytes))
+		}
+		if sw.Slug != "" {
+			_ = g.store.AddUserWallpaper(r.ctx, &models.UserWallpaper{
+				ID:      "wp_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
+				UserUID: me.UID,
+				Slug:    sw.Slug,
+				IsDark:  sw.Dark,
+			})
+		}
+		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+
+	case tg.MessagesSetChatThemeRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSetChatThemeRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		emoticon := ""
+		switch t := req.Theme.(type) {
+		case *tg.InputChatTheme:
+			emoticon = strings.TrimSpace(t.Emoticon)
+		case *tg.InputChatThemeUniqueGift:
+			emoticon = strings.TrimSpace(t.Slug)
+		case *tg.InputChatThemeEmpty:
+			emoticon = ""
+		}
+		if err := g.store.SetChannelThemeAndTTL(r.ctx, me.UID, rp.TargetID, rp.ChannelType, &emoticon, nil); err != nil {
+			return nil, true, tgerr.New(500, "THEME_UPDATE_FAILED")
+		}
+		if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
+			_ = g.store.SetChannelThemeAndTTL(r.ctx, rp.TargetID, me.UID, rp.ChannelType, &emoticon, nil)
+		}
+		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+
+	case tg.AccountUpdateBirthdayRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountUpdateBirthdayRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		bdayStr := ""
+		if b, ok := req.GetBirthday(); ok {
+			if b.Month < 1 || b.Month > 12 || b.Day < 1 || b.Day > 31 {
+				return nil, true, tgerr.New(400, "BIRTHDAY_INVALID")
+			}
+			yr := 0
+			if y, hasY := b.GetYear(); hasY && y >= 1900 && y <= 2100 {
+				yr = y
+			}
+			bdayStr = fmt.Sprintf("%04d-%02d-%02d", yr, b.Month, b.Day)
+		}
+		if err := g.store.SetUserBirthday(r.ctx, me.UID, bdayStr); err != nil {
+			return nil, true, tgerr.New(500, "BIRTHDAY_UPDATE_FAILED")
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	// ==================== 5. Group Admin Audit Log (channels.getAdminLog) ====================
+
+	case tg.ChannelsGetAdminLogRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ChannelsGetAdminLogRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ic, ok := req.Channel.(*tg.InputChannel)
+		if !ok {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID)
+		grp, err := g.store.GetGroup(r.ctx, gid)
+		if err != nil || grp == nil {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		rawLogs, err := g.store.ListChannelAdminLogs(r.ctx, gid, req.Q, req.MaxID, req.MinID, limit)
+		if err != nil {
+			return nil, true, tgerr.New(500, "ADMIN_LOG_FAILED")
+		}
+		// Optional admin UID filter
+		adminFilter := map[string]bool{}
+		if admins, hasAdmins := req.GetAdmins(); hasAdmins && len(admins) > 0 {
+			for _, a := range admins {
+				if iu, ok := a.(*tg.InputUser); ok {
+					if uid := g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID); uid != "" {
+						adminFilter[uid] = true
+					}
+				}
+			}
+		}
+		evFilter, hasFilter := req.GetEventsFilter()
+		matchFilter := func(act string) bool {
+			if !hasFilter {
+				return true
+			}
+			// If all filter flags are false, treat as unfiltered
+			anySet := evFilter.Join || evFilter.Leave || evFilter.Invite || evFilter.Ban || evFilter.Unban ||
+				evFilter.Kick || evFilter.Unkick || evFilter.Promote || evFilter.Demote || evFilter.Info ||
+				evFilter.Settings || evFilter.Pinned || evFilter.Edit || evFilter.Delete || evFilter.Forums
+			if !anySet {
+				return true
+			}
+			switch act {
+			case "delete_message":
+				return evFilter.Delete
+			case "edit_message":
+				return evFilter.Edit
+			case "pin", "unpin":
+				return evFilter.Pinned
+			case "kick":
+				return evFilter.Kick || evFilter.Ban
+			case "ban":
+				return evFilter.Ban || evFilter.Unban
+			case "change_title", "change_about", "change_photo":
+				return evFilter.Info || evFilter.Settings
+			case "toggle_forum":
+				return evFilter.Forums || evFilter.Settings
+			case "edit_admin":
+				return evFilter.Promote || evFilter.Demote
+			default:
+				return true
+			}
+		}
+
+		ch := g.mapChannel(r.ctx, grp, me.UID)
+		userMap := map[int64]*tg.User{}
+		addUser := func(uid string) int64 {
+			if uid == "" {
+				return 0
+			}
+			if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+				tu := g.mapUser(r.ctx, u, me.UID, uid == me.UID)
+				userMap[tu.ID] = tu
+				return tu.ID
+			}
+			return g.idMap.UserID(r.ctx, g.store, uid)
+		}
+
+		events := make([]tg.ChannelAdminLogEvent, 0, len(rawLogs))
+		for _, entry := range rawLogs {
+			if len(adminFilter) > 0 && !adminFilter[entry.ActorUID] {
+				continue
+			}
+			if !matchFilter(entry.Action) {
+				continue
+			}
+			actorTGID := addUser(entry.ActorUID)
+			var action tg.ChannelAdminLogEventActionClass
+			switch entry.Action {
+			case "change_title":
+				action = &tg.ChannelAdminLogEventActionChangeTitle{
+					PrevValue: entry.PrevValue,
+					NewValue:  entry.NewValue,
+				}
+			case "change_about":
+				action = &tg.ChannelAdminLogEventActionChangeAbout{
+					PrevValue: entry.PrevValue,
+					NewValue:  entry.NewValue,
+				}
+			case "change_photo":
+				action = &tg.ChannelAdminLogEventActionChangePhoto{
+					PrevPhoto: &tg.PhotoEmpty{ID: 0},
+					NewPhoto:  &tg.PhotoEmpty{ID: 0},
+				}
+			case "delete_message":
+				msgText := entry.PrevValue
+				if msgText == "" && entry.PayloadJSON != "" {
+					var pm map[string]any
+					if json.Unmarshal([]byte(entry.PayloadJSON), &pm) == nil {
+						msgText, _ = pm["text"].(string)
+					}
+				}
+				fromTGID := addUser(entry.TargetUID)
+				if fromTGID == 0 {
+					fromTGID = actorTGID
+				}
+				action = &tg.ChannelAdminLogEventActionDeleteMessage{
+					Message: &tg.Message{
+						ID:      g.idMap.MsgID(entry.MessageID),
+						FromID:  &tg.PeerUser{UserID: fromTGID},
+						PeerID:  &tg.PeerChannel{ChannelID: ch.ID},
+						Date:    int(entry.CreatedAt.Unix()),
+						Message: msgText,
+					},
+				}
+			case "edit_message":
+				action = &tg.ChannelAdminLogEventActionEditMessage{
+					PrevMessage: &tg.Message{
+						ID:      g.idMap.MsgID(entry.MessageID),
+						FromID:  &tg.PeerUser{UserID: actorTGID},
+						PeerID:  &tg.PeerChannel{ChannelID: ch.ID},
+						Date:    int(entry.CreatedAt.Unix()),
+						Message: entry.PrevValue,
+					},
+					NewMessage: &tg.Message{
+						ID:      g.idMap.MsgID(entry.MessageID),
+						FromID:  &tg.PeerUser{UserID: actorTGID},
+						PeerID:  &tg.PeerChannel{ChannelID: ch.ID},
+						Date:    int(entry.CreatedAt.Unix()),
+						Message: entry.NewValue,
+					},
+				}
+			case "pin", "unpin":
+				msgText := ""
+				if entry.MessageID != "" {
+					if am, err := g.store.GetAuditMessage(r.ctx, entry.MessageID); err == nil && am != nil {
+						var pm map[string]any
+						if json.Unmarshal([]byte(am.PayloadJSON), &pm) == nil {
+							msgText, _ = pm["text"].(string)
+						}
+					}
+				}
+				var pinMsg tg.MessageClass = &tg.MessageEmpty{ID: g.idMap.MsgID(entry.MessageID)}
+				if entry.Action == "pin" {
+					pinMsg = &tg.Message{
+						ID:      g.idMap.MsgID(entry.MessageID),
+						FromID:  &tg.PeerUser{UserID: actorTGID},
+						PeerID:  &tg.PeerChannel{ChannelID: ch.ID},
+						Date:    int(entry.CreatedAt.Unix()),
+						Message: msgText,
+					}
+				}
+				action = &tg.ChannelAdminLogEventActionUpdatePinned{Message: pinMsg}
+			case "kick", "ban":
+				targetTGID := addUser(entry.TargetUID)
+				br := tg.ChatBannedRights{ViewMessages: entry.Action == "kick", SendMessages: true, UntilDate: 2147483647}
+				action = &tg.ChannelAdminLogEventActionParticipantToggleBan{
+					PrevParticipant: &tg.ChannelParticipant{UserID: targetTGID, Date: int(entry.CreatedAt.Unix())},
+					NewParticipant: &tg.ChannelParticipantBanned{
+						Left:         entry.Action == "kick",
+						Peer:         &tg.PeerUser{UserID: targetTGID},
+						KickedBy:     actorTGID,
+						Date:         int(entry.CreatedAt.Unix()),
+						BannedRights: br,
+					},
+				}
+			case "toggle_forum":
+				action = &tg.ChannelAdminLogEventActionToggleForum{
+					NewValue: entry.NewValue == "true",
+				}
+			default:
+				action = &tg.ChannelAdminLogEventActionChangeAbout{
+					PrevValue: entry.PrevValue,
+					NewValue:  entry.NewValue,
+				}
+			}
+			events = append(events, tg.ChannelAdminLogEvent{
+				ID:     entry.ID,
+				Date:   int(entry.CreatedAt.Unix()),
+				UserID: actorTGID,
+				Action: action,
+			})
+		}
+		return &tg.ChannelsAdminLogResults{
+			Events: events,
+			Chats:  []tg.ChatClass{ch},
+			Users:  mapValuesUsers(userMap),
+		}, true, nil
+	}
+
+	return nil, false, nil
+}

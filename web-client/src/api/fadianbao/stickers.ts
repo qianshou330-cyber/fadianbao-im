@@ -73,6 +73,41 @@ const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
 const REMOTE_CACHE_TTL_MS = 60_000;
 const DEFAULT_INSTALLED_DATE = 1735689600;
 
+// All 282 built-in animated .tgs stickers bundled statically under public/stickers/builtin/<docId>.tgs
+const BUNDLED_BUILTIN_DOC_ID_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [900101, 900114],
+  [900201, 900213],
+  [900301, 900318],
+  [900401, 900415],
+  [900501, 900544],
+  [900601, 900626],
+  [900701, 900724],
+  [900801, 900832],
+  [900901, 900910],
+  [909001, 909032],
+  [909100, 909120],
+  [909200, 909206],
+  [909300, 909306],
+  [909400, 909405],
+  [909500, 909505],
+  [909600, 909606],
+];
+
+export function isBundledBuiltinStickerId(id?: string | number): boolean {
+  const s = String(id ?? '').trim();
+  if (!/^\d{6}$/.test(s)) return false;
+  const n = Number(s);
+  for (let i = 0; i < BUNDLED_BUILTIN_DOC_ID_RANGES.length; i += 1) {
+    const [min, max] = BUNDLED_BUILTIN_DOC_ID_RANGES[i];
+    if (n >= min && n <= max) return true;
+  }
+  return false;
+}
+
+export function getBundledBuiltinStickerUrl(docId: string | number): string {
+  return `./stickers/builtin/${String(docId).trim()}.tgs`;
+}
+
 const PACK_OFFICIAL: LocalStickerEntry[] = [
   { id: '900101', file: 'greeting.tgs', emoji: '👋' },
   { id: '900105', file: 'cake.tgs', emoji: '🎂' },
@@ -258,7 +293,9 @@ function buildFallbackPack(
 ): ApiStickerSet {
   const stickers = entries.map((e) => {
     const s = buildLocalSticker(e, shortName);
-    const relPath = `./stickers/tg_placeholder/${e.file}`;
+    const relPath = isBundledBuiltinStickerId(e.id)
+      ? getBundledBuiltinStickerUrl(e.id)
+      : `./stickers/tg_placeholder/${e.file}`;
     const asset: StickerAssetInfo = {
       url: relPath,
       rawUrl: relPath,
@@ -277,7 +314,9 @@ function buildFallbackPack(
     return s;
   });
   if (entries.length > 0) {
-    const firstPath = `./stickers/tg_placeholder/${entries[0].file}`;
+    const firstPath = isBundledBuiltinStickerId(entries[0].id)
+      ? getBundledBuiltinStickerUrl(entries[0].id)
+      : `./stickers/tg_placeholder/${entries[0].file}`;
     const thumbAsset: StickerAssetInfo = {
       url: firstPath,
       rawUrl: firstPath,
@@ -383,17 +422,6 @@ function mapBackendPackToStickerSet(
 
   for (let idx = 0; idx < rawItems.length; idx += 1) {
     const item = rawItems[idx];
-    const rawUrl = String(
-      item.url
-      || item.media_url
-      || (item.file_id ? `/api/v1/media/${encodeURIComponent(item.file_id)}` : ''),
-    ).trim();
-    if (!rawUrl) continue;
-
-    const resolvedUrl = resolveMediaUrl(rawUrl, baseUrl);
-    const fileName = item.file_name || item.filename;
-    const detected = detectStickerFormat(item.format, rawUrl, fileName, item.mime_type);
-
     const rawId = item.id !== undefined && String(item.id).trim()
       ? String(item.id).trim()
       : (item.doc_id !== undefined && String(item.doc_id).trim()
@@ -401,6 +429,27 @@ function mapBackendPackToStickerSet(
         : (item.file_id && String(item.file_id).trim()
           ? String(item.file_id).trim()
           : `${packId}_${idx + 1}`));
+
+    const isBundledLocal = isBundledBuiltinStickerId(rawId);
+    const localBuiltinUrl = isBundledLocal ? getBundledBuiltinStickerUrl(rawId) : '';
+    const rawUrl = String(
+      item.url
+      || item.media_url
+      || (item.file_id ? `/api/v1/media/${encodeURIComponent(item.file_id)}` : '')
+      || localBuiltinUrl,
+    ).trim();
+    if (!rawUrl) continue;
+
+    const resolvedUrl = isBundledLocal ? localBuiltinUrl : resolveMediaUrl(rawUrl, baseUrl);
+    const fileName = item.file_name || item.filename || (isBundledLocal ? `${rawId}.tgs` : undefined);
+    const detected = isBundledLocal
+      ? {
+        format: 'tgs' as StickerFormat,
+        mimeType: 'application/x-tgsticker',
+        isLottie: true,
+        isVideo: false,
+      }
+      : detectStickerFormat(item.format, rawUrl, fileName, item.mime_type);
 
     const sticker: ApiSticker = {
       mediaType: 'sticker',
@@ -663,8 +712,33 @@ export function resolveStickerAssetInfo(
   const found = kind === 'stickerSet'
     ? (stickerSetThumbById.get(id) || stickerAssetById.get(id))
     : (stickerAssetById.get(id) || stickerSetThumbById.get(id));
+
+  // Built-in numeric <docId> stickers always resolve locally from ./stickers/builtin/${docId}.tgs (0 backend round-trips)
+  if (kind === 'sticker' && isBundledBuiltinStickerId(id)) {
+    const localUrl = getBundledBuiltinStickerUrl(id);
+    if (found) {
+      return found.url === localUrl ? found : { ...found, url: localUrl };
+    }
+    return {
+      url: localUrl,
+      rawUrl: localUrl,
+      mimeType: 'application/x-tgsticker',
+      format: 'tgs',
+      isLottie: true,
+      isVideo: false,
+      fileName: `${id}.tgs`,
+    };
+  }
+
   if (!found) return undefined;
-  if (found.rawUrl.startsWith('./') || found.rawUrl.startsWith('blob:') || found.rawUrl.startsWith('data:')) {
+  if (
+    found.url.startsWith('./')
+    || found.url.startsWith('blob:')
+    || found.url.startsWith('data:')
+    || found.rawUrl.startsWith('./')
+    || found.rawUrl.startsWith('blob:')
+    || found.rawUrl.startsWith('data:')
+  ) {
     return found;
   }
   const freshUrl = resolveMediaUrl(found.rawUrl, getServerBaseUrl());

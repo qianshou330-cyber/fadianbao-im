@@ -48,9 +48,12 @@ type Config struct {
 }
 
 func Load() Config {
-	maxMB, err := strconv.ParseInt(getEnv("MAX_UPLOAD_MB", "50"), 10, 64)
+	maxMB, err := strconv.ParseInt(getEnv("MAX_UPLOAD_MB", "500"), 10, 64)
 	if err != nil || maxMB <= 0 {
-		maxMB = 50
+		maxMB = 500
+	}
+	if maxMB > 2048 {
+		maxMB = 2048
 	}
 	rlRaw := getEnv("RATE_LIMIT_ENABLED", "true")
 	rlEnabled := rlRaw != "false" && rlRaw != "0"
