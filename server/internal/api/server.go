@@ -258,6 +258,8 @@ func (s *Server) routes() chi.Router {
 		s.mountV33Routes(pr)
 		// v3.4.0 Full P0 + P1 official parity routes
 		s.mountV34Routes(pr)
+		// v4.1 (Round 5) user profile privacy & 1v1 protect_content routes
+		s.mountV41UserRoutes(pr)
 
 		// Standalone Admin Panel routes
 		pr.Group(func(ar chi.Router) {
@@ -276,6 +278,7 @@ func (s *Server) routes() chi.Router {
 			ar.Post("/api/v1/admin/releases", s.handleAdminCreateRelease)
 			s.mountAdminV3Routes(ar)
 			s.mountAdminV33Routes(ar)
+			s.mountAdminV41Routes(ar)
 		})
 	})
 
@@ -335,20 +338,24 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
-		if claims.SessionID != "" {
-			if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
-				writeErr(w, http.StatusUnauthorized, "当前设备登录已被踢出，请重新登录")
-				return
-			}
-		}
 		u, err := s.store.GetUserByUID(r.Context(), claims.UID)
 		if err != nil || u == nil {
 			writeErr(w, http.StatusUnauthorized, "账号不存在或已被删除")
 			return
 		}
+		if u.IsFrozen() {
+			writeFrozenAccountError(w)
+			return
+		}
 		if u.Status != "active" {
 			writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
 			return
+		}
+		if claims.SessionID != "" {
+			if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+				writeErr(w, http.StatusUnauthorized, "当前设备登录已被踢出，请重新登录")
+				return
+			}
 		}
 		claims.Role = u.Role
 		ctx := context.WithValue(r.Context(), ctxClaimsKey, claims)
@@ -548,6 +555,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "账号或密码错误")
 		return
 	}
+	if u.IsFrozen() {
+		writeFrozenAccountError(w)
+		return
+	}
 	if u.Status != "active" {
 		msg := "账号已被管理员禁用"
 		if u.DisabledReason != "" {
@@ -723,17 +734,18 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
-	if !s.requireFeature(w, r, "allow_global_search") {
+	claims := getClaims(r.Context())
+	isAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	if !isAdmin && !s.requireFeature(w, r, "allow_global_search") {
 		return
 	}
-	claims := getClaims(r.Context())
 	q := r.URL.Query().Get("q")
 	users, err := s.store.ListUsers(r.Context(), q, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !s.checkFeature(r.Context(), claims, "allow_add_contact") {
+	if !isAdmin && !s.checkFeature(r.Context(), claims, "allow_add_contact") {
 		filtered := make([]models.User, 0, len(users))
 		for _, u := range users {
 			if s.canInteractWithUser(r.Context(), claims, u.UID) {
@@ -741,6 +753,10 @@ func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		users = filtered
+	}
+	viewer := s.viewerUser(r.Context(), claims)
+	for i := range users {
+		s.sanitizeUserForViewer(r.Context(), viewer, &users[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
@@ -752,7 +768,8 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	limitStr := strings.TrimSpace(r.URL.Query().Get("limit"))
 	limit, _ := strconv.Atoi(limitStr)
 
-	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
+	viewer := s.viewerUser(r.Context(), claims)
+	showPresence := (viewer != nil && models.IsAdminRole(viewer.Role)) || s.checkFeature(r.Context(), claims, "allow_online_presence")
 	if cursor != "" || q != "" || limit > 0 {
 		if limit <= 0 || limit > 200 {
 			limit = 50
@@ -763,12 +780,7 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for i := range contacts {
-			if showPresence {
-				contacts[i].Online = s.hub.IsOnline(contacts[i].UID)
-			} else {
-				contacts[i].Online = false
-				contacts[i].LastSeenAt = nil
-			}
+			s.sanitizeContactForViewer(r.Context(), viewer, &contacts[i], showPresence)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"contacts":    contacts,
@@ -785,26 +797,23 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range contacts {
-		if showPresence {
-			contacts[i].Online = s.hub.IsOnline(contacts[i].UID)
-		} else {
-			contacts[i].Online = false
-			contacts[i].LastSeenAt = nil
-		}
+		s.sanitizeContactForViewer(r.Context(), viewer, &contacts[i], showPresence)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"contacts": contacts})
 }
 
 func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
-	if !s.requireFeature(w, r, "allow_add_contact") {
+	claims := getClaims(r.Context())
+	isAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	if !isAdmin && !s.requireFeature(w, r, "allow_add_contact") {
 		return
 	}
-	claims := getClaims(r.Context())
 	var req struct {
 		PeerUID   string `json:"peer_uid"`
 		TargetUID string `json:"target_uid"`
 		Username  string `json:"username"`
 		Remark    string `json:"remark"`
+		Note      string `json:"note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -829,22 +838,34 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "不能添加自己为好友")
 		return
 	}
-	if err := s.store.AddFriend(r.Context(), claims.UID, peer.UID, strings.TrimSpace(req.Remark)); err != nil {
+	remark := models.TruncateRunes(req.Remark, models.ContactRemarkMaxRunes)
+	if err := s.store.AddFriend(r.Context(), claims.UID, peer.UID, remark); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	note := models.TruncateRunes(req.Note, models.ContactNoteMaxRunes)
+	if strings.TrimSpace(req.Note) != "" {
+		_ = s.store.UpdateContactNote(r.Context(), claims.UID, peer.UID, note)
+	}
 	_ = s.store.AddFriend(r.Context(), peer.UID, claims.UID, "")
+
+	viewer := s.viewerUser(r.Context(), claims)
+	showPresence := isAdmin || s.checkFeature(r.Context(), claims, "allow_online_presence")
+	contact := models.Contact{
+		UID:        peer.UID,
+		Username:   peer.Username,
+		Phone:      peer.Phone,
+		Nickname:   peer.Nickname,
+		AvatarURL:  peer.AvatarURL,
+		Bio:        peer.Bio,
+		Role:       peer.Role,
+		Remark:     remark,
+		Note:       note,
+		LastSeenAt: peer.LastSeenAt,
+	}
+	s.sanitizeContactForViewer(r.Context(), viewer, &contact, showPresence)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"contact": models.Contact{
-			UID:       peer.UID,
-			Username:  peer.Username,
-			Nickname:  peer.Nickname,
-			AvatarURL: peer.AvatarURL,
-			Bio:       peer.Bio,
-			Role:      peer.Role,
-			Remark:    strings.TrimSpace(req.Remark),
-			Online:    s.hub.IsOnline(peer.UID),
-		},
+		"contact": contact,
 	})
 }
 
@@ -967,6 +988,9 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		MessageID   string         `json:"message_id"`
@@ -1560,6 +1584,9 @@ type broadcastTargetInput struct {
 }
 
 func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	settings, _ := s.store.GetSettings(r.Context())
 	if settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(claims.Role) {
@@ -2210,32 +2237,22 @@ func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := s.store.ListUsers(r.Context(), r.URL.Query().Get("q"), 200)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	for i := range users {
-		if models.IsAdminRole(users[i].Role) {
-			if inv, err := s.store.EnsureAdminInviteCode(r.Context(), users[i].UID); err == nil && inv != nil {
-				users[i].PersonalInviteCode = inv.Code
-			}
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+	s.handleAdminListUsersCRM(w, r)
 }
 
 func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
-		Username     string `json:"username"`
-		Phone        string `json:"phone"`
-		Nickname     string `json:"nickname"`
-		Password     string `json:"password"`
-		Role         string `json:"role"`
-		Bio          string `json:"bio"`
-		BindAdminUID string `json:"bind_admin_uid"`
-		JoinGroupID  string `json:"join_group_id"`
+		Username       string `json:"username"`
+		Phone          string `json:"phone"`
+		Nickname       string `json:"nickname"`
+		Password       string `json:"password"`
+		Role           string `json:"role"`
+		Bio            string `json:"bio"`
+		BindAdminUID   string `json:"bind_admin_uid"`
+		JoinGroupID    string `json:"join_group_id"`
+		UsernameLocked bool   `json:"username_locked"`
+		AdminRemark    string `json:"admin_remark"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2269,15 +2286,17 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := &models.User{
-		UID:           "u_" + randomHex(6),
-		Username:      username,
-		Phone:         strings.TrimSpace(req.Phone),
-		Nickname:      nickname,
-		Bio:           strings.TrimSpace(req.Bio),
-		PasswordHash:  string(hash),
-		Role:          role,
-		Status:        "active",
-		OnlinePrivacy: "everyone",
+		UID:            "u_" + randomHex(6),
+		Username:       username,
+		Phone:          strings.TrimSpace(req.Phone),
+		Nickname:       nickname,
+		Bio:            strings.TrimSpace(req.Bio),
+		PasswordHash:   string(hash),
+		Role:           role,
+		Status:         "active",
+		OnlinePrivacy:  "everyone",
+		UsernameLocked: req.UsernameLocked,
+		AdminRemark:    strings.TrimSpace(req.AdminRemark),
 	}
 	if err := s.store.CreateUser(r.Context(), u); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -2286,6 +2305,10 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if strings.TrimSpace(req.AdminRemark) != "" {
+		rem := strings.TrimSpace(req.AdminRemark)
+		_, _ = s.store.AdminUpdateUserExtra(r.Context(), u.UID, models.AdminUserExtraPatch{AdminRemark: &rem})
 	}
 	if models.IsAdminRole(u.Role) {
 		if inv, err := s.store.EnsureAdminInviteCode(r.Context(), u.UID); err == nil && inv != nil {

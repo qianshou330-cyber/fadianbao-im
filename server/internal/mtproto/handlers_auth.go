@@ -205,7 +205,13 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(400, "AUTH_BYTES_INVALID")
 		}
 		u, err := g.store.GetUserByUID(r.ctx, uid)
-		if err != nil || u == nil || u.Status != "active" {
+		if err != nil || u == nil {
+			return nil, true, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		if u.IsFrozen() {
+			return nil, true, tgerr.New(401, "USER_DEACTIVATED_BAN")
+		}
+		if u.Status != "active" {
 			return nil, true, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
@@ -315,6 +321,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				var regErr *api.RegisterError
 				if errors.As(err, &regErr) {
 					rpcCode := regErr.RPCCode
+					if rpcCode == "ACCOUNT_FROZEN" {
+						return nil, true, tgerr.New(401, "USER_DEACTIVATED_BAN")
+					}
 					if rpcCode == "" {
 						rpcCode = "PHONE_CODE_INVALID"
 					}
@@ -355,6 +364,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err != nil || u == nil {
 			g.recordSignInFailure(ip, login)
 			return nil, true, tgerr.New(400, "PHONE_NUMBER_UNOCCUPIED")
+		}
+		if u.IsFrozen() {
+			g.recordSignInFailure(ip, login)
+			return nil, true, tgerr.New(401, "USER_DEACTIVATED_BAN")
 		}
 		if u.Status != "active" {
 			g.recordSignInFailure(ip, login)
@@ -499,6 +512,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			delete(g.qrLoginTokens, hex.EncodeToString(existing.Token))
 			g.qrLoginMu.Unlock()
 			u, err := g.store.GetUserByUID(r.ctx, acceptedUID)
+			if err == nil && u != nil && u.IsFrozen() {
+				return nil, true, tgerr.New(401, "USER_DEACTIVATED_BAN")
+			}
 			if err != nil || u == nil || u.Status != "active" {
 				return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
 			}
@@ -613,6 +629,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		g.qrLoginMu.Unlock()
 
 		u, err := g.store.GetUserByUID(r.ctx, acceptedUID)
+		if err == nil && u != nil && u.IsFrozen() {
+			return nil, true, tgerr.New(401, "USER_DEACTIVATED_BAN")
+		}
 		if err != nil || u == nil || u.Status != "active" {
 			return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
 		}
@@ -849,16 +868,51 @@ func (g *Gateway) isUserOnline(uid string) bool {
 func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string, isSelfOrFriend bool) *tg.User {
 	tgID := g.idMap.RegisterUser(u)
 	isSelf := viewerUID != "" && u.UID == viewerUID
-	isContact := isSelf || isSelfOrFriend
-	if !isContact && viewerUID != "" && g.store != nil {
-		isContact = g.store.IsFriend(ctx, viewerUID, u.UID)
+	var viewer *models.User
+	var viewerRemark string
+	isFriend := false
+	if !isSelf && viewerUID != "" && g.store != nil {
+		viewer, _ = g.store.GetUserByUID(ctx, viewerUID)
+		var friendRow bool
+		viewerRemark, _, friendRow, _ = g.store.GetFriendship(ctx, viewerUID, u.UID)
+		isFriend = friendRow
+	} else if isSelf {
+		viewer = u
 	}
+	isAdminViewer := viewer != nil && models.IsAdminRole(viewer.Role)
+	isContact := isSelf || isSelfOrFriend || isFriend
+
 	firstName := strings.TrimSpace(u.Nickname)
 	if firstName == "" {
 		firstName = u.Username
 	}
+	if !isSelf && strings.TrimSpace(viewerRemark) != "" {
+		firstName = strings.TrimSpace(viewerRemark)
+	}
+
+	// Privacy lookup for phoneNumber and lastSeen (admins & self always bypass).
+	var phoneRule, lastSeenRule *models.PrivacyRule
+	canContactCheck := isContact
+	if !isSelf && !isAdminViewer && g.store != nil {
+		if !canContactCheck && viewerUID != "" {
+			canContactCheck = g.store.IsFriend(ctx, u.UID, viewerUID)
+		}
+		if rules, err := g.store.GetUserPrivacySettings(ctx, u.UID); err == nil {
+			if r, ok := rules[models.PrivacyKeyPhoneNumber]; ok {
+				cp := r
+				phoneRule = &cp
+			}
+			if r, ok := rules[models.PrivacyKeyLastSeen]; ok {
+				cp := r
+				lastSeenRule = &cp
+			}
+		}
+	}
+
 	var status tg.UserStatusClass
-	if !isSelf && !g.isOnlinePresenceAllowedForViewer(ctx, viewerUID) {
+	showLastSeen := isSelf || isAdminViewer ||
+		(g.isOnlinePresenceAllowedForViewer(ctx, viewerUID) && models.CanViewUserLastSeen(viewer, u, canContactCheck, lastSeenRule))
+	if !showLastSeen {
 		status = &tg.UserStatusEmpty{}
 	} else if g.isUserOnline(u.UID) {
 		status = &tg.UserStatusOnline{Expires: int(time.Now().Unix()) + 300}
@@ -869,15 +923,11 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	}
 
 	username := u.Username
-	// Enforce allow_add_contact=false: hide non-friend usernames from regular members in groups
-	if !isSelf && !isContact && viewerUID != "" && g.store != nil {
-		if settings, err := g.store.GetSettings(ctx); err == nil {
-			if !settings.Features.AllowAddContact {
-				viewer, _ := g.store.GetUserByUID(ctx, viewerUID)
-				if viewer == nil || !models.IsAdminRole(viewer.Role) || !settings.AdminBypassFlags {
-					username = ""
-				}
-			}
+	// Admins ALWAYS get phone & username ignoring privacy and admin_bypass_flags.
+	// Regular non-contacts respect allow_add_contact=false.
+	if !isSelf && !isAdminViewer && !isContact && viewerUID != "" && g.store != nil {
+		if settings, err := g.store.GetSettings(ctx); err == nil && !settings.Features.AllowAddContact {
+			username = ""
 		}
 	}
 
@@ -889,10 +939,15 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		MutualContact: isContact && !isSelf,
 		Premium:       isSelf,
 		FirstName:     firstName,
-		Username:      username,
-		Phone:         u.Phone,
 		Status:        status,
 		Verified:      models.IsAdminRole(u.Role),
+	}
+	if username != "" {
+		res.SetUsername(username)
+	}
+	// Phone visibility: only set Phone flag when visible AND non-empty (NEVER send "" when hidden).
+	if models.CanViewUserPhone(viewer, u, canContactCheck, phoneRule) && strings.TrimSpace(u.Phone) != "" {
+		res.SetPhone(strings.TrimSpace(u.Phone))
 	}
 	if fileID := extractMediaFileIDFromURL(u.AvatarURL); fileID != "" {
 		pid := g.idMap.FileID(fileID)

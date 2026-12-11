@@ -1,0 +1,320 @@
+package mtproto
+
+import (
+	"container/list"
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fadianbao/server/internal/api"
+	"fadianbao/server/internal/models"
+
+	"github.com/google/uuid"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+)
+
+const (
+	mtMediaCacheCapacity      = 50000
+	connMediaWorkerPoolSize   = 6
+	uploadSweepIntervalSec    = 60
+	uploadStaleMaxAge         = 15 * time.Minute
+)
+
+// mtMediaMetaCache is a 50,000-entry O(1) LRU cache for MediaFile metadata so
+// multi-part upload.getFile downloads never hit PostgreSQL on every 512 KB part.
+type mtMediaMetaCache struct {
+	mu     sync.Mutex
+	cap    int
+	items  map[string]*list.Element
+	order  *list.List
+	hits   atomic.Int64
+	misses atomic.Int64
+}
+
+type mtMediaCacheEntry struct {
+	key string
+	val models.MediaFile
+}
+
+func newMTMediaMetaCache(capacity int) *mtMediaMetaCache {
+	if capacity <= 0 {
+		capacity = mtMediaCacheCapacity
+	}
+	return &mtMediaMetaCache{
+		cap:   capacity,
+		items: make(map[string]*list.Element, 1024),
+		order: list.New(),
+	}
+}
+
+func (c *mtMediaMetaCache) Get(fileID string) (*models.MediaFile, bool) {
+	if c == nil || fileID == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	el, ok := c.items[fileID]
+	if !ok {
+		c.mu.Unlock()
+		c.misses.Add(1)
+		return nil, false
+	}
+	c.order.MoveToFront(el)
+	cp := el.Value.(*mtMediaCacheEntry).val
+	c.mu.Unlock()
+	c.hits.Add(1)
+	return &cp, true
+}
+
+func (c *mtMediaMetaCache) Put(mf *models.MediaFile) {
+	if c == nil || mf == nil || mf.FileID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[mf.FileID]; ok {
+		el.Value.(*mtMediaCacheEntry).val = *mf
+		c.order.MoveToFront(el)
+		return
+	}
+	el := c.order.PushFront(&mtMediaCacheEntry{key: mf.FileID, val: *mf})
+	c.items[mf.FileID] = el
+	for c.order.Len() > c.cap {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		c.order.Remove(back)
+		delete(c.items, back.Value.(*mtMediaCacheEntry).key)
+	}
+}
+
+func (c *mtMediaMetaCache) Stats() (hits, misses int64) {
+	if c == nil {
+		return 0, 0
+	}
+	return c.hits.Load(), c.misses.Load()
+}
+
+func (g *Gateway) getMediaFileCached(ctx context.Context, goFileID string) (*models.MediaFile, error) {
+	if goFileID == "" {
+		return nil, nil
+	}
+	if mf, ok := g.mediaMetaCache.Get(goFileID); ok {
+		return mf, nil
+	}
+	if g.store == nil {
+		return nil, nil
+	}
+	mf, err := g.store.GetMediaFile(ctx, goFileID)
+	if err != nil || mf == nil {
+		return nil, err
+	}
+	g.mediaMetaCache.Put(mf)
+	return mf, nil
+}
+
+func (g *Gateway) putMediaFileCache(mf *models.MediaFile) {
+	if mf != nil {
+		g.mediaMetaCache.Put(mf)
+	}
+}
+
+// MediaCacheStats exposes LRU hit/miss counters for diagnostics & tests.
+func (g *Gateway) MediaCacheStats() (hits, misses int64) {
+	return g.mediaMetaCache.Stats()
+}
+
+// isIdempotentMediaPayload peeks at a raw TL request body and reports whether it
+// is a pure idempotent media RPC (upload.saveFilePart, upload.saveBigFilePart,
+// or upload.getFile), optionally wrapped in invokeWithoutUpdates.
+// Calls wrapped in invokeAfterMsg/invokeAfterMsgs intentionally return false so
+// explicit client ordering dependencies are strictly respected.
+func isIdempotentMediaPayload(raw []byte) bool {
+	if len(raw) < 4 {
+		return false
+	}
+	b := &bin.Buffer{Buf: raw}
+	for depth := 0; depth < 3; depth++ {
+		id, err := b.PeekID()
+		if err != nil {
+			return false
+		}
+		switch id {
+		case tg.UploadSaveFilePartRequestTypeID,
+			tg.UploadSaveBigFilePartRequestTypeID,
+			tg.UploadGetFileRequestTypeID:
+			return true
+		case tg.InvokeWithoutUpdatesRequestTypeID:
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			continue
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// tgEntitiesToTranslateEntities converts MTProto UTF-16 entities to shared API TranslateEntity items.
+func tgEntitiesToTranslateEntities(entities []tg.MessageEntityClass) []api.TranslateEntity {
+	if len(entities) == 0 {
+		return nil
+	}
+	out := make([]api.TranslateEntity, 0, len(entities))
+	for _, e := range entities {
+		switch v := e.(type) {
+		case *tg.MessageEntityBold:
+			out = append(out, api.TranslateEntity{Type: "bold", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityItalic:
+			out = append(out, api.TranslateEntity{Type: "italic", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityUnderline:
+			out = append(out, api.TranslateEntity{Type: "underline", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityStrike:
+			out = append(out, api.TranslateEntity{Type: "strike", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntitySpoiler:
+			out = append(out, api.TranslateEntity{Type: "spoiler", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityCode:
+			out = append(out, api.TranslateEntity{Type: "code", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityPre:
+			out = append(out, api.TranslateEntity{Type: "pre", Offset: v.Offset, Length: v.Length, Language: v.Language})
+		case *tg.MessageEntityTextURL:
+			out = append(out, api.TranslateEntity{Type: "text_url", Offset: v.Offset, Length: v.Length, URL: v.URL})
+		case *tg.MessageEntityURL:
+			out = append(out, api.TranslateEntity{Type: "url", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityEmail:
+			out = append(out, api.TranslateEntity{Type: "email", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityMention:
+			out = append(out, api.TranslateEntity{Type: "mention", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityMentionName:
+			out = append(out, api.TranslateEntity{Type: "mention_name", Offset: v.Offset, Length: v.Length, UserID: v.UserID})
+		case *tg.MessageEntityHashtag:
+			out = append(out, api.TranslateEntity{Type: "hashtag", Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityBlockquote:
+			out = append(out, api.TranslateEntity{Type: "blockquote", Offset: v.Offset, Length: v.Length, Collapsed: v.Collapsed})
+		case *tg.MessageEntityCustomEmoji:
+			out = append(out, api.TranslateEntity{Type: "custom_emoji", Offset: v.Offset, Length: v.Length, DocumentID: v.DocumentID})
+		}
+	}
+	return out
+}
+
+// translateEntitiesToTG converts preserved TranslateEntity items back to MTProto MessageEntityClass values.
+func translateEntitiesToTG(entities []api.TranslateEntity) []tg.MessageEntityClass {
+	if len(entities) == 0 {
+		return nil
+	}
+	out := make([]tg.MessageEntityClass, 0, len(entities))
+	for _, e := range entities {
+		if e.Offset < 0 || e.Length <= 0 {
+			continue
+		}
+		switch e.Type {
+		case "bold":
+			out = append(out, &tg.MessageEntityBold{Offset: e.Offset, Length: e.Length})
+		case "italic":
+			out = append(out, &tg.MessageEntityItalic{Offset: e.Offset, Length: e.Length})
+		case "underline":
+			out = append(out, &tg.MessageEntityUnderline{Offset: e.Offset, Length: e.Length})
+		case "strike":
+			out = append(out, &tg.MessageEntityStrike{Offset: e.Offset, Length: e.Length})
+		case "spoiler":
+			out = append(out, &tg.MessageEntitySpoiler{Offset: e.Offset, Length: e.Length})
+		case "code":
+			out = append(out, &tg.MessageEntityCode{Offset: e.Offset, Length: e.Length})
+		case "pre":
+			out = append(out, &tg.MessageEntityPre{Offset: e.Offset, Length: e.Length, Language: e.Language})
+		case "text_url":
+			out = append(out, &tg.MessageEntityTextURL{Offset: e.Offset, Length: e.Length, URL: e.URL})
+		case "url":
+			out = append(out, &tg.MessageEntityURL{Offset: e.Offset, Length: e.Length})
+		case "email":
+			out = append(out, &tg.MessageEntityEmail{Offset: e.Offset, Length: e.Length})
+		case "mention":
+			out = append(out, &tg.MessageEntityMention{Offset: e.Offset, Length: e.Length})
+		case "mention_name":
+			if e.UserID > 0 {
+				out = append(out, &tg.MessageEntityMentionName{Offset: e.Offset, Length: e.Length, UserID: e.UserID})
+			}
+		case "hashtag":
+			out = append(out, &tg.MessageEntityHashtag{Offset: e.Offset, Length: e.Length})
+		case "blockquote":
+			out = append(out, &tg.MessageEntityBlockquote{Offset: e.Offset, Length: e.Length, Collapsed: e.Collapsed})
+		case "custom_emoji":
+			if e.DocumentID > 0 {
+				out = append(out, &tg.MessageEntityCustomEmoji{Offset: e.Offset, Length: e.Length, DocumentID: e.DocumentID})
+			}
+		}
+	}
+	return out
+}
+
+// build1v1NoForwardsUpdates constructs the Telegram Updates envelope (MessageActionNoForwardsToggle
+// + UpdateUser + UpdatePeerSettings) for a given viewer of a 1v1 protect_content toggle.
+func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, actorUID, peerUID string, svcMsgID int, prevValue, enabled bool) *tg.Updates {
+	now := int(time.Now().Unix())
+	actorU, _ := g.store.GetUserByUID(ctx, actorUID)
+	peerU, _ := g.store.GetUserByUID(ctx, peerUID)
+	var actorTG, peerTG *tg.User
+	var users []tg.UserClass
+	if actorU != nil {
+		actorTG = g.mapUser(ctx, actorU, viewerUID, false)
+		users = append(users, actorTG)
+	}
+	if peerU != nil {
+		peerTG = g.mapUser(ctx, peerU, viewerUID, false)
+		users = append(users, peerTG)
+	}
+	actorID := g.idMap.UserID(ctx, g.store, actorUID)
+	peerID := g.idMap.UserID(ctx, g.store, peerUID)
+
+	otherID := peerID
+	if viewerUID == peerUID {
+		otherID = actorID
+	}
+
+	svcMsg := &tg.MessageService{
+		Out:    viewerUID == actorUID,
+		ID:     svcMsgID,
+		PeerID: &tg.PeerUser{UserID: otherID},
+		Date:   now,
+		Action: &tg.MessageActionNoForwardsToggle{
+			PrevValue: prevValue,
+			NewValue:  enabled,
+		},
+	}
+	svcMsg.SetFromID(&tg.PeerUser{UserID: actorID})
+
+	pts := g.nextUserPts(viewerUID)
+	return &tg.Updates{
+		Updates: []tg.UpdateClass{
+			&tg.UpdateNewMessage{
+				Message:  svcMsg,
+				Pts:      pts,
+				PtsCount: 1,
+			},
+			&tg.UpdateUser{
+				UserID: otherID,
+			},
+			&tg.UpdatePeerSettings{
+				Peer:     &tg.PeerUser{UserID: otherID},
+				Settings: tg.PeerSettings{},
+			},
+		},
+		Users: users,
+		Date:  now,
+		Seq:   0,
+	}
+}
+
+// push1v1NoForwardsUpdates broadcasts 1v1 protect_content toggle updates to both sides.
+func (g *Gateway) push1v1NoForwardsUpdates(ctx context.Context, exclude sessionKey, actorUID, peerUID string, prevValue, enabled bool) (*tg.Updates, int) {
+	svcMsgID := g.idMap.MsgID("nf_" + uuid.NewString())
+	callerUpdates := g.build1v1NoForwardsUpdates(ctx, actorUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+	g.pushUpdatesToUsers([]string{actorUID, peerUID}, exclude, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+		return g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+	})
+	return callerUpdates, svcMsgID
+}

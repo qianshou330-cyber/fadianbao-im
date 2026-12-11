@@ -393,12 +393,91 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		// Live Admin Console feature-flag toggle -> immediately notify ALL online MTProto clients
 		// (Windows EXE, Android, iOS) to refresh help.getAppConfig with zero restart!
 		now := int(time.Now().Unix())
-		g.pushUpdatesToUsers(nil, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+		targetList := uids
+		if len(targetList) == 0 {
+			targetList = nil
+		}
+		g.pushUpdatesToUsers(targetList, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
 			return &tg.UpdateShort{
 				Update: &tg.UpdateConfig{},
 				Date:   now,
 			}
 		})
+		return
+
+	case "history.cleared":
+		var p struct {
+			ChannelID      string   `json:"channel_id"`
+			AuditChannelID string   `json:"audit_channel_id"`
+			ChannelType    uint8    `json:"channel_type"`
+			PeerUID        string   `json:"peer_uid"`
+			Scope          string   `json:"scope"`
+			MessageIDs     []string `json:"message_ids"`
+			ClearAll       bool     `json:"clear_all"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil {
+			return
+		}
+		tgIDs := make([]int, 0, len(p.MessageIDs))
+		for _, mid := range p.MessageIDs {
+			if id := g.idMap.MsgID(mid); id > 0 {
+				tgIDs = append(tgIDs, id)
+			}
+		}
+		if len(tgIDs) == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		if p.ChannelType == models.ChannelTypeGroup {
+			tgChID := g.idMap.GroupID(ctx, g.store, p.ChannelID)
+			chPts := g.addChannelPts(p.ChannelID, len(tgIDs))
+			g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdateDeleteChannelMessages{
+							ChannelID: tgChID,
+							Messages:  tgIDs,
+							Pts:       chPts,
+							PtsCount:  len(tgIDs),
+						},
+					},
+					Date: now,
+					Seq:  0,
+				}
+			})
+			return
+		}
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, viewerUID string) tg.UpdatesClass {
+			pts := g.addUserPts(viewerUID, len(tgIDs))
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateDeleteMessages{
+						Messages: tgIDs,
+						Pts:      pts,
+						PtsCount: len(tgIDs),
+					},
+				},
+				Date: now,
+				Seq:  0,
+			}
+		})
+		return
+
+	case "noforwards.updated":
+		var p struct {
+			ChannelType uint8  `json:"channel_type"`
+			ActorUID    string `json:"actor_uid"`
+			PeerUID     string `json:"peer_uid"`
+			PrevValue   bool   `json:"prev_value"`
+			Enabled     bool   `json:"enabled"`
+			FromMTProto bool   `json:"from_mtproto"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.FromMTProto || p.ChannelType != models.ChannelTypePerson {
+			return
+		}
+		if p.ActorUID != "" && p.PeerUID != "" {
+			_, _ = g.push1v1NoForwardsUpdates(ctx, sessionKey{}, p.ActorUID, p.PeerUID, p.PrevValue, p.Enabled)
+		}
 		return
 
 	case "todo.updated":

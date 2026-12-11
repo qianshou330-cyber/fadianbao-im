@@ -374,13 +374,21 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid ws token")
 		return
 	}
-	if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
-		writeErr(w, http.StatusUnauthorized, "session revoked")
+	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil || u == nil {
+		writeErr(w, http.StatusForbidden, "account disabled")
 		return
 	}
-	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
-	if err != nil || u == nil || u.Status != "active" {
+	if u.IsFrozen() {
+		writeFrozenAccountError(w)
+		return
+	}
+	if u.Status != "active" {
 		writeErr(w, http.StatusForbidden, "account disabled")
+		return
+	}
+	if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+		writeErr(w, http.StatusUnauthorized, "session revoked")
 		return
 	}
 
@@ -650,7 +658,10 @@ func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reques
 // --- Presence & Typing Handlers ---
 
 func (s *Server) handleGetPresence(w http.ResponseWriter, r *http.Request) {
-	if !s.checkFeature(r.Context(), getClaims(r.Context()), "allow_online_presence") {
+	claims := getClaims(r.Context())
+	viewer := s.viewerUser(r.Context(), claims)
+	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+	if !isAdmin && !s.checkFeature(r.Context(), claims, "allow_online_presence") {
 		writeJSON(w, http.StatusOK, map[string]any{"presence": map[string]any{}})
 		return
 	}
@@ -673,13 +684,14 @@ func (s *Server) handleGetPresence(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		online := s.hub.IsOnline(uid)
-		if u.OnlinePrivacy == "nobody" {
-			online = false
-		}
+		visible := s.canViewUserLastSeen(r.Context(), viewer, u)
+		online := false
 		var lastSeen string
-		if u.LastSeenAt != nil && u.OnlinePrivacy != "nobody" {
-			lastSeen = u.LastSeenAt.UTC().Format(time.RFC3339)
+		if visible {
+			online = s.hub.IsOnline(uid)
+			if u.LastSeenAt != nil {
+				lastSeen = u.LastSeenAt.UTC().Format(time.RFC3339)
+			}
 		}
 		res[uid] = map[string]any{
 			"online":       online,
@@ -1174,6 +1186,9 @@ func (s *Server) handleListChannelComments(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	chID := chi.URLParam(r, "channelID")
 	postID := chi.URLParam(r, "postMsgID")

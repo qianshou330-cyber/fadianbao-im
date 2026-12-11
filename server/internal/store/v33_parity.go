@@ -605,6 +605,7 @@ func (m *MemoryStore) UpdateContactNote(_ context.Context, userUID, peerUID, not
 		m.contactNotes[userUID] = make(map[string]string)
 	}
 	m.contactNotes[userUID][peerUID] = note
+	m.touchFriendLocked(userUID, peerUID)
 	return nil
 }
 
@@ -1384,12 +1385,12 @@ func (s *PostgresStore) GetUserByPhone(ctx context.Context, phone string) (*mode
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, COALESCE(phone,''), nickname, COALESCE(avatar_url,''), COALESCE(bio,''),
 		       role, status, COALESCE(disabled_reason,''), COALESCE(online_privacy,'everyone'),
-		       COALESCE(account_ttl_days,365), last_seen_at, created_at
+		       COALESCE(account_ttl_days,365), last_seen_at, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users
 		WHERE phone <> '' AND (LTRIM(phone, '+') = $1 OR RIGHT(LTRIM(phone, '+'), LENGTH($1)) = $1)
 		LIMIT 1
 	`, clean).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio,
-		&u.Role, &u.Status, &u.DisabledReason, &u.OnlinePrivacy, &u.AccountTTLDays, &u.LastSeenAt, &u.CreatedAt)
+		&u.Role, &u.Status, &u.DisabledReason, &u.OnlinePrivacy, &u.AccountTTLDays, &u.LastSeenAt, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1403,7 +1404,7 @@ func (s *PostgresStore) UpdateContactNote(ctx context.Context, userUID, peerUID,
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO friendships (user_uid, peer_uid, remark, note)
 		VALUES ($1, $2, '', $3)
-		ON CONFLICT (user_uid, peer_uid) DO UPDATE SET note = EXCLUDED.note
+		ON CONFLICT (user_uid, peer_uid) DO UPDATE SET note = EXCLUDED.note, updated_at = NOW()
 	`, userUID, peerUID, note)
 	return err
 }

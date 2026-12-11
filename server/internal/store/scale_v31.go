@@ -139,11 +139,13 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			contact := models.Contact{
 				UID:        u.UID,
 				Username:   u.Username,
+				Phone:      u.Phone,
 				Nickname:   u.Nickname,
 				AvatarURL:  u.AvatarURL,
 				Bio:        u.Bio,
 				Role:       u.Role,
 				Remark:     remark,
+				Note:       m.contactNotes[userUID][peerUID],
 				LastSeenAt: u.LastSeenAt,
 			}
 			ds := models.DialogSummary{
@@ -209,10 +211,13 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 		contact := models.Contact{
 			UID:        u.UID,
 			Username:   u.Username,
+			Phone:      u.Phone,
 			Nickname:   u.Nickname,
 			AvatarURL:  u.AvatarURL,
 			Bio:        u.Bio,
 			Role:       u.Role,
+			Remark:     friendsMap[peerUID],
+			Note:       m.contactNotes[userUID][peerUID],
 			LastSeenAt: u.LastSeenAt,
 		}
 		ds := models.DialogSummary{
@@ -288,11 +293,13 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			contact := models.Contact{
 				UID:        u.UID,
 				Username:   u.Username,
+				Phone:      u.Phone,
 				Nickname:   u.Nickname,
 				AvatarURL:  u.AvatarURL,
 				Bio:        u.Bio,
 				Role:       u.Role,
 				Remark:     friendsMap[peerUID],
+				Note:       m.contactNotes[userUID][peerUID],
 				LastSeenAt: u.LastSeenAt,
 			}
 			out = append(out, models.DialogSummary{
@@ -348,11 +355,13 @@ func (m *MemoryStore) ListContactsPaginated(_ context.Context, userUID, query, c
 				matched = append(matched, models.Contact{
 					UID:        u.UID,
 					Username:   u.Username,
+					Phone:      u.Phone,
 					Nickname:   u.Nickname,
 					AvatarURL:  u.AvatarURL,
 					Bio:        u.Bio,
 					Role:       u.Role,
 					Remark:     fmap[peerUID],
+					Note:       m.contactNotes[userUID][peerUID],
 					LastSeenAt: u.LastSeenAt,
 				})
 			}
@@ -369,17 +378,21 @@ func (m *MemoryStore) ListContactsPaginated(_ context.Context, userUID, query, c
 		if !ok {
 			continue
 		}
+		note := m.contactNotes[userUID][peerUID]
 		if strings.Contains(strings.ToLower(u.Username), q) ||
 			strings.Contains(strings.ToLower(u.Nickname), q) ||
-			strings.Contains(strings.ToLower(remark), q) {
+			strings.Contains(strings.ToLower(remark), q) ||
+			strings.Contains(strings.ToLower(note), q) {
 			matched = append(matched, models.Contact{
 				UID:        u.UID,
 				Username:   u.Username,
+				Phone:      u.Phone,
 				Nickname:   u.Nickname,
 				AvatarURL:  u.AvatarURL,
 				Bio:        u.Bio,
 				Role:       u.Role,
 				Remark:     remark,
+				Note:       note,
 				LastSeenAt: u.LastSeenAt,
 			})
 		}
@@ -410,6 +423,7 @@ func (m *MemoryStore) UpdateContactRemark(_ context.Context, userUID, peerUID, r
 		return ErrNotFound
 	}
 	m.friends[userUID][peerUID] = remark
+	m.touchFriendLocked(userUID, peerUID)
 	return nil
 }
 
@@ -492,6 +506,7 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 		}
 		if u != nil {
 			info.Username = u.Username
+			info.Phone = u.Phone
 			info.Nickname = u.Nickname
 			info.AvatarURL = u.AvatarURL
 			info.Bio = u.Bio
@@ -593,6 +608,7 @@ func (m *MemoryStore) GetGroupMemberInfo(_ context.Context, groupID, uid string)
 	}
 	if u := m.users[uid]; u != nil {
 		info.Username = u.Username
+		info.Phone = u.Phone
 		info.Nickname = u.Nickname
 		info.AvatarURL = u.AvatarURL
 		info.Bio = u.Bio
@@ -1065,7 +1081,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			COALESCE(my_rs.last_read_msg_id, ''), my_rs.last_read_msg_ts,
 			COALESCE(uc.cnt, 0),
 			-- peer user fields (when channel_type = 1)
-			u.username, u.nickname, u.avatar_url, u.bio, u.role, u.last_seen_at, COALESCE(f.remark, ''),
+			u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, u.role, u.last_seen_at, COALESCE(f.remark, ''), COALESCE(f.note, ''),
 			-- group fields (when channel_type = 2)
 			g.name, g.kind, g.description, g.avatar_url, g.owner_uid, g.announcement, g.invite_slug,
 			g.slow_mode_sec, g.is_muted_all, g.protect_content, g.member_count, g.created_at
@@ -1111,8 +1127,9 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			lmCreated               *time.Time
 
 			uUsername, uNickname, uAvatar, uBio, uRole *string
+			uPhone                                     string
 			uLastSeen                                  *time.Time
-			fRemark                                    string
+			fRemark, fNote                             string
 
 			gName, gKind, gDesc, gAvatar, gOwner, gAnn, gSlug *string
 			gSlow, gMemCount                                  *int
@@ -1126,7 +1143,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			&d.LastReadOutboxMsgID, &d.LastReadOutboxMsgAt,
 			&d.LastReadInboxMsgID, &d.LastReadInboxMsgAt,
 			&d.UnreadCount,
-			&uUsername, &uNickname, &uAvatar, &uBio, &uRole, &uLastSeen, &fRemark,
+			&uUsername, &uPhone, &uNickname, &uAvatar, &uBio, &uRole, &uLastSeen, &fRemark, &fNote,
 			&gName, &gKind, &gDesc, &gAvatar, &gOwner, &gAnn, &gSlug,
 			&gSlow, &gMutedAll, &gProtect, &gMemCount, &gCreated,
 		); err != nil {
@@ -1156,11 +1173,13 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			d.PeerUser = &models.Contact{
 				UID:        d.ChannelID,
 				Username:   *uUsername,
+				Phone:      uPhone,
 				Nickname:   derefStr(uNickname),
 				AvatarURL:  derefStr(uAvatar),
 				Bio:        derefStr(uBio),
 				Role:       derefStr(uRole),
 				Remark:     fRemark,
+				Note:       fNote,
 				LastSeenAt: uLastSeen,
 			}
 		} else if d.ChannelType == models.ChannelTypeGroup && gName != nil {
@@ -1210,17 +1229,17 @@ func (s *PostgresStore) ListContactsPaginated(ctx context.Context, userUID, quer
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
-		  AND ($2 = '%%' OR u.username ILIKE $2 OR u.nickname ILIKE $2 OR f.remark ILIKE $2)
+		  AND ($2 = '%%' OR u.username ILIKE $2 OR u.nickname ILIKE $2 OR f.remark ILIKE $2 OR f.note ILIKE $2)
 	`, userUID, like).Scan(&total); err != nil {
 		return nil, "", 0, err
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, u.role, f.remark, u.last_seen_at
+		SELECT u.uid, u.username, u.phone, u.nickname, u.avatar_url, u.bio, u.role, f.remark, f.note, u.last_seen_at
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
-		  AND ($2 = '%%' OR u.username ILIKE $2 OR u.nickname ILIKE $2 OR f.remark ILIKE $2)
+		  AND ($2 = '%%' OR u.username ILIKE $2 OR u.nickname ILIKE $2 OR f.remark ILIKE $2 OR f.note ILIKE $2)
 		ORDER BY f.created_at DESC, f.peer_uid ASC
 		LIMIT $3 OFFSET $4
 	`, userUID, like, limit, offset)
@@ -1232,7 +1251,7 @@ func (s *PostgresStore) ListContactsPaginated(ctx context.Context, userUID, quer
 	out := make([]models.Contact, 0, limit)
 	for rows.Next() {
 		var c models.Contact
-		if err := rows.Scan(&c.UID, &c.Username, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.LastSeenAt); err != nil {
+		if err := rows.Scan(&c.UID, &c.Username, &c.Phone, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.Note, &c.LastSeenAt); err != nil {
 			return nil, "", 0, err
 		}
 		out = append(out, c)
@@ -1248,7 +1267,7 @@ func (s *PostgresStore) ListContactsPaginated(ctx context.Context, userUID, quer
 }
 
 func (s *PostgresStore) UpdateContactRemark(ctx context.Context, userUID, peerUID, remark string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE friendships SET remark = $3 WHERE user_uid = $1 AND peer_uid = $2`, userUID, peerUID, remark)
+	tag, err := s.pool.Exec(ctx, `UPDATE friendships SET remark = $3, updated_at = NOW() WHERE user_uid = $1 AND peer_uid = $2`, userUID, peerUID, remark)
 	if err != nil {
 		return err
 	}
@@ -1302,7 +1321,7 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
+		SELECT u.uid, u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
 		       COALESCE(gm.admin_rights_json, '{}'), COALESCE(gm.promoted_by, ''), COALESCE(gm.banned_rights_json, ''), gm.banned_until,
 		       u.last_seen_at, gm.joined_at
 		FROM group_members gm
@@ -1321,7 +1340,7 @@ func (s *PostgresStore) ListGroupMembersPaginated(ctx context.Context, groupID, 
 	for rows.Next() {
 		var item models.GroupMemberInfo
 		var adminRightsRaw string
-		if err := rows.Scan(&item.UID, &item.Username, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted,
+		if err := rows.Scan(&item.UID, &item.Username, &item.Phone, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted,
 			&adminRightsRaw, &item.PromotedBy, &item.BannedRightsJSON, &item.BannedUntil,
 			&item.LastSeenAt, &item.JoinedAt); err != nil {
 			return nil, "", 0, err
@@ -1348,13 +1367,13 @@ func (s *PostgresStore) GetGroupMemberInfo(ctx context.Context, groupID, uid str
 	var item models.GroupMemberInfo
 	var adminRightsRaw string
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
+		SELECT u.uid, u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, gm.role, gm.custom_title, gm.is_muted,
 		       COALESCE(gm.admin_rights_json, '{}'), COALESCE(gm.promoted_by, ''), COALESCE(gm.banned_rights_json, ''), gm.banned_until,
 		       u.last_seen_at, gm.joined_at
 		FROM group_members gm
 		JOIN users u ON u.uid = gm.user_uid
 		WHERE gm.group_id = $1 AND gm.user_uid = $2
-	`, groupID, uid).Scan(&item.UID, &item.Username, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted,
+	`, groupID, uid).Scan(&item.UID, &item.Username, &item.Phone, &item.Nickname, &item.AvatarURL, &item.Bio, &item.Role, &item.CustomTitle, &item.IsMuted,
 		&adminRightsRaw, &item.PromotedBy, &item.BannedRightsJSON, &item.BannedUntil,
 		&item.LastSeenAt, &item.JoinedAt)
 	if errors.Is(err, pgx.ErrNoRows) {

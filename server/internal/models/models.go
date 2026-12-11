@@ -59,7 +59,7 @@ type User struct {
 	Birthday             string     `json:"birthday,omitempty"`
 	PasswordHash         string     `json:"-"`
 	Role                 string     `json:"role"`
-	Status               string     `json:"status"` // active | disabled
+	Status               string     `json:"status"` // active | disabled | frozen
 	DisabledReason       string     `json:"disabled_reason,omitempty"`
 	OnlinePrivacy        string     `json:"online_privacy"` // everyone | contacts | nobody
 	AccountTTLDays       int        `json:"account_ttl_days,omitempty"`
@@ -70,6 +70,34 @@ type User struct {
 	InvitedByCode        string     `json:"invited_by_code,omitempty"`
 	PersonalInviteCode   string     `json:"personal_invite_code,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`
+	// v4.1: one-time username change lock, mute and admin CRM remark.
+	UsernameLocked    bool       `json:"username_locked"`
+	UsernameChangedAt *time.Time `json:"username_changed_at,omitempty"`
+	MutedUntil        *time.Time `json:"muted_until"`
+	MutedReason       string     `json:"-"`
+	AdminRemark       string     `json:"-"`
+}
+
+// UserStatusFrozen marks an account frozen by an admin: login refused, all
+// sessions revoked, data preserved.
+const UserStatusFrozen = "frozen"
+
+// PermanentMuteUntil is the sentinel used for "永久禁言".
+var PermanentMuteUntil = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+
+// IsMuted reports whether the user is currently muted.
+func (u *User) IsMuted(now time.Time) bool {
+	return u != nil && u.MutedUntil != nil && u.MutedUntil.After(now)
+}
+
+// IsPermanentlyMuted reports whether the mute is the permanent sentinel.
+func (u *User) IsPermanentlyMuted() bool {
+	return u != nil && u.MutedUntil != nil && u.MutedUntil.Year() >= 9999
+}
+
+// IsFrozen reports whether the account is frozen.
+func (u *User) IsFrozen() bool {
+	return u != nil && u.Status == UserStatusFrozen
 }
 
 type UserSession struct {
@@ -389,6 +417,7 @@ type Group struct {
 type GroupMemberInfo struct {
 	UID              string          `json:"uid"`
 	Username         string          `json:"username"`
+	Phone            string          `json:"phone,omitempty"`
 	Nickname         string          `json:"nickname"`
 	AvatarURL        string          `json:"avatar_url"`
 	Bio              string          `json:"bio"`

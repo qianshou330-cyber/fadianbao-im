@@ -2499,20 +2499,14 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		doTranslate := func(src string) string {
-			if strings.TrimSpace(src) == "" || g.apiSrv == nil {
-				return src
-			}
-			translated, _ := g.apiSrv.TranslateText(r.ctx, src, req.ToLang)
-			if strings.TrimSpace(translated) == "" {
-				return src
-			}
-			return translated
-		}
-		var out []tg.TextWithEntities
+		var items []api.TranslateItem
 		if texts, ok := req.GetText(); ok && len(texts) > 0 {
-			for _, tw := range texts {
-				out = append(out, tg.TextWithEntities{Text: doTranslate(tw.Text)})
+			items = make([]api.TranslateItem, len(texts))
+			for i, tw := range texts {
+				items[i] = api.TranslateItem{
+					Text:     tw.Text,
+					Entities: tgEntitiesToTranslateEntities(tw.Entities),
+				}
 			}
 		} else if ids, ok := req.GetID(); ok && len(ids) > 0 {
 			var expectedRP *resolvedPeer
@@ -2526,19 +2520,41 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 				expectedRP = rp
 			}
-			for _, mid := range ids {
-				txt := ""
+			items = make([]api.TranslateItem, len(ids))
+			for i, mid := range ids {
 				if goID := g.idMap.ResolveGoMsgID(mid); goID != "" {
 					if audit, err := g.store.GetAuditMessage(r.ctx, goID); err == nil && audit != nil &&
 						g.canAccessChannel(r.ctx, me.UID, audit.ChannelID, audit.ChannelType) &&
 						(expectedRP == nil || (audit.ChannelID == expectedRP.ChannelKey && audit.ChannelType == expectedRP.ChannelType)) {
 						var pm map[string]any
 						if json.Unmarshal([]byte(audit.PayloadJSON), &pm) == nil {
-							txt, _ = pm["text"].(string)
+							txt, _ := pm["text"].(string)
+							ents := decodeMessageEntities(pm["entities"])
+							items[i] = api.TranslateItem{
+								Text:     txt,
+								Entities: tgEntitiesToTranslateEntities(ents),
+							}
 						}
 					}
 				}
-				out = append(out, tg.TextWithEntities{Text: doTranslate(txt)})
+			}
+		}
+		out := make([]tg.TextWithEntities, len(items))
+		if g.apiSrv != nil && len(items) > 0 {
+			translated, _ := g.apiSrv.TranslateRichItems(r.ctx, items, req.ToLang)
+			for i, res := range translated {
+				tw := tg.TextWithEntities{Text: res.Text}
+				if ents := translateEntitiesToTG(res.Entities); len(ents) > 0 {
+					tw.Entities = ents
+				}
+				out[i] = tw
+			}
+		} else {
+			for i, it := range items {
+				out[i] = tg.TextWithEntities{
+					Text:     it.Text,
+					Entities: translateEntitiesToTG(it.Entities),
+				}
 			}
 		}
 		return &tg.MessagesTranslateResult{Result: out}, true, nil
@@ -3027,6 +3043,9 @@ func (g *Gateway) buildAllowedSearchKeys(ctx context.Context, uid string) map[st
 }
 
 func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolvedPeer) error {
+	if me != nil && me.IsMuted(time.Now()) {
+		return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+	}
 	settings, _ := g.store.GetSettings(ctx)
 	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
 	if rp.ChannelType == models.ChannelTypeGroup {
@@ -4297,6 +4316,13 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			return nil, true, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
 		}
 	}
+	if fromRP.ChannelType == models.ChannelTypePerson && fromRP.TargetID != "" && fromRP.TargetID != me.UID {
+		myPref := g.loadChannelPref(ctx, me.UID, fromRP.TargetID, models.ChannelTypePerson)
+		peerPref := g.loadChannelPref(ctx, fromRP.TargetID, me.UID, models.ChannelTypePerson)
+		if myPref.ProtectContent || peerPref.ProtectContent {
+			return nil, true, tgerr.New(400, "CHAT_FORWARDS_RESTRICTED")
+		}
+	}
 
 	toRP, err := g.resolveInputPeer(ctx, me, req.ToPeer)
 	if err != nil {
@@ -5103,6 +5129,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 
 	var peerID tg.PeerClass
 	groupProtectContent := false
+	dmProtectContent := false
 	if audit.ChannelType == models.ChannelTypeGroup {
 		chID := g.idMap.GroupID(ctx, g.store, audit.ChannelID)
 		peerID = &tg.PeerChannel{ChannelID: chID}
@@ -5114,6 +5141,12 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 		otherUID := peerUIDFromAuditKey(viewerUID, audit.ChannelID)
 		if otherUID == "" {
 			otherUID = audit.FromUID
+		}
+		if viewerUID != "" && otherUID != "" && otherUID != viewerUID {
+			if g.loadChannelPref(ctx, viewerUID, otherUID, models.ChannelTypePerson).ProtectContent ||
+				g.loadChannelPref(ctx, otherUID, viewerUID, models.ChannelTypePerson).ProtectContent {
+				dmProtectContent = true
+			}
 		}
 		otherTGID := g.idMap.UserID(ctx, g.store, otherUID)
 		peerID = &tg.PeerUser{UserID: otherTGID}
@@ -5158,7 +5191,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 	if effID := asInt64(payload["effect_id"]); effID != 0 {
 		msg.SetEffect(effID)
 	}
-	if g.isGlobalProtectContentActiveForViewer(ctx, viewerUID) || groupProtectContent {
+	if g.isGlobalProtectContentActiveForViewer(ctx, viewerUID) || groupProtectContent || dmProtectContent {
 		msg.SetNoforwards(true)
 	}
 	if audit.ViewsCount > 0 {

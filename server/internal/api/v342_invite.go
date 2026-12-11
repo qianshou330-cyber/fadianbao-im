@@ -344,6 +344,9 @@ func (s *Server) LoginOrRegisterWithSMS(ctx context.Context, in SMSAuthInput) (*
 		existing = u
 	}
 	if existing != nil {
+		if existing.IsFrozen() {
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "ACCOUNT_FROZEN", Message: "账号已冻结，请联系客服解冻"}
+		}
 		if existing.Status != "active" {
 			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "PHONE_NUMBER_BANNED", Message: "账号已被管理员禁用"}
 		}

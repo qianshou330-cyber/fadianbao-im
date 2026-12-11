@@ -1483,12 +1483,17 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 	}
 	f := settings.Features
 	isAdmin := false
+	usernameLocked := false
 	adminInviteCode := ""
 	if uid := r.session.getUserUID(); uid != "" {
-		if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil && models.IsAdminRole(u.Role) {
-			isAdmin = true
-			if inv, err := g.store.EnsureAdminInviteCode(r.ctx, u.UID); err == nil && inv != nil {
-				adminInviteCode = inv.Code
+		if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+			if models.IsAdminRole(u.Role) {
+				isAdmin = true
+				if inv, err := g.store.EnsureAdminInviteCode(r.ctx, u.UID); err == nil && inv != nil {
+					adminInviteCode = inv.Code
+				}
+			} else {
+				usernameLocked = u.UsernameLocked
 			}
 		}
 	}
@@ -1506,6 +1511,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "wallet_enabled", Value: &tg.JSONBool{Value: false}},
 		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
 		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: true}},
+		{Key: "getfile_experimental_params", Value: &tg.JSONBool{Value: true}},
+		{Key: "contact_note_length_limit", Value: &tg.JSONNumber{Value: 256}},
 		{Key: "todo_items_max", Value: &tg.JSONNumber{Value: 30}},
 		{Key: "todo_title_length_max", Value: &tg.JSONNumber{Value: 128}},
 		{Key: "todo_item_length_max", Value: &tg.JSONNumber{Value: 256}},
@@ -1545,6 +1552,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
 		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.0.4"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
+		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
+		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
 		{Key: "fdb_admin_invite_code", Value: &tg.JSONString{Value: adminInviteCode}},
 		{Key: "fdb_registration_mode", Value: &tg.JSONString{Value: settings.RegistrationMode}},
 		{Key: "fdb_sms_register_enabled", Value: &tg.JSONBool{Value: api.IsSMSRegisterRequired(settings, g.cfg)}},

@@ -205,11 +205,17 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	uid := chi.URLParam(r, "uid")
 	var req struct {
-		Nickname       *string `json:"nickname"`
-		Role           *string `json:"role"`
-		Status         *string `json:"status"`
-		DisabledReason *string `json:"disabled_reason"`
-		NewPassword    *string `json:"new_password"`
+		Nickname       *string         `json:"nickname"`
+		Role           *string         `json:"role"`
+		Status         *string         `json:"status"`
+		DisabledReason *string         `json:"disabled_reason"`
+		NewPassword    *string         `json:"new_password"`
+		Username       *string         `json:"username"`
+		UsernameLocked *bool           `json:"username_locked"`
+		Phone          *string         `json:"phone"`
+		AdminRemark    *string         `json:"admin_remark"`
+		MutedUntil     json.RawMessage `json:"muted_until"`
+		MutedReason    *string         `json:"muted_reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -229,6 +235,79 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "仅超级管理员可授予超级管理员角色")
 		return
 	}
+	if req.Status != nil {
+		st := strings.TrimSpace(*req.Status)
+		if st != "" && st != "active" && st != "disabled" && st != models.UserStatusFrozen {
+			writeErr(w, http.StatusBadRequest, "账号状态仅支持 active / frozen / disabled")
+			return
+		}
+		*req.Status = st
+	}
+	if req.Username != nil {
+		uname := strings.TrimPrefix(strings.TrimSpace(*req.Username), "@")
+		if !models.IsValidUsername(uname) {
+			writeErr(w, http.StatusBadRequest, "用户名仅支持 3-32 位字母、数字或下划线")
+			return
+		}
+		*req.Username = uname
+	}
+
+	var extraPatch models.AdminUserExtraPatch
+	hasExtra := false
+	if req.Username != nil {
+		extraPatch.Username = req.Username
+		hasExtra = true
+	}
+	if req.UsernameLocked != nil {
+		extraPatch.UsernameLocked = req.UsernameLocked
+		hasExtra = true
+	}
+	if req.Phone != nil {
+		extraPatch.Phone = req.Phone
+		hasExtra = true
+	}
+	if req.AdminRemark != nil {
+		extraPatch.AdminRemark = req.AdminRemark
+		hasExtra = true
+	}
+	if req.MutedReason != nil {
+		extraPatch.MutedReason = req.MutedReason
+		hasExtra = true
+	}
+	if len(req.MutedUntil) > 0 {
+		raw := strings.TrimSpace(string(req.MutedUntil))
+		if raw == "null" || raw == `""` {
+			extraPatch.SetMutedUntil = true
+			extraPatch.MutedUntil = nil
+			hasExtra = true
+		} else {
+			var tsStr string
+			if err := json.Unmarshal(req.MutedUntil, &tsStr); err != nil {
+				writeErr(w, http.StatusBadRequest, "muted_until 必须为 RFC3339 时间字符串或 null")
+				return
+			}
+			tsStr = strings.TrimSpace(tsStr)
+			if tsStr == "" {
+				extraPatch.SetMutedUntil = true
+				extraPatch.MutedUntil = nil
+				hasExtra = true
+			} else {
+				parsed, err := time.Parse(time.RFC3339, tsStr)
+				if err != nil {
+					if parsedNano, err2 := time.Parse(time.RFC3339Nano, tsStr); err2 == nil {
+						parsed = parsedNano
+					} else {
+						writeErr(w, http.StatusBadRequest, "muted_until 时间格式无效")
+						return
+					}
+				}
+				extraPatch.SetMutedUntil = true
+				extraPatch.MutedUntil = &parsed
+				hasExtra = true
+			}
+		}
+	}
+
 	prevRole := target.Role
 
 	var passHash *string
@@ -250,6 +329,17 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	if hasExtra {
+		u, err = s.store.AdminUpdateUserExtra(r.Context(), uid, extraPatch)
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				writeErr(w, http.StatusConflict, "用户名或手机号已被其他账号占用")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if models.IsAdminRole(u.Role) && u.Status == "active" {
 		if inv, err := s.store.EnsureAdminInviteCode(r.Context(), u.UID); err == nil && inv != nil {
 			u.PersonalInviteCode = inv.Code
@@ -260,13 +350,23 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.RevokeAllUserSessions(r.Context(), uid)
 		_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
 		reason := "session_revoked_by_admin"
-		if req.Status != nil && *req.Status != "active" {
+		if req.Status != nil && *req.Status == models.UserStatusFrozen {
+			reason = "account_frozen_by_admin"
+		} else if req.Status != nil && *req.Status != "active" {
 			reason = "account_disabled_by_admin"
 		}
 		s.hub.KickUser(uid, reason)
 	}
+	if extraPatch.SetMutedUntil {
+		s.pushUserMutedEvents([]string{uid}, u.MutedUntil, u.MutedReason)
+	}
+	if req.UsernameLocked != nil {
+		s.notifyUsersConfigChanged([]string{uid})
+	}
 	s.recordAdminAction(r, "update_user", "user", uid, map[string]any{
 		"role": req.Role, "status": req.Status, "password_reset": passHash != nil,
+		"username": req.Username, "username_locked": req.UsernameLocked,
+		"muted_changed": extraPatch.SetMutedUntil, "admin_remark_set": req.AdminRemark != nil,
 	})
 	s.broadcastUserUpdated(r.Context(), u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
@@ -302,6 +402,7 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminKickUser(w http.ResponseWriter, r *http.Request) {
 	uid := chi.URLParam(r, "uid")
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
+	_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
 	kicked := s.hub.KickUser(uid, "kicked_by_admin")
 	s.recordAdminAction(r, "kick_user", "user", uid, map[string]any{"kicked_sessions": kicked})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked_sessions": kicked})

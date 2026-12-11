@@ -816,6 +816,9 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_todo_lists") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID         string   `json:"channel_id"`

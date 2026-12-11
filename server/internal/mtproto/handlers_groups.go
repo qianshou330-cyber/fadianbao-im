@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
@@ -1175,9 +1176,34 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}, true, nil
 		}
 		pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
+		prevValue := pref.ProtectContent
 		pref.ProtectContent = req.Enabled
 		_ = g.store.UpsertChannelPref(r.ctx, pref)
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
+		callerUpdates, _ := g.push1v1NoForwardsUpdates(r.ctx, r.session.key(), me.UID, rp.TargetID, prevValue, req.Enabled)
+		if g.hub != nil {
+			peerPref := g.loadChannelPref(r.ctx, rp.TargetID, me.UID, models.ChannelTypePerson)
+			nfPayload, _ := json.Marshal(map[string]any{
+				"channel_id":               rp.TargetID,
+				"channel_type":             models.ChannelTypePerson,
+				"actor_uid":                me.UID,
+				"peer_uid":                 rp.TargetID,
+				"prev_value":               prevValue,
+				"enabled":                  req.Enabled,
+				"no_forwards_my_enabled":   req.Enabled,
+				"no_forwards_peer_enabled": peerPref.ProtectContent,
+				"from_mtproto":             true,
+			})
+			g.hub.PushToUIDs([]string{me.UID, rp.TargetID}, wshub.Event{
+				Type:        "noforwards.updated",
+				ChannelID:   rp.TargetID,
+				ChannelType: models.ChannelTypePerson,
+				FromUID:     me.UID,
+				TargetUID:   rp.TargetID,
+				Payload:     nfPayload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
+		return callerUpdates, true, nil
 
 	case tg.MessagesDeleteHistoryRequestTypeID:
 		me, err := g.requireAuth(r)

@@ -3,11 +3,13 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
 
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/td/bin"
@@ -16,17 +18,7 @@ import (
 )
 
 func isValidUsernameFormat(u string) bool {
-	if len(u) < 3 || len(u) > 32 {
-		return false
-	}
-	for i := 0; i < len(u); i++ {
-		c := u[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-		if !ok {
-			return false
-		}
-	}
-	return true
+	return models.IsValidUsername(u)
 }
 
 func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
@@ -102,20 +94,25 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		notify := tg.PeerNotifySettings{}
 		notify.SetShowPreviews(true)
 		ttlPeriod := 0
+		var dmPref models.ChannelPref
+		var peerPref models.ChannelPref
 		if target.UID != me.UID {
-			pref := g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
-			notify.SetSilent(pref.IsMuted)
-			if pref.MuteUntil != nil && pref.MuteUntil.After(time.Now()) {
-				notify.SetMuteUntil(int(pref.MuteUntil.Unix()))
-			} else if pref.IsMuted {
+			dmPref = g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
+			peerPref = g.loadChannelPref(r.ctx, target.UID, me.UID, models.ChannelTypePerson)
+			notify.SetSilent(dmPref.IsMuted)
+			if dmPref.MuteUntil != nil && dmPref.MuteUntil.After(time.Now()) {
+				notify.SetMuteUntil(int(dmPref.MuteUntil.Unix()))
+			} else if dmPref.IsMuted {
 				notify.SetMuteUntil(2147483647)
 			}
-			ttlPeriod = pref.HistoryTTLSec
+			ttlPeriod = dmPref.HistoryTTLSec
 			if ttlPeriod <= 0 {
 				ttlPeriod = g.effectiveDefaultHistoryTTL(r.ctx, me.UID)
 			} else if siteTTL := g.sitePrivateRetentionSec(r.ctx); siteTTL > 0 && ttlPeriod > siteTTL {
 				ttlPeriod = siteTTL
 			}
+		} else {
+			dmPref = g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
 		}
 		full := tg.UserFull{
 			ID:               tgUser.ID,
@@ -125,6 +122,17 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			CommonChatsCount: len(commonGroups),
 			NotifySettings:   notify,
 			Settings:         tg.PeerSettings{},
+		}
+		if target.UID != me.UID {
+			if dmPref.ProtectContent {
+				full.SetNoforwardsMyEnabled(true)
+			}
+			if peerPref.ProtectContent {
+				full.SetNoforwardsPeerEnabled(true)
+			}
+			if _, note, _, err := g.store.GetFriendship(r.ctx, me.UID, target.UID); err == nil && strings.TrimSpace(note) != "" {
+				full.SetNote(tg.TextWithEntities{Text: note})
+			}
 		}
 		if ttlPeriod > 0 {
 			full.SetTTLPeriod(ttlPeriod)
@@ -143,7 +151,6 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			}
 		}
 		// Emit per-chat ThemeEmoticon and custom Wallpaper
-		dmPref := g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
 		if strings.TrimSpace(dmPref.ThemeEmoticon) != "" {
 			full.SetTheme(&tg.ChatTheme{Emoticon: strings.TrimSpace(dmPref.ThemeEmoticon)})
 		}
@@ -153,7 +160,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if fid := extractMediaFileIDFromURL(target.AvatarURL); fid != "" {
 			w, h := g.getMediaDims(fid)
 			photo := g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
-			if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+			if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
 				vw, vh := w, h
 				if vw <= 0 || vh <= 0 {
 					vw, vh = 640, 640
@@ -238,6 +245,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !models.IsAdminRole(me.Role) && me.UsernameLocked {
+			return nil, true, tgerr.New(400, "USERNAME_CHANGE_LOCKED")
+		}
 		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
 		if !isValidUsernameFormat(uname) {
 			return nil, true, tgerr.New(400, "USERNAME_INVALID")
@@ -263,15 +273,28 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		uname := strings.TrimSpace(req.Username)
-		if uname == "" {
+		isAdmin := models.IsAdminRole(me.Role)
+		if !isAdmin && me.UsernameLocked {
+			return nil, true, tgerr.New(400, "USERNAME_CHANGE_LOCKED")
+		}
+		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+		if !isValidUsernameFormat(uname) {
 			return nil, true, tgerr.New(400, "USERNAME_INVALID")
 		}
-		updated, err := g.store.UpdateUsername(r.ctx, me.UID, uname)
+		updated, err := g.store.UpdateUsernameWithLock(r.ctx, me.UID, uname, !isAdmin)
 		if err != nil {
+			if errors.Is(err, store.ErrUsernameLocked) {
+				return nil, true, tgerr.New(400, "USERNAME_CHANGE_LOCKED")
+			}
 			return nil, true, tgerr.New(400, "USERNAME_OCCUPIED")
 		}
 		g.broadcastProfileUpdate(r.ctx, updated)
+		if !isAdmin {
+			now := int(time.Now().Unix())
+			g.pushUpdatesToUsers([]string{updated.UID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.UpdateShort{Update: &tg.UpdateConfig{}, Date: now}
+			})
+		}
 		return g.mapUser(r.ctx, updated, me.UID, true), true, nil
 
 	case tg.AccountUpdateStatusRequestTypeID:
@@ -706,7 +729,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			if target == nil {
 				continue
 			}
-			remark := strings.TrimSpace(strings.TrimSpace(c.FirstName) + " " + strings.TrimSpace(c.LastName))
+			remark := models.TruncateRunes(strings.TrimSpace(strings.TrimSpace(c.FirstName)+" "+strings.TrimSpace(c.LastName)), models.ContactRemarkMaxRunes)
 			_ = g.store.AddFriend(r.ctx, me.UID, target.UID, remark)
 			tu := g.mapUser(r.ctx, target, me.UID, true)
 			imported = append(imported, tg.ImportedContact{
@@ -742,9 +765,6 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
-			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
-		}
 		var targetUID string
 		switch iu := req.ID.(type) {
 		case *tg.InputUser:
@@ -755,12 +775,23 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if targetUID == "" || targetUID == me.UID {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
-		remark := strings.TrimSpace(strings.TrimSpace(req.FirstName) + " " + strings.TrimSpace(req.LastName))
+		// Admins can always add/edit contacts even when allow_add_contact=false; regular members obey allow_add_contact.
+		if !models.IsAdminRole(me.Role) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
+			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
+		}
+		remark := models.TruncateRunes(strings.TrimSpace(strings.TrimSpace(req.FirstName)+" "+strings.TrimSpace(req.LastName)), models.ContactRemarkMaxRunes)
 		_ = g.store.AddFriend(r.ctx, me.UID, targetUID, remark)
+		if noteVal, hasNote := req.GetNote(); hasNote {
+			note := models.TruncateRunes(noteVal.Text, models.ContactNoteMaxRunes)
+			_ = g.store.UpdateContactNote(r.ctx, me.UID, targetUID, note)
+		}
 		u, _ := g.store.GetUserByUID(r.ctx, targetUID)
 		var users []tg.UserClass
+		var updList []tg.UpdateClass
 		if u != nil {
-			users = append(users, g.mapUser(r.ctx, u, me.UID, true))
+			tu := g.mapUser(r.ctx, u, me.UID, true)
+			users = append(users, tu)
+			updList = append(updList, &tg.UpdateUser{UserID: tu.ID})
 			g.pushUpdatesToUsers([]string{targetUID}, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
 				meU := g.mapUser(sessCtx, me, targetUID, true)
 				return &tg.Updates{
@@ -772,10 +803,42 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			})
 		}
 		return &tg.Updates{
-			Users: users,
-			Date:  int(time.Now().Unix()),
-			Seq:   0,
+			Updates: updList,
+			Users:   users,
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
 		}, true, nil
+
+	case tg.ContactsUpdateContactNoteRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsUpdateContactNoteRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		var targetUID string
+		switch iu := req.ID.(type) {
+		case *tg.InputUser:
+			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		case *tg.InputUserFromMessage:
+			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
+		case *tg.InputUserSelf:
+			targetUID = me.UID
+		}
+		if targetUID == "" {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		// Must work for admins even if allow_add_contact=false; regular users may update notes on existing contacts or when allow_add_contact is enabled.
+		if !models.IsAdminRole(me.Role) && !g.store.IsFriend(r.ctx, me.UID, targetUID) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
+			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
+		}
+		note := models.TruncateRunes(req.Note.Text, models.ContactNoteMaxRunes)
+		if err := g.store.UpdateContactNote(r.ctx, me.UID, targetUID, note); err != nil {
+			return nil, true, tgerr.New(500, "CONTACT_NOTE_SAVE_FAILED")
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.ContactsDeleteContactsRequestTypeID:
 		me, err := g.requireAuth(r)

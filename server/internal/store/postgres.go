@@ -130,6 +130,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	`); err != nil {
 		return fmt.Errorf("init v3.4.2/v4.0.6 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V41SQL); err != nil {
+		return fmt.Errorf("init v4.1 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -162,10 +165,10 @@ func (s *PostgresStore) CreateUser(ctx context.Context, u *models.User) error {
 		u.OnlinePrivacy = "everyone"
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO users (uid, username, phone, nickname, avatar_url, bio, online_privacy, password_hash, role, status, invited_by_uid, invited_by_code)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		INSERT INTO users (uid, username, phone, nickname, avatar_url, bio, online_privacy, password_hash, role, status, invited_by_uid, invited_by_code, username_locked)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, created_at
-	`, u.UID, u.Username, u.Phone, u.Nickname, u.AvatarURL, u.Bio, u.OnlinePrivacy, u.PasswordHash, u.Role, u.Status, u.InvitedByUID, u.InvitedByCode).
+	`, u.UID, u.Username, u.Phone, u.Nickname, u.AvatarURL, u.Bio, u.OnlinePrivacy, u.PasswordHash, u.Role, u.Status, u.InvitedByUID, u.InvitedByCode, u.UsernameLocked).
 		Scan(&u.ID, &u.CreatedAt)
 	if isUniqueViolation(err) {
 		return ErrConflict
@@ -178,13 +181,13 @@ func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login stri
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
 		       account_ttl_days, default_history_ttl_sec, default_reaction,
-		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at
+		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users
 		WHERE LOWER(username) = LOWER($1) OR (phone <> '' AND phone = $1)
 		LIMIT 1
 	`, login).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
 		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
-		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -196,11 +199,11 @@ func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.U
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, phone, nickname, avatar_url, bio, birthday, online_privacy,
 		       account_ttl_days, default_history_ttl_sec, default_reaction,
-		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at
+		       disabled_reason, last_seen_at, invited_by_uid, invited_by_code, password_hash, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users WHERE uid = $1 LIMIT 1
 	`, uid).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.Birthday, &u.OnlinePrivacy,
 		&u.AccountTTLDays, &u.DefaultHistoryTTLSec, &u.DefaultReaction,
-		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+		&u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -217,13 +220,13 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	var err error
 	if strings.TrimSpace(query) == "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at
+			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 			FROM users ORDER BY id DESC LIMIT $1
 		`, limit)
 	} else {
 		pattern := "%" + strings.TrimSpace(query) + "%"
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at
+			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 			FROM users
 			WHERE username ILIKE $1 OR nickname ILIKE $1 OR phone ILIKE $1
 			ORDER BY id DESC LIMIT $2
@@ -236,7 +239,7 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	out := make([]models.User, 0)
 	for rows.Next() {
 		var u models.User
-		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -511,7 +514,7 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 func (s *PostgresStore) AddFriend(ctx context.Context, userUID, peerUID, remark string) error {
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO friendships (user_uid, peer_uid, remark) VALUES ($1, $2, $3)
-		ON CONFLICT (user_uid, peer_uid) DO UPDATE SET remark = EXCLUDED.remark
+		ON CONFLICT (user_uid, peer_uid) DO UPDATE SET remark = EXCLUDED.remark, updated_at = NOW()
 	`, userUID, peerUID, remark)
 	if err != nil {
 		return err
@@ -539,7 +542,7 @@ func (s *PostgresStore) IsFriend(ctx context.Context, userUID, peerUID string) b
 
 func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]models.Contact, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.nickname, u.avatar_url, u.bio, u.role, f.remark, u.last_seen_at
+		SELECT u.uid, u.username, u.phone, u.nickname, u.avatar_url, u.bio, u.role, f.remark, f.note, u.last_seen_at
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
@@ -553,7 +556,7 @@ func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]mod
 	out := make([]models.Contact, 0)
 	for rows.Next() {
 		var c models.Contact
-		if err := rows.Scan(&c.UID, &c.Username, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.LastSeenAt); err != nil {
+		if err := rows.Scan(&c.UID, &c.Username, &c.Phone, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.Note, &c.LastSeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -1370,7 +1373,7 @@ func (s *PostgresStore) ListAllUsersForSync(ctx context.Context, limit int) ([]m
 		limit = 20000
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at
+		SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users ORDER BY id ASC LIMIT $1
 	`, limit)
 	if err != nil {
@@ -1380,7 +1383,7 @@ func (s *PostgresStore) ListAllUsersForSync(ctx context.Context, limit int) ([]m
 	out := make([]models.User, 0)
 	for rows.Next() {
 		var u models.User
-		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

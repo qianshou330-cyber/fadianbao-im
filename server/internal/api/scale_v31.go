@@ -127,16 +127,19 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	settings, _ := s.store.GetSettings(r.Context())
-	showPresence := settings.Features.AllowOnlinePresence || (settings.AdminBypassFlags && models.IsAdminRole(claims.Role))
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
+	viewer := s.viewerUser(r.Context(), claims)
+	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+	showPresence := isAdmin || settings.Features.AllowOnlinePresence
+	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || isAdmin
 
 	for i := range dialogs {
 		if dialogs[i].PeerUser != nil {
-			if showPresence {
-				dialogs[i].PeerUser.Online = s.hub.IsOnline(dialogs[i].PeerUser.UID)
-			} else {
-				dialogs[i].PeerUser.Online = false
-				dialogs[i].PeerUser.LastSeenAt = nil
+			s.sanitizeContactForViewer(r.Context(), viewer, dialogs[i].PeerUser, showPresence)
+			if dialogs[i].ChannelType == models.ChannelTypePerson && dialogs[i].ChannelID != claims.UID {
+				_, peerProt := s.get1v1ProtectContentFlags(r.Context(), claims.UID, dialogs[i].ChannelID)
+				if peerProt {
+					dialogs[i].ProtectContent = true
+				}
 			}
 		}
 		if dialogs[i].LastMessage != nil && dialogs[i].LastMessage.IsRecalled && !allowOriginal {
@@ -148,7 +151,7 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 			})
 			dialogs[i].LastMessage.PayloadJSON = string(redacted)
 		}
-		if settings.Features.GlobalProtectContent && !(settings.AdminBypassFlags && models.IsAdminRole(claims.Role)) {
+		if settings.Features.GlobalProtectContent && !(settings.AdminBypassFlags && isAdmin) {
 			dialogs[i].ProtectContent = true
 		}
 	}
@@ -166,17 +169,49 @@ func (s *Server) handleUpdateContact(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	peerUID := chi.URLParam(r, "peerUID")
 	var req struct {
-		Remark string `json:"remark"`
+		Remark *string `json:"remark"`
+		Note   *string `json:"note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.UpdateContactRemark(r.Context(), claims.UID, peerUID, strings.TrimSpace(req.Remark)); err != nil {
-		writeErr(w, http.StatusNotFound, "联系人不存在")
-		return
+	var savedRemark string
+	if req.Remark != nil {
+		savedRemark = models.TruncateRunes(*req.Remark, models.ContactRemarkMaxRunes)
+		if err := s.store.UpdateContactRemark(r.Context(), claims.UID, peerUID, savedRemark); err != nil {
+			if errors.Is(err, store.ErrNotFound) && models.IsAdminRole(claims.Role) {
+				if _, uErr := s.store.GetUserByUID(r.Context(), peerUID); uErr == nil {
+					if addErr := s.store.AddFriend(r.Context(), claims.UID, peerUID, savedRemark); addErr != nil {
+						writeErr(w, http.StatusInternalServerError, addErr.Error())
+						return
+					}
+				} else {
+					writeErr(w, http.StatusNotFound, "联系人不存在")
+					return
+				}
+			} else {
+				writeErr(w, http.StatusNotFound, "联系人不存在")
+				return
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID, "remark": strings.TrimSpace(req.Remark)})
+	var savedNote string
+	if req.Note != nil {
+		savedNote = models.TruncateRunes(*req.Note, models.ContactNoteMaxRunes)
+		if err := s.store.UpdateContactNote(r.Context(), claims.UID, peerUID, savedNote); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	resp := map[string]any{"ok": true, "peer_uid": peerUID}
+	if req.Remark != nil {
+		resp["remark"] = savedRemark
+	}
+	if req.Note != nil {
+		resp["note"] = savedNote
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
@@ -214,21 +249,18 @@ func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
-	allowAddContact := s.checkFeature(r.Context(), claims, "allow_add_contact")
-	allowViewMembers := s.checkFeature(r.Context(), claims, "allow_view_group_members") || s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
+	viewer := s.viewerUser(r.Context(), claims)
+	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+	showPresence := isAdmin || s.checkFeature(r.Context(), claims, "allow_online_presence")
+	allowAddContact := isAdmin || s.checkFeature(r.Context(), claims, "allow_add_contact")
+	allowViewMembers := isAdmin || s.checkFeature(r.Context(), claims, "allow_view_group_members") || s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
 	filtered := make([]models.GroupMemberInfo, 0, len(members))
 	for i := range members {
 		if !allowViewMembers && members[i].UID != claims.UID && members[i].Role != "owner" && members[i].Role != "admin" {
 			continue
 		}
-		if showPresence {
-			members[i].Online = s.hub.IsOnline(members[i].UID)
-		} else {
-			members[i].Online = false
-			members[i].LastSeenAt = nil
-		}
-		if !allowAddContact && !s.canInteractWithUser(r.Context(), claims, members[i].UID) {
+		s.sanitizeGroupMemberForViewer(r.Context(), viewer, &members[i], showPresence)
+		if !isAdmin && !allowAddContact && !s.canInteractWithUser(r.Context(), claims, members[i].UID) {
 			members[i].Username = ""
 		}
 		filtered = append(filtered, members[i])
@@ -542,6 +574,10 @@ func (s *Server) handleListBlockedUsers(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	viewer := s.viewerUser(r.Context(), claims)
+	for i := range users {
+		s.sanitizeUserForViewer(r.Context(), viewer, &users[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"blocked_users": users})
 }
 
@@ -572,9 +608,28 @@ func (s *Server) handleUnblockUser(w http.ResponseWriter, r *http.Request) {
 // --- Username Check & Update ---
 
 func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
-	username := strings.TrimSpace(r.URL.Query().Get("username"))
-	if len(username) < 3 || len(username) > 32 {
-		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "用户名长度需为 3-32 个字符"})
+	claims := getClaims(r.Context())
+	me := s.viewerUser(r.Context(), claims)
+	locked := me != nil && !models.IsAdminRole(me.Role) && me.UsernameLocked
+	if locked {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": false,
+			"locked":    true,
+			"reason":    "用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员",
+		})
+		return
+	}
+	username := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("username")), "@")
+	if !models.IsValidUsername(username) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": false,
+			"locked":    false,
+			"reason":    "用户名需为 3-32 位字母、数字或下划线",
+		})
+		return
+	}
+	if me != nil && strings.EqualFold(username, me.Username) {
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "locked": false})
 		return
 	}
 	ok, err := s.store.IsUsernameAvailable(r.Context(), username)
@@ -582,7 +637,7 @@ func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"available": ok})
+	writeJSON(w, http.StatusOK, map[string]any{"available": ok, "locked": false})
 }
 
 func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
@@ -590,6 +645,19 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := getClaims(r.Context())
+	me, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil || me == nil {
+		writeErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	isAdmin := models.IsAdminRole(me.Role)
+	if !isAdmin && me.UsernameLocked {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"code":  "USERNAME_CHANGE_LOCKED",
+			"error": "用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员",
+		})
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 	}
@@ -597,13 +665,20 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	req.Username = strings.TrimSpace(req.Username)
-	if len(req.Username) < 3 || len(req.Username) > 32 {
-		writeErr(w, http.StatusBadRequest, "用户名长度需为 3-32 个字符")
+	req.Username = strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+	if !models.IsValidUsername(req.Username) {
+		writeErr(w, http.StatusBadRequest, "用户名需为 3-32 位字母、数字或下划线")
 		return
 	}
-	u, err := s.store.UpdateUsername(r.Context(), claims.UID, req.Username)
+	u, err := s.store.UpdateUsernameWithLock(r.Context(), claims.UID, req.Username, !isAdmin)
 	if err != nil {
+		if errors.Is(err, store.ErrUsernameLocked) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"code":  "USERNAME_CHANGE_LOCKED",
+				"error": "用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员",
+			})
+			return
+		}
 		if errors.Is(err, store.ErrConflict) {
 			writeErr(w, http.StatusConflict, "该用户名已被占用")
 			return
@@ -612,6 +687,9 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.broadcastUserUpdated(r.Context(), u)
+	if !isAdmin {
+		s.notifyUsersConfigChanged([]string{u.UID})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 

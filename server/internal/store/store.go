@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("already exists")
+	ErrNotFound       = errors.New("not found")
+	ErrConflict       = errors.New("already exists")
+	ErrUsernameLocked = errors.New("username change locked")
 )
 
 type Store interface {
@@ -349,6 +350,17 @@ type Store interface {
 	SetStoryPinned(ctx context.Context, userUID, storyID string, pinned bool) error
 	AppendChannelAdminLog(ctx context.Context, entry *models.ChannelAdminLog) error
 	ListChannelAdminLogs(ctx context.Context, groupID, query string, maxID, minID int64, limit int) ([]models.ChannelAdminLog, error)
+
+	// v4.1 (Round 5): Admin CRM, privacy, one-time username lock, mute/freeze & batch history clear
+	GetFriendship(ctx context.Context, userUID, peerUID string) (remark string, note string, isFriend bool, err error)
+	UpdateUsernameWithLock(ctx context.Context, uid, newUsername string, lockAfter bool) (*models.User, error)
+	SetUserUsernameLock(ctx context.Context, uid string, locked bool) (*models.User, error)
+	AdminUpdateUserExtra(ctx context.Context, uid string, patch models.AdminUserExtraPatch) (*models.User, error)
+	SearchAdminUsersCRM(ctx context.Context, filter models.AdminUserCRMFilter) ([]models.AdminUserCRMRow, int, error)
+	BatchSetUserMute(ctx context.Context, uids []string, mutedUntil *time.Time, reason string) (int, error)
+	BatchSetUserStatus(ctx context.Context, uids []string, status, reason string) (int, error)
+	BatchSetUsernameLock(ctx context.Context, uids []string, locked bool) (int, error)
+	BatchClearUserChatHistory(ctx context.Context, uids []string, scope string, keepAudit bool, clearedBy, reason string) ([]models.ClearedChannel, error)
 }
 
 func DefaultSettings() models.SystemSettings {

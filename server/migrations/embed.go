@@ -25,3 +25,6 @@ var V33SQL string
 
 //go:embed 008_v34_parity_and_flagship.sql
 var V34SQL string
+
+//go:embed 009_v41_admin_crm_privacy_lock.sql
+var V41SQL string

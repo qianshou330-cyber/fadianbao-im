@@ -107,9 +107,49 @@ func (g *Gateway) cleanupAllUploads() {
 	defer g.uploadsMu.Unlock()
 	for k, v := range g.uploads {
 		if v != nil {
+			v.mu.Lock()
 			v.cleanup()
+			v.mu.Unlock()
 		}
 		delete(g.uploads, k)
+	}
+	g.userUploadBytes = make(map[string]int64)
+	g.globalUploadBytes.Store(0)
+}
+
+func (g *Gateway) sweepStaleUploads(now time.Time) {
+	g.uploadsMu.Lock()
+	defer g.uploadsMu.Unlock()
+	for k, v := range g.uploads {
+		if v == nil {
+			delete(g.uploads, k)
+			continue
+		}
+		if v.committing != 0 || v.inFlight != 0 {
+			continue
+		}
+		v.mu.Lock()
+		lastAct := v.lastActiveAt
+		if lastAct.IsZero() {
+			lastAct = v.createdAt
+		}
+		if now.Sub(lastAct) > uploadStaleMaxAge {
+			freed := v.totalBytes
+			v.cleanup()
+			v.mu.Unlock()
+			delete(g.uploads, k)
+			if freed > 0 {
+				g.globalUploadBytes.Add(-freed)
+				if g.userUploadBytes != nil {
+					g.userUploadBytes[k.UploaderUID] -= freed
+					if g.userUploadBytes[k.UploaderUID] <= 0 {
+						delete(g.userUploadBytes, k.UploaderUID)
+					}
+				}
+			}
+			continue
+		}
+		v.mu.Unlock()
 	}
 }
 
@@ -154,63 +194,89 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 		return tgerr.New(400, "FILE_PART_INVALID")
 	}
 	maxBytes := g.maxUploadBytes(ctx)
+	maxUserBytes := g.maxPerUserUploadBytes(ctx)
 	now := time.Now()
-	g.uploadsMu.Lock()
-	defer g.uploadsMu.Unlock()
-	// Evict stale incomplete uploads older than 15 minutes (never evict actively committing buffers)
-	var globalBytes int64
-	var userBytes int64
-	for k, v := range g.uploads {
-		if v == nil {
-			delete(g.uploads, k)
-			continue
-		}
-		if v.committing == 0 && now.Sub(v.createdAt) > 15*time.Minute {
-			v.cleanup()
-			delete(g.uploads, k)
-			continue
-		}
-		globalBytes += v.totalBytes
-		if k.UploaderUID == uploaderUID {
-			userBytes += v.totalBytes
-		}
+
+	// Periodic stale upload eviction (at most once per uploadSweepIntervalSec, never on every part).
+	lastSweep := g.lastUploadSweep.Load()
+	if now.Unix()-lastSweep >= uploadSweepIntervalSec && g.lastUploadSweep.CompareAndSwap(lastSweep, now.Unix()) {
+		g.sweepStaleUploads(now)
 	}
+
 	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
+
+	// Ultra-brief map lookup/creation under global uploadsMu; zero disk I/O under global lock.
+	g.uploadsMu.Lock()
 	buf, ok := g.uploads[key]
-	var prevLen int64
-	var curFileTotal int64
-	if ok && buf != nil {
-		if buf.spillFile != nil {
-			if loc, exists := buf.partLocs[partIdx]; exists {
-				prevLen = int64(loc.length)
-			}
-		} else if existing, exists := buf.parts[partIdx]; exists {
-			prevLen = int64(len(existing))
-		}
-		curFileTotal = buf.totalBytes
-	}
-	delta := int64(len(data)) - prevLen
-	newTotal := curFileTotal + delta
-	if newTotal > maxBytes {
-		if buf != nil && buf.committing == 0 {
-			buf.cleanup()
-			delete(g.uploads, key)
-		}
-		return tgerr.New(400, "FILE_TOO_BIG")
-	}
-	if userBytes+delta > g.maxPerUserUploadBytes(ctx) {
-		return tgerr.New(400, "FILE_PART_TOO_BIG")
-	}
-	if globalBytes+delta > maxGlobalUploadBufBytes {
-		return tgerr.New(420, "FLOOD_WAIT_10")
-	}
 	if !ok || buf == nil {
 		buf = &uploadBuffer{
-			parts:     make(map[int][]byte),
-			createdAt: now,
+			parts:        make(map[int][]byte),
+			createdAt:    now,
+			lastActiveAt: now,
 		}
 		g.uploads[key] = buf
 	}
+	buf.inFlight++
+	curUserBytes := g.userUploadBytes[uploaderUID]
+	g.uploadsMu.Unlock()
+
+	var appliedDelta int64
+	evictOversize := false
+	defer func() {
+		g.uploadsMu.Lock()
+		buf.inFlight--
+		if appliedDelta != 0 {
+			g.globalUploadBytes.Add(appliedDelta)
+			if g.userUploadBytes == nil {
+				g.userUploadBytes = make(map[string]int64)
+			}
+			g.userUploadBytes[uploaderUID] += appliedDelta
+			if g.userUploadBytes[uploaderUID] <= 0 {
+				delete(g.userUploadBytes, uploaderUID)
+			}
+		}
+		if evictOversize && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			buf.mu.Lock()
+			freed := buf.totalBytes
+			buf.cleanup()
+			buf.mu.Unlock()
+			delete(g.uploads, key)
+			if freed > 0 {
+				g.globalUploadBytes.Add(-freed)
+				g.userUploadBytes[uploaderUID] -= freed
+				if g.userUploadBytes[uploaderUID] <= 0 {
+					delete(g.userUploadBytes, uploaderUID)
+				}
+			}
+		}
+		g.uploadsMu.Unlock()
+	}()
+
+	// All part writes & disk spill I/O happen under the per-file mutex so concurrent uploads scale freely!
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+
+	var prevLen int64
+	if buf.spillFile != nil {
+		if loc, exists := buf.partLocs[partIdx]; exists {
+			prevLen = int64(loc.length)
+		}
+	} else if existing, exists := buf.parts[partIdx]; exists {
+		prevLen = int64(len(existing))
+	}
+	delta := int64(len(data)) - prevLen
+	newTotal := buf.totalBytes + delta
+	if newTotal > maxBytes {
+		evictOversize = true
+		return tgerr.New(400, "FILE_TOO_BIG")
+	}
+	if curUserBytes+delta > maxUserBytes {
+		return tgerr.New(400, "FILE_PART_TOO_BIG")
+	}
+	if g.globalUploadBytes.Load()+delta > maxGlobalUploadBufBytes {
+		return tgerr.New(420, "FLOOD_WAIT_10")
+	}
+
 	if totalParts > 0 {
 		buf.totalParts = totalParts
 	}
@@ -232,9 +298,14 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 		buf.partLocs[partIdx] = uploadPartLoc{offset: off, length: len(data)}
 		buf.spillWriteOff = off + int64(len(data))
 	} else {
+		if buf.parts == nil {
+			buf.parts = make(map[int][]byte)
+		}
 		buf.parts[partIdx] = append([]byte(nil), data...)
 	}
 	buf.totalBytes = newTotal
+	buf.lastActiveAt = now
+	appliedDelta = delta
 	return nil
 }
 
@@ -290,6 +361,32 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		return nil, 0, 0, fmt.Errorf("uploaded file parts not found (file_id=%d)", fileID)
 	}
 	buf.committing++
+	g.uploadsMu.Unlock()
+
+	committed := false
+	defer func() {
+		g.uploadsMu.Lock()
+		buf.committing--
+		if committed && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			buf.mu.Lock()
+			freed := buf.totalBytes
+			buf.cleanup()
+			buf.mu.Unlock()
+			delete(g.uploads, key)
+			if freed > 0 {
+				g.globalUploadBytes.Add(-freed)
+				if g.userUploadBytes != nil {
+					g.userUploadBytes[uploaderUID] -= freed
+					if g.userUploadBytes[uploaderUID] <= 0 {
+						delete(g.userUploadBytes, uploaderUID)
+					}
+				}
+			}
+		}
+		g.uploadsMu.Unlock()
+	}()
+
+	buf.mu.Lock()
 	isSpilled := buf.spillFile != nil
 	var memParts [][]byte
 	var diskLocs []uploadPartLoc
@@ -304,8 +401,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		}
 	}
 	if partsCount <= 0 {
-		buf.committing--
-		g.uploadsMu.Unlock()
+		buf.mu.Unlock()
 		return nil, 0, 0, fmt.Errorf("empty upload (file_id=%d)", fileID)
 	}
 
@@ -315,8 +411,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		for i := 0; i < partsCount; i++ {
 			loc, exists := buf.partLocs[i]
 			if !exists {
-				buf.committing--
-				g.uploadsMu.Unlock()
+				buf.mu.Unlock()
 				return nil, 0, 0, fmt.Errorf("missing upload part %d/%d (file_id=%d)", i, partsCount, fileID)
 			}
 			diskLocs[i] = loc
@@ -327,26 +422,14 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		for i := 0; i < partsCount; i++ {
 			chunk, exists := buf.parts[i]
 			if !exists {
-				buf.committing--
-				g.uploadsMu.Unlock()
+				buf.mu.Unlock()
 				return nil, 0, 0, fmt.Errorf("missing upload part %d/%d (file_id=%d)", i, partsCount, fileID)
 			}
 			memParts[i] = chunk
 			totalLen += int64(len(chunk))
 		}
 	}
-	g.uploadsMu.Unlock()
-
-	committed := false
-	defer func() {
-		g.uploadsMu.Lock()
-		buf.committing--
-		if committed && buf.committing == 0 && g.uploads[key] == buf {
-			buf.cleanup()
-			delete(g.uploads, key)
-		}
-		g.uploadsMu.Unlock()
-	}()
+	buf.mu.Unlock()
 
 	if totalLen > g.maxUploadBytes(ctx) {
 		return nil, 0, 0, tgerr.New(400, "FILE_TOO_BIG")
@@ -427,6 +510,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 					w, h = existing.Width, existing.Height
 				}
 				g.setMediaDims(existing.FileID, w, h)
+				g.putMediaFileCache(existing)
 				committed = true
 				return existing, w, h, nil
 			}
@@ -462,6 +546,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 			return nil, 0, 0, err
 		}
 		g.setMediaDims(mf.FileID, w, h)
+		g.putMediaFileCache(mf)
 		committed = true
 		return mf, w, h, nil
 	}
@@ -492,6 +577,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 				w, h = existing.Width, existing.Height
 			}
 			g.setMediaDims(existing.FileID, w, h)
+			g.putMediaFileCache(existing)
 			committed = true
 			return existing, w, h, nil
 		}
@@ -526,6 +612,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		return nil, 0, 0, err
 	}
 	g.setMediaDims(mf.FileID, w, h)
+	g.putMediaFileCache(mf)
 	committed = true
 	return mf, w, h, nil
 }
@@ -866,7 +953,7 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 	if goFileID == "" {
 		return nil, true, tgerr.New(404, "FILE_ID_INVALID")
 	}
-	mf, err := g.store.GetMediaFile(ctx, goFileID)
+	mf, err := g.getMediaFileCached(ctx, goFileID)
 	if err != nil || mf == nil {
 		return nil, true, tgerr.New(404, "FILE_REFERENCE_EXPIRED")
 	}

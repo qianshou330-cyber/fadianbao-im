@@ -95,8 +95,10 @@ type MemoryStore struct {
 	mtprotoNextMsgID      int
 	mtprotoFileGoToTG     map[string]int64                       // goFileID -> tgFileID
 	mtprotoFileTGToGo     map[int64]string                       // tgFileID -> goFileID
-	channelAdminLogs      map[string][]models.ChannelAdminLog    // groupID -> events
+	channelAdminLogs      map[string][]models.ChannelAdminLog       // groupID -> events
 	nextChannelAdminLogID int64
+	friendUpdatedAt       map[string]map[string]time.Time           // uid -> peerUID -> updatedAt
+	auditArchive          map[string]models.ArchivedAuditMessage    // messageID -> archived audit row
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -164,6 +166,8 @@ func NewMemoryStore() *MemoryStore {
 		groupCallMembers:        make(map[string]map[string]models.GroupCallParticipant),
 		webPushSubs:             make(map[string]*models.WebPushSubscription),
 		systemKV:                make(map[string]string),
+		friendUpdatedAt:         make(map[string]map[string]time.Time),
+		auditArchive:            make(map[string]models.ArchivedAuditMessage),
 	}
 }
 
@@ -414,6 +418,7 @@ func (m *MemoryStore) AddFriend(_ context.Context, userUID, peerUID, remark stri
 		m.friends[userUID] = make(map[string]string)
 	}
 	m.friends[userUID][peerUID] = remark
+	m.touchFriendLocked(userUID, peerUID)
 	if m.friends[peerUID] == nil {
 		m.friends[peerUID] = make(map[string]string)
 	}
@@ -451,11 +456,13 @@ func (m *MemoryStore) ListContacts(_ context.Context, userUID string) ([]models.
 			out = append(out, models.Contact{
 				UID:        u.UID,
 				Username:   u.Username,
+				Phone:      u.Phone,
 				Nickname:   u.Nickname,
 				AvatarURL:  u.AvatarURL,
 				Bio:        u.Bio,
 				Role:       u.Role,
 				Remark:     remark,
+				Note:       m.contactNotes[userUID][peerUID],
 				LastSeenAt: u.LastSeenAt,
 			})
 		}

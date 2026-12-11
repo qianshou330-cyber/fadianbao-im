@@ -1006,6 +1006,8 @@ func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "当前暂不支持通过手机号查找陌生人")
 		return
 	}
+	viewer := s.viewerUser(r.Context(), claims)
+	s.sanitizeUserForViewer(r.Context(), viewer, u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
@@ -1016,14 +1018,10 @@ func (s *Server) handleListTopPeers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	showPresence := s.checkFeature(r.Context(), claims, "allow_online_presence")
+	viewer := s.viewerUser(r.Context(), claims)
+	showPresence := (viewer != nil && models.IsAdminRole(viewer.Role)) || s.checkFeature(r.Context(), claims, "allow_online_presence")
 	for i := range peers {
-		if showPresence {
-			peers[i].User.Online = s.hub.IsOnline(peers[i].User.UID)
-		} else {
-			peers[i].User.Online = false
-			peers[i].User.LastSeenAt = nil
-		}
+		s.sanitizeContactForViewer(r.Context(), viewer, &peers[i].User, showPresence)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"peers": peers})
 }
@@ -1045,11 +1043,12 @@ func (s *Server) handleUpdateContactNote(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.UpdateContactNote(r.Context(), claims.UID, peerUID, strings.TrimSpace(req.Note)); err != nil {
+	note := models.TruncateRunes(req.Note, models.ContactNoteMaxRunes)
+	if err := s.store.UpdateContactNote(r.Context(), claims.UID, peerUID, note); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID, "note": note})
 }
 
 // ==================== 9. Moderation Reports Queue ====================
@@ -1312,7 +1311,7 @@ func (s *Server) TranslateText(ctx context.Context, text, targetLang string) (st
 	}
 	settings, err := s.store.GetSettings(ctx)
 	if err == nil {
-		out, prov, _, _ := translateWithPipeline(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang)
+		out, prov := translateTextChunked(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang)
 		if strings.TrimSpace(out) != "" {
 			return strings.TrimSpace(out), prov
 		}
@@ -1537,7 +1536,11 @@ func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, tar
 
 	// 1. Native Google Gemini provider (official API or custom Cloudflare Worker / SG / JP reverse proxy)
 	if isGeminiProvider(u, apiKey) {
-		prompt := fmt.Sprintf("Translate the following text into %s. Output ONLY the translated text without quotes or explanations.\n\n%s", targetLang, text)
+		tagHint := ""
+		if strings.Contains(text, "<e") || strings.Contains(text, "⟦E") {
+			tagHint = " Preserve all inline tags like <e0>...</e0> and placeholders like ⟦E0⟧ verbatim."
+		}
+		prompt := fmt.Sprintf("Translate the following text into %s.%s Output ONLY the translated text without quotes or explanations.\n\n%s", targetLang, tagHint, text)
 		return callGeminiGenerateContent(ctx, 10*time.Second, u, apiKey, model, []map[string]any{
 			{"text": prompt},
 		}, 0.1)
@@ -1557,10 +1560,14 @@ func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, tar
 		if model == "" {
 			model = "deepseek-chat"
 		}
+		sysPrompt := fmt.Sprintf("You are a concise translator. Translate the user text directly into %s. Return ONLY the translated text.", targetLang)
+		if strings.Contains(text, "<e") || strings.Contains(text, "⟦E") {
+			sysPrompt += " Preserve all inline tags like <e0>...</e0> and placeholders like ⟦E0⟧ verbatim."
+		}
 		reqBody, _ := json.Marshal(map[string]any{
 			"model": model,
 			"messages": []map[string]string{
-				{"role": "system", "content": fmt.Sprintf("You are a concise translator. Translate the user text directly into %s. Return ONLY the translated text.", targetLang)},
+				{"role": "system", "content": sysPrompt},
 				{"role": "user", "content": text},
 			},
 			"temperature": 0.1,
@@ -1658,7 +1665,7 @@ func translateWithPipeline(ctx context.Context, apiURL, apiKey, model, text, tar
 			return strings.TrimSpace(res), prov, false, "ok"
 		}
 		if errors.Is(err, errGeminiGeoBlocked) {
-			if mm, mmErr := translateWithMyMemory(ctx, text, targetLang); mmErr == nil && strings.TrimSpace(mm) != "" {
+			if mm, ok := translateMyMemoryChunked(ctx, text, targetLang); ok && strings.TrimSpace(mm) != "" {
 				return strings.TrimSpace(mm), "mymemory", true, "Gemini 当前节点区域受限，已自动切换至公共翻译通道"
 			}
 			fb, _ := translateWithBuiltin(text, targetLang)
@@ -1675,46 +1682,7 @@ func translateWithPipeline(ctx context.Context, apiURL, apiKey, model, text, tar
 }
 
 func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) {
-	if !s.requireFeature(w, r, "allow_message_translate") {
-		return
-	}
-	var req struct {
-		Texts      []string `json:"texts"`
-		Text       string   `json:"text"`
-		TargetLang string   `json:"target_lang"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	inputs := req.Texts
-	if len(inputs) == 0 && strings.TrimSpace(req.Text) != "" {
-		inputs = []string{req.Text}
-	}
-	if len(inputs) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"translations": []string{}, "engine": "builtin"})
-		return
-	}
-	if len(inputs) > 20 {
-		inputs = inputs[:20]
-	}
-
-	settings, _ := s.store.GetSettings(r.Context())
-	out := make([]string, len(inputs))
-	engine := "builtin"
-
-	for i, txt := range inputs {
-		res, prov, _, _ := translateWithPipeline(r.Context(), settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, txt, req.TargetLang)
-		out[i] = res
-		if prov != "builtin" {
-			engine = prov
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"translations": out,
-		"text":         out[0],
-		"engine":       engine,
-	})
+	s.handleTranslateMessageV41(w, r)
 }
 
 func (s *Server) handleAdminTestTranslate(w http.ResponseWriter, r *http.Request) {

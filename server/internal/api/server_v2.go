@@ -283,31 +283,180 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_forward_messages") {
 		return
 	}
-	claims := getClaims(r.Context())
-	if s.isGlobalProtectContentActive(r.Context(), claims) {
-		writeErr(w, http.StatusForbidden, "管理员已开启全局防转发保护")
+	if s.rejectIfMuted(w, r) {
 		return
 	}
+	claims := getClaims(r.Context())
+	if s.isGlobalProtectContentActive(r.Context(), claims) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"code":  "CHAT_FORWARDS_RESTRICTED",
+			"error": "管理员已开启全局防转发保护",
+		})
+		return
+	}
+	type forwardTarget struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelType uint8  `json:"channel_type"`
+	}
+	type forwardMsg struct {
+		FromName string `json:"from_name"`
+		Text     string `json:"text"`
+		MsgType  int    `json:"msg_type"`
+		MediaURL string `json:"media_url"`
+		FileName string `json:"file_name"`
+		FileID   string `json:"file_id"`
+		MimeType string `json:"mime_type"`
+	}
 	var req struct {
-		Targets []struct {
-			ChannelID   string `json:"channel_id"`
-			ChannelType uint8  `json:"channel_type"`
-		} `json:"targets"`
-		Messages []struct {
-			FromName string `json:"from_name"`
-			Text     string `json:"text"`
-			MsgType  int    `json:"msg_type"`
-			MediaURL string `json:"media_url"`
-			FileName string `json:"file_name"`
-		} `json:"messages"`
-		HideSender  bool   `json:"hide_sender"`
-		MergeCard   bool   `json:"merge_card"`
-		SourceTitle string `json:"source_title"`
+		Targets     []forwardTarget `json:"targets"`
+		Messages    []forwardMsg    `json:"messages"`
+		HideSender  bool            `json:"hide_sender"`
+		MergeCard   bool            `json:"merge_card"`
+		SourceTitle string          `json:"source_title"`
+		// Web client schema (v4.1)
+		MessageIDs        []string `json:"message_ids"`
+		FromChannelID     string   `json:"from_channel_id"`
+		FromChannelType   uint8    `json:"from_channel_type"`
+		TargetChannelID   string   `json:"target_channel_id"`
+		TargetChannelType uint8    `json:"target_channel_type"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+
+	// Normalize Web schema target into Targets slice.
+	if len(req.Targets) == 0 && strings.TrimSpace(req.TargetChannelID) != "" {
+		tType := req.TargetChannelType
+		if tType == 0 {
+			tType = models.ChannelTypePerson
+		}
+		req.Targets = []forwardTarget{{
+			ChannelID:   strings.TrimSpace(req.TargetChannelID),
+			ChannelType: tType,
+		}}
+	}
+
+	settings, _ := s.store.GetSettings(r.Context())
+	adminBypass := claims != nil && models.IsAdminRole(claims.Role) && settings.AdminBypassFlags
+
+	// Helper to validate source channel access & content protection (group or either-direction 1v1).
+	checkSourceProtected := func(chID string, chType uint8) (bool, string) {
+		if chID == "" {
+			return false, ""
+		}
+		if chType == models.ChannelTypeGroup {
+			if !s.canAccessChannel(r.Context(), claims, chID, models.ChannelTypeGroup) {
+				return true, "无权访问源群组"
+			}
+			if !adminBypass {
+				if grp, err := s.store.GetGroup(r.Context(), chID); err == nil && grp != nil && grp.ProtectContent {
+					return true, "该群组已开启防转发保护"
+				}
+			}
+			return false, ""
+		}
+		peerUID := chID
+		if strings.HasPrefix(chID, "p:") {
+			parts := strings.Split(chID, ":")
+			if len(parts) == 3 {
+				if parts[1] == claims.UID {
+					peerUID = parts[2]
+				} else if parts[2] == claims.UID {
+					peerUID = parts[1]
+				} else if !models.IsAdminRole(claims.Role) {
+					return true, "无权访问源会话"
+				}
+			}
+		}
+		myProt, peerProt := s.get1v1ProtectContentFlags(r.Context(), claims.UID, peerUID)
+		if myProt || peerProt {
+			return true, "该私聊已开启防转发保护"
+		}
+		return false, ""
+	}
+
+	// If FromChannelID is explicitly passed, verify source protection immediately.
+	if strings.TrimSpace(req.FromChannelID) != "" {
+		fromType := req.FromChannelType
+		if fromType == 0 {
+			fromType = models.ChannelTypePerson
+		}
+		if restricted, msg := checkSourceProtected(strings.TrimSpace(req.FromChannelID), fromType); restricted {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"code":  "CHAT_FORWARDS_RESTRICTED",
+				"error": msg,
+			})
+			return
+		}
+	}
+
+	// Load source messages when Web schema message_ids are supplied.
+	if len(req.MessageIDs) > 0 {
+		expectedAuditKey := ""
+		expectedChType := req.FromChannelType
+		if strings.TrimSpace(req.FromChannelID) != "" {
+			if expectedChType == 0 {
+				expectedChType = models.ChannelTypePerson
+			}
+			expectedAuditKey = auditChannelKey(claims.UID, strings.TrimSpace(req.FromChannelID), expectedChType)
+		}
+		loaded := make([]forwardMsg, 0, len(req.MessageIDs))
+		for _, mid := range req.MessageIDs {
+			mid = strings.TrimSpace(mid)
+			if mid == "" {
+				continue
+			}
+			audit, err := s.store.GetAuditMessage(r.Context(), mid)
+			if err != nil || audit == nil {
+				continue
+			}
+			if !s.canAccessChannel(r.Context(), claims, audit.ChannelID, audit.ChannelType) {
+				writeErr(w, http.StatusForbidden, "无权转发该消息")
+				return
+			}
+			if expectedAuditKey != "" && (audit.ChannelID != expectedAuditKey || audit.ChannelType != expectedChType) {
+				writeErr(w, http.StatusForbidden, "消息不属于指定的源会话")
+				return
+			}
+			if restricted, msg := checkSourceProtected(audit.ChannelID, audit.ChannelType); restricted {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"code":  "CHAT_FORWARDS_RESTRICTED",
+					"error": msg,
+				})
+				return
+			}
+			var pm map[string]any
+			_ = json.Unmarshal([]byte(audit.PayloadJSON), &pm)
+			fromName, _ := pm["from_name"].(string)
+			if fromName == "" {
+				if origU, err := s.store.GetUserByUID(r.Context(), audit.FromUID); err == nil && origU != nil {
+					fromName = origU.Nickname
+					if fromName == "" {
+						fromName = origU.Username
+					}
+				}
+			}
+			txt, _ := pm["text"].(string)
+			mediaURL, _ := pm["url"].(string)
+			fileName, _ := pm["file_name"].(string)
+			fileID, _ := pm["file_id"].(string)
+			mimeType, _ := pm["mime_type"].(string)
+			loaded = append(loaded, forwardMsg{
+				FromName: fromName,
+				Text:     txt,
+				MsgType:  audit.MsgType,
+				MediaURL: mediaURL,
+				FileName: fileName,
+				FileID:   fileID,
+				MimeType: mimeType,
+			})
+		}
+		if len(loaded) > 0 {
+			req.Messages = loaded
+		}
+	}
+
 	for _, t := range req.Targets {
 		chType := t.ChannelType
 		if chType == 0 {
@@ -390,6 +539,12 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				"file_name":  m.FileName,
 				"sent_at":    time.Now().UTC().Format(time.RFC3339),
 			}
+			if m.FileID != "" {
+				payload["file_id"] = m.FileID
+			}
+			if m.MimeType != "" {
+				payload["mime_type"] = m.MimeType
+			}
 			if !req.HideSender && m.FromName != "" {
 				payload["forwarded_from"] = m.FromName
 			}
@@ -413,6 +568,9 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_create_poll") {
+		return
+	}
+	if s.rejectIfMuted(w, r) {
 		return
 	}
 	claims := getClaims(r.Context())
@@ -558,6 +716,9 @@ func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string         `json:"channel_id"`

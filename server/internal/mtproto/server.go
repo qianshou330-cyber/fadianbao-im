@@ -60,9 +60,13 @@ type Gateway struct {
 	sessionsByUser map[string]map[sessionKey]*liveSession // uid -> sessionKey -> liveSession
 	authExports    map[string]authExportEntry           // hex token -> exported user auth
 
-	uploadsMu sync.Mutex
-	uploads   map[uploadKey]*uploadBuffer
-	mediaDims map[string][2]int // goFileID -> [width, height]
+	uploadsMu         sync.Mutex
+	uploads           map[uploadKey]*uploadBuffer
+	userUploadBytes   map[string]int64
+	globalUploadBytes atomic.Int64
+	lastUploadSweep   atomic.Int64
+	mediaDims         map[string][2]int // goFileID -> [width, height]
+	mediaMetaCache    *mtMediaMetaCache
 
 	authRateMu   sync.Mutex
 	authFailures map[string][]time.Time // per-IP / per-username failed auth.signIn timestamps
@@ -141,6 +145,7 @@ type liveSession struct {
 	DBSessionID   string
 
 	mu          sync.Mutex
+	sendMu      sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
 	seqNo       int32
 	sentCreated bool
 }
@@ -282,11 +287,46 @@ func (s *liveSession) nextSeqNo(contentRelated bool) int32 {
 	return n * 2
 }
 
+type connMediaPool struct {
+	sem chan struct{}
+	wg  sync.WaitGroup
+}
+
+func newConnMediaPool(maxWorkers int) *connMediaPool {
+	if maxWorkers <= 0 {
+		maxWorkers = connMediaWorkerPoolSize
+	}
+	return &connMediaPool{sem: make(chan struct{}, maxWorkers)}
+}
+
+func (p *connMediaPool) submit(fn func()) {
+	if p == nil {
+		fn()
+		return
+	}
+	p.sem <- struct{}{}
+	p.wg.Add(1)
+	go func() {
+		defer func() {
+			<-p.sem
+			p.wg.Done()
+		}()
+		fn()
+	}()
+}
+
+func (p *connMediaPool) wait() {
+	if p != nil {
+		p.wg.Wait()
+	}
+}
+
 type reqCtx struct {
-	ctx     context.Context
-	session *liveSession
-	msgID   int64
-	buf     *bin.Buffer
+	ctx       context.Context
+	session   *liveSession
+	msgID     int64
+	buf       *bin.Buffer
+	mediaPool *connMediaPool
 }
 
 // uploadKey scopes in-flight upload.saveFilePart chunks by authenticated UploaderUID + FileID
@@ -303,6 +343,7 @@ type uploadPartLoc struct {
 }
 
 type uploadBuffer struct {
+	mu            sync.Mutex // protects parts, partLocs, spillFile, spillPath, spillWriteOff, totalParts, totalBytes, lastActiveAt
 	parts         map[int][]byte
 	partLocs      map[int]uploadPartLoc
 	spillFile     *os.File
@@ -310,8 +351,10 @@ type uploadBuffer struct {
 	spillWriteOff int64
 	totalParts    int
 	totalBytes    int64
-	committing    int
+	committing    int // guarded by Gateway.uploadsMu
+	inFlight      int // guarded by Gateway.uploadsMu
 	createdAt     time.Time
+	lastActiveAt  time.Time
 }
 
 func (b *uploadBuffer) cleanup() {
@@ -389,7 +432,9 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		sessionsByUser:   make(map[string]map[sessionKey]*liveSession),
 		authExports:      make(map[string]authExportEntry),
 		uploads:          make(map[uploadKey]*uploadBuffer),
+		userUploadBytes:  make(map[string]int64),
 		mediaDims:        make(map[string][2]int),
+		mediaMetaCache:   newMTMediaMetaCache(mtMediaCacheCapacity),
 		authFailures:     make(map[string][]time.Time),
 		sendCodeHits:     make(map[string][]time.Time),
 		userPts:          make(map[string]*atomic.Int64),
@@ -401,6 +446,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		qrLoginTokens:    make(map[string]*qrLoginEntry),
 		slowModeLastSent: make(map[string]time.Time),
 	}
+	g.lastUploadSweep.Store(time.Now().Unix())
 	g.ptsCounter.Store(100)
 	g.seqCounter.Store(1)
 	g.qtsCounter.Store(0)
@@ -622,7 +668,7 @@ func (g *Gateway) getMediaDims(goFileID string) (int, int) {
 	}
 	if g.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		mf, err := g.store.GetMediaFile(ctx, goFileID)
+		mf, err := g.getMediaFileCached(ctx, goFileID)
 		cancel()
 		if err == nil && mf != nil && mf.Width > 0 && mf.Height > 0 {
 			g.setMediaDims(goFileID, mf.Width, mf.Height)
@@ -726,10 +772,13 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		}
 		return
 	}
-	defer conn.Close()
-
+	connCtx, cancelConn := context.WithCancel(ctx)
+	mediaPool := newConnMediaPool(connMediaWorkerPoolSize)
 	connSessions := make(map[sessionKey]struct{})
 	defer func() {
+		cancelConn()
+		_ = conn.Close()
+		mediaPool.wait()
 		for sk := range connSessions {
 			g.unregisterLiveSession(sk, conn)
 		}
@@ -853,14 +902,28 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			})
 		}
 
-		reqBuf := &bin.Buffer{Buf: append([]byte(nil), plain.Data()...)}
-		if err := g.dispatchEnvelope(&reqCtx{
-			ctx:     withSessionDC(ctx, g.connDC(sess)),
-			session: sess,
-			msgID:   plain.MessageID,
-			buf:     reqBuf,
-		}); err != nil {
-			log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
+		reqData := append([]byte(nil), plain.Data()...)
+		rc := &reqCtx{
+			ctx:       withSessionDC(connCtx, g.connDC(sess)),
+			session:   sess,
+			msgID:     plain.MessageID,
+			buf:       &bin.Buffer{Buf: reqData},
+			mediaPool: mediaPool,
+		}
+		if isIdempotentMediaPayload(reqData) {
+			mediaPool.submit(func() {
+				if err := g.dispatchEnvelope(rc); err != nil {
+					log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
+				}
+			})
+		} else {
+			peekID, _ := rc.buf.PeekID()
+			if peekID != proto.MessageContainerTypeID && peekID != mt.MsgsAckTypeID && peekID != mt.PingRequestTypeID && peekID != mt.PingDelayDisconnectRequestTypeID {
+				mediaPool.wait()
+			}
+			if err := g.dispatchEnvelope(rc); err != nil {
+				log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
+			}
 		}
 	}
 }
@@ -1323,13 +1386,18 @@ func (g *Gateway) sendProtoError(ctx context.Context, conn *mtConn, code int32) 
 }
 
 func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType proto.MessageType, contentRelated bool, payload bin.Encoder) error {
-	conn := sess.getConn()
-	if sess == nil || conn == nil {
+	if sess == nil {
 		return errors.New("nil session")
 	}
 	var plain bin.Buffer
 	if err := payload.Encode(&plain); err != nil {
 		return err
+	}
+	sess.sendMu.Lock()
+	defer sess.sendMu.Unlock()
+	conn := sess.getConn()
+	if conn == nil {
+		return errors.New("nil session")
 	}
 	data := crypto.EncryptedMessageData{
 		SessionID:              sess.SessionID,
@@ -1387,12 +1455,25 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		for _, m := range container.Messages {
-			_ = g.dispatchEnvelope(&reqCtx{
-				ctx:     r.ctx,
-				session: r.session,
-				msgID:   m.ID,
-				buf:     &bin.Buffer{Buf: m.Body},
-			})
+			bodyCopy := append([]byte(nil), m.Body...)
+			child := &reqCtx{
+				ctx:       r.ctx,
+				session:   r.session,
+				msgID:     m.ID,
+				buf:       &bin.Buffer{Buf: bodyCopy},
+				mediaPool: r.mediaPool,
+			}
+			if r.mediaPool != nil && isIdempotentMediaPayload(bodyCopy) {
+				r.mediaPool.submit(func() {
+					_ = g.dispatchEnvelope(child)
+				})
+			} else {
+				childID, _ := child.buf.PeekID()
+				if r.mediaPool != nil && childID != mt.MsgsAckTypeID && childID != mt.PingRequestTypeID && childID != mt.PingDelayDisconnectRequestTypeID {
+					r.mediaPool.wait()
+				}
+				_ = g.dispatchEnvelope(child)
+			}
 		}
 		return nil
 
