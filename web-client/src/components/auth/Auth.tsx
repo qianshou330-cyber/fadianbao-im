@@ -775,7 +775,7 @@ const Auth = (_props: StateProps) => {
             className="FdbAuth__versionBtn"
             onClick={handleVersionTap}
           >
-            发电报 v4.0.6
+            发电报 v4.0.8
           </button>
         </div>
       </div>

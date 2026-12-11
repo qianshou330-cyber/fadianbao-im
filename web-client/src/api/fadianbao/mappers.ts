@@ -984,13 +984,18 @@ export function mapGoAuditMessageToApiMessage(
     }
   }
   const parsedEntities = serverEntitiesToApiEntities(payload.entities);
+  const hasRichMedia = Boolean(
+    content.photo || content.document || content.voice || content.sticker || content.video || content.pollId || content.todo,
+  );
   if (content.text && parsedEntities && !msg.is_recalled) {
     content.text = { text: content.text.text, entities: parsedEntities };
-  } else if (msgType === 1 || (!content.photo && !content.document && !content.voice && !content.sticker && !content.video && !content.pollId && !content.todo)) {
+  } else if (!hasRichMedia || (msgType === 1 && rawText)) {
     const finalText = rawText || (payload.call_summary ? `📞 ${payload.call_summary}` : '');
-    content.text = parsedEntities && !msg.is_recalled
-      ? { text: finalText, entities: parsedEntities }
-      : { text: finalText };
+    if (finalText || !hasRichMedia) {
+      content.text = parsedEntities && !msg.is_recalled
+        ? { text: finalText, entities: parsedEntities }
+        : { text: finalText };
+    }
   }
 
   let replyInfo: ApiMessage['replyInfo'];

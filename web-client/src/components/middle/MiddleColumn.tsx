@@ -507,9 +507,11 @@ function MiddleColumn({
     !isSelectModeActive && 'shown',
   );
 
-  const messageSendingRestrictionReason = getMessageSendingRestrictionReason(
-    lang, currentUserBannedRights, defaultBannedRights,
-  );
+  const messageSendingRestrictionReason = chatId === '777000'
+    ? '此为发电报官方服务通知会话，仅用于接收系统提醒'
+    : getMessageSendingRestrictionReason(
+      lang, currentUserBannedRights, defaultBannedRights,
+    );
   const forumComposerPlaceholder = getForumComposerPlaceholder(
     lang, chat, threadId, topics, Boolean(draftReplyInfo),
   );
