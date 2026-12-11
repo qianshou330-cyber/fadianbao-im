@@ -297,21 +297,35 @@ func (s *PostgresStore) MarkScheduledMessageResult(ctx context.Context, id, stat
 
 func (s *PostgresStore) UpsertChannelPref(ctx context.Context, pref models.ChannelPref) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO user_channel_prefs (user_uid, channel_id, channel_type, is_muted, is_archived, is_pinned, marked_unread, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+		INSERT INTO user_channel_prefs (
+			user_uid, channel_id, channel_type,
+			is_muted, mute_until, is_archived, is_pinned, marked_unread,
+			auto_delete_ttl_sec, protect_content, theme_emoticon, history_ttl_sec, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
 		ON CONFLICT (user_uid, channel_id, channel_type) DO UPDATE
 		SET is_muted = EXCLUDED.is_muted,
+		    mute_until = EXCLUDED.mute_until,
 		    is_archived = EXCLUDED.is_archived,
 		    is_pinned = EXCLUDED.is_pinned,
 		    marked_unread = EXCLUDED.marked_unread,
+		    auto_delete_ttl_sec = EXCLUDED.auto_delete_ttl_sec,
+		    protect_content = EXCLUDED.protect_content,
+		    theme_emoticon = EXCLUDED.theme_emoticon,
+		    history_ttl_sec = EXCLUDED.history_ttl_sec,
 		    updated_at = NOW()
-	`, pref.UserUID, pref.ChannelID, pref.ChannelType, pref.IsMuted, pref.IsArchived, pref.IsPinned, pref.MarkedUnread)
+	`, pref.UserUID, pref.ChannelID, pref.ChannelType,
+		pref.IsMuted, pref.MuteUntil, pref.IsArchived, pref.IsPinned, pref.MarkedUnread,
+		pref.AutoDeleteTTLSec, pref.ProtectContent, pref.ThemeEmoticon, pref.HistoryTTLSec)
 	return err
 }
 
 func (s *PostgresStore) ListChannelPrefs(ctx context.Context, userUID string) ([]models.ChannelPref, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT user_uid, channel_id, channel_type, is_muted, is_archived, is_pinned, marked_unread
+		SELECT user_uid, channel_id, channel_type,
+		       is_muted, mute_until, is_archived, is_pinned, marked_unread,
+		       COALESCE(auto_delete_ttl_sec, 0), COALESCE(protect_content, FALSE),
+		       COALESCE(theme_emoticon, ''), COALESCE(history_ttl_sec, 0)
 		FROM user_channel_prefs WHERE user_uid = $1
 	`, userUID)
 	if err != nil {
@@ -321,7 +335,11 @@ func (s *PostgresStore) ListChannelPrefs(ctx context.Context, userUID string) ([
 	out := make([]models.ChannelPref, 0)
 	for rows.Next() {
 		var p models.ChannelPref
-		if err := rows.Scan(&p.UserUID, &p.ChannelID, &p.ChannelType, &p.IsMuted, &p.IsArchived, &p.IsPinned, &p.MarkedUnread); err != nil {
+		if err := rows.Scan(
+			&p.UserUID, &p.ChannelID, &p.ChannelType,
+			&p.IsMuted, &p.MuteUntil, &p.IsArchived, &p.IsPinned, &p.MarkedUnread,
+			&p.AutoDeleteTTLSec, &p.ProtectContent, &p.ThemeEmoticon, &p.HistoryTTLSec,
+		); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
