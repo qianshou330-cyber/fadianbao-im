@@ -190,8 +190,8 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_send_video: true,
   allow_stickers_and_gif: true,
   allow_link_preview: true,
-  allow_voice_call: true,
-  allow_video_call: true,
+  allow_voice_call: false,
+  allow_video_call: false,
   allow_screen_share: true,
   allow_typing_indicator: true,
   allow_online_presence: true,
@@ -214,7 +214,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_user_reports: true,
   allow_group_join_requests: true,
   allow_multi_invites: true,
-  allow_group_call: true,
+  allow_group_call: false,
   allow_stories: true,
   allow_todo_lists: true,
   allow_quick_replies: true,
@@ -256,6 +256,66 @@ export interface SystemSettings {
   sms_password_configured?: boolean;
   sms_template?: string;
   sms_extno?: string;
+  login_logo_tgs_url?: string;
+}
+
+export type MiniAppOpenMode = 'inline_webview' | 'fullscreen_webview' | 'external_browser';
+export type MiniAppVisibility = 'all' | 'admin_only';
+
+export interface AdminMiniApp {
+  id: number | string;
+  slug: string;
+  title: string;
+  short_name: string;
+  bot_username?: string;
+  url: string;
+  icon_emoji?: string;
+  icon_svg?: string;
+  description?: string;
+  enabled: boolean;
+  show_in_side_menu: boolean;
+  show_in_attach_menu: boolean;
+  open_mode: MiniAppOpenMode | string;
+  visibility: MiniAppVisibility | string;
+  sort_order: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UpsertMiniAppPayload {
+  slug?: string;
+  title: string;
+  short_name: string;
+  bot_username?: string;
+  url: string;
+  icon_emoji?: string;
+  icon_svg?: string;
+  description?: string;
+  enabled: boolean;
+  show_in_side_menu: boolean;
+  show_in_attach_menu: boolean;
+  open_mode: MiniAppOpenMode;
+  visibility: MiniAppVisibility;
+  sort_order: number;
+}
+
+export type AnnouncementChannel = 'service_777000' | 'groups' | 'both';
+
+export interface AnnouncementPayload {
+  group_id?: string;
+  text: string;
+  channel?: AnnouncementChannel;
+  delivery_mode?: AnnouncementChannel;
+  send_to_service_777000?: boolean;
+  send_to_groups?: boolean;
+  show_banner?: boolean;
+}
+
+export interface AnnouncementResponse {
+  ok?: boolean;
+  sent_groups?: number;
+  sent_users?: number;
+  sent_service_users?: number;
 }
 
 export interface TranslateTestResponse {
@@ -662,8 +722,8 @@ export class AdminApiClient {
     return this.req('DELETE', `/api/v1/admin/groups/${groupId}`);
   }
 
-  sendAnnouncement(payload: { group_id?: string; text: string }) {
-    return this.req<{ sent_groups: number }>('POST', '/api/v1/admin/announcements', payload);
+  sendAnnouncement(payload: AnnouncementPayload) {
+    return this.req<AnnouncementResponse>('POST', '/api/v1/admin/announcements', payload);
   }
 
   async listRecalledAudit(limit = 200): Promise<{ messages: AuditMessage[]; recalled_messages: AuditMessage[] }> {
@@ -890,6 +950,72 @@ export class AdminApiClient {
       'POST',
       `/api/v1/admin/reports/${encodeURIComponent(reportId)}/resolve`,
       { action, reason },
+    );
+  }
+
+  async listMiniApps(): Promise<{ items: AdminMiniApp[] }> {
+    const res = await this.req<{ items?: AdminMiniApp[]; mini_apps?: AdminMiniApp[]; apps?: AdminMiniApp[] }>(
+      'GET',
+      '/api/v1/admin/mini-apps',
+    );
+    const items = Array.isArray(res.items)
+      ? res.items
+      : Array.isArray(res.mini_apps)
+        ? res.mini_apps
+        : Array.isArray(res.apps)
+          ? res.apps
+          : [];
+    return { items };
+  }
+
+  createMiniApp(payload: UpsertMiniAppPayload) {
+    return this.req<{ item?: AdminMiniApp; mini_app?: AdminMiniApp }>(
+      'POST',
+      '/api/v1/admin/mini-apps',
+      payload,
+    );
+  }
+
+  updateMiniApp(id: number | string, payload: Partial<UpsertMiniAppPayload>) {
+    return this.req<{ item?: AdminMiniApp; mini_app?: AdminMiniApp }>(
+      'PATCH',
+      `/api/v1/admin/mini-apps/${encodeURIComponent(String(id))}`,
+      payload,
+    );
+  }
+
+  deleteMiniApp(id: number | string) {
+    return this.req<{ ok?: boolean }>(
+      'DELETE',
+      `/api/v1/admin/mini-apps/${encodeURIComponent(String(id))}`,
+    );
+  }
+
+  async uploadLoginLogo(file: File): Promise<{ login_logo_tgs_url: string; settings?: SystemSettings }> {
+    const form = new FormData();
+    form.append('file', file);
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const res = await fetch(this.url('/api/v1/admin/settings/login-logo'), {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(data.error || `上传失败 (HTTP ${res.status})`);
+    }
+    return {
+      login_logo_tgs_url: String(data.login_logo_tgs_url || data.url || data.settings?.login_logo_tgs_url || ''),
+      settings: data.settings as SystemSettings | undefined,
+    };
+  }
+
+  resetLoginLogo() {
+    return this.req<{ ok?: boolean; login_logo_tgs_url?: string; settings?: SystemSettings }>(
+      'DELETE',
+      '/api/v1/admin/settings/login-logo',
     );
   }
 }

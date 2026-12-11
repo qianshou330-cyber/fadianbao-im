@@ -199,7 +199,7 @@ func (g *Gateway) mapGroupInvite(ctx context.Context, inv *models.GroupInvite) *
 	return res
 }
 
-func adminRightsFromMap(rights map[string]bool, isCreator bool) tg.ChatAdminRights {
+func adminRightsFromMap(rights map[string]bool, isCreator bool, allowGroupCall bool) tg.ChatAdminRights {
 	if isCreator {
 		return tg.ChatAdminRights{
 			ChangeInfo:     true,
@@ -210,7 +210,7 @@ func adminRightsFromMap(rights map[string]bool, isCreator bool) tg.ChatAdminRigh
 			InviteUsers:    true,
 			PinMessages:    true,
 			AddAdmins:      true,
-			ManageCall:     true,
+			ManageCall:     allowGroupCall,
 			Other:          true,
 			ManageTopics:   true,
 		}
@@ -224,7 +224,7 @@ func adminRightsFromMap(rights map[string]bool, isCreator bool) tg.ChatAdminRigh
 			BanUsers:       true,
 			InviteUsers:    true,
 			PinMessages:    true,
-			ManageCall:     true,
+			ManageCall:     allowGroupCall,
 		}
 	}
 	return tg.ChatAdminRights{
@@ -237,7 +237,7 @@ func adminRightsFromMap(rights map[string]bool, isCreator bool) tg.ChatAdminRigh
 		PinMessages:    rights["pin_messages"],
 		AddAdmins:      rights["add_admins"],
 		Anonymous:      rights["anonymous"],
-		ManageCall:     rights["manage_call"],
+		ManageCall:     allowGroupCall && rights["manage_call"],
 		Other:          rights["other"],
 		ManageTopics:   rights["manage_topics"],
 	}
@@ -245,6 +245,7 @@ func adminRightsFromMap(rights map[string]bool, isCreator bool) tg.ChatAdminRigh
 
 func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, memberUID string, me *models.User, tu *tg.User) tg.ChannelParticipantClass {
 	info, _ := g.store.GetGroupMemberInfo(ctx, grp.GroupID, memberUID)
+	allowGroupCall := g.isFeatureAllowed(ctx, me, "allow_group_call")
 	joinDate := int(grp.CreatedAt.Unix())
 	if info != nil && !info.JoinedAt.IsZero() {
 		joinDate = int(info.JoinedAt.Unix())
@@ -252,7 +253,7 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 	if memberUID == grp.OwnerUID {
 		creator := &tg.ChannelParticipantCreator{
 			UserID:      tu.ID,
-			AdminRights: adminRightsFromMap(nil, true),
+			AdminRights: adminRightsFromMap(nil, true, allowGroupCall),
 		}
 		if info != nil && strings.TrimSpace(info.CustomTitle) != "" {
 			creator.SetRank(strings.TrimSpace(info.CustomTitle))
@@ -277,7 +278,7 @@ func (g *Gateway) mapChannelParticipant(ctx context.Context, grp *models.Group, 
 			UserID:      tu.ID,
 			PromotedBy:  g.idMap.UserID(ctx, g.store, promotedByUID),
 			Date:        joinDate,
-			AdminRights: adminRightsFromMap(rightsMap, false),
+			AdminRights: adminRightsFromMap(rightsMap, false, allowGroupCall),
 		}
 		if customTitle != "" {
 			adm.SetRank(customTitle)

@@ -5,6 +5,7 @@ import type { ChatListType } from '../../types';
 import type { GlobalState, TabArgs } from '../types';
 import { MAIN_THREAD_ID } from '../../api/types';
 
+import { isOfficialMiniAppBotId } from '../../api/fadianbao/miniApps';
 import {
   ALL_FOLDER_ID, ARCHIVED_FOLDER_ID, MEMBERS_LOAD_SLICE, SAVED_FOLDER_ID, SERVICE_NOTIFICATIONS_USER_ID,
 } from '../../config';
@@ -103,7 +104,9 @@ export function selectChatOnlineCount<T extends GlobalState>(global: T, chat: Ap
 }
 
 export function selectIsTrustedBot<T extends GlobalState>(global: T, botId: string) {
-  return global.trustedBotIds.includes(botId) || global.appConfig.whitelistedBotIds?.includes(botId);
+  return global.trustedBotIds.includes(botId)
+    || global.appConfig.whitelistedBotIds?.includes(botId)
+    || isOfficialMiniAppBotId(botId);
 }
 
 export function selectChatType<T extends GlobalState>(global: T, chatId: string): ApiChatType | undefined {

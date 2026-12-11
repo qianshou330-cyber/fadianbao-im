@@ -416,6 +416,13 @@ const BrowserModal = ({
     });
   });
 
+  const handleOpenWebAppExternal = useLastCallback(() => {
+    const externalUrl = activeWebApp?.url;
+    if (!externalUrl) return;
+    handleContextMenuClose();
+    window.open(externalUrl, '_blank', 'noopener,noreferrer');
+  });
+
   const MoreMenuButton = useMemo(() => {
     return ({ onTrigger, isOpen: isMenuOpen }: MoreMenuButtonProps) => (
       <Button
@@ -447,6 +454,9 @@ const BrowserModal = ({
   function renderWebAppMenuItems() {
     return (
       <>
+        {activeWebApp?.url && (
+          <MenuItem icon="open-in-new-tab" onClick={handleOpenWebAppExternal}>新窗口打开</MenuItem>
+        )}
         {chat && bot && chat.id !== bot.id && (
           <MenuItem icon="bots" onClick={openBotChat}>{lang('BotWebViewOpenBot')}</MenuItem>
         )}
@@ -759,6 +769,22 @@ const BrowserModal = ({
         <div className={styles.toolBar}>
           {!isMoreAppsTabActive && renderMoreAppsButton()}
 
+          {!isMoreAppsTabActive && activeWebApp?.url && (
+            <Button
+              className={buildClassName(
+                styles.windowStateButton,
+                'no-drag',
+              )}
+              round
+              color="translucent"
+              size="tiny"
+              ariaLabel="新窗口打开"
+              onClick={handleOpenWebAppExternal}
+              iconName="open-in-new-tab"
+              iconClassName={styles.stateIcon}
+            />
+          )}
+
           {!isMoreAppsTabActive && activeWebApp && (
             <Button
               className={buildClassName(
@@ -811,6 +837,17 @@ const BrowserModal = ({
           <div className={backButtonClassName} />
         </Button>
         <div className="modal-title">{getBrowserTabTitle(activeTab, attachBot)}</div>
+        {!isMoreAppsTabActive && activeWebApp?.url && (
+          <Button
+            color="translucent"
+            size="tiny"
+            isText
+            ariaLabel="新窗口打开"
+            onClick={handleOpenWebAppExternal}
+          >
+            新窗口打开
+          </Button>
+        )}
         {!isMoreAppsTabActive && activeWebApp && renderDropdownMoreMenu()}
       </div>
     );

@@ -5,6 +5,7 @@ import { getActions, getGlobal, withGlobal } from '../../../global';
 
 import type { ApiGroupCall } from '../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { selectChat, selectTabState } from '../../../global/selectors';
 import { selectChatGroupCall } from '../../../global/selectors/calls';
 import buildClassName from '../../../util/buildClassName';
@@ -44,6 +45,8 @@ const GroupCallTopPane = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowGroupCall = fdbFlags.isAllowed('allow_group_call');
 
   const participants = groupCall?.participants;
 
@@ -62,7 +65,7 @@ const GroupCallTopPane = ({
       .filter(Boolean);
   }, [participants]);
 
-  const isRendering = Boolean(groupCall && isActive);
+  const isRendering = Boolean(allowGroupCall && groupCall && isActive);
 
   const {
     chatId: renderingChatId,

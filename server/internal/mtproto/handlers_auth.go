@@ -340,6 +340,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			g.idMap.RegisterUser(res.User)
 			g.bindSessionUser(r.ctx, r.session, res.User.UID)
 			g.recordMTProtoUserSession(r, res.User.UID)
+			g.notifyNewDeviceLogin(r, res.User)
 			log.Printf("[mtproto] auth.signIn(sms-auth) ok uid=%s new=%v remote=%s key=%d", res.User.UID, res.IsNewUser, ip, r.session.AuthKeyID64)
 			return &tg.AuthAuthorization{
 				User: g.mapUser(r.ctx, res.User, res.User.UID, true),
@@ -379,6 +380,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
 		g.recordMTProtoUserSession(r, u.UID)
+		g.notifyNewDeviceLogin(r, u)
 		log.Printf("[mtproto] auth.signIn ok uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, u, u.UID, true),
@@ -451,6 +453,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		g.idMap.RegisterUser(res.User)
 		g.bindSessionUser(r.ctx, r.session, res.User.UID)
 		g.recordMTProtoUserSession(r, res.User.UID)
+		g.notifyNewDeviceLogin(r, res.User)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, res.User, res.User.UID, true),
 		}, true, nil
@@ -520,6 +523,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			g.bindSessionUser(r.ctx, r.session, u.UID)
 			g.recordMTProtoUserSession(r, u.UID)
+			g.notifyNewDeviceLogin(r, u)
 			return &tg.AuthLoginTokenSuccess{
 				Authorization: &tg.AuthAuthorization{
 					User: g.mapUser(r.ctx, u, u.UID, true),
@@ -637,6 +641,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
 		g.recordMTProtoUserSession(r, u.UID)
+		g.notifyNewDeviceLogin(r, u)
 		return &tg.AuthLoginTokenSuccess{
 			Authorization: &tg.AuthAuthorization{
 				User: g.mapUser(r.ctx, u, u.UID, true),
@@ -865,8 +870,45 @@ func (g *Gateway) isUserOnline(uid string) bool {
 	return len(g.sessionsByUser[uid]) > 0
 }
 
+func (g *Gateway) notifyNewDeviceLogin(r *reqCtx, u *models.User) {
+	if u == nil || models.IsSystemUser(u.UID, u.Role) {
+		return
+	}
+	devModel, sysVer := r.session.getDeviceInfo()
+	if devModel == "" && r.session != nil {
+		var dm, sv, plat string
+		_, dm, sv, _, plat, _, _ = r.session.getClientMeta()
+		if dm != "" {
+			devModel = dm
+		} else {
+			devModel = plat
+		}
+		if sysVer == "" {
+			sysVer = sv
+		}
+	}
+	title, body := api.FormatLoginAlert(devModel, sysVer, time.Now())
+	g.sendServiceNotification(r.ctx, u.UID, title, body, false)
+}
+
 func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string, isSelfOrFriend bool) *tg.User {
 	tgID := g.idMap.RegisterUser(u)
+	if models.IsSystemUser(u.UID, u.Role) {
+		res := &tg.User{
+			ID:         models.SystemServiceTGID,
+			AccessHash: g.idMap.AccessHash("user", models.SystemServiceTGID),
+			Verified:   true,
+			Support:    true,
+			FirstName:  models.SystemServiceNickname,
+			Username:   models.SystemServiceUsername,
+			Status:     &tg.UserStatusEmpty{},
+		}
+		res.SetAccessHash(res.AccessHash)
+		res.SetFirstName(models.SystemServiceNickname)
+		res.SetUsername(models.SystemServiceUsername)
+		res.SetStatus(&tg.UserStatusEmpty{})
+		return res
+	}
 	isSelf := viewerUID != "" && u.UID == viewerUID
 	var viewer *models.User
 	var viewerRemark string

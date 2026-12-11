@@ -24,8 +24,8 @@ import { MAIN_THREAD_ID } from '../../api/types';
 
 import {
   ANONYMOUS_USER_ID,
-  ARCHIVED_FOLDER_ID, GENERAL_TOPIC_ID, REPLIES_USER_ID, TME_LINK_PREFIX,
-  VERIFICATION_CODES_USER_ID,
+  ARCHIVED_FOLDER_ID, GENERAL_TOPIC_ID, REPLIES_USER_ID, SERVICE_NOTIFICATIONS_USER_ID,
+  TME_LINK_PREFIX, VERIFICATION_CODES_USER_ID,
 } from '../../config';
 import { getPeerIdDividend, isUserId } from '../../util/entities/ids';
 import { formatDateTime, secondsToDate } from '../../util/localization/dateFormat';
@@ -174,7 +174,8 @@ export function getCanPostInChat(
   const isRestricted = selectIsChatRestricted(global, chat.id);
   if (isRestricted || chat.isForbidden || chat.migratedTo
     || (chat.isNotJoined && !isChatMonoforum(chat) && !isMessageThread)
-    || isSystemBot(chat.id) || isAnonymousForwardsChat(chat.id)) {
+    || isSystemBot(chat.id) || isAnonymousForwardsChat(chat.id)
+    || chat.id === SERVICE_NOTIFICATIONS_USER_ID) {
     return false;
   }
 

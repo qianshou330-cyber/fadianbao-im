@@ -8,6 +8,7 @@ import {
   Sliders,
   ToggleRight,
   Smile,
+  AppWindow,
   Rocket,
   Network,
   LogOut,
@@ -26,6 +27,7 @@ import UsersPage from './pages/UsersPage';
 import GroupsPage from './pages/GroupsPage';
 import AuditPage from './pages/AuditPage';
 import ReportsPage from './pages/ReportsPage';
+import MiniAppsPage from './pages/MiniAppsPage';
 import {
   PoliciesPage,
   ReleasesPage,
@@ -42,6 +44,7 @@ type TabKey =
   | 'reports'
   | 'policies'
   | 'stickers'
+  | 'mini_apps'
   | 'releases'
   | 'routes';
 
@@ -54,6 +57,7 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'reports', label: '举报审核中心', icon: <Flag className="w-4 h-4" /> },
   { key: 'policies', label: '安全策略与邀请码', icon: <Sliders className="w-4 h-4" /> },
   { key: 'stickers', label: '公共贴纸包', icon: <Smile className="w-4 h-4" /> },
+  { key: 'mini_apps', label: '小程序管理', icon: <AppWindow className="w-4 h-4" /> },
   { key: 'releases', label: '客户端版本发布', icon: <Rocket className="w-4 h-4" /> },
   { key: 'routes', label: '高可用线路与日志', icon: <Network className="w-4 h-4" /> },
 ];
@@ -184,6 +188,7 @@ export default function App() {
           {tab === 'reports' && <ReportsPage client={client} />}
           {tab === 'policies' && <PoliciesPage client={client} />}
           {tab === 'stickers' && <StickersPage client={client} />}
+          {tab === 'mini_apps' && <MiniAppsPage client={client} />}
           {tab === 'releases' && <ReleasesPage client={client} />}
           {tab === 'routes' && <RoutesAndLogsPage client={client} />}
         </div>

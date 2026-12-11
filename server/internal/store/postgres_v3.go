@@ -702,7 +702,7 @@ func (s *PostgresStore) ListAdminAuditLogs(ctx context.Context, limit int) ([]mo
 
 func (s *PostgresStore) GetDashboardStats(ctx context.Context) (models.DashboardStats, error) {
 	var stats models.DashboardStats
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM users`).Scan(&stats.TotalUsers, &stats.ActiveUsers)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM users WHERE role <> 'system' AND uid <> 'sys_777000'`).Scan(&stats.TotalUsers, &stats.ActiveUsers)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FILTER (WHERE kind <> 'channel'), COUNT(*) FILTER (WHERE kind = 'channel') FROM groups`).Scan(&stats.TotalGroups, &stats.TotalChannels)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE), COUNT(*) FILTER (WHERE is_recalled) FROM message_audit_logs`).Scan(&stats.TotalMessages, &stats.TodayMessages, &stats.RecalledRetained)
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM media_files`).Scan(&stats.TotalMediaBytes)
@@ -714,7 +714,7 @@ func (s *PostgresStore) GetDashboardStats(ctx context.Context) (models.Dashboard
 		d := now.AddDate(0, 0, -i).Format("2006-01-02")
 		var mc, uc int
 		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM message_audit_logs WHERE TO_CHAR(created_at, 'YYYY-MM-DD') = $1`, d).Scan(&mc)
-		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE TO_CHAR(created_at, 'YYYY-MM-DD') = $1`, d).Scan(&uc)
+		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role <> 'system' AND uid <> 'sys_777000' AND TO_CHAR(created_at, 'YYYY-MM-DD') = $1`, d).Scan(&uc)
 		stats.DailyTrend = append(stats.DailyTrend, models.DailyMetric{Date: d, Messages: mc, Users: uc})
 	}
 	return stats, nil

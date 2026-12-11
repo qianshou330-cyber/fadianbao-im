@@ -1,0 +1,597 @@
+package api
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/go-chi/chi/v5"
+)
+
+var (
+	rxMiniAppSlug        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,47}$`)
+	rxMiniAppBotUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{2,31}$`)
+	rxBrandingFilename   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,120}$`)
+)
+
+// ValidateMiniAppURL validates that a Mini App URL uses http/https with a valid host
+// and rejects dangerous schemes such as javascript:, data:, file:, or control chars.
+func ValidateMiniAppURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", errors.New("小程序链接不能为空")
+	}
+	if len(u) > 2048 {
+		return "", errors.New("小程序链接过长")
+	}
+	for _, r := range u {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("小程序链接包含非法控制字符")
+		}
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return "", errors.New("小程序链接格式无效")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "https" && scheme != "http" {
+		return "", errors.New("小程序链接仅支持 https:// 或 http:// 协议")
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return "", errors.New("小程序链接缺少有效域名")
+	}
+	if parsed.User != nil {
+		return "", errors.New("小程序链接不允许包含认证信息")
+	}
+	return parsed.String(), nil
+}
+
+func normalizeMiniAppOpenMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "inline_webview":
+		return "inline_webview", true
+	case "fullscreen_webview":
+		return "fullscreen_webview", true
+	case "external_browser":
+		return "external_browser", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeMiniAppVisibility(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "all":
+		return "all", true
+	case "admin_only":
+		return "admin_only", true
+	default:
+		return "", false
+	}
+}
+
+func (s *Server) broadcastMiniAppsUpdated(ctx context.Context) {
+	if s.hub == nil {
+		return
+	}
+	apps, _ := s.store.ListMiniApps(ctx, false)
+	payload, _ := json.Marshal(map[string]any{
+		"count":      len(apps),
+		"updated_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	s.hub.BroadcastAll(wshub.Event{
+		Type:      "mini_apps.updated",
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
+func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.SystemSettings) {
+	if s.hub == nil {
+		return
+	}
+	pubSettings := redactedSettings(updated)
+	pubSettings.SMSEnabled = resolveSMSConfig(updated, s.cfg).Enabled
+	payload, _ := json.Marshal(map[string]any{
+		"settings":                       pubSettings,
+		"features":                       updated.Features,
+		"admin_bypass_flags":             updated.AdminBypassFlags,
+		"registration_mode":              updated.RegistrationMode,
+		"sms_enabled":                    pubSettings.SMSEnabled,
+		"sms_register_required":          IsSMSRegisterRequired(updated, s.cfg),
+		"group_message_retention_days":   updated.GroupMessageRetentionDays,
+		"private_message_retention_days": updated.PrivateMessageRetentionDays,
+		"login_logo_tgs_url":             updated.LoginLogoTgsURL,
+	})
+	s.hub.BroadcastAll(wshub.Event{
+		Type:      "config.updated",
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
+// handleListMiniApps serves GET /api/v1/mini-apps (optional auth; filters admin_only visibility).
+func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
+	claims, hasAuth := s.parseOptionalMediaClaims(r)
+	isAdmin := hasAuth && claims != nil && models.IsAdminRole(claims.Role)
+
+	apps, err := s.store.ListMiniApps(r.Context(), false)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	visible := make([]models.MiniApp, 0, len(apps))
+	for _, app := range apps {
+		if !app.Enabled {
+			continue
+		}
+		if strings.EqualFold(app.Visibility, "admin_only") && !isAdmin {
+			continue
+		}
+		visible = append(visible, app)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": visible})
+}
+
+// handleAdminListMiniApps serves GET /api/v1/admin/mini-apps (returns enabled + disabled).
+func (s *Server) handleAdminListMiniApps(w http.ResponseWriter, r *http.Request) {
+	apps, err := s.store.ListMiniApps(r.Context(), true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": apps})
+}
+
+// handleAdminCreateMiniApp serves POST /api/v1/admin/mini-apps.
+func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Slug             string `json:"slug"`
+		Title            string `json:"title"`
+		ShortName        string `json:"short_name"`
+		BotUsername      string `json:"bot_username"`
+		URL              string `json:"url"`
+		IconEmoji        string `json:"icon_emoji"`
+		IconSVG          string `json:"icon_svg"`
+		Description      string `json:"description"`
+		Enabled          *bool  `json:"enabled"`
+		ShowInSideMenu   *bool  `json:"show_in_side_menu"`
+		ShowInAttachMenu *bool  `json:"show_in_attach_menu"`
+		OpenMode         string `json:"open_mode"`
+		Visibility       string `json:"visibility"`
+		SortOrder        *int   `json:"sort_order"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if slug == "" {
+		slug = "app_" + randomHex(4)
+	}
+	if !rxMiniAppSlug.MatchString(slug) {
+		writeErr(w, http.StatusBadRequest, "slug 仅支持 2-48 位字母、数字、下划线或短横线")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeErr(w, http.StatusBadRequest, "应用名称不能为空")
+		return
+	}
+	shortName := strings.TrimSpace(req.ShortName)
+	if shortName == "" {
+		shortName = title
+	}
+	botUsername := strings.TrimPrefix(strings.TrimSpace(req.BotUsername), "@")
+	if botUsername == "" {
+		cand := strings.ReplaceAll(slug, "-", "_")
+		if len(cand) == 0 || !((cand[0] >= 'a' && cand[0] <= 'z') || (cand[0] >= 'A' && cand[0] <= 'Z')) {
+			cand = "app_" + cand
+		}
+		if len(cand) > 28 {
+			cand = cand[:28]
+		}
+		botUsername = cand + "_bot"
+	}
+	if !rxMiniAppBotUsername.MatchString(botUsername) {
+		writeErr(w, http.StatusBadRequest, "bot_username 需为 3-32 位字母开头、仅含字母/数字/下划线")
+		return
+	}
+	validURL, err := ValidateMiniAppURL(req.URL)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	openMode, ok := normalizeMiniAppOpenMode(req.OpenMode)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "open_mode 仅支持 inline_webview / fullscreen_webview / external_browser")
+		return
+	}
+	visibility, ok := normalizeMiniAppVisibility(req.Visibility)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "visibility 仅支持 all / admin_only")
+		return
+	}
+	iconEmoji := strings.TrimSpace(req.IconEmoji)
+	if iconEmoji == "" {
+		iconEmoji = "🚀"
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	showSide := true
+	if req.ShowInSideMenu != nil {
+		showSide = *req.ShowInSideMenu
+	}
+	showAttach := true
+	if req.ShowInAttachMenu != nil {
+		showAttach = *req.ShowInAttachMenu
+	}
+	sortOrder := 10
+	if req.SortOrder != nil {
+		sortOrder = *req.SortOrder
+	}
+
+	app := &models.MiniApp{
+		Slug:             slug,
+		Title:            title,
+		ShortName:        shortName,
+		BotUsername:      botUsername,
+		URL:              validURL,
+		IconEmoji:        iconEmoji,
+		IconSVG:          strings.TrimSpace(req.IconSVG),
+		Description:      strings.TrimSpace(req.Description),
+		Enabled:          enabled,
+		ShowInSideMenu:   showSide,
+		ShowInAttachMenu: showAttach,
+		OpenMode:         openMode,
+		Visibility:       visibility,
+		SortOrder:        sortOrder,
+	}
+	if err := s.store.CreateMiniApp(r.Context(), app); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "slug 或 bot_username 已存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAdminAction(r, "create_mini_app", "mini_app", strconv.FormatInt(app.ID, 10), app)
+	s.broadcastMiniAppsUpdated(r.Context())
+	writeJSON(w, http.StatusCreated, map[string]any{"mini_app": app})
+}
+
+// handleAdminUpdateMiniApp serves PATCH /api/v1/admin/mini-apps/{id}.
+func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid mini app id")
+		return
+	}
+	existing, err := s.store.GetMiniAppByID(r.Context(), id)
+	if err != nil || existing == nil {
+		writeErr(w, http.StatusNotFound, "mini app not found")
+		return
+	}
+	var req struct {
+		Slug             *string `json:"slug"`
+		Title            *string `json:"title"`
+		ShortName        *string `json:"short_name"`
+		BotUsername      *string `json:"bot_username"`
+		URL              *string `json:"url"`
+		IconEmoji        *string `json:"icon_emoji"`
+		IconSVG          *string `json:"icon_svg"`
+		Description      *string `json:"description"`
+		Enabled          *bool   `json:"enabled"`
+		ShowInSideMenu   *bool   `json:"show_in_side_menu"`
+		ShowInAttachMenu *bool   `json:"show_in_attach_menu"`
+		OpenMode         *string `json:"open_mode"`
+		Visibility       *string `json:"visibility"`
+		SortOrder        *int    `json:"sort_order"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	patched := *existing
+	if req.Slug != nil {
+		slug := strings.ToLower(strings.TrimSpace(*req.Slug))
+		if !rxMiniAppSlug.MatchString(slug) {
+			writeErr(w, http.StatusBadRequest, "slug 仅支持 2-48 位字母、数字、下划线或短横线")
+			return
+		}
+		patched.Slug = slug
+	}
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeErr(w, http.StatusBadRequest, "应用名称不能为空")
+			return
+		}
+		patched.Title = title
+	}
+	if req.ShortName != nil {
+		sn := strings.TrimSpace(*req.ShortName)
+		if sn == "" {
+			sn = patched.Title
+		}
+		patched.ShortName = sn
+	}
+	if req.BotUsername != nil {
+		bu := strings.TrimPrefix(strings.TrimSpace(*req.BotUsername), "@")
+		if !rxMiniAppBotUsername.MatchString(bu) {
+			writeErr(w, http.StatusBadRequest, "bot_username 需为 3-32 位字母开头、仅含字母/数字/下划线")
+			return
+		}
+		patched.BotUsername = bu
+	}
+	if req.URL != nil {
+		validURL, uErr := ValidateMiniAppURL(*req.URL)
+		if uErr != nil {
+			writeErr(w, http.StatusBadRequest, uErr.Error())
+			return
+		}
+		patched.URL = validURL
+	}
+	if req.IconEmoji != nil {
+		em := strings.TrimSpace(*req.IconEmoji)
+		if em == "" {
+			em = "🚀"
+		}
+		patched.IconEmoji = em
+	}
+	if req.IconSVG != nil {
+		patched.IconSVG = strings.TrimSpace(*req.IconSVG)
+	}
+	if req.Description != nil {
+		patched.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.Enabled != nil {
+		patched.Enabled = *req.Enabled
+	}
+	if req.ShowInSideMenu != nil {
+		patched.ShowInSideMenu = *req.ShowInSideMenu
+	}
+	if req.ShowInAttachMenu != nil {
+		patched.ShowInAttachMenu = *req.ShowInAttachMenu
+	}
+	if req.OpenMode != nil {
+		om, ok := normalizeMiniAppOpenMode(*req.OpenMode)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "open_mode 仅支持 inline_webview / fullscreen_webview / external_browser")
+			return
+		}
+		patched.OpenMode = om
+	}
+	if req.Visibility != nil {
+		vis, ok := normalizeMiniAppVisibility(*req.Visibility)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "visibility 仅支持 all / admin_only")
+			return
+		}
+		patched.Visibility = vis
+	}
+	if req.SortOrder != nil {
+		patched.SortOrder = *req.SortOrder
+	}
+
+	updated, err := s.store.UpdateMiniApp(r.Context(), &patched)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "slug 或 bot_username 已存在")
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "mini app not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAdminAction(r, "update_mini_app", "mini_app", strconv.FormatInt(updated.ID, 10), updated)
+	s.broadcastMiniAppsUpdated(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"mini_app": updated})
+}
+
+// handleAdminDeleteMiniApp serves DELETE /api/v1/admin/mini-apps/{id}.
+func (s *Server) handleAdminDeleteMiniApp(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid mini app id")
+		return
+	}
+	if err := s.store.DeleteMiniApp(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "mini app not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAdminAction(r, "delete_mini_app", "mini_app", strconv.FormatInt(id, 10), nil)
+	s.broadcastMiniAppsUpdated(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ==================== Branding Login Logo (.tgs) ====================
+
+const maxLoginLogoTgsBytes = 128 << 10 // 128 KB
+
+func validateTGSBytes(raw []byte) error {
+	if len(raw) == 0 {
+		return errors.New("上传的 TGS 文件为空")
+	}
+	if len(raw) > maxLoginLogoTgsBytes {
+		return errors.New("TGS 文件大小不能超过 128 KB")
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return errors.New("无效的 TGS 文件：必须为 gzip 压缩的 Lottie JSON")
+	}
+	defer gz.Close()
+	// Bound decompressed size to 2MB to guard against gzip bombs.
+	decoded, err := io.ReadAll(io.LimitReader(gz, (2<<20)+1))
+	if err != nil {
+		return errors.New("TGS 文件解压失败")
+	}
+	if len(decoded) > (2 << 20) {
+		return errors.New("TGS 解压后体积过大")
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(decoded, &doc); err != nil {
+		return errors.New("TGS 内含无效 JSON")
+	}
+	vVal, hasV := doc["v"]
+	layersVal, hasLayers := doc["layers"]
+	if !hasV || strings.TrimSpace(stringifyAny(vVal)) == "" || !hasLayers {
+		return errors.New("TGS 缺少有效的 Lottie 字段 (v / layers)")
+	}
+	if _, ok := layersVal.([]any); !ok {
+		return errors.New("TGS layers 字段必须为数组")
+	}
+	return nil
+}
+
+func stringifyAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	default:
+		return ""
+	}
+}
+
+// handleAdminUploadLoginLogo serves POST /api/v1/admin/settings/login-logo.
+func (s *Server) handleAdminUploadLoginLogo(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginLogoTgsBytes+(64<<10))
+	if err := r.ParseMultipartForm(maxLoginLogoTgsBytes + (32 << 10)); err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "文件大小超过 128KB 或表单无效")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "缺少 file 上传字段")
+		return
+	}
+	defer file.Close()
+
+	if header != nil && header.Filename != "" {
+		if ext := strings.ToLower(filepath.Ext(header.Filename)); ext != "" && ext != ".tgs" {
+			writeErr(w, http.StatusBadRequest, "仅支持上传 .tgs 动画贴纸文件")
+			return
+		}
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(file, maxLoginLogoTgsBytes+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "读取上传文件失败")
+		return
+	}
+	if err := validateTGSBytes(raw); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	brandingDir := filepath.Join(s.cfg.MediaDir, "branding")
+	if err := os.MkdirAll(brandingDir, 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	filename := "login_logo_" + randomHex(8) + ".tgs"
+	dstPath := filepath.Join(brandingDir, filename)
+	if err := atomicWriteFile(dstPath, raw); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	cur, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cur.LoginLogoTgsURL = "/uploads/branding/" + filename
+	if err := s.store.UpdateSettings(r.Context(), cur); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetSettings(r.Context())
+	s.recordAdminAction(r, "upload_login_logo", "system", "login_logo_tgs_url", map[string]any{
+		"login_logo_tgs_url": cur.LoginLogoTgsURL,
+		"size_bytes":         len(raw),
+	})
+	s.broadcastConfigUpdated(r.Context(), updated)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"login_logo_tgs_url": cur.LoginLogoTgsURL,
+		"settings":           s.adminViewSettings(updated),
+	})
+}
+
+// handleAdminDeleteLoginLogo serves DELETE /api/v1/admin/settings/login-logo.
+func (s *Server) handleAdminDeleteLoginLogo(w http.ResponseWriter, r *http.Request) {
+	cur, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cur.LoginLogoTgsURL = ""
+	if err := s.store.UpdateSettings(r.Context(), cur); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetSettings(r.Context())
+	s.recordAdminAction(r, "reset_login_logo", "system", "login_logo_tgs_url", nil)
+	s.broadcastConfigUpdated(r.Context(), updated)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"login_logo_tgs_url": "",
+		"settings":           s.adminViewSettings(updated),
+	})
+}
+
+// handleServeBrandingFile serves GET/HEAD /uploads/branding/{filename} publicly for login screen branding assets.
+func (s *Server) handleServeBrandingFile(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(chi.URLParam(r, "filename"))
+	if name == "" || !rxBrandingFilename.MatchString(name) || strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	full := filepath.Join(s.cfg.MediaDir, "branding", name)
+	st, err := os.Stat(full)
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".tgs":
+		w.Header().Set("Content-Type", "application/x-tgsticker")
+	case ".svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+	case ".png":
+		w.Header().Set("Content-Type", "image/png")
+	case ".json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeFile(w, r, full)
+}

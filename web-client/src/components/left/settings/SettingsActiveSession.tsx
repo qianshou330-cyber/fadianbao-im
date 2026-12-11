@@ -3,6 +3,7 @@ import { getActions, withGlobal } from '../../../global';
 
 import type { ApiSession } from '../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { formatDateTime, secondsToDate } from '../../../util/localization/dateFormat';
 import getSessionIcon, { DEVICE_BACKDROP } from './helpers/getSessionIcon';
 import { getSessionAppInfo, getSessionLocation } from './helpers/sessionInfo';
@@ -33,6 +34,8 @@ const SettingsActiveSession = ({
 }: OwnProps & StateProps) => {
   const { changeSessionSettings, terminateAuthorization } = getActions();
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const areCallsAllowed = fdbFlags.isAllowed('allow_voice_call') || fdbFlags.isAllowed('allow_video_call');
 
   const renderingSession = useCurrentOrPrev(session, true);
 
@@ -124,17 +127,19 @@ const SettingsActiveSession = ({
         dividerInset={RowDividerInset.WideRegular}
         onClick={handleSecretChatsStateChange}
       />
-      <Row
-        title={lang('SessionPreviewAcceptCalls')}
-        after={(
-          <Switch
-            id="accept_calls"
-            checked={renderingSession.areCallsEnabled}
-          />
-        )}
-        dividerInset={RowDividerInset.WideRegular}
-        onClick={handleCallsStateChange}
-      />
+      {areCallsAllowed && (
+        <Row
+          title={lang('SessionPreviewAcceptCalls')}
+          after={(
+            <Switch
+              id="accept_calls"
+              checked={renderingSession.areCallsEnabled}
+            />
+          )}
+          dividerInset={RowDividerInset.WideRegular}
+          onClick={handleCallsStateChange}
+        />
+      )}
       <div className="dialog-buttons mt-2">
         <Button
           color="danger"

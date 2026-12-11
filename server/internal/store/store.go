@@ -361,6 +361,19 @@ type Store interface {
 	BatchSetUserStatus(ctx context.Context, uids []string, status, reason string) (int, error)
 	BatchSetUsernameLock(ctx context.Context, uids []string, locked bool) (int, error)
 	BatchClearUserChatHistory(ctx context.Context, uids []string, scope string, keepAudit bool, clearedBy, reason string) ([]models.ClearedChannel, error)
+
+	// v4.2 (Round 6): Official Mini Apps & Push Device Tokens
+	ListMiniApps(ctx context.Context, includeDisabled bool) ([]models.MiniApp, error)
+	GetMiniAppByID(ctx context.Context, id int64) (*models.MiniApp, error)
+	GetMiniAppBySlug(ctx context.Context, slug string) (*models.MiniApp, error)
+	GetMiniAppByBotUsername(ctx context.Context, botUsername string) (*models.MiniApp, error)
+	CreateMiniApp(ctx context.Context, app *models.MiniApp) error
+	UpdateMiniApp(ctx context.Context, app *models.MiniApp) (*models.MiniApp, error)
+	DeleteMiniApp(ctx context.Context, id int64) error
+
+	UpsertPushDeviceToken(ctx context.Context, tok *models.PushDeviceToken) error
+	DeletePushDeviceToken(ctx context.Context, uid string, tokenType int, token string) error
+	ListPushDeviceTokens(ctx context.Context, uid string) ([]models.PushDeviceToken, error)
 }
 
 func DefaultSettings() models.SystemSettings {

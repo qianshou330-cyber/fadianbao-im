@@ -28,3 +28,6 @@ var V34SQL string
 
 //go:embed 009_v41_admin_crm_privacy_lock.sql
 var V41SQL string
+
+//go:embed 010_v42_calls_miniapps_service_notify.sql
+var V42SQL string

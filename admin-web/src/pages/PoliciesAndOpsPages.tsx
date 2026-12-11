@@ -114,6 +114,7 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
     sms_template: raw.sms_template || '',
     sms_extno: raw.sms_extno || '',
     invite_greeting_template: raw.invite_greeting_template || DEFAULT_INVITE_GREETING,
+    login_logo_tgs_url: raw.login_logo_tgs_url || '',
   };
 }
 
@@ -183,6 +184,64 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [testError, setTestError] = useState('');
   const [smsLogs, setSmsLogs] = useState<SmsLogItem[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
+
+  // Login page animated .tgs logo hot-swap state
+  const loginLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const [loginLogoBusy, setLoginLogoBusy] = useState(false);
+  const [loginLogoMsg, setLoginLogoMsg] = useState('');
+  const [loginLogoErr, setLoginLogoErr] = useState('');
+
+  const handleUploadLoginLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.tgs')) {
+      setLoginLogoErr('请选择标准 .tgs 动态矢量文件（Lottie gzip 格式）');
+      return;
+    }
+    if (file.size > 1024 * 1024) {
+      setLoginLogoErr('动态 Logo 文件不能超过 1 MB');
+      return;
+    }
+    setLoginLogoBusy(true);
+    setLoginLogoErr('');
+    setLoginLogoMsg('');
+    try {
+      const res = await client.uploadLoginLogo(file);
+      if (res.settings) {
+        setSettings(normalizeSettings(res.settings));
+      } else {
+        setSettings((prev) => ({ ...prev, login_logo_tgs_url: res.login_logo_tgs_url }));
+      }
+      setLoginLogoMsg('动态 Logo 已上传并实时推送，四端登录页刷新后立即生效');
+      setTimeout(() => setLoginLogoMsg(''), 4000);
+    } catch (err) {
+      setLoginLogoErr(err instanceof Error ? err.message : '上传动态 Logo 失败');
+    } finally {
+      setLoginLogoBusy(false);
+    }
+  };
+
+  const handleResetLoginLogo = async () => {
+    if (!window.confirm('确认恢复为内置「凌空掠影」默认动态 Logo？')) return;
+    setLoginLogoBusy(true);
+    setLoginLogoErr('');
+    setLoginLogoMsg('');
+    try {
+      const res = await client.resetLoginLogo();
+      if (res.settings) {
+        setSettings(normalizeSettings(res.settings));
+      } else {
+        setSettings((prev) => ({ ...prev, login_logo_tgs_url: '' }));
+      }
+      setLoginLogoMsg('已恢复内置「凌空掠影」默认动态 Logo');
+      setTimeout(() => setLoginLogoMsg(''), 4000);
+    } catch (err) {
+      setLoginLogoErr(err instanceof Error ? err.message : '恢复默认 Logo 失败');
+    } finally {
+      setLoginLogoBusy(false);
+    }
+  };
 
   const loadSmsLogs = async () => {
     setLogsLoading(true);
@@ -1353,6 +1412,104 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             </div>
           ))}
         </div>
+      </div>
+
+      {/* Login Page Animated Logo (.tgs Cloud Hot-Swap) */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5 text-indigo-400" />
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
+                <span>登录页动态 Logo（.tgs 热换肤）</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                    settings.login_logo_tgs_url
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {settings.login_logo_tgs_url ? '云端自定义动效生效中' : '内置「凌空掠影」默认动效'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                支持上传 512×512 标准 Lottie 动态贴纸文件（.tgs，≤ 1 MB）进行全端登录页品牌动效云端热替换，无需重新发版。
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={loginLogoInputRef}
+              type="file"
+              accept=".tgs,application/x-tgsticker"
+              onChange={handleUploadLoginLogo}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={loginLogoBusy}
+              onClick={() => loginLogoInputRef.current?.click()}
+              className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {loginLogoBusy ? '处理中...' : '上传新 .tgs 动态 Logo'}
+            </button>
+            <button
+              type="button"
+              disabled={loginLogoBusy || !settings.login_logo_tgs_url}
+              onClick={() => void handleResetLoginLogo()}
+              className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              恢复内置「凌空掠影」默认
+            </button>
+          </div>
+        </div>
+
+        <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="./logo.png"
+              alt="发电报"
+              className="w-11 h-11 rounded-xl object-cover ring-1 ring-white/15 shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="text-slate-200 font-medium">
+                {settings.login_logo_tgs_url ? '当前云端动效资源' : '当前使用：内置 Style 3「凌空掠影 · 纸翼巡航」'}
+              </div>
+              <div className="text-slate-500 font-mono truncate mt-0.5">
+                {settings.login_logo_tgs_url || './fdb-logo.tgs（60fps 矢量巡航动效 · 全端离线内置）'}
+              </div>
+            </div>
+          </div>
+          {settings.login_logo_tgs_url && (
+            <a
+              href={client.resolveAssetUrl(settings.login_logo_tgs_url)}
+              target="_blank"
+              rel="noreferrer"
+              className="text-sky-400 hover:text-sky-300 inline-flex items-center gap-1 shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              下载当前 .tgs
+            </a>
+          )}
+        </div>
+
+        {loginLogoMsg && (
+          <div className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-300 flex items-center gap-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{loginLogoMsg}</span>
+          </div>
+        )}
+        {loginLogoErr && (
+          <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300 flex items-center gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{loginLogoErr}</span>
+          </div>
+        )}
       </div>
     </div>
   );

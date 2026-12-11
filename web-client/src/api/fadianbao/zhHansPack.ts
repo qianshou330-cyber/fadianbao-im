@@ -2615,4 +2615,5 @@ export const ZH_HANS_STRINGS: Record<string, LangPackStringValue> = {
   MyNotes: "我的笔记",
   UserInfoNotificationsEnabled: "已开启",
   UserInfoNotificationsDisabled: "已关闭",
+  ServiceNotifications: "服务通知",
 };

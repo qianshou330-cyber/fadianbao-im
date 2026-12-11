@@ -51,9 +51,27 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_quick_replies', label: '客服/个人快捷回复短语库', desc: '关闭后禁止新建或调用 /快捷短语模板，后端 403 拦截', category: 'media' },
 
   // 2. Calls & Presence (8)
-  { key: 'allow_voice_call', label: '1v1 加密语音通话', desc: '关闭后隐藏聊天顶栏语音通话按钮，拦截语音呼叫信令', category: 'calls' },
-  { key: 'allow_video_call', label: '1v1 高清视频通话', desc: '关闭后隐藏视频通话入口，拦截视频呼叫信令', category: 'calls' },
-  { key: 'allow_group_call', label: '多人语音/视频群通话', desc: '关闭后隐藏群顶栏语音房入口，后端禁止建房与入房', category: 'calls' },
+  {
+    key: 'allow_voice_call',
+    label: '1v1 加密语音通话',
+    desc: '默认全局隐藏，含管理员；开启后四端实时生效，关闭后全端隐藏语音通话入口并拦截呼叫信令',
+    category: 'calls',
+    defaultBadge: '默认全局隐藏',
+  },
+  {
+    key: 'allow_video_call',
+    label: '1v1 高清视频通话',
+    desc: '默认全局隐藏，含管理员；开启后四端实时生效，关闭后全端隐藏视频通话入口并拦截呼叫信令',
+    category: 'calls',
+    defaultBadge: '默认全局隐藏',
+  },
+  {
+    key: 'allow_group_call',
+    label: '多人语音/视频群通话',
+    desc: '默认全局隐藏，含管理员；开启后四端实时生效，关闭后全端隐藏群语音房入口并禁止建房入房',
+    category: 'calls',
+    defaultBadge: '默认全局隐藏',
+  },
   { key: 'allow_screen_share', label: '通话屏幕共享', desc: '关闭后隐藏通话中的共享桌面/屏幕按钮', category: 'calls' },
   { key: 'allow_typing_indicator', label: '对方正在输入提示', desc: '关闭后不再上报或推送「正在输入/录音」实时状态', category: 'calls' },
   { key: 'allow_online_presence', label: '在线状态与最后上线时间', desc: '关闭后全站隐藏绿点在线状态与最近活跃时间', category: 'calls' },

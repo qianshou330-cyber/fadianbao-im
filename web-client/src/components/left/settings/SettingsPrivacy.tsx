@@ -5,6 +5,7 @@ import type { ApiPrivacySettings } from '../../../api/types';
 import type { GlobalState } from '../../../global/types';
 import { SettingsScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { ACCOUNT_TTL_OPTIONS } from '../../../config';
 import {
   selectCanSetPasscode, selectIsCurrentUserFrozen,
@@ -113,6 +114,8 @@ const SettingsPrivacy = ({
   }, [isActive, isCurrentUserFrozen]);
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const areCallsAllowed = fdbFlags.isAllowed('allow_voice_call') || fdbFlags.isAllowed('allow_video_call');
   const defaultHistoryTtlText = defaultHistoryTtl === undefined
     ? lang('Loading')
     : defaultHistoryTtl === 0
@@ -320,13 +323,15 @@ const SettingsPrivacy = ({
           dividerInset={RowDividerInset.Edge}
           onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyForwarding })}
         />
-        <Row
-          title={lang('WhoCanCallMe')}
-          subtitle={getVisibilityValue(privacy.phoneCall)}
-          subtitleDir="auto"
-          dividerInset={RowDividerInset.Edge}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyPhoneCall })}
-        />
+        {areCallsAllowed && (
+          <Row
+            title={lang('WhoCanCallMe')}
+            subtitle={getVisibilityValue(privacy.phoneCall)}
+            subtitleDir="auto"
+            dividerInset={RowDividerInset.Edge}
+            onClick={() => openSettingsScreen({ screen: SettingsScreens.PrivacyPhoneCall })}
+          />
+        )}
         <Row
           title={lang('PrivacyVoiceMessagesTitle')}
           subtitle={getVisibilityValue(privacy.voiceMessages)}

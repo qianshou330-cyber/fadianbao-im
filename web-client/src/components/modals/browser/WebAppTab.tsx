@@ -168,6 +168,7 @@ const WebAppTab = ({
   const [secondaryButton, setSecondaryButton] = useState<WebAppButton>();
 
   const [isLoaded, markLoaded, markUnloaded] = useFlag(false);
+  const [isExternalNoticeDismissed, setIsExternalNoticeDismissed] = useState(false);
 
   const [popupParameters, setPopupParameters] = useState<PopupOptions>();
 
@@ -211,6 +212,21 @@ const WebAppTab = ({
   const {
     url, buttonText, isBackButtonVisible,
   } = webApp || {};
+  const isExternalWebAppUrl = Boolean(url && /^https?:\/\//i.test(url) && !webApp?.isSameOrigin);
+
+  useEffect(() => {
+    setIsExternalNoticeDismissed(false);
+    if (!isExternalWebAppUrl) return undefined;
+    const timer = window.setTimeout(() => {
+      markLoaded();
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [url, isExternalWebAppUrl, markLoaded]);
+
+  const handleOpenExternalWindow = useLastCallback(() => {
+    if (!url) return;
+    window.open(url, '_blank', 'noopener,noreferrer');
+  });
 
   const {
     placeholderPath,
@@ -1317,6 +1333,30 @@ const WebAppTab = ({
           <Button size="tiny" fluid onClick={handleMediaReloadClick}>
             {lang('WebAppMediaReloadButton')}
           </Button>
+        </div>
+      )}
+      {isExternalWebAppUrl && !isMinimizedState && !isExternalNoticeDismissed && (
+        <div className={styles.externalNoticeBar}>
+          <span className={styles.externalNoticeText}>
+            若页面受浏览器安全策略限制未正常显示，请直接在新窗口访问
+          </span>
+          <div className={styles.externalNoticeActions}>
+            <button
+              type="button"
+              className={styles.openExternalBtn}
+              onClick={handleOpenExternalWindow}
+            >
+              新窗口打开
+            </button>
+            <button
+              type="button"
+              className={styles.externalNoticeClose}
+              aria-label="关闭提示"
+              onClick={() => setIsExternalNoticeDismissed(true)}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
       <iframe

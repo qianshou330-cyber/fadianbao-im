@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,10 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			case *tg.InputUserSelf:
 				out = append(out, g.mapUser(r.ctx, me, me.UID, true))
 			case *tg.InputUser:
+				if app, ok := g.resolveMiniAppByBotID(r.ctx, me, v.UserID); ok {
+					out = append(out, g.buildMiniAppBotUser(*app))
+					continue
+				}
 				uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID)
 				if uid != "" {
 					if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
@@ -47,6 +52,10 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				}
 				out = append(out, &tg.UserEmpty{ID: v.UserID})
 			case *tg.InputUserFromMessage:
+				if app, ok := g.resolveMiniAppByBotID(r.ctx, me, v.UserID); ok {
+					out = append(out, g.buildMiniAppBotUser(*app))
+					continue
+				}
 				uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID)
 				if uid != "" {
 					if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
@@ -67,6 +76,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var req tg.UsersGetFullUserRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.ID); ok {
+			return g.buildMiniAppFullUser(*app), true, nil
 		}
 		var target *models.User
 		switch v := req.ID.(type) {
@@ -108,21 +120,31 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			ttlPeriod = dmPref.HistoryTTLSec
 			if ttlPeriod <= 0 {
 				ttlPeriod = g.effectiveDefaultHistoryTTL(r.ctx, me.UID)
-			} else if siteTTL := g.sitePrivateRetentionSec(r.ctx); siteTTL > 0 && ttlPeriod > siteTTL {
-				ttlPeriod = siteTTL
+			} else {
+				if ttlPeriod >= 28*86400 && ttlPeriod <= 30*86400 {
+					ttlPeriod = 31 * 86400
+				}
+				if siteTTL := g.sitePrivateRetentionSec(r.ctx); siteTTL > 0 && ttlPeriod > siteTTL {
+					ttlPeriod = siteTTL
+				}
 			}
 		} else {
 			dmPref = g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
 		}
+		allowVoice := g.isFeatureAllowed(r.ctx, me, "allow_voice_call")
+		allowVideo := g.isFeatureAllowed(r.ctx, me, "allow_video_call")
+		isTargetSys := models.IsSystemUser(target.UID, target.Role)
 		full := tg.UserFull{
 			ID:               tgUser.ID,
 			About:            target.Bio,
 			Blocked:          blocked,
-			CanPinMessage:    true,
+			CanPinMessage:    !isTargetSys,
 			CommonChatsCount: len(commonGroups),
 			NotifySettings:   notify,
 			Settings:         tg.PeerSettings{},
 		}
+		full.SetPhoneCallsAvailable(allowVoice && target.UID != me.UID && !isTargetSys)
+		full.SetVideoCallsAvailable(allowVideo && target.UID != me.UID && !isTargetSys)
 		if target.UID != me.UID {
 			if dmPref.ProtectContent {
 				full.SetNoforwardsMyEnabled(true)
@@ -294,6 +316,13 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			g.pushUpdatesToUsers([]string{updated.UID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
 				return &tg.UpdateShort{Update: &tg.UpdateConfig{}, Date: now}
 			})
+			g.sendServiceNotification(
+				r.ctx,
+				updated.UID,
+				"用户名已锁定",
+				fmt.Sprintf("您已成功设置用户名 @%s。根据系统安全策略，用户名仅支持设置一次并已自动锁定；如需后续修改，请联系管理员解锁。", updated.Username),
+				false,
+			)
 		}
 		return g.mapUser(r.ctx, updated, me.UID, true), true, nil
 
@@ -589,6 +618,14 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		// S8: Virtual @gif inline bot so Telegram clients' built-in GIF search works natively!
 		if strings.EqualFold(uname, "gif") {
 			botUser := g.virtualGifBotUser()
+			return &tg.ContactsResolvedPeer{
+				Peer:  &tg.PeerUser{UserID: botUser.ID},
+				Users: []tg.UserClass{botUser},
+			}, true, nil
+		}
+		// Official Mini Apps synthetic bots (e.g. @xwl1287_app_bot)
+		if app, ok := g.resolveMiniAppByUsername(r.ctx, me, uname); ok {
+			botUser := g.buildMiniAppBotUser(*app)
 			return &tg.ContactsResolvedPeer{
 				Peer:  &tg.PeerUser{UserID: botUser.ID},
 				Users: []tg.UserClass{botUser},

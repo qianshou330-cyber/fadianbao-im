@@ -32,6 +32,12 @@ function fnv1a32(input: string): number {
 
 export function goUserIdToTgId(uid: string): string {
   if (!uid) return '100000001';
+  if (uid === 'sys_777000' || uid === '777000') {
+    goUserToTg.set('sys_777000', '777000');
+    goUserToTg.set('777000', '777000');
+    tgToGoUser.set('777000', 'sys_777000');
+    return '777000';
+  }
   const existing = goUserToTg.get(uid);
   if (existing) return existing;
 
@@ -53,6 +59,9 @@ export function goUserIdToTgId(uid: string): string {
 }
 
 export function tgIdToGoUserId(tgId: string): string | undefined {
+  if (tgId === '777000') {
+    return tgToGoUser.get('777000') || 'sys_777000';
+  }
   return tgToGoUser.get(tgId);
 }
 
@@ -78,6 +87,9 @@ export function tgIdToGoGroupId(tgId: string): string | undefined {
 }
 
 export function resolveGoPeer(tgChatId: string): { channelId: string; channelType: 1 | 2 } | undefined {
+  if (tgChatId === '777000') {
+    return { channelId: tgToGoUser.get('777000') || 'sys_777000', channelType: 1 };
+  }
   const groupId = tgToGoGroup.get(tgChatId);
   if (groupId) {
     return { channelId: groupId, channelType: 2 };

@@ -8,7 +8,7 @@ import { MAIN_THREAD_ID } from '../../api/types';
 import { ManagementScreens } from '../../types';
 
 import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
-import { COCOON_EMOJI_ID } from '../../config';
+import { COCOON_EMOJI_ID, SERVICE_NOTIFICATIONS_USER_ID } from '../../config';
 import { requestMeasure, requestNextMutation } from '../../lib/fasterdom/fasterdom';
 import {
   getHasAdminRight,
@@ -337,7 +337,7 @@ const HeaderActions = ({
               testId="chat-search-button"
             />
           )}
-          {canCall && (fdbFlags.isAllowed('allow_voice_call') || fdbFlags.isAllowed('allow_video_call')) && (
+          {canCall && chatId !== SERVICE_NOTIFICATIONS_USER_ID && fdbFlags.isAllowed('allow_voice_call') && (
             <Button
               round
               color="translucent"
@@ -384,7 +384,21 @@ const HeaderActions = ({
           isChannel={isChannel}
           canSubscribe={isForForum ? canSubscribe : undefined}
           canSearch={canSearch}
-          canCall={canCall}
+          canCall={Boolean(
+            canCall
+            && chatId !== SERVICE_NOTIFICATIONS_USER_ID
+            && (fdbFlags.isAllowed('allow_voice_call') || fdbFlags.isAllowed('allow_video_call')),
+          )}
+          canVoiceCall={Boolean(
+            canCall
+            && chatId !== SERVICE_NOTIFICATIONS_USER_ID
+            && fdbFlags.isAllowed('allow_voice_call'),
+          )}
+          canVideoCall={Boolean(
+            canCall
+            && chatId !== SERVICE_NOTIFICATIONS_USER_ID
+            && fdbFlags.isAllowed('allow_video_call'),
+          )}
           canMute={canMute}
           canViewStatistics={Boolean(canViewStatistics && fdbFlags.isAllowed('allow_channel_stats'))}
           canViewBoosts={false}

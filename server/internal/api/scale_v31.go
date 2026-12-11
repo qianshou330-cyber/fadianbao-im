@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -54,13 +55,14 @@ func (s *Server) mountV31Routes(pr chi.Router) {
 	pr.Patch("/api/v1/scheduled/{id}", s.handleRescheduleMessage)
 }
 
-// checkFeature returns true if flagKey is permitted for claims (honoring AdminBypassFlags).
+// checkFeature returns true if flagKey is permitted for claims (honoring AdminBypassFlags,
+// except for globally non-bypassable call feature flags).
 func (s *Server) checkFeature(ctx context.Context, claims *Claims, flagKey string) bool {
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		return true
 	}
-	if settings.AdminBypassFlags && claims != nil && models.IsAdminRole(claims.Role) {
+	if !models.IsGlobalNonBypassFlag(flagKey) && settings.AdminBypassFlags && claims != nil && models.IsAdminRole(claims.Role) {
 		return true
 	}
 	return settings.Features.IsEnabled(flagKey)
@@ -89,7 +91,7 @@ func (s *Server) isGlobalProtectContentActive(ctx context.Context, claims *Claim
 
 // canInteractWithUser returns true if claims may DM/lookup/call targetUID under allow_add_contact policy.
 // Always allows: self (Saved Messages), admins/exempt users when allow_add_contact is enabled or bypassed,
-// existing friends, and system administrators (customer support).
+// existing friends, system administrators (customer support), and canonical service account sys_777000 (read-only).
 func (s *Server) canInteractWithUser(ctx context.Context, claims *Claims, targetUID string) bool {
 	if claims == nil || targetUID == "" {
 		return true
@@ -97,13 +99,16 @@ func (s *Server) canInteractWithUser(ctx context.Context, claims *Claims, target
 	if targetUID == claims.UID {
 		return s.checkFeature(ctx, claims, "allow_saved_messages")
 	}
+	if models.IsSystemUser(targetUID, "") {
+		return true
+	}
 	if s.checkFeature(ctx, claims, "allow_stranger_dm") {
 		return true
 	}
 	if s.store.IsFriend(ctx, claims.UID, targetUID) {
 		return true
 	}
-	if target, err := s.store.GetUserByUID(ctx, targetUID); err == nil && target != nil && models.IsAdminRole(target.Role) {
+	if target, err := s.store.GetUserByUID(ctx, targetUID); err == nil && target != nil && (models.IsAdminRole(target.Role) || models.IsSystemUser(target.UID, target.Role)) {
 		return true
 	}
 	return false
@@ -689,6 +694,13 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 	s.broadcastUserUpdated(r.Context(), u)
 	if !isAdmin {
 		s.notifyUsersConfigChanged([]string{u.UID})
+		_, _ = s.SendServiceNotification(
+			r.Context(),
+			u.UID,
+			"用户名已锁定",
+			fmt.Sprintf("您已成功设置用户名 @%s。根据系统安全策略，用户名仅支持设置一次并已自动锁定；如需后续修改，请联系管理员解锁。", u.Username),
+			false,
+		)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }

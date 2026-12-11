@@ -46,11 +46,14 @@ jobs:
       - name: Assemble combined GitHub Pages site
         run: |
           rm -rf pages_dist
-          mkdir -p pages_dist/admin
+          mkdir -p pages_dist/admin pages_dist/showcase
           cp -r web-client/dist/* pages_dist/
           cp -r admin-web/dist/* pages_dist/admin/
+          if [ -d docs/showcase ]; then
+            cp -r docs/showcase/* pages_dist/showcase/
+          fi
           touch pages_dist/.nojekyll
-          ls -la pages_dist pages_dist/admin
+          ls -la pages_dist pages_dist/admin pages_dist/showcase
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

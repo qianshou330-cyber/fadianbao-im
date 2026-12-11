@@ -65,10 +65,13 @@ const GifButton = ({
   const videoHash = getVideoPreviewMediaHash(gif) || getVideoMediaHash(gif, 'full');
   const videoData = useMedia(videoHash, !loadAndPlay);
 
+  const isRawGifImage = (gif.mimeType || '').toLowerCase() === 'image/gif';
+  const [isRawGifLoaded, setIsRawGifLoaded] = useState(false);
   const shouldRenderVideo = Boolean(loadAndPlay && videoData);
   const { isBuffered, bufferingHandlers } = useBuffering(true);
-  const shouldRenderSpinner = !noSpinner && loadAndPlay && !isBuffered;
-  const isVideoReady = loadAndPlay && isBuffered;
+  const isEffectiveBuffered = isRawGifImage ? isRawGifLoaded : isBuffered;
+  const shouldRenderSpinner = !noSpinner && loadAndPlay && !isEffectiveBuffered;
+  const isVideoReady = loadAndPlay && isEffectiveBuffered;
 
   const { ref: videoRef } = useMediaTransition<HTMLVideoElement>({ hasMediaData: isVideoReady });
 
@@ -175,20 +178,30 @@ const GifButton = ({
         />
       )}
       {shouldRenderVideo && (
-        <OptimizedVideo
-          ref={videoRef}
-          canPlay
-          src={videoData}
-          autoPlay
-          loop
-          muted
-          disablePictureInPicture
-          playsInline
-          preload="none"
-          className={styles.video}
+        isRawGifImage ? (
+          <img
+            src={videoData}
+            alt=""
+            className={buildClassName(styles.video, isRawGifLoaded && 'shown')}
+            draggable={false}
+            onLoad={() => setIsRawGifLoaded(true)}
+          />
+        ) : (
+          <OptimizedVideo
+            ref={videoRef}
+            canPlay
+            src={videoData}
+            autoPlay
+            loop
+            muted
+            disablePictureInPicture
+            playsInline
+            preload="none"
+            className={styles.video}
 
-          {...bufferingHandlers}
-        />
+            {...bufferingHandlers}
+          />
+        )
       )}
       {shouldRenderSpinner && (
         <Spinner className={styles.spinner} color={previewBlobUrl || withThumb ? 'white' : 'black'} />

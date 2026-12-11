@@ -64,9 +64,19 @@ import {
   mapGoUserToPrivateChat,
   markKnownContact,
   mediaUrlRegistry,
+  registerDirectStreamUrl,
   registerMediaUrl,
   serverEntitiesToApiEntities,
 } from './mappers';
+import {
+  getInlineMiniAppSvg,
+  getMiniAppByBotId,
+  getMiniAppDisplayName,
+  type GoMiniApp,
+  isMiniAppFullscreenMode,
+  setMiniAppHiddenLocally,
+  syncMiniAppsCatalog,
+} from './miniApps';
 import { seedMemoryBlob } from '../../util/mediaLoader';
 import buildUploadingMedia from '../../util/buildUploadingMedia';
 import { getMessageKey } from '../../util/keys/messageKey';
@@ -93,6 +103,18 @@ const folderTgToGoId = new Map<number, string>();
 const dialogsCursorByFolder = new Map<string, string>();
 const faveStickerIds = new Set<string>(['900101', '900102', '900103', '900104']);
 const uploadedWallpapers: any[] = [];
+const gifMetaRegistry = new Map<string, {
+  file_id?: string;
+  url: string;
+  raw_url?: string;
+  thumb_url?: string;
+  poster_url?: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  file_name: string;
+}>();
 let defaultQuickReaction = '👍';
 let defaultHistoryTtlSec = 0;
 let localMessageSeq = 0;
@@ -2036,6 +2058,7 @@ export async function dispatchFdbMethod(
         };
 
         let uploadedVoiceBlob: Blob | undefined;
+        const directGif = p?.gif;
         if (sticker) {
           const asset = resolveStickerAssetInfo('sticker', String(sticker.id || ''));
           payload.type = 7;
@@ -2050,6 +2073,31 @@ export async function dispatchFdbMethod(
             payload.url = asset.rawUrl;
             payload.sticker_url = asset.rawUrl;
           }
+        } else if (directGif) {
+          const gifId = String(directGif.id || '');
+          const meta = gifId ? gifMetaRegistry.get(gifId) : undefined;
+          const reg = gifId ? mediaUrlRegistry.get(`document${gifId}`) : undefined;
+          const resolvedUrl = meta?.raw_url || meta?.url || reg?.url || '';
+          if (!resolvedUrl && !meta?.file_id) {
+            throw new Error('动图资源不可用');
+          }
+          const resolvedMime = directGif.mimeType || meta?.mime_type || reg?.mimeType || 'video/mp4';
+          payload.type = 9;
+          payload.kind = 'gif';
+          payload.is_animated = true;
+          payload.is_gif = true;
+          payload.no_sound = true;
+          if (meta?.file_id) payload.file_id = meta.file_id;
+          if (resolvedUrl) payload.url = resolvedUrl;
+          if (meta?.thumb_url) payload.thumb_url = meta.thumb_url;
+          if (meta?.poster_url) payload.poster_url = meta.poster_url;
+          payload.file_name = directGif.fileName || meta?.file_name
+            || `${gifId || 'animation'}.${resolvedMime.includes('mp4') ? 'mp4' : 'gif'}`;
+          payload.mime_type = resolvedMime;
+          payload.width = Number(directGif.width || meta?.width || 320);
+          payload.height = Number(directGif.height || meta?.height || 240);
+          payload.size_bytes = Number(directGif.size || meta?.size_bytes || 0);
+          payload.duration_ms = Math.max(1000, Math.round(Number(directGif.duration || 2) * 1000));
         } else if (attachment) {
           const blobUrl: string = attachment.blobUrl || attachment.compressedBlobUrl;
           let blob: Blob | undefined;
@@ -2059,14 +2107,27 @@ export async function dispatchFdbMethod(
           if (!blob || blob.size === 0) {
             if (attachment.gif) {
               const gifId = String(attachment.gif.id || '');
+              const meta = gifId ? gifMetaRegistry.get(gifId) : undefined;
               const reg = gifId ? mediaUrlRegistry.get(`document${gifId}`) : undefined;
-              if (reg?.url) {
+              const resolvedUrl = meta?.raw_url || meta?.url || reg?.url || '';
+              if (resolvedUrl || meta?.file_id) {
+                const resolvedMime = attachment.gif.mimeType || meta?.mime_type || reg?.mimeType || 'video/mp4';
                 payload.type = 9;
-                payload.url = reg.url;
-                payload.file_name = attachment.gif.fileName || `${gifId}.gif`;
-                payload.mime_type = attachment.gif.mimeType || 'image/gif';
-                payload.width = attachment.gif.width || 160;
-                payload.height = attachment.gif.height || 120;
+                payload.kind = 'gif';
+                payload.is_animated = true;
+                payload.is_gif = true;
+                payload.no_sound = true;
+                if (meta?.file_id) payload.file_id = meta.file_id;
+                if (resolvedUrl) payload.url = resolvedUrl;
+                if (meta?.thumb_url) payload.thumb_url = meta.thumb_url;
+                if (meta?.poster_url) payload.poster_url = meta.poster_url;
+                payload.file_name = attachment.gif.fileName || meta?.file_name
+                  || `${gifId || 'animation'}.${resolvedMime.includes('mp4') ? 'mp4' : 'gif'}`;
+                payload.mime_type = resolvedMime;
+                payload.width = Number(attachment.gif.width || meta?.width || 320);
+                payload.height = Number(attachment.gif.height || meta?.height || 240);
+                payload.size_bytes = Number(attachment.gif.size || meta?.size_bytes || 0);
+                payload.duration_ms = Math.max(1000, Math.round(Number(attachment.gif.duration || 2) * 1000));
               } else {
                 throw new Error('附件内容不可用');
               }
@@ -2081,10 +2142,15 @@ export async function dispatchFdbMethod(
                 seedMemoryBlob(`msg${chat.id}-${localMessageArg.id}`, blob);
               }
             }
-            const isImage = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('image/');
-            const isVideo = !attachment.shouldSendAsFile && (attachment.mimeType || blob.type || '').startsWith('video/');
-            const kind = isVoice ? 'voice' : isImage ? 'image' : isVideo ? 'video' : 'file';
-            const fname = attachment.filename || (isVoice ? 'voice.ogg' : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
+            const rawMime = (attachment.mimeType || blob.type || '').toLowerCase();
+            const rawName = (attachment.filename || '').toLowerCase();
+            const isGifFile = !attachment.shouldSendAsFile
+              && (rawMime === 'image/gif' || rawName.endsWith('.gif'));
+            const isImage = !attachment.shouldSendAsFile && !isGifFile && rawMime.startsWith('image/');
+            const isVideo = !attachment.shouldSendAsFile && !isGifFile && rawMime.startsWith('video/');
+            const kind = isVoice ? 'voice' : isGifFile ? 'gif' : isImage ? 'image' : isVideo ? 'video' : 'file';
+            const fname = attachment.filename
+              || (isVoice ? 'voice.ogg' : isGifFile ? 'animation.gif' : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
             const durationMs = attachment.voice?.duration ? Math.max(1000, Math.round(attachment.voice.duration * 1000)) : 0;
 
             let videoMeta: { poster?: Blob; width?: number; height?: number; duration?: number } = {};
@@ -2111,6 +2177,30 @@ export async function dispatchFdbMethod(
               payload.type = 4;
               payload.duration_ms = durationMs || 3000;
               if (attachment.voice?.waveform) payload.waveform = attachment.voice.waveform;
+            } else if (isGifFile) {
+              const dims = attachment.quick || await getImageDimensions(blob);
+              payload.type = 9;
+              payload.kind = 'gif';
+              payload.is_animated = true;
+              payload.is_gif = true;
+              payload.no_sound = true;
+              payload.width = uploaded.width || dims.width || 320;
+              payload.height = uploaded.height || dims.height || 240;
+              payload.duration_ms = Number((uploaded as any).duration_ms || 2000);
+              if (uploaded.file_id) {
+                gifMetaRegistry.set(uploaded.file_id, {
+                  file_id: uploaded.file_id,
+                  url: resolveMediaUrl(uploaded.url),
+                  raw_url: uploaded.url,
+                  thumb_url: uploaded.thumb_url || uploaded.poster_url,
+                  poster_url: uploaded.poster_url || uploaded.thumb_url,
+                  mime_type: uploaded.mime_type || 'video/mp4',
+                  width: payload.width,
+                  height: payload.height,
+                  size_bytes: payload.size_bytes,
+                  file_name: payload.file_name,
+                });
+              }
             } else if (isImage) {
               payload.type = 2;
               const dims = attachment.quick || await getImageDimensions(blob);
@@ -2826,6 +2916,22 @@ export async function dispatchFdbMethod(
       const url = String(p?.url || '');
       const mediaFormat: ApiMediaFormat = p?.mediaFormat ?? ApiMediaFormat.BlobUrl;
       if (!url) return undefined;
+
+      const inlineSvg = getInlineMiniAppSvg(url);
+      if (inlineSvg) {
+        if (mediaFormat === ApiMediaFormat.Text) {
+          return {
+            dataBlob: inlineSvg,
+            mimeType: 'image/svg+xml',
+            fullSize: inlineSvg.length,
+          };
+        }
+        return {
+          dataBlob: new Blob([inlineSvg], { type: 'image/svg+xml' }),
+          mimeType: 'image/svg+xml',
+          fullSize: inlineSvg.length,
+        };
+      }
 
       const baseKey = url.split('?')[0];
       let targetUrl = mediaUrlRegistry.get(url)?.url || mediaUrlRegistry.get(baseKey)?.url;
@@ -3844,30 +3950,65 @@ export async function dispatchFdbMethod(
       const path = fnName === 'searchGifs'
         ? `/api/v1/gifs/search?q=${encodeURIComponent(q)}`
         : '/api/v1/gifs/saved';
-      const res = await fdbClient.apiFetch<{ gifs?: any[] }>(path).catch(() => ({ gifs: [] }));
-      const gifs = (res?.gifs || []).map((g: any) => {
-        const gid = String(g.gif_id);
-        const resolved = resolveMediaUrl(g.url || '');
+      const res = await fdbClient.apiFetch<{ gifs?: any[]; items?: any[] }>(path)
+        .catch(() => ({} as { gifs?: any[]; items?: any[] }));
+      const rawList = Array.isArray(res?.gifs) ? res.gifs : (Array.isArray(res?.items) ? res.items : []);
+      const gifs = rawList.map((g: any) => {
+        const gid = String(g.gif_id || g.id || g.file_id || '');
+        const rawUrl = String(g.url || '');
+        const resolved = resolveMediaUrl(rawUrl);
+        const rawThumb = String(g.thumb_url || g.poster_url || '');
+        const resolvedThumb = rawThumb ? resolveMediaUrl(rawThumb) : '';
+        const lowerPath = resolved.split('?')[0].toLowerCase();
+        const rawMime = String(g.mime_type || '').toLowerCase();
+        const isVideoMime = rawMime.startsWith('video/')
+          || (!rawMime && (lowerPath.endsWith('.mp4') || lowerPath.endsWith('.webm')));
+        const finalMime = isVideoMime ? (rawMime || 'video/mp4') : (rawMime || 'image/gif');
+        const ext = finalMime.includes('mp4') ? 'mp4' : (finalMime.includes('webm') ? 'webm' : 'gif');
+        const fileName = String(g.file_name || g.title || `${gid}.${ext}`);
+        const width = Number(g.width || 240);
+        const height = Number(g.height || 180);
+        const sizeBytes = Number(g.size_bytes || 4096);
+
         if (resolved) {
-          registerMediaUrl(`document${gid}`, resolved, g.mime_type || 'image/gif');
-          registerMediaUrl(`document${gid}?size=m`, resolved, g.mime_type || 'image/gif');
-          registerMediaUrl(`document${gid}?size=x`, resolved, g.mime_type || 'image/gif');
+          registerMediaUrl(`document${gid}`, resolved, finalMime);
+          if (isVideoMime) {
+            registerDirectStreamUrl(`document${gid}`, resolved);
+          }
+          const previewUrl = resolvedThumb || resolved;
+          const previewMime = resolvedThumb ? 'image/jpeg' : finalMime;
+          registerMediaUrl(`document${gid}?size=m`, previewUrl, previewMime);
+          registerMediaUrl(`document${gid}?size=x`, previewUrl, previewMime);
         }
+        gifMetaRegistry.set(gid, {
+          file_id: g.file_id ? String(g.file_id) : undefined,
+          url: resolved,
+          raw_url: rawUrl,
+          thumb_url: rawThumb || undefined,
+          poster_url: (g.poster_url || rawThumb || undefined) as string | undefined,
+          mime_type: finalMime,
+          width,
+          height,
+          size_bytes: sizeBytes,
+          file_name: fileName,
+        });
         return {
           mediaType: 'video' as const,
           id: gid,
-          mimeType: g.mime_type || 'image/gif',
-          duration: 2,
-          fileName: `${gid}.gif`,
-          size: Number(g.size_bytes || 4096),
-          width: Number(g.width || 160),
-          height: Number(g.height || 120),
+          mimeType: finalMime,
+          duration: Math.max(1, Math.round(Number(g.duration_ms || 2000) / 1000)),
+          fileName,
+          size: sizeBytes,
+          width,
+          height,
           isGif: true,
+          noSound: true,
+          supportsStreaming: isVideoMime,
         };
       });
       return fnName === 'searchGifs'
         ? { gifs, nextOffset: '' }
-        : { hash: `fdb_gifs_${gifs.length}`, gifs };
+        : { hash: `fdb_gifs_${gifs.length}_${gifs[0]?.id || ''}`, gifs };
     }
 
     case 'saveGif': {
@@ -3877,18 +4018,23 @@ export async function dispatchFdbMethod(
         if (p?.shouldUnsave) {
           await fdbClient.apiFetch(`/api/v1/gifs/saved/${encodeURIComponent(gid)}`, { method: 'DELETE' }).catch(() => undefined);
         } else {
+          const meta = gifMetaRegistry.get(gid);
           const reg = mediaUrlRegistry.get(`document${gid}`);
-          if (reg?.url) {
+          const targetUrl = meta?.raw_url || meta?.url || reg?.url || '';
+          if (targetUrl) {
             await fdbClient.apiFetch('/api/v1/gifs/saved', {
               method: 'POST',
               body: JSON.stringify({
                 gif_id: gid,
-                title: video?.fileName || gid,
-                url: reg.url,
-                mime_type: video?.mimeType || 'image/gif',
-                width: video?.width || 160,
-                height: video?.height || 120,
-                size_bytes: video?.size || 0,
+                file_id: meta?.file_id || undefined,
+                title: video?.fileName || meta?.file_name || gid,
+                url: targetUrl,
+                thumb_url: meta?.thumb_url || undefined,
+                mime_type: video?.mimeType || meta?.mime_type || reg?.mimeType || 'video/mp4',
+                is_animated: true,
+                width: video?.width || meta?.width || 240,
+                height: video?.height || meta?.height || 180,
+                size_bytes: video?.size || meta?.size_bytes || 0,
               }),
             }).catch(() => undefined);
           }
@@ -4232,6 +4378,88 @@ export async function dispatchFdbMethod(
       return docIds.map((id) => BUILTIN_STICKER_BY_ID.get(id)).filter(Boolean);
     }
 
+    // --- Official Mini Apps (Attach Menu & Side Menu WebViews, synced with Admin Console) ---
+    case 'loadAttachBots':
+    case 'fetchAttachMenuBots': {
+      if (!fdbClient.isAuthenticated()) return undefined;
+      const res = await fdbClient.apiFetch<{ items?: GoMiniApp[]; mini_apps?: GoMiniApp[]; apps?: GoMiniApp[] }>(
+        '/api/v1/mini-apps',
+      ).catch(() => ({} as { items?: GoMiniApp[]; mini_apps?: GoMiniApp[]; apps?: GoMiniApp[] }));
+      const rawItems = Array.isArray(res?.items)
+        ? res.items
+        : (Array.isArray(res?.mini_apps) ? res.mini_apps : (Array.isArray(res?.apps) ? res.apps : []));
+      const { bots, users, hash } = syncMiniAppsCatalog(rawItems, fdbClient.currentUser?.role);
+      for (const botUser of users) {
+        fdbClient.emit({
+          '@type': 'updateUser',
+          id: botUser.id,
+          user: botUser,
+        });
+      }
+      return { hash, bots };
+    }
+
+    case 'loadAttachBot': {
+      const botId = String(p?.bot?.id || '');
+      const res = await fdbClient.apiFetch<{ items?: GoMiniApp[]; mini_apps?: GoMiniApp[] }>('/api/v1/mini-apps')
+        .catch(() => ({} as { items?: GoMiniApp[]; mini_apps?: GoMiniApp[] }));
+      const rawItems = Array.isArray(res?.items) ? res.items : (Array.isArray(res?.mini_apps) ? res.mini_apps : []);
+      const { bots, users } = syncMiniAppsCatalog(rawItems, fdbClient.currentUser?.role);
+      for (const botUser of users) {
+        fdbClient.emit({ '@type': 'updateUser', id: botUser.id, user: botUser });
+      }
+      const found = bots[botId];
+      return found ? { bot: found } : undefined;
+    }
+
+    case 'fetchBotApp': {
+      const botId = String(p?.bot?.id || '');
+      const app = getMiniAppByBotId(botId);
+      if (!app) return undefined;
+      const displayName = getMiniAppDisplayName(app);
+      return {
+        id: String(app.id),
+        accessHash: botId,
+        shortName: app.short_name || displayName,
+        title: displayName,
+        description: app.description || '',
+        botId,
+      };
+    }
+
+    case 'requestSimpleWebView':
+    case 'requestWebView':
+    case 'requestMainWebView':
+    case 'requestAppWebView': {
+      const botId = String(p?.bot?.id || p?.app?.botId || '');
+      const app = getMiniAppByBotId(botId);
+      const targetUrl = String(p?.url || app?.url || '').trim();
+      if (!targetUrl) return undefined;
+
+      if (app?.open_mode === 'external_browser' && typeof window !== 'undefined') {
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        return undefined;
+      }
+
+      const isFs = Boolean(p?.isFullscreen || p?.mode === 'fullscreen' || isMiniAppFullscreenMode(app?.open_mode));
+      return {
+        url: targetUrl,
+        queryId: `fdb_wa_${Date.now()}`,
+        isFullscreen: isFs,
+        isFullScreen: isFs,
+        isSameOrigin: false,
+      };
+    }
+
+    case 'toggleAttachBot': {
+      const botId = String(p?.bot?.id || '');
+      if (botId) {
+        setMiniAppHiddenLocally(botId, p?.isEnabled === false);
+        fdbClient.emit({ '@type': 'updateAttachMenuBots' });
+      }
+      return true;
+    }
+
     // --- Safe Empty Returns for Non-IM / Telegram-Only Subsystems (Zero Console Errors) ---
     case 'fetchTopInlineBots':
     case 'fetchTopBotApps':
@@ -4239,7 +4467,6 @@ export async function dispatchFdbMethod(
     case 'fetchDefaultStatusEmojis':
     case 'fetchCollectibleEmojiStatuses':
     case 'fetchAvailableEffects':
-    case 'fetchAttachMenuBots':
     case 'fetchAllStories':
     case 'fetchPeerStories':
     case 'fetchPeerStoriesByIds':

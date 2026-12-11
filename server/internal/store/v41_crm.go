@@ -247,6 +247,9 @@ func (m *MemoryStore) SearchAdminUsersCRM(_ context.Context, filter models.Admin
 
 	matched := make([]models.AdminUserCRMRow, 0)
 	for _, u := range m.users {
+		if models.IsSystemUser(u.UID, u.Role) {
+			continue
+		}
 		if uidSet != nil {
 			if _, ok := uidSet[u.UID]; !ok {
 				continue
@@ -333,7 +336,7 @@ func (m *MemoryStore) BatchSetUserMute(_ context.Context, uids []string, mutedUn
 	trimmedReason := strings.TrimSpace(reason)
 	for _, uid := range uids {
 		u, ok := m.users[uid]
-		if !ok {
+		if !ok || models.IsSystemUser(u.UID, u.Role) {
 			continue
 		}
 		if mutedUntil == nil {
@@ -357,7 +360,7 @@ func (m *MemoryStore) BatchSetUserStatus(_ context.Context, uids []string, statu
 	trimmedReason := strings.TrimSpace(reason)
 	for _, uid := range uids {
 		u, ok := m.users[uid]
-		if !ok {
+		if !ok || models.IsSystemUser(u.UID, u.Role) {
 			continue
 		}
 		u.Status = trimmedStatus
@@ -377,7 +380,7 @@ func (m *MemoryStore) BatchSetUsernameLock(_ context.Context, uids []string, loc
 	affected := 0
 	for _, uid := range uids {
 		u, ok := m.users[uid]
-		if !ok {
+		if !ok || models.IsSystemUser(u.UID, u.Role) {
 			continue
 		}
 		u.UsernameLocked = locked
@@ -410,9 +413,12 @@ func (m *MemoryStore) BatchClearUserChatHistory(_ context.Context, uids []string
 	}
 	uidSet := make(map[string]struct{}, len(uids))
 	for _, uid := range uids {
-		if uid != "" {
+		if uid != "" && uid != models.SystemServiceUID {
 			uidSet[uid] = struct{}{}
 		}
+	}
+	if len(uidSet) == 0 {
+		return []models.ClearedChannel{}, nil
 	}
 
 	now := time.Now().UTC()
@@ -710,7 +716,7 @@ func (s *PostgresStore) AdminUpdateUserExtra(ctx context.Context, uid string, pa
 }
 
 func (s *PostgresStore) SearchAdminUsersCRM(ctx context.Context, filter models.AdminUserCRMFilter) ([]models.AdminUserCRMRow, int, error) {
-	where := make([]string, 0, 8)
+	where := []string{"u.role <> 'system'", "u.uid <> 'sys_777000'"}
 	args := make([]any, 0, 12)
 	idx := 1
 
@@ -887,10 +893,10 @@ func (s *PostgresStore) BatchSetUserMute(ctx context.Context, uids []string, mut
 		return 0, nil
 	}
 	if mutedUntil == nil {
-		tag, err := s.pool.Exec(ctx, `UPDATE users SET muted_until = NULL, muted_reason = '' WHERE uid = ANY($1)`, uids)
+		tag, err := s.pool.Exec(ctx, `UPDATE users SET muted_until = NULL, muted_reason = '' WHERE uid = ANY($1) AND role <> 'system' AND uid <> 'sys_777000'`, uids)
 		return int(tag.RowsAffected()), err
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE users SET muted_until = $2, muted_reason = $3 WHERE uid = ANY($1)`, uids, mutedUntil.UTC(), strings.TrimSpace(reason))
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET muted_until = $2, muted_reason = $3 WHERE uid = ANY($1) AND role <> 'system' AND uid <> 'sys_777000'`, uids, mutedUntil.UTC(), strings.TrimSpace(reason))
 	return int(tag.RowsAffected()), err
 }
 
@@ -901,10 +907,10 @@ func (s *PostgresStore) BatchSetUserStatus(ctx context.Context, uids []string, s
 	status = strings.TrimSpace(status)
 	reason = strings.TrimSpace(reason)
 	if status == "active" {
-		tag, err := s.pool.Exec(ctx, `UPDATE users SET status = 'active', disabled_reason = '' WHERE uid = ANY($1)`, uids)
+		tag, err := s.pool.Exec(ctx, `UPDATE users SET status = 'active', disabled_reason = '' WHERE uid = ANY($1) AND role <> 'system' AND uid <> 'sys_777000'`, uids)
 		return int(tag.RowsAffected()), err
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE users SET status = $2, disabled_reason = CASE WHEN $3 <> '' THEN $3 ELSE disabled_reason END WHERE uid = ANY($1)`, uids, status, reason)
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET status = $2, disabled_reason = CASE WHEN $3 <> '' THEN $3 ELSE disabled_reason END WHERE uid = ANY($1) AND role <> 'system' AND uid <> 'sys_777000'`, uids, status, reason)
 	return int(tag.RowsAffected()), err
 }
 
@@ -912,11 +918,18 @@ func (s *PostgresStore) BatchSetUsernameLock(ctx context.Context, uids []string,
 	if len(uids) == 0 {
 		return 0, nil
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE users SET username_locked = $2 WHERE uid = ANY($1)`, uids, locked)
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET username_locked = $2 WHERE uid = ANY($1) AND role <> 'system' AND uid <> 'sys_777000'`, uids, locked)
 	return int(tag.RowsAffected()), err
 }
 
 func (s *PostgresStore) BatchClearUserChatHistory(ctx context.Context, uids []string, scope string, keepAudit bool, clearedBy, reason string) ([]models.ClearedChannel, error) {
+	cleanUIDs := make([]string, 0, len(uids))
+	for _, uid := range uids {
+		if uid != "" && uid != models.SystemServiceUID {
+			cleanUIDs = append(cleanUIDs, uid)
+		}
+	}
+	uids = cleanUIDs
 	if len(uids) == 0 {
 		return []models.ClearedChannel{}, nil
 	}

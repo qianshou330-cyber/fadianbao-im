@@ -1049,10 +1049,13 @@ func (m *MemoryStore) GetDashboardStats(_ context.Context) (models.DashboardStat
 	todayStr := now.Format("2006-01-02")
 
 	stats := models.DashboardStats{
-		TotalUsers:   len(m.users),
 		StickerPacks: len(m.stickerPacks),
 	}
 	for _, u := range m.users {
+		if models.IsSystemUser(u.UID, u.Role) {
+			continue
+		}
+		stats.TotalUsers++
 		if u.Status == "active" {
 			stats.ActiveUsers++
 		}
@@ -1071,6 +1074,9 @@ func (m *MemoryStore) GetDashboardStats(_ context.Context) (models.DashboardStat
 	dayMsgs := make(map[string]int)
 	dayUsers := make(map[string]int)
 	for _, u := range m.users {
+		if models.IsSystemUser(u.UID, u.Role) {
+			continue
+		}
 		dayUsers[u.CreatedAt.Format("2006-01-02")]++
 	}
 	for _, msg := range m.messages {

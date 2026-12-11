@@ -203,6 +203,15 @@ func (s *liveSession) getClientMeta() (apiID int, deviceModel, systemVersion, ap
 	return s.APIID, s.DeviceModel, s.SystemVersion, s.AppVersion, s.Platform, s.CreatedAt, s.DBSessionID
 }
 
+func (s *liveSession) getDeviceInfo() (deviceModel, systemVersion string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.DeviceModel, s.SystemVersion
+}
+
 func (s *liveSession) setDBSessionID(sid string) {
 	if s == nil {
 		return
@@ -531,7 +540,7 @@ func (g *Gateway) isFeatureAllowed(ctx context.Context, me *models.User, key str
 	if err != nil {
 		return true
 	}
-	if me != nil && models.IsAdminRole(me.Role) && settings.AdminBypassFlags {
+	if !models.IsGlobalNonBypassFlag(key) && me != nil && models.IsAdminRole(me.Role) && settings.AdminBypassFlags {
 		return true
 	}
 	return settings.Features.IsEnabled(key)
@@ -1730,6 +1739,10 @@ func (b *bufferedConn) Recv(ctx context.Context, buf *bin.Buffer) error {
 
 // dispatchRPC routes decoded Layer 236 RPC method type IDs to domain handlers.
 func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
+	// 0. Official Mini Apps (AttachMenu, WebView, BotApp, PopularAppBots)
+	if res, handled, err := g.handleMiniAppsRPC(r, id); handled {
+		return res, err
+	}
 	// 1. System, Config, LangPack & Bootstrap RPCs
 	if res, handled, err := g.handleSystemRPC(r, id); handled {
 		return res, err

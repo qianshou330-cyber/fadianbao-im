@@ -1,0 +1,1198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>发电报 — 安全、流畅、可控的企业级私密沟通平台</title>
+  <meta name="description" content="发电报是一款面向企业与专业团队打造的安全、流畅、可控的私密沟通平台，覆盖电脑桌面、手机与网页全端实时协同。" />
+  <style>
+    :root {
+      --bg: #07090d;
+      --bg-elev: #0e121a;
+      --bg-card: rgba(18, 22, 32, 0.78);
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f5f7fb;
+      --text-muted: #98a2b3;
+      --text-subtle: #667085;
+      --accent: #38bdf8;
+      --accent-2: #6366f1;
+      --accent-glow: rgba(56, 189, 248, 0.22);
+      --emerald: #34d399;
+      --radius-lg: 24px;
+      --radius-md: 16px;
+      --max-w: 1120px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+        "Microsoft YaHei", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(900px 500px at 50% -10%, rgba(56, 189, 248, 0.14), transparent 70%),
+        radial-gradient(700px 420px at 85% 20%, rgba(99, 102, 241, 0.11), transparent 70%),
+        radial-gradient(600px 380px at 12% 65%, rgba(16, 185, 129, 0.07), transparent 70%),
+        var(--bg);
+      line-height: 1.65;
+      overflow-x: hidden;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    /* Navigation */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      background: rgba(7, 9, 13, 0.72);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 17px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(180deg, #2d3036 0%, #121418 55%, #07080a 100%);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      font-size: 14px;
+      color: var(--text-muted);
+    }
+
+    .nav-links a {
+      transition: color 0.18s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .nav-pill {
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #bae6fd;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      white-space: nowrap;
+    }
+
+    /* Layout Container */
+    .container {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 84px 0 68px;
+      text-align: center;
+      position: relative;
+    }
+
+    .hero-emblem-shell {
+      position: relative;
+      width: 124px;
+      height: 124px;
+      margin: 0 auto 30px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .hero-emblem-glow {
+      position: absolute;
+      inset: -18px;
+      border-radius: 40px;
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.34) 0%, rgba(99, 102, 241, 0.14) 45%, transparent 72%);
+      filter: blur(18px);
+      animation: emblemBreath 4.2s ease-in-out infinite;
+      pointer-events: none;
+    }
+
+    .hero-emblem-card {
+      position: relative;
+      width: 112px;
+      height: 112px;
+      border-radius: 28px;
+      background: linear-gradient(160deg, #2d3138 0%, #14171d 55%, #07080b 100%);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow:
+        0 26px 60px rgba(0, 0, 0, 0.65),
+        inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .hero-emblem-svg {
+      width: 112px;
+      height: 112px;
+      display: block;
+    }
+
+    /* Style 3: Soar Flyby continuous motion */
+    .plane-group {
+      transform-origin: 56px 56px;
+      animation: soarFlyby 3.6s cubic-bezier(0.36, 0.08, 0.24, 1) infinite;
+    }
+
+    .wind-streak {
+      stroke-dasharray: 28;
+      stroke-dashoffset: 28;
+      animation: streakTrail 3.6s ease-out infinite;
+    }
+
+    .card-sheen {
+      animation: sheenSweep 3.6s ease-in-out infinite;
+    }
+
+    @keyframes emblemBreath {
+      0%, 100% { opacity: 0.7; transform: scale(0.96); }
+      50% { opacity: 1; transform: scale(1.06); }
+    }
+
+    @keyframes soarFlyby {
+      0% { transform: translate(0px, 0px) scale(1) rotate(0deg); opacity: 1; }
+      22% { transform: translate(-4px, 4px) scale(0.95) rotate(-3deg); opacity: 1; }
+      46% { transform: translate(44px, -44px) scale(0.86) rotate(4deg); opacity: 0; }
+      52% { transform: translate(-46px, 46px) scale(0.82) rotate(-2deg); opacity: 0; }
+      74% { transform: translate(2px, -2px) scale(1.03) rotate(1deg); opacity: 1; }
+      88%, 100% { transform: translate(0px, 0px) scale(1) rotate(0deg); opacity: 1; }
+    }
+
+    @keyframes streakTrail {
+      0%, 18% { stroke-dashoffset: 28; opacity: 0; }
+      32% { stroke-dashoffset: 0; opacity: 0.72; }
+      50%, 100% { stroke-dashoffset: -28; opacity: 0; }
+    }
+
+    @keyframes sheenSweep {
+      0%, 60% { transform: translateX(-140px) skewX(-22deg); opacity: 0; }
+      78% { transform: translateX(0px) skewX(-22deg); opacity: 0.24; }
+      100% { transform: translateX(140px) skewX(-22deg); opacity: 0; }
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      color: #cbd5e1;
+      margin-bottom: 22px;
+    }
+
+    .hero-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 10px var(--emerald);
+    }
+
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 54px);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.18;
+      margin-bottom: 18px;
+      background: linear-gradient(180deg, #ffffff 10%, #cbd5e1 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero-sub {
+      max-width: 680px;
+      margin: 0 auto 34px;
+      font-size: clamp(15px, 2vw, 18px);
+      color: var(--text-muted);
+      line-height: 1.75;
+    }
+
+    .platform-badges {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 26px;
+    }
+
+    .platform-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      font-size: 14px;
+      font-weight: 500;
+      color: #e2e8f0;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+
+    .platform-badge svg {
+      width: 16px;
+      height: 16px;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .hero-note {
+      font-size: 13px;
+      color: var(--text-subtle);
+    }
+
+    /* Section Header */
+    section {
+      padding: 68px 0;
+    }
+
+    .section-head {
+      text-align: center;
+      max-width: 680px;
+      margin: 0 auto 44px;
+    }
+
+    .section-kicker {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      color: var(--accent);
+      margin-bottom: 10px;
+    }
+
+    .section-head h2 {
+      font-size: clamp(24px, 3.6vw, 36px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+    }
+
+    .section-head p {
+      color: var(--text-muted);
+      font-size: 15px;
+    }
+
+    /* 6 Core Values Grid */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .feature-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 28px;
+      transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .feature-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(360px 180px at 0% 0%, rgba(56, 189, 248, 0.08), transparent 70%);
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      pointer-events: none;
+    }
+
+    .feature-card:hover {
+      transform: translateY(-4px);
+      border-color: var(--border-strong);
+      box-shadow: 0 24px 50px rgba(0, 0, 0, 0.38);
+    }
+
+    .feature-card:hover::before {
+      opacity: 1;
+    }
+
+    .feature-icon {
+      width: 46px;
+      height: 46px;
+      border-radius: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 18px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.24);
+      color: var(--accent);
+    }
+
+    .feature-card:nth-child(2) .feature-icon {
+      background: rgba(99, 102, 241, 0.14);
+      border-color: rgba(99, 102, 241, 0.28);
+      color: #a5b4fc;
+    }
+
+    .feature-card:nth-child(3) .feature-icon {
+      background: rgba(16, 185, 129, 0.13);
+      border-color: rgba(16, 185, 129, 0.28);
+      color: var(--emerald);
+    }
+
+    .feature-card:nth-child(4) .feature-icon {
+      background: rgba(245, 158, 11, 0.13);
+      border-color: rgba(245, 158, 11, 0.28);
+      color: #fbbf24;
+    }
+
+    .feature-card:nth-child(5) .feature-icon {
+      background: rgba(236, 72, 153, 0.13);
+      border-color: rgba(236, 72, 153, 0.26);
+      color: #f472b6;
+    }
+
+    .feature-card:nth-child(6) .feature-icon {
+      background: rgba(14, 165, 233, 0.13);
+      border-color: rgba(14, 165, 233, 0.28);
+      color: #7dd3fc;
+    }
+
+    .feature-card h3 {
+      font-size: 18px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      color: #ffffff;
+    }
+
+    .feature-card p {
+      font-size: 14px;
+      color: var(--text-muted);
+      line-height: 1.72;
+    }
+
+    .feature-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    .feature-tag {
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+    }
+
+    /* Gallery */
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .shot-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      cursor: zoom-in;
+      transition: transform 0.22s ease, border-color 0.22s ease;
+    }
+
+    .shot-card:hover {
+      transform: translateY(-4px);
+      border-color: var(--border-strong);
+    }
+
+    .shot-media {
+      background: linear-gradient(180deg, #131823 0%, #0a0d14 100%);
+      height: 250px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      overflow: hidden;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .shot-media img {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border-radius: 12px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+      transition: transform 0.3s ease;
+    }
+
+    .shot-card:hover .shot-media img {
+      transform: scale(1.03);
+    }
+
+    .shot-meta {
+      padding: 18px 20px 20px;
+    }
+
+    .shot-platform {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+      margin-bottom: 8px;
+    }
+
+    .shot-meta h3 {
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    .shot-meta p {
+      font-size: 13px;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    /* Timeline */
+    .timeline {
+      position: relative;
+      max-width: 860px;
+      margin: 0 auto;
+      padding-left: 28px;
+    }
+
+    .timeline::before {
+      content: "";
+      position: absolute;
+      left: 7px;
+      top: 10px;
+      bottom: 10px;
+      width: 2px;
+      background: linear-gradient(180deg, var(--accent), rgba(99, 102, 241, 0.45), rgba(255, 255, 255, 0.08));
+    }
+
+    .tl-item {
+      position: relative;
+      margin-bottom: 24px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 24px 26px;
+    }
+
+    .tl-item:last-child {
+      margin-bottom: 0;
+    }
+
+    .tl-dot {
+      position: absolute;
+      left: -28px;
+      top: 26px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--bg);
+      border: 3px solid var(--accent);
+      box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.14);
+    }
+
+    .tl-item.is-latest {
+      border-color: rgba(56, 189, 248, 0.34);
+      background: linear-gradient(180deg, rgba(16, 26, 40, 0.92), rgba(14, 18, 26, 0.85));
+    }
+
+    .tl-item.is-latest .tl-dot {
+      background: var(--accent);
+      border-color: #e0f2fe;
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.65);
+    }
+
+    .tl-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .tl-title {
+      font-size: 18px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .tl-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+    }
+
+    .tl-stage {
+      font-size: 12px;
+      color: var(--text-subtle);
+    }
+
+    .tl-list {
+      list-style: none;
+      display: grid;
+      gap: 8px;
+    }
+
+    .tl-list li {
+      position: relative;
+      padding-left: 18px;
+      font-size: 14px;
+      color: #cbd5e1;
+      line-height: 1.68;
+    }
+
+    .tl-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 10px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      opacity: 0.8;
+    }
+
+    /* Footer Consultant Card */
+    .footer-cta {
+      padding: 40px 0 76px;
+    }
+
+    .cta-box {
+      background: linear-gradient(135deg, rgba(20, 29, 44, 0.92), rgba(14, 17, 25, 0.92));
+      border: 1px solid var(--border-strong);
+      border-radius: 28px;
+      padding: 44px 32px;
+      text-align: center;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.45);
+    }
+
+    .cta-box h2 {
+      font-size: clamp(22px, 3vw, 30px);
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+
+    .cta-box p {
+      max-width: 580px;
+      margin: 0 auto 22px;
+      font-size: 15px;
+      color: var(--text-muted);
+    }
+
+    .cta-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 24px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-size: 14px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+
+    .footer-meta {
+      margin-top: 28px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-subtle);
+    }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(5, 7, 11, 0.9);
+      backdrop-filter: blur(10px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+
+    .lightbox.open {
+      display: flex;
+    }
+
+    .lightbox-inner {
+      max-width: 960px;
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .lightbox img {
+      max-width: 100%;
+      max-height: 78vh;
+      border-radius: 16px;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.7);
+    }
+
+    .lightbox-caption {
+      font-size: 14px;
+      color: #e2e8f0;
+      text-align: center;
+    }
+
+    @media (max-width: 960px) {
+      .features-grid,
+      .gallery-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .nav-links {
+        display: none;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .hero {
+        padding: 58px 0 48px;
+      }
+      section {
+        padding: 48px 0;
+      }
+      .features-grid,
+      .gallery-grid {
+        grid-template-columns: 1fr;
+      }
+      .cta-box {
+        padding: 32px 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M21 3L3 10.5L10 13.2L12.8 20.5L21 3Z" fill="#FFFFFF" />
+            <path d="M10 13.2L21 3L12.8 20.5L10 13.2Z" fill="#CBD5E1" />
+          </svg>
+        </span>
+        <span>发电报</span>
+      </a>
+      <nav class="nav-links" aria-label="页面导航">
+        <a href="#features">核心价值</a>
+        <a href="#gallery">实景界面</a>
+        <a href="#timeline">更新历程</a>
+        <a href="#contact">专属服务</a>
+      </nav>
+      <span class="nav-pill">企业级私密沟通平台</span>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-emblem-shell" aria-label="发电报动态品牌徽标">
+          <div class="hero-emblem-glow"></div>
+          <div class="hero-emblem-card">
+            <svg class="hero-emblem-svg" viewBox="0 0 112 112" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="planeTop" x1="26" y1="24" x2="86" y2="82" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#FFFFFF" />
+                  <stop offset="100%" stop-color="#E2E8F0" />
+                </linearGradient>
+                <linearGradient id="planeShadow" x1="48" y1="56" x2="72" y2="86" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#94A3B8" />
+                  <stop offset="100%" stop-color="#CBD5E1" />
+                </linearGradient>
+                <linearGradient id="sheenGrad" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0" />
+                  <stop offset="50%" stop-color="#FFFFFF" stop-opacity="1" />
+                  <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+              <rect class="card-sheen" x="28" y="-10" width="44" height="132" fill="url(#sheenGrad)" opacity="0" />
+              <line class="wind-streak" x1="24" y1="86" x2="46" y2="64" stroke="#E2E8F0" stroke-width="2.4" stroke-linecap="round" />
+              <line class="wind-streak" x1="34" y1="90" x2="50" y2="74" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round" />
+              <g class="plane-group">
+                <path d="M84.5 29.5L26.5 52.8L48.5 61.6L84.5 29.5Z" fill="url(#planeTop)" />
+                <path d="M84.5 29.5L48.5 61.6L55.6 82.8L84.5 29.5Z" fill="#F1F5F9" />
+                <path d="M48.5 61.6L55.6 82.8L63.5 67.8L48.5 61.6Z" fill="url(#planeShadow)" />
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="hero-eyebrow">
+          <span class="hero-dot"></span>
+          <span>专为高隐私、高效率组织打造的专属即时通讯</span>
+        </div>
+
+        <h1>发电报<br />安全、流畅、可控的企业级私密沟通平台</h1>
+
+        <p class="hero-sub">
+          告别繁琐配置与信息外泄焦虑。发电报以简洁克制的现代设计，为企业与高信任团队提供
+          全平台实时同步、防转发防泄密、内置企业小程序与精细化权限管控的一站式沟通体验。
+        </p>
+
+        <div class="platform-badges" aria-label="全平台覆盖">
+          <span class="platform-badge">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="3" width="20" height="14" rx="2" />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+            Windows 桌面端
+          </span>
+          <span class="platform-badge">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="6" y="2" width="12" height="20" rx="2.5" />
+              <path d="M10 18h4" />
+            </svg>
+            Android 移动端
+          </span>
+          <span class="platform-badge">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="6" y="2" width="12" height="20" rx="2.5" />
+              <circle cx="12" cy="18" r="0.8" fill="currentColor" />
+            </svg>
+            iOS 移动端
+          </span>
+          <span class="platform-badge">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="10" />
+              <path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+            </svg>
+            免安装网页端
+          </span>
+        </div>
+
+        <p class="hero-note">全端消息毫秒级同步 · 专属部署可控可管 · 仅向企业与受邀客户提供</p>
+      </div>
+    </section>
+
+    <!-- 6 Core Values -->
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">核心优势</span>
+          <h2>六大核心价值，重塑私密沟通体验</h2>
+          <p>每一项能力都源自真实企业沟通场景的反复打磨，让日常协作顺手，让管理边界清晰。</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="5" y="2" width="14" height="20" rx="2" />
+                <path d="M12 18h.01" />
+              </svg>
+            </div>
+            <h3>极简 +86 快捷登录</h3>
+            <p>
+              打开应用直接输入中国大陆手机号即可快速验证登录，新成员首次验证自动完成建号；
+              配合专属 6 位邀请码，注册成功即自动关联对应专属顾问，告别繁琐加人步骤。
+            </p>
+            <div class="feature-tags">
+              <span class="feature-tag">一键验证</span>
+              <span class="feature-tag">邀请码直连顾问</span>
+              <span class="feature-tag">零门槛上手</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+            </div>
+            <h3>防转发防泄密与隐私保护</h3>
+            <p>
+              支持单聊与群聊开启内容保护，严禁转发、复制与另存敏感图文；默认隐藏成员手机号、
+              阻断群内陌生人私加挖人，并提供重要消息防撤回留痕，全方位守卫核心业务信息。
+            </p>
+            <div class="feature-tags">
+              <span class="feature-tag">禁止转发保存</span>
+              <span class="feature-tag">防撤回留痕</span>
+              <span class="feature-tag">防群内挖人</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+            </div>
+            <h3>群 3 天 / 私聊 30 天自动清理</h3>
+            <p>
+              内置贴心的定时自动清理机制，默认群聊历史保留 3 天、私聊记录保留 30 天，
+              到期自动平滑释放存储空间并减少历史数据沉淀风险，企业管理员亦可按需灵活调整保留周期。
+            </p>
+            <div class="feature-tags">
+              <span class="feature-tag">默认群 3 天</span>
+              <span class="feature-tag">默认私聊 30 天</span>
+              <span class="feature-tag">周期可配</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01" />
+              </svg>
+            </div>
+            <h3>282 枚本地动图与多语种翻译</h3>
+            <p>
+              内置 282 枚精选高质量动态贴纸，离线零延迟秒开，动图发送后即刻流畅循环播放并自动归档至常用动图库；
+              同时支持跨语种消息一键精准翻译，跨地区业务沟通畅通无阻。
+            </p>
+            <div class="feature-tags">
+              <span class="feature-tag">282 枚内置动图</span>
+              <span class="feature-tag">动图秒播收藏</span>
+              <span class="feature-tag">一键多语翻译</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+              </svg>
+            </div>
+            <h3>内置企业小程序生态</h3>
+            <p>
+              内置专属「应用中心」及自定义小程序入口，在左侧主菜单与聊天附件菜单均可一键直达。
+              企业可随业务需要随时新增、排序或调整可见范围，全端实时生效无需重新安装。
+            </p>
+            <div class="feature-tags">
+              <span class="feature-tag">内置应用中心</span>
+              <span class="feature-tag">菜单一点即达</span>
+              <span class="feature-tag">实时动态配置</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 3v18M4 8h16M4 16h16" />
+                <circle cx="8" cy="8" r="2" fill="currentColor" />
+                <circle cx="16" cy="16" r="2" fill="currentColor" />
+              </svg>
+            </div>
+            <h3>统一后台精细管控与客户管理</h3>
+            <p>
+              独立企业管理后台涵盖近 50 项实时功能开关（含音视频通话按需显隐）、官方蓝标服务通知直达、
+              客户私密备注与名录导出、批量冻结禁言等完备治理能力，让团队运营井然有序。
+            </p>
+            <div class="feature-tags">
+              <span class="feature-tag">全端实时开关</span>
+              <span class="feature-tag">客户备注管理</span>
+              <span class="feature-tag">官方服务通知</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Real UI Gallery -->
+    <section id="gallery">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">实景界面</span>
+          <h2>全端一致的清爽设计与流畅体验</h2>
+          <p>以下均为发电报真实运行界面实拍，点击任意卡片可放大查看细节。</p>
+        </div>
+
+        <div class="gallery-grid">
+          <figure class="shot-card" data-caption="移动端极简 +86 手机号快捷登录界面">
+            <div class="shot-media">
+              <img src="./images/01-mobile-login.jpg" alt="移动端极简手机号快捷登录" loading="lazy" />
+            </div>
+            <figcaption class="shot-meta">
+              <span class="shot-platform">iOS / Android 移动端</span>
+              <h3>极简 +86 快捷登录</h3>
+              <p>打开即输入手机号验证登录，界面清爽纯净，选填邀请码自动关联专属联系人。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card" data-caption="Windows 桌面端黑曜石品牌启航界面">
+            <div class="shot-media">
+              <img src="./images/02-desktop-welcome.jpg" alt="Windows 桌面端欢迎界面" loading="lazy" />
+            </div>
+            <figcaption class="shot-meta">
+              <span class="shot-platform">Windows 桌面端</span>
+              <h3>桌面端优雅启航</h3>
+              <p>沉稳黑曜石视觉与全中文引导，电脑与手机多端实时同步，办公沟通更高效。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card" data-caption="免安装网页端极简快捷登录界面">
+            <div class="shot-media">
+              <img src="./images/03-web-login.jpg" alt="网页端快捷登录界面" loading="lazy" />
+            </div>
+            <figcaption class="shot-meta">
+              <span class="shot-platform">免安装网页端</span>
+              <h3>浏览器即开即用</h3>
+              <p>无需下载安装，任意设备打开浏览器即可登录畅聊，搭配轻盈动态品牌徽标。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card" data-caption="移动端 282 枚内置零延迟动态贴纸面板">
+            <div class="shot-media">
+              <img src="./images/04-stickers-mobile.jpg" alt="移动端 282 枚内置动态贴纸" loading="lazy" />
+            </div>
+            <figcaption class="shot-meta">
+              <span class="shot-platform">内置表情生态</span>
+              <h3>282 枚本地动态贴纸</h3>
+              <p>精选职场日常、欢庆互动等多套动态表情，离线零延迟瞬间加载，表达更生动。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card" data-caption="桌面端动态贴纸、语音消息波形与防撤回保护">
+            <div class="shot-media">
+              <img src="./images/05-desktop-chat-stickers.jpg" alt="桌面端聊天与防撤回留痕界面" loading="lazy" />
+            </div>
+            <figcaption class="shot-meta">
+              <span class="shot-platform">高效私密会话</span>
+              <h3>清晰语音波形与防撤回留痕</h3>
+              <p>语音消息直观播放、动图贴纸流畅展示，重要内容防撤回保留，沟通安心可靠。</p>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card" data-caption="个性化外观主题、聊天壁纸与自动夜间模式">
+            <div class="shot-media">
+              <img src="./images/06-appearance-theme.jpg" alt="外观主题与夜间模式设置" loading="lazy" />
+            </div>
+            <figcaption class="shot-meta">
+              <span class="shot-platform">舒适视觉体验</span>
+              <h3>多彩主题与自动夜间模式</h3>
+              <p>自由切换日间/夜间模式、聊天壁纸、气泡圆角与字体大小，长时间使用同样舒适。</p>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Customer-Facing Update Timeline -->
+    <section id="timeline">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">演进历程</span>
+          <h2>持续精进的产品升级与体验优化</h2>
+          <p>每一次更新都围绕真实客户反馈展开，让稳定性、安全性与日常使用顺手度不断跃升。</p>
+        </div>
+
+        <div class="timeline">
+          <article class="tl-item is-latest">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <div class="tl-head">
+              <div class="tl-title">
+                <span>最新版本 · 动图秒播、小程序生态与官方服务通知全面上线</span>
+                <span class="tl-badge">最新升级</span>
+              </div>
+              <span class="tl-stage">体验跃升</span>
+            </div>
+            <ul class="tl-list">
+              <li>全新「凌空掠影」动态品牌徽标亮相登录页，支持企业后台云端热替换，品牌形象焕然一新。</li>
+              <li>全面升级动图收发与收藏体验：上传或转发动图即刻自动循环流畅播放，并自动沉淀到个人动图历史面板，彻底告别卡顿与文件下载框。</li>
+              <li>语音通话、视频通话与群语音默认全局静默隐藏，企业可随时在后台按需开启并实时同步全端，沟通界面更专注清爽。</li>
+              <li>内置专属「应用中心」小程序生态，左侧菜单与聊天附件入口一点即达，后台调整后秒级生效。</li>
+              <li>全新蓝标只读「发电报 服务通知」专属通道上线，系统重要公告与安全提醒直达每位成员，不再被群消息淹没。</li>
+            </ul>
+          </article>
+
+          <article class="tl-item">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <div class="tl-head">
+              <div class="tl-title">
+                <span>客户隐私进阶与智能翻译升级</span>
+              </div>
+              <span class="tl-stage">精细运营</span>
+            </div>
+            <ul class="tl-list">
+              <li>新增单聊内容防转发、防复制、防保存保护开关，关键对话沟通更有底气。</li>
+              <li>升级多语种智能翻译体验，一键精准翻译外文消息并保留原有排版与重点格式。</li>
+              <li>上线专属客户备注与私密笔记功能，支持在后台按备注快速检索与导出名录，同时全面保护普通成员手机号隐私。</li>
+              <li>完善用户名锁定保护与批量精细管理能力，大幅提升团队日常维护效率。</li>
+            </ul>
+          </article>
+
+          <article class="tl-item">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <div class="tl-head">
+              <div class="tl-title">
+                <span>极简 +86 快捷登录与智能自动清理</span>
+              </div>
+              <span class="tl-stage">安全提效</span>
+            </div>
+            <ul class="tl-list">
+              <li>重构全端登录流程，默认提供简洁直观的中国大陆手机号快捷登录，新用户验证即自动注册并关联邀请顾问。</li>
+              <li>上线群聊 3 天、私聊 30 天默认消息自动清理策略，既保持会话轻快又有效降低历史信息沉淀风险。</li>
+              <li>优化弱网与跨区环境下的消息收发与语音续传体验，弱网重连后待发消息自动补发不丢失。</li>
+            </ul>
+          </article>
+
+          <article class="tl-item">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <div class="tl-head">
+              <div class="tl-title">
+                <span>282 枚本地动态贴纸与群聊防挖人体系</span>
+              </div>
+              <span class="tl-stage">核心筑基</span>
+            </div>
+            <ul class="tl-list">
+              <li>全端内置 282 枚精选动态贴纸，无须等待下载即刻呈现，并支持后台自主上传与分发企业专属表情包。</li>
+              <li>推出完善的群聊防挖人管控：默认关闭非好友陌生人私聊、支持隐藏群成员列表与限制分享群链接，守住客户资产。</li>
+              <li>全面实现简体中文原生界面覆盖，消除外语杂项干扰，全年龄段成员均可轻松上手。</li>
+            </ul>
+          </article>
+
+          <article class="tl-item">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <div class="tl-head">
+              <div class="tl-title">
+                <span>发电报全平台正式启航</span>
+              </div>
+              <span class="tl-stage">初代上线</span>
+            </div>
+            <ul class="tl-list">
+              <li>完成 Windows 桌面端、Android、iOS 与网页端四端协同架构，实现图文、语音、文件、群组投票、协作待办与防撤回留痕等完整通讯能力。</li>
+              <li>同步推出独立企业管理控制台，让权限边界、运行概览与消息审计尽在掌控。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 底部专属顾问联系引导 -->
+    <section id="contact" class="footer-cta">
+      <div class="container">
+        <div class="cta-box">
+          <h2>开启更安全、更顺畅的团队私密沟通</h2>
+          <p>
+            发电报采用面向企业与受邀客户的专属分发机制，不提供公开下载入口，以保障每一次部署与每一位成员的通信环境纯净可控。
+          </p>
+          <div class="cta-pill">
+            <span>如需体验或获取专属企业版安装包，请联系您的专属顾问</span>
+          </div>
+        </div>
+        <div class="footer-meta">
+          © 发电报 · 安全、流畅、可控的企业级私密沟通平台
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="界面大图预览">
+    <div class="lightbox-inner">
+      <img id="lightbox-img" src="" alt="" />
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var box = document.getElementById('lightbox');
+      var boxImg = document.getElementById('lightbox-img');
+      var boxCap = document.getElementById('lightbox-caption');
+      var cards = document.querySelectorAll('.shot-card');
+      cards.forEach(function (card) {
+        card.addEventListener('click', function () {
+          var img = card.querySelector('img');
+          if (!img) return;
+          boxImg.src = img.getAttribute('src') || '';
+          boxImg.alt = img.getAttribute('alt') || '';
+          boxCap.textContent = card.getAttribute('data-caption') || img.getAttribute('alt') || '';
+          box.classList.add('open');
+        });
+      });
+      box.addEventListener('click', function () {
+        box.classList.remove('open');
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') box.classList.remove('open');
+      });
+    })();
+  </script>
+</body>
+</html>

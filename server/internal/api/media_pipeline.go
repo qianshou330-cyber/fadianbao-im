@@ -3,20 +3,23 @@ package api
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
-	_ "image/gif"
+	"image/gif"
 	"image/jpeg"
 	_ "image/png"
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -615,3 +618,284 @@ func relocateMP4MoovFastStart(path string) (bool, bool, error) {
 	}
 	return true, true, nil
 }
+
+// RelocateMP4MoovFastStart is the exported wrapper around relocateMP4MoovFastStart
+// so both REST and MTProto media pipelines produce FastStart streaming MP4 files.
+func RelocateMP4MoovFastStart(path string) (bool, bool, error) {
+	return relocateMP4MoovFastStart(path)
+}
+
+// IsMP4Bytes reports whether raw starts with an ISO-BMFF ftyp box.
+func IsMP4Bytes(raw []byte) bool {
+	return len(raw) >= 12 && string(raw[4:8]) == "ftyp"
+}
+
+// TranscodedGIFResult holds the transcoded silent H.264 MP4 (when available) and JPEG thumbnail.
+type TranscodedGIFResult struct {
+	MP4Bytes    []byte
+	ThumbJPEG   []byte
+	Width       int
+	Height      int
+	DurationSec float64
+	Transcoded  bool // true when ffmpeg produced an H.264 faststart MP4
+	IsMP4       bool // true when MP4Bytes contains a valid MP4 (transcoded or faststart original)
+}
+
+// ExtractGIFInfoAndThumb decodes an animated GIF in pure Go to extract exact dimensions,
+// duration in seconds, and a <= 320px quality-80 JPEG thumbnail of the first frame.
+func ExtractGIFInfoAndThumb(srcBytes []byte) (thumbJPEG []byte, width, height int, durationSec float64) {
+	if len(srcBytes) == 0 {
+		return nil, 0, 0, 0
+	}
+	g, err := gif.DecodeAll(bytes.NewReader(srcBytes))
+	if err == nil && g != nil && len(g.Image) > 0 {
+		if g.Config.Width > 0 && g.Config.Height > 0 {
+			width, height = g.Config.Width, g.Config.Height
+		} else {
+			b := g.Image[0].Bounds()
+			width, height = b.Dx(), b.Dy()
+		}
+		totalCs := 0
+		for _, d := range g.Delay {
+			if d > 0 {
+				totalCs += d
+			} else {
+				totalCs += 10
+			}
+		}
+		if totalCs > 0 {
+			durationSec = float64(totalCs) / 100.0
+		}
+		thumbImg := resizeImageAspect(g.Image[0], 320)
+		if jb, encErr := encodeJPEGBytes(thumbImg, 80); encErr == nil && len(jb) > 0 {
+			thumbJPEG = jb
+		}
+		return thumbJPEG, width, height, durationSec
+	}
+	img, _, decErr := image.Decode(bytes.NewReader(srcBytes))
+	if decErr == nil && img != nil {
+		b := img.Bounds()
+		width, height = b.Dx(), b.Dy()
+		thumbImg := resizeImageAspect(img, 320)
+		if jb, encErr := encodeJPEGBytes(thumbImg, 80); encErr == nil && len(jb) > 0 {
+			thumbJPEG = jb
+		}
+	}
+	return thumbJPEG, width, height, durationSec
+}
+
+func probeVideoMetaFFProbe(ctx context.Context, path string) (w, h int, dur float64) {
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil {
+		return 0, 0, 0
+	}
+	cmd := exec.CommandContext(ctx, ffprobeBin,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=width,height:format=duration",
+		"-of", "json",
+		path,
+	)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return 0, 0, 0
+	}
+	var parsed struct {
+		Streams []struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return 0, 0, 0
+	}
+	if len(parsed.Streams) > 0 {
+		w = parsed.Streams[0].Width
+		h = parsed.Streams[0].Height
+	}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(parsed.Format.Duration), 64); err == nil && d > 0 {
+		dur = d
+	}
+	return w, h, dur
+}
+
+// TranscodeGIFToMP4AndThumb converts an animated GIF (or silent MP4 GIF) into Telegram's
+// canonical silent H.264 FastStart MP4 plus a <=320px JPEG thumbnail using ffmpeg when on PATH,
+// with graceful pure-Go fallback (FastStart relocation for MP4, pure-Go JPEG thumb/meta for GIF)
+// when ffmpeg is unavailable.
+func TranscodeGIFToMP4AndThumb(srcBytes []byte, srcExt string) (*TranscodedGIFResult, error) {
+	if len(srcBytes) == 0 {
+		return nil, fmt.Errorf("empty gif input")
+	}
+	ext := strings.ToLower(strings.TrimSpace(srcExt))
+	if ext == "" {
+		if len(srcBytes) >= 6 && (string(srcBytes[:6]) == "GIF87a" || string(srcBytes[:6]) == "GIF89a") {
+			ext = ".gif"
+		} else if IsMP4Bytes(srcBytes) {
+			ext = ".mp4"
+		} else {
+			ext = ".gif"
+		}
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+
+	res := &TranscodedGIFResult{}
+	// Pure-Go GIF metadata & thumbnail extraction (always fast & available even without ffmpeg)
+	if ext == ".gif" || (len(srcBytes) >= 6 && (string(srcBytes[:6]) == "GIF87a" || string(srcBytes[:6]) == "GIF89a")) {
+		res.ThumbJPEG, res.Width, res.Height, res.DurationSec = ExtractGIFInfoAndThumb(srcBytes)
+	}
+
+	ffmpegBin, lookErr := exec.LookPath("ffmpeg")
+	if lookErr == nil && ffmpegBin != "" {
+		tmpDir, err := os.MkdirTemp("", "fdb-gif-*")
+		if err == nil {
+			defer os.RemoveAll(tmpDir)
+			inPath := filepath.Join(tmpDir, "in"+ext)
+			outPath := filepath.Join(tmpDir, "out.mp4")
+			thumbPath := filepath.Join(tmpDir, "thumb.jpg")
+			if writeErr := os.WriteFile(inPath, srcBytes, 0o600); writeErr == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, ffmpegBin,
+					"-y",
+					"-i", inPath,
+					"-an",
+					"-c:v", "libx264",
+					"-pix_fmt", "yuv420p",
+					"-movflags", "+faststart",
+					"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+					outPath,
+				)
+				if runErr := cmd.Run(); runErr == nil {
+					if mp4Data, readErr := os.ReadFile(outPath); readErr == nil && len(mp4Data) > 0 {
+						res.MP4Bytes = mp4Data
+						res.Transcoded = true
+						res.IsMP4 = true
+						if pw, ph, pdur := probeVideoMetaFFProbe(ctx, outPath); pw > 0 && ph > 0 {
+							res.Width = pw
+							res.Height = ph
+							if pdur > 0 {
+								res.DurationSec = pdur
+							}
+						}
+						thumbCmd := exec.CommandContext(ctx, ffmpegBin,
+							"-y",
+							"-i", outPath,
+							"-vframes", "1",
+							"-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+							"-q:v", "4",
+							thumbPath,
+						)
+						if thumbCmd.Run() == nil {
+							if tb, tErr := os.ReadFile(thumbPath); tErr == nil && len(tb) > 0 {
+								res.ThumbJPEG = tb
+								if res.Width <= 0 || res.Height <= 0 {
+									if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(tb)); cfgErr == nil {
+										res.Width, res.Height = cfg.Width, cfg.Height
+									}
+								}
+							}
+						}
+						if res.DurationSec <= 0 {
+							res.DurationSec = 2.0
+						}
+						return res, nil
+					}
+				}
+			}
+		}
+	}
+
+	// Graceful fallback without ffmpeg: if input is already MP4, ensure FastStart moov relocation
+	if IsMP4Bytes(srcBytes) {
+		tmpFile, err := os.CreateTemp("", "fdb-mp4-gif-*.mp4")
+		if err == nil {
+			tmpPath := tmpFile.Name()
+			_, writeErr := tmpFile.Write(srcBytes)
+			_ = tmpFile.Close()
+			if writeErr == nil {
+				_, _, _ = relocateMP4MoovFastStart(tmpPath)
+				if outData, readErr := os.ReadFile(tmpPath); readErr == nil && len(outData) > 0 {
+					res.MP4Bytes = outData
+				}
+			}
+			_ = os.Remove(tmpPath)
+		}
+		if len(res.MP4Bytes) == 0 {
+			res.MP4Bytes = append([]byte(nil), srcBytes...)
+		}
+		res.IsMP4 = true
+	}
+	if res.DurationSec <= 0 {
+		res.DurationSec = 2.0
+	}
+	return res, nil
+}
+
+type builtinGIFMediaCacheEntry struct {
+	MP4Bytes    []byte
+	GIFBytes    []byte
+	ThumbJPEG   []byte
+	Width       int
+	Height      int
+	DurationSec float64
+	IsMP4       bool
+}
+
+var (
+	builtinGIFMediaMu    sync.RWMutex
+	builtinGIFMediaCache = make(map[string]*builtinGIFMediaCacheEntry)
+)
+
+// RenderBuiltinGIFMedia returns cached transcoded MP4 (or GIF fallback when ffmpeg unavailable),
+// JPEG thumbnail, dimensions, and duration for a built-in GIF ID.
+func RenderBuiltinGIFMedia(id string) (mediaBytes []byte, thumbJPEG []byte, width, height int, durationSec float64, isMP4 bool, ok bool) {
+	clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(id), ".gif"), "builtin_")
+	builtinGIFMediaMu.RLock()
+	if ent, exists := builtinGIFMediaCache[clean]; exists && ent != nil {
+		builtinGIFMediaMu.RUnlock()
+		if ent.IsMP4 && len(ent.MP4Bytes) > 0 {
+			return ent.MP4Bytes, ent.ThumbJPEG, ent.Width, ent.Height, ent.DurationSec, true, true
+		}
+		return ent.GIFBytes, ent.ThumbJPEG, ent.Width, ent.Height, ent.DurationSec, false, true
+	}
+	builtinGIFMediaMu.RUnlock()
+
+	gifBytes, found := RenderBuiltinGIFBytes(clean)
+	if !found || len(gifBytes) == 0 {
+		return nil, nil, 0, 0, 0, false, false
+	}
+	ent := &builtinGIFMediaCacheEntry{
+		GIFBytes:    gifBytes,
+		Width:       160,
+		Height:      120,
+		DurationSec: 1.0,
+	}
+	if tr, err := TranscodeGIFToMP4AndThumb(gifBytes, ".gif"); err == nil && tr != nil {
+		ent.ThumbJPEG = tr.ThumbJPEG
+		if tr.Width > 0 && tr.Height > 0 {
+			ent.Width = tr.Width
+			ent.Height = tr.Height
+		}
+		if tr.DurationSec > 0 {
+			ent.DurationSec = tr.DurationSec
+		}
+		if tr.IsMP4 && len(tr.MP4Bytes) > 0 {
+			ent.MP4Bytes = tr.MP4Bytes
+			ent.IsMP4 = true
+		}
+	}
+	builtinGIFMediaMu.Lock()
+	builtinGIFMediaCache[clean] = ent
+	builtinGIFMediaMu.Unlock()
+	if ent.IsMP4 && len(ent.MP4Bytes) > 0 {
+		return ent.MP4Bytes, ent.ThumbJPEG, ent.Width, ent.Height, ent.DurationSec, true, true
+	}
+	return ent.GIFBytes, ent.ThumbJPEG, ent.Width, ent.Height, ent.DurationSec, false, true
+}
+

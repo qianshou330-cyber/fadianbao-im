@@ -1021,6 +1021,19 @@ class FdbClient {
         break;
       }
 
+      case 'mini_apps.updated': {
+        this.emit({ '@type': 'updateAttachMenuBots' });
+        break;
+      }
+
+      case 'service.banner': {
+        const bannerText = String(evt.payload?.message || evt.payload?.title || '').trim();
+        if (bannerText) {
+          this.emit({ '@type': 'fdbToast', message: bannerText } as any);
+        }
+        break;
+      }
+
       case 'presence.snapshot': {
         const statuses: Record<string, boolean> = evt.payload?.statuses || {};
         const nowExp = Math.floor(Date.now() / 1000) + 600;
@@ -1642,13 +1655,45 @@ class FdbClient {
     }
 
     // Normal message (1..10)
+    const senderUid = evt.from_uid || payload.from_uid || '';
+    if (tgChatId === '777000' || senderUid === 'sys_777000' || senderUid === '777000') {
+      const sysUid = 'sys_777000';
+      if (!this.usersByUid.has(sysUid)) {
+        const sysUser: GoUser = {
+          uid: sysUid,
+          username: 'fadianbao_service',
+          nickname: String(payload.from_name || '发电报 服务通知'),
+          role: 'system',
+          bio: '发电报官方服务通知与安全提醒',
+        };
+        this.usersByUid.set(sysUid, sysUser);
+        const mapped = mapGoUserToApiUser(sysUser, this.currentUser?.uid);
+        const sysChat = mapGoUserToPrivateChat(sysUser, this.currentUser?.uid);
+        this.enqueueEmit({
+          '@type': 'updateUser',
+          id: mapped.user.id,
+          user: mapped.user,
+          fullInfo: mapped.fullInfo,
+        });
+        this.enqueueEmit({
+          '@type': 'updateChat',
+          id: sysChat.id,
+          chat: sysChat,
+        });
+        this.enqueueEmit({
+          '@type': 'updateChatListType',
+          id: sysChat.id,
+          folderId: 0,
+        });
+      }
+    }
     const goMsgId = String(payload.message_id || `ws_${evt.ts || Date.now()}`);
     const auditMsg: GoAuditMessage = {
       message_id: goMsgId,
       channel_id: evt.channel_id || '',
       channel_type: evt.channel_type || 1,
       topic_id: payload.topic_id,
-      from_uid: evt.from_uid || payload.from_uid || '',
+      from_uid: senderUid,
       msg_type: msgType,
       payload_json: JSON.stringify(payload),
       created_at: payload.sent_at || new Date(evt.ts || Date.now()).toISOString(),

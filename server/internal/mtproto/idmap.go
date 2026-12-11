@@ -82,6 +82,11 @@ func (m *IDMapper) RegisterUser(u *models.User) int64 {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if models.IsSystemUser(u.UID, u.Role) {
+		m.uidToTG[u.UID] = models.SystemServiceTGID
+		m.tgToUID[models.SystemServiceTGID] = u.UID
+		return models.SystemServiceTGID
+	}
 	if existing, ok := m.uidToTG[u.UID]; ok {
 		return existing
 	}
@@ -92,6 +97,10 @@ func (m *IDMapper) RegisterUser(u *models.User) int64 {
 		id = fnvPositive64("user", u.UID, 10_000_000, 800_000_000)
 	}
 	for {
+		if id == models.SystemServiceTGID {
+			id++
+			continue
+		}
 		if cur, taken := m.tgToUID[id]; !taken || cur == u.UID {
 			break
 		}
@@ -105,6 +114,13 @@ func (m *IDMapper) RegisterUser(u *models.User) int64 {
 func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64 {
 	if uid == "" {
 		return 0
+	}
+	if models.IsSystemUser(uid, "") {
+		m.mu.Lock()
+		m.uidToTG[uid] = models.SystemServiceTGID
+		m.tgToUID[models.SystemServiceTGID] = uid
+		m.mu.Unlock()
+		return models.SystemServiceTGID
 	}
 	m.mu.RLock()
 	if id, ok := m.uidToTG[uid]; ok {
@@ -125,6 +141,10 @@ func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64
 	}
 	id := fnvPositive64("user", uid, 10_000_000, 800_000_000)
 	for {
+		if id == models.SystemServiceTGID {
+			id++
+			continue
+		}
 		if cur, taken := m.tgToUID[id]; !taken || cur == uid {
 			break
 		}
@@ -136,6 +156,9 @@ func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64
 }
 
 func (m *IDMapper) ResolveUserUID(ctx context.Context, st store.Store, tgID int64) string {
+	if tgID == models.SystemServiceTGID {
+		return models.SystemServiceUID
+	}
 	m.mu.RLock()
 	uid, ok := m.tgToUID[tgID]
 	m.mu.RUnlock()
@@ -366,6 +389,43 @@ func (m *IDMapper) FileID(goFileID string) int64 {
 		cancel()
 	}
 	return id
+}
+
+// FileIDNotEqual returns a persistent MTProto document/file ID for goFileID that is
+// strictly different from avoidID (the client's uploaded InputFile.ID). This prevents
+// tdesktop documentConvert from leaving uploadingData non-nil ("828 / 828 KB" stuck X spinner).
+func (m *IDMapper) FileIDNotEqual(goFileID string, avoidID int64) int64 {
+	if goFileID == "" {
+		return 0
+	}
+	id := m.FileID(goFileID)
+	if avoidID == 0 || id != avoidID {
+		return id
+	}
+	m.mu.Lock()
+	alt := id ^ 0x5A5A5A5A
+	if alt <= 0 {
+		alt = id + 1_000_003
+	}
+	for {
+		if alt != avoidID && alt > 0 {
+			if cur, taken := m.fileTGToGo[alt]; !taken || cur == goFileID {
+				break
+			}
+		}
+		alt++
+	}
+	m.fileGoToTG[goFileID] = alt
+	m.fileTGToGo[alt] = goFileID
+	st := m.st
+	m.mu.Unlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = st.UpsertMTProtoFileID(ctx, alt, goFileID)
+		cancel()
+	}
+	return alt
 }
 
 func (m *IDMapper) ResolveGoFileID(tgFileID int64) string {

@@ -56,6 +56,8 @@ type Server struct {
 	router                chi.Router
 	vapidOnce             sync.Once
 	vapidPubKey           string
+	webPushMu             sync.RWMutex
+	webPushHTTPClient     *http.Client
 	mtprotoOnlineFn       func() int
 	phoneRegMu            sync.Mutex
 	phoneRegLocks         map[string]*sync.Mutex
@@ -120,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) EnsureDefaultAdmin(ctx context.Context) error {
+	s.EnsureSystemServiceUser(ctx)
 	if existing, err := s.store.GetUserByUsernameOrPhone(ctx, s.cfg.AdminUsername); err == nil {
 		// Ensure existing admin always has a personal 6-digit invite code
 		_, _ = s.store.EnsureAdminInviteCode(ctx, existing.UID)
@@ -177,6 +180,8 @@ func (s *Server) routes() chi.Router {
 
 	// Standalone Admin Console Web UI at /admin/
 	s.mountAdminConsoleStatic(r)
+	// Customer Showcase Site at /showcase/
+	s.mountShowcaseStatic(r)
 	// Fast client installer mirror downloads at /downloads/*
 	s.mountDownloadsStatic(r)
 
@@ -185,10 +190,13 @@ func (s *Server) routes() chi.Router {
 
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
+	r.Get("/api/v1/mini-apps", s.handleListMiniApps)
 	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
+	r.Get("/uploads/branding/{filename}", s.handleServeBrandingFile)
+	r.Head("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Get("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
 	r.Head("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
 	r.Post("/api/v1/webhooks/sms/report", s.handleSMSReportWebhook)
@@ -271,6 +279,12 @@ func (s *Server) routes() chi.Router {
 			ar.Get("/api/v1/admin/settings", s.handleAdminGetSettings)
 			ar.Patch("/api/v1/admin/settings", s.handleAdminUpdateSettings)
 			ar.Put("/api/v1/admin/settings", s.handleAdminUpdateSettings)
+			ar.Post("/api/v1/admin/settings/login-logo", s.handleAdminUploadLoginLogo)
+			ar.Delete("/api/v1/admin/settings/login-logo", s.handleAdminDeleteLoginLogo)
+			ar.Get("/api/v1/admin/mini-apps", s.handleAdminListMiniApps)
+			ar.Post("/api/v1/admin/mini-apps", s.handleAdminCreateMiniApp)
+			ar.Patch("/api/v1/admin/mini-apps/{id}", s.handleAdminUpdateMiniApp)
+			ar.Delete("/api/v1/admin/mini-apps/{id}", s.handleAdminDeleteMiniApp)
 			ar.Get("/api/v1/admin/sms/overage", s.handleAdminSMSOverage)
 			ar.Post("/api/v1/admin/sms/test", s.handleAdminSMSTest)
 			ar.Get("/api/v1/admin/sms/logs", s.handleAdminSMSLogs)
@@ -467,6 +481,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"private_message_retention_days": settings.PrivateMessageRetentionDays,
 		"translate_api_configured":       strings.TrimSpace(settings.TranslateAPIURL) != "",
 		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
+		"login_logo_tgs_url":             settings.LoginLogoTgsURL,
 	})
 }
 
@@ -702,6 +717,10 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	settings, _ := s.store.GetSettings(r.Context())
+	if u != nil && !models.IsSystemUser(u.UID, u.Role) {
+		alertTitle, alertBody := FormatLoginAlert(deviceName, platform, time.Now())
+		_, _ = s.SendServiceNotification(r.Context(), u.UID, alertTitle, alertBody, false)
+	}
 	resp := map[string]any{
 		"token":      jwtToken,
 		"session_id": sid,
@@ -1012,6 +1031,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		req.ChannelType = models.ChannelTypePerson
 	}
 	if req.ChannelType == models.ChannelTypePerson {
+		if models.IsSystemUser(req.ChannelID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持回复消息")
+			return
+		}
 		if req.ChannelID == claims.UID {
 			if !s.checkFeature(r.Context(), claims, "allow_saved_messages") {
 				writeErr(w, http.StatusForbidden, "管理员已关闭个人收藏夹功能")
@@ -1031,37 +1054,82 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if t, ok := req.Payload["type"].(float64); ok {
 		msgType = int(t)
 	}
+	// Detect GIF / animated media payloads (whether uploaded via /media/upload with kind=gif,
+	// sent as image/gif, marked is_animated, or referencing a built-in GIF).
+	isAnimatedPayload, _ := req.Payload["is_animated"].(bool)
+	payloadMime, _ := req.Payload["mime_type"].(string)
+	payloadKind, _ := req.Payload["kind"].(string)
+	payloadFileID, _ := req.Payload["file_id"].(string)
+	payloadBuiltinGIF, _ := req.Payload["builtin_gif_id"].(string)
+	var attachedMF *models.MediaFile
+	if strings.TrimSpace(payloadFileID) != "" {
+		if mf, err := s.store.GetMediaFile(r.Context(), strings.TrimSpace(payloadFileID)); err == nil && mf != nil {
+			attachedMF = mf
+			if strings.EqualFold(mf.Kind, "gif") {
+				isAnimatedPayload = true
+			}
+		}
+	}
+	isGIFPayload := isAnimatedPayload ||
+		strings.EqualFold(strings.TrimSpace(payloadKind), "gif") ||
+		strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") ||
+		strings.TrimSpace(payloadBuiltinGIF) != ""
+	if isGIFPayload {
+		req.Payload["is_animated"] = true
+		if attachedMF != nil {
+			s.populateMediaURLs(attachedMF)
+			if _, ok := req.Payload["mime_type"]; !ok && attachedMF.MimeType != "" {
+				req.Payload["mime_type"] = attachedMF.MimeType
+			}
+			if _, ok := req.Payload["width"]; !ok && attachedMF.Width > 0 {
+				req.Payload["width"] = attachedMF.Width
+			}
+			if _, ok := req.Payload["height"]; !ok && attachedMF.Height > 0 {
+				req.Payload["height"] = attachedMF.Height
+			}
+			if _, ok := req.Payload["thumb_url"]; !ok && attachedMF.PreviewURL != "" {
+				req.Payload["thumb_url"] = attachedMF.PreviewURL
+			}
+		}
+	}
+
 	// Feature Flag enforcement per message payload type
-	switch msgType {
-	case models.MsgTypeImage, models.MsgTypeAlbum:
-		if !s.requireFeature(w, r, "allow_send_image") {
-			return
-		}
-		if orig, _ := req.Payload["is_original"].(bool); orig {
-			if !s.requireFeature(w, r, "allow_send_original_image") {
-				return
-			}
-		}
-	case models.MsgTypeFile:
-		if !s.requireFeature(w, r, "allow_send_file") {
-			return
-		}
-		if mime, _ := req.Payload["mime_type"].(string); strings.HasPrefix(strings.ToLower(mime), "image/") {
-			if !s.requireFeature(w, r, "allow_send_original_image") {
-				return
-			}
-		}
-	case models.MsgTypeVoice:
-		if !s.requireFeature(w, r, "allow_send_voice") {
-			return
-		}
-	case models.MsgTypeVideoNote:
-		if !s.requireFeature(w, r, "allow_send_video") {
-			return
-		}
-	case models.MsgTypeSticker:
+	if isGIFPayload {
 		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
 			return
+		}
+	} else {
+		switch msgType {
+		case models.MsgTypeImage, models.MsgTypeAlbum:
+			if !s.requireFeature(w, r, "allow_send_image") {
+				return
+			}
+			if orig, _ := req.Payload["is_original"].(bool); orig {
+				if !s.requireFeature(w, r, "allow_send_original_image") {
+					return
+				}
+			}
+		case models.MsgTypeFile:
+			if !s.requireFeature(w, r, "allow_send_file") {
+				return
+			}
+			if mime, _ := req.Payload["mime_type"].(string); strings.HasPrefix(strings.ToLower(mime), "image/") {
+				if !s.requireFeature(w, r, "allow_send_original_image") {
+					return
+				}
+			}
+		case models.MsgTypeVoice:
+			if !s.requireFeature(w, r, "allow_send_voice") {
+				return
+			}
+		case models.MsgTypeVideoNote:
+			if !s.requireFeature(w, r, "allow_send_video") {
+				return
+			}
+		case models.MsgTypeSticker:
+			if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+				return
+			}
 		}
 	}
 	if req.TTLSec > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
@@ -1140,9 +1208,144 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	// Auto-record sent GIFs into user_saved_gifs so GIF history syncs across Web/Desktop/Android/iOS.
+	if isGIFPayload {
+		gifID := strings.TrimSpace(payloadFileID)
+		if gifID == "" && strings.TrimSpace(payloadBuiltinGIF) != "" {
+			gifID = "builtin_" + strings.TrimSpace(payloadBuiltinGIF)
+		}
+		gifURL, _ := req.Payload["url"].(string)
+		thumbURL, _ := req.Payload["thumb_url"].(string)
+		mimeStr, _ := req.Payload["mime_type"].(string)
+		wPx := intFromAny(req.Payload["width"])
+		hPx := intFromAny(req.Payload["height"])
+		var sizeBytes int64
+		if attachedMF != nil {
+			if gifURL == "" {
+				gifURL = attachedMF.URL
+			}
+			if thumbURL == "" {
+				thumbURL = attachedMF.PreviewURL
+			}
+			if mimeStr == "" {
+				mimeStr = attachedMF.MimeType
+			}
+			if wPx <= 0 {
+				wPx = attachedMF.Width
+			}
+			if hPx <= 0 {
+				hPx = attachedMF.Height
+			}
+			sizeBytes = attachedMF.SizeBytes
+		}
+		if gifID != "" || gifURL != "" {
+			if gifID == "" {
+				gifID = "gif_" + randomHex(6)
+			}
+			if mimeStr == "" {
+				mimeStr = "video/mp4"
+			}
+			if wPx <= 0 {
+				wPx = 240
+			}
+			if hPx <= 0 {
+				hPx = 180
+			}
+			title, _ := req.Payload["file_name"].(string)
+			if strings.TrimSpace(title) == "" {
+				title = "GIF"
+			}
+			_ = s.store.SaveUserGIF(r.Context(), &models.SavedGIF{
+				UserUID:   claims.UID,
+				GifID:     gifID,
+				Title:     title,
+				URL:       gifURL,
+				ThumbURL:  thumbURL,
+				MimeType:  mimeStr,
+				Width:     wPx,
+				Height:    hPx,
+				SizeBytes: sizeBytes,
+			})
+			if s.hub != nil {
+				evtPayload, _ := json.Marshal(map[string]any{"gif_id": gifID})
+				s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+					Type:      "saved_gifs.updated",
+					Payload:   evtPayload,
+					Timestamp: time.Now().UnixMilli(),
+				})
+			}
+		}
+	}
+
+	// Auto-record sent stickers into recent stickers so recent history stays synced across clients.
+	if msgType == models.MsgTypeSticker {
+		stickerID, _ := req.Payload["sticker_id"].(string)
+		if strings.TrimSpace(stickerID) == "" {
+			stickerID, _ = req.Payload["file_id"].(string)
+		}
+		if strings.TrimSpace(stickerID) != "" {
+			setID, _ := req.Payload["pack_id"].(string)
+			emoji, _ := req.Payload["emoji"].(string)
+			_ = s.store.UpsertUserSticker(r.Context(), &models.UserSticker{
+				UserUID:   claims.UID,
+				StickerID: strings.TrimSpace(stickerID),
+				Kind:      "recent",
+				SetID:     strings.TrimSpace(setID),
+				Emoji:     strings.TrimSpace(emoji),
+			})
+			if s.hub != nil {
+				evtPayload, _ := json.Marshal(map[string]any{"sticker_id": strings.TrimSpace(stickerID)})
+				s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+					Type:      "recent_stickers.updated",
+					Payload:   evtPayload,
+					Timestamp: time.Now().UnixMilli(),
+				})
+			}
+		}
+	}
+
+	// Trigger asynchronous RFC 8291/8292 WebPush delivery (honoring mute settings).
+	fromName, _ := req.Payload["from_name"].(string)
+	previewText, _ := req.Payload["text"].(string)
+	if strings.TrimSpace(previewText) == "" {
+		if isGIFPayload {
+			previewText = "[动图 GIF]"
+		} else {
+			switch msgType {
+			case models.MsgTypeImage, models.MsgTypeAlbum:
+				previewText = "[图片]"
+			case models.MsgTypeVoice:
+				previewText = "[语音消息]"
+			case models.MsgTypeVideoNote:
+				previewText = "[视频消息]"
+			case models.MsgTypeSticker:
+				previewText = "[贴纸]"
+			case models.MsgTypeFile:
+				previewText = "[文件]"
+			default:
+				previewText = "您有一条新消息"
+			}
+		}
+	}
+	s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, fromName, previewText)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message": audit,
 	})
+}
+
+func intFromAny(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	default:
+		return 0
+	}
 }
 
 func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
@@ -1858,18 +2061,6 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 
 	shaHex := hex.EncodeToString(h.Sum(nil))
 
-	// Layer 1A: SHA-256 Content-Addressed Deduplication (instant zero-copy reuse across 10k forwards!)
-	if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil {
-		existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
-		if _, statErr := os.Stat(existingPath); statErr == nil {
-			_ = os.Remove(tmpPath)
-			s.populateMediaURLs(existing)
-			s.mediaCache.Put(existing)
-			writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
-			return
-		}
-	}
-
 	mimeType := strings.TrimSpace(header.Header.Get("Content-Type"))
 	if mimeType == "" || mimeType == "application/octet-stream" {
 		if fSniff, err := os.Open(tmpPath); err == nil {
@@ -1888,8 +2079,26 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 	}
 	mimeLower := strings.ToLower(mimeType)
-
 	ext := sanitizeMediaExt(header.Filename)
+
+	isGIFUpload := kindLower == "gif" || mimeLower == "image/gif" || ext == ".gif"
+	if isGIFUpload {
+		kind = "gif"
+		kindLower = "gif"
+	}
+
+	// Layer 1A: SHA-256 Content-Addressed Deduplication (guarded by kind so static files/images never poison GIFs or voices!)
+	if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil && strings.EqualFold(existing.Kind, kind) {
+		existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
+		if _, statErr := os.Stat(existingPath); statErr == nil {
+			_ = os.Remove(tmpPath)
+			s.populateMediaURLs(existing)
+			s.mediaCache.Put(existing)
+			writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
+			return
+		}
+	}
+
 	blobBaseRel := filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex))
 	storageKey := blobBaseRel + ext
 	dstPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(storageKey))
@@ -1908,15 +2117,65 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	var width, height int
 	var fastStartReady bool
 
-	// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px)
-	isImage := strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar"
-	if isImage && mimeLower != "image/svg+xml" {
-		if mimeLower == "image/gif" {
-			// Preserve animation on GIF originals, only generate instant 0ms micro blur placeholder
-			if rawBytes, err := os.ReadFile(dstPath); err == nil && len(rawBytes) <= 16<<20 {
-				thumbDataURI, width, height = generateMicroThumbFromBytes(rawBytes)
+	if isGIFUpload {
+		// Transcode GIF -> silent faststart H.264 MP4 + <=320px JPEG thumbnail (graceful fallback if ffmpeg unavailable).
+		if rawBytes, err := os.ReadFile(dstPath); err == nil && len(rawBytes) <= 32<<20 {
+			res, tErr := TranscodeGIFToMP4AndThumb(rawBytes, ext)
+			if tErr == nil && res != nil {
+				if len(res.MP4Bytes) > 0 && res.IsMP4 {
+					mp4Rel := blobBaseRel + ".mp4"
+					mp4Abs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(mp4Rel))
+					if err := atomicWriteFile(mp4Abs, res.MP4Bytes); err == nil {
+						if mp4Abs != dstPath {
+							_ = os.Remove(dstPath)
+						}
+						storageKey = mp4Rel
+						dstPath = mp4Abs
+						mimeType = "video/mp4"
+						mimeLower = "video/mp4"
+						written = int64(len(res.MP4Bytes))
+						fastStartReady = true
+					}
+				}
+				if len(res.ThumbJPEG) > 0 {
+					tRel := blobBaseRel + "_m.jpg"
+					tAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(tRel))
+					if err := atomicWriteFile(tAbs, res.ThumbJPEG); err == nil {
+						thumbKey = filepath.ToSlash(tRel)
+					}
+					if uri, tw, th := generateMicroThumbFromBytes(res.ThumbJPEG); uri != "" {
+						thumbDataURI = uri
+						if res.Width <= 0 && tw > 0 {
+							res.Width = tw
+						}
+						if res.Height <= 0 && th > 0 {
+							res.Height = th
+						}
+					}
+				} else if uri, gw, gh := generateMicroThumbFromBytes(rawBytes); uri != "" {
+					thumbDataURI = uri
+					if res.Width <= 0 && gw > 0 {
+						res.Width = gw
+					}
+					if res.Height <= 0 && gh > 0 {
+						res.Height = gh
+					}
+				}
+				if res.Width > 0 {
+					width = res.Width
+				}
+				if res.Height > 0 {
+					height = res.Height
+				}
+				if durationMS <= 0 && res.DurationSec > 0 {
+					durationMS = int(res.DurationSec * 1000)
+				}
 			}
-		} else {
+		}
+	} else {
+		// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px)
+		isImage := strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar"
+		if isImage && mimeLower != "image/svg+xml" {
 			tk, pk, uri, wPx, hPx, ok := generateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
 			if ok {
 				thumbKey = filepath.ToSlash(tk)
@@ -1926,29 +2185,29 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 				height = hPx
 			}
 		}
-	}
 
-	// Layer 1C: Pure-Go MP4/MOV moov FastStart relocation for <400ms HTTP 206 video playback!
-	isVideo := strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || kindLower == "video" || kindLower == "video_note"
-	if isVideo {
-		if _, fsReady, err := relocateMP4MoovFastStart(dstPath); err == nil && fsReady {
-			fastStartReady = true
-		}
-		// Optional client-captured first-frame video poster (0ms poster & blur preview!)
-		if posterFile, _, pErr := r.FormFile("poster"); pErr == nil {
-			posterBytes, readErr := io.ReadAll(io.LimitReader(posterFile, 2<<20))
-			posterFile.Close()
-			if readErr == nil && len(posterBytes) > 0 {
-				pRel := blobBaseRel + "_poster.jpg"
-				pAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pRel))
-				if err := atomicWriteFile(pAbs, posterBytes); err == nil {
-					posterKey = filepath.ToSlash(pRel)
-					uri, pw, ph := generateMicroThumbFromBytes(posterBytes)
-					if uri != "" {
-						thumbDataURI = uri
-					}
-					if pw > 0 && ph > 0 {
-						width, height = pw, ph
+		// Layer 1C: Pure-Go MP4/MOV moov FastStart relocation for <400ms HTTP 206 video playback!
+		isVideo := strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || kindLower == "video" || kindLower == "video_note"
+		if isVideo {
+			if _, fsReady, err := relocateMP4MoovFastStart(dstPath); err == nil && fsReady {
+				fastStartReady = true
+			}
+			// Optional client-captured first-frame video poster (0ms poster & blur preview!)
+			if posterFile, _, pErr := r.FormFile("poster"); pErr == nil {
+				posterBytes, readErr := io.ReadAll(io.LimitReader(posterFile, 2<<20))
+				posterFile.Close()
+				if readErr == nil && len(posterBytes) > 0 {
+					pRel := blobBaseRel + "_poster.jpg"
+					pAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pRel))
+					if err := atomicWriteFile(pAbs, posterBytes); err == nil {
+						posterKey = filepath.ToSlash(pRel)
+						uri, pw, ph := generateMicroThumbFromBytes(posterBytes)
+						if uri != "" {
+							thumbDataURI = uri
+						}
+						if pw > 0 && ph > 0 {
+							width, height = pw, ph
+						}
 					}
 				}
 			}
@@ -2433,6 +2692,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		SMSPassword                 *string         `json:"sms_password"`
 		SMSTemplate                 *string         `json:"sms_template"`
 		SMSExtNo                    *string         `json:"sms_extno"`
+		LoginLogoTgsURL             *string         `json:"login_logo_tgs_url"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2506,6 +2766,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if patch.SMSExtNo != nil {
 		cur.SMSExtNo = strings.TrimSpace(*patch.SMSExtNo)
 	}
+	if patch.LoginLogoTgsURL != nil {
+		cur.LoginLogoTgsURL = strings.TrimSpace(*patch.LoginLogoTgsURL)
+	}
 	if len(patch.Features) > 0 && string(patch.Features) != "null" {
 		mergedFeat := cur.Features
 		if err := json.Unmarshal(patch.Features, &mergedFeat); err != nil {
@@ -2524,21 +2787,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	s.recordAdminAction(r, "update_settings", "system", "settings", pubSettings)
 
 	// Push live config.updated to ALL connected clients for <1s real-time UI sync (secrets redacted!)
-	payload, _ := json.Marshal(map[string]any{
-		"settings":                       pubSettings,
-		"features":                       updated.Features,
-		"admin_bypass_flags":             updated.AdminBypassFlags,
-		"registration_mode":              updated.RegistrationMode,
-		"sms_enabled":                    pubSettings.SMSEnabled,
-		"sms_register_required":          IsSMSRegisterRequired(updated, s.cfg),
-		"group_message_retention_days":   updated.GroupMessageRetentionDays,
-		"private_message_retention_days": updated.PrivateMessageRetentionDays,
-	})
-	s.hub.BroadcastAll(wshub.Event{
-		Type:      "config.updated",
-		Payload:   payload,
-		Timestamp: time.Now().UnixMilli(),
-	})
+	s.broadcastConfigUpdated(r.Context(), updated)
 
 	writeJSON(w, http.StatusOK, map[string]any{"settings": s.adminViewSettings(updated)})
 }

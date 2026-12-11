@@ -1287,7 +1287,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if sys, err := g.store.GetSettings(r.ctx); err == nil && sys.GroupMessageRetentionDays > 0 {
 				days = sys.GroupMessageRetentionDays
 			}
-			fullChat.SetTTLPeriod(days * 86400)
+			fullChat.SetTTLPeriod(mtprotoTTLFromDays(days))
 		}
 		if grp.SlowModeSec > 0 {
 			fullChat.SetSlowmodeSeconds(grp.SlowModeSec)
@@ -1961,45 +1961,47 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		msgID := uuid.NewString()
 		nowISO := time.Now().UTC().Format(time.RFC3339)
 		var payload map[string]any
+		buildBuiltinGIFPayload := func(bi models.SavedGIF) map[string]any {
+			url := "/api/v1/gifs/builtin/" + bi.GifID + ".gif"
+			mimeStr := "image/gif"
+			fileName := bi.GifID + ".gif"
+			sizeBytes := bi.SizeBytes
+			if data, _, isMP4, ok := g.lookupBuiltinGIFMediaByDocID(builtinGIFDocID(bi.GifID)); ok && len(data) > 0 {
+				sizeBytes = int64(len(data))
+				if isMP4 {
+					mimeStr = "video/mp4"
+					fileName = bi.GifID + ".mp4"
+				}
+			}
+			return map[string]any{
+				"type":           models.MsgTypeFile,
+				"message_id":     msgID,
+				"from_uid":       me.UID,
+				"from_name":      me.Nickname,
+				"from_username":  me.Username,
+				"text":           "",
+				"builtin_gif_id": bi.GifID,
+				"file_id":        "builtin_" + bi.GifID,
+				"url":            url,
+				"thumb_url":      url,
+				"file_name":      fileName,
+				"mime_type":      mimeStr,
+				"width":          bi.Width,
+				"height":         bi.Height,
+				"size_bytes":     sizeBytes,
+				"is_animated":    true,
+				"sent_at":        nowISO,
+			}
+		}
 		if strings.HasPrefix(req.ID, "builtin:") {
 			gid := strings.TrimPrefix(req.ID, "builtin:")
 			if bi, ok := lookupBuiltinGIFByID(gid); ok {
-				payload = map[string]any{
-					"type":           models.MsgTypeFile,
-					"message_id":     msgID,
-					"from_uid":       me.UID,
-					"from_name":      me.Nickname,
-					"from_username":  me.Username,
-					"text":           "",
-					"builtin_gif_id": bi.GifID,
-					"file_name":      bi.GifID + ".gif",
-					"mime_type":      "image/gif",
-					"width":          bi.Width,
-					"height":         bi.Height,
-					"size_bytes":     bi.SizeBytes,
-					"is_animated":    true,
-					"sent_at":        nowISO,
-				}
+				payload = buildBuiltinGIFPayload(bi)
 			}
 		} else if strings.HasPrefix(req.ID, "saved:") {
 			fid := strings.TrimPrefix(req.ID, "saved:")
 			if bi, ok := lookupBuiltinGIFByID(fid); ok {
-				payload = map[string]any{
-					"type":           models.MsgTypeFile,
-					"message_id":     msgID,
-					"from_uid":       me.UID,
-					"from_name":      me.Nickname,
-					"from_username":  me.Username,
-					"text":           "",
-					"builtin_gif_id": bi.GifID,
-					"file_name":      bi.GifID + ".gif",
-					"mime_type":      "image/gif",
-					"width":          bi.Width,
-					"height":         bi.Height,
-					"size_bytes":     bi.SizeBytes,
-					"is_animated":    true,
-					"sent_at":        nowISO,
-				}
+				payload = buildBuiltinGIFPayload(bi)
 			} else if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil {
 				w, h := g.getMediaDims(mf.FileID)
 				payload = map[string]any{
@@ -2016,8 +2018,13 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					"width":         w,
 					"height":        h,
 					"size_bytes":    mf.SizeBytes,
+					"duration_ms":   mf.DurationMS,
 					"is_animated":   true,
 					"sent_at":       nowISO,
+				}
+				if mf.ThumbKey != "" {
+					payload["thumb_path"] = mf.ThumbKey
+					payload["thumb_url"] = "/api/v1/media/" + mf.FileID + "?v=m"
 				}
 			}
 		}
@@ -2034,7 +2041,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			return g.scheduleMTProtoMessage(r.ctx, me, rp, msgID, models.MsgTypeFile, payload, schedDate, req.RandomID)
 		}
 		g.recordSlowModeSend(rp, me.UID)
-		return g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeFile, payload, req.RandomID)
+		upd, handled, sendErr := g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeFile, payload, req.RandomID)
+		if sendErr == nil {
+			g.recordSentGIF(r.ctx, me.UID, payload)
+		}
+		return upd, handled, sendErr
 
 	// S6: Read Message Contents (voice / round video / view-once TTL media)
 	case tg.MessagesReadMessageContentsRequestTypeID:
@@ -3093,6 +3104,9 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 		}
 		return nil
 	}
+	if models.IsSystemUser(rp.TargetID, "") {
+		return tgerr.New(403, "PEER_ID_INVALID")
+	}
 	if rp.TargetID == me.UID {
 		if !settings.Features.AllowSavedMessages && !adminBypass {
 			return tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
@@ -3449,39 +3463,91 @@ func (g *Gateway) lookupBuiltinGIFBytesByDocID(docID int64) ([]byte, bool) {
 	return api.RenderBuiltinGIFBytes(item.GifID)
 }
 
+func (g *Gateway) lookupBuiltinGIFMediaByDocID(docID int64) (data []byte, thumbJPEG []byte, isMP4 bool, ok bool) {
+	item, found := lookupBuiltinGIFByDocID(docID)
+	if !found {
+		return nil, nil, false, false
+	}
+	mediaBytes, thumb, _, _, _, mp4, ok := api.RenderBuiltinGIFMedia(item.GifID)
+	if ok && len(mediaBytes) > 0 {
+		return mediaBytes, thumb, mp4, true
+	}
+	if raw, ok2 := api.RenderBuiltinGIFBytes(item.GifID); ok2 && len(raw) > 0 {
+		return raw, thumb, false, true
+	}
+	return nil, thumb, false, false
+}
+
 func (g *Gateway) buildBuiltinGIFDocument(item models.SavedGIF, dcID int) *tg.Document {
 	if dcID <= 0 {
 		dcID = g.dcID
 	}
 	did := builtinGIFDocID(item.GifID)
 	sizeBytes := item.SizeBytes
-	if raw, ok := api.RenderBuiltinGIFBytes(item.GifID); ok && len(raw) > 0 {
+	mimeType := "image/gif"
+	fileName := item.GifID + ".gif"
+	w, h := item.Width, item.Height
+	var dur float64 = 2.0
+	var thumbJPEG []byte
+	isMP4 := false
+
+	if mediaBytes, thumb, mw, mh, mdur, mp4, ok := api.RenderBuiltinGIFMedia(item.GifID); ok && len(mediaBytes) > 0 {
+		thumbJPEG = thumb
+		if mw > 0 && mh > 0 {
+			w, h = mw, mh
+		}
+		if mdur > 0 {
+			dur = mdur
+		}
+		sizeBytes = int64(len(mediaBytes))
+		if mp4 {
+			mimeType = "video/mp4"
+			fileName = item.GifID + ".mp4"
+			isMP4 = true
+		}
+	} else if raw, ok := api.RenderBuiltinGIFBytes(item.GifID); ok && len(raw) > 0 {
 		sizeBytes = int64(len(raw))
 	}
 	if sizeBytes <= 0 {
 		sizeBytes = 2048
 	}
-	w, h := item.Width, item.Height
 	if w <= 0 {
 		w = 240
 	}
 	if h <= 0 {
 		h = 180
 	}
-	return &tg.Document{
+	var attrs []tg.DocumentAttributeClass
+	if isMP4 {
+		attrs = []tg.DocumentAttributeClass{
+			&tg.DocumentAttributeFilename{FileName: fileName},
+			&tg.DocumentAttributeVideo{W: w, H: h, Duration: dur, SupportsStreaming: true},
+			&tg.DocumentAttributeAnimated{},
+		}
+	} else {
+		attrs = []tg.DocumentAttributeClass{
+			&tg.DocumentAttributeFilename{FileName: fileName},
+			&tg.DocumentAttributeImageSize{W: w, H: h},
+			&tg.DocumentAttributeAnimated{},
+		}
+	}
+	doc := &tg.Document{
 		ID:            did,
 		AccessHash:    g.idMap.AccessHash("doc", did),
 		FileReference: []byte("fdb-gif"),
 		Date:          builtinStickerInstall,
-		MimeType:      "image/gif",
+		MimeType:      mimeType,
 		Size:          sizeBytes,
 		DCID:          dcID,
-		Attributes: []tg.DocumentAttributeClass{
-			&tg.DocumentAttributeImageSize{W: w, H: h},
-			&tg.DocumentAttributeAnimated{},
-			&tg.DocumentAttributeFilename{FileName: item.GifID + ".gif"},
-		},
+		Attributes:    attrs,
 	}
+	if len(thumbJPEG) > 0 {
+		mw, mh := scaledThumbDims(w, h)
+		doc.SetThumbs([]tg.PhotoSizeClass{
+			&tg.PhotoSize{Type: "m", W: mw, H: mh, Size: len(thumbJPEG)},
+		})
+	}
+	return doc
 }
 
 func (g *Gateway) buildSavedGIFDocument(ctx context.Context, sg models.SavedGIF, dcID int) *tg.Document {
@@ -3509,18 +3575,29 @@ func (g *Gateway) buildSavedGIFDocument(ctx context.Context, sg models.SavedGIF,
 		}
 		mime := mf.MimeType
 		if mime == "" {
-			mime = "image/gif"
+			mime = "video/mp4"
+		}
+		fn := mf.FileName
+		if strings.HasPrefix(strings.ToLower(mime), "video/") && (fn == "" || strings.HasSuffix(strings.ToLower(fn), ".gif")) {
+			fn = "animation.mp4"
+		}
+		if fn == "" {
+			fn = "animation.gif"
+		}
+		dur := float64(mf.DurationMS) / 1000.0
+		if dur <= 0 {
+			dur = 2
 		}
 		attrs := []tg.DocumentAttributeClass{
-			&tg.DocumentAttributeAnimated{},
-			&tg.DocumentAttributeFilename{FileName: mf.FileName},
+			&tg.DocumentAttributeFilename{FileName: fn},
 		}
 		if strings.HasPrefix(strings.ToLower(mime), "video/") {
-			attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: 3, W: w, H: h, SupportsStreaming: true})
+			attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: dur, W: w, H: h, SupportsStreaming: true})
 		} else {
 			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 		}
-		return &tg.Document{
+		attrs = append(attrs, &tg.DocumentAttributeAnimated{})
+		doc := &tg.Document{
 			ID:            did,
 			AccessHash:    g.idMap.AccessHash("doc", did),
 			FileReference: []byte("fdb-gif"),
@@ -3530,8 +3607,94 @@ func (g *Gateway) buildSavedGIFDocument(ctx context.Context, sg models.SavedGIF,
 			DCID:          dcID,
 			Attributes:    attrs,
 		}
+		if thumbs := g.buildThumbPhotoSizes(mf, w, h); len(thumbs) > 0 {
+			doc.SetThumbs(thumbs)
+		}
+		return doc
 	}
 	return nil
+}
+
+func (g *Gateway) recordSentGIF(ctx context.Context, uid string, payload map[string]any) {
+	if g.store == nil || uid == "" || payload == nil {
+		return
+	}
+	gifID, _ := payload["file_id"].(string)
+	if bgid, _ := payload["builtin_gif_id"].(string); bgid != "" && (gifID == "" || strings.HasPrefix(gifID, "builtin_")) {
+		gifID = bgid
+	}
+	if strings.TrimSpace(gifID) == "" {
+		return
+	}
+	gifURL, _ := payload["url"].(string)
+	thumbURL, _ := payload["thumb_url"].(string)
+	mimeStr, _ := payload["mime_type"].(string)
+	if mimeStr == "" {
+		mimeStr = "video/mp4"
+	}
+	w := int(asFloat(payload["width"]))
+	h := int(asFloat(payload["height"]))
+	if w <= 0 {
+		w = 320
+	}
+	if h <= 0 {
+		h = 240
+	}
+	title, _ := payload["file_name"].(string)
+	if strings.TrimSpace(title) == "" {
+		title = "GIF"
+	}
+	sizeBytes := int64(asFloat(payload["size_bytes"]))
+	_ = g.store.SaveUserGIF(ctx, &models.SavedGIF{
+		UserUID:   uid,
+		GifID:     strings.TrimSpace(gifID),
+		Title:     title,
+		URL:       gifURL,
+		ThumbURL:  thumbURL,
+		MimeType:  mimeStr,
+		Width:     w,
+		Height:    h,
+		SizeBytes: sizeBytes,
+	})
+	now := int(time.Now().Unix())
+	g.pushUpdatesToUsers([]string{uid}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+		return &tg.UpdateShort{
+			Update: &tg.UpdateSavedGifs{},
+			Date:   now,
+		}
+	})
+}
+
+func (g *Gateway) recordSentSticker(ctx context.Context, uid string, payload map[string]any) {
+	if g.store == nil || uid == "" || payload == nil {
+		return
+	}
+	stickerID, _ := payload["sticker_id"].(string)
+	if strings.TrimSpace(stickerID) == "" {
+		stickerID, _ = payload["db_sticker_doc_id"].(string)
+	}
+	if strings.TrimSpace(stickerID) == "" {
+		stickerID, _ = payload["file_id"].(string)
+	}
+	if strings.TrimSpace(stickerID) == "" {
+		return
+	}
+	emoji, _ := payload["emoji"].(string)
+	setID, _ := payload["pack_id"].(string)
+	_ = g.store.UpsertUserSticker(ctx, &models.UserSticker{
+		UserUID:   uid,
+		StickerID: strings.TrimSpace(stickerID),
+		Kind:      "recent",
+		SetID:     strings.TrimSpace(setID),
+		Emoji:     strings.TrimSpace(emoji),
+	})
+	now := int(time.Now().Unix())
+	g.pushUpdatesToUsers([]string{uid}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+		return &tg.UpdateShort{
+			Update: &tg.UpdateRecentStickers{},
+			Date:   now,
+		}
+	})
 }
 
 func drawDiceOutcome(emoticon string) (string, int) {
@@ -3628,6 +3791,32 @@ func (g *Gateway) persistAndFanoutMessage(
 		_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, rawBytes)
 	}
 
+	// Trigger asynchronous RFC 8291/8292 WebPush delivery for offline web subscribers
+	if g.apiSrv != nil {
+		preview, _ := payload["text"].(string)
+		if strings.TrimSpace(preview) == "" {
+			if anim, _ := payload["is_animated"].(bool); anim {
+				preview = "[动图 GIF]"
+			} else {
+				switch msgType {
+				case models.MsgTypeImage, models.MsgTypeAlbum:
+					preview = "[图片]"
+				case models.MsgTypeVoice:
+					preview = "[语音消息]"
+				case models.MsgTypeVideoNote:
+					preview = "[视频消息]"
+				case models.MsgTypeSticker:
+					preview = "[贴纸]"
+				case models.MsgTypeFile:
+					preview = "[文件]"
+				default:
+					preview = "您有一条新消息"
+				}
+			}
+		}
+		g.apiSrv.NotifyWebPushMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview)
+	}
+
 	tgMsg, users, chats := g.mapAuditMessage(ctx, audit, me.UID)
 	var newUpd tg.UpdateClass
 	if rp.ChannelType == models.ChannelTypeGroup {
@@ -3666,6 +3855,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if err != nil {
 			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
 		}
+		_ = g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
 		payload := map[string]any{
 			"type":          models.MsgTypeImage,
 			"message_id":    msgID,
@@ -3743,6 +3933,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		var stickerEmoji string
 		var attrW, attrH int
 		var audioWaveform []byte
+		isGIF := isGIFUploadedDocument(media)
 		for _, attr := range media.Attributes {
 			switch a := attr.(type) {
 			case *tg.DocumentAttributeSticker:
@@ -3769,8 +3960,10 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				}
 			case *tg.DocumentAttributeVideo:
 				if !isSticker {
-					kind = "video"
-					msgType = models.MsgTypeVideoNote
+					if !isGIF {
+						kind = "video"
+						msgType = models.MsgTypeVideoNote
+					}
 					durationMS = int64(a.Duration * 1000)
 					roundMessage = a.RoundMessage
 					if a.W > 0 && a.H > 0 {
@@ -3781,8 +3974,14 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		}
 		if strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
 			isSticker = true
+			isGIF = false
 			kind = "sticker"
 			msgType = models.MsgTypeSticker
+		}
+		if isGIF && !isSticker {
+			kind = "gif"
+			msgType = models.MsgTypeFile
+			isAnimated = true
 		}
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
@@ -3792,13 +3991,20 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				return 0, nil, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
 			}
 		}
-		mf, w, h, err := g.commitInputFile(ctx, me.UID, media.File, kind, media.MimeType)
+		thumbIn, _ := media.GetThumb()
+		mf, w, h, err := g.commitInputFileWithThumb(ctx, me.UID, media.File, thumbIn, kind, media.MimeType)
 		if err != nil {
 			log.Printf("[mtproto] buildMediaPayloadFromInput commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			return 0, nil, tgerr.New(400, "FILE_INVALID")
 		}
+		// Strictly guarantee docID != client's uploaded InputFile.ID so tdesktop documentConvert clears uploadingData!
+		_ = g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
+
 		if w <= 0 && attrW > 0 {
 			w, h = attrW, attrH
+		}
+		if durationMS <= 0 && mf.DurationMS > 0 {
+			durationMS = int64(mf.DurationMS)
 		}
 		fileName := mf.FileName
 		mimeType := mf.MimeType
@@ -3822,6 +4028,10 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"size_bytes":    mf.SizeBytes,
 			"duration_ms":   durationMS,
 			"sent_at":       nowISO,
+		}
+		if mf.ThumbKey != "" {
+			payload["thumb_path"] = mf.ThumbKey
+			payload["thumb_url"] = "/api/v1/media/" + mf.FileID + "?v=m"
 		}
 		if msgType == models.MsgTypeVoice {
 			payload["voice"] = true
@@ -3912,6 +4122,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				"emoji":             emo,
 				"sticker_id":        strconv.FormatInt(dbRef.DocID, 10),
 				"db_sticker_doc_id": strconv.FormatInt(dbRef.DocID, 10),
+				"pack_id":           dbRef.PackID,
 				"sticker_url":       dbRef.Item.MediaURL,
 				"is_lottie":         strings.EqualFold(dbRef.Item.Format, "tgs"),
 				"sent_at":           nowISO,
@@ -3923,6 +4134,17 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			if err := g.checkMediaAllowed(ctx, me, "gif"); err != nil {
 				return 0, nil, err
 			}
+			url := "/api/v1/gifs/builtin/" + bi.GifID + ".gif"
+			mimeStr := "image/gif"
+			fileName := bi.GifID + ".gif"
+			sizeBytes := bi.SizeBytes
+			if data, _, isMP4, ok2 := g.lookupBuiltinGIFMediaByDocID(idoc.ID); ok2 && len(data) > 0 {
+				sizeBytes = int64(len(data))
+				if isMP4 {
+					mimeStr = "video/mp4"
+					fileName = bi.GifID + ".mp4"
+				}
+			}
 			payload := map[string]any{
 				"type":           models.MsgTypeFile,
 				"message_id":     msgID,
@@ -3931,11 +4153,14 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				"from_username":  me.Username,
 				"text":           caption,
 				"builtin_gif_id": bi.GifID,
-				"file_name":      bi.GifID + ".gif",
-				"mime_type":      "image/gif",
+				"file_id":        "builtin_" + bi.GifID,
+				"url":            url,
+				"thumb_url":      url,
+				"file_name":      fileName,
+				"mime_type":      mimeStr,
 				"width":          bi.Width,
 				"height":         bi.Height,
-				"size_bytes":     bi.SizeBytes,
+				"size_bytes":     sizeBytes,
 				"is_animated":    true,
 				"sent_at":        nowISO,
 			}
@@ -3947,7 +4172,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			}
 			return models.MsgTypeFile, payload, nil
 		}
-		// 4. Pre-uploaded document reference (via messages.uploadMedia or forward)
+		// 4. Pre-uploaded document reference (via messages.uploadMedia, saved GIF re-send, or forward)
 		goFileID := g.idMap.ResolveGoFileID(idoc.ID)
 		if goFileID == "" {
 			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
@@ -3956,19 +4181,35 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if err != nil || mf == nil {
 			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
 		}
-		kind := mf.Kind
+		kind := strings.ToLower(strings.TrimSpace(mf.Kind))
+		isAnimatedGIF := kind == "gif" || strings.EqualFold(strings.TrimSpace(mf.MimeType), "image/gif")
+		if !isAnimatedGIF && g.store != nil {
+			if savedList, sErr := g.store.ListUserGIFs(ctx, me.UID, 200); sErr == nil {
+				for _, sg := range savedList {
+					if sg.GifID == mf.FileID || extractMediaFileIDFromURL(sg.URL) == mf.FileID {
+						isAnimatedGIF = true
+						break
+					}
+				}
+			}
+		}
 		msgType := models.MsgTypeFile
-		switch kind {
-		case "voice":
-			msgType = models.MsgTypeVoice
-		case "video":
-			msgType = models.MsgTypeVideoNote
-		case "image":
-			msgType = models.MsgTypeImage
-		case "sticker":
-			msgType = models.MsgTypeSticker
-		default:
-			kind = "file"
+		if isAnimatedGIF {
+			kind = "gif"
+			msgType = models.MsgTypeFile
+		} else {
+			switch kind {
+			case "voice":
+				msgType = models.MsgTypeVoice
+			case "video":
+				msgType = models.MsgTypeVideoNote
+			case "image":
+				msgType = models.MsgTypeImage
+			case "sticker":
+				msgType = models.MsgTypeSticker
+			default:
+				kind = "file"
+			}
 		}
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
@@ -3979,6 +4220,13 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			}
 		}
 		w, h := g.getMediaDims(mf.FileID)
+		if w <= 0 || h <= 0 {
+			w, h = mf.Width, mf.Height
+		}
+		mimeStr := mf.MimeType
+		if isAnimatedGIF && mimeStr == "" {
+			mimeStr = "video/mp4"
+		}
 		payload := map[string]any{
 			"type":          msgType,
 			"message_id":    msgID,
@@ -3989,9 +4237,19 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"file_id":       mf.FileID,
 			"url":           "/api/v1/media/" + mf.FileID,
 			"file_name":     mf.FileName,
-			"mime_type":     mf.MimeType,
+			"mime_type":     mimeStr,
 			"size_bytes":    mf.SizeBytes,
 			"sent_at":       nowISO,
+		}
+		if mf.DurationMS > 0 {
+			payload["duration_ms"] = mf.DurationMS
+		}
+		if mf.ThumbKey != "" {
+			payload["thumb_path"] = mf.ThumbKey
+			payload["thumb_url"] = "/api/v1/media/" + mf.FileID + "?v=m"
+		}
+		if isAnimatedGIF {
+			payload["is_animated"] = true
 		}
 		if media.Spoiler {
 			payload["spoiler"] = true
@@ -4061,7 +4319,15 @@ func (g *Gateway) handleSendMedia(
 			return g.scheduleMTProtoMessage(ctx, me, rp, msgID, msgType, payload, schedDate, req.RandomID)
 		}
 		g.recordSlowModeSend(rp, me.UID)
-		return g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, msgType, payload, req.RandomID)
+		upd, handled, sendErr := g.persistAndFanoutMessage(ctx, r.session.key(), me, rp, msgID, msgType, payload, req.RandomID)
+		if sendErr == nil {
+			if anim, _ := payload["is_animated"].(bool); anim && msgType != models.MsgTypeSticker {
+				g.recordSentGIF(ctx, me.UID, payload)
+			} else if msgType == models.MsgTypeSticker {
+				g.recordSentSticker(ctx, me.UID, payload)
+			}
+		}
+		return upd, handled, sendErr
 	}
 
 	if msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, req.Message, req.Media, nowISO); err != nil {
@@ -5097,14 +5363,15 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 		Photo:             photo,
 	}
 	if viewerUID != "" {
+		allowGroupCall := g.isFeatureAllowed(ctx, nil, "allow_group_call")
 		if grp.OwnerUID == viewerUID {
-			ch.SetAdminRights(adminRightsFromMap(nil, true))
+			ch.SetAdminRights(adminRightsFromMap(nil, true, allowGroupCall))
 		} else if g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, viewerUID) {
 			var rights map[string]bool
 			if info, err := g.store.GetGroupMemberInfo(ctx, grp.GroupID, viewerUID); err == nil && info != nil {
 				rights = info.AdminRights
 			}
-			ch.SetAdminRights(adminRightsFromMap(rights, false))
+			ch.SetAdminRights(adminRightsFromMap(rights, false, allowGroupCall))
 		}
 	}
 	if defBR, hasDef := decodeChatBannedRights(grp.DefaultBannedRightsJSON, grp.IsMutedAll, nil); hasDef {
@@ -5442,11 +5709,18 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 			}
 		} else if fileIDStr != "" {
 			did := g.idMap.FileID(fileIDStr)
+			mf, _ := g.getMediaFileCached(ctx, fileIDStr)
 			fileName, _ := payload["file_name"].(string)
+			if fileName == "" && mf != nil {
+				fileName = mf.FileName
+			}
 			if fileName == "" {
 				fileName = "file.bin"
 			}
 			mimeType, _ := payload["mime_type"].(string)
+			if (mimeType == "" || mimeType == "application/octet-stream") && mf != nil && mf.MimeType != "" {
+				mimeType = mf.MimeType
+			}
 			if mimeType == "" {
 				mimeType = "application/octet-stream"
 			}
@@ -5457,62 +5731,119 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 				}
 			}
 			sizeBytes := int64(asFloat(payload["size_bytes"]))
+			if mf != nil && mf.SizeBytes > 0 {
+				sizeBytes = mf.SizeBytes
+			}
 			isAnimated, _ := payload["is_animated"].(bool)
+			if !isAnimated && mf != nil && strings.EqualFold(mf.Kind, "gif") {
+				isAnimated = true
+			}
 			roundMsg, _ := payload["round_message"].(bool)
 			w := int(asFloat(payload["width"]))
 			h := int(asFloat(payload["height"]))
-			attrs := []tg.DocumentAttributeClass{
-				&tg.DocumentAttributeFilename{FileName: fileName},
+			if (w <= 0 || h <= 0) && mf != nil && mf.Width > 0 && mf.Height > 0 {
+				w, h = mf.Width, mf.Height
 			}
-			if audit.MsgType == models.MsgTypeVoice {
-				dur := int(asFloat(payload["duration_ms"]) / 1000)
+			var attrs []tg.DocumentAttributeClass
+			if isAnimated && audit.MsgType != models.MsgTypeVoice {
+				if mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+					mimeType = mf.MimeType
+				}
+				gw, gh := w, h
+				if gw <= 0 || gh <= 0 {
+					gw, gh = 320, 240
+				}
+				dur := asFloat(payload["duration_ms"]) / 1000.0
+				if dur <= 0 && mf != nil && mf.DurationMS > 0 {
+					dur = float64(mf.DurationMS) / 1000.0
+				}
 				if dur <= 0 {
 					dur = 2
 				}
-				audioAttr := &tg.DocumentAttributeAudio{Voice: true, Duration: dur}
-				if wfB64, _ := payload["waveform"].(string); wfB64 != "" {
-					if wf, err := base64.StdEncoding.DecodeString(wfB64); err == nil && len(wf) > 0 {
-						audioAttr.SetWaveform(wf)
+				if strings.HasPrefix(strings.ToLower(mimeType), "video/") {
+					if fileName == "" || fileName == "file.bin" || strings.HasSuffix(strings.ToLower(fileName), ".gif") {
+						fileName = "animation.mp4"
+					}
+					attrs = []tg.DocumentAttributeClass{
+						&tg.DocumentAttributeFilename{FileName: fileName},
+						&tg.DocumentAttributeVideo{
+							SupportsStreaming: true,
+							Duration:          dur,
+							W:                 gw,
+							H:                 gh,
+						},
+						&tg.DocumentAttributeAnimated{},
+					}
+				} else {
+					if fileName == "" || fileName == "file.bin" {
+						fileName = "animation.gif"
+					}
+					attrs = []tg.DocumentAttributeClass{
+						&tg.DocumentAttributeFilename{FileName: fileName},
+						&tg.DocumentAttributeImageSize{W: gw, H: gh},
+						&tg.DocumentAttributeAnimated{},
 					}
 				}
-				attrs = append(attrs, audioAttr)
-			} else if audit.MsgType == models.MsgTypeVideoNote {
-				dur := asFloat(payload["duration_ms"]) / 1000
-				if dur <= 0 {
-					dur = 5
+			} else {
+				attrs = []tg.DocumentAttributeClass{
+					&tg.DocumentAttributeFilename{FileName: fileName},
 				}
-				vw, vh := w, h
-				if vw <= 0 || vh <= 0 {
-					if roundMsg {
-						vw, vh = 384, 384
-					} else {
-						vw, vh = 640, 360
+				if audit.MsgType == models.MsgTypeVoice {
+					dur := int(asFloat(payload["duration_ms"]) / 1000)
+					if dur <= 0 {
+						dur = 2
 					}
+					audioAttr := &tg.DocumentAttributeAudio{Voice: true, Duration: dur}
+					if wfB64, _ := payload["waveform"].(string); wfB64 != "" {
+						if wf, err := base64.StdEncoding.DecodeString(wfB64); err == nil && len(wf) > 0 {
+							audioAttr.SetWaveform(wf)
+						}
+					}
+					attrs = append(attrs, audioAttr)
+				} else if audit.MsgType == models.MsgTypeVideoNote {
+					dur := asFloat(payload["duration_ms"]) / 1000
+					if dur <= 0 && mf != nil && mf.DurationMS > 0 {
+						dur = float64(mf.DurationMS) / 1000.0
+					}
+					if dur <= 0 {
+						dur = 5
+					}
+					vw, vh := w, h
+					if vw <= 0 || vh <= 0 {
+						if roundMsg {
+							vw, vh = 384, 384
+						} else {
+							vw, vh = 640, 360
+						}
+					}
+					attrs = append(attrs, &tg.DocumentAttributeVideo{
+						RoundMessage:      roundMsg,
+						SupportsStreaming: true,
+						Duration:          dur,
+						W:                 vw,
+						H:                 vh,
+					})
+				} else if w > 0 && h > 0 {
+					attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 				}
-				attrs = append(attrs, &tg.DocumentAttributeVideo{
-					RoundMessage:      roundMsg,
-					SupportsStreaming: true,
-					Duration:          dur,
-					W:                 vw,
-					H:                 vh,
-				})
-			} else if w > 0 && h > 0 {
-				attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 			}
-			if isAnimated {
-				attrs = append(attrs, &tg.DocumentAttributeAnimated{})
+			doc := &tg.Document{
+				ID:            did,
+				AccessHash:    g.idMap.AccessHash("doc", did),
+				FileReference: []byte("fdb"),
+				Date:          int(audit.CreatedAt.Unix()),
+				MimeType:      mimeType,
+				Size:          sizeBytes,
+				DCID:          dcID,
+				Attributes:    attrs,
+			}
+			if mf != nil {
+				if thumbs := g.buildThumbPhotoSizes(mf, w, h); len(thumbs) > 0 {
+					doc.SetThumbs(thumbs)
+				}
 			}
 			mDoc := &tg.MessageMediaDocument{
-				Document: &tg.Document{
-					ID:            did,
-					AccessHash:    g.idMap.AccessHash("doc", did),
-					FileReference: []byte("fdb"),
-					Date:          int(audit.CreatedAt.Unix()),
-					MimeType:      mimeType,
-					Size:          sizeBytes,
-					DCID:          dcID,
-					Attributes:    attrs,
-				},
+				Document: doc,
 			}
 			if audit.MsgType == models.MsgTypeVoice {
 				mDoc.SetVoice(true)

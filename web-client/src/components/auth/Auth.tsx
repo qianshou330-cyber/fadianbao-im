@@ -11,12 +11,15 @@ import {
   discoverHealthyEndpoint,
   getServerBaseUrl,
   probeServerHealth,
+  resolveMediaUrl,
   type RouteHealthResult,
   setServerBaseUrl,
 } from '../../api/fadianbao/endpointRouter';
 import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { IS_TAURI } from '../../util/browser/globalEnvironment';
 import { IS_MAC_OS } from '../../util/browser/windowEnvironment';
+
+import AnimatedIcon from '../common/AnimatedIcon';
 
 import './Auth.scss';
 import './FdbAuth.scss';
@@ -62,16 +65,46 @@ function maskCnPhone(cleanPhone: string): string {
   return cleanPhone;
 }
 
+const DEFAULT_LOGIN_LOGO_TGS_PATH = './fdb-logo.tgs';
+
 const Auth = (_props: StateProps) => {
   const {
     isAllowed,
     registrationMode,
     smsRegisterRequired,
+    loginLogoTgsUrl,
   } = useFdbFeatureFlags();
   const canPasswordRegister = isAllowed('allow_user_register')
     && registrationMode !== 'admin_only'
     && !smsRegisterRequired;
   const needsInvite = registrationMode === 'invite_only' || registrationMode === 'sms_and_invite';
+
+  // Animated Lottie login logo (Style 3 default + cloud hot-swap via public config)
+  const [isLogoLottieLoaded, setIsLogoLottieLoaded] = useState(false);
+  const [remoteLogoFailed, setRemoteLogoFailed] = useState(false);
+
+  const defaultLogoTgsUrl = typeof window !== 'undefined'
+    ? new URL(DEFAULT_LOGIN_LOGO_TGS_PATH, window.location.href).href
+    : DEFAULT_LOGIN_LOGO_TGS_PATH;
+  const remoteLogoTgsUrl = loginLogoTgsUrl ? resolveMediaUrl(loginLogoTgsUrl) : '';
+  const isUsingCustomLogo = Boolean(remoteLogoTgsUrl && !remoteLogoFailed);
+  const activeLogoTgsUrl = isUsingCustomLogo ? remoteLogoTgsUrl : defaultLogoTgsUrl;
+
+  useEffect(() => {
+    setRemoteLogoFailed(false);
+  }, [loginLogoTgsUrl]);
+
+  useEffect(() => {
+    setIsLogoLottieLoaded(false);
+  }, [activeLogoTgsUrl]);
+
+  useEffect(() => {
+    if (!isUsingCustomLogo || isLogoLottieLoaded) return undefined;
+    const timer = window.setTimeout(() => {
+      setRemoteLogoFailed(true);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [isUsingCustomLogo, isLogoLottieLoaded]);
 
   // Default consumer flow: minimalist +86 SMS login-or-auto-register
   const [authMode, setAuthMode] = useState<'sms' | 'password'>('sms');
@@ -380,8 +413,21 @@ const Auth = (_props: StateProps) => {
           <img
             src="./fadianbao-logo.png"
             alt="发电报"
-            className="FdbAuth__logoImg"
+            className={`FdbAuth__logoImg ${isLogoLottieLoaded ? 'FdbAuth__logoImg--hidden' : ''}`}
           />
+          <div className={`FdbAuth__logoLottie ${isLogoLottieLoaded ? 'FdbAuth__logoLottie--loaded' : ''}`}>
+            <AnimatedIcon
+              key={activeLogoTgsUrl}
+              tgsUrl={activeLogoTgsUrl}
+              size={isUsingCustomLogo ? 88 : 118}
+              noLoop={false}
+              play
+              forceAlways
+              nonInteractive
+              noTransition
+              onLoad={() => setIsLogoLottieLoaded(true)}
+            />
+          </div>
         </div>
 
         <h1 className="FdbAuth__title">

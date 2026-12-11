@@ -133,6 +133,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V41SQL); err != nil {
 		return fmt.Errorf("init v4.1 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V42SQL); err != nil {
+		return fmt.Errorf("init v4.2 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -144,6 +147,7 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		"features_json":                  string(featBytes),
 		"group_message_retention_days":   strconv.Itoa(defaults.GroupMessageRetentionDays),
 		"private_message_retention_days": strconv.Itoa(defaults.PrivateMessageRetentionDays),
+		"login_logo_tgs_url":             defaults.LoginLogoTgsURL,
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -221,14 +225,14 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 	if strings.TrimSpace(query) == "" {
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
-			FROM users ORDER BY id DESC LIMIT $1
+			FROM users WHERE role <> 'system' AND uid <> 'sys_777000' ORDER BY id DESC LIMIT $1
 		`, limit)
 	} else {
 		pattern := "%" + strings.TrimSpace(query) + "%"
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 			FROM users
-			WHERE username ILIKE $1 OR nickname ILIKE $1 OR phone ILIKE $1
+			WHERE role <> 'system' AND uid <> 'sys_777000' AND (username ILIKE $1 OR nickname ILIKE $1 OR phone ILIKE $1)
 			ORDER BY id DESC LIMIT $2
 		`, pattern, limit)
 	}
@@ -444,6 +448,8 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			out.SMSTemplate = v
 		case "sms_extno":
 			out.SMSExtNo = v
+		case "login_logo_tgs_url":
+			out.LoginLogoTgsURL = v
 		}
 	}
 	return out, rows.Err()
@@ -480,20 +486,22 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"sms_password":                   set.SMSPassword,
 		"sms_template":                   set.SMSTemplate,
 		"sms_extno":                      set.SMSExtNo,
+		"login_logo_tgs_url":             set.LoginLogoTgsURL,
 	}
 	allowEmpty := map[string]bool{
-		"features_json":     true,
-		"translate_api_url": true,
-		"translate_api_key": true,
-		"translate_model":   true,
-		"sms_gateway_url":   true,
-		"sms_status_url":    true,
-		"sms_call_url":      true,
-		"sms_userid":        true,
-		"sms_account":       true,
-		"sms_password":      true,
-		"sms_template":      true,
-		"sms_extno":         true,
+		"features_json":      true,
+		"translate_api_url":  true,
+		"translate_api_key":  true,
+		"translate_model":    true,
+		"sms_gateway_url":    true,
+		"sms_status_url":     true,
+		"sms_call_url":       true,
+		"sms_userid":         true,
+		"sms_account":        true,
+		"sms_password":       true,
+		"sms_template":       true,
+		"sms_extno":          true,
+		"login_logo_tgs_url": true,
 	}
 	for k, v := range pairs {
 		if v == "" && !allowEmpty[k] {

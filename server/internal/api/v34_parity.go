@@ -446,6 +446,13 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_, _ = s.SendServiceNotification(
+		r.Context(),
+		claims.UID,
+		"登录密码已修改",
+		"您的发电报账号登录密码已成功修改。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
+		false,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1242,16 +1249,32 @@ func (s *Server) handleSubscribeWebPush(w http.ResponseWriter, r *http.Request) 
 		Endpoint   string `json:"endpoint"`
 		P256DH     string `json:"p256dh"`
 		AuthSecret string `json:"auth_secret"`
+		Auth       string `json:"auth"`
+		Keys       struct {
+			P256DH string `json:"p256dh"`
+			Auth   string `json:"auth"`
+		} `json:"keys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Endpoint) == "" {
 		writeErr(w, http.StatusBadRequest, "endpoint is required")
 		return
 	}
+	p256dh := strings.TrimSpace(req.P256DH)
+	if p256dh == "" {
+		p256dh = strings.TrimSpace(req.Keys.P256DH)
+	}
+	authSecret := strings.TrimSpace(req.AuthSecret)
+	if authSecret == "" {
+		authSecret = strings.TrimSpace(req.Auth)
+	}
+	if authSecret == "" {
+		authSecret = strings.TrimSpace(req.Keys.Auth)
+	}
 	sub := &models.WebPushSubscription{
 		Endpoint:   strings.TrimSpace(req.Endpoint),
 		UserUID:    claims.UID,
-		P256DH:     strings.TrimSpace(req.P256DH),
-		AuthSecret: strings.TrimSpace(req.AuthSecret),
+		P256DH:     p256dh,
+		AuthSecret: authSecret,
 		UserAgent:  r.UserAgent(),
 	}
 	if err := s.store.UpsertWebPushSubscription(r.Context(), sub); err != nil {

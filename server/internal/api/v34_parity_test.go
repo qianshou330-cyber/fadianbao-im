@@ -242,7 +242,10 @@ func TestV34FullOfficialParityP0AndP1(t *testing.T) {
 		t.Fatalf("story viewers failed: %d %v", stCode, viewersRes)
 	}
 
-	// 9. Multi-Person Group Call (Start -> Join -> Mute/Hand -> Signal -> Leave -> Discard)
+	// 9. Multi-Person Group Call (default hidden in v4.2 -> enable via admin -> Start -> Join -> Signal -> Discard)
+	reqJSON("PATCH", "/api/v1/admin/settings", admTok, map[string]any{
+		"features": map[string]any{"allow_group_call": true},
+	})
 	stCode, callRes := reqJSON("POST", "/api/v1/groups/g_fdb_test_room/call", tok1, map[string]any{"title": "全员语音例会", "is_video": true})
 	if stCode != 200 {
 		t.Fatalf("start group call failed: %d %v", stCode, callRes)

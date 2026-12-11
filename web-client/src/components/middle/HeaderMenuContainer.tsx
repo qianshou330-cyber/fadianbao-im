@@ -11,6 +11,7 @@ import type { IconName } from '../../types/icons';
 import type { RegularLangKey } from '../../types/language';
 import { MAIN_THREAD_ID } from '../../api/types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { UNMUTE_TIMESTAMP } from '../../config';
 import {
   getCanAddContact,
@@ -92,6 +93,8 @@ export type OwnProps = {
   canSubscribe?: boolean;
   canSearch?: boolean;
   canCall?: boolean;
+  canVoiceCall?: boolean;
+  canVideoCall?: boolean;
   canMute?: boolean;
   canViewStatistics?: boolean;
   canViewBoosts?: boolean;
@@ -168,6 +171,8 @@ const HeaderMenuContainer = ({
   canReportChat,
   canSearch,
   canCall,
+  canVoiceCall,
+  canVideoCall,
   canMute,
   canViewStatistics,
   canViewMonetization,
@@ -249,6 +254,10 @@ const HeaderMenuContainer = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowVoiceCall = Boolean((canVoiceCall ?? canCall) && fdbFlags.isAllowed('allow_voice_call'));
+  const allowVideoCall = Boolean((canVideoCall ?? canCall) && fdbFlags.isAllowed('allow_video_call'));
+  const allowGroupCall = fdbFlags.isAllowed('allow_group_call');
 
   const { isMobile } = useAppLayout();
   const [isMenuOpen, setIsMenuOpen] = useState(true);
@@ -770,7 +779,7 @@ const HeaderMenuContainer = ({
               {lang('AddContact')}
             </MenuItem>
           )}
-          {isMobile && canCall && (
+          {isMobile && allowVoiceCall && (
             <MenuItem
               icon="phone"
               onClick={handleCall}
@@ -778,7 +787,7 @@ const HeaderMenuContainer = ({
               {lang('Call')}
             </MenuItem>
           )}
-          {canCall && (
+          {allowVideoCall && (
             <MenuItem
               icon="video-outlined"
               onClick={handleVideoCall}
@@ -834,7 +843,7 @@ const HeaderMenuContainer = ({
               {lang('AutoDeletePopupTitle')}
             </NestedMenuItem>
           )}
-          {(canEnterVoiceChat || canCreateVoiceChat) && (
+          {allowGroupCall && (canEnterVoiceChat || canCreateVoiceChat) && (
             <MenuItem
               icon="voice-chat"
               onClick={handleEnterVoiceChatClick}

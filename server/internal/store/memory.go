@@ -99,13 +99,19 @@ type MemoryStore struct {
 	nextChannelAdminLogID int64
 	friendUpdatedAt       map[string]map[string]time.Time           // uid -> peerUID -> updatedAt
 	auditArchive          map[string]models.ArchivedAuditMessage    // messageID -> archived audit row
+	miniApps              map[int64]*models.MiniApp                 // id -> mini app
+	nextMiniAppID         int64
+	pushTokens            map[string]*models.PushDeviceToken        // "uid:type:token" -> device token
+	nextPushTokenID       int64
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
+	seedApp := defaultSeedMiniApp()
+	sysUser := defaultSystemServiceUser()
+	m := &MemoryStore{
 		nextID:                  1,
-		users:                   make(map[string]*models.User),
-		usersByUsername:         make(map[string]string),
+		users:                   map[string]*models.User{sysUser.UID: sysUser},
+		usersByUsername:         map[string]string{strings.ToLower(sysUser.Username): sysUser.UID},
 		usersByPhone:            make(map[string]string),
 		invites:                 make(map[string]*models.InviteCode),
 		settings:                DefaultSettings(),
@@ -168,7 +174,12 @@ func NewMemoryStore() *MemoryStore {
 		systemKV:                make(map[string]string),
 		friendUpdatedAt:         make(map[string]map[string]time.Time),
 		auditArchive:            make(map[string]models.ArchivedAuditMessage),
+		miniApps:                map[int64]*models.MiniApp{seedApp.ID: seedApp},
+		nextMiniAppID:           2,
+		pushTokens:              make(map[string]*models.PushDeviceToken),
+		nextPushTokenID:         1,
 	}
+	return m
 }
 
 func (m *MemoryStore) Close() {
@@ -241,6 +252,9 @@ func (m *MemoryStore) ListUsers(_ context.Context, query string, limit int) ([]m
 	q := strings.ToLower(strings.TrimSpace(query))
 	out := make([]models.User, 0)
 	for _, u := range m.users {
+		if models.IsSystemUser(u.UID, u.Role) {
+			continue
+		}
 		if q == "" || strings.Contains(strings.ToLower(u.Username), q) || strings.Contains(strings.ToLower(u.Nickname), q) || strings.Contains(strings.ToLower(u.Phone), q) {
 			out = append(out, *u)
 		}
@@ -408,6 +422,7 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	m.settings.SMSPassword = s.SMSPassword
 	m.settings.SMSTemplate = s.SMSTemplate
 	m.settings.SMSExtNo = s.SMSExtNo
+	m.settings.LoginLogoTgsURL = s.LoginLogoTgsURL
 	return nil
 }
 
@@ -875,6 +890,10 @@ func (m *MemoryStore) SaveMediaFile(_ context.Context, mf *models.MediaFile) err
 			m.mediaBySHA256[mf.SHA256] = mf.FileID
 		} else if mf.Kind == "voice" && strings.HasPrefix(strings.ToLower(mf.MimeType), "audio/") {
 			if prev, ok := m.mediaFiles[prevID]; !ok || prev == nil || !strings.HasPrefix(strings.ToLower(prev.MimeType), "audio/") {
+				m.mediaBySHA256[mf.SHA256] = mf.FileID
+			}
+		} else if mf.Kind == "gif" {
+			if prev, ok := m.mediaFiles[prevID]; !ok || prev == nil || prev.Kind != "gif" || !strings.EqualFold(prev.MimeType, "video/mp4") {
 				m.mediaBySHA256[mf.SHA256] = mf.FileID
 			}
 		}

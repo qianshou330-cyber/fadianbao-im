@@ -35,7 +35,7 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 	fsHandler := http.FileServer(http.Dir(dir))
 	serveWeb := func(w http.ResponseWriter, req *http.Request) {
 		p := req.URL.Path
-		if strings.HasPrefix(p, "/api/") || p == "/ws" || strings.HasPrefix(p, "/admin") {
+		if strings.HasPrefix(p, "/api/") || p == "/ws" || strings.HasPrefix(p, "/admin") || strings.HasPrefix(p, "/showcase") || strings.HasPrefix(p, "/uploads/") {
 			http.NotFound(w, req)
 			return
 		}
@@ -81,6 +81,76 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 	r.Get("/", serveWeb)
 	r.Head("/", serveWeb)
 	r.NotFound(serveWeb)
+}
+
+// mountShowcaseStatic serves the customer showcase site at /showcase/ when SHOWCASE_DIST_DIR
+// or ./showcase_dist (or /app/showcase_dist) is present.
+func (s *Server) mountShowcaseStatic(r chi.Router) {
+	dir := strings.TrimSpace(s.cfg.ShowcaseDistDir)
+	if dir == "" {
+		for _, cand := range []string{"./showcase_dist", "/app/showcase_dist"} {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				dir = cand
+				break
+			}
+		}
+	}
+	if dir == "" {
+		return
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	indexPath := filepath.Join(dir, "index.html")
+	serveShowcase := func(w http.ResponseWriter, req *http.Request) {
+		p := req.URL.Path
+		if p == "/showcase" {
+			http.Redirect(w, req, "/showcase/", http.StatusMovedPermanently)
+			return
+		}
+		rel := strings.TrimPrefix(p, "/showcase/")
+		clean := path.Clean("/" + rel)
+		rel = strings.TrimPrefix(clean, "/")
+		if rel == "" {
+			rel = "index.html"
+		}
+		if strings.Contains(rel, "..") {
+			http.NotFound(w, req)
+			return
+		}
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if st, err := os.Stat(full); err == nil && !st.IsDir() {
+			switch strings.ToLower(filepath.Ext(full)) {
+			case ".html":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			case ".js", ".mjs":
+				w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			case ".css":
+				w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			case ".svg":
+				w.Header().Set("Content-Type", "image/svg+xml")
+			case ".tgs":
+				w.Header().Set("Content-Type", "application/x-tgsticker")
+			case ".json":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			}
+			http.ServeFile(w, req, full)
+			return
+		}
+		if _, err := os.Stat(indexPath); err == nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			http.ServeFile(w, req, indexPath)
+			return
+		}
+		http.NotFound(w, req)
+	}
+	r.Get("/showcase", serveShowcase)
+	r.Head("/showcase", serveShowcase)
+	r.Get("/showcase/*", serveShowcase)
+	r.Head("/showcase/*", serveShowcase)
 }
 
 // mountDownloadsStatic serves mirrored desktop/mobile installers from DOWNLOADS_DIR at /downloads/*

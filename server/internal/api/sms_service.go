@@ -400,8 +400,8 @@ func IsSMSRegisterRequired(settings models.SystemSettings, cfg config.Config) bo
 }
 
 // sendSMSCodeInternal enforces atomic concurrency lock, 60s cooldown, daily/hourly caps, dispatches SMS via gateway,
-// and stores the single-use 5-minute OTP.
-func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene string, smsCfg resolvedSMSConfig) (int, *SMSError) {
+// and stores the single-use 5-minute OTP. If notifyUID is non-empty, also delivers the login code via 777000 Service Notifications.
+func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene, notifyUID string, smsCfg resolvedSMSConfig) (int, *SMSError) {
 	now := s.sms.now()
 	ip := strings.TrimSpace(clientIP)
 	s.sms.mu.Lock()
@@ -496,6 +496,15 @@ func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene
 		RemainPoint: remain,
 		Message:     "ok",
 	})
+	if strings.TrimSpace(notifyUID) != "" {
+		_, _ = s.SendServiceNotification(
+			ctx,
+			notifyUID,
+			"登录验证码",
+			fmt.Sprintf("您的发电报登录验证码为：%s（5 分钟内有效）。\n连接方式：安全加密连接\n\n请勿将此验证码告知任何人，如非本人操作请忽略本通知。", code),
+			false,
+		)
+	}
 	return int(smsCooldownDuration.Seconds()), nil
 }
 
@@ -522,16 +531,18 @@ func (s *Server) SendAuthSMSCode(ctx context.Context, clientIP, rawPhone string)
 	} else if u, err := s.store.GetUserByUsernameOrPhone(ctx, phone); err == nil && u != nil {
 		existing = u
 	}
+	notifyUID := ""
 	if existing != nil {
 		if existing.Status != "active" {
 			return 0, &SMSError{Status: http.StatusForbidden, RPCCode: "PHONE_NUMBER_BANNED", Message: "该账号已被管理员禁用"}
 		}
+		notifyUID = existing.UID
 	} else {
 		if !settings.Features.AllowUserRegister || settings.RegistrationMode == models.RegModeAdminOnly {
 			return 0, &SMSError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "管理员已关闭自助注册功能"}
 		}
 	}
-	return s.sendSMSCodeInternal(ctx, clientIP, phone, "auth", smsCfg)
+	return s.sendSMSCodeInternal(ctx, clientIP, phone, "auth", notifyUID, smsCfg)
 }
 
 // SendRegisterSMSCode validates mobile, enforces anti-bombing limits, sends the 6-digit SMS via v2sms.aspx,
@@ -563,7 +574,7 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 		return 0, &SMSError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册，请直接登录或更换手机号"}
 	}
 
-	return s.sendSMSCodeInternal(ctx, clientIP, phone, "register", smsCfg)
+	return s.sendSMSCodeInternal(ctx, clientIP, phone, "register", "", smsCfg)
 }
 
 // VerifyRegisterSMSCode validates the 6-digit SMS code without consuming it yet (so username conflicts don't burn the code).

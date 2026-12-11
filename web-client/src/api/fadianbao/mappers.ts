@@ -261,23 +261,30 @@ export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | u
   return out.length > 0 ? out : undefined;
 }
 
+export function isServiceNotificationsUid(uid?: string): boolean {
+  return uid === 'sys_777000' || uid === '777000';
+}
+
 export function mapGoUserToApiUser(
   u: GoUser | GoContact,
   currentUid?: string,
 ): { user: ApiUser; status: ApiUserStatus; fullInfo: ApiUserFullInfo } {
+  const isServiceNotice = isServiceNotificationsUid(u.uid);
   const tgId = goUserIdToTgId(u.uid);
-  const isSelf = Boolean(currentUid && u.uid === currentUid);
-  const rawRemark = !isSelf
+  const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
+  const rawRemark = !isSelf && !isServiceNotice
     ? String((u as GoUser).contact_remark ?? (u as GoContact).remark ?? '').trim()
     : '';
-  const fullName = rawRemark || (u.nickname || u.username || u.uid).trim();
+  const fullName = isServiceNotice
+    ? (u.nickname || '发电报 服务通知').trim()
+    : (rawRemark || (u.nickname || u.username || u.uid).trim());
   const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
   if (avatarPhotoId && u.avatar_url) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
   }
 
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
-  const isFriend = !isSelf && (
+  const isFriend = !isSelf && !isServiceNotice && (
     (u as GoUser).is_contact !== undefined
       ? Boolean((u as GoUser).is_contact)
       : knownContactUids.has(u.uid)
@@ -285,29 +292,32 @@ export function mapGoUserToApiUser(
   const role = (u as GoUser).role || '';
   const isAdmin = role === 'super_admin' || role === 'admin';
   const phoneVisible = (u as GoUser).phone_visible;
-  const resolvedPhone = phoneVisible === false ? '' : ((u as GoUser).phone || '');
+  const resolvedPhone = isServiceNotice || phoneVisible === false ? '' : ((u as GoUser).phone || '');
 
   const user: ApiUser = {
     id: tgId,
     isMin: false,
     isSelf: isSelf ? true : undefined,
     isContact: isFriend ? true : undefined,
-    isVerified: isAdmin ? true : undefined,
+    isVerified: isServiceNotice || isAdmin ? true : undefined,
+    isSupport: isServiceNotice ? true : undefined,
     isUsernameLocked: !isAdmin && Boolean((u as GoUser).username_locked) ? true : undefined,
     fdbRole: role || undefined,
     type: 'userTypeRegular',
     firstName: fullName,
     lastName: '',
-    usernames: u.username ? [{ username: u.username, isActive: true, isEditable: isSelf }] : undefined,
-    hasUsername: Boolean(u.username),
+    usernames: !isServiceNotice && u.username ? [{ username: u.username, isActive: true, isEditable: isSelf }] : undefined,
+    hasUsername: !isServiceNotice && Boolean(u.username),
     phoneNumber: resolvedPhone,
     accessHash: tgId,
     avatarPhotoId,
-    color: { type: 'regular', color: peerColorIdx },
+    color: { type: 'regular', color: isServiceNotice ? 5 : peerColorIdx },
   };
 
   let status: ApiUserStatus;
-  if (u.online || isSelf) {
+  if (isServiceNotice) {
+    status = { type: 'userStatusEmpty' };
+  } else if (u.online || isSelf) {
     status = {
       type: 'userStatusOnline',
       expires: Math.floor(Date.now() / 1000) + 600,
@@ -343,7 +353,7 @@ export function mapGoUserToApiUser(
   const noForwardsPeer = (u as GoUser).no_forwards_peer_enabled;
 
   const fullInfo: ApiUserFullInfo = {
-    bio: u.bio || '',
+    bio: isServiceNotice ? (u.bio || '发电报官方服务通知与安全提醒') : (u.bio || ''),
     hasPinnedStories: false,
     ...(birthday ? { birthday } : {}),
     ...(trimmedNote !== undefined
@@ -360,25 +370,40 @@ export function mapGoUserToPrivateChat(
   u: GoUser | GoContact,
   currentUid?: string,
 ): ApiChat {
+  const isServiceNotice = isServiceNotificationsUid(u.uid);
   const tgId = goUserIdToTgId(u.uid);
-  const isSelf = Boolean(currentUid && u.uid === currentUid);
+  const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
   const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
   if (avatarPhotoId && u.avatar_url) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
   }
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
-  const remark = (u as GoUser).contact_remark || (u as GoContact).remark || '';
+  const remark = !isServiceNotice ? ((u as GoUser).contact_remark || (u as GoContact).remark || '') : '';
   return {
     id: tgId,
     type: 'chatTypePrivate',
-    title: isSelf ? '收藏夹' : (remark || u.nickname || u.username || u.uid),
-    isVerified: (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
-    usernames: u.username ? [{ username: u.username, isActive: true }] : undefined,
-    hasUsername: Boolean(u.username),
+    title: isServiceNotice
+      ? (u.nickname || '发电报 服务通知')
+      : (isSelf ? '收藏夹' : (remark || u.nickname || u.username || u.uid)),
+    isVerified: isServiceNotice || (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
+    usernames: !isServiceNotice && u.username ? [{ username: u.username, isActive: true }] : undefined,
+    hasUsername: !isServiceNotice && Boolean(u.username),
     accessHash: tgId,
     avatarPhotoId,
-    color: { type: 'regular', color: peerColorIdx },
+    color: { type: 'regular', color: isServiceNotice ? 5 : peerColorIdx },
     isListed: true,
+    ...(isServiceNotice ? {
+      defaultBannedRights: {
+        sendMessages: true,
+        sendMedia: true,
+        sendStickers: true,
+        sendGifs: true,
+        sendPhotos: true,
+        sendVideos: true,
+        sendVoices: true,
+        sendDocs: true,
+      },
+    } : {}),
   };
 }
 
@@ -798,12 +823,66 @@ export function mapGoAuditMessageToApiMessage(
   const safeGoMsgId = String(msg.message_id || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const uniqueMediaKey = safeGoMsgId || `${tgChatId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${tgMsgId}`;
 
+  const lowerMime = String(mimeType || '').toLowerCase();
+  const lowerFileName = String(fileName || '').toLowerCase();
+  const lowerMediaPath = String(mediaUrl || '').split('?')[0].toLowerCase();
+  const isGifMessage = Boolean(
+    (mediaUrl || mediaFileId) && (
+      payload.is_animated === true
+      || payload.is_gif === true
+      || String(payload.kind || '').toLowerCase() === 'gif'
+      || ((msgType === 9 || msgType === 3 || msgType === 2) && (
+        lowerMime === 'image/gif'
+        || lowerFileName.endsWith('.gif')
+        || lowerMediaPath.endsWith('.gif')
+      ))
+    ),
+  );
+
   if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)
     content.todo = mapGoTodoToApiMediaTodo(payload.todo);
   } else if (msgType === 5 && payload.poll?.poll_id) {
     // Native Interactive Poll
     content.pollId = String(payload.poll.poll_id);
+  } else if ((isGifMessage || msgType === 9) && (mediaUrl || mediaFileId)) {
+    // Animated GIF (transcoded silent MP4 or legacy raw .gif) OR Video / Video Note
+    const vidId = isGifMessage ? `fdbgif_${uniqueMediaKey}` : `fdbvid_${uniqueMediaKey}`;
+    const isLegacyRawGif = isGifMessage && (
+      lowerMime === 'image/gif'
+      || (!lowerMime.startsWith('video/') && (lowerMediaPath.endsWith('.gif') || lowerFileName.endsWith('.gif')))
+    );
+    const resolvedVideoMime = isLegacyRawGif
+      ? 'image/gif'
+      : (lowerMime.startsWith('video/') ? mimeType : 'video/mp4');
+    registerMediaUrl(`document${vidId}`, mediaUrl, resolvedVideoMime);
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, resolvedVideoMime);
+    if (!isLegacyRawGif) {
+      registerDirectStreamUrl(`document${vidId}`, mediaUrl);
+    }
+    const gifPoster = posterUrl || (isLegacyRawGif ? mediaUrl : '');
+    if (gifPoster) {
+      registerMediaUrl(`document${vidId}?size=m`, gifPoster, isLegacyRawGif ? 'image/gif' : 'image/jpeg');
+      registerMediaUrl(`document${vidId}?size=x`, gifPoster, isLegacyRawGif ? 'image/gif' : 'image/jpeg');
+    }
+    content.video = {
+      mediaType: 'video',
+      id: vidId,
+      mimeType: resolvedVideoMime,
+      duration: Math.max(1, Math.round(Number(payload.duration_ms || (isGifMessage ? 2000 : 5000)) / 1000)),
+      fileName: fileName && fileName !== 'file'
+        ? fileName
+        : (isGifMessage ? (isLegacyRawGif ? 'animation.gif' : 'animation.mp4') : 'video.mp4'),
+      width: Number(payload.width || (isGifMessage ? 320 : 640)),
+      height: Number(payload.height || (isGifMessage ? 240 : 360)),
+      size: fileSize || 102400,
+      isRound: Boolean(payload.is_round),
+      isGif: isGifMessage ? true : undefined,
+      noSound: isGifMessage ? true : undefined,
+      supportsStreaming: !isLegacyRawGif,
+      thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
+    };
+    if (rawText) content.text = { text: rawText };
   } else if (msgType === 2 && (mediaUrl || mediaFileId)) {
     // Photo (v3.2.0 3-tier pyramid: 0ms micro Base64 -> m 480px -> x 1280px -> orig lossless)
     const photoId = `fdbp_${uniqueMediaKey}`;
@@ -903,30 +982,6 @@ export function mapGoAuditMessageToApiMessage(
       };
       content.sticker = sticker;
     }
-  } else if (msgType === 9 && (mediaUrl || mediaFileId)) {
-    // Video / Video Note (v3.2.0: direct HTTP 206 Range streaming + instant poster + 0ms micro blur!)
-    const vidId = `fdbvid_${uniqueMediaKey}`;
-    registerMediaUrl(`document${vidId}`, mediaUrl, mimeType || 'video/mp4');
-    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'video/mp4');
-    registerDirectStreamUrl(`document${vidId}`, mediaUrl);
-    if (posterUrl) {
-      registerMediaUrl(`document${vidId}?size=m`, posterUrl, 'image/jpeg');
-      registerMediaUrl(`document${vidId}?size=x`, posterUrl, 'image/jpeg');
-    }
-    content.video = {
-      mediaType: 'video',
-      id: vidId,
-      mimeType: mimeType || 'video/mp4',
-      duration: Math.max(1, Math.round(Number(payload.duration_ms || 5000) / 1000)),
-      fileName: fileName || 'video.mp4',
-      width: Number(payload.width || 640),
-      height: Number(payload.height || 360),
-      size: fileSize || 102400,
-      isRound: Boolean(payload.is_round),
-      supportsStreaming: true,
-      thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
-    };
-    if (rawText) content.text = { text: rawText };
   }
   const parsedEntities = serverEntitiesToApiEntities(payload.entities);
   if (content.text && parsedEntities && !msg.is_recalled) {

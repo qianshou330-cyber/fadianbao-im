@@ -293,20 +293,30 @@ const Video = <T,>({
         <canvas ref={blurredBackgroundRef} className="thumbnail blurred-bg" />
       )}
       {isInline && (
-        <OptimizedVideo
-          ref={videoRef}
-          src={fullMediaData}
-          className="full-media"
-          canPlay={canPlay && isIntersectingForPlaying && !isUnsupported}
-          defaultMuted
-          muted
-          loop
-          playsInline
-          disablePictureInPicture
-          draggable={!isProtected}
-          onTimeUpdate={handleTimeUpdate}
-          onReady={markPlayerReady}
-        />
+        video.mediaType === 'video' && video.isGif && (video.mimeType || '').toLowerCase() === 'image/gif' ? (
+          <img
+            src={fullMediaData}
+            className="full-media"
+            alt=""
+            draggable={!isProtected}
+            onLoad={markPlayerReady}
+          />
+        ) : (
+          <OptimizedVideo
+            ref={videoRef}
+            src={fullMediaData}
+            className="full-media"
+            canPlay={canPlay && isIntersectingForPlaying && !isUnsupported}
+            defaultMuted
+            muted
+            loop
+            playsInline
+            disablePictureInPicture
+            draggable={!isProtected}
+            onTimeUpdate={handleTimeUpdate}
+            onReady={markPlayerReady}
+          />
+        )
       )}
       {editPreview && wasIntersectedRef.current && !isPlayerReady && (
         <EditedVideoPreview

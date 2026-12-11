@@ -1642,12 +1642,14 @@ export async function dispatchFdbV34Method(
       try {
         const sub = typeof p?.token === 'string' ? JSON.parse(p.token) : p?.token;
         if (sub?.endpoint) {
+          const authKey = sub.keys?.auth || '';
           await fdbClient.apiFetch('/api/v1/push/subscribe', {
             method: 'POST',
             body: JSON.stringify({
               endpoint: sub.endpoint,
               p256dh: sub.keys?.p256dh || '',
-              auth: sub.keys?.auth || '',
+              auth: authKey,
+              auth_secret: authKey,
               user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
             }),
           });

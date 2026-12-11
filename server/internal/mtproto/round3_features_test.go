@@ -252,10 +252,10 @@ func TestRound3TTLPasswordLangPackV4AuthorizationsAndDialogs(t *testing.T) {
 	sess := newTestLiveSession(u1.UID, 1002, 2002)
 	gw.recordMTProtoUserSession(&reqCtx{ctx: ctx, session: sess}, u1.UID)
 
-	// 1. Default History TTL defaults to 30 days (2592000s) and caps user TTL at site policy
+	// 1. Default History TTL maps 30-day site policy to canonical 31*86400 (2678400s -> "1月") and caps user TTL at site policy
 	ttlRes, err := callRPC(t, gw, sess, &tg.MessagesGetDefaultHistoryTTLRequest{})
-	if err != nil || ttlRes.(*tg.DefaultHistoryTTL).Period != 30*86400 {
-		t.Fatalf("expected default TTL 2592000, got %#v err=%v", ttlRes, err)
+	if err != nil || ttlRes.(*tg.DefaultHistoryTTL).Period != 31*86400 {
+		t.Fatalf("expected default TTL 2678400, got %#v err=%v", ttlRes, err)
 	}
 	if _, err := callRPC(t, gw, sess, &tg.MessagesSetDefaultHistoryTTLRequest{Period: 7 * 86400}); err != nil {
 		t.Fatalf("MessagesSetDefaultHistoryTTL(7d) failed: %v", err)
@@ -264,11 +264,11 @@ func TestRound3TTLPasswordLangPackV4AuthorizationsAndDialogs(t *testing.T) {
 	if ttlRes2.(*tg.DefaultHistoryTTL).Period != 7*86400 {
 		t.Fatalf("expected updated TTL 604800, got %d", ttlRes2.(*tg.DefaultHistoryTTL).Period)
 	}
-	// Exceeding site 30d policy clamps back to 30d
+	// Exceeding site 30d policy clamps back to canonical 1-month (2678400s)
 	_, _ = callRPC(t, gw, sess, &tg.MessagesSetDefaultHistoryTTLRequest{Period: 90 * 86400})
 	ttlRes3, _ := callRPC(t, gw, sess, &tg.MessagesGetDefaultHistoryTTLRequest{})
-	if ttlRes3.(*tg.DefaultHistoryTTL).Period != 30*86400 {
-		t.Fatalf("expected TTL clamped to 2592000, got %d", ttlRes3.(*tg.DefaultHistoryTTL).Period)
+	if ttlRes3.(*tg.DefaultHistoryTTL).Period != 31*86400 {
+		t.Fatalf("expected TTL clamped to 2678400, got %d", ttlRes3.(*tg.DefaultHistoryTTL).Period)
 	}
 
 	// 2. MTProto password change (account.updatePasswordSettings with hint="fdb-change-pw")

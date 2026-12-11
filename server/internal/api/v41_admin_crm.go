@@ -323,6 +323,10 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 	eligibleUIDs := make([]string, 0, len(candidates))
 
 	for _, u := range candidates {
+		if models.IsSystemUser(u.UID, u.Role) {
+			skipped = append(skipped, skippedItem{UID: u.UID, Reason: "不能对官方系统服务通知账号执行批量操作"})
+			continue
+		}
 		if u.Role == models.RoleSuperAdmin {
 			skipped = append(skipped, skippedItem{UID: u.UID, Reason: "不能对超级管理员执行批量操作"})
 			continue
@@ -357,6 +361,20 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		affected = n
 		s.pushUserMutedEvents(eligibleUIDs, &until, req.Params.Reason)
+		reasonText := strings.TrimSpace(req.Params.Reason)
+		if reasonText == "" {
+			reasonText = "违反社区管理规范"
+		}
+		durLabel := FormatMuteDurationCN(&until, time.Now().UTC())
+		for _, uid := range eligibleUIDs {
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"账号禁言通知",
+				fmt.Sprintf("您的账号已被管理员禁言。\n禁言时长：%s\n禁言原因：%s\n\n禁言期间暂无法发送消息，如有疑问请联系管理员。", durLabel, reasonText),
+				false,
+			)
+		}
 
 	case "unmute":
 		n, err := s.store.BatchSetUserMute(r.Context(), eligibleUIDs, nil, "")
@@ -366,6 +384,15 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		affected = n
 		s.pushUserMutedEvents(eligibleUIDs, nil, "")
+		for _, uid := range eligibleUIDs {
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"账号已解除禁言",
+				"您的账号禁言限制已被管理员解除，现在可以正常发送消息。",
+				false,
+			)
+		}
 
 	case "freeze":
 		n, err := s.store.BatchSetUserStatus(r.Context(), eligibleUIDs, models.UserStatusFrozen, req.Params.Reason)
@@ -389,6 +416,15 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		affected = n
+		for _, uid := range eligibleUIDs {
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"账号已解冻恢复",
+				"您的账号已被管理员恢复为正常状态，现可正常使用发电报全部功能。",
+				false,
+			)
+		}
 
 	case "lock_username":
 		n, err := s.store.BatchSetUsernameLock(r.Context(), eligibleUIDs, true)
@@ -407,6 +443,15 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		affected = n
 		s.notifyUsersConfigChanged(eligibleUIDs)
+		for _, uid := range eligibleUIDs {
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"用户名已解锁",
+				"管理员已为您解除用户名锁定限制，您现在可以前往「设置 → 编辑资料」重新设置用户名。",
+				false,
+			)
+		}
 
 	case "kick":
 		for _, uid := range eligibleUIDs {

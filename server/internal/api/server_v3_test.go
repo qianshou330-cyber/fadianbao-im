@@ -195,7 +195,13 @@ func TestV3FullRealtimeWSAdminAndTelegramParity(t *testing.T) {
 		t.Fatalf("unexpected ws message payload: %v", msgEvt)
 	}
 
-	// WebRTC 1v1 Video Call Signaling: test01 offer -> test02 receives call.signal!
+	// WebRTC 1v1 Video Call Signaling (default hidden in v4.2 -> enable via admin): test01 offer -> test02 receives call.signal!
+	code, _ = doJSON("PATCH", "/api/v1/admin/settings", adminTok, map[string]any{
+		"features": map[string]any{"allow_voice_call": true, "allow_video_call": true},
+	})
+	if code != 200 {
+		t.Fatalf("enable call flags failed: %d", code)
+	}
 	code, iceRes := doJSON("GET", "/api/v1/calls/ice-servers", t1Tok, nil)
 	if code != 200 || len(iceRes["ice_servers"].([]any)) == 0 {
 		t.Fatalf("ice servers failed: %d %v", code, iceRes)

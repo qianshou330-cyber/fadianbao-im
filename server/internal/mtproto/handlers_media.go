@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 
 	"github.com/google/uuid"
@@ -333,7 +334,182 @@ func detectImageDimsFromFile(path string) (int, int) {
 	return cfg.Width, cfg.Height
 }
 
+func inputFileIDOf(in tg.InputFileClass) int64 {
+	switch f := in.(type) {
+	case *tg.InputFile:
+		return f.ID
+	case *tg.InputFileBig:
+		return f.ID
+	default:
+		return 0
+	}
+}
+
+func (g *Gateway) readUploadedFileBytes(uploaderUID string, in tg.InputFileClass, maxBytes int64) ([]byte, error) {
+	if in == nil {
+		return nil, nil
+	}
+	var fileID int64
+	var partsCount int
+	switch f := in.(type) {
+	case *tg.InputFile:
+		fileID = f.ID
+		partsCount = f.Parts
+	case *tg.InputFileBig:
+		fileID = f.ID
+		partsCount = f.Parts
+	default:
+		return nil, errors.New("unsupported input file type")
+	}
+	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
+	g.uploadsMu.Lock()
+	buf, ok := g.uploads[key]
+	if !ok || buf == nil {
+		g.uploadsMu.Unlock()
+		return nil, fmt.Errorf("uploaded file not found (file_id=%d)", fileID)
+	}
+	buf.committing++
+	g.uploadsMu.Unlock()
+
+	committed := false
+	defer func() {
+		g.uploadsMu.Lock()
+		buf.committing--
+		if committed && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			buf.mu.Lock()
+			freed := buf.totalBytes
+			buf.cleanup()
+			buf.mu.Unlock()
+			delete(g.uploads, key)
+			if freed > 0 {
+				g.globalUploadBytes.Add(-freed)
+				if g.userUploadBytes != nil {
+					g.userUploadBytes[uploaderUID] -= freed
+					if g.userUploadBytes[uploaderUID] <= 0 {
+						delete(g.userUploadBytes, uploaderUID)
+					}
+				}
+			}
+		}
+		g.uploadsMu.Unlock()
+	}()
+
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	if partsCount <= 0 {
+		if buf.spillFile != nil {
+			partsCount = len(buf.partLocs)
+		} else {
+			partsCount = len(buf.parts)
+		}
+	}
+	if partsCount <= 0 {
+		return nil, errors.New("empty uploaded file")
+	}
+	var out bytes.Buffer
+	for i := 0; i < partsCount; i++ {
+		if buf.spillFile != nil {
+			loc, exists := buf.partLocs[i]
+			if !exists {
+				return nil, fmt.Errorf("missing part %d", i)
+			}
+			if maxBytes > 0 && int64(out.Len()+loc.length) > maxBytes {
+				return nil, errors.New("uploaded thumb too large")
+			}
+			chunk := make([]byte, loc.length)
+			if _, err := buf.spillFile.ReadAt(chunk, loc.offset); err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			out.Write(chunk)
+		} else {
+			chunk, exists := buf.parts[i]
+			if !exists {
+				return nil, fmt.Errorf("missing part %d", i)
+			}
+			if maxBytes > 0 && int64(out.Len()+len(chunk)) > maxBytes {
+				return nil, errors.New("uploaded thumb too large")
+			}
+			out.Write(chunk)
+		}
+	}
+	committed = true
+	return out.Bytes(), nil
+}
+
+func (g *Gateway) mediaDirPath() string {
+	if g.cfg.MediaDir != "" {
+		return g.cfg.MediaDir
+	}
+	return "./media"
+}
+
+func (g *Gateway) mediaThumbPathAndSize(mf *models.MediaFile) (string, int64, bool) {
+	if mf == nil {
+		return "", 0, false
+	}
+	absBase, err := filepath.Abs(g.mediaDirPath())
+	if err != nil {
+		return "", 0, false
+	}
+	var candidates []string
+	if strings.TrimSpace(mf.ThumbKey) != "" {
+		candidates = append(candidates, mf.ThumbKey)
+	}
+	if strings.TrimSpace(mf.PosterKey) != "" {
+		candidates = append(candidates, mf.PosterKey)
+	}
+	if strings.TrimSpace(mf.FileID) != "" {
+		candidates = append(candidates, mf.FileID+".thumb.jpg")
+	}
+	for _, relKey := range candidates {
+		full := filepath.Join(absBase, filepath.FromSlash(relKey))
+		absFull, err := filepath.Abs(full)
+		if err != nil {
+			continue
+		}
+		if rel, relErr := filepath.Rel(absBase, absFull); relErr != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		if st, err := os.Stat(absFull); err == nil && !st.IsDir() && st.Size() > 0 {
+			return absFull, st.Size(), true
+		}
+	}
+	return "", 0, false
+}
+
+func scaledThumbDims(w, h int) (int, int) {
+	if w <= 0 || h <= 0 {
+		return 320, 240
+	}
+	mw, mh := w, h
+	if mw > 320 || mh > 320 {
+		if mw >= mh {
+			mh = maxInt(1, h*320/w)
+			mw = 320
+		} else {
+			mw = maxInt(1, w*320/h)
+			mh = 320
+		}
+	}
+	return mw, mh
+}
+
+func (g *Gateway) buildThumbPhotoSizes(mf *models.MediaFile, w, h int) []tg.PhotoSizeClass {
+	_, sz, ok := g.mediaThumbPathAndSize(mf)
+	if !ok || sz <= 0 {
+		return nil
+	}
+	mw, mh := scaledThumbDims(w, h)
+	return []tg.PhotoSizeClass{
+		&tg.PhotoSize{Type: "m", W: mw, H: mh, Size: int(sz)},
+	}
+}
+
 func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg.InputFileClass, kind, defaultMime string) (*models.MediaFile, int, int, error) {
+	return g.commitInputFileWithThumb(ctx, uploaderUID, in, nil, kind, defaultMime)
+}
+
+func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID string, in tg.InputFileClass, thumbIn tg.InputFileClass, kind, defaultMime string) (*models.MediaFile, int, int, error) {
 	var fileID int64
 	var partsCount int
 	var fileName string
@@ -435,12 +611,42 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		return nil, 0, 0, tgerr.New(400, "FILE_TOO_BIG")
 	}
 
-	mediaDir := g.cfg.MediaDir
-	if mediaDir == "" {
-		mediaDir = "./media"
-	}
+	mediaDir := g.mediaDirPath()
 	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
 		return nil, 0, 0, err
+	}
+
+	// Optional client-uploaded thumbnail (e.g., JPEG preview for GIF or video)
+	var uploadedThumbBytes []byte
+	if thumbIn != nil {
+		if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && len(tb) > 0 {
+			uploadedThumbBytes = tb
+		}
+	}
+
+	canReuseExisting := func(existing *models.MediaFile) bool {
+		if existing == nil || !strings.EqualFold(existing.Kind, kind) {
+			return false
+		}
+		if kind == "voice" && (!strings.HasPrefix(strings.ToLower(existing.MimeType), "audio/") || !strings.HasSuffix(strings.ToLower(existing.StorageKey), ".ogg")) {
+			return false
+		}
+		if _, err := os.Stat(filepath.Join(mediaDir, filepath.FromSlash(existing.StorageKey))); err != nil {
+			return false
+		}
+		return true
+	}
+
+	saveThumbForFile := func(goFileID string, thumbBytes []byte) string {
+		if len(thumbBytes) == 0 {
+			return ""
+		}
+		tKey := goFileID + ".thumb.jpg"
+		tAbs := filepath.Join(mediaDir, tKey)
+		if err := os.WriteFile(tAbs, thumbBytes, 0o644); err == nil {
+			return tKey
+		}
+		return ""
 	}
 
 	// Stream assembled data to a staging file while computing SHA-256 & sniffing the header (O(1) RAM for large files).
@@ -493,27 +699,26 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		if err := stageFile.Close(); err != nil {
 			return nil, 0, 0, err
 		}
-		defer func() {
-			// cleanupStage toggled off only when renamed to final destination
-		}()
 		shaHex := hex.EncodeToString(hasher.Sum(nil))
 		var w, h int
-		if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" {
+		if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" || kind == "gif" {
 			w, h = detectImageDimsFromFile(stagingPath)
 		}
 
-		// SHA-256 deduplication hit (guard against poisoned non-audio rows for voice uploads)
-		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
-			poisonedVoice := kind == "voice" && (!strings.HasPrefix(strings.ToLower(existing.MimeType), "audio/") || !strings.HasSuffix(strings.ToLower(existing.StorageKey), ".ogg"))
-			if !poisonedVoice {
-				if w <= 0 || h <= 0 {
-					w, h = existing.Width, existing.Height
+		// SHA-256 deduplication hit (guarded by kind so static files/images never poison GIFs or voices!)
+		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
+			if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
+				if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
+					existing.ThumbKey = tk
 				}
-				g.setMediaDims(existing.FileID, w, h)
-				g.putMediaFileCache(existing)
-				committed = true
-				return existing, w, h, nil
 			}
+			if w <= 0 || h <= 0 {
+				w, h = existing.Width, existing.Height
+			}
+			g.setMediaDims(existing.FileID, w, h)
+			g.putMediaFileCache(existing)
+			committed = true
+			return existing, w, h, nil
 		}
 
 		finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
@@ -528,18 +733,69 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		}
 		cleanupStage = false
 
+		sizeBytes := totalLen
+		var thumbKey string
+		var durationMS int
+		var fastStartReady bool
+
+		if kind == "gif" && totalLen <= 32<<20 {
+			if rawBytes, rErr := os.ReadFile(fullPath); rErr == nil {
+				if res, tErr := api.TranscodeGIFToMP4AndThumb(rawBytes, ext); tErr == nil && res != nil {
+					if res.IsMP4 && len(res.MP4Bytes) > 0 {
+						mp4Key := goFileID + ".mp4"
+						mp4Path := filepath.Join(mediaDir, mp4Key)
+						if wErr := os.WriteFile(mp4Path, res.MP4Bytes, 0o644); wErr == nil {
+							if mp4Path != fullPath {
+								_ = os.Remove(fullPath)
+							}
+							relKey = mp4Key
+							fullPath = mp4Path
+							mimeType = "video/mp4"
+							sizeBytes = int64(len(res.MP4Bytes))
+							fastStartReady = true
+							if finalName == "" || strings.HasSuffix(strings.ToLower(finalName), ".gif") {
+								finalName = "animation.mp4"
+							}
+						}
+					}
+					if len(uploadedThumbBytes) == 0 && len(res.ThumbJPEG) > 0 {
+						uploadedThumbBytes = res.ThumbJPEG
+					}
+					if res.Width > 0 && res.Height > 0 {
+						w, h = res.Width, res.Height
+					}
+					if res.DurationSec > 0 {
+						durationMS = int(res.DurationSec * 1000)
+					}
+				}
+			}
+		} else if kind == "video" {
+			if _, fsReady, err := api.RelocateMP4MoovFastStart(fullPath); err == nil && fsReady {
+				fastStartReady = true
+				if st, stErr := os.Stat(fullPath); stErr == nil {
+					sizeBytes = st.Size()
+				}
+			}
+		}
+		if len(uploadedThumbBytes) > 0 {
+			thumbKey = saveThumbForFile(goFileID, uploadedThumbBytes)
+		}
+
 		mf := &models.MediaFile{
-			FileID:      goFileID,
-			UploaderUID: uploaderUID,
-			Kind:        kind,
-			FileName:    finalName,
-			MimeType:    mimeType,
-			SizeBytes:   totalLen,
-			SHA256:      shaHex,
-			StorageKey:  relKey,
-			Width:       w,
-			Height:      h,
-			CreatedAt:   time.Now(),
+			FileID:         goFileID,
+			UploaderUID:    uploaderUID,
+			Kind:           kind,
+			FileName:       finalName,
+			MimeType:       mimeType,
+			SizeBytes:      sizeBytes,
+			SHA256:         shaHex,
+			StorageKey:     relKey,
+			ThumbKey:       thumbKey,
+			Width:          w,
+			Height:         h,
+			DurationMS:     durationMS,
+			FastStartReady: fastStartReady,
+			CreatedAt:      time.Now(),
 		}
 		if err := g.store.SaveMediaFile(ctx, mf); err != nil {
 			_ = os.Remove(fullPath)
@@ -551,7 +807,7 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 		return mf, w, h, nil
 	}
 
-	// Fast in-RAM path for files <= 4 MB (avatars, photos, voice notes, stickers, small docs)
+	// Fast in-RAM path for files <= 4 MB (avatars, photos, voice notes, stickers, GIFs, small docs)
 	assembled = make([]byte, 0, totalLen)
 	for _, chunk := range memParts {
 		assembled = append(assembled, chunk...)
@@ -569,22 +825,51 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 	sum := sha256.Sum256(assembled)
 	shaHex := hex.EncodeToString(sum[:])
 
-	// Reuse existing file on SHA-256 deduplication hit — but NEVER return a poisoned non-audio row for voice!
-	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && existing != nil {
-		poisonedVoice := kind == "voice" && (!strings.HasPrefix(strings.ToLower(existing.MimeType), "audio/") || !strings.HasSuffix(strings.ToLower(existing.StorageKey), ".ogg"))
-		if !poisonedVoice {
-			if w <= 0 || h <= 0 {
-				w, h = existing.Width, existing.Height
+	// Reuse existing file on SHA-256 deduplication hit — strictly guarded by kind!
+	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
+		if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
+			if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
+				existing.ThumbKey = tk
 			}
-			g.setMediaDims(existing.FileID, w, h)
-			g.putMediaFileCache(existing)
-			committed = true
-			return existing, w, h, nil
 		}
+		if w <= 0 || h <= 0 {
+			w, h = existing.Width, existing.Height
+		}
+		g.setMediaDims(existing.FileID, w, h)
+		g.putMediaFileCache(existing)
+		committed = true
+		return existing, w, h, nil
 	}
 
 	finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
 	goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	var thumbKey string
+	var durationMS int
+	var fastStartReady bool
+
+	if kind == "gif" {
+		if res, tErr := api.TranscodeGIFToMP4AndThumb(assembled, ext); tErr == nil && res != nil {
+			if res.IsMP4 && len(res.MP4Bytes) > 0 {
+				assembled = res.MP4Bytes
+				mimeType = "video/mp4"
+				ext = ".mp4"
+				fastStartReady = true
+				if finalName == "" || strings.HasSuffix(strings.ToLower(finalName), ".gif") {
+					finalName = "animation.mp4"
+				}
+			}
+			if len(uploadedThumbBytes) == 0 && len(res.ThumbJPEG) > 0 {
+				uploadedThumbBytes = res.ThumbJPEG
+			}
+			if res.Width > 0 && res.Height > 0 {
+				w, h = res.Width, res.Height
+			}
+			if res.DurationSec > 0 {
+				durationMS = int(res.DurationSec * 1000)
+			}
+		}
+	}
+
 	relKey := goFileID + ext
 	fullPath := filepath.Join(mediaDir, relKey)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
@@ -593,19 +878,34 @@ func (g *Gateway) commitInputFile(ctx context.Context, uploaderUID string, in tg
 	if err := os.WriteFile(fullPath, assembled, 0o644); err != nil {
 		return nil, 0, 0, err
 	}
+	sizeBytes := int64(len(assembled))
+	if kind == "video" {
+		if _, fsReady, err := api.RelocateMP4MoovFastStart(fullPath); err == nil && fsReady {
+			fastStartReady = true
+			if st, stErr := os.Stat(fullPath); stErr == nil {
+				sizeBytes = st.Size()
+			}
+		}
+	}
+	if len(uploadedThumbBytes) > 0 {
+		thumbKey = saveThumbForFile(goFileID, uploadedThumbBytes)
+	}
 
 	mf := &models.MediaFile{
-		FileID:      goFileID,
-		UploaderUID: uploaderUID,
-		Kind:        kind,
-		FileName:    finalName,
-		MimeType:    mimeType,
-		SizeBytes:   int64(len(assembled)),
-		SHA256:      shaHex,
-		StorageKey:  relKey,
-		Width:       w,
-		Height:      h,
-		CreatedAt:   time.Now(),
+		FileID:         goFileID,
+		UploaderUID:    uploaderUID,
+		Kind:           kind,
+		FileName:       finalName,
+		MimeType:       mimeType,
+		SizeBytes:      sizeBytes,
+		SHA256:         shaHex,
+		StorageKey:     relKey,
+		ThumbKey:       thumbKey,
+		Width:          w,
+		Height:         h,
+		DurationMS:     durationMS,
+		FastStartReady: fastStartReady,
+		CreatedAt:      time.Now(),
 	}
 	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
 		_ = os.Remove(fullPath)
@@ -630,9 +930,12 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 	}
 
 	if finalName == "" {
-		if kind == "image" || kind == "avatar" {
+		switch kind {
+		case "image", "avatar":
 			finalName = "photo.jpg"
-		} else {
+		case "gif":
+			finalName = "animation.mp4"
+		default:
 			finalName = "file.bin"
 		}
 	}
@@ -655,23 +958,71 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 	if len(ext) > 12 {
 		ext = ""
 	}
-	if ext == "" && strings.HasPrefix(mimeType, "image/") {
+	if ext == "" {
 		switch {
-		case strings.Contains(mimeType, "png"):
-			ext = ".png"
-		case strings.Contains(mimeType, "gif"):
-			ext = ".gif"
-		case strings.Contains(mimeType, "webp"):
-			ext = ".webp"
-		default:
-			ext = ".jpg"
+		case strings.Contains(mimeType, "mp4"):
+			ext = ".mp4"
+		case strings.HasPrefix(mimeType, "image/"):
+			switch {
+			case strings.Contains(mimeType, "png"):
+				ext = ".png"
+			case strings.Contains(mimeType, "gif"):
+				ext = ".gif"
+			case strings.Contains(mimeType, "webp"):
+				ext = ".webp"
+			default:
+				ext = ".jpg"
+			}
 		}
 	}
 	return finalName, mimeType, ext
 }
 
-func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
+// isGIFUploadedDocument detects GIF / silent looping animation uploads across Desktop, Android, and iOS
+// (NosoundVideo flag, image/gif MIME, DocumentAttributeAnimated, or .gif filename — excluding stickers/voice/round videos).
+func isGIFUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 	if media == nil {
+		return false
+	}
+	mt := strings.ToLower(strings.TrimSpace(media.MimeType))
+	if mt == "application/x-tgsticker" {
+		return false
+	}
+	hasAnimated := false
+	hasGifExt := false
+	for _, attr := range media.Attributes {
+		switch a := attr.(type) {
+		case *tg.DocumentAttributeSticker:
+			return false
+		case *tg.DocumentAttributeAudio:
+			if a.Voice {
+				return false
+			}
+		case *tg.DocumentAttributeVideo:
+			if a.RoundMessage {
+				return false
+			}
+		case *tg.DocumentAttributeAnimated:
+			hasAnimated = true
+		case *tg.DocumentAttributeFilename:
+			if strings.EqualFold(filepath.Ext(strings.TrimSpace(a.FileName)), ".gif") {
+				hasGifExt = true
+			}
+		}
+	}
+	if !hasGifExt {
+		switch f := media.File.(type) {
+		case *tg.InputFile:
+			hasGifExt = strings.EqualFold(filepath.Ext(strings.TrimSpace(f.Name)), ".gif")
+		case *tg.InputFileBig:
+			hasGifExt = strings.EqualFold(filepath.Ext(strings.TrimSpace(f.Name)), ".gif")
+		}
+	}
+	return media.NosoundVideo || mt == "image/gif" || hasAnimated || hasGifExt
+}
+
+func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
+	if media == nil || isGIFUploadedDocument(media) {
 		return false
 	}
 	mt := strings.ToLower(strings.TrimSpace(media.MimeType))
@@ -680,7 +1031,7 @@ func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 	}
 	for _, attr := range media.Attributes {
 		switch attr.(type) {
-		case *tg.DocumentAttributeAudio, *tg.DocumentAttributeVideo, *tg.DocumentAttributeSticker:
+		case *tg.DocumentAttributeAudio, *tg.DocumentAttributeVideo, *tg.DocumentAttributeSticker, *tg.DocumentAttributeAnimated:
 			return false
 		}
 	}
@@ -689,7 +1040,7 @@ func isImageUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
 	}
 	checkName := func(name string) bool {
 		switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
-		case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff", ".avif":
+		case ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff", ".avif":
 			return true
 		}
 		return false
@@ -722,24 +1073,29 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			log.Printf("[mtproto] handleUploadMedia photo commitInputFile failed uid=%s err=%v", me.UID, err)
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
 		}
-		pid := g.idMap.FileID(mf.FileID)
+		pid := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
 		return &tg.MessageMediaPhoto{
 			Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
 		}, true, nil
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
-		for _, attr := range media.Attributes {
-			switch a := attr.(type) {
-			case *tg.DocumentAttributeSticker:
-				kind = "sticker"
-			case *tg.DocumentAttributeAudio:
-				if a.Voice {
-					kind = "voice"
-				}
-			case *tg.DocumentAttributeVideo:
-				if kind != "sticker" {
-					kind = "video"
+		isGIF := isGIFUploadedDocument(media)
+		if isGIF {
+			kind = "gif"
+		} else {
+			for _, attr := range media.Attributes {
+				switch a := attr.(type) {
+				case *tg.DocumentAttributeSticker:
+					kind = "sticker"
+				case *tg.DocumentAttributeAudio:
+					if a.Voice {
+						kind = "voice"
+					}
+				case *tg.DocumentAttributeVideo:
+					if kind != "sticker" {
+						kind = "video"
+					}
 				}
 			}
 		}
@@ -751,33 +1107,67 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		if err := g.checkMediaAllowed(r.ctx, me, kind); err != nil {
 			return nil, true, err
 		}
-		mf, w, h, err := g.commitInputFile(r.ctx, me.UID, media.File, kind, media.MimeType)
+		thumbIn, _ := media.GetThumb()
+		mf, w, h, err := g.commitInputFileWithThumb(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType)
 		if err != nil {
 			log.Printf("[mtproto] handleUploadMedia doc commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			return nil, true, tgerr.New(400, "FILE_INVALID")
 		}
-		did := g.idMap.FileID(mf.FileID)
-		attrs := make([]tg.DocumentAttributeClass, 0, len(media.Attributes)+2)
-		hasFilename := false
-		for _, a := range media.Attributes {
-			if _, ok := a.(*tg.DocumentAttributeFilename); ok {
-				hasFilename = true
-				if kind == "voice" {
-					attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: "voice.ogg"})
-					continue
+		// Strictly guarantee returned docID != client's uploaded InputFile.ID so tdesktop clears uploadingData!
+		did := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
+		var attrs []tg.DocumentAttributeClass
+		if kind == "gif" {
+			gw, gh := w, h
+			if gw <= 0 || gh <= 0 {
+				gw, gh = 320, 240
+			}
+			dur := float64(mf.DurationMS) / 1000.0
+			if dur <= 0 {
+				dur = 2
+			}
+			fn := mf.FileName
+			if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+				if fn == "" || strings.HasSuffix(strings.ToLower(fn), ".gif") {
+					fn = "animation.mp4"
+				}
+				attrs = []tg.DocumentAttributeClass{
+					&tg.DocumentAttributeFilename{FileName: fn},
+					&tg.DocumentAttributeVideo{W: gw, H: gh, Duration: dur, SupportsStreaming: true},
+					&tg.DocumentAttributeAnimated{},
+				}
+			} else {
+				if fn == "" {
+					fn = "animation.gif"
+				}
+				attrs = []tg.DocumentAttributeClass{
+					&tg.DocumentAttributeFilename{FileName: fn},
+					&tg.DocumentAttributeImageSize{W: gw, H: gh},
+					&tg.DocumentAttributeAnimated{},
 				}
 			}
-			attrs = append(attrs, a)
-		}
-		if !hasFilename {
-			fn := mf.FileName
-			if kind == "voice" {
-				fn = "voice.ogg"
+		} else {
+			attrs = make([]tg.DocumentAttributeClass, 0, len(media.Attributes)+2)
+			hasFilename := false
+			for _, a := range media.Attributes {
+				if _, ok := a.(*tg.DocumentAttributeFilename); ok {
+					hasFilename = true
+					if kind == "voice" {
+						attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: "voice.ogg"})
+						continue
+					}
+				}
+				attrs = append(attrs, a)
 			}
-			attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: fn})
-		}
-		if w > 0 && h > 0 && strings.HasPrefix(mf.MimeType, "image/") {
-			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
+			if !hasFilename {
+				fn := mf.FileName
+				if kind == "voice" {
+					fn = "voice.ogg"
+				}
+				attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: fn})
+			}
+			if w > 0 && h > 0 && strings.HasPrefix(mf.MimeType, "image/") {
+				attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
+			}
 		}
 		doc := &tg.Document{
 			ID:            did,
@@ -791,6 +1181,8 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}
 		if strings.EqualFold(mf.MimeType, "application/x-tgsticker") && len(defaultStickerVectorThumb) > 0 {
 			doc.SetThumbs([]tg.PhotoSizeClass{&tg.PhotoPathSize{Type: "j", Bytes: append([]byte(nil), defaultStickerVectorThumb...)}})
+		} else if thumbs := g.buildThumbPhotoSizes(mf, w, h); len(thumbs) > 0 {
+			doc.SetThumbs(thumbs)
 		}
 		mDoc := &tg.MessageMediaDocument{Document: doc}
 		if kind == "voice" {
@@ -820,18 +1212,20 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			goFileID := g.idMap.ResolveGoFileID(idoc.ID)
 			if goFileID != "" {
 				if mf, err := g.store.GetMediaFile(r.ctx, goFileID); err == nil && mf != nil {
-					return &tg.MessageMediaDocument{
-						Document: &tg.Document{
-							ID:            idoc.ID,
-							AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
-							FileReference: []byte("fdb"),
-							Date:          int(mf.CreatedAt.Unix()),
-							MimeType:      mf.MimeType,
-							Size:          mf.SizeBytes,
-							DCID:          dcID,
-							Attributes:    []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: mf.FileName}},
-						},
-					}, true, nil
+					doc := &tg.Document{
+						ID:            idoc.ID,
+						AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
+						FileReference: []byte("fdb"),
+						Date:          int(mf.CreatedAt.Unix()),
+						MimeType:      mf.MimeType,
+						Size:          mf.SizeBytes,
+						DCID:          dcID,
+						Attributes:    []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: mf.FileName}},
+					}
+					if thumbs := g.buildThumbPhotoSizes(mf, mf.Width, mf.Height); len(thumbs) > 0 {
+						doc.SetThumbs(thumbs)
+					}
+					return &tg.MessageMediaDocument{Document: doc}, true, nil
 				}
 			}
 		}
@@ -860,9 +1254,16 @@ func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
 }
 
 func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
-	// 1. Fast zero-disk RAM path for embedded 60fps animated .tgs stickers, DB stickers, built-in GIFs & sticker set thumbs!
+	// 1. Fast zero-disk RAM path for Mini App icons, embedded 60fps .tgs stickers, DB stickers, built-in GIFs & sticker set thumbs!
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
+		if raw, ft, ok := g.lookupMiniAppIconBytes(ctx, loc.ID); ok {
+			return &tg.UploadFile{
+				Type:  ft,
+				Mtime: builtinStickerInstall,
+				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+			}, true, nil
+		}
 		if raw, ok := lookupBuiltinStickerBytes(loc.ID); ok {
 			return &tg.UploadFile{
 				Type:  &tg.StorageFilePartial{},
@@ -877,11 +1278,22 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
 			}, true, nil
 		}
-		if raw, ok := g.lookupBuiltinGIFBytesByDocID(loc.ID); ok {
+		if data, thumbJPEG, isMP4, ok := g.lookupBuiltinGIFMediaByDocID(loc.ID); ok {
+			if strings.TrimSpace(loc.ThumbSize) != "" && len(thumbJPEG) > 0 {
+				return &tg.UploadFile{
+					Type:  &tg.StorageFileJpeg{},
+					Mtime: builtinStickerInstall,
+					Bytes: sliceUploadBytes(thumbJPEG, req.Offset, req.Limit),
+				}, true, nil
+			}
+			var ft tg.StorageFileTypeClass = &tg.StorageFileGif{}
+			if isMP4 {
+				ft = &tg.StorageFileMp4{}
+			}
 			return &tg.UploadFile{
-				Type:  &tg.StorageFileGif{},
+				Type:  ft,
 				Mtime: builtinStickerInstall,
-				Bytes: sliceUploadBytes(raw, req.Offset, req.Limit),
+				Bytes: sliceUploadBytes(data, req.Offset, req.Limit),
 			}, true, nil
 		}
 	case *tg.InputStickerSetThumb:
@@ -929,16 +1341,18 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 		return nil, true, tgerr.New(404, "STICKERSET_INVALID")
 	}
 
-	// 2. Standard media store path (photos, files, voice notes, videos, avatars)
+	// 2. Standard media store path (photos, files, GIFs, voice notes, videos, avatars)
 	// Note: in-chat rendering must remain functional even when allow_media_download=false;
 	// AccessHash verification prevents unauthorized arbitrary file ID enumeration.
 	var goFileID string
+	var thumbRequested bool
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
 		if loc.AccessHash != g.idMap.AccessHash("doc", loc.ID) {
 			return nil, true, tgerr.New(400, "FILE_ID_INVALID")
 		}
 		goFileID = g.idMap.ResolveGoFileID(loc.ID)
+		thumbRequested = strings.TrimSpace(loc.ThumbSize) != ""
 	case *tg.InputPhotoFileLocation:
 		if loc.AccessHash != g.idMap.AccessHash("photo", loc.ID) {
 			return nil, true, tgerr.New(400, "FILE_ID_INVALID")
@@ -958,10 +1372,35 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 		return nil, true, tgerr.New(404, "FILE_REFERENCE_EXPIRED")
 	}
 
-	mediaDir := g.cfg.MediaDir
-	if mediaDir == "" {
-		mediaDir = "./media"
+	// Honor InputDocumentFileLocation.ThumbSize != "" by serving the stored JPEG thumbnail!
+	if thumbRequested {
+		if thumbAbs, _, ok := g.mediaThumbPathAndSize(mf); ok {
+			if tf, tErr := os.Open(thumbAbs); tErr == nil {
+				defer tf.Close()
+				offset := req.Offset
+				if offset < 0 {
+					offset = 0
+				}
+				limit := req.Limit
+				if limit <= 0 || limit > 1024*1024 {
+					limit = 512 * 1024
+				}
+				if _, sErr := tf.Seek(offset, io.SeekStart); sErr == nil {
+					chunk := make([]byte, limit)
+					n, rErr := io.ReadFull(tf, chunk)
+					if rErr == nil || errors.Is(rErr, io.EOF) || errors.Is(rErr, io.ErrUnexpectedEOF) {
+						return &tg.UploadFile{
+							Type:  &tg.StorageFileJpeg{},
+							Mtime: int(mf.CreatedAt.Unix()),
+							Bytes: chunk[:n],
+						}, true, nil
+					}
+				}
+			}
+		}
 	}
+
+	mediaDir := g.mediaDirPath()
 	absBase, err := filepath.Abs(mediaDir)
 	if err != nil {
 		return nil, true, tgerr.New(500, "FILE_READ_FAILED")

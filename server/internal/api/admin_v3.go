@@ -226,6 +226,10 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	if models.IsSystemUser(target.UID, target.Role) {
+		writeErr(w, http.StatusForbidden, "不能修改官方系统服务通知账号")
+		return
+	}
 	isCallerSuperAdmin := claims != nil && claims.Role == models.RoleSuperAdmin
 	if target.Role == models.RoleSuperAdmin && !isCallerSuperAdmin {
 		writeErr(w, http.StatusForbidden, "仅超级管理员可修改超级管理员账号")
@@ -309,6 +313,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prevRole := target.Role
+	prevStatus := target.Status
+	prevUsername := target.Username
+	prevUsernameLocked := target.UsernameLocked
 
 	var passHash *string
 	if req.NewPassword != nil && strings.TrimSpace(*req.NewPassword) != "" {
@@ -359,9 +366,66 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if extraPatch.SetMutedUntil {
 		s.pushUserMutedEvents([]string{uid}, u.MutedUntil, u.MutedReason)
+		if u.MutedUntil != nil && u.MutedUntil.After(time.Now().UTC()) {
+			reasonText := strings.TrimSpace(u.MutedReason)
+			if reasonText == "" {
+				reasonText = "违反社区管理规范"
+			}
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"账号禁言通知",
+				fmt.Sprintf("您的账号已被管理员禁言。\n禁言时长：%s\n禁言原因：%s\n\n禁言期间暂无法发送消息，如有疑问请联系管理员。", FormatMuteDurationCN(u.MutedUntil, time.Now().UTC()), reasonText),
+				false,
+			)
+		} else {
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"账号已解除禁言",
+				"您的账号禁言限制已被管理员解除，现在可以正常发送消息。",
+				false,
+			)
+		}
+	}
+	if req.Status != nil && *req.Status == "active" && prevStatus != "active" {
+		_, _ = s.SendServiceNotification(
+			r.Context(),
+			uid,
+			"账号已解冻恢复",
+			"您的账号已被管理员恢复为正常状态，现可正常使用发电报全部功能。",
+			false,
+		)
+	}
+	if passHash != nil {
+		_, _ = s.SendServiceNotification(
+			r.Context(),
+			uid,
+			"登录密码已重置",
+			"管理员已重置您的账号登录密码，其他设备会话已自动下线。请使用新密码重新登录并及时修改为个人专用密码。",
+			false,
+		)
+	}
+	if req.Username != nil && !strings.EqualFold(prevUsername, u.Username) {
+		_, _ = s.SendServiceNotification(
+			r.Context(),
+			uid,
+			"用户名已更新",
+			fmt.Sprintf("管理员已将您的用户名变更为 @%s。", u.Username),
+			false,
+		)
 	}
 	if req.UsernameLocked != nil {
 		s.notifyUsersConfigChanged([]string{uid})
+		if prevUsernameLocked && !*req.UsernameLocked {
+			_, _ = s.SendServiceNotification(
+				r.Context(),
+				uid,
+				"用户名已解锁",
+				"管理员已为您解除用户名锁定限制，您现在可以前往「设置 → 编辑资料」重新设置用户名。",
+				false,
+			)
+		}
 	}
 	s.recordAdminAction(r, "update_user", "user", uid, map[string]any{
 		"role": req.Role, "status": req.Status, "password_reset": passHash != nil,
@@ -382,6 +446,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	target, err := s.store.GetUserByUID(r.Context(), uid)
 	if err != nil || target == nil {
 		writeErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if models.IsSystemUser(target.UID, target.Role) {
+		writeErr(w, http.StatusForbidden, "不能删除官方系统服务通知账号")
 		return
 	}
 	if target.Role == models.RoleSuperAdmin {
@@ -480,46 +548,116 @@ func (s *Server) handleAdminRemoveGroupMember(w http.ResponseWriter, r *http.Req
 func (s *Server) handleAdminSystemAnnouncement(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
-		GroupID string `json:"group_id"` // optional: empty => all active groups
-		Text    string `json:"text"`
+		GroupID      string   `json:"group_id"`      // optional: empty => all active groups
+		Text         string   `json:"text"`
+		Title        string   `json:"title"`         // optional announcement title for 777000
+		DeliveryMode string   `json:"delivery_mode"` // groups (default) | service_777000 | both
+		Channel      string   `json:"channel"`       // alias for delivery_mode
+		TargetUIDs   []string `json:"target_uids"`   // optional subset for service_777000
+		ShowBanner   bool     `json:"show_banner"`   // optional popup banner for service_777000
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
 		writeErr(w, http.StatusBadRequest, "公告内容不能为空")
 		return
 	}
-	var targets []models.Group
-	if req.GroupID != "" {
-		if g, err := s.store.GetGroup(r.Context(), req.GroupID); err == nil {
-			targets = append(targets, *g)
+	mode := strings.ToLower(strings.TrimSpace(req.DeliveryMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(req.Channel))
+	}
+	if mode == "" {
+		mode = "groups"
+	}
+	if mode != "groups" && mode != "service_777000" && mode != "both" {
+		writeErr(w, http.StatusBadRequest, "delivery_mode 仅支持 groups / service_777000 / both")
+		return
+	}
+
+	sentGroups := 0
+	if mode == "groups" || mode == "both" {
+		var targets []models.Group
+		if req.GroupID != "" {
+			if g, err := s.store.GetGroup(r.Context(), req.GroupID); err == nil {
+				targets = append(targets, *g)
+			}
+		} else {
+			targets, _ = s.store.ListAllGroups(r.Context(), "", 500)
 		}
-	} else {
-		targets, _ = s.store.ListAllGroups(r.Context(), "", 500)
+		for _, g := range targets {
+			msgID := "sys_" + randomHex(8)
+			payloadBytes, _ := json.Marshal(map[string]any{
+				"message_id": msgID,
+				"from_uid":   claims.UID,
+				"from_name":  "系统公告",
+				"type":       models.MsgTypeText,
+				"msg_type":   models.MsgTypeText,
+				"text":       "[官方系统公告] " + strings.TrimSpace(req.Text),
+				"created_at": time.Now().UTC().Format(time.RFC3339),
+			})
+			_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+				MessageID:   msgID,
+				ChannelID:   g.GroupID,
+				ChannelType: models.ChannelTypeGroup,
+				FromUID:     claims.UID,
+				MsgType:     models.MsgTypeText,
+				PayloadJSON: string(payloadBytes),
+			})
+			_ = s.hub.SendMessage(r.Context(), claims.UID, g.GroupID, models.ChannelTypeGroup, payloadBytes)
+			sentGroups++
+		}
 	}
-	sent := 0
-	for _, g := range targets {
-		msgID := "sys_" + randomHex(8)
-		payloadBytes, _ := json.Marshal(map[string]any{
-			"message_id": msgID,
-			"from_uid":   claims.UID,
-			"from_name":  "系统公告",
-			"type":       models.MsgTypeText,
-			"msg_type":   models.MsgTypeText,
-			"text":       "[官方系统公告] " + strings.TrimSpace(req.Text),
-			"created_at": time.Now().UTC().Format(time.RFC3339),
-		})
-		_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
-			MessageID:   msgID,
-			ChannelID:   g.GroupID,
-			ChannelType: models.ChannelTypeGroup,
-			FromUID:     claims.UID,
-			MsgType:     models.MsgTypeText,
-			PayloadJSON: string(payloadBytes),
-		})
-		_ = s.hub.SendMessage(r.Context(), claims.UID, g.GroupID, models.ChannelTypeGroup, payloadBytes)
-		sent++
+
+	sentUsers := 0
+	if mode == "service_777000" || mode == "both" {
+		annTitle := strings.TrimSpace(req.Title)
+		if annTitle == "" {
+			annTitle = "官方系统公告"
+		}
+		var recipientUIDs []string
+		seen := make(map[string]struct{})
+		if len(req.TargetUIDs) > 0 {
+			for _, u := range req.TargetUIDs {
+				u = strings.TrimSpace(u)
+				if u == "" || models.IsSystemUser(u, "") {
+					continue
+				}
+				if _, dup := seen[u]; dup {
+					continue
+				}
+				seen[u] = struct{}{}
+				recipientUIDs = append(recipientUIDs, u)
+			}
+		} else {
+			users, _ := s.store.ListUsers(r.Context(), "", 10000)
+			for _, u := range users {
+				if models.IsSystemUser(u.UID, u.Role) || u.Status != "active" {
+					continue
+				}
+				if _, dup := seen[u.UID]; dup {
+					continue
+				}
+				seen[u.UID] = struct{}{}
+				recipientUIDs = append(recipientUIDs, u.UID)
+			}
+		}
+		for _, uid := range recipientUIDs {
+			if _, err := s.SendServiceNotification(r.Context(), uid, annTitle, strings.TrimSpace(req.Text), req.ShowBanner); err == nil {
+				sentUsers++
+			}
+		}
 	}
-	s.recordAdminAction(r, "send_announcement", "group", req.GroupID, map[string]any{"sent_groups": sent})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sent_groups": sent})
+
+	s.recordAdminAction(r, "send_announcement", "system", req.GroupID, map[string]any{
+		"delivery_mode": mode,
+		"sent_groups":   sentGroups,
+		"sent_users":    sentUsers,
+		"show_banner":   req.ShowBanner,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"delivery_mode": mode,
+		"sent_groups":   sentGroups,
+		"sent_users":    sentUsers,
+	})
 }
 
 func (s *Server) handleAdminSearchMessages(w http.ResponseWriter, r *http.Request) {

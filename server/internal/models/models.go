@@ -6,6 +6,12 @@ const (
 	RoleSuperAdmin = "super_admin"
 	RoleAdmin      = "admin"
 	RoleMember     = "member"
+	RoleSystem     = "system"
+
+	SystemServiceUID        = "sys_777000"
+	SystemServiceUsername   = "fadianbao_service"
+	SystemServiceNickname   = "发电报"
+	SystemServiceTGID int64 = 777000
 
 	RegModeInviteOnly   = "invite_only"
 	RegModeOpen         = "open"
@@ -46,6 +52,21 @@ const (
 
 func IsAdminRole(role string) bool {
 	return role == RoleSuperAdmin || role == RoleAdmin
+}
+
+func IsSystemUser(uid, role string) bool {
+	return uid == SystemServiceUID || role == RoleSystem
+}
+
+// IsGlobalNonBypassFlag reports whether flagKey applies globally to ALL users including admins
+// (never bypassed by admin_bypass_flags). Call toggles hide call UI cleanly for everyone when OFF.
+func IsGlobalNonBypassFlag(flagKey string) bool {
+	switch flagKey {
+	case "allow_voice_call", "allow_video_call", "allow_group_call":
+		return true
+	default:
+		return false
+	}
 }
 
 type User struct {
@@ -201,8 +222,8 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowSendVideo:         true,
 		AllowStickersAndGIF:    true,
 		AllowLinkPreview:       true,
-		AllowVoiceCall:         true,
-		AllowVideoCall:         true,
+		AllowVoiceCall:         false,
+		AllowVideoCall:         false,
 		AllowScreenShare:       true,
 		AllowTypingIndicator:   true,
 		AllowOnlinePresence:    true,
@@ -225,7 +246,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowUserReports:       true,
 		AllowGroupJoinRequests: true,
 		AllowMultiInvites:      true,
-		AllowGroupCall:         true,
+		AllowGroupCall:         false,
 		AllowStories:           true,
 		AllowTodoLists:         true,
 		AllowQuickReplies:      true,
@@ -370,6 +391,7 @@ type SystemSettings struct {
 	SMSPasswordConfigured       bool         `json:"sms_password_configured,omitempty"`
 	SMSTemplate                 string       `json:"sms_template,omitempty"`
 	SMSExtNo                    string       `json:"sms_extno,omitempty"`
+	LoginLogoTgsURL             string       `json:"login_logo_tgs_url"`
 }
 
 type Contact struct {
@@ -1049,4 +1071,38 @@ type ChannelAdminLog struct {
 	NewValue    string    `json:"new_value,omitempty"`
 	PayloadJSON string    `json:"payload_json,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+// MiniApp represents an official Mini App entry rendered in Web/Desktop/Mobile side & attach menus.
+type MiniApp struct {
+	ID               int64     `json:"id"`
+	Slug             string    `json:"slug"`
+	Title            string    `json:"title"`
+	ShortName        string    `json:"short_name"`
+	BotUsername      string    `json:"bot_username"`
+	URL              string    `json:"url"`
+	IconEmoji        string    `json:"icon_emoji"`
+	IconSVG          string    `json:"icon_svg"`
+	Description      string    `json:"description"`
+	Enabled          bool      `json:"enabled"`
+	ShowInSideMenu   bool      `json:"show_in_side_menu"`
+	ShowInAttachMenu bool      `json:"show_in_attach_menu"`
+	OpenMode         string    `json:"open_mode"`  // inline_webview | fullscreen_webview | external_browser
+	Visibility       string    `json:"visibility"` // all | admin_only
+	SortOrder        int       `json:"sort_order"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// PushDeviceToken persists APNs / FCM / WebPush / HMS device tokens registered via MTProto account.registerDevice.
+type PushDeviceToken struct {
+	ID            int64     `json:"id"`
+	UID           string    `json:"uid"`
+	TokenType     int       `json:"token_type"`
+	Token         string    `json:"token"`
+	AppSandbox    bool      `json:"app_sandbox"`
+	Secret        []byte    `json:"-"`
+	DeviceModel   string    `json:"device_model"`
+	SystemVersion string    `json:"system_version"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }

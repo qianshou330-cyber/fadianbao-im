@@ -396,6 +396,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, err
 		}
 		now := int(time.Now().Unix())
+		var syncNotifyPeer tg.NotifyPeerClass
 		switch p := req.Peer.(type) {
 		case *tg.InputNotifyPeer:
 			if rp, err := g.resolveInputPeer(r.ctx, me, p.Peer); err == nil {
@@ -409,6 +410,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					pref.MuteUntil = nil
 				}
 				_ = g.store.UpsertChannelPref(r.ctx, pref)
+				if rp.ChannelType == models.ChannelTypeGroup {
+					syncNotifyPeer = &tg.NotifyPeer{Peer: &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, rp.TargetID)}}
+				} else {
+					syncNotifyPeer = &tg.NotifyPeer{Peer: &tg.PeerUser{UserID: g.idMap.UserID(r.ctx, g.store, rp.TargetID)}}
+				}
 			}
 		case *tg.InputNotifyUsers, *tg.InputNotifyChats, *tg.InputNotifyBroadcasts:
 			ns, _ := g.store.GetUserNotificationSettings(r.ctx, me.UID)
@@ -420,32 +426,69 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			switch req.Peer.(type) {
 			case *tg.InputNotifyUsers:
 				ns.Private = scope
+				syncNotifyPeer = &tg.NotifyUsers{}
 			case *tg.InputNotifyChats:
 				ns.Group = scope
+				syncNotifyPeer = &tg.NotifyChats{}
 			case *tg.InputNotifyBroadcasts:
 				ns.Channels = scope
+				syncNotifyPeer = &tg.NotifyBroadcasts{}
 			}
 			_ = g.store.SetUserNotificationSettings(r.ctx, me.UID, ns)
+		}
+		if syncNotifyPeer != nil {
+			peerNS := tg.PeerNotifySettings{}
+			peerNS.SetShowPreviews(req.Settings.ShowPreviews)
+			peerNS.SetSilent(req.Settings.Silent)
+			if req.Settings.MuteUntil > 0 {
+				peerNS.SetMuteUntil(req.Settings.MuteUntil)
+			}
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.UpdateShort{
+					Update: &tg.UpdateNotifySettings{
+						Peer:           syncNotifyPeer,
+						NotifySettings: peerNS,
+					},
+					Date: now,
+				}
+			})
 		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountRegisterDeviceRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.AccountRegisterDeviceRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if strings.TrimSpace(req.Token) != "" && g.store != nil {
+			devModel, sysVer := r.session.getDeviceInfo()
+			_ = g.store.UpsertPushDeviceToken(r.ctx, &models.PushDeviceToken{
+				UID:           me.UID,
+				TokenType:     req.TokenType,
+				Token:         strings.TrimSpace(req.Token),
+				AppSandbox:    req.AppSandbox,
+				Secret:        append([]byte(nil), req.Secret...),
+				DeviceModel:   devModel,
+				SystemVersion: sysVer,
+			})
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountUnregisterDeviceRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.AccountUnregisterDeviceRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if strings.TrimSpace(req.Token) != "" && g.store != nil {
+			_ = g.store.DeletePushDeviceToken(r.ctx, me.UID, req.TokenType, strings.TrimSpace(req.Token))
 		}
 		return &tg.BoolTrue{}, true, nil
 
@@ -599,6 +642,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.UpdateUserPasswordHash(r.ctx, me.UID, string(hashed)); err != nil {
 			return nil, true, tgerr.New(500, "PASSWORD_UPDATE_FAILED")
 		}
+		g.sendServiceNotification(
+			r.ctx,
+			me.UID,
+			"登录密码已修改",
+			"您的发电报账号登录密码已成功修改。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
+			false,
+		)
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountGetThemesRequestTypeID:
@@ -639,7 +689,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return g.buildAvailableEffects(g.sessionDC(r), req.Hash), true, nil
 
-	// Voice / Video Call RPCs: respect Admin feature flags and return clean MTProto errors instead of METHOD_NOT_IMPLEMENTED
+	// Voice / Video Call RPCs: respect global Admin feature flags (NO admin bypass!) and return clean MTProto errors
 	case tg.PhoneGetCallConfigRequestTypeID:
 		var req tg.PhoneGetCallConfigRequest
 		_ = req.Decode(r.buf)
@@ -652,16 +702,11 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var req tg.PhoneRequestCallRequest
 		_ = req.Decode(r.buf)
-		if sys, err := g.store.GetSettings(r.ctx); err == nil {
-			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
-			if !bypass {
-				if req.Video && !sys.Features.AllowVideoCall {
-					return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
-				}
-				if !req.Video && !sys.Features.AllowVoiceCall {
-					return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
-				}
-			}
+		if req.Video && !g.isFeatureAllowed(r.ctx, me, "allow_video_call") {
+			return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+		}
+		if !req.Video && !g.isFeatureAllowed(r.ctx, me, "allow_voice_call") {
+			return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
 		}
 		return nil, true, tgerr.New(400, "CALL_PROTOCOL_UNSUPPORTED")
 
@@ -672,11 +717,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var req tg.PhoneCreateGroupCallRequest
 		_ = req.Decode(r.buf)
-		if sys, err := g.store.GetSettings(r.ctx); err == nil {
-			bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
-			if !bypass && !sys.Features.AllowGroupCall {
-				return nil, true, tgerr.New(403, "GROUPCALL_FORBIDDEN")
-			}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_group_call") {
+			return nil, true, tgerr.New(403, "GROUPCALL_FORBIDDEN")
 		}
 		return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
 
@@ -871,11 +913,6 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.MessagesGetPeerSettingsRequest
 		_ = req.Decode(r.buf)
 		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
-
-	case tg.MessagesGetAttachMenuBotsRequestTypeID:
-		var req tg.MessagesGetAttachMenuBotsRequest
-		_ = req.Decode(r.buf)
-		return &tg.AttachMenuBots{Hash: 1}, true, nil
 
 	case tg.MessagesGetTopReactionsRequestTypeID:
 		var req tg.MessagesGetTopReactionsRequest
@@ -1393,17 +1430,36 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.PaymentsGetSavedStarGiftsRequest
 		_ = req.Decode(r.buf)
 		return &tg.PaymentsSavedStarGifts{}, true, nil
-
-	case tg.BotsGetPopularAppBotsRequestTypeID:
-		var req tg.BotsGetPopularAppBotsRequest
-		_ = req.Decode(r.buf)
-		return &tg.BotsPopularAppBots{}, true, nil
 	}
 	return nil, false, nil
 }
 
 func quickReplyShortcutID(qrID string) int {
 	return int(fnvPositive64("qr", qrID, 900_000, 1000))
+}
+
+// mtprotoTTLFromDays maps retention days to Telegram's canonical MTProto TTL period seconds.
+// Telegram Desktop divides by 31*86400 (2678400s) to display months, so 30*86400 (2592000s)
+// renders as "0月"! Mapping 28..31 days to 31*86400 fixes the "0月" UI bug while keeping
+// actual DB retention cleanup strictly at the exact configured day count.
+func mtprotoTTLFromDays(days int) int {
+	if days <= 0 {
+		return 0
+	}
+	if days >= 28 && days <= 31 {
+		return 31 * 86400 // 2678400 -> tdesktop displays "1月"
+	}
+	if days > 31 && days < 365 {
+		months := (days + 15) / 30
+		if months < 1 {
+			months = 1
+		}
+		return months * 31 * 86400
+	}
+	if days >= 365 {
+		return 365 * 86400
+	}
+	return days * 86400
 }
 
 func (g *Gateway) sitePrivateRetentionSec(ctx context.Context) int {
@@ -1413,13 +1469,16 @@ func (g *Gateway) sitePrivateRetentionSec(ctx context.Context) int {
 			days = sys.PrivateMessageRetentionDays
 		}
 	}
-	return days * 86400
+	return mtprotoTTLFromDays(days)
 }
 
 func (g *Gateway) effectiveDefaultHistoryTTL(ctx context.Context, uid string) int {
 	siteTTL := g.sitePrivateRetentionSec(ctx)
 	if uid != "" && g.store != nil {
 		if p, err := g.store.GetUserDefaultHistoryTTL(ctx, uid); err == nil && p > 0 {
+			if p >= 28*86400 && p <= 30*86400 {
+				p = 31 * 86400
+			}
 			if siteTTL <= 0 || p <= siteTTL {
 				return p
 			}
@@ -1512,6 +1571,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
 		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "getfile_experimental_params", Value: &tg.JSONBool{Value: true}},
+		{Key: "keep_alive_service", Value: &tg.JSONBool{Value: true}},
+		{Key: "background_connection", Value: &tg.JSONBool{Value: true}},
 		{Key: "contact_note_length_limit", Value: &tg.JSONNumber{Value: 256}},
 		{Key: "todo_items_max", Value: &tg.JSONNumber{Value: 30}},
 		{Key: "todo_title_length_max", Value: &tg.JSONNumber{Value: 128}},
@@ -1550,7 +1611,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.0.4"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.2.0"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
@@ -1559,8 +1620,9 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_sms_register_enabled", Value: &tg.JSONBool{Value: api.IsSMSRegisterRequired(settings, g.cfg)}},
 		{Key: "fdb_group_retention_days", Value: &tg.JSONNumber{Value: float64(settings.GroupMessageRetentionDays)}},
 		{Key: "fdb_private_retention_days", Value: &tg.JSONNumber{Value: float64(settings.PrivateMessageRetentionDays)}},
+		{Key: "fdb_login_logo_tgs_url", Value: &tg.JSONString{Value: settings.LoginLogoTgsURL}},
 
-		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig)
+		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig; call flags are global without admin bypass)
 		{Key: "fdb_allow_send_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendImage)}},
 		{Key: "fdb_allow_send_original_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendOriginalImage)}},
 		{Key: "fdb_allow_send_file", Value: &tg.JSONBool{Value: flagBool(f.AllowSendFile)}},
@@ -1568,8 +1630,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_send_video", Value: &tg.JSONBool{Value: flagBool(f.AllowSendVideo)}},
 		{Key: "fdb_allow_stickers_and_gif", Value: &tg.JSONBool{Value: flagBool(f.AllowStickersAndGIF)}},
 		{Key: "fdb_allow_link_preview", Value: &tg.JSONBool{Value: flagBool(f.AllowLinkPreview)}},
-		{Key: "fdb_allow_voice_call", Value: &tg.JSONBool{Value: flagBool(f.AllowVoiceCall)}},
-		{Key: "fdb_allow_video_call", Value: &tg.JSONBool{Value: flagBool(f.AllowVideoCall)}},
+		{Key: "fdb_allow_voice_call", Value: &tg.JSONBool{Value: f.AllowVoiceCall}},
+		{Key: "fdb_allow_video_call", Value: &tg.JSONBool{Value: f.AllowVideoCall}},
 		{Key: "fdb_allow_screen_share", Value: &tg.JSONBool{Value: flagBool(f.AllowScreenShare)}},
 		{Key: "fdb_allow_typing_indicator", Value: &tg.JSONBool{Value: flagBool(f.AllowTypingIndicator)}},
 		{Key: "fdb_allow_online_presence", Value: &tg.JSONBool{Value: flagBool(f.AllowOnlinePresence)}},
@@ -1595,7 +1657,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_user_reports", Value: &tg.JSONBool{Value: flagBool(f.AllowUserReports)}},
 		{Key: "fdb_allow_group_join_requests", Value: &tg.JSONBool{Value: flagBool(f.AllowGroupJoinRequests)}},
 		{Key: "fdb_allow_multi_invites", Value: &tg.JSONBool{Value: flagBool(f.AllowMultiInvites)}},
-		{Key: "fdb_allow_group_call", Value: &tg.JSONBool{Value: flagBool(f.AllowGroupCall)}},
+		{Key: "fdb_allow_group_call", Value: &tg.JSONBool{Value: f.AllowGroupCall}},
 		{Key: "fdb_allow_stories", Value: &tg.JSONBool{Value: flagBool(f.AllowStories)}},
 		{Key: "fdb_allow_todo_lists", Value: &tg.JSONBool{Value: flagBool(f.AllowTodoLists)}},
 		{Key: "fdb_allow_quick_replies", Value: &tg.JSONBool{Value: flagBool(f.AllowQuickReplies)}},

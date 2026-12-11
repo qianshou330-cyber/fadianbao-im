@@ -66,8 +66,8 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_send_video: true,
   allow_stickers_and_gif: true,
   allow_link_preview: true,
-  allow_voice_call: true,
-  allow_video_call: true,
+  allow_voice_call: false,
+  allow_video_call: false,
   allow_screen_share: true,
   allow_typing_indicator: true,
   allow_online_presence: true,
@@ -90,7 +90,7 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_user_reports: true,
   allow_group_join_requests: true,
   allow_multi_invites: true,
-  allow_group_call: true,
+  allow_group_call: false,
   allow_stories: true,
   allow_todo_lists: true,
   allow_quick_replies: true,
@@ -109,6 +109,13 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_media_download: true,
 };
 
+// Call feature flags are globally enforced for everyone (including admins) until turned ON in Admin Console.
+const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
+  'allow_voice_call',
+  'allow_video_call',
+  'allow_group_call',
+]);
+
 export interface FdbFeatureSnapshot {
   flags: FdbFeatureFlags;
   adminBypassFlags: boolean;
@@ -118,6 +125,7 @@ export interface FdbFeatureSnapshot {
   smsRegisterRequired: boolean;
   groupMessageRetentionDays: number;
   privateMessageRetentionDays: number;
+  loginLogoTgsUrl: string;
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
@@ -131,6 +139,7 @@ class FdbFeatureFlagStore {
   private smsRegisterRequired = false;
   private groupMessageRetentionDays = 3;
   private privateMessageRetentionDays = 30;
+  private loginLogoTgsUrl = '';
   private listeners = new Set<Listener>();
 
   public getSnapshot(): FdbFeatureSnapshot {
@@ -143,6 +152,7 @@ class FdbFeatureFlagStore {
       smsRegisterRequired: this.smsRegisterRequired,
       groupMessageRetentionDays: this.groupMessageRetentionDays,
       privateMessageRetentionDays: this.privateMessageRetentionDays,
+      loginLogoTgsUrl: this.loginLogoTgsUrl,
     };
   }
 
@@ -155,8 +165,15 @@ class FdbFeatureFlagStore {
       if (this.isEffectiveAdminBypass()) return false;
       return Boolean(this.flags.global_protect_content);
     }
+    if (NO_ADMIN_BYPASS_FLAGS.has(key)) {
+      return Boolean(this.flags[key]);
+    }
     if (this.isEffectiveAdminBypass()) return true;
     return Boolean(this.flags[key]);
+  }
+
+  public isEnabled(key: keyof FdbFeatureFlags): boolean {
+    return this.isAllowed(key);
   }
 
   public setCurrentRole(role?: string) {
@@ -176,6 +193,7 @@ class FdbFeatureFlagStore {
     sms_register_required?: boolean;
     group_message_retention_days?: number;
     private_message_retention_days?: number;
+    login_logo_tgs_url?: string;
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -198,6 +216,9 @@ class FdbFeatureFlagStore {
     }
     if (typeof settings.private_message_retention_days === 'number') {
       this.privateMessageRetentionDays = settings.private_message_retention_days;
+    }
+    if (typeof settings.login_logo_tgs_url === 'string') {
+      this.loginLogoTgsUrl = settings.login_logo_tgs_url.trim();
     }
     if (settings.features && typeof settings.features === 'object') {
       this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
@@ -223,6 +244,7 @@ class FdbFeatureFlagStore {
         sms_register_required?: boolean;
         group_message_retention_days?: number;
         private_message_retention_days?: number;
+        login_logo_tgs_url?: string;
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
       };
@@ -246,6 +268,9 @@ class FdbFeatureFlagStore {
       }
       if (typeof data?.private_message_retention_days === 'number') {
         merged.private_message_retention_days = data.private_message_retention_days;
+      }
+      if (typeof data?.login_logo_tgs_url === 'string') {
+        merged.login_logo_tgs_url = data.login_logo_tgs_url;
       }
       if (Object.keys(merged).length > 0) {
         this.applyServerSettings(merged);
@@ -291,6 +316,9 @@ export function useFdbFeatureFlags() {
     if (key === 'global_protect_content') {
       return bypass ? false : Boolean(snap.flags.global_protect_content);
     }
+    if (NO_ADMIN_BYPASS_FLAGS.has(key)) {
+      return Boolean(snap.flags[key]);
+    }
     return bypass ? true : Boolean(snap.flags[key]);
   };
 
@@ -302,7 +330,9 @@ export function useFdbFeatureFlags() {
     smsRegisterRequired: snap.smsRegisterRequired,
     groupMessageRetentionDays: snap.groupMessageRetentionDays,
     privateMessageRetentionDays: snap.privateMessageRetentionDays,
+    loginLogoTgsUrl: snap.loginLogoTgsUrl,
     isAllowed,
+    isEnabled: isAllowed,
   };
 }
 

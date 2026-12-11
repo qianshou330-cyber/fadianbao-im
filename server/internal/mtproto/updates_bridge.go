@@ -9,6 +9,7 @@ import (
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/wshub"
 
+	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
@@ -403,6 +404,68 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				Date:   now,
 			}
 		})
+		return
+
+	case "mini_apps.updated":
+		// Live Admin Mini App CRUD -> refresh side menu & attach menu bots on all online MTProto sessions!
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(nil, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.UpdateShort{
+				Update: &tg.UpdateAttachMenuBots{},
+				Date:   now,
+			}
+		})
+		return
+
+	case "saved_gifs.updated":
+		now := int(time.Now().Unix())
+		if len(uids) > 0 {
+			g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.UpdateShort{
+					Update: &tg.UpdateSavedGifs{},
+					Date:   now,
+				}
+			})
+		}
+		return
+
+	case "recent_stickers.updated":
+		now := int(time.Now().Unix())
+		if len(uids) > 0 {
+			g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.UpdateShort{
+					Update: &tg.UpdateRecentStickers{},
+					Date:   now,
+				}
+			})
+		}
+		return
+
+	case "service.banner":
+		var p struct {
+			Type    string `json:"type"`
+			Title   string `json:"title"`
+			Message string `json:"message"`
+			Popup   bool   `json:"popup"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err == nil && strings.TrimSpace(p.Message) != "" && len(uids) > 0 {
+			now := int(time.Now().Unix())
+			notifType := strings.TrimSpace(p.Type)
+			if notifType == "" {
+				notifType = "FDB_SERVICE"
+			}
+			g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.UpdateShort{
+					Update: &tg.UpdateServiceNotification{
+						Popup:   p.Popup,
+						Type:    notifType,
+						Message: p.Message,
+						Media:   &tg.MessageMediaEmpty{},
+					},
+					Date: now,
+				}
+			})
+		}
 		return
 
 	case "history.cleared":
@@ -1051,3 +1114,113 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		}
 	}
 }
+
+// sendServiceNotification delivers a canonical DM from sys_777000 ("发电报") to targetUID.
+// Delegates to api.Server when attached, or persists and pushes directly via store + MTProto sessions
+// when Gateway runs standalone (e.g. in unit tests).
+func (g *Gateway) sendServiceNotification(ctx context.Context, targetUID, title, body string, showBanner bool) {
+	targetUID = strings.TrimSpace(targetUID)
+	if targetUID == "" || models.IsSystemUser(targetUID, "") {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if g.apiSrv != nil {
+		_, _ = g.apiSrv.SendServiceNotification(ctx, targetUID, title, body, showBanner)
+		return
+	}
+	if g.store == nil {
+		return
+	}
+	if u, err := g.store.GetUserByUID(ctx, models.SystemServiceUID); err != nil || u == nil {
+		_ = g.store.CreateUser(ctx, &models.User{
+			UID:            models.SystemServiceUID,
+			Username:       models.SystemServiceUsername,
+			UsernameLocked: true,
+			Nickname:       models.SystemServiceNickname,
+			Bio:            "发电报官方安全与系统服务通知（只读）",
+			PasswordHash:   "!system_locked!",
+			Role:           models.RoleSystem,
+			Status:         "active",
+			OnlinePrivacy:  "nobody",
+		})
+	}
+	cleanTitle := strings.TrimSpace(title)
+	cleanBody := strings.TrimSpace(body)
+	fullText := cleanBody
+	if cleanTitle != "" && cleanBody != "" {
+		fullText = "【" + cleanTitle + "】\n" + cleanBody
+	} else if cleanTitle != "" {
+		fullText = cleanTitle
+	}
+	if fullText == "" {
+		return
+	}
+	now := time.Now().UTC()
+	shortID := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	msgID := "svc_" + shortID
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"message_id":    msgID,
+		"from_uid":      models.SystemServiceUID,
+		"from_name":     models.SystemServiceNickname,
+		"type":          models.MsgTypeText,
+		"msg_type":      models.MsgTypeText,
+		"text":          fullText,
+		"title":         cleanTitle,
+		"service_notif": true,
+		"show_banner":   showBanner,
+		"sent_at":       now.Format(time.RFC3339),
+		"created_at":    now.Format(time.RFC3339),
+	})
+	audit := &models.AuditMessage{
+		MessageID:   msgID,
+		ChannelID:   auditChannelKey(models.SystemServiceUID, targetUID, models.ChannelTypePerson),
+		ChannelType: models.ChannelTypePerson,
+		FromUID:     models.SystemServiceUID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: string(payloadBytes),
+		CreatedAt:   now,
+	}
+	if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
+		return
+	}
+	if g.hub != nil {
+		_ = g.hub.SendMessage(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, payloadBytes)
+		if showBanner {
+			bannerPayload, _ := json.Marshal(map[string]any{
+				"type":    "FDB_SERVICE_" + shortID[:8],
+				"title":   cleanTitle,
+				"message": fullText,
+				"popup":   true,
+			})
+			g.hub.PushToUIDs([]string{targetUID}, wshub.Event{
+				Type:      "service.banner",
+				Payload:   bannerPayload,
+				Timestamp: time.Now().UnixMilli(),
+			})
+		}
+		return
+	}
+	g.pushUpdatesToUsers([]string{targetUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+		msg, users, chats := g.mapAuditMessage(sessCtx, audit, viewerUID)
+		var upds []tg.UpdateClass
+		upds = append(upds, &tg.UpdateNewMessage{Message: msg, Pts: g.nextUserPts(viewerUID), PtsCount: 1})
+		if showBanner {
+			upds = append(upds, &tg.UpdateServiceNotification{
+				Popup:   true,
+				Type:    "FDB_SERVICE_" + shortID[:8],
+				Message: fullText,
+				Media:   &tg.MessageMediaEmpty{},
+			})
+		}
+		return &tg.Updates{
+			Updates: upds,
+			Users:   users,
+			Chats:   chats,
+			Date:    int(now.Unix()),
+			Seq:     0,
+		}
+	})
+}
+

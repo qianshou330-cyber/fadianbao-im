@@ -4,6 +4,7 @@ import { getActions } from '../../../global';
 import type { ApiMessage } from '../../../api/types';
 import type { ApiMessageActionPhoneCall } from '../../../api/types/messageActions';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { ARE_CALLS_SUPPORTED } from '../../../util/browser/windowEnvironment';
 import buildClassName from '../../../util/buildClassName';
 import { formatTimeDuration } from '../../../util/dates/duration';
@@ -32,14 +33,17 @@ const MessagePhoneCall = ({
   const { requestMasterAndRequestCall } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
   const {
     isVideo, reason, duration,
   } = phoneCall;
+  const canCallBack = ARE_CALLS_SUPPORTED && fdbFlags.isAllowed(isVideo ? 'allow_video_call' : 'allow_voice_call');
   const isOutgoing = message.isOutgoing;
   const isMissed = reason === 'missed';
   const isCancelled = reason === 'busy' || duration === undefined;
 
   const handleCall = useLastCallback(() => {
+    if (!canCallBack) return;
     requestMasterAndRequestCall({ isVideo, userId: chatId });
   });
 
@@ -57,7 +61,7 @@ const MessagePhoneCall = ({
         ripple
         onClick={handleCall}
         className={styles.button}
-        disabled={!ARE_CALLS_SUPPORTED}
+        disabled={!canCallBack}
         ariaLabel={lang(isOutgoing ? 'CallAgain' : 'CallBack')}
         iconName={isVideo ? 'video-outlined' : 'phone'}
       />
