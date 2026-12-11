@@ -967,6 +967,7 @@ export function mapGoAuditMessageToApiMessage(
     isEdited: msg.is_edited || undefined,
     editDate: msg.is_edited ? date : undefined,
     isProtected: isMsgProtected || undefined,
+    isForwardingAllowed: !isMsgProtected,
     viewsCount: msg.views_count || undefined,
     replyInfo,
     groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,

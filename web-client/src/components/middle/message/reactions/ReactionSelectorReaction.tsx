@@ -82,6 +82,9 @@ const ReactionSelectorReaction = ({
           forceAlways
         />
       )}
+      {!reaction.appearAnimation?.id && !reaction.staticIcon?.id && (
+        <span style="font-size: 1.45rem; line-height: 1; user-select: none;">{reaction.reaction.emoticon}</span>
+      )}
       {isLocked && (
         <Icon className={styles.lock} name="lock-filled" />
       )}

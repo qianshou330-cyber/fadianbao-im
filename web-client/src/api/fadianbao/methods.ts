@@ -755,8 +755,17 @@ export async function dispatchFdbMethod(
       const userStatusesById: Record<string, ApiUserStatus> = {};
       for (const c of res?.contacts || []) {
         markKnownContact(c.uid, true);
-        fdbClient.usersByUid.set(c.uid, c);
-        const mapped = mapGoUserToApiUser(c, fdbClient.currentUser?.uid);
+        const existing = fdbClient.usersByUid.get(c.uid) as GoUser | undefined;
+        const merged: GoContact = {
+          ...existing,
+          ...c,
+          contact_remark: c.remark ?? c.contact_remark ?? existing?.contact_remark,
+          contact_note: c.note ?? c.contact_note ?? existing?.contact_note,
+          phone: c.phone !== undefined ? c.phone : existing?.phone,
+          phone_visible: c.phone_visible !== undefined ? c.phone_visible : existing?.phone_visible,
+        };
+        fdbClient.usersByUid.set(c.uid, merged);
+        const mapped = mapGoUserToApiUser(merged, fdbClient.currentUser?.uid);
         users.push(mapped.user);
         userStatusesById[mapped.user.id] = mapped.status;
       }
@@ -877,11 +886,13 @@ export async function dispatchFdbMethod(
       const users: ApiUser[] = [];
       const userStatusesById: Record<string, ApiUserStatus> = {};
       const members = (res?.members || []).map((m) => {
-        const existing = fdbClient.usersByUid.get(m.uid);
+        const existing = fdbClient.usersByUid.get(m.uid) as GoUser | undefined;
         const goU: GoUser = {
+          ...existing,
           uid: m.uid,
           username: m.username,
           nickname: m.nickname,
+          phone: m.phone !== undefined ? m.phone : existing?.phone,
           avatar_url: m.avatar_url,
           role: existing?.role || 'user',
           online: m.online,

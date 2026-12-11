@@ -278,7 +278,7 @@ function RemarkCards({
   const shown = expanded ? remarks : remarks.slice(0, 2);
 
   return (
-    <div className="space-y-1.5 min-w-[260px] max-w-[350px]">
+    <div className="space-y-1.5 min-w-[200px] max-w-[260px]">
       {editing ? (
         <div
           className="rounded-lg bg-indigo-500/10 border border-indigo-500/40 p-2 space-y-1.5"
@@ -1039,7 +1039,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
       {toast && (
         <div
           data-testid="crm-toast"
-          className={`fixed bottom-5 right-5 z-[60] max-w-md px-4 py-2.5 rounded-xl text-white text-sm font-medium shadow-xl ${
+          className={`fixed top-16 right-6 z-[60] max-w-md px-4 py-2.5 rounded-xl text-white text-sm font-medium shadow-xl ${
             toast.tone === 'ok' ? 'bg-emerald-600' : 'bg-rose-600'
           }`}
         >
@@ -1215,7 +1215,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
           <table className="w-full text-left text-sm" data-testid="crm-table">
             <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
               <tr>
-                <th className="pl-4 pr-2 py-3 w-8">
+                <th className="pl-3 pr-1.5 py-2.5 w-7">
                   <input
                     type="checkbox"
                     aria-label="全选本页"
@@ -1225,15 +1225,15 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                     className="accent-sky-500 cursor-pointer"
                   />
                 </th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">UID</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">用户名</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">手机号</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">昵称</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">角色 / 邀请码</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">账号状态</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">前端客服备注 &amp; 后台备注</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">注册时间 / 最后上线</th>
-                <th className="px-3 py-3 font-medium text-right whitespace-nowrap">操作</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">UID</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">用户名</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">手机号</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">昵称</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">角色 / 邀请码</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">账号状态</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">前端客服备注 &amp; 后台备注</th>
+                <th className="px-2 py-2.5 font-medium whitespace-nowrap">注册 / 上线</th>
+                <th className="pl-2 pr-3 py-2.5 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -1254,7 +1254,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                     data-testid={`crm-row-${u.username}`}
                     className={`align-top transition ${checked ? 'bg-sky-500/[0.07]' : 'hover:bg-slate-800/30'}`}
                   >
-                    <td className="pl-4 pr-2 py-3">
+                    <td className="pl-3 pr-1.5 py-2.5">
                       <input
                         type="checkbox"
                         aria-label={`勾选 ${u.username}`}
@@ -1263,11 +1263,11 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                         className="accent-sky-500 cursor-pointer mt-1"
                       />
                     </td>
-                    <td className="px-3 py-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                    <td className="px-2 py-2.5 font-mono text-[11px] text-slate-400 whitespace-nowrap max-w-[96px] truncate" title={u.uid}>
                       <Highlight text={u.uid} words={keywords} />
                     </td>
-                    <td className="px-3 py-3 whitespace-nowrap">
-                      <div className="text-slate-100 font-medium">
+                    <td className="px-2 py-2.5 whitespace-nowrap">
+                      <div className="text-slate-100 font-medium text-[13px]">
                         @<Highlight text={u.username} words={keywords} />
                       </div>
                       <div className="flex items-center gap-1 mt-1">
@@ -1310,16 +1310,16 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                         </button>
                       </div>
                     </td>
-                    <td className="px-3 py-3 whitespace-nowrap text-xs text-slate-200 font-mono">
+                    <td className="px-2 py-2.5 whitespace-nowrap text-[11px] text-slate-200 font-mono">
                       {u.phone ? <Highlight text={formatPhone(u.phone)} words={keywords} /> : <span className="text-slate-600">未绑定</span>}
                     </td>
-                    <td className="px-3 py-3 text-slate-100 max-w-[140px] break-all">
+                    <td className="px-2 py-2.5 text-slate-100 text-[13px] min-w-[76px] max-w-[112px] break-words leading-snug">
                       <Highlight text={u.nickname || u.username} words={keywords} />
                     </td>
-                    <td className="px-3 py-3 whitespace-nowrap space-y-1">
+                    <td className="px-2 py-2.5 whitespace-nowrap space-y-1">
                       <div>
                         <span
-                          className={`px-2 py-0.5 rounded-md text-xs font-medium ${
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
                             u.role === 'super_admin'
                               ? 'bg-purple-500/15 text-purple-300 border border-purple-500/25'
                               : u.role === 'admin'
@@ -1350,33 +1350,33 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                         </div>
                       ) : null}
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="px-2 py-2.5 whitespace-nowrap">
                       <StatusBadges row={u} />
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="px-2 py-2.5">
                       <RemarkCards row={u} words={keywords} onSaveAdminRemark={saveInlineAdminRemark} />
                     </td>
-                    <td className="px-3 py-3 text-[11px] text-slate-400 whitespace-nowrap leading-5">
+                    <td className="px-2 py-2.5 text-[11px] text-slate-400 whitespace-nowrap leading-5">
                       <div>注册 {formatTime(u.created_at)}</div>
                       <div>上线 {formatTime(u.last_seen_at)}</div>
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="pl-2 pr-3 py-2.5 whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1">
                         <button
                           type="button"
                           title="编辑资料"
                           data-testid="row-edit"
                           onClick={() => setEditRow(u)}
-                          className="px-2 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 text-xs inline-flex items-center gap-1 cursor-pointer"
+                          className="px-2 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                         >
-                          <UserCog className="w-3.5 h-3.5" />
-                          编辑
+                          <UserCog className="w-3.5 h-3.5 shrink-0" />
+                          <span>编辑</span>
                         </button>
                         <button
                           type="button"
                           title="重置密码"
                           onClick={() => void resetPassword(u)}
-                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 shrink-0 cursor-pointer"
                         >
                           <KeyRound className="w-3.5 h-3.5" />
                         </button>
@@ -1386,7 +1386,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                               type="button"
                               title={u.role === 'admin' ? '降级为普通成员' : '升级为管理员'}
                               onClick={() => void toggleAdmin(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 cursor-pointer"
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 shrink-0 cursor-pointer"
                             >
                               <Shield className="w-3.5 h-3.5" />
                             </button>
@@ -1394,7 +1394,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                               type="button"
                               title="永久删除账号"
                               onClick={() => void deleteUser(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 shrink-0 cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
