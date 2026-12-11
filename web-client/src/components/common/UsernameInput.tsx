@@ -20,12 +20,15 @@ type OwnProps = {
   currentUsername?: string;
   asLink?: boolean;
   isLoading?: boolean;
+  disabled?: boolean;
+  externalError?: string;
   isUsernameAvailable?: boolean;
   checkedUsername?: string;
   onChange: (value: string) => void;
 };
 
 const LINK_PREFIX_REGEX = /https:\/\/t\.me\/?/i;
+const USERNAME_LOCKED_TEXT = '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员';
 
 const runDebouncedForCheckUsername = debounce((cb) => cb(), 250, false);
 
@@ -34,6 +37,8 @@ const UsernameInput = ({
   currentUsername,
   asLink,
   isLoading,
+  disabled,
+  externalError,
   isUsernameAvailable,
   checkedUsername,
   onChange,
@@ -47,9 +52,15 @@ const UsernameInput = ({
   const previousIsUsernameAvailable = usePreviousDeprecated(isUsernameAvailable);
   const renderingIsUsernameAvailable = currentUsername !== username
     ? (isUsernameAvailable ?? previousIsUsernameAvailable) : undefined;
-  const isChecking = username && currentUsername !== username && checkedUsername !== username;
+  const isChecking = !disabled && username && currentUsername !== username && checkedUsername !== username;
 
   const [usernameSuccess, usernameError] = useMemo(() => {
+    if (disabled) {
+      return [];
+    }
+    if (externalError === 'USERNAME_CHANGE_LOCKED') {
+      return [undefined, USERNAME_LOCKED_TEXT];
+    }
     if (!username.length) {
       return [];
     }
@@ -73,15 +84,20 @@ const UsernameInput = ({
       renderingIsUsernameAvailable
         ? (asLink ? lang('SetUrlAvailable', { url: label }) : lang('UsernameAvailable', { username: label }))
         : undefined,
-      renderingIsUsernameAvailable === false ? lang(asLink ? 'SetUrlInUse' : 'UsernameInUse') : undefined,
+      renderingIsUsernameAvailable === false
+        ? (externalError && externalError !== 'USERNAME_OCCUPIED'
+          ? externalError
+          : lang(asLink ? 'SetUrlInUse' : 'UsernameInUse'))
+        : undefined,
     ];
-  }, [username, renderingIsUsernameAvailable, isChecking, lang, asLink, label]);
+  }, [disabled, externalError, username, renderingIsUsernameAvailable, isChecking, lang, asLink, label]);
 
   useEffect(() => {
     setUsername(currentUsername || '');
   }, [asLink, currentUsername]);
 
   const handleUsernameChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    if (disabled) return;
     const value = e.target.value.trim();
     // Prevent prefix editing
     if (asLink && !value.match(LINK_PREFIX_REGEX)) {
@@ -109,7 +125,7 @@ const UsernameInput = ({
         checkUsername({ username: newUsername });
       }
     });
-  }, [asLink, chatId, checkPublicLink, checkUsername, currentUsername, onChange]);
+  }, [disabled, asLink, chatId, checkPublicLink, checkUsername, currentUsername, onChange]);
 
   return (
     <InputText
@@ -118,7 +134,8 @@ const UsernameInput = ({
       label={isChecking ? lang('Checking') : label}
       error={usernameError}
       success={usernameSuccess}
-      readOnly={isLoading}
+      disabled={disabled}
+      readOnly={isLoading || disabled}
       teactExperimentControlled
     />
   );

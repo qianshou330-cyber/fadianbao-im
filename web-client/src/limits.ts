@@ -46,7 +46,7 @@ export const DEFAULT_LIMITS: Record<ApiLimitType, readonly [number, number]> = {
   storySuggestedReactions: [1, 5],
 };
 
-export const DEFAULT_MAX_NOTE_LENGTH = 128;
+export const DEFAULT_MAX_NOTE_LENGTH = 256;
 
 export const DEFAULT_APP_CONFIG: ApiAppConfig = {
   hash: 0,

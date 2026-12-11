@@ -55,6 +55,8 @@ export interface ApiUser {
   canManageBots?: boolean;
   isGuestChatBot?: boolean;
   isGuardBot?: boolean;
+  isUsernameLocked?: boolean;
+  fdbRole?: string;
 }
 
 export interface ApiUserFullInfo {

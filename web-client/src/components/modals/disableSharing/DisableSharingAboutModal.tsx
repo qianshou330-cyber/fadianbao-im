@@ -1,9 +1,8 @@
 import { memo, useMemo } from '../../../lib/teact/teact';
-import { getActions, withGlobal } from '../../../global';
+import { getActions } from '../../../global';
 
 import type { TabState } from '../../../global/types';
 
-import { selectIsCurrentUserPremium } from '../../../global/selectors';
 import { LOCAL_TGS_PREVIEW_URLS, LOCAL_TGS_URLS } from '../../common/helpers/animatedAssets';
 
 import useCurrentOrPrev from '../../../hooks/useCurrentOrPrev';
@@ -22,18 +21,12 @@ export type OwnProps = {
   modal: TabState['disableSharingAboutModal'];
 };
 
-type StateProps = {
-  isCurrentUserPremium?: boolean;
-};
-
 const DisableSharingAboutModal = ({
   modal,
-  isCurrentUserPremium,
-}: OwnProps & StateProps) => {
+}: OwnProps) => {
   const {
     closeDisableSharingAboutModal,
     toggleNoForwards,
-    openPremiumModal,
   } = getActions();
   const lang = useLang();
 
@@ -51,11 +44,6 @@ const DisableSharingAboutModal = ({
       toggleNoForwards({ userId, isEnabled: true });
     }
     closeDisableSharingAboutModal();
-  });
-
-  const handleOpenPremium = useLastCallback(() => {
-    closeDisableSharingAboutModal();
-    openPremiumModal({ initialSection: 'pm_noforwards' });
   });
 
   const header = useMemo(() => {
@@ -80,32 +68,17 @@ const DisableSharingAboutModal = ({
   }, [lang]);
 
   const footer = useMemo(() => {
-    if (isCurrentUserPremium) {
-      return (
-        <div className={styles.footer}>
-          <Button
-            onClick={handleDisableSharing}
-            noForcedUpperCase
-          >
-            {lang('DisableSharing')}
-          </Button>
-        </div>
-      );
-    }
-
     return (
       <div className={styles.footer}>
         <Button
-          onClick={handleOpenPremium}
-          iconName="unlock-filled"
-          iconClassName={styles.unlockIcon}
+          onClick={handleDisableSharing}
           noForcedUpperCase
         >
-          {lang('UnlockButtonTitle')}
+          {lang('DisableSharing')}
         </Button>
       </div>
     );
-  }, [isCurrentUserPremium, lang, handleDisableSharing, handleOpenPremium]);
+  }, [lang, handleDisableSharing]);
 
   return (
     <TableAboutModal
@@ -118,10 +91,4 @@ const DisableSharingAboutModal = ({
   );
 };
 
-export default memo(withGlobal<OwnProps>(
-  (global): Complete<StateProps> => {
-    return {
-      isCurrentUserPremium: selectIsCurrentUserPremium(global),
-    };
-  },
-)(DisableSharingAboutModal));
+export default memo(DisableSharingAboutModal);

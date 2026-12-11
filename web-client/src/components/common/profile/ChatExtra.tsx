@@ -325,11 +325,9 @@ const ChatExtra = ({
   });
 
   const handleUsernameClick = useLastCallback((username: ApiUsername, isChat?: boolean) => {
-    if (!username.isEditable) {
-      requestCollectibleInfo({ collectible: username.username, peerId: peerId!, type: 'username' });
-      return;
-    }
-    copy(formatUsername(username.username, isChat), isChat ? 'LinkCopied' : 'UsernameCopied');
+    const formatted = formatUsername(username.username, isChat);
+    copyTextToClipboard(formatted);
+    showNotification({ message: isChat ? lang('LinkCopied') : '已复制用户名' });
   });
 
   const handleOpenSubscribers = useLastCallback(() => {

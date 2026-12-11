@@ -40,6 +40,7 @@ import Row, { RowDividerInset, RowIcon } from '../../gili/layout/Row';
 import Surface from '../../gili/layout/Surface';
 import AvatarEditable from '../../ui/AvatarEditable';
 import Button from '../../ui/Button';
+import ConfirmDialog from '../../ui/ConfirmDialog';
 import FloatingActionButton from '../../ui/FloatingActionButton';
 import InputText from '../../ui/InputText';
 import Link from '../../ui/Link';
@@ -67,6 +68,8 @@ type StateProps = {
   checkedUsername?: string;
   editUsernameError?: string;
   isUsernameAvailable?: boolean;
+  isCurrentUsernameLocked?: boolean;
+  currentUserRole?: string;
   maxBioLength: number;
   personalChannelIds?: string[];
   usernames?: ApiUsername[];
@@ -75,6 +78,8 @@ type StateProps = {
 const runThrottled = throttle((cb) => cb(), 60000, true);
 
 const ERROR_FIRST_NAME_MISSING = 'EditProfileNoFirstName';
+const USERNAME_LOCKED_HINT = '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员';
+const USERNAME_ONE_TIME_HINT = '用户名只能设置一次，设置后不可修改';
 
 const SettingsEditProfile = ({
   isActive,
@@ -91,6 +96,8 @@ const SettingsEditProfile = ({
   checkedUsername,
   editUsernameError,
   isUsernameAvailable,
+  isCurrentUsernameLocked,
+  currentUserRole,
   maxBioLength,
   personalChannelIds,
   usernames,
@@ -107,7 +114,10 @@ const SettingsEditProfile = ({
 
   const lang = useLang();
 
-  const firstEditableUsername = useMemo(() => usernames?.find(({ isEditable }) => isEditable), [usernames]);
+  const isAdminUser = currentUserRole === 'admin' || currentUserRole === 'super_admin';
+  const isUsernameLocked = !isAdminUser && (Boolean(isCurrentUsernameLocked) || editUsernameError === 'USERNAME_CHANGE_LOCKED');
+
+  const firstEditableUsername = useMemo(() => usernames?.find(({ isEditable }) => isEditable) || usernames?.[0], [usernames]);
   const currentUsername = firstEditableUsername?.username || '';
   const [isUsernameTouched, setIsUsernameTouched] = useState(false);
   const [isProfileFieldsTouched, setIsProfileFieldsTouched] = useState(false);
@@ -122,6 +132,7 @@ const SettingsEditProfile = ({
   const [personalChannelId, setPersonalChannelId] = useState(currentPersonalChannelId);
   const [personalChannelSearch, setPersonalChannelSearch] = useState('');
   const [isPersonalChannelPickerOpen, openPersonalChannelPicker, closePersonalChannelPicker] = useFlag();
+  const [isUsernameConfirmOpen, openUsernameConfirm, closeUsernameConfirm] = useFlag();
 
   const selectPersonalChannel = useCallback((global: GlobalState) => {
     return personalChannelId ? selectChat(global, personalChannelId) : undefined;
@@ -137,7 +148,7 @@ const SettingsEditProfile = ({
   );
 
   const isLoading = progress === ProfileEditProgress.InProgress;
-  const isUsernameError = editableUsername === false;
+  const isUsernameError = !isUsernameLocked && editableUsername === false;
 
   const previousIsUsernameAvailable = usePreviousDeprecated(isUsernameAvailable);
   const renderingIsUsernameAvailable = isUsernameAvailable ?? previousIsUsernameAvailable;
@@ -149,10 +160,10 @@ const SettingsEditProfile = ({
     }
 
     return Boolean(photo) || isProfileFieldsTouched || isPersonalChannelTouched
-      || (isUsernameTouched && renderingIsUsernameAvailable === true);
+      || (!isUsernameLocked && isUsernameTouched && renderingIsUsernameAvailable === true);
   }, [
     isUsernameError, photo, isProfileFieldsTouched, isPersonalChannelTouched,
-    isUsernameTouched, renderingIsUsernameAvailable,
+    isUsernameLocked, isUsernameTouched, renderingIsUsernameAvailable,
   ]);
 
   const filteredPersonalChannelIds = useMemo(() => {
@@ -178,9 +189,10 @@ const SettingsEditProfile = ({
 
   useEffect(() => {
     if (isActive) {
+      loadCurrentUser();
       loadPersonalChannels();
     }
-  }, [isActive, loadPersonalChannels]);
+  }, [isActive, loadCurrentUser, loadPersonalChannels]);
 
   useEffect(() => {
     setPhoto(undefined);
@@ -195,6 +207,13 @@ const SettingsEditProfile = ({
   useEffect(() => {
     setEditableUsername(currentUsername || '');
   }, [currentUsername]);
+
+  useEffect(() => {
+    if (isUsernameLocked) {
+      setIsUsernameTouched(false);
+      setEditableUsername(currentUsername || '');
+    }
+  }, [isUsernameLocked, currentUsername]);
 
   useEffect(() => {
     if (isPersonalChannelTouched) return;
@@ -244,6 +263,7 @@ const SettingsEditProfile = ({
   });
 
   const handleUsernameChange = useLastCallback((value: string | false) => {
+    if (isUsernameLocked) return;
     setEditableUsername(value);
     setIsUsernameTouched(currentUsername !== value);
   });
@@ -282,13 +302,13 @@ const SettingsEditProfile = ({
     handlePersonalChannelPickerClose();
   });
 
-  const handleProfileSave = useLastCallback(() => {
+  const executeProfileSave = useLastCallback(() => {
     const trimmedFirstName = firstName.trim();
     const trimmedLastName = lastName.trim();
     const trimmedBio = bio.trim();
 
-    if (editableUsername === false) return;
-    if (isUsernameTouched && !editableUsername) return;
+    if (!isUsernameLocked && editableUsername === false) return;
+    if (!isUsernameLocked && isUsernameTouched && !editableUsername) return;
 
     if (!trimmedFirstName.length) {
       setError(ERROR_FIRST_NAME_MISSING);
@@ -300,9 +320,33 @@ const SettingsEditProfile = ({
       firstName: isProfileFieldsTouched ? trimmedFirstName : undefined,
       lastName: isProfileFieldsTouched ? trimmedLastName : undefined,
       bio: isProfileFieldsTouched ? trimmedBio : undefined,
-      username: isUsernameTouched ? editableUsername : undefined,
+      username: (!isUsernameLocked && isUsernameTouched && typeof editableUsername === 'string')
+        ? editableUsername
+        : undefined,
       personalChannelId: isPersonalChannelTouched ? personalChannelId || false : undefined,
     });
+  });
+
+  const handleProfileSave = useLastCallback(() => {
+    const trimmedFirstName = firstName.trim();
+    if (!isUsernameLocked && editableUsername === false) return;
+    if (!isUsernameLocked && isUsernameTouched && !editableUsername) return;
+    if (!trimmedFirstName.length) {
+      setError(ERROR_FIRST_NAME_MISSING);
+      return;
+    }
+
+    if (!isAdminUser && !isUsernameLocked && isUsernameTouched && editableUsername && editableUsername !== currentUsername) {
+      openUsernameConfirm();
+      return;
+    }
+
+    executeProfileSave();
+  });
+
+  const handleConfirmUsernameSave = useLastCallback(() => {
+    closeUsernameConfirm();
+    executeProfileSave();
   });
 
   const handleNameKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -404,12 +448,16 @@ const SettingsEditProfile = ({
           }, { withNodes: true })}
         </IslandDescription>
 
-        <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>{lang('Username')}</IslandTitle>
+        <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>
+          {lang('Username')}{isUsernameLocked ? '（已锁定）' : ''}
+        </IslandTitle>
         <Island>
-          <div className="settings-input">
+          <div className="settings-input" data-testid={isUsernameLocked ? 'username-locked-box' : 'username-editable-box'}>
             <UsernameInput
               currentUsername={currentUsername}
               isLoading={isLoading}
+              disabled={isUsernameLocked}
+              externalError={editUsernameError}
               isUsernameAvailable={isUsernameAvailable}
               checkedUsername={checkedUsername}
               onChange={handleUsernameChange}
@@ -417,6 +465,19 @@ const SettingsEditProfile = ({
           </div>
         </Island>
         {editUsernameError === USERNAME_PURCHASE_ERROR && renderPurchaseLink()}
+        {isUsernameLocked ? (
+          <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
+            <span data-testid="username-locked-hint" style="color: var(--color-error, #e53935); font-weight: 500;">
+              🔒 {USERNAME_LOCKED_HINT}
+            </span>
+          </IslandDescription>
+        ) : !isAdminUser ? (
+          <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
+            <span data-testid="username-onetime-hint" style="color: var(--color-primary); font-weight: 500;">
+              {USERNAME_ONE_TIME_HINT}
+            </span>
+          </IslandDescription>
+        ) : undefined}
         <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
           {renderText(lang('UsernameHelp'), ['br', 'simple_markdown'])}
         </IslandDescription>
@@ -477,6 +538,15 @@ const SettingsEditProfile = ({
         isLoading={isLoading}
       />
 
+      <ConfirmDialog
+        isOpen={isUsernameConfirmOpen}
+        onClose={closeUsernameConfirm}
+        title="确认设置用户名"
+        text={`确定将用户名设置为 @${editableUsername || ''} 吗？用户名仅支持设置一次，设置后将锁定不可修改。`}
+        confirmLabel="确认设置"
+        confirmHandler={handleConfirmUsernameSave}
+      />
+
       <ChatOrUserPicker
         isOpen={isPersonalChannelPickerOpen}
         chatOrUserIds={filteredPersonalChannelIds}
@@ -507,6 +577,8 @@ export default memo(withGlobal<OwnProps>(
       firstName: currentFirstName,
       lastName: currentLastName,
       usernames,
+      isUsernameLocked: isCurrentUsernameLocked,
+      fdbRole: currentUserRole,
     } = currentUser || {};
     const currentUserFullInfo = currentUserId ? selectUserFullInfo(global, currentUserId) : undefined;
     const currentPersonalChannelId = currentUserFullInfo?.personalChannelId;
@@ -529,6 +601,8 @@ export default memo(withGlobal<OwnProps>(
       isUsernameAvailable,
       checkedUsername,
       editUsernameError,
+      isCurrentUsernameLocked,
+      currentUserRole,
       maxBioLength,
       personalChannelIds: global.chats.personalChannelIds,
       usernames,

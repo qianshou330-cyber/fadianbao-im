@@ -125,6 +125,19 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
       });
       break;
     }
+
+    case 'fdbToast' as any: {
+      const toastMsg = String((update as any).message || '').trim();
+      if (toastMsg) {
+        Object.values(global.byTabId).forEach(({ id: tabId }) => {
+          actions.showNotification({
+            message: toastMsg,
+            tabId,
+          });
+        });
+      }
+      break;
+    }
   }
 });
 

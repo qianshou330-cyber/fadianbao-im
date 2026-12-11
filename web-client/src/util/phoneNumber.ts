@@ -89,6 +89,16 @@ export function formatPhoneNumberWithCode(phoneCodeList: ApiCountryCode[], phone
     return '';
   }
 
+  const digits = phoneNumber.replace(/[^\d]+/g, '');
+  const cnMobile = /^1[3-9]\d{9}$/.test(digits)
+    ? digits
+    : (/^86(1[3-9]\d{9})$/.test(digits)
+      ? digits.slice(2)
+      : (/^0086(1[3-9]\d{9})$/.test(digits) ? digits.slice(4) : undefined));
+  if (cnMobile) {
+    return `+86 ${cnMobile.slice(0, 3)} ${cnMobile.slice(3, 7)} ${cnMobile.slice(7)}`;
+  }
+
   const numberWithPlus = phoneNumber.startsWith('+') ? phoneNumber : `+${phoneNumber}`;
   const country = getCountryFromPhoneNumber(phoneCodeList, numberWithPlus);
   if (!country) {

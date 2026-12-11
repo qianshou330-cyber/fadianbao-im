@@ -59,9 +59,24 @@ import { webrtcCallManager } from './webrtcCall';
 const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
 const STORAGE_USER_KEY = 'fdb_current_user';
 const STORAGE_SESSION_ID_KEY = 'fdb_session_id';
+export const AUTH_NOTICE_STORAGE_KEY = 'fdb_auth_notice';
 const MAX_CACHED_CHATS = 50;
 const MAX_CACHED_MSGS_PER_CHAT = 200;
 const MAX_RAW_MSGS = 10000;
+
+export class FdbApiError extends Error {
+  public status: number;
+  public code: string;
+  public data: any;
+
+  constructor(message: string, status: number, code = '', data: any = {}) {
+    super(message);
+    this.name = 'FdbApiError';
+    this.status = status;
+    this.code = code;
+    this.data = data;
+  }
+}
 
 export interface AuthCredentials {
   username: string;
@@ -198,6 +213,14 @@ class FdbClient {
       // eslint-disable-next-line no-console
       console.warn('[FaDianBao] Update handler error:', err);
     }
+  }
+
+  public showToast(message: string) {
+    if (!message) return;
+    this.emit({
+      '@type': 'fdbToast',
+      message,
+    } as any);
   }
 
   public enqueueEmit(update: ApiUpdate) {
@@ -369,25 +392,48 @@ class FdbClient {
       }
     }
 
+    const errCode = String(data.code || '');
+    const isAuthRoute = path.includes('/auth/login')
+      || path.includes('/auth/register')
+      || path.includes('/auth/sms/send')
+      || path.includes('/auth/sms/login-or-register');
+
     if (
-      rawResp.status === 401
+      (rawResp.status === 401 || (rawResp.status === 403 && errCode === 'ACCOUNT_FROZEN'))
       && this.token
-      && !path.includes('/auth/login')
-      && !path.includes('/auth/register')
-      && !path.includes('/auth/sms/send')
-      && !path.includes('/auth/sms/login-or-register')
+      && !isAuthRoute
     ) {
+      const kickMsg = errCode === 'ACCOUNT_FROZEN'
+        ? (data.error || '账号已冻结，请联系客服解冻')
+        : (data.error || '登录已过期，请重新登录');
+      if (errCode === 'ACCOUNT_FROZEN') {
+        try {
+          sessionStorage.setItem(AUTH_NOTICE_STORAGE_KEY, kickMsg);
+        } catch {
+          // ignore
+        }
+      }
       this.disconnectWS();
       this.clearAuthStorage();
       this.emit({
         '@type': 'updateAuthorizationState',
         authorizationState: 'authorizationStateWaitPhoneNumber',
       });
-      throw new Error(data.error || '登录已过期，请重新登录');
+      throw new FdbApiError(kickMsg, rawResp.status, errCode, data);
     }
 
     if (!rawResp.ok) {
-      throw new Error(data.error || data.message || `请求失败 (${rawResp.status})`);
+      let friendlyMsg = data.error || data.message || `请求失败 (${rawResp.status})`;
+      if (errCode === 'ACCOUNT_FROZEN') {
+        friendlyMsg = data.error || '账号已冻结，请联系客服解冻';
+      } else if (errCode === 'USERNAME_CHANGE_LOCKED') {
+        friendlyMsg = data.error || '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员';
+      } else if (errCode === 'CHAT_FORWARDS_RESTRICTED') {
+        friendlyMsg = '对方已开启禁止转发';
+      } else if (errCode === 'USER_MUTED') {
+        friendlyMsg = data.error || '您已被禁言，暂时无法发送消息';
+      }
+      throw new FdbApiError(friendlyMsg, rawResp.status, errCode, data);
     }
 
     return data as T;
@@ -1080,12 +1126,174 @@ class FdbClient {
 
       case 'session.revoked': {
         const targetSid = evt.payload?.session_id;
+        const revokeReason = String(evt.payload?.reason || evt.payload?.code || '').toLowerCase();
         if (!targetSid || targetSid === this.sessionId) {
+          if (revokeReason.includes('frozen') || revokeReason.includes('freeze')) {
+            try {
+              sessionStorage.setItem(AUTH_NOTICE_STORAGE_KEY, '账号已冻结，请联系客服解冻');
+            } catch {
+              // ignore
+            }
+          }
           this.disconnectWS();
           this.clearAuthStorage();
           this.emit({
             '@type': 'updateAuthorizationState',
             authorizationState: 'authorizationStateWaitPhoneNumber',
+          });
+        }
+        break;
+      }
+
+      case 'user.muted': {
+        const payload = evt.payload || {};
+        const mutedUntil = payload.muted_until ?? null;
+        const reason = String(payload.reason || '').trim();
+        if (this.currentUser) {
+          this.currentUser = {
+            ...this.currentUser,
+            muted_until: mutedUntil,
+            muted_reason: reason,
+          };
+          try {
+            localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(this.currentUser));
+          } catch {
+            // ignore
+          }
+        }
+        if (!mutedUntil) {
+          this.showToast('您的禁言已解除，现可正常发送消息');
+        } else {
+          const t = Date.parse(String(mutedUntil));
+          const isPerm = !Number.isNaN(t) && new Date(t).getUTCFullYear() >= 9999;
+          let msg = '您已被管理员禁言';
+          if (isPerm) {
+            msg = '您已被管理员永久禁言';
+          } else if (!Number.isNaN(t) && t > Date.now()) {
+            const totalMin = Math.max(1, Math.ceil((t - Date.now()) / 60000));
+            const hours = Math.floor(totalMin / 60);
+            const mins = totalMin % 60;
+            msg = hours > 0
+              ? `您已被管理员禁言，剩余 ${hours} 小时 ${mins} 分钟`
+              : `您已被管理员禁言，剩余 ${mins} 分钟`;
+          }
+          if (reason) {
+            msg = `${msg}（原因：${reason}）`;
+          }
+          this.showToast(msg);
+        }
+        break;
+      }
+
+      case 'history.cleared': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '');
+        const channelType = Number(payload.channel_type || evt.channel_type || 0);
+        const peerUid = String(payload.peer_uid || '');
+        const scope = String(payload.scope || '');
+        const rawIds: string[] = Array.isArray(payload.message_ids) ? payload.message_ids : [];
+        const clearAll = Boolean(payload.clear_all) || rawIds.length === 0;
+
+        let tgChatId = '';
+        if (channelType === 2 && channelId) {
+          tgChatId = goGroupIdToTgId(channelId);
+        } else if (peerUid) {
+          tgChatId = goUserIdToTgId(peerUid);
+        } else if (channelId) {
+          tgChatId = this.resolveTgChatIdFromEvent({
+            ...evt,
+            channel_id: channelId,
+            channel_type: channelType || 1,
+          }).tgChatId;
+        }
+
+        const clearOneChat = (chatId: string, isGroupChat: boolean) => {
+          const cachedMap = this.messagesByChatTgId.get(chatId);
+          if (!clearAll && rawIds.length > 0) {
+            const numIds: number[] = [];
+            rawIds.forEach((goId) => {
+              const num = goMsgIdToTgNum(chatId, String(goId));
+              numIds.push(num);
+              cachedMap?.delete(num);
+            });
+            if (numIds.length > 0) {
+              this.emit({
+                '@type': 'deleteMessages',
+                chatId,
+                ids: numIds,
+              });
+            }
+            return;
+          }
+          const existingIds = cachedMap ? Array.from(cachedMap.keys()) : [];
+          this.messagesByChatTgId.delete(chatId);
+          if (existingIds.length > 0) {
+            this.emit({
+              '@type': 'deleteMessages',
+              chatId,
+              ids: existingIds,
+            });
+          }
+          if (!isGroupChat) {
+            this.emit({
+              '@type': 'deleteHistory',
+              chatId,
+            });
+          }
+        };
+
+        if (tgChatId) {
+          clearOneChat(tgChatId, channelType === 2);
+        } else if (clearAll) {
+          const allChats = Array.from(this.messagesByChatTgId.keys());
+          for (const cid of allChats) {
+            const isGroupChat = cid.startsWith('-');
+            if (scope === 'private' && isGroupChat) continue;
+            if (scope === 'group' && !isGroupChat) continue;
+            clearOneChat(cid, isGroupChat);
+          }
+        }
+        break;
+      }
+
+      case 'noforwards.updated':
+      case 'channel.noforwards': {
+        const payload = evt.payload || {};
+        const channelId = String(payload.channel_id || evt.channel_id || '');
+        const channelType = Number(payload.channel_type || evt.channel_type || 1);
+        if (channelType === 2 && channelId) {
+          const g = this.groupsById.get(channelId);
+          const enabled = Boolean(payload.enabled ?? payload.protect_content);
+          if (g) g.protect_content = enabled;
+          this.emit({
+            '@type': 'updateChat',
+            id: goGroupIdToTgId(channelId),
+            chat: { isProtected: enabled },
+          });
+        } else {
+          const peerUid = String(payload.peer_uid || evt.from_uid || '');
+          const tgId = peerUid ? goUserIdToTgId(peerUid) : this.resolveTgChatIdFromEvent(evt).tgChatId;
+          const uid = tgIdToGoUserId(tgId);
+          const cached = uid ? (this.usersByUid.get(uid) as GoUser | undefined) : undefined;
+          const myEnabled = payload.no_forwards_my_enabled !== undefined
+            ? Boolean(payload.no_forwards_my_enabled)
+            : cached?.no_forwards_my_enabled;
+          const peerEnabled = payload.no_forwards_peer_enabled !== undefined
+            ? Boolean(payload.no_forwards_peer_enabled)
+            : (evt.from_uid && evt.from_uid !== this.currentUser?.uid
+              ? Boolean(payload.enabled)
+              : cached?.no_forwards_peer_enabled);
+          if (cached) {
+            if (myEnabled !== undefined) cached.no_forwards_my_enabled = myEnabled;
+            if (peerEnabled !== undefined) cached.no_forwards_peer_enabled = peerEnabled;
+          }
+          this.emit({
+            '@type': 'updateUserFullInfo',
+            id: tgId,
+            fullInfo: {
+              ...(myEnabled !== undefined ? { noForwardsMyEnabled: myEnabled } : {}),
+              ...(peerEnabled !== undefined ? { noForwardsPeerEnabled: peerEnabled } : {}),
+            },
           });
         }
         break;

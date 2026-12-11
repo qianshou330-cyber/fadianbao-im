@@ -16,6 +16,77 @@ export interface AdminUser {
   created_at: string;
 }
 
+/** Remark / note written by an admin (or optionally a member) about a user, aggregated for CRM search. */
+export interface StaffRemark {
+  author_uid: string;
+  author_username?: string;
+  author_nickname?: string;
+  author_role?: string;
+  remark?: string;
+  note?: string;
+  updated_at?: string;
+}
+
+export interface AdminUserCRMRow extends AdminUser {
+  username_locked?: boolean;
+  username_changed_at?: string | null;
+  muted_until?: string | null;
+  muted_reason?: string;
+  admin_remark?: string;
+  staff_remarks?: StaffRemark[];
+}
+
+export type CRMStatusFilter = '' | 'active' | 'muted' | 'frozen' | 'disabled';
+
+export interface CRMFilter {
+  q: string;
+  role: string;
+  status: CRMStatusFilter;
+  remark_only: boolean;
+  include_member_remarks: boolean;
+}
+
+export interface CRMListResponse {
+  users: AdminUserCRMRow[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export type BatchAction =
+  | 'mute'
+  | 'unmute'
+  | 'freeze'
+  | 'unfreeze'
+  | 'clear_history'
+  | 'lock_username'
+  | 'unlock_username'
+  | 'kick';
+
+export interface BatchParams {
+  duration_minutes?: number;
+  permanent?: boolean;
+  reason?: string;
+  scope?: 'private' | 'group' | 'all';
+  keep_audit?: boolean;
+}
+
+export interface BatchRequest {
+  select_mode: 'uids' | 'filter';
+  uids?: string[];
+  filter?: CRMFilter;
+  action: BatchAction;
+  params?: BatchParams;
+}
+
+export interface BatchResult {
+  ok: boolean;
+  action: string;
+  matched: number;
+  affected: number;
+  skipped: { uid: string; reason: string }[];
+}
+
 export interface AdminGroup {
   group_id: string;
   name: string;
@@ -464,6 +535,76 @@ export class AdminApiClient {
     );
   }
 
+  private crmQuery(filter: CRMFilter): URLSearchParams {
+    const params = new URLSearchParams();
+    if (filter.q.trim()) params.set('q', filter.q.trim());
+    if (filter.role) params.set('role', filter.role);
+    if (filter.status) params.set('status', filter.status);
+    if (filter.remark_only) params.set('remark_only', 'true');
+    if (filter.include_member_remarks) params.set('include_member_remarks', 'true');
+    return params;
+  }
+
+  async searchUsersCRM(filter: CRMFilter, page = 1, pageSize = 50): Promise<CRMListResponse> {
+    const params = this.crmQuery(filter);
+    params.set('page', String(page));
+    params.set('page_size', String(pageSize));
+    params.set('limit', String(pageSize));
+    const res = await this.req<Partial<CRMListResponse>>('GET', `/api/v1/admin/users?${params.toString()}`);
+    const users = res.users || [];
+    return {
+      users,
+      total: typeof res.total === 'number' ? res.total : users.length,
+      page: res.page || page,
+      page_size: res.page_size || pageSize,
+    };
+  }
+
+  /** Downloads the CRM export as a file (auth header is sent, so a plain link cannot be used). */
+  async exportUsers(format: 'csv' | 'xlsx', filter: CRMFilter, uids?: string[]): Promise<{ fileName: string; size: number }> {
+    const params = this.crmQuery(filter);
+    params.set('format', format);
+    if (uids && uids.length) params.set('uids', uids.join(','));
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const res = await fetch(this.url(`/api/v1/admin/users/export?${params.toString()}`), { headers });
+    if (!res.ok) {
+      let msg = `导出失败（${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // keep default message
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') || '';
+    let fileName = '';
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+    if (utf8Match) fileName = decodeURIComponent(utf8Match[1]);
+    else if (plainMatch) fileName = plainMatch[1];
+    if (!fileName) {
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      fileName = `用户名单_${stamp}.${format}`;
+    }
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(href), 4000);
+    return { fileName, size: blob.size };
+  }
+
+  batchUsers(payload: BatchRequest) {
+    return this.req<BatchResult>('POST', '/api/v1/admin/users/batch', payload);
+  }
+
   createUser(payload: {
     username: string;
     nickname: string;
@@ -473,6 +614,7 @@ export class AdminApiClient {
     bio?: string;
     bind_admin_uid?: string;
     join_group_id?: string;
+    username_locked?: boolean;
   }) {
     return this.req<{ user: AdminUser; initial_password?: string; personal_invite_code?: string }>(
       'POST',

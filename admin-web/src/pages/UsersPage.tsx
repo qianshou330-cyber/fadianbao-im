@@ -1,24 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   UserPlus,
   ShieldPlus,
   Sparkles,
-  Search,
   Copy,
   Check,
-  Ban,
-  CheckCircle2,
-  LogOut,
-  KeyRound,
-  Shield,
-  RefreshCw,
-  Trash2,
-  Pencil,
   Eye,
   EyeOff,
   Dices,
 } from 'lucide-react';
 import { AdminApiClient, AdminGroup, AdminUser, BatchCreatedAccount } from '../api';
+import UserCRMWorkbench from './UserCRM';
 
 interface Props {
   client: AdminApiClient;
@@ -26,8 +18,6 @@ interface Props {
   autoOpenBatch?: boolean;
   onConsumedAutoOpen?: () => void;
 }
-
-type RoleFilter = 'all' | 'admins' | 'members' | 'disabled';
 
 interface CreatedCredentialCard {
   user: AdminUser;
@@ -56,13 +46,10 @@ function generateStrongPassword(length = 12): string {
 }
 
 export default function UsersPage({ client, currentUserRole, autoOpenBatch, onConsumedAutoOpen }: Props) {
-  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [groups, setGroups] = useState<AdminGroup[]>([]);
-  const [query, setQuery] = useState('');
-  const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
-  const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
   const [toast, setToast] = useState('');
-  const [copiedCodeUid, setCopiedCodeUid] = useState('');
 
   // Batch test user modal state
   const [showBatch, setShowBatch] = useState(false);
@@ -92,6 +79,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
     bio: '',
     bind_admin_uid: '',
     join_group_id: '',
+    username_locked: false,
   });
   const [createdCard, setCreatedCard] = useState<CreatedCredentialCard | null>(null);
   const [copiedSingleCard, setCopiedSingleCard] = useState(false);
@@ -101,24 +89,23 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
     window.setTimeout(() => setToast(''), 3400);
   };
 
-  const load = async (q = query) => {
-    setLoading(true);
+  const loadMeta = async () => {
     try {
-      const [userRes, groupRes] = await Promise.all([
-        client.listUsers(q),
+      const [adminsRes, groupRes] = await Promise.all([
+        client
+          .searchUsersCRM({ q: '', role: 'admin,super_admin', status: '', remark_only: false, include_member_remarks: false }, 1, 200)
+          .catch(() => ({ users: [] as AdminUser[] })),
         client.listGroups('').catch(() => ({ groups: [] as AdminGroup[] })),
       ]);
-      setUsers(userRes.users || []);
+      setAdminUsers(adminsRes.users || []);
       setGroups(groupRes.groups || []);
-    } catch (e) {
-      showToast(`加载失败: ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setLoading(false);
+    } catch {
+      // ignore helper metadata load errors
     }
   };
 
   useEffect(() => {
-    void load();
+    void loadMeta();
   }, [client]);
 
   useEffect(() => {
@@ -127,32 +114,6 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       onConsumedAutoOpen?.();
     }
   }, [autoOpenBatch, onConsumedAutoOpen]);
-
-  const adminUsers = useMemo(
-    () => users.filter((u) => u.role === 'admin' || u.role === 'super_admin'),
-    [users],
-  );
-
-  const counts = useMemo(() => {
-    let admins = 0;
-    let members = 0;
-    let disabled = 0;
-    for (const u of users) {
-      if (u.role === 'admin' || u.role === 'super_admin') admins += 1;
-      else members += 1;
-      if (u.status !== 'active') disabled += 1;
-    }
-    return { all: users.length, admins, members, disabled };
-  }, [users]);
-
-  const filteredUsers = useMemo(() => {
-    return users.filter((u) => {
-      if (roleFilter === 'admins') return u.role === 'admin' || u.role === 'super_admin';
-      if (roleFilter === 'members') return u.role !== 'admin' && u.role !== 'super_admin';
-      if (roleFilter === 'disabled') return u.status !== 'active';
-      return true;
-    });
-  }, [users, roleFilter]);
 
   const openSingleModal = (presetRole: 'member' | 'admin') => {
     setCreatedCard(null);
@@ -167,7 +128,9 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       bio: '',
       bind_admin_uid: '',
       join_group_id: '',
+      username_locked: false,
     });
+    void loadMeta();
     setShowSingle(true);
   };
 
@@ -182,10 +145,10 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         create_shared_group: createGroup,
       });
       setBatchResult(res);
-      await load();
+      setReloadKey((k) => k + 1);
       showToast(`已成功生成 ${res.accounts.length} 个普通测试账号！`);
     } catch (e) {
-      showToast(`生成失败: ${e instanceof Error ? e.message : String(e)}`);
+      showToast(`生成失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBatchBusy(false);
     }
@@ -194,7 +157,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
   const copyShareCard = async () => {
     if (!batchResult) return;
     const lines = [
-      '【发电报 (FaDianBao) 在线联调测试账号】',
+      '【发电报 在线测试账号】',
       `服务器地址：${client.apiBase}`,
       '',
       ...batchResult.accounts.map(
@@ -209,17 +172,18 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
 
   const copySingleCredentialCard = async () => {
     if (!createdCard) return;
-    const roleLabel =
+    const roleText =
       createdCard.user.role === 'super_admin'
         ? '超级管理员'
         : createdCard.user.role === 'admin'
           ? '管理员'
           : '普通成员';
     const lines = [
-      `【发电报 (FaDianBao) ${roleLabel}账号凭据】`,
+      `【发电报 ${roleText}账号凭据】`,
       `服务器地址：${client.apiBase}`,
       `用户名：${createdCard.user.username}`,
       `昵称：${createdCard.user.nickname || createdCard.user.username}`,
+      createdCard.user.phone ? `手机号：${createdCard.user.phone}` : '',
       `初始密码：${createdCard.password}`,
       createdCard.personalInviteCode ? `专属 6 位管理员邀请码：${createdCard.personalInviteCode}` : '',
       createdCard.boundAdminLabel ? `已自动绑定归属管理员：${createdCard.boundAdminLabel}` : '',
@@ -228,13 +192,6 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
     await navigator.clipboard.writeText(lines.filter(Boolean).join('\n'));
     setCopiedSingleCard(true);
     setTimeout(() => setCopiedSingleCard(false), 2000);
-  };
-
-  const copyInviteCode = async (uid: string, code: string) => {
-    await navigator.clipboard.writeText(code);
-    setCopiedCodeUid(uid);
-    showToast(`已复制 6 位邀请码：${code}`);
-    setTimeout(() => setCopiedCodeUid(''), 1800);
   };
 
   const handleSingleCreate = async (e: React.FormEvent) => {
@@ -250,6 +207,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         bio?: string;
         bind_admin_uid?: string;
         join_group_id?: string;
+        username_locked?: boolean;
       } = {
         username: newUser.username.trim(),
         nickname: newUser.nickname.trim() || newUser.username.trim(),
@@ -258,8 +216,9 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       };
       if (newUser.phone.trim()) payload.phone = newUser.phone.trim();
       if (newUser.bio.trim()) payload.bio = newUser.bio.trim();
-      if (newUser.role === 'member' && newUser.bind_admin_uid) {
-        payload.bind_admin_uid = newUser.bind_admin_uid;
+      if (newUser.role === 'member') {
+        if (newUser.bind_admin_uid) payload.bind_admin_uid = newUser.bind_admin_uid;
+        if (newUser.username_locked) payload.username_locked = true;
       }
       if (newUser.join_group_id) {
         payload.join_group_id = newUser.join_group_id;
@@ -275,7 +234,8 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         boundAdminLabel: boundAdmin ? `${boundAdmin.nickname || boundAdmin.username} (@${boundAdmin.username})` : undefined,
         joinedGroupName: joinedGroup?.name,
       });
-      await load();
+      setReloadKey((k) => k + 1);
+      void loadMeta();
       showToast(
         res.user.role === 'admin' || res.user.role === 'super_admin'
           ? `已创建管理员 @${res.user.username}（已自动签发 6 位专属邀请码）`
@@ -285,83 +245,6 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       showToast(err instanceof Error ? err.message : '创建失败');
     } finally {
       setSingleBusy(false);
-    }
-  };
-
-  const editNickname = async (u: AdminUser) => {
-    const nextNick = window.prompt(`修改 @${u.username} 的显示昵称：`, u.nickname || u.username);
-    if (nextNick === null) return;
-    const trimmed = nextNick.trim();
-    if (!trimmed || trimmed === u.nickname) return;
-    try {
-      await client.updateUser(u.uid, { nickname: trimmed });
-      await load();
-      showToast(`已将 @${u.username} 昵称更新为「${trimmed}」`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '修改昵称失败');
-    }
-  };
-
-  const toggleBan = async (u: AdminUser) => {
-    const nextStatus = u.status === 'active' ? 'disabled' : 'active';
-    const reason = nextStatus === 'disabled' ? window.prompt('请输入禁用原因（可留空）', '管理员停用') ?? '' : '';
-    try {
-      await client.updateUser(u.uid, { status: nextStatus, disabled_reason: reason });
-      await load();
-      showToast(nextStatus === 'disabled' ? `已封禁 ${u.username} 并强制下线` : `已解封 ${u.username}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '操作失败');
-    }
-  };
-
-  const resetPassword = async (u: AdminUser) => {
-    const np = window.prompt(`为 ${u.username} 重置新密码（至少 6 位）：`, generateStrongPassword(10));
-    if (!np || np.length < 6) return;
-    try {
-      await client.updateUser(u.uid, { new_password: np });
-      showToast(`已重置 ${u.username} 密码`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '重置失败');
-    }
-  };
-
-  const toggleAdmin = async (u: AdminUser) => {
-    if (u.role === 'super_admin') return;
-    const nextRole = u.role === 'admin' ? 'member' : 'admin';
-    try {
-      await client.updateUser(u.uid, { role: nextRole });
-      await load();
-      showToast(
-        nextRole === 'admin'
-          ? `已将 @${u.username} 升级为管理员并签发专属邀请码`
-          : `已将 @${u.username} 降级为普通成员`,
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '修改角色失败');
-    }
-  };
-
-  const kickUser = async (u: AdminUser) => {
-    try {
-      const res = await client.kickUser(u.uid);
-      showToast(`已吊销 ${u.username} 全部设备登录（断开 ${res.kicked_sessions} 条在线连接）`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '踢下线失败');
-    }
-  };
-
-  const deleteUser = async (u: AdminUser) => {
-    if (u.role === 'super_admin') return;
-    const confirmed = window.confirm(
-      `确认永久删除账号「${u.nickname || u.username} (@${u.username})」？\n将立即踢出其所有在线会话，该操作不可撤销。`,
-    );
-    if (!confirmed) return;
-    try {
-      await client.deleteUser(u.uid);
-      await load();
-      showToast(`已永久删除账号 @${u.username}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '删除账号失败');
     }
   };
 
@@ -375,9 +258,9 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-white">用户与管理员账号中心</h2>
+          <h2 className="text-xl font-bold text-white">用户与客户备注工作台</h2>
           <p className="text-sm text-slate-400">
-            独立新增普通成员或管理员（自动签发 6 位专属邀请码），支持绑定归属客服、自动拉群及全生命周期风控
+            支持按客服/后台备注多关键词检索、一键导出表格，以及批量禁言、冻结、解禁、清空聊天记录与用户名解锁
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -411,206 +294,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         </div>
       </div>
 
-      {/* Role Filter Tabs + Search Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
-          {(
-            [
-              { key: 'all', label: '全部', count: counts.all },
-              { key: 'admins', label: '管理员', count: counts.admins },
-              { key: 'members', label: '普通成员', count: counts.members },
-              { key: 'disabled', label: '已封禁', count: counts.disabled },
-            ] as const
-          ).map((tab) => {
-            const active = roleFilter === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setRoleFilter(tab.key)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer inline-flex items-center gap-1.5 ${
-                  active
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span className="px-1.5 py-0.5 rounded bg-slate-950/70 text-[10px] text-slate-300">
-                  {tab.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex items-center gap-2 flex-1 max-w-md">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && void load(query)}
-              placeholder="按用户名、昵称或 UID 检索..."
-              className="w-full pl-10 pr-4 py-2 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-sky-500"
-            />
-          </div>
-          <button
-            onClick={() => void load(query)}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            搜索
-          </button>
-        </div>
-      </div>
-
-      {/* Users Table */}
-      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
-              <tr>
-                <th className="px-4 py-3 font-medium">用户</th>
-                <th className="px-4 py-3 font-medium">UID</th>
-                <th className="px-4 py-3 font-medium">角色</th>
-                <th className="px-4 py-3 font-medium">专属邀请码 / 邀请来源</th>
-                <th className="px-4 py-3 font-medium">状态</th>
-                <th className="px-4 py-3 font-medium">创建时间</th>
-                <th className="px-4 py-3 font-medium text-right">管理操作</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {filteredUsers.map((u) => {
-                const isAdminRole = u.role === 'admin' || u.role === 'super_admin';
-                return (
-                  <tr key={u.uid} className="hover:bg-slate-800/30 transition">
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-white">{u.nickname || u.username}</div>
-                      <div className="text-xs text-slate-400">@{u.username}</div>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs text-slate-400">{u.uid}</td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-xs font-medium ${
-                          u.role === 'super_admin'
-                            ? 'bg-purple-500/15 text-purple-300 border border-purple-500/25'
-                            : u.role === 'admin'
-                              ? 'bg-sky-500/15 text-sky-300 border border-sky-500/25'
-                              : 'bg-slate-800 text-slate-300'
-                        }`}
-                      >
-                        {u.role === 'super_admin' ? '超级管理员' : u.role === 'admin' ? '管理员' : '普通成员'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      {isAdminRole && u.personal_invite_code ? (
-                        <button
-                          type="button"
-                          onClick={() => void copyInviteCode(u.uid, u.personal_invite_code!)}
-                          title="点击复制 6 位管理员专属邀请码"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 font-mono font-semibold cursor-pointer"
-                        >
-                          <span>专属码 {u.personal_invite_code}</span>
-                          {copiedCodeUid === u.uid ? (
-                            <Check className="w-3 h-3 text-emerald-300" />
-                          ) : (
-                            <Copy className="w-3 h-3 opacity-80" />
-                          )}
-                        </button>
-                      ) : u.invited_by_code ? (
-                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono">
-                          来源码 {u.invited_by_code}
-                        </span>
-                      ) : isAdminRole ? (
-                        <span className="text-sky-400">管理员</span>
-                      ) : (
-                        <span className="text-slate-500">-</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium ${
-                          u.status === 'active'
-                            ? 'bg-emerald-500/15 text-emerald-300'
-                            : 'bg-rose-500/15 text-rose-300'
-                        }`}
-                      >
-                        {u.status === 'active' ? '正常' : '已封禁'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-400">
-                      {new Date(u.created_at).toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          title="编辑昵称"
-                          onClick={() => void editNickname(u)}
-                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          title="重置密码"
-                          onClick={() => void resetPassword(u)}
-                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                        >
-                          <KeyRound className="w-3.5 h-3.5" />
-                        </button>
-                        {u.role !== 'super_admin' && (
-                          <>
-                            <button
-                              title={u.role === 'admin' ? '降级为普通成员' : '升级为管理员'}
-                              onClick={() => void toggleAdmin(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 cursor-pointer"
-                            >
-                              <Shield className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              title="强制踢下线"
-                              onClick={() => void kickUser(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 cursor-pointer"
-                            >
-                              <LogOut className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              title={u.status === 'active' ? '封禁账号' : '解封账号'}
-                              onClick={() => void toggleBan(u)}
-                              className={`p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 cursor-pointer ${
-                                u.status === 'active' ? 'text-rose-400' : 'text-emerald-400'
-                              }`}
-                            >
-                              {u.status === 'active' ? (
-                                <Ban className="w-3.5 h-3.5" />
-                              ) : (
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                            <button
-                              title="永久删除账号"
-                              onClick={() => void deleteUser(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-              {filteredUsers.length === 0 && !loading && (
-                <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
-                    当前筛选条件下暂无匹配账号
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <UserCRMWorkbench client={client} currentUserRole={currentUserRole} reloadKey={reloadKey} />
 
       {/* Batch Test Account Modal */}
       {showBatch && (
@@ -723,7 +407,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                     className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     {copiedCard ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                    {copiedCard ? '已复制完整联调卡片' : '一键复制发给朋友'}
+                    {copiedCard ? '已复制完整测试卡片' : '一键复制发给朋友'}
                   </button>
                   <button
                     onClick={() => setShowBatch(false)}
@@ -787,7 +471,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                   </button>
                   <button
                     type="button"
-                    onClick={() => setNewUser({ ...newUser, role: 'admin', bind_admin_uid: '' })}
+                    onClick={() => setNewUser({ ...newUser, role: 'admin', bind_admin_uid: '', username_locked: false })}
                     className={`p-3 rounded-xl border text-left transition cursor-pointer ${
                       newUser.role === 'admin' || newUser.role === 'super_admin'
                         ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
@@ -812,7 +496,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                       }
                       className="accent-purple-500"
                     />
-                    授予最高「超级管理员 (super_admin)」权限（允许创建/管理其他超管）
+                    授予最高「超级管理员」权限（允许创建与管理其他超管）
                   </label>
                 )}
 
@@ -836,6 +520,16 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                       className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-sky-500"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">手机号（可选）</label>
+                  <input
+                    placeholder="11 位手机号，例如 13800000001"
+                    value={newUser.phone}
+                    onChange={(e) => setNewUser({ ...newUser, phone: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-sky-500"
+                  />
                 </div>
 
                 <div>
@@ -872,38 +566,49 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                 </div>
 
                 {newUser.role === 'member' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">自动绑定归属管理员（互加好友）</label>
-                      <select
-                        value={newUser.bind_admin_uid}
-                        onChange={(e) => setNewUser({ ...newUser, bind_admin_uid: e.target.value })}
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white"
-                      >
-                        <option value="">不自动绑定</option>
-                        {adminUsers.map((a) => (
-                          <option key={a.uid} value={a.uid}>
-                            {a.nickname || a.username} (@{a.username})
-                          </option>
-                        ))}
-                      </select>
+                  <>
+                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={newUser.username_locked}
+                        onChange={(e) => setNewUser({ ...newUser, username_locked: e.target.checked })}
+                        className="accent-sky-500"
+                      />
+                      创建后立即锁定用户名（未勾选则用户登录后可自主修改 1 次）
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">自动绑定归属管理员（互加好友）</label>
+                        <select
+                          value={newUser.bind_admin_uid}
+                          onChange={(e) => setNewUser({ ...newUser, bind_admin_uid: e.target.value })}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white"
+                        >
+                          <option value="">不自动绑定</option>
+                          {adminUsers.map((a) => (
+                            <option key={a.uid} value={a.uid}>
+                              {a.nickname || a.username} (@{a.username})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">创建后自动拉入群组（可选）</label>
+                        <select
+                          value={newUser.join_group_id}
+                          onChange={(e) => setNewUser({ ...newUser, join_group_id: e.target.value })}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white"
+                        >
+                          <option value="">不自动进群</option>
+                          {groups.map((g) => (
+                            <option key={g.group_id} value={g.group_id}>
+                              {g.name} ({g.member_count || 0}人)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">创建后自动拉入群组（可选）</label>
-                      <select
-                        value={newUser.join_group_id}
-                        onChange={(e) => setNewUser({ ...newUser, join_group_id: e.target.value })}
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white"
-                      >
-                        <option value="">不自动进群</option>
-                        {groups.map((g) => (
-                          <option key={g.group_id} value={g.group_id}>
-                            {g.name} ({g.member_count || 0}人)
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
+                  </>
                 )}
 
                 {newUser.role !== 'member' && groups.length > 0 && (
@@ -968,6 +673,12 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                     <div className="font-mono text-white font-semibold">{createdCard.user.username}</div>
                     <div className="text-slate-400">显示昵称</div>
                     <div className="text-white">{createdCard.user.nickname || createdCard.user.username}</div>
+                    {createdCard.user.phone && (
+                      <>
+                        <div className="text-slate-400">手机号</div>
+                        <div className="font-mono text-white">{createdCard.user.phone}</div>
+                      </>
+                    )}
                     <div className="text-slate-400">初始密码</div>
                     <div>
                       <code className="px-2 py-0.5 rounded bg-slate-900 text-emerald-300 font-mono">

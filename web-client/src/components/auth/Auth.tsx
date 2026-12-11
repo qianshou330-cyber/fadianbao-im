@@ -31,7 +31,13 @@ function isLikelyNetworkError(err: any): boolean {
 }
 
 function formatFriendlyError(err: any): string {
+  if (err?.code === 'ACCOUNT_FROZEN') {
+    return '账号已冻结，请联系客服解冻';
+  }
   const raw = String(err?.message || '').trim();
+  if (raw.includes('ACCOUNT_FROZEN')) {
+    return '账号已冻结，请联系客服解冻';
+  }
   if (isLikelyNetworkError(err)) {
     return '网络连接异常，请检查网络状态后重试';
   }
@@ -105,6 +111,15 @@ const Auth = (_props: StateProps) => {
     const initial = getServerBaseUrl();
     setServerUrl(initial);
     void fdbFeatureFlags.fetchPublicConfig(initial);
+    try {
+      const notice = sessionStorage.getItem('fdb_auth_notice');
+      if (notice) {
+        sessionStorage.removeItem('fdb_auth_notice');
+        setErrorMsg(notice);
+      }
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   useEffect(() => {

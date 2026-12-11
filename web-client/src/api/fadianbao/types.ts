@@ -5,6 +5,7 @@ export interface GoUser {
   uid: string;
   username: string;
   phone?: string;
+  phone_visible?: boolean;
   nickname: string;
   avatar_url?: string;
   bio?: string;
@@ -17,18 +18,33 @@ export interface GoUser {
   online?: boolean;
   last_seen_at?: string;
   created_at?: string;
+  username_locked?: boolean;
+  muted_until?: string | null;
+  muted_reason?: string;
+  is_contact?: boolean;
+  contact_remark?: string;
+  contact_note?: string;
+  remark?: string;
+  note?: string;
+  no_forwards_my_enabled?: boolean;
+  no_forwards_peer_enabled?: boolean;
 }
 
 export interface GoContact {
   uid: string;
   username: string;
   phone?: string;
+  phone_visible?: boolean;
   nickname: string;
   avatar_url?: string;
   bio?: string;
   role?: string;
   remark?: string;
   note?: string;
+  contact_remark?: string;
+  contact_note?: string;
+  no_forwards_my_enabled?: boolean;
+  no_forwards_peer_enabled?: boolean;
   online?: boolean;
   last_seen_at?: string;
 }
@@ -63,6 +79,7 @@ export interface GoGroup {
 export interface GoGroupMemberInfo {
   uid: string;
   username: string;
+  phone?: string;
   nickname: string;
   avatar_url?: string;
   role: string;

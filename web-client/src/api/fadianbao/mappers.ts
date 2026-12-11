@@ -6,6 +6,7 @@ import type {
   ApiGroupCall,
   ApiMediaTodo,
   ApiMessage,
+  ApiMessageEntity,
   ApiPhoto,
   ApiPoll,
   ApiPollResults,
@@ -18,6 +19,7 @@ import type {
   ApiUserStatus,
   MediaContent,
 } from '../types';
+import { ApiMessageEntityTypes } from '../types';
 import type { GroupCallParticipant } from '../../lib/vibecalls/types';
 import type {
   GoAuditMessage,
@@ -120,33 +122,185 @@ export function isoToUnixSec(iso?: string): number {
   return Number.isNaN(ms) ? Math.floor(Date.now() / 1000) : Math.floor(ms / 1000);
 }
 
+export interface ServerEntityDTO {
+  type: string;
+  offset: number;
+  length: number;
+  url?: string;
+  language?: string;
+  document_id?: string;
+  user_id?: string;
+}
+
+const API_TO_SERVER_ENTITY: Record<string, string> = {
+  [ApiMessageEntityTypes.Bold]: 'bold',
+  [ApiMessageEntityTypes.Italic]: 'italic',
+  [ApiMessageEntityTypes.Underline]: 'underline',
+  [ApiMessageEntityTypes.Strike]: 'strikethrough',
+  [ApiMessageEntityTypes.Code]: 'code',
+  [ApiMessageEntityTypes.Pre]: 'pre',
+  [ApiMessageEntityTypes.TextUrl]: 'text_url',
+  [ApiMessageEntityTypes.Url]: 'url',
+  [ApiMessageEntityTypes.Spoiler]: 'spoiler',
+  [ApiMessageEntityTypes.Blockquote]: 'blockquote',
+  [ApiMessageEntityTypes.Mention]: 'mention',
+  [ApiMessageEntityTypes.Hashtag]: 'hashtag',
+  [ApiMessageEntityTypes.Email]: 'email',
+  [ApiMessageEntityTypes.Phone]: 'phone',
+  [ApiMessageEntityTypes.BotCommand]: 'bot_command',
+  [ApiMessageEntityTypes.CustomEmoji]: 'custom_emoji',
+  [ApiMessageEntityTypes.MentionName]: 'mention_name',
+};
+
+const SERVER_TO_API_ENTITY: Record<string, ApiMessageEntityTypes> = {
+  bold: ApiMessageEntityTypes.Bold,
+  messageentitybold: ApiMessageEntityTypes.Bold,
+  italic: ApiMessageEntityTypes.Italic,
+  messageentityitalic: ApiMessageEntityTypes.Italic,
+  underline: ApiMessageEntityTypes.Underline,
+  messageentityunderline: ApiMessageEntityTypes.Underline,
+  strike: ApiMessageEntityTypes.Strike,
+  strikethrough: ApiMessageEntityTypes.Strike,
+  messageentitystrike: ApiMessageEntityTypes.Strike,
+  code: ApiMessageEntityTypes.Code,
+  messageentitycode: ApiMessageEntityTypes.Code,
+  pre: ApiMessageEntityTypes.Pre,
+  messageentitypre: ApiMessageEntityTypes.Pre,
+  text_url: ApiMessageEntityTypes.TextUrl,
+  texturl: ApiMessageEntityTypes.TextUrl,
+  messageentitytexturl: ApiMessageEntityTypes.TextUrl,
+  url: ApiMessageEntityTypes.Url,
+  messageentityurl: ApiMessageEntityTypes.Url,
+  spoiler: ApiMessageEntityTypes.Spoiler,
+  messageentityspoiler: ApiMessageEntityTypes.Spoiler,
+  blockquote: ApiMessageEntityTypes.Blockquote,
+  messageentityblockquote: ApiMessageEntityTypes.Blockquote,
+  mention: ApiMessageEntityTypes.Mention,
+  messageentitymention: ApiMessageEntityTypes.Mention,
+  hashtag: ApiMessageEntityTypes.Hashtag,
+  messageentityhashtag: ApiMessageEntityTypes.Hashtag,
+  email: ApiMessageEntityTypes.Email,
+  messageentityemail: ApiMessageEntityTypes.Email,
+  phone: ApiMessageEntityTypes.Phone,
+  messageentityphone: ApiMessageEntityTypes.Phone,
+  bot_command: ApiMessageEntityTypes.BotCommand,
+  botcommand: ApiMessageEntityTypes.BotCommand,
+  messageentitybotcommand: ApiMessageEntityTypes.BotCommand,
+  custom_emoji: ApiMessageEntityTypes.CustomEmoji,
+  customemoji: ApiMessageEntityTypes.CustomEmoji,
+  messageentitycustomemoji: ApiMessageEntityTypes.CustomEmoji,
+  mention_name: ApiMessageEntityTypes.MentionName,
+  mentionname: ApiMessageEntityTypes.MentionName,
+  messageentitymentionname: ApiMessageEntityTypes.MentionName,
+};
+
+export function apiEntitiesToServerEntities(entities?: ApiMessageEntity[]): ServerEntityDTO[] {
+  if (!Array.isArray(entities) || entities.length === 0) return [];
+  const out: ServerEntityDTO[] = [];
+  for (const ent of entities) {
+    if (!ent || typeof ent.offset !== 'number' || typeof ent.length !== 'number' || ent.length <= 0) continue;
+    const mappedType = API_TO_SERVER_ENTITY[ent.type] || String(ent.type);
+    const dto: ServerEntityDTO = {
+      type: mappedType,
+      offset: ent.offset,
+      length: ent.length,
+    };
+    if ('url' in ent && ent.url) dto.url = String(ent.url);
+    if ('language' in ent && ent.language) dto.language = String(ent.language);
+    if ('documentId' in ent && ent.documentId) dto.document_id = String(ent.documentId);
+    if ('userId' in ent && ent.userId) dto.user_id = String(ent.userId);
+    out.push(dto);
+  }
+  return out;
+}
+
+export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ApiMessageEntity[] = [];
+  for (const ent of raw) {
+    if (!ent || typeof ent.offset !== 'number' || typeof ent.length !== 'number' || ent.length <= 0) continue;
+    const rawType = String(ent.type || '');
+    const apiType = SERVER_TO_API_ENTITY[rawType.toLowerCase()];
+    if (!apiType) continue;
+    if (apiType === ApiMessageEntityTypes.TextUrl) {
+      out.push({
+        type: ApiMessageEntityTypes.TextUrl,
+        offset: ent.offset,
+        length: ent.length,
+        url: String(ent.url || ''),
+      });
+    } else if (apiType === ApiMessageEntityTypes.Pre) {
+      out.push({
+        type: ApiMessageEntityTypes.Pre,
+        offset: ent.offset,
+        length: ent.length,
+        language: ent.language ? String(ent.language) : undefined,
+      });
+    } else if (apiType === ApiMessageEntityTypes.CustomEmoji && (ent.document_id || ent.documentId)) {
+      out.push({
+        type: ApiMessageEntityTypes.CustomEmoji,
+        offset: ent.offset,
+        length: ent.length,
+        documentId: String(ent.document_id || ent.documentId),
+      });
+    } else if (apiType === ApiMessageEntityTypes.MentionName && (ent.user_id || ent.userId)) {
+      out.push({
+        type: ApiMessageEntityTypes.MentionName,
+        offset: ent.offset,
+        length: ent.length,
+        userId: String(ent.user_id || ent.userId),
+      });
+    } else {
+      out.push({
+        type: apiType as any,
+        offset: ent.offset,
+        length: ent.length,
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function mapGoUserToApiUser(
   u: GoUser | GoContact,
   currentUid?: string,
 ): { user: ApiUser; status: ApiUserStatus; fullInfo: ApiUserFullInfo } {
   const tgId = goUserIdToTgId(u.uid);
   const isSelf = Boolean(currentUid && u.uid === currentUid);
-  const fullName = (u.nickname || u.username || u.uid).trim();
+  const rawRemark = !isSelf
+    ? String((u as GoUser).contact_remark ?? (u as GoContact).remark ?? '').trim()
+    : '';
+  const fullName = rawRemark || (u.nickname || u.username || u.uid).trim();
   const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
   if (avatarPhotoId && u.avatar_url) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
   }
 
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
-  const isFriend = !isSelf && knownContactUids.has(u.uid);
+  const isFriend = !isSelf && (
+    (u as GoUser).is_contact !== undefined
+      ? Boolean((u as GoUser).is_contact)
+      : knownContactUids.has(u.uid)
+  );
+  const role = (u as GoUser).role || '';
+  const isAdmin = role === 'super_admin' || role === 'admin';
+  const phoneVisible = (u as GoUser).phone_visible;
+  const resolvedPhone = phoneVisible === false ? '' : ((u as GoUser).phone || '');
 
   const user: ApiUser = {
     id: tgId,
     isMin: false,
     isSelf: isSelf ? true : undefined,
     isContact: isFriend ? true : undefined,
-    isVerified: (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
+    isVerified: isAdmin ? true : undefined,
+    isUsernameLocked: !isAdmin && Boolean((u as GoUser).username_locked) ? true : undefined,
+    fdbRole: role || undefined,
     type: 'userTypeRegular',
     firstName: fullName,
     lastName: '',
     usernames: u.username ? [{ username: u.username, isActive: true, isEditable: isSelf }] : undefined,
     hasUsername: Boolean(u.username),
-    phoneNumber: (u as GoUser).phone || '',
+    phoneNumber: resolvedPhone,
     accessHash: tgId,
     avatarPhotoId,
     color: { type: 'regular', color: peerColorIdx },
@@ -181,10 +335,22 @@ export function mapGoUserToApiUser(
     }
   }
 
+  const rawNote = !isSelf
+    ? ((u as GoUser).contact_note ?? (u as GoContact).note)
+    : undefined;
+  const trimmedNote = typeof rawNote === 'string' ? rawNote : undefined;
+  const noForwardsMy = (u as GoUser).no_forwards_my_enabled;
+  const noForwardsPeer = (u as GoUser).no_forwards_peer_enabled;
+
   const fullInfo: ApiUserFullInfo = {
     bio: u.bio || '',
     hasPinnedStories: false,
     ...(birthday ? { birthday } : {}),
+    ...(trimmedNote !== undefined
+      ? { note: trimmedNote ? { text: trimmedNote, entities: [] } : undefined }
+      : {}),
+    ...(noForwardsMy !== undefined ? { noForwardsMyEnabled: Boolean(noForwardsMy) } : {}),
+    ...(noForwardsPeer !== undefined ? { noForwardsPeerEnabled: Boolean(noForwardsPeer) } : {}),
   };
 
   return { user, status, fullInfo };
@@ -201,10 +367,11 @@ export function mapGoUserToPrivateChat(
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
   }
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
+  const remark = (u as GoUser).contact_remark || (u as GoContact).remark || '';
   return {
     id: tgId,
     type: 'chatTypePrivate',
-    title: isSelf ? '收藏夹' : ((u as GoContact).remark || u.nickname || u.username || u.uid),
+    title: isSelf ? '收藏夹' : (remark || u.nickname || u.username || u.uid),
     isVerified: (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
     usernames: u.username ? [{ username: u.username, isActive: true }] : undefined,
     hasUsername: Boolean(u.username),
@@ -760,8 +927,15 @@ export function mapGoAuditMessageToApiMessage(
       thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
     };
     if (rawText) content.text = { text: rawText };
-  } else {
-    content.text = { text: rawText || (payload.call_summary ? `📞 ${payload.call_summary}` : '') };
+  }
+  const parsedEntities = serverEntitiesToApiEntities(payload.entities);
+  if (content.text && parsedEntities && !msg.is_recalled) {
+    content.text = { text: content.text.text, entities: parsedEntities };
+  } else if (msgType === 1 || (!content.photo && !content.document && !content.voice && !content.sticker && !content.video && !content.pollId && !content.todo)) {
+    const finalText = rawText || (payload.call_summary ? `📞 ${payload.call_summary}` : '');
+    content.text = parsedEntities && !msg.is_recalled
+      ? { text: finalText, entities: parsedEntities }
+      : { text: finalText };
   }
 
   let replyInfo: ApiMessage['replyInfo'];
@@ -781,6 +955,8 @@ export function mapGoAuditMessageToApiMessage(
     };
   }
 
+  const isMsgProtected = Boolean(payload.noforwards || (msg as any).noforwards);
+
   const apiMessage: ApiMessage = {
     id: tgMsgId,
     chatId: tgChatId,
@@ -790,6 +966,7 @@ export function mapGoAuditMessageToApiMessage(
     senderId: senderTgId,
     isEdited: msg.is_edited || undefined,
     editDate: msg.is_edited ? date : undefined,
+    isProtected: isMsgProtected || undefined,
     viewsCount: msg.views_count || undefined,
     replyInfo,
     groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,
