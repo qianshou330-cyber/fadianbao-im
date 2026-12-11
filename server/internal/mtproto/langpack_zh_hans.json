@@ -4799,6 +4799,10 @@
     "plural": false,
     "zh": "添加"
   },
+  "lng_contact_add_notes": {
+    "plural": false,
+    "zh": "备注"
+  },
   "lng_contact_add_notes_about": {
     "plural": false,
     "zh": "备注仅对您自己可见。"
@@ -4810,6 +4814,10 @@
   "lng_contact_details_email": {
     "plural": false,
     "zh": "电子邮箱"
+  },
+  "lng_contact_details_note": {
+    "plural": false,
+    "zh": "备注"
   },
   "lng_contact_details_phone": {
     "plural": false,
@@ -5974,6 +5982,10 @@
   "lng_disable_sharing_no_saving": {
     "plural": false,
     "zh": "禁止保存"
+  },
+  "lng_disable_sharing_no_saving_about": {
+    "plural": false,
+    "zh": "禁止复制文字以及保存图片和视频到本地相册。"
   },
   "lng_disable_sharing_title": {
     "plural": false,
@@ -19163,6 +19175,10 @@
     "plural": false,
     "zh": "投稿消息"
   },
+  "lng_suggest_photo_for": {
+    "plural": false,
+    "zh": "为 {user} 推荐头像"
+  },
   "lng_sure_delete_and_exit": {
     "plural": false,
     "zh": "确定要删除所有聊天记录并退出“{group}”吗？\n\n此操作无法撤销。"
@@ -19571,6 +19587,10 @@
     "plural": false,
     "zh": "包含文本的消息右键菜单中将显示“翻译”按钮。"
   },
+  "lng_translate_settings_chat": {
+    "plural": false,
+    "zh": "翻译整个聊天"
+  },
   "lng_translate_settings_choose": {
     "plural": false,
     "zh": "不自动翻译的语言"
@@ -19689,7 +19709,7 @@
   },
   "lng_username_description2": {
     "plural": false,
-    "zh": "可以使用 **a-z**、**0-9** 和**下划线**。\n最短 **5 个字符**。"
+    "zh": "可以使用 **a-z**、**0-9** 和**下划线**。\n最短 **3 个字符**。"
   },
   "lng_username_invalid": {
     "plural": false,

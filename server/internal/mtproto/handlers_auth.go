@@ -603,12 +603,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			Platform:      plat,
 			SystemVersion: sysVer,
 			APIID:         apiID,
-			AppName:       "FaDianBao",
+			AppName:       "发电报",
 			AppVersion:    appVer,
 			DateCreated:   int(now.Unix()),
 			DateActive:    int(now.Unix()),
 			IP:            g.remoteIP(r),
-			Country:       "私有加密节点",
+			Country:       "安全加密连接",
 		}, true, nil
 
 	case tg.AuthImportLoginTokenRequestTypeID:
@@ -696,12 +696,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				Platform:      plat,
 				SystemVersion: sysVer,
 				APIID:         apiID,
-				AppName:       "FaDianBao",
+				AppName:       "发电报",
 				AppVersion:    appVer,
 				DateCreated:   createdTS,
 				DateActive:    now,
 				IP:            ipAddr,
-				Country:       "私有加密节点",
+				Country:       "安全加密连接",
 			},
 		}
 		for _, s := range sessions {
@@ -727,7 +727,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				DateCreated:   int(s.CreatedAt.Unix()),
 				DateActive:    int(s.LastActiveAt.Unix()),
 				IP:            s.IPAddr,
-				Country:       "私有节点",
+				Country:       "安全加密连接",
 			})
 		}
 		return &tg.AccountAuthorizations{

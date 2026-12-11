@@ -647,8 +647,8 @@ func TestRound4ParityChatlistsTopicsStoriesWallpapersBirthdayAdminLogAndLangpack
 		t.Fatalf("LangpackGetLangPack: %v", err)
 	}
 	lp := lpRes.(*tg.LangPackDifference)
-	if lp.Version != 5 {
-		t.Fatalf("expected fdbLangPackVersion == 5, got %d", lp.Version)
+	if lp.Version != fdbLangPackVersion {
+		t.Fatalf("expected fdbLangPackVersion == %d, got %d", fdbLangPackVersion, lp.Version)
 	}
 	kv := map[string]string{}
 	for _, s := range lp.Strings {
