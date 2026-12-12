@@ -14,6 +14,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
 
@@ -103,7 +104,7 @@ func (g *Gateway) handleMsgsStateReq(r *reqCtx) error {
 	for i, mid := range req.MsgIDs {
 		info[i] = r.session.getMsgState(mid)
 	}
-	return g.sendResult(r, &mt.MsgsStateInfo{
+	return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, false, &mt.MsgsStateInfo{
 		ReqMsgID: r.msgID,
 		Info:     info,
 	})

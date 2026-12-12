@@ -1749,12 +1749,6 @@ func (g *Gateway) buildPhoto(photoID int64, createdAt time.Time, w, h, size int)
 }
 
 func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size, dcID int) *tg.Photo {
-	if w <= 0 || h <= 0 {
-		w, h = 1024, 768
-	}
-	if size <= 0 {
-		size = 16384
-	}
 	if dcID <= 0 {
 		dcID = g.dcID
 	}
@@ -1762,6 +1756,38 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 	var mf *models.MediaFile
 	if goID := g.idMap.ResolveGoFileID(photoID); goID != "" {
 		mf, _ = g.getMediaFileCached(context.Background(), goID)
+	}
+	if mf != nil {
+		if (w <= 0 || h <= 0) && mf.Width > 0 && mf.Height > 0 {
+			w, h = mf.Width, mf.Height
+		}
+		isVideoMF := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/")
+		if isVideoMF {
+			// Static PhotoSize entries on a video avatar serve the JPEG poster/thumb in upload.getFile.
+			if mf.PosterKey != "" {
+				if _, pBytes, ok := g.mediaVariantAbsPath(mf.PosterKey); ok && pBytes > 0 {
+					size = int(pBytes)
+				}
+			} else if mf.ThumbKey != "" {
+				if _, tBytes, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok && tBytes > 0 {
+					size = int(tBytes)
+				}
+			}
+		} else if size <= 0 {
+			if mf.SizeBytes > 0 {
+				size = int(mf.SizeBytes)
+			} else if mf.StorageKey != "" {
+				if _, fBytes, ok := g.mediaVariantAbsPath(mf.StorageKey); ok && fBytes > 0 {
+					size = int(fBytes)
+				}
+			}
+		}
+	}
+	if w <= 0 || h <= 0 {
+		w, h = 1024, 768
+	}
+	if size <= 0 {
+		size = 16384
 	}
 
 	sizes := make([]tg.PhotoSizeClass, 0, 4)

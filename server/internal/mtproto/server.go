@@ -377,13 +377,14 @@ func (p *connMediaPool) wait() {
 }
 
 type reqCtx struct {
-	ctx           context.Context
-	session       *liveSession
-	reqConn       *mtConn
-	msgID         int64
-	buf           *bin.Buffer
-	mediaPool     *connMediaPool
-	sendMediaPool *connMediaPool
+	ctx            context.Context
+	session        *liveSession
+	reqConn        *mtConn
+	msgID          int64
+	buf            *bin.Buffer
+	mediaPool      *connMediaPool
+	sendMediaPool  *connMediaPool
+	withoutUpdates bool
 }
 
 // uploadKey scopes in-flight upload.saveFilePart chunks by authenticated UploaderUID + FileID
@@ -2032,6 +2033,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.ID(); err != nil {
 			return err
 		}
+		r.withoutUpdates = true
 		if r.session != nil {
 			r.session.withoutUpdates.Store(true)
 		}
@@ -2081,8 +2083,13 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		return g.dispatchEnvelope(r)
 	}
 
-	if r.session != nil && r.msgID != 0 {
-		r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
+	if r.session != nil {
+		if !r.withoutUpdates {
+			r.session.withoutUpdates.Store(false)
+		}
+		if r.msgID != 0 {
+			r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
+		}
 	}
 
 	// Acknowledge receipt of client RPC cleanly on originating socket
