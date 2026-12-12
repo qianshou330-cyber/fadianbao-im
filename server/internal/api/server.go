@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fadianbao/server/internal/config"
@@ -47,22 +48,26 @@ type Claims struct {
 }
 
 type Server struct {
-	cfg                   config.Config
-	store                 store.Store
-	messenger             wukong.Messenger
-	hub                   *wshub.Hub
-	mediaCache            *mediaMetaCache
-	sms                   *SMSManager
-	router                chi.Router
-	vapidOnce             sync.Once
-	vapidPubKey           string
-	webPushMu             sync.RWMutex
-	webPushHTTPClient     *http.Client
-	mtprotoOnlineFn       func() int
-	phoneRegMu            sync.Mutex
-	phoneRegLocks         map[string]*sync.Mutex
-	builtinStickersFS     fs.FS
-	builtinStickerPacksFn func() []models.StickerPack
+	cfg                        config.Config
+	store                      store.Store
+	messenger                  wukong.Messenger
+	hub                        *wshub.Hub
+	mediaCache                 *mediaMetaCache
+	sms                        *SMSManager
+	router                     chi.Router
+	vapidOnce                  sync.Once
+	vapidPubKey                string
+	webPushMu                  sync.RWMutex
+	webPushHTTPClient          *http.Client
+	mtprotoOnlineFn            func() int
+	phoneRegMu                 sync.Mutex
+	phoneRegLocks              map[string]*sync.Mutex
+	builtinStickersFS          fs.FS
+	builtinStickerPacksFn      func() []models.StickerPack
+	miniAppProxyOnce           sync.Once
+	miniAppProxySafeClient     *http.Client
+	miniAppProxyInsecureClient *http.Client
+	allowLocalProxyTargetsForTest atomic.Bool
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -177,6 +182,7 @@ func (s *Server) routes() chi.Router {
 		r.Use(genLimiter.Middleware("api"))
 		authLimiter = NewIPRateLimiter(0.5, 20, s.cfg.TrustedProxyCIDRs)
 	}
+	r.Use(s.miniAppProxyRefererMiddleware)
 
 	// Standalone Admin Console Web UI at /admin/
 	s.mountAdminConsoleStatic(r)
@@ -191,6 +197,8 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
 	r.Get("/api/v1/mini-apps", s.handleListMiniApps)
+	r.HandleFunc("/api/v1/mini-apps/{id}/proxy", s.handleMiniAppProxy)
+	r.HandleFunc("/api/v1/mini-apps/{id}/proxy/*", s.handleMiniAppProxy)
 	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
@@ -482,6 +490,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"translate_api_configured":       strings.TrimSpace(settings.TranslateAPIURL) != "",
 		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
 		"login_logo_tgs_url":             settings.LoginLogoTgsURL,
+		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(r.Context(), s.store),
 	})
 }
 
@@ -1090,6 +1099,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			if _, ok := req.Payload["thumb_url"]; !ok && attachedMF.PreviewURL != "" {
 				req.Payload["thumb_url"] = attachedMF.PreviewURL
 			}
+		}
+	}
+	if msgType == models.MsgTypeVoice && attachedMF != nil && attachedMF.DurationMS > 0 {
+		curDur, _ := req.Payload["duration_ms"].(float64)
+		if curDur <= 0 {
+			req.Payload["duration_ms"] = attachedMF.DurationMS
 		}
 	}
 
@@ -2087,19 +2102,26 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		kindLower = "gif"
 	}
 
-	// Layer 1A: SHA-256 Content-Addressed Deduplication (guarded by kind so static files/images never poison GIFs or voices!)
-	if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil && strings.EqualFold(existing.Kind, kind) {
-		existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
-		if _, statErr := os.Stat(existingPath); statErr == nil {
-			_ = os.Remove(tmpPath)
-			s.populateMediaURLs(existing)
-			s.mediaCache.Put(existing)
-			writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
-			return
+	// Layer 1A: SHA-256 Content-Addressed Deduplication (strictly skipped for voice so every voice
+	// message gets its own fresh file_id, storage file, and unique MTProto doc_id).
+	if !strings.EqualFold(kind, "voice") {
+		if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil && strings.EqualFold(existing.Kind, kind) {
+			existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
+			if _, statErr := os.Stat(existingPath); statErr == nil {
+				_ = os.Remove(tmpPath)
+				s.populateMediaURLs(existing)
+				s.mediaCache.Put(existing)
+				writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
+				return
+			}
 		}
 	}
 
+	fileID := "f_" + randomHex(8)
 	blobBaseRel := filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex))
+	if strings.EqualFold(kind, "voice") {
+		blobBaseRel = filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex+"_"+fileID))
+	}
 	storageKey := blobBaseRel + ext
 	dstPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(storageKey))
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
@@ -2212,9 +2234,14 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+
+		if strings.EqualFold(kind, "voice") && durationMS <= 0 {
+			if probed := ProbeAudioDurationMS(dstPath); probed > 0 {
+				durationMS = probed
+			}
+		}
 	}
 
-	fileID := "f_" + randomHex(8)
 	mf := &models.MediaFile{
 		FileID:         fileID,
 		UploaderUID:    claims.UID,

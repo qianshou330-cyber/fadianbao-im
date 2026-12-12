@@ -30,6 +30,7 @@ import { copyTextToClipboard } from '../../../util/clipboard';
 import { getColorLuma } from '../../../util/colors';
 import { formatPercent } from '../../../util/text/textFormat';
 import windowSize from '../../../util/windowSize';
+import { getMiniAppOriginalUrl } from '../../../api/fadianbao/miniApps';
 
 import useInterval from '../../../hooks/schedulers/useInterval';
 import useAppLayout from '../../../hooks/useAppLayout';
@@ -417,7 +418,7 @@ const BrowserModal = ({
   });
 
   const handleOpenWebAppExternal = useLastCallback(() => {
-    const externalUrl = activeWebApp?.url;
+    const externalUrl = getMiniAppOriginalUrl(bot?.id || activeWebApp?.botId) || activeWebApp?.url;
     if (!externalUrl) return;
     handleContextMenuClose();
     window.open(externalUrl, '_blank', 'noopener,noreferrer');

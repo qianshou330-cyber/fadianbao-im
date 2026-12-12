@@ -31,3 +31,6 @@ var V41SQL string
 
 //go:embed 010_v42_calls_miniapps_service_notify.sql
 var V42SQL string
+
+//go:embed 011_v43_miniapp_compat_flags.sql
+var V43SQL string

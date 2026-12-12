@@ -10,7 +10,13 @@ export const IFRAME_SANDBOX_ATTRIBUTES = [
   'allow-storage-access-by-user-activation',
 ].join(' ');
 
-export const WEB_APP_SANDBOX_ATTRIBUTES = `${IFRAME_SANDBOX_ATTRIBUTES} allow-pointer-lock allow-orientation-lock`;
+export const WEB_APP_SANDBOX_ATTRIBUTES = [
+  IFRAME_SANDBOX_ATTRIBUTES,
+  'allow-pointer-lock',
+  'allow-orientation-lock',
+  'allow-downloads',
+  'allow-popups-to-escape-sandbox',
+].join(' ');
 
 export const EMBED_ALLOW_ATTRIBUTES = 'clipboard-write;';
 const WEB_APP_ALLOW_ATTRIBUTES = [

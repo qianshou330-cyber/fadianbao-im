@@ -69,6 +69,7 @@ import {
   serverEntitiesToApiEntities,
 } from './mappers';
 import {
+  buildMiniAppProxyUrl,
   getInlineMiniAppSvg,
   getMiniAppByBotId,
   getMiniAppDisplayName,
@@ -4441,13 +4442,20 @@ export async function dispatchFdbMethod(
         return undefined;
       }
 
+      const apiBase = getServerBaseUrl();
+      const shouldUseCompatProxy = Boolean(app && app.use_compat_proxy !== false && apiBase);
+      const resolvedUrl = shouldUseCompatProxy
+        ? buildMiniAppProxyUrl(app!, apiBase, fdbClient.token)
+        : targetUrl;
+
       const isFs = Boolean(p?.isFullscreen || p?.mode === 'fullscreen' || isMiniAppFullscreenMode(app?.open_mode));
       return {
-        url: targetUrl,
+        url: resolvedUrl,
+        originalUrl: targetUrl,
         queryId: `fdb_wa_${Date.now()}`,
         isFullscreen: isFs,
         isFullScreen: isFs,
-        isSameOrigin: false,
+        isSameOrigin: shouldUseCompatProxy,
       };
     }
 

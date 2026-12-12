@@ -1090,6 +1090,8 @@ type MiniApp struct {
 	OpenMode         string    `json:"open_mode"`  // inline_webview | fullscreen_webview | external_browser
 	Visibility       string    `json:"visibility"` // all | admin_only
 	SortOrder        int       `json:"sort_order"`
+	UseCompatProxy   bool      `json:"use_compat_proxy"`
+	AllowInsecureSSL bool      `json:"allow_insecure_ssl"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }

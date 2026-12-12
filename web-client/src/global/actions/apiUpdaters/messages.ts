@@ -806,6 +806,19 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
       const newMessage = selectChatMessage(global, chatId, message.id)!;
       global = updateChatLastMessage(global, chatId, newMessage);
 
+      // Migrate any preloaded/paused pooled `<audio>` element from localId -> serverId even if not actively playing
+      playbackController.renameTrack(
+        makeMessageTrackKey(chatId, localId),
+        makeMessageTrackKey(chatId, message.id),
+      );
+      const sentAudioDocumentId = message.content.audio?.id || currentMessage?.content.audio?.id;
+      if (sentAudioDocumentId) {
+        playbackController.renameTrack(
+          makeMessageTrackKey(chatId, localId, sentAudioDocumentId),
+          makeMessageTrackKey(chatId, message.id, sentAudioDocumentId),
+        );
+      }
+
       Object.values(global.byTabId).forEach(({ id: tabId }) => {
         const { activeItem, source } = selectTabState(global, tabId).audioPlayer;
         if (activeItem?.type !== 'message' || activeItem.isScheduled

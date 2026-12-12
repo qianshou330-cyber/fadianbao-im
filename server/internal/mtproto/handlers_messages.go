@@ -5790,6 +5790,9 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 				}
 				if audit.MsgType == models.MsgTypeVoice {
 					dur := int(asFloat(payload["duration_ms"]) / 1000)
+					if dur <= 0 && mf != nil && mf.DurationMS > 0 {
+						dur = (mf.DurationMS + 500) / 1000
+					}
 					if dur <= 0 {
 						dur = 2
 					}

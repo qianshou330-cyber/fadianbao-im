@@ -136,6 +136,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V42SQL); err != nil {
 		return fmt.Errorf("init v4.2 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V43SQL); err != nil {
+		return fmt.Errorf("init v4.3 schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{

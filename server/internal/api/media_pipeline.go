@@ -722,6 +722,61 @@ func probeVideoMetaFFProbe(ctx context.Context, path string) (w, h int, dur floa
 	return w, h, dur
 }
 
+// ProbeAudioDurationMS extracts audio duration in milliseconds via ffprobe (5s timeout).
+// Returns 0 gracefully if ffprobe is unavailable or the file cannot be probed.
+func ProbeAudioDurationMS(filePath string) int {
+	if strings.TrimSpace(filePath) == "" {
+		return 0
+	}
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil || ffprobeBin == "" {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffprobeBin,
+		"-v", "error",
+		"-show_entries", "format=duration:stream=duration",
+		"-of", "json",
+		filePath,
+	)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return 0
+	}
+	var parsed struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+		Streams []struct {
+			Duration string `json:"duration"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return 0
+	}
+	parseDur := func(raw string) int {
+		d, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil || math.IsNaN(d) || math.IsInf(d, 0) || d <= 0 {
+			return 0
+		}
+		ms := int(math.Round(d * 1000.0))
+		if ms < 1 {
+			return 1
+		}
+		return ms
+	}
+	if ms := parseDur(parsed.Format.Duration); ms > 0 {
+		return ms
+	}
+	for _, st := range parsed.Streams {
+		if ms := parseDur(st.Duration); ms > 0 {
+			return ms
+		}
+	}
+	return 0
+}
+
 // TranscodeGIFToMP4AndThumb converts an animated GIF (or silent MP4 GIF) into Telegram's
 // canonical silent H.264 FastStart MP4 plus a <=320px JPEG thumbnail using ffmpeg when on PATH,
 // with graceful pure-Go fallback (FastStart relocation for MP4, pure-Go JPEG thumb/meta for GIF)

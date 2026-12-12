@@ -1564,6 +1564,12 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		return v
 	}
 
+	insecureHosts := api.CollectMiniAppInsecureHosts(r.ctx, g.store)
+	insecureHostValues := make([]tg.JSONValueClass, 0, len(insecureHosts))
+	for _, h := range insecureHosts {
+		insecureHostValues = append(insecureHostValues, &tg.JSONString{Value: h})
+	}
+
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
@@ -1611,7 +1617,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.2.0"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.3.0"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
@@ -1621,6 +1627,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_group_retention_days", Value: &tg.JSONNumber{Value: float64(settings.GroupMessageRetentionDays)}},
 		{Key: "fdb_private_retention_days", Value: &tg.JSONNumber{Value: float64(settings.PrivateMessageRetentionDays)}},
 		{Key: "fdb_login_logo_tgs_url", Value: &tg.JSONString{Value: settings.LoginLogoTgsURL}},
+		{Key: "fdb_miniapp_insecure_hosts", Value: &tg.JSONArray{Value: insecureHostValues}},
 
 		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig; call flags are global without admin bypass)
 		{Key: "fdb_allow_send_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendImage)}},

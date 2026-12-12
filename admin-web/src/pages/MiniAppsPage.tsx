@@ -11,6 +11,8 @@ import {
   AlertCircle,
   LayoutGrid,
   Shield,
+  ShieldAlert,
+  Layers,
   Users,
   Globe,
   Maximize2,
@@ -62,6 +64,8 @@ const EMPTY_FORM: UpsertMiniAppPayload = {
   open_mode: 'inline_webview',
   visibility: 'all',
   sort_order: 100,
+  use_compat_proxy: true,
+  allow_insecure_ssl: false,
 };
 
 export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
@@ -134,6 +138,8 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
       open_mode: normalizeOpenMode(item.open_mode),
       visibility: normalizeVisibility(item.visibility),
       sort_order: Number(item.sort_order ?? 100),
+      use_compat_proxy: item.use_compat_proxy !== false,
+      allow_insecure_ssl: Boolean(item.allow_insecure_ssl),
     });
     setFormError('');
     setModalOpen(true);
@@ -190,6 +196,8 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
         icon_emoji: (form.icon_emoji || '🧩').trim(),
         description: (form.description || '').trim(),
         sort_order: Number.isFinite(Number(form.sort_order)) ? Number(form.sort_order) : 100,
+        use_compat_proxy: form.use_compat_proxy !== false,
+        allow_insecure_ssl: Boolean(form.allow_insecure_ssl),
       };
       if (editingItem) {
         await client.updateMiniApp(editingItem.id, payload);
@@ -403,16 +411,36 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                       </span>
                     </td>
                     <td className="px-4 py-3.5">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 text-xs text-slate-200">
-                        {app.open_mode === 'external_browser' ? (
-                          <Globe className="w-3 h-3 text-sky-400" />
-                        ) : app.open_mode === 'fullscreen_webview' || app.open_mode === 'fullscreen' ? (
-                          <Maximize2 className="w-3 h-3 text-purple-400" />
-                        ) : (
-                          <AppWindow className="w-3 h-3 text-emerald-400" />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 text-xs text-slate-200">
+                          {app.open_mode === 'external_browser' ? (
+                            <Globe className="w-3 h-3 text-sky-400" />
+                          ) : app.open_mode === 'fullscreen_webview' || app.open_mode === 'fullscreen' ? (
+                            <Maximize2 className="w-3 h-3 text-purple-400" />
+                          ) : (
+                            <AppWindow className="w-3 h-3 text-emerald-400" />
+                          )}
+                          {OPEN_MODE_LABELS[app.open_mode] || '应用内打开'}
+                        </span>
+                        {app.open_mode !== 'external_browser' && (
+                          app.use_compat_proxy !== false ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-[11px] font-medium text-sky-300">
+                              <Layers className="w-3 h-3" />
+                              兼容代理
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-800/80 border border-slate-700 text-[11px] text-slate-400">
+                              直连
+                            </span>
+                          )
                         )}
-                        {OPEN_MODE_LABELS[app.open_mode] || '应用内打开'}
-                      </span>
+                        {app.allow_insecure_ssl && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-[11px] font-medium text-amber-300">
+                            <ShieldAlert className="w-3 h-3" />
+                            忽略证书
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3.5 font-mono text-xs text-slate-300">
                       {app.sort_order ?? 100}
@@ -647,6 +675,38 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                     立即启用
                   </label>
                 </div>
+              </div>
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3.5 space-y-3">
+                <div className="text-xs font-medium text-slate-300">兼容与安全策略</div>
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.use_compat_proxy !== false}
+                    onChange={(e) => setForm((prev) => ({ ...prev, use_compat_proxy: e.target.checked }))}
+                    className="mt-0.5 rounded border-slate-700 bg-slate-900 accent-sky-500"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-medium text-slate-200">启用网页端兼容代理</div>
+                    <div className="text-[11px] text-slate-400 leading-relaxed">
+                      默认开启：自动绕过浏览器防嵌套限制，确保网页端小程序窗口内直接打开
+                    </div>
+                  </div>
+                </label>
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.allow_insecure_ssl)}
+                    onChange={(e) => setForm((prev) => ({ ...prev, allow_insecure_ssl: e.target.checked }))}
+                    className="mt-0.5 rounded border-slate-700 bg-slate-900 accent-amber-500"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-medium text-amber-200">忽略非标准 SSL 证书告警</div>
+                    <div className="text-[11px] text-slate-400 leading-relaxed">
+                      默认关闭：仅建议对使用自签或非标准证书的内部/自定义站点开启
+                    </div>
+                  </div>
+                </label>
               </div>
 
               {formError && (

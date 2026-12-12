@@ -31,6 +31,8 @@ func defaultSeedMiniApp() *models.MiniApp {
 		OpenMode:         "inline_webview",
 		Visibility:       "all",
 		SortOrder:        10,
+		UseCompatProxy:   true,
+		AllowInsecureSSL: false,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -304,7 +306,8 @@ func (s *PostgresStore) ListMiniApps(ctx context.Context, includeDisabled bool) 
 		       COALESCE(icon_emoji, '🚀'), COALESCE(icon_svg, ''), COALESCE(description, ''),
 		       enabled, show_in_side_menu, show_in_attach_menu,
 		       COALESCE(open_mode, 'inline_webview'), COALESCE(visibility, 'all'),
-		       sort_order, created_at, updated_at
+		       sort_order, COALESCE(use_compat_proxy, TRUE), COALESCE(allow_insecure_ssl, FALSE),
+		       created_at, updated_at
 		FROM mini_apps`
 	if !includeDisabled {
 		q += ` WHERE enabled = TRUE`
@@ -323,7 +326,8 @@ func (s *PostgresStore) ListMiniApps(ctx context.Context, includeDisabled bool) 
 			&a.IconEmoji, &a.IconSVG, &a.Description,
 			&a.Enabled, &a.ShowInSideMenu, &a.ShowInAttachMenu,
 			&a.OpenMode, &a.Visibility,
-			&a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+			&a.SortOrder, &a.UseCompatProxy, &a.AllowInsecureSSL,
+			&a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -339,7 +343,8 @@ func (s *PostgresStore) scanSingleMiniApp(ctx context.Context, whereSQL string, 
 		       COALESCE(icon_emoji, '🚀'), COALESCE(icon_svg, ''), COALESCE(description, ''),
 		       enabled, show_in_side_menu, show_in_attach_menu,
 		       COALESCE(open_mode, 'inline_webview'), COALESCE(visibility, 'all'),
-		       sort_order, created_at, updated_at
+		       sort_order, COALESCE(use_compat_proxy, TRUE), COALESCE(allow_insecure_ssl, FALSE),
+		       created_at, updated_at
 		FROM mini_apps
 		WHERE `+whereSQL+`
 		LIMIT 1
@@ -348,7 +353,8 @@ func (s *PostgresStore) scanSingleMiniApp(ctx context.Context, whereSQL string, 
 		&a.IconEmoji, &a.IconSVG, &a.Description,
 		&a.Enabled, &a.ShowInSideMenu, &a.ShowInAttachMenu,
 		&a.OpenMode, &a.Visibility,
-		&a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+		&a.SortOrder, &a.UseCompatProxy, &a.AllowInsecureSSL,
+		&a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -373,12 +379,14 @@ func (s *PostgresStore) CreateMiniApp(ctx context.Context, app *models.MiniApp) 
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO mini_apps (
 			slug, title, short_name, bot_username, url, icon_emoji, icon_svg, description,
-			enabled, show_in_side_menu, show_in_attach_menu, open_mode, visibility, sort_order
+			enabled, show_in_side_menu, show_in_attach_menu, open_mode, visibility, sort_order,
+			use_compat_proxy, allow_insecure_ssl
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING id, created_at, updated_at
 	`, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL, app.IconEmoji, app.IconSVG, app.Description,
 		app.Enabled, app.ShowInSideMenu, app.ShowInAttachMenu, app.OpenMode, app.Visibility, app.SortOrder,
+		app.UseCompatProxy, app.AllowInsecureSSL,
 	).Scan(&app.ID, &app.CreatedAt, &app.UpdatedAt)
 	if isUniqueViolation(err) {
 		return ErrConflict
@@ -394,21 +402,25 @@ func (s *PostgresStore) UpdateMiniApp(ctx context.Context, app *models.MiniApp) 
 		SET slug = $2, title = $3, short_name = $4, bot_username = $5, url = $6,
 		    icon_emoji = $7, icon_svg = $8, description = $9,
 		    enabled = $10, show_in_side_menu = $11, show_in_attach_menu = $12,
-		    open_mode = $13, visibility = $14, sort_order = $15, updated_at = NOW()
+		    open_mode = $13, visibility = $14, sort_order = $15,
+		    use_compat_proxy = $16, allow_insecure_ssl = $17, updated_at = NOW()
 		WHERE id = $1
 		RETURNING id, slug, title, short_name, bot_username, url,
 		          icon_emoji, icon_svg, description,
 		          enabled, show_in_side_menu, show_in_attach_menu,
-		          open_mode, visibility, sort_order, created_at, updated_at
+		          open_mode, visibility, sort_order, use_compat_proxy, allow_insecure_ssl,
+		          created_at, updated_at
 	`, app.ID, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL,
 		app.IconEmoji, app.IconSVG, app.Description,
 		app.Enabled, app.ShowInSideMenu, app.ShowInAttachMenu,
 		app.OpenMode, app.Visibility, app.SortOrder,
+		app.UseCompatProxy, app.AllowInsecureSSL,
 	).Scan(
 		&out.ID, &out.Slug, &out.Title, &out.ShortName, &out.BotUsername, &out.URL,
 		&out.IconEmoji, &out.IconSVG, &out.Description,
 		&out.Enabled, &out.ShowInSideMenu, &out.ShowInAttachMenu,
-		&out.OpenMode, &out.Visibility, &out.SortOrder, &out.CreatedAt, &out.UpdatedAt,
+		&out.OpenMode, &out.Visibility, &out.SortOrder, &out.UseCompatProxy, &out.AllowInsecureSSL,
+		&out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

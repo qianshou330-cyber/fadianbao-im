@@ -625,10 +625,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	}
 
 	canReuseExisting := func(existing *models.MediaFile) bool {
-		if existing == nil || !strings.EqualFold(existing.Kind, kind) {
-			return false
-		}
-		if kind == "voice" && (!strings.HasPrefix(strings.ToLower(existing.MimeType), "audio/") || !strings.HasSuffix(strings.ToLower(existing.StorageKey), ".ogg")) {
+		if existing == nil || strings.EqualFold(kind, "voice") || !strings.EqualFold(existing.Kind, kind) {
 			return false
 		}
 		if _, err := os.Stat(filepath.Join(mediaDir, filepath.FromSlash(existing.StorageKey))); err != nil {
@@ -705,20 +702,22 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			w, h = detectImageDimsFromFile(stagingPath)
 		}
 
-		// SHA-256 deduplication hit (guarded by kind so static files/images never poison GIFs or voices!)
-		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
-			if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
-				if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
-					existing.ThumbKey = tk
+		// SHA-256 deduplication hit — strictly skipped for voice so every voice message gets a fresh file_id & doc_id!
+		if !strings.EqualFold(kind, "voice") {
+			if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
+				if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
+					if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
+						existing.ThumbKey = tk
+					}
 				}
+				if w <= 0 || h <= 0 {
+					w, h = existing.Width, existing.Height
+				}
+				g.setMediaDims(existing.FileID, w, h)
+				g.putMediaFileCache(existing)
+				committed = true
+				return existing, w, h, nil
 			}
-			if w <= 0 || h <= 0 {
-				w, h = existing.Width, existing.Height
-			}
-			g.setMediaDims(existing.FileID, w, h)
-			g.putMediaFileCache(existing)
-			committed = true
-			return existing, w, h, nil
 		}
 
 		finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
@@ -776,6 +775,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 					sizeBytes = st.Size()
 				}
 			}
+		} else if strings.EqualFold(kind, "voice") && durationMS <= 0 {
+			if probed := api.ProbeAudioDurationMS(fullPath); probed > 0 {
+				durationMS = probed
+			}
 		}
 		if len(uploadedThumbBytes) > 0 {
 			thumbKey = saveThumbForFile(goFileID, uploadedThumbBytes)
@@ -825,20 +828,22 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	sum := sha256.Sum256(assembled)
 	shaHex := hex.EncodeToString(sum[:])
 
-	// Reuse existing file on SHA-256 deduplication hit — strictly guarded by kind!
-	if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
-		if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
-			if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
-				existing.ThumbKey = tk
+	// Reuse existing file on SHA-256 deduplication hit — strictly skipped for voice so every voice message gets a fresh file_id & doc_id!
+	if !strings.EqualFold(kind, "voice") {
+		if existing, err := g.store.GetMediaFileBySHA256(ctx, shaHex); err == nil && canReuseExisting(existing) {
+			if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
+				if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
+					existing.ThumbKey = tk
+				}
 			}
+			if w <= 0 || h <= 0 {
+				w, h = existing.Width, existing.Height
+			}
+			g.setMediaDims(existing.FileID, w, h)
+			g.putMediaFileCache(existing)
+			committed = true
+			return existing, w, h, nil
 		}
-		if w <= 0 || h <= 0 {
-			w, h = existing.Width, existing.Height
-		}
-		g.setMediaDims(existing.FileID, w, h)
-		g.putMediaFileCache(existing)
-		committed = true
-		return existing, w, h, nil
 	}
 
 	finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
@@ -885,6 +890,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			if st, stErr := os.Stat(fullPath); stErr == nil {
 				sizeBytes = st.Size()
 			}
+		}
+	} else if strings.EqualFold(kind, "voice") && durationMS <= 0 {
+		if probed := api.ProbeAudioDurationMS(fullPath); probed > 0 {
+			durationMS = probed
 		}
 	}
 	if len(uploadedThumbBytes) > 0 {
@@ -1155,6 +1164,15 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 						attrs = append(attrs, &tg.DocumentAttributeFilename{FileName: "voice.ogg"})
 						continue
 					}
+				}
+				if aa, ok := a.(*tg.DocumentAttributeAudio); ok && aa.Voice && aa.Duration <= 0 && mf.DurationMS > 0 {
+					cp := *aa
+					cp.Duration = (mf.DurationMS + 500) / 1000
+					if cp.Duration <= 0 {
+						cp.Duration = 1
+					}
+					attrs = append(attrs, &cp)
+					continue
 				}
 				attrs = append(attrs, a)
 			}

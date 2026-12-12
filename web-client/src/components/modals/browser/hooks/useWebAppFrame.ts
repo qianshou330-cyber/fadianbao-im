@@ -434,7 +434,12 @@ function useWebAppFrame(
 }
 
 function getIsFrameBlank(frame: HTMLIFrameElement) {
-  return frame.src === 'about:blank' || frame.contentDocument?.URL === 'about:blank';
+  if (frame.src === 'about:blank') return true;
+  try {
+    return frame.contentDocument?.URL === 'about:blank';
+  } catch {
+    return false;
+  }
 }
 
 export default useWebAppFrame;

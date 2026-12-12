@@ -100,7 +100,7 @@ export function playTrack(key: TrackKey, src: string, options: {
   elementKeys.set(element, key);
   currentCapabilities = capabilities;
 
-  if (element.getAttribute('src') !== src) {
+  if (element.getAttribute('src') !== src || element.error) {
     element.src = src;
     element.preload = 'auto';
   }
@@ -430,13 +430,82 @@ function syncPositionState(element: HTMLMediaElement) {
   });
 }
 
+function resetFailedAudioElement(element: HTMLMediaElement) {
+  const key = elementKeys.get(element);
+  try {
+    element.pause();
+  } catch {
+    // Ignore pause errors on broken media elements
+  }
+  try {
+    element.currentTime = 0;
+  } catch {
+    // Ignore InvalidStateError when media metadata is unavailable
+  }
+  if (key !== undefined && isCurrent(element)) {
+    setProgress(0);
+    cancelPlaybackIntent(key);
+  }
+  if (!(element instanceof HTMLVideoElement) && element.getAttribute('src')) {
+    // Flush stale blob URL or broken stream src so next Play click reloads cleanly
+    element.removeAttribute('src');
+    element.load();
+  }
+}
+
+const stallWatchdogTimers = new WeakMap<HTMLMediaElement, number>();
+const STALL_RECOVERY_TIMEOUT_MS = 4000;
+
+function clearStallWatchdog(element: HTMLMediaElement) {
+  const timer = stallWatchdogTimers.get(element);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    stallWatchdogTimers.delete(element);
+  }
+}
+
+function scheduleStallWatchdog(element: HTMLMediaElement) {
+  if (element instanceof HTMLVideoElement || stallWatchdogTimers.has(element)) return;
+  const stalledAtTime = element.currentTime;
+  const timer = window.setTimeout(() => {
+    stallWatchdogTimers.delete(element);
+    if (!isCurrent(element) || element.paused || element.ended) return;
+    if (
+      element.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+      && Math.abs(element.currentTime - stalledAtTime) < 0.05
+    ) {
+      resetFailedAudioElement(element);
+    }
+  }, STALL_RECOVERY_TIMEOUT_MS);
+  stallWatchdogTimers.set(element, timer);
+}
+
 function bindElement(element: HTMLMediaElement) {
   if (boundElements.has(element)) return;
   boundElements.add(element);
 
   element.addEventListener('error', () => {
-    const key = elementKeys.get(element);
-    if (key !== undefined && isCurrent(element)) cancelPlaybackIntent(key);
+    clearEndWatchdog();
+    clearStallWatchdog(element);
+    if (!element.getAttribute('src')) return;
+    resetFailedAudioElement(element);
+  });
+
+  element.addEventListener('stalled', () => {
+    syncPositionState(element);
+    if (element instanceof HTMLVideoElement) return;
+    if (element.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
+      clearEndWatchdog();
+      clearStallWatchdog(element);
+      resetFailedAudioElement(element);
+      return;
+    }
+    if (!isCurrent(element) || element.paused || element.ended) return;
+    scheduleStallWatchdog(element);
+  });
+
+  element.addEventListener('canplay', () => {
+    clearStallWatchdog(element);
   });
 
   element.addEventListener('play', () => {
@@ -451,6 +520,7 @@ function bindElement(element: HTMLMediaElement) {
   });
 
   element.addEventListener('pause', () => {
+    clearStallWatchdog(element);
     if (isCurrent(element)) updateState({ isPlaying: false });
     if (!ownsMediaSession(element)) return;
     syncPositionState(element);
@@ -471,6 +541,7 @@ function bindElement(element: HTMLMediaElement) {
   });
 
   element.addEventListener('playing', () => {
+    clearStallWatchdog(element);
     syncPositionState(element);
   });
 
@@ -479,6 +550,7 @@ function bindElement(element: HTMLMediaElement) {
   });
 
   element.addEventListener('timeupdate', () => {
+    clearStallWatchdog(element);
     syncPlayingProgress(element);
   });
 
@@ -495,6 +567,7 @@ function bindElement(element: HTMLMediaElement) {
 
   element.addEventListener('ended', () => {
     clearEndWatchdog();
+    clearStallWatchdog(element);
     if (!isCurrent(element) || isSafariPatchInProgress(element)) return;
     updateState({ isPlaying: false });
     if (ownsMediaSession(element)) setPlaybackState('paused');

@@ -23,6 +23,8 @@ export interface GoMiniApp {
   open_mode?: 'inline_webview' | 'fullscreen_webview' | 'external_browser' | 'in_app' | 'fullscreen' | string;
   sort_order?: number;
   enabled?: boolean;
+  use_compat_proxy?: boolean;
+  allow_insecure_ssl?: boolean;
 }
 
 export const DEFAULT_MINI_APP_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 5.5C4 4.67 4.67 4 5.5 4H9.5C10.33 4 11 4.67 11 5.5V9.5C11 10.33 10.33 11 9.5 11H5.5C4.67 11 4 10.33 4 9.5V5.5ZM13 5.5C13 4.67 13.67 4 14.5 4H18.5C19.33 4 20 4.67 20 5.5V9.5C20 10.33 19.33 11 18.5 11H14.5C13.67 11 13 10.33 13 9.5V5.5ZM4 14.5C4 13.67 4.67 13 5.5 13H9.5C10.33 13 11 13.67 11 14.5V18.5C11 19.33 10.33 20 9.5 20H5.5C4.67 20 4 19.33 4 18.5V14.5ZM13 14.5C13 13.67 13.67 13 14.5 13H18.5C19.33 13 20 13.67 20 14.5V18.5C20 19.33 19.33 20 18.5 20H14.5C13.67 20 13 19.33 13 18.5V14.5Z" fill="#fff"/></svg>';
@@ -50,6 +52,25 @@ export function isOfficialMiniAppBotId(botId?: string): boolean {
 export function getMiniAppByBotId(botId?: string): GoMiniApp | undefined {
   if (!botId) return undefined;
   return miniAppsByBotId.get(botId);
+}
+
+export function getMiniAppOriginalUrl(botId?: string): string | undefined {
+  if (!botId) return undefined;
+  const raw = miniAppsByBotId.get(botId)?.url?.trim();
+  return raw || undefined;
+}
+
+export function buildMiniAppProxyUrl(app: GoMiniApp, apiBaseUrl: string, token?: string): string {
+  const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanBase) {
+    return app.url;
+  }
+  const basePath = `${cleanBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/proxy/`;
+  const cleanToken = (token || '').trim();
+  if (app.visibility === 'admin_only' && cleanToken) {
+    return `${basePath}?fdb_proxy_token=${encodeURIComponent(cleanToken)}`;
+  }
+  return basePath;
 }
 
 export function getMiniAppByAppId(appId?: number | string): GoMiniApp | undefined {
@@ -187,7 +208,16 @@ export function syncMiniAppsCatalog(
         attachMenuPeerTypes: undefined,
       };
     bots[botId] = attachBot;
-    sigParts.push(`${appIdStr}:${displayName}:${app.url}:${showAttach ? 1 : 0}:${showSide ? 1 : 0}:${app.open_mode || 'inline_webview'}`);
+    const proxyFlag = app.use_compat_proxy === false ? 0 : 1;
+    sigParts.push([
+      appIdStr,
+      displayName,
+      app.url,
+      showAttach ? 1 : 0,
+      showSide ? 1 : 0,
+      app.open_mode || 'inline_webview',
+      proxyFlag,
+    ].join(':'));
   }
 
   return {

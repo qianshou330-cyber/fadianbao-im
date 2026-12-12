@@ -407,12 +407,16 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		return
 
 	case "mini_apps.updated":
-		// Live Admin Mini App CRUD -> refresh side menu & attach menu bots on all online MTProto sessions!
+		// Live Admin Mini App CRUD -> refresh side/attach menu bots AND help.getAppConfig
+		// (so fdb_miniapp_insecure_hosts updates immediately on Android/Windows/iOS with zero restart).
 		now := int(time.Now().Unix())
 		g.pushUpdatesToUsers(nil, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
-			return &tg.UpdateShort{
-				Update: &tg.UpdateAttachMenuBots{},
-				Date:   now,
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateAttachMenuBots{},
+					&tg.UpdateConfig{},
+				},
+				Date: now,
 			}
 		})
 		return

@@ -278,6 +278,8 @@ export interface AdminMiniApp {
   open_mode: MiniAppOpenMode | string;
   visibility: MiniAppVisibility | string;
   sort_order: number;
+  use_compat_proxy?: boolean;
+  allow_insecure_ssl?: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -297,6 +299,8 @@ export interface UpsertMiniAppPayload {
   open_mode: MiniAppOpenMode;
   visibility: MiniAppVisibility;
   sort_order: number;
+  use_compat_proxy: boolean;
+  allow_insecure_ssl: boolean;
 }
 
 export type AnnouncementChannel = 'service_777000' | 'groups' | 'both';

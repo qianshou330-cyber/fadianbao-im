@@ -20,7 +20,7 @@ const BLOB_PARAMS = { type: 'audio/ogg' };
 const FALLBACK_TAP_BUFFER_SIZE = 2048;
 
 let fallbackInitPromise: Promise<void> | undefined;
-let opusMediaRecorder: IOpusRecorder;
+let opusMediaRecorder: IOpusRecorder | undefined;
 
 export async function init() {
   if (await checkIsNativeRecorderUsable()) {
@@ -39,10 +39,11 @@ function initFallback() {
     try {
       const { default: OpusRecorder } = await import('opus-recorder');
       const encoderPath = (await import('opus-recorder/dist/encoderWorker.min.js?url')).default;
-      opusMediaRecorder = new OpusRecorder({ encoderPath, reuseWorker: true });
+      opusMediaRecorder = new OpusRecorder({ encoderPath, reuseWorker: false });
     } catch (err) {
       // Drop failed initialization so the next attempt can retry
       fallbackInitPromise = undefined;
+      opusMediaRecorder = undefined;
       throw err;
     }
   })();
@@ -93,19 +94,30 @@ async function startNative(onPeak: (peak: number) => void): Promise<ActiveRecord
 
 async function startFallback(onPeak: (peak: number) => void): Promise<ActiveRecording> {
   await initFallback();
-  await opusMediaRecorder.start();
+  const recorder = opusMediaRecorder!;
+  // Never reuse the same OpusRecorder / encoder worker across consecutive recordings
+  fallbackInitPromise = undefined;
+  opusMediaRecorder = undefined;
+
+  try {
+    await recorder.start();
+  } catch (err) {
+    fallbackInitPromise = undefined;
+    opusMediaRecorder = undefined;
+    throw err;
+  }
 
   const analyser = new WaveformAnalyser();
   analyser.onPeak = onPeak;
 
   const chunks: Uint8Array<ArrayBuffer>[] = [];
-  opusMediaRecorder.ondataavailable = (typedArray) => {
+  recorder.ondataavailable = (typedArray) => {
     chunks.push(typedArray);
   };
 
   const timekeeper = createTimekeeper();
 
-  const source = opusMediaRecorder.sourceNode;
+  const source = recorder.sourceNode;
   const scriptProcessor = source.context.createScriptProcessor(FALLBACK_TAP_BUFFER_SIZE, 1, 1);
   scriptProcessor.onaudioprocess = (e) => {
     if (timekeeper.getIsPaused()) return;
@@ -121,36 +133,59 @@ async function startFallback(onPeak: (peak: number) => void): Promise<ActiveReco
     } catch (err) {
       // Already disconnected
     }
-    scriptProcessor.disconnect();
+    try {
+      scriptProcessor.disconnect();
+    } catch (err) {
+      // Already disconnected
+    }
+  }
+
+  function cleanupFallbackRecorder() {
+    recorder.ondataavailable = undefined as unknown as typeof recorder.ondataavailable;
+    recorder.onstop = undefined as unknown as typeof recorder.onstop;
+    recorder.onerror = undefined as unknown as typeof recorder.onerror;
+    fallbackInitPromise = undefined;
+    opusMediaRecorder = undefined;
   }
 
   return {
     stop: (shouldSkipMinTime?: boolean) => new Promise<Result>((resolve, reject) => {
-      opusMediaRecorder.onstop = () => {
+      recorder.onstop = () => {
+        cleanupFallbackRecorder();
         resolve({
           blob: new Blob(chunks, BLOB_PARAMS),
           duration: Math.max(1, Math.round(timekeeper.getElapsedMs() / 1000)),
           waveform: Array.from(analyser.finish()),
         });
       };
-      opusMediaRecorder.onerror = reject;
+      recorder.onerror = (err) => {
+        releaseTap();
+        cleanupFallbackRecorder();
+        reject(err);
+      };
 
       const delay = shouldSkipMinTime ? Promise.resolve() : waitForMinRecordingTime(timekeeper.getElapsedMs());
       void delay.then(() => {
-        opusMediaRecorder.stop();
-        releaseTap();
+        try {
+          recorder.stop();
+        } catch (err) {
+          cleanupFallbackRecorder();
+          reject(err);
+        } finally {
+          releaseTap();
+        }
       });
     }),
     pause: () => {
       if (timekeeper.getIsPaused()) return Promise.resolve();
       timekeeper.pause();
-      opusMediaRecorder.pause();
+      recorder.pause();
       return Promise.resolve();
     },
     resume: () => {
       if (!timekeeper.getIsPaused()) return;
       timekeeper.resume();
-      opusMediaRecorder.resume();
+      recorder.resume();
     },
     getElapsedMs: timekeeper.getElapsedMs,
     getProfilePeaks: () => analyser.getCurrentPeaks(),

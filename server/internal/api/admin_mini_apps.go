@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,40 @@ var (
 	rxMiniAppBotUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{2,31}$`)
 	rxBrandingFilename   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,120}$`)
 )
+
+// CollectMiniAppInsecureHosts returns a sorted, deduplicated slice of lowercase hostnames
+// from all enabled Mini Apps where AllowInsecureSSL is true (always non-nil so JSON encodes []).
+func CollectMiniAppInsecureHosts(ctx context.Context, st store.Store) []string {
+	hosts := make([]string, 0)
+	if st == nil {
+		return hosts
+	}
+	apps, err := st.ListMiniApps(ctx, false)
+	if err != nil {
+		return hosts
+	}
+	seen := make(map[string]struct{}, len(apps))
+	for _, app := range apps {
+		if !app.Enabled || !app.AllowInsecureSSL {
+			continue
+		}
+		parsed, err := url.Parse(strings.TrimSpace(app.URL))
+		if err != nil {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+		if h == "" {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	return hosts
+}
 
 // ValidateMiniAppURL validates that a Mini App URL uses http/https with a valid host
 // and rejects dangerous schemes such as javascript:, data:, file:, or control chars.
@@ -91,8 +126,9 @@ func (s *Server) broadcastMiniAppsUpdated(ctx context.Context) {
 	}
 	apps, _ := s.store.ListMiniApps(ctx, false)
 	payload, _ := json.Marshal(map[string]any{
-		"count":      len(apps),
-		"updated_at": time.Now().UTC().Format(time.RFC3339),
+		"count":                      len(apps),
+		"fdb_miniapp_insecure_hosts": CollectMiniAppInsecureHosts(ctx, s.store),
+		"updated_at":                 time.Now().UTC().Format(time.RFC3339),
 	})
 	s.hub.BroadcastAll(wshub.Event{
 		Type:      "mini_apps.updated",
@@ -117,6 +153,7 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 		"group_message_retention_days":   updated.GroupMessageRetentionDays,
 		"private_message_retention_days": updated.PrivateMessageRetentionDays,
 		"login_logo_tgs_url":             updated.LoginLogoTgsURL,
+		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(ctx, s.store),
 	})
 	s.hub.BroadcastAll(wshub.Event{
 		Type:      "config.updated",
@@ -175,6 +212,8 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		OpenMode         string `json:"open_mode"`
 		Visibility       string `json:"visibility"`
 		SortOrder        *int   `json:"sort_order"`
+		UseCompatProxy   *bool  `json:"use_compat_proxy"`
+		AllowInsecureSSL *bool  `json:"allow_insecure_ssl"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -247,6 +286,14 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 	if req.SortOrder != nil {
 		sortOrder = *req.SortOrder
 	}
+	useCompatProxy := true
+	if req.UseCompatProxy != nil {
+		useCompatProxy = *req.UseCompatProxy
+	}
+	allowInsecureSSL := false
+	if req.AllowInsecureSSL != nil {
+		allowInsecureSSL = *req.AllowInsecureSSL
+	}
 
 	app := &models.MiniApp{
 		Slug:             slug,
@@ -263,6 +310,8 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		OpenMode:         openMode,
 		Visibility:       visibility,
 		SortOrder:        sortOrder,
+		UseCompatProxy:   useCompatProxy,
+		AllowInsecureSSL: allowInsecureSSL,
 	}
 	if err := s.store.CreateMiniApp(r.Context(), app); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -304,6 +353,8 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 		OpenMode         *string `json:"open_mode"`
 		Visibility       *string `json:"visibility"`
 		SortOrder        *int    `json:"sort_order"`
+		UseCompatProxy   *bool   `json:"use_compat_proxy"`
+		AllowInsecureSSL *bool   `json:"allow_insecure_ssl"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -389,6 +440,12 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 	}
 	if req.SortOrder != nil {
 		patched.SortOrder = *req.SortOrder
+	}
+	if req.UseCompatProxy != nil {
+		patched.UseCompatProxy = *req.UseCompatProxy
+	}
+	if req.AllowInsecureSSL != nil {
+		patched.AllowInsecureSSL = *req.AllowInsecureSSL
 	}
 
 	updated, err := s.store.UpdateMiniApp(r.Context(), &patched)

@@ -336,11 +336,12 @@ func (g *Gateway) lookupMiniAppIconBytes(ctx context.Context, docID int64) ([]by
 
 func computeAttachMenuBotsHash(apps []models.MiniApp) int64 {
 	h := fnv.New64a()
-	_, _ = h.Write([]byte("fdb_attach_menu_v1"))
+	_, _ = h.Write([]byte("fdb_attach_menu_v2"))
 	for _, app := range apps {
-		_, _ = fmt.Fprintf(h, "|%d|%s|%s|%s|%s|%s|%t|%t|%s|%d|%d",
+		_, _ = fmt.Fprintf(h, "|%d|%s|%s|%s|%s|%s|%t|%t|%s|%d|%t|%t|%d",
 			app.ID, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL,
-			app.ShowInSideMenu, app.ShowInAttachMenu, app.OpenMode, app.SortOrder, app.UpdatedAt.UnixNano())
+			app.ShowInSideMenu, app.ShowInAttachMenu, app.OpenMode, app.SortOrder,
+			app.UseCompatProxy, app.AllowInsecureSSL, app.UpdatedAt.UnixNano())
 	}
 	v := int64(h.Sum64() & 0x7FFFFFFFFFFFFFFF)
 	if v == 0 {

@@ -87,6 +87,10 @@ const VoiceRecordBar = ({
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
+      if (audioUrlRef.current) {
+        audio.removeAttribute('src');
+        audio.load();
+      }
       audioRef.current = undefined;
     }
     if (audioUrlRef.current) {
@@ -96,6 +100,13 @@ const VoiceRecordBar = ({
     playbackLoopTokenRef.current++;
     setIsPlaying(false);
   });
+
+  useEffect(() => {
+    releasePlayback();
+    return () => {
+      releasePlayback();
+    };
+  }, [recording, releasePlayback]);
 
   const ensurePlaybackAudio = useLastCallback(() => {
     if (!audioPromiseRef.current) {
@@ -133,9 +144,14 @@ const VoiceRecordBar = ({
       audioUrlRef.current = url;
     }
 
-    media.addEventListener('play', () => setIsPlaying(true));
-    media.addEventListener('pause', () => setIsPlaying(false));
+    media.addEventListener('play', () => {
+      if (audioRef.current === media) setIsPlaying(true);
+    });
+    media.addEventListener('pause', () => {
+      if (audioRef.current === media) setIsPlaying(false);
+    });
     media.addEventListener('ended', () => {
+      if (audioRef.current !== media) return;
       setIsPlaying(false);
       rendererRef.current?.setProgress(1);
     });
