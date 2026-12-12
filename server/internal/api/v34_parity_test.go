@@ -64,10 +64,22 @@ func TestV34FullOfficialParityP0AndP1(t *testing.T) {
 		return resp.StatusCode, out
 	}
 
-	// 1. Health & Public Config (v3.4.0 + VAPID key + 37 feature flags)
+	// 1. Health (stealth anonymously, full details with X-Watchdog-Token) & Public Config
 	stCode, health := reqJSON("GET", "/api/v1/health", "", nil)
-	if stCode != 200 || health["version"] != "4.0.0" {
-		t.Fatalf("expected health 4.0.0, got %d %v", stCode, health)
+	if stCode != 200 || health["status"] != "ok" || health["version"] != nil {
+		t.Fatalf("expected minimal stealth health anonymously, got %d %v", stCode, health)
+	}
+	wdReq, _ := http.NewRequest("GET", ts.URL+"/api/v1/health", nil)
+	wdReq.Header.Set("X-Watchdog-Token", srv.EffectiveWatchdogToken())
+	wdResp, err := http.DefaultClient.Do(wdReq)
+	if err != nil {
+		t.Fatalf("auth health failed: %v", err)
+	}
+	var authHealth map[string]any
+	_ = json.NewDecoder(wdResp.Body).Decode(&authHealth)
+	wdResp.Body.Close()
+	if wdResp.StatusCode != 200 || authHealth["version"] == "" || authHealth["version"] == nil {
+		t.Fatalf("expected detailed health with X-Watchdog-Token, got %d %v", wdResp.StatusCode, authHealth)
 	}
 	stCode, pub := reqJSON("GET", "/api/v1/config/public", "", nil)
 	if stCode != 200 || pub["vapid_public_key"] == "" {

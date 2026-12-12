@@ -22,9 +22,10 @@ import {
   DEFAULT_FEATURE_FLAGS,
   FeatureFlags,
   SystemSettings,
+  VoiceCallPolicy,
 } from '../api';
 
-type FlagKey = keyof FeatureFlags;
+type FlagKey = Exclude<keyof FeatureFlags, 'voice_call_policy'>;
 type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
 
 interface FlagMeta {
@@ -34,6 +35,42 @@ interface FlagMeta {
   category: CategoryId;
   dangerWhenOn?: boolean;
   defaultBadge?: string;
+}
+
+const VOICE_CALL_POLICY_OPTIONS: {
+  value: VoiceCallPolicy;
+  label: string;
+  shortLabel: string;
+  desc: string;
+  badge?: string;
+}[] = [
+  {
+    value: 'admin_to_member',
+    label: '仅管理员可呼叫普通用户（默认 · 提醒上线）',
+    shortLabel: '仅管理员可呼（默认）',
+    desc: '普通用户端隐藏全部拨号按钮且后端拦截呼出；管理员可随时呼叫任意成员，成员端正常响铃弹窗接听。',
+    badge: '默认推荐',
+  },
+  {
+    value: 'disabled',
+    label: '全员关闭',
+    shortLabel: '全员关闭',
+    desc: '包含管理员在内全员隐藏 1v1 语音通话入口，服务端拒绝所有呼叫发起与接听信令。',
+  },
+  {
+    value: 'all_users',
+    label: '全员开放',
+    shortLabel: '全员开放',
+    desc: '所有普通成员与管理员均可相互发起与接听 1v1 加密语音通话，支持 Web / Windows / Android / iOS 四端互通。',
+  },
+];
+
+function resolveVoiceCallPolicy(settings?: SystemSettings | null): VoiceCallPolicy {
+  const raw = (settings?.voice_call_policy || settings?.features?.voice_call_policy || '').toLowerCase();
+  if (raw === 'disabled' || raw === 'admin_to_member' || raw === 'all_users') {
+    return raw;
+  }
+  return settings?.features?.allow_voice_call ? 'all_users' : 'admin_to_member';
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
@@ -54,9 +91,9 @@ const FLAG_CATALOG: FlagMeta[] = [
   {
     key: 'allow_voice_call',
     label: '1v1 加密语音通话',
-    desc: '默认全局隐藏，含管理员；开启后四端实时生效，关闭后全端隐藏语音通话入口并拦截呼叫信令',
+    desc: '支持三档精准策略（仅管理员可呼叫普通用户提醒上线 / 全员关闭 / 全员开放），切换后实时热生效至全四端',
     category: 'calls',
-    defaultBadge: '默认全局隐藏',
+    defaultBadge: '三档权限策略',
   },
   {
     key: 'allow_video_call',
@@ -121,7 +158,7 @@ const CATEGORIES: {
   icon: React.ReactNode;
 }[] = [
   { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸、GIF 搜索、待办清单、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
-  { id: 'calls', title: '音视频通话与实时状态', subtitle: '1v1 通话、多人语音/视频群通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
+  { id: 'calls', title: '音视频通话与实时状态', subtitle: '1v1 语音通话三档策略、视频/群通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
   { id: 'social', title: '社交关系与群防挖人', subtitle: '加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
   { id: 'profile', title: '个人资料与留痕审计', subtitle: '改昵称、改头像、改用户名、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
   { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
@@ -130,6 +167,7 @@ const CATEGORIES: {
 export default function FeatureFlagsPage({ client }: { client: AdminApiClient }) {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [flags, setFlags] = useState<FeatureFlags>({ ...DEFAULT_FEATURE_FLAGS });
+  const [voiceCallPolicy, setVoiceCallPolicy] = useState<VoiceCallPolicy>('admin_to_member');
   const [adminBypass, setAdminBypass] = useState(true);
   const [translateUrl, setTranslateUrl] = useState('');
   const [translateKey, setTranslateKey] = useState('');
@@ -151,8 +189,10 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     setLoading(true);
     try {
       const res = await client.getSettings();
+      const resolvedPolicy = resolveVoiceCallPolicy(res.settings);
       setSettings(res.settings);
-      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
+      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}), voice_call_policy: resolvedPolicy });
+      setVoiceCallPolicy(resolvedPolicy);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
@@ -172,11 +212,19 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     keyTag: string,
     label: string,
     translateOverride?: { translate_api_url: string; translate_api_key: string; translate_model: string },
+    voicePolicyOverride?: VoiceCallPolicy,
   ) => {
     if (savingRef.current || loading) return;
     savingRef.current = true;
+    const effectiveVoicePolicy = voicePolicyOverride ?? voiceCallPolicy;
+    const syncedFlags: FeatureFlags = {
+      ...nextFlags,
+      voice_call_policy: effectiveVoicePolicy,
+      allow_voice_call: effectiveVoicePolicy === 'all_users',
+    };
     setSavingKey(keyTag);
-    setFlags(nextFlags);
+    setFlags(syncedFlags);
+    setVoiceCallPolicy(effectiveVoicePolicy);
     setAdminBypass(nextBypass);
     try {
       const {
@@ -190,14 +238,17 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       };
       const res = await client.updateSettings({
         ...baseSettings,
+        voice_call_policy: effectiveVoicePolicy,
         admin_bypass_flags: nextBypass,
-        features: nextFlags,
+        features: syncedFlags,
         translate_api_url: translateOverride ? translateOverride.translate_api_url : translateUrl,
         translate_api_key: translateOverride ? translateOverride.translate_api_key : translateKey,
         translate_model: translateOverride ? translateOverride.translate_model : translateModel,
       });
+      const returnedPolicy = resolveVoiceCallPolicy(res.settings);
       setSettings(res.settings);
-      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}) });
+      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}), voice_call_policy: returnedPolicy });
+      setVoiceCallPolicy(returnedPolicy);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
@@ -212,6 +263,19 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     }
   };
 
+  const changeVoiceCallPolicy = (nextPolicy: VoiceCallPolicy) => {
+    if (isBusy || nextPolicy === voiceCallPolicy) return;
+    const opt = VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === nextPolicy);
+    void persist(
+      flags,
+      adminBypass,
+      'voice_call_policy',
+      `1v1 语音通话策略已切换为「${opt?.shortLabel || nextPolicy}」`,
+      undefined,
+      nextPolicy,
+    );
+  };
+
   const toggleFlag = (item: FlagMeta) => {
     if (isBusy) return;
     const nextVal = !flags[item.key];
@@ -223,14 +287,24 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     const next: FeatureFlags = { ...flags };
     for (const item of FLAG_CATALOG) {
       if (item.category !== catId) continue;
+      if (item.key === 'allow_voice_call') continue;
       if (item.dangerWhenOn) {
         next[item.key] = !enable;
       } else {
         next[item.key] = enable;
       }
     }
+    const nextVoicePolicy: VoiceCallPolicy | undefined =
+      catId === 'calls' ? (enable ? 'all_users' : 'disabled') : undefined;
     const cat = CATEGORIES.find((c) => c.id === catId);
-    void persist(next, adminBypass, `cat_${catId}_${enable}`, `${cat?.title || catId}已一键${enable ? '全开' : '全关'}`);
+    void persist(
+      next,
+      adminBypass,
+      `cat_${catId}_${enable}`,
+      `${cat?.title || catId}已一键${enable ? '全开' : '全关'}`,
+      undefined,
+      nextVoicePolicy,
+    );
   };
 
   const saveTranslateConfig = (e: React.FormEvent) => {
@@ -249,7 +323,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_stranger_dm: true,
       global_protect_content: false,
     };
-    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准全开模式');
+    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准全开模式', undefined, 'admin_to_member');
   };
 
   const applyPresetAntiPoach = () => {
@@ -267,7 +341,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_global_search: false,
       global_protect_content: false,
     };
-    void persist(antiPoach, adminBypass, 'preset_antipoach', '已切换商业防挖人运营模式');
+    void persist(antiPoach, adminBypass, 'preset_antipoach', '已切换商业防挖人运营模式', undefined, 'admin_to_member');
   };
 
   const applyPresetStrict = () => {
@@ -297,12 +371,16 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_multi_account: false,
       global_protect_content: true,
     };
-    void persist(strict, adminBypass, 'preset_strict', '已切换一键高安全防泄密模式');
+    void persist(strict, adminBypass, 'preset_strict', '已切换一键高安全防泄密模式', undefined, 'disabled');
   };
 
   const enabledCount = useMemo(
-    () => FLAG_CATALOG.filter((f) => (f.dangerWhenOn ? !flags[f.key] : flags[f.key])).length,
-    [flags],
+    () =>
+      FLAG_CATALOG.filter((f) => {
+        if (f.key === 'allow_voice_call') return voiceCallPolicy !== 'disabled';
+        return f.dangerWhenOn ? !flags[f.key] : flags[f.key];
+      }).length,
+    [flags, voiceCallPolicy],
   );
 
   const filteredByCategory = useMemo(() => {
@@ -464,6 +542,62 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
               {group.items.map((item) => {
+                if (item.key === 'allow_voice_call') {
+                  return (
+                    <div
+                      key={item.key}
+                      data-flag-key="voice_call_policy"
+                      className="md:col-span-2 xl:col-span-3 p-4 rounded-xl border bg-indigo-500/5 border-indigo-500/30 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
+                            <PhoneCall className="w-4 h-4 text-indigo-400" />
+                            <span>{item.label}（三档权限策略）</span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
+                              {VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === voiceCallPolicy)?.shortLabel || voiceCallPolicy}
+                            </span>
+                          </div>
+                          <code className="text-[11px] text-slate-500 block mt-0.5">voice_call_policy</code>
+                        </div>
+                        <span className="text-[11px] text-slate-400">
+                          支持 Web / Windows / Android / iOS 四端语音互通与锁屏提醒上线
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        {VOICE_CALL_POLICY_OPTIONS.map((opt) => {
+                          const selected = voiceCallPolicy === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={isBusy}
+                              data-voice-policy={opt.value}
+                              onClick={() => changeVoiceCallPolicy(opt.value)}
+                              className={`p-3 rounded-xl border text-left transition ${
+                                selected
+                                  ? 'bg-sky-500/15 border-sky-400/60 text-white shadow-sm shadow-sky-950/40'
+                                  : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                              } ${isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold leading-snug">{opt.label}</span>
+                                {opt.badge && (
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                                    {opt.badge}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">{opt.desc}</p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                }
+
                 const checked = Boolean(flags[item.key]);
                 const activeColor = item.dangerWhenOn ? 'bg-amber-500' : 'bg-sky-500';
                 return (

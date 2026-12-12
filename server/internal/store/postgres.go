@@ -145,6 +145,12 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V44MiniAppSQL); err != nil {
 		return fmt.Errorf("init v4.4 miniapp hosting schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V45SessionSecuritySQL); err != nil {
+		return fmt.Errorf("init v4.5 session security schema: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, migrations.V45ServiceNotificationsSQL); err != nil {
+		return fmt.Errorf("init v4.5 service notifications schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -157,6 +163,7 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		"group_message_retention_days":   strconv.Itoa(defaults.GroupMessageRetentionDays),
 		"private_message_retention_days": strconv.Itoa(defaults.PrivateMessageRetentionDays),
 		"login_logo_tgs_url":             defaults.LoginLogoTgsURL,
+		"voice_call_policy":              defaults.VoiceCallPolicy,
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -459,12 +466,20 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			out.SMSExtNo = v
 		case "login_logo_tgs_url":
 			out.LoginLogoTgsURL = v
+		case "voice_call_policy":
+			if strings.TrimSpace(v) != "" {
+				out.VoiceCallPolicy = models.NormalizeVoiceCallPolicy(v)
+			}
 		}
 	}
+	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
+	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
 	return out, rows.Err()
 }
 
 func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSettings) error {
+	set.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(set)
+	set.Features.VoiceCallPolicy = set.VoiceCallPolicy
 	featBytes, _ := json.Marshal(set.Features)
 	groupDays := set.GroupMessageRetentionDays
 	if groupDays < 0 {
@@ -496,6 +511,7 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"sms_template":                   set.SMSTemplate,
 		"sms_extno":                      set.SMSExtNo,
 		"login_logo_tgs_url":             set.LoginLogoTgsURL,
+		"voice_call_policy":              set.VoiceCallPolicy,
 	}
 	allowEmpty := map[string]bool{
 		"features_json":      true,
@@ -1134,24 +1150,25 @@ func (s *PostgresStore) UpsertMTProtoAuthKey(ctx context.Context, k *models.MTPr
 		k.Layer = 236
 	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, perm_auth_key_id, user_uid, layer, updated_at)
-		VALUES ($1, $2, $3, $4, $5, NOW())
+		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, perm_auth_key_id, is_temp, user_uid, layer, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW())
 		ON CONFLICT (auth_key_id) DO UPDATE SET
 			auth_key = EXCLUDED.auth_key,
 			perm_auth_key_id = CASE WHEN EXCLUDED.perm_auth_key_id <> 0 THEN EXCLUDED.perm_auth_key_id ELSE mtproto_auth_keys.perm_auth_key_id END,
+			is_temp = mtproto_auth_keys.is_temp OR EXCLUDED.is_temp,
 			user_uid = CASE WHEN EXCLUDED.user_uid <> '' THEN EXCLUDED.user_uid ELSE mtproto_auth_keys.user_uid END,
 			layer = EXCLUDED.layer,
 			updated_at = NOW()
 		RETURNING updated_at
-	`, k.AuthKeyID, k.AuthKey, k.PermAuthKeyID, k.UserUID, k.Layer).Scan(&k.UpdatedAt)
+	`, k.AuthKeyID, k.AuthKey, k.PermAuthKeyID, k.IsTemp, k.UserUID, k.Layer).Scan(&k.UpdatedAt)
 }
 
 func (s *PostgresStore) GetMTProtoAuthKey(ctx context.Context, authKeyID int64) (*models.MTProtoAuthKey, error) {
 	var k models.MTProtoAuthKey
 	err := s.pool.QueryRow(ctx, `
-		SELECT auth_key_id, auth_key, perm_auth_key_id, user_uid, layer, updated_at
+		SELECT auth_key_id, auth_key, perm_auth_key_id, COALESCE(is_temp, FALSE), user_uid, layer, updated_at
 		FROM mtproto_auth_keys WHERE auth_key_id = $1
-	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.PermAuthKeyID, &k.UserUID, &k.Layer, &k.UpdatedAt)
+	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.PermAuthKeyID, &k.IsTemp, &k.UserUID, &k.Layer, &k.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

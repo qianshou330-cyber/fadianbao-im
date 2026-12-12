@@ -143,18 +143,33 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			updPrefix = strings.TrimRight(g.cfg.PublicAPIURL, "/") + "/downloads/tdesktop"
 		}
 		thisDC := g.sessionDC(r)
+		dcOptions := []tg.DCOption{
+			{ID: 1, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
+			{ID: 2, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
+			{ID: 3, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
+			{ID: 4, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
+			{ID: 5, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
+		}
+		for _, ep := range g.currentRouteEndpoints() {
+			host := strings.TrimSpace(ep.MTProtoHost)
+			if host == "" || ep.MTProtoPort <= 0 {
+				continue
+			}
+			if host == g.publicHost && ep.MTProtoPort == g.publicPort {
+				continue
+			}
+			dcOptions = append(dcOptions, tg.DCOption{
+				ID:        thisDC,
+				IPAddress: host,
+				Port:      ep.MTProtoPort,
+			})
+		}
 		cfg := &tg.Config{
-			Date:     now,
-			Expires:  now + 3600,
-			TestMode: false,
-			ThisDC:   thisDC,
-			DCOptions: []tg.DCOption{
-				{ID: 1, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-				{ID: 2, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-				{ID: 3, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-				{ID: 4, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-				{ID: 5, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-			},
+			Date:      now,
+			Expires:   now + 3600,
+			TestMode:  false,
+			ThisDC:    thisDC,
+			DCOptions: dcOptions,
 			DCTxtDomainName:         "fadianbao.local",
 			ChatSizeMax:             50000,
 			MegagroupSizeMax:        50000,
@@ -170,7 +185,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			EditTimeLimit:           86400 * 365,
 			RevokeTimeLimit:         86400 * 365,
 			RevokePmTimeLimit:       86400 * 365,
-			RevokePmInbox:           true,
+			RevokePmInbox:           false,
 			RatingEDecay:            2419200,
 			StickersRecentLimit:     50,
 			ChannelsReadMediaPeriod: 604800,
@@ -642,11 +657,21 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.UpdateUserPasswordHash(r.ctx, me.UID, string(hashed)); err != nil {
 			return nil, true, tgerr.New(500, "PASSWORD_UPDATE_FAILED")
 		}
+		_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
+		curPermKey := g.permKeyForAuthKey(r.session.AuthKeyID64)
+		if curDBSid == "" && curPermKey != 0 {
+			curDBSid = mtSessionIDForPermKey(curPermKey)
+		}
+		_ = g.store.RevokeOtherSessions(r.ctx, me.UID, curDBSid)
+		if g.hub != nil {
+			g.hub.KickOtherSessions(me.UID, curDBSid, "password_changed")
+		}
+		g.kickOtherUserSessionsByPermKey(r.ctx, me.UID, curPermKey, r.session)
 		g.sendServiceNotification(
 			r.ctx,
 			me.UID,
 			"登录密码已修改",
-			"您的发电报账号登录密码已成功修改。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
+			"您的发电报账号登录密码已成功修改，其他设备的登录会话已自动下线。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
 			false,
 		)
 		return &tg.BoolTrue{}, true, nil
@@ -689,27 +714,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return g.buildAvailableEffects(g.sessionDC(r), req.Hash), true, nil
 
-	// Voice / Video Call RPCs: respect global Admin feature flags (NO admin bypass!) and return clean MTProto errors
-	case tg.PhoneGetCallConfigRequestTypeID:
-		var req tg.PhoneGetCallConfigRequest
-		_ = req.Decode(r.buf)
-		return &tg.DataJSON{Data: "{}"}, true, nil
-
-	case tg.PhoneRequestCallRequestTypeID:
-		me, err := g.requireAuth(r)
-		if err != nil {
-			return nil, true, err
-		}
-		var req tg.PhoneRequestCallRequest
-		_ = req.Decode(r.buf)
-		if req.Video && !g.isFeatureAllowed(r.ctx, me, "allow_video_call") {
-			return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
-		}
-		if !req.Video && !g.isFeatureAllowed(r.ctx, me, "allow_voice_call") {
-			return nil, true, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
-		}
-		return nil, true, tgerr.New(400, "CALL_PROTOCOL_UNSUPPORTED")
-
+	// 1-on-1 Voice/Video Call RPCs are handled in handlers_calls.go. Group call RPCs below remain gated by allow_group_call.
 	case tg.PhoneCreateGroupCallRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
@@ -1541,11 +1546,13 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		settings = storeDefaultSettings()
 	}
 	f := settings.Features
+	userRole := models.RoleMember
 	isAdmin := false
 	usernameLocked := false
 	adminInviteCode := ""
 	if uid := r.session.getUserUID(); uid != "" {
 		if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+			userRole = u.Role
 			if models.IsAdminRole(u.Role) {
 				isAdmin = true
 				if inv, err := g.store.EnsureAdminInviteCode(r.ctx, u.UID); err == nil && inv != nil {
@@ -1563,6 +1570,9 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		}
 		return v
 	}
+	voicePolicy := models.EffectiveVoiceCallPolicy(settings)
+	canInitiateVoice := models.CanInitiateVoiceCall(settings, userRole)
+	canReceiveAdminCall := models.CanReceiveAdminVoiceCall(settings)
 
 	insecureHosts := api.CollectMiniAppInsecureHosts(r.ctx, g.store)
 	insecureHostValues := make([]tg.JSONValueClass, 0, len(insecureHosts))
@@ -1617,7 +1627,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.3.0"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.5.0"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
@@ -1628,8 +1638,10 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_private_retention_days", Value: &tg.JSONNumber{Value: float64(settings.PrivateMessageRetentionDays)}},
 		{Key: "fdb_login_logo_tgs_url", Value: &tg.JSONString{Value: settings.LoginLogoTgsURL}},
 		{Key: "fdb_miniapp_insecure_hosts", Value: &tg.JSONArray{Value: insecureHostValues}},
+		{Key: "fdb_voice_call_policy", Value: &tg.JSONString{Value: voicePolicy}},
+		{Key: "fdb_allow_incoming_admin_call", Value: &tg.JSONBool{Value: canReceiveAdminCall}},
 
-		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig; call flags are global without admin bypass)
+		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig; call flags are policy-driven without blind bypass)
 		{Key: "fdb_allow_send_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendImage)}},
 		{Key: "fdb_allow_send_original_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendOriginalImage)}},
 		{Key: "fdb_allow_send_file", Value: &tg.JSONBool{Value: flagBool(f.AllowSendFile)}},
@@ -1637,7 +1649,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_send_video", Value: &tg.JSONBool{Value: flagBool(f.AllowSendVideo)}},
 		{Key: "fdb_allow_stickers_and_gif", Value: &tg.JSONBool{Value: flagBool(f.AllowStickersAndGIF)}},
 		{Key: "fdb_allow_link_preview", Value: &tg.JSONBool{Value: flagBool(f.AllowLinkPreview)}},
-		{Key: "fdb_allow_voice_call", Value: &tg.JSONBool{Value: f.AllowVoiceCall}},
+		{Key: "fdb_allow_voice_call", Value: &tg.JSONBool{Value: canInitiateVoice}},
 		{Key: "fdb_allow_video_call", Value: &tg.JSONBool{Value: f.AllowVideoCall}},
 		{Key: "fdb_allow_screen_share", Value: &tg.JSONBool{Value: flagBool(f.AllowScreenShare)}},
 		{Key: "fdb_allow_typing_indicator", Value: &tg.JSONBool{Value: flagBool(f.AllowTypingIndicator)}},
@@ -1693,6 +1705,7 @@ func storeDefaultSettings() models.SystemSettings {
 		RegistrationMode:            models.RegModeInviteOnly,
 		AntiRecallPolicy:            models.PolicyAllUsers,
 		BroadcastPolicy:             models.PolicyAllUsers,
+		VoiceCallPolicy:             models.VoiceCallPolicyAdminToMember,
 		AdminBypassFlags:            true,
 		InviteGreetingTemplate:      models.DefaultInviteGreetingTemplate,
 		GroupMessageRetentionDays:   3,

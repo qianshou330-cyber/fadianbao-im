@@ -340,48 +340,47 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 		sess.LastActiveAt = now
 	}
 	cp := *sess
+	if prev, ok := m.sessions[sess.SessionID]; ok && prev != nil {
+		if cp.DeviceName == "" {
+			cp.DeviceName = prev.DeviceName
+		}
+		if cp.Platform == "" {
+			cp.Platform = prev.Platform
+		}
+		if cp.SystemVersion == "" {
+			cp.SystemVersion = prev.SystemVersion
+		}
+		if cp.AppVersion == "" {
+			cp.AppVersion = prev.AppVersion
+		}
+		if cp.IPAddr == "" {
+			cp.IPAddr = prev.IPAddr
+		}
+		if cp.PermAuthKeyID == 0 {
+			cp.PermAuthKeyID = prev.PermAuthKeyID
+		}
+		if cp.ConfirmedAt == nil {
+			cp.ConfirmedAt = prev.ConfirmedAt
+		}
+	}
+	cp.RevokedAt = nil
 	m.sessions[sess.SessionID] = &cp
 	if sess.UID != "" {
-		// Retain at most 3 concurrent active sessions per (uid, platform, device_name).
-		if sess.Platform != "" && sess.DeviceName != "" {
-			var sameDev []*models.UserSession
-			for _, existing := range m.sessions {
-				if existing.UID == sess.UID && existing.RevokedAt == nil &&
-					existing.Platform == sess.Platform && existing.DeviceName == sess.DeviceName {
-					sameDev = append(sameDev, existing)
-				}
-			}
-			if len(sameDev) > 3 {
-				sort.Slice(sameDev, func(i, j int) bool {
-					if !sameDev[i].LastActiveAt.Equal(sameDev[j].LastActiveAt) {
-						return sameDev[i].LastActiveAt.After(sameDev[j].LastActiveAt)
-					}
-					return sameDev[i].CreatedAt.After(sameDev[j].CreatedAt)
-				})
-				for _, old := range sameDev[3:] {
-					if old.SessionID == sess.SessionID {
-						continue
-					}
-					t := now
-					old.RevokedAt = &t
-				}
-			}
-		}
-		// Cap active sessions per user at 20 (revoke oldest excess).
+		// Generous 50-session-per-user cap (no silent 3-same-device eviction).
 		var active []*models.UserSession
 		for _, s := range m.sessions {
 			if s.UID == sess.UID && s.RevokedAt == nil {
 				active = append(active, s)
 			}
 		}
-		if len(active) > 20 {
+		if len(active) > 50 {
 			sort.Slice(active, func(i, j int) bool {
 				if !active[i].LastActiveAt.Equal(active[j].LastActiveAt) {
 					return active[i].LastActiveAt.After(active[j].LastActiveAt)
 				}
 				return active[i].CreatedAt.After(active[j].CreatedAt)
 			})
-			for _, old := range active[20:] {
+			for _, old := range active[50:] {
 				if old.SessionID == sess.SessionID {
 					continue
 				}
@@ -396,7 +395,7 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 func (m *MemoryStore) ListSessions(_ context.Context, uid string) ([]models.UserSession, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	cutoff := time.Now().Add(-14 * 24 * time.Hour)
+	cutoff := time.Now().Add(-365 * 24 * time.Hour)
 	var out []models.UserSession
 	for _, s := range m.sessions {
 		if s.UID == uid && s.RevokedAt == nil && !s.LastActiveAt.Before(cutoff) {
@@ -477,7 +476,7 @@ func (m *MemoryStore) IsSessionRevoked(_ context.Context, sessionID string) (boo
 	defer m.mu.RUnlock()
 	s, ok := m.sessions[sessionID]
 	if !ok {
-		return false, nil
+		return true, nil
 	}
 	return s.RevokedAt != nil, nil
 }

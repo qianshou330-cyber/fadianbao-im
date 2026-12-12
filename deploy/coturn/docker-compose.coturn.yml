@@ -1,0 +1,29 @@
+# FaDianBao (发电报) v4.5 Dedicated Coturn STUN/TURN Relay (RFC 8489 Dynamic HMAC-SHA1 Credentials)
+# Configure TURN_SECRET, TURN_REALM, and TURN_EXTERNAL_IP via environment variables or .env (NEVER commit real secrets/IPs).
+services:
+  coturn:
+    image: coturn/coturn:4.6.2-alpine
+    container_name: fdb-coturn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--listening-port=${TURN_PORT:-3478}"
+      - "--tls-listening-port=${TURN_TLS_PORT:-5349}"
+      - "--min-port=${TURN_MIN_PORT:-49160}"
+      - "--max-port=${TURN_MAX_PORT:-49200}"
+      - "--realm=${TURN_REALM:-turn.example.invalid}"
+      - "--external-ip=${TURN_EXTERNAL_IP:?Set TURN_EXTERNAL_IP to the public IP of this TURN relay}"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_SECRET:?Set TURN_SECRET matching server TURN_SECRET}"
+      - "--fingerprint"
+      - "--no-multicast-peers"
+      - "--no-loopback-peers"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+      - "--stale-nonce=600"
+      - "--total-quota=500"
+      - "--user-quota=12"

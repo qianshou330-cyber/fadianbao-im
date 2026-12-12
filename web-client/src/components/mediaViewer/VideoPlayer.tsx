@@ -351,7 +351,7 @@ const VideoPlayer = ({
   });
 
   const wrapperStyle = posterSize && `width: ${posterSize.width}px; height: ${posterSize.height}px`;
-  const videoStyle = `background-image: url(${posterData})`;
+  const videoStyle = posterData ? `background-image: url(${posterData})` : undefined;
 
   return (
     <div
@@ -375,6 +375,7 @@ const VideoPlayer = ({
           ref={videoRef}
           autoPlay={IS_TOUCH_ENV}
           controlsList="nodownload"
+          crossOrigin="anonymous"
           playsInline
           loop={isLooped}
           // This is to force autoplaying on mobiles

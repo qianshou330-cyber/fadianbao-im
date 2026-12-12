@@ -23,6 +23,7 @@ jobs:
         id: triage
         env:
           FDB_ADMIN_API_BASE: ${{ secrets.FDB_ADMIN_API_BASE }}
+          FDB_WATCHDOG_TOKEN: ${{ secrets.FDB_WATCHDOG_TOKEN }}
           FDB_ADMIN_USER: ${{ secrets.FDB_ADMIN_USER }}
           FDB_ADMIN_PASS: ${{ secrets.FDB_ADMIN_PASS }}
         run: |
@@ -78,24 +79,27 @@ jobs:
               return s
 
           api_base = (os.environ.get("FDB_ADMIN_API_BASE") or "").strip().rstrip("/")
+          watchdog_token = (os.environ.get("FDB_WATCHDOG_TOKEN") or "").strip()
           admin_user = (os.environ.get("FDB_ADMIN_USER") or "").strip()
           admin_pass = (os.environ.get("FDB_ADMIN_PASS") or "").strip()
 
-          if not api_base or not admin_user or not admin_pass:
+          if not api_base or (not watchdog_token and (not admin_user or not admin_pass)):
               write_summary(
                   "### 每日健康巡检已跳过（未配置 Secrets）\n\n"
-                  "尚未在仓库 Secrets 中配置完整的 `FDB_ADMIN_API_BASE`、`FDB_ADMIN_USER`、`FDB_ADMIN_PASS`，本次巡检安全退出。"
+                  "尚未在仓库 Secrets 中配置 `FDB_ADMIN_API_BASE` 及 `FDB_WATCHDOG_TOKEN`（或备用管理员凭据），本次巡检安全退出。"
               )
               set_output("needs_issue", "false")
               sys.exit(0)
 
-          def http_json(method: str, url: str, token: str = "", payload=None, timeout: int = 20):
+          def http_json(method: str, url: str, token: str = "", wd_token: str = "", payload=None, timeout: int = 20):
               headers = {"Accept": "application/json", "User-Agent": "FaDianBao-Daily-Health-Triage/1.0"}
               body = None
               if payload is not None:
                   headers["Content-Type"] = "application/json"
                   body = json.dumps(payload).encode("utf-8")
-              if token:
+              if wd_token:
+                  headers["X-Watchdog-Token"] = wd_token
+              elif token:
                   headers["Authorization"] = f"Bearer {token}"
               req = urllib.request.Request(url, data=body, headers=headers, method=method)
               with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -107,22 +111,24 @@ jobs:
           time_label = now_cst.strftime("%Y-%m-%d %H:%M:%S UTC+8")
 
           try:
-              login_res = http_json(
-                  "POST",
-                  f"{api_base}/api/v1/auth/login",
-                  payload={
-                      "username": admin_user,
-                      "password": admin_pass,
-                      "device_name": "GitHub Actions Daily Health Triage",
-                      "platform": "admin_web",
-                  },
-              )
-              token = str(login_res.get("token") or "").strip()
-              if not token:
-                  raise RuntimeError("管理端登录未返回有效令牌")
+              token = ""
+              if not watchdog_token:
+                  login_res = http_json(
+                      "POST",
+                      f"{api_base}/api/v1/auth/login",
+                      payload={
+                          "username": admin_user,
+                          "password": admin_pass,
+                          "device_name": "GitHub Actions Daily Health Triage",
+                          "platform": "admin_web",
+                      },
+                  )
+                  token = str(login_res.get("token") or "").strip()
+                  if not token:
+                      raise RuntimeError("管理端登录未返回有效令牌")
 
-              overview = http_json("GET", f"{api_base}/api/v1/admin/health/overview", token=token)
-              issues_res = http_json("GET", f"{api_base}/api/v1/admin/health/issues?status=open", token=token)
+              overview = http_json("GET", f"{api_base}/api/v1/admin/health/overview", token=token, wd_token=watchdog_token)
+              issues_res = http_json("GET", f"{api_base}/api/v1/admin/health/issues?status=open", token=token, wd_token=watchdog_token)
           except Exception as exc:
               err_text = sanitize(str(exc), 240)
               report_md = (

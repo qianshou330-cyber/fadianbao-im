@@ -250,6 +250,52 @@
   }
 }
 
+.FdbAuth__appOtpBanner {
+  padding: 0.7rem 0.9rem;
+  border-radius: 0.75rem;
+  background: rgba(51, 144, 236, 0.09);
+  border: 1px solid rgba(51, 144, 236, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.FdbAuth__appOtpTitle {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--color-primary, #3390ec);
+}
+
+.FdbAuth__appOtpDesc {
+  font-size: 0.775rem;
+  color: var(--color-text-secondary, #5f6368);
+  line-height: 1.45;
+}
+
+.FdbAuth__fallbackSmsBtn {
+  width: 100%;
+  min-height: 2.6rem;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid rgba(51, 144, 236, 0.35);
+  border-radius: 0.75rem;
+  background: rgba(51, 144, 236, 0.06);
+  color: var(--color-primary, #3390ec);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: rgba(51, 144, 236, 0.13);
+    border-color: rgba(51, 144, 236, 0.55);
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+}
+
 .FdbAuth__switchRow {
   display: flex;
   align-items: center;

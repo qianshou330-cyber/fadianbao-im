@@ -21,8 +21,10 @@ import (
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/config"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/routesign"
 	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wshub"
+	"path/filepath"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/clock"
@@ -90,6 +92,36 @@ type Gateway struct {
 	slowModeMu       sync.Mutex
 	slowModeLastSent map[string]time.Time // "groupID:uid" -> last message time
 
+	// v4.5 (Round 9): cached absMediaDir, PROXY/conn/DH hardening, revocation, throttled touch, routes & voice calls
+	absMediaDir      string
+	trustedProxyNets []*net.IPNet
+	maxConns         int
+	maxConnsPerIP    int
+	handshakeTimeout time.Duration
+	idleReadTimeout  time.Duration
+	kickFlushDelay   time.Duration
+
+	connGuardMu     sync.Mutex
+	activeConns     int
+	activeConnsByIP map[string]int
+	dhRateByIP      map[string][]time.Time
+
+	revokedMu       sync.RWMutex
+	revokedPermKeys map[int64]time.Time
+	revokedSessions map[string]time.Time
+
+	sessionTouchMu   sync.Mutex
+	sessionLastTouch map[string]time.Time
+
+	routesMu        sync.RWMutex
+	routesMtime     time.Time
+	routesEndpoints []routesign.Endpoint
+
+	callsMu     sync.Mutex
+	activeCalls map[int64]*mtPhoneCall
+	callByUser  map[string]int64
+	callSeq     atomic.Int64
+
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
@@ -122,6 +154,8 @@ type authKeyEntry struct {
 	Key           crypto.AuthKey
 	KeyID64       int64
 	PermAuthKeyID int64 // non-zero when this is a PFS temporary key bound to a permanent key
+	IsTemp        bool
+	ExpiresIn     int
 	UserUID       string
 	Layer         int
 	Salt          int64
@@ -333,6 +367,7 @@ func (p *connMediaPool) wait() {
 type reqCtx struct {
 	ctx       context.Context
 	session   *liveSession
+	reqConn   *mtConn
 	msgID     int64
 	buf       *bin.Buffer
 	mediaPool *connMediaPool
@@ -423,6 +458,21 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		pubPort = 18802
 	}
 
+	absMediaDir := ""
+	if strings.TrimSpace(cfg.MediaDir) != "" {
+		if abs, err := filepath.Abs(cfg.MediaDir); err == nil {
+			absMediaDir = abs
+		}
+	}
+	maxConns := cfg.MTProtoMaxConns
+	if maxConns <= 0 {
+		maxConns = 10000
+	}
+	maxConnsPerIP := cfg.MTProtoMaxConnsPerIP
+	if maxConnsPerIP <= 0 {
+		maxConnsPerIP = 64
+	}
+
 	g := &Gateway{
 		cfg:              cfg,
 		store:            st,
@@ -454,15 +504,35 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		dbStickerByShort: make(map[string]models.StickerPack),
 		qrLoginTokens:    make(map[string]*qrLoginEntry),
 		slowModeLastSent: make(map[string]time.Time),
+		absMediaDir:      absMediaDir,
+		trustedProxyNets: parseTrustedCIDRs(cfg.TrustedProxyCIDRs),
+		maxConns:         maxConns,
+		maxConnsPerIP:    maxConnsPerIP,
+		handshakeTimeout: defaultMTProtoHandshakeTimeout,
+		idleReadTimeout:  defaultMTProtoIdleReadTimeout,
+		kickFlushDelay:   defaultKickFlushDelay,
+		activeConnsByIP:  make(map[string]int),
+		dhRateByIP:       make(map[string][]time.Time),
+		revokedPermKeys:  make(map[int64]time.Time),
+		revokedSessions:  make(map[string]time.Time),
+		sessionLastTouch: make(map[string]time.Time),
+		activeCalls:      make(map[int64]*mtPhoneCall),
+		callByUser:       make(map[string]int64),
 	}
 	g.lastUploadSweep.Store(time.Now().Unix())
 	g.ptsCounter.Store(100)
 	g.seqCounter.Store(1)
 	g.qtsCounter.Store(0)
+	g.callSeq.Store(time.Now().UnixNano() & 0x7fffffffff)
+	g.loadSignedRoutesFile()
 
 	g.idMap.SeedFromStore(context.Background(), st)
 	if hub != nil {
 		hub.AddEventListener(g.onHubEvent)
+	}
+	if apiSrv != nil {
+		apiSrv.SetMTProtoOnlineChecker(g.IsUserOnline)
+		apiSrv.SetMTProtoCallBridge(g)
 	}
 	return g, nil
 }
@@ -539,6 +609,13 @@ func (g *Gateway) isFeatureAllowed(ctx context.Context, me *models.User, key str
 	settings, err := g.store.GetSettings(ctx)
 	if err != nil {
 		return true
+	}
+	if key == "allow_voice_call" {
+		role := models.RoleMember
+		if me != nil {
+			role = me.Role
+		}
+		return models.CanInitiateVoiceCall(settings, role)
 	}
 	if !models.IsGlobalNonBypassFlag(key) && me != nil && models.IsAdminRole(me.Role) && settings.AdminBypassFlags {
 		return true
@@ -771,16 +848,33 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 	}
 }
 
+// HandleRawConn accepts an incoming raw TCP or WebSocket-wrapped net.Conn into the MTProto 2.0 gateway.
+func (g *Gateway) HandleRawConn(ctx context.Context, raw net.Conn) {
+	g.handleRawConn(ctx, raw)
+}
+
 func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 	defer raw.Close()
 
-	conn, protoName, err := acceptMTProtoConn(raw)
+	conn, protoName, err := acceptMTProtoConnWithOptions(raw, acceptOptions{
+		handshakeTimeout: g.handshakeTimeout,
+		idleReadTimeout:  g.idleReadTimeout,
+		trustedProxyFn:   g.isTrustedProxyAddr,
+	})
 	if err != nil {
 		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 			log.Printf("[mtproto] accept failed remote=%s err=%v", raw.RemoteAddr(), err)
 		}
 		return
 	}
+	clientIP := remoteIPFromAddr(conn.RemoteAddr())
+	if !g.acquireConnSlot(clientIP) {
+		log.Printf("[mtproto] connection cap exceeded remote=%s", clientIP)
+		_ = conn.Close()
+		return
+	}
+	defer g.releaseConnSlot(clientIP)
+
 	connCtx, cancelConn := context.WithCancel(ctx)
 	mediaPool := newConnMediaPool(connMediaWorkerPoolSize)
 	connSessions := make(map[sessionKey]struct{})
@@ -797,8 +891,8 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 	b := new(bin.Buffer)
 	for {
 		b.Reset()
-		if err := buffered.Recv(ctx, b); err != nil {
-			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
+		if err := buffered.Recv(connCtx, b); err != nil {
+			if !errors.Is(err, io.EOF) && connCtx.Err() == nil {
 				// Normal client disconnect or idle close
 			}
 			return
@@ -818,37 +912,34 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			if isUnencryptedMsgsAck(b.Buf) {
 				continue
 			}
+			if !g.allowDHExchange(clientIP) {
+				log.Printf("[mtproto] dh rate limit exceeded remote=%s", clientIP)
+				return
+			}
 			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange
-			// (also cleanly handles Telegram Desktop's fake req_pq liveness probe on every new TCP socket,
-			// Android tgnet's unencrypted msgs_ack + negative media-temp DC IDs, and iOS MTProtoKit).
 			connDC := conn.dcID
 			if connDC <= 0 {
 				connDC = g.dcID
 			}
 			buffered.push(b.Copy())
-			res, err := g.runServerDHExchange(ctx, buffered, connDC)
+			res, err := g.runServerDHExchange(connCtx, buffered, connDC)
 			if err != nil {
-				// Official Telegram Desktop sends a fake req_pq ping on every new TCP connection
-				// and immediately follows with an encrypted frame once resPQ arrives.
-				// Replay that frame directly into the main loop instead of replying -404.
 				var unexp *exchange.UnexpectedEncryptedError
 				if errors.As(err, &unexp) {
 					buffered.push(unexp.Frame)
 					continue
 				}
-				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
-					// Normal close of a speculative/losing fake req_pq probe socket
+				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || connCtx.Err() != nil {
 					return
 				}
 				var netErr net.Error
 				if errors.As(err, &netErr) && netErr.Timeout() {
-					// Idle warm connection after fake req_pq liveness reply; return to main packet loop
 					continue
 				}
 				log.Printf("[mtproto] dh exchange failed remote=%s proto=%s dc=%d err=%v", conn.RemoteAddr(), protoName, connDC, err)
 				var exErr *exchange.ServerExchangeError
 				if errors.As(err, &exErr) {
-					_ = g.sendProtoError(ctx, conn, exErr.Code)
+					_ = g.sendProtoError(connCtx, conn, exErr.Code)
 					return
 				}
 				return
@@ -856,14 +947,19 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			if conn.dcID <= 0 && res.NegotiatedDC >= 1 && res.NegotiatedDC <= 5 {
 				conn.dcID = res.NegotiatedDC
 			}
-			entry := g.saveAuthKey(ctx, res.Key, res.ServerSalt)
-			log.Printf("[mtproto] dh ok remote=%s proto=%s dc=%d key=%d", conn.RemoteAddr(), protoName, res.NegotiatedDC, entry.KeyID64)
+			entry := g.saveAuthKeyWithMeta(connCtx, res.Key, res.ServerSalt, res.IsTemp, res.ExpiresIn)
+			log.Printf("[mtproto] dh ok remote=%s proto=%s dc=%d key=%d is_temp=%v", conn.RemoteAddr(), protoName, res.NegotiatedDC, entry.KeyID64, entry.IsTemp)
 			continue
 		}
 
-		entry, ok := g.lookupAuthKey(ctx, authKeyID64)
+		entry, ok, lookupErr := g.lookupAuthKey(connCtx, authKeyID64)
+		if lookupErr != nil {
+			// Transient DB/context error: close TCP cleanly so client reconnects instead of wiping auth key via -404!
+			log.Printf("[mtproto] lookupAuthKey transient error key=%d err=%v", authKeyID64, lookupErr)
+			return
+		}
 		if !ok {
-			_ = g.sendProtoError(ctx, conn, codec.CodeAuthKeyNotFound)
+			_ = g.sendProtoError(connCtx, conn, codec.CodeAuthKeyNotFound)
 			continue
 		}
 
@@ -873,22 +969,16 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		}
 		plain, err := g.cipher.Decrypt(entry.Key, encMsg)
 		if err != nil {
+			// Never emit -404 on decrypt corruption/desync; close TCP cleanly so client reconnects safely.
 			log.Printf("[mtproto] decrypt failed remote=%s key=%d err=%v", conn.RemoteAddr(), authKeyID64, err)
-			_ = g.sendProtoError(ctx, conn, codec.CodeAuthKeyNotFound)
-			continue
+			return
 		}
 
 		sess, _ := g.ensureLiveSession(plain.SessionID, entry, conn)
 		connSessions[sess.key()] = struct{}{}
 
-		// MTProto 2.0 spec: when a client sends Salt=0 (notably iOS MTProtoKit's
-		// _bindMtProto time-fix ping when initializing an explicit temporary auth key
-		// before auth.bindTempAuthKey), replying with Pong leaves the client's salt
-		// table empty and livelocks in an infinite ping/pong loop. Return
-		// bad_server_salt (#edab447b, error 48) with sess.Salt so the client adopts
-		// the server salt immediately and proceeds to bind/RPC.
 		if plain.Salt == 0 && sess.Salt != 0 {
-			_ = g.sendEncrypted(ctx, sess, proto.MessageServerResponse, false, &mt.BadServerSalt{
+			_ = g.sendEncryptedOnConn(connCtx, sess, conn, proto.MessageServerResponse, false, &mt.BadServerSalt{
 				BadMsgID:      plain.MessageID,
 				BadMsgSeqno:   int(plain.SeqNo),
 				ErrorCode:     48,
@@ -904,7 +994,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		}
 		sess.mu.Unlock()
 		if needCreated {
-			_ = g.sendEncrypted(ctx, sess, proto.MessageFromServer, true, &mt.NewSessionCreated{
+			_ = g.sendEncryptedOnConn(connCtx, sess, conn, proto.MessageFromServer, true, &mt.NewSessionCreated{
 				FirstMsgID: plain.MessageID,
 				UniqueID:   plain.SessionID ^ plain.MessageID,
 				ServerSalt: sess.Salt,
@@ -915,22 +1005,20 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		rc := &reqCtx{
 			ctx:       withSessionDC(connCtx, g.connDC(sess)),
 			session:   sess,
+			reqConn:   conn,
 			msgID:     plain.MessageID,
 			buf:       &bin.Buffer{Buf: reqData},
 			mediaPool: mediaPool,
 		}
 		if isIdempotentMediaPayload(reqData) {
 			mediaPool.submit(func() {
-				if err := g.dispatchEnvelope(rc); err != nil {
+				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
 					log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
 				}
 			})
 		} else {
-			peekID, _ := rc.buf.PeekID()
-			if peekID != proto.MessageContainerTypeID && peekID != mt.MsgsAckTypeID && peekID != mt.PingRequestTypeID && peekID != mt.PingDelayDisconnectRequestTypeID {
-				mediaPool.wait()
-			}
-			if err := g.dispatchEnvelope(rc); err != nil {
+			// Never block unrelated non-media RPCs (chat/pings/sync) behind in-flight media downloads!
+			if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
 				log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
 			}
 		}
@@ -938,44 +1026,59 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 }
 
 func (g *Gateway) saveAuthKey(ctx context.Context, k crypto.AuthKey, salt int64) *authKeyEntry {
+	return g.saveAuthKeyWithMeta(ctx, k, salt, false, 0)
+}
+
+func (g *Gateway) saveAuthKeyWithMeta(ctx context.Context, k crypto.AuthKey, salt int64, isTemp bool, expiresIn int) *authKeyEntry {
 	id64 := int64(binary.LittleEndian.Uint64(k.ID[:]))
 	if salt == 0 {
 		salt = id64
 	}
 	entry := &authKeyEntry{
-		Key:     k,
-		KeyID64: id64,
-		Layer:   tg.Layer,
-		Salt:    salt,
+		Key:       k,
+		KeyID64:   id64,
+		IsTemp:    isTemp,
+		ExpiresIn: expiresIn,
+		Layer:     tg.Layer,
+		Salt:      salt,
 	}
 	g.mu.Lock()
 	g.authKeys[id64] = entry
 	g.mu.Unlock()
 
 	if g.store != nil {
-		_ = g.store.UpsertMTProtoAuthKey(ctx, &models.MTProtoAuthKey{
-			AuthKeyID: id64,
-			AuthKey:   k.Value[:],
-			Layer:     tg.Layer,
+		retryDBOnce("saveAuthKey", func() error {
+			return g.store.UpsertMTProtoAuthKey(ctx, &models.MTProtoAuthKey{
+				AuthKeyID: id64,
+				AuthKey:   k.Value[:],
+				IsTemp:    isTemp,
+				Layer:     tg.Layer,
+			})
 		})
 	}
 	return entry
 }
 
-func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry, bool) {
+func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry, bool, error) {
 	g.mu.RLock()
 	if e, ok := g.authKeys[id64]; ok {
 		g.mu.RUnlock()
-		return e, true
+		return e, true, nil
 	}
 	g.mu.RUnlock()
 
 	if g.store == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	rec, err := g.store.GetMTProtoAuthKey(ctx, id64)
-	if err != nil || rec == nil || len(rec.AuthKey) != 256 {
-		return nil, false
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if rec == nil || len(rec.AuthKey) != 256 {
+		return nil, false, nil
 	}
 	var rawKey crypto.Key
 	copy(rawKey[:], rec.AuthKey)
@@ -984,6 +1087,7 @@ func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry,
 		Key:           ak,
 		KeyID64:       id64,
 		PermAuthKeyID: rec.PermAuthKeyID,
+		IsTemp:        rec.IsTemp,
 		UserUID:       rec.UserUID,
 		Layer:         rec.Layer,
 		Salt:          id64,
@@ -993,18 +1097,22 @@ func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry,
 	}
 	// If this is a bound temporary key whose own row lacks user_uid, inherit from permanent key.
 	if entry.UserUID == "" && entry.PermAuthKeyID != 0 && entry.PermAuthKeyID != id64 {
-		if permRec, err := g.store.GetMTProtoAuthKey(ctx, entry.PermAuthKeyID); err == nil && permRec != nil && permRec.UserUID != "" {
+		permRec, pErr := g.store.GetMTProtoAuthKey(ctx, entry.PermAuthKeyID)
+		if pErr != nil && !errors.Is(pErr, store.ErrNotFound) {
+			return nil, false, pErr
+		}
+		if pErr == nil && permRec != nil && permRec.UserUID != "" {
 			entry.UserUID = permRec.UserUID
 		}
 	}
 	g.mu.Lock()
 	if existing, ok := g.authKeys[id64]; ok {
 		g.mu.Unlock()
-		return existing, true
+		return existing, true, nil
 	}
 	g.authKeys[id64] = entry
 	g.mu.Unlock()
-	return entry, true
+	return entry, true, nil
 }
 
 func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, permKeyID int64) {
@@ -1012,7 +1120,7 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 		return
 	}
 	tempKeyID := sess.AuthKeyID64
-	permEntry, _ := g.lookupAuthKey(ctx, permKeyID)
+	permEntry, _, _ := g.lookupAuthKey(ctx, permKeyID)
 
 	var inheritedUID string
 	var propagateToPermUID string
@@ -1046,12 +1154,24 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 	g.mu.Unlock()
 
 	if g.store != nil {
-		_ = g.store.BindMTProtoTempKey(ctx, tempKeyID, permKeyID)
+		retryDBOnce("BindMTProtoTempKey", func() error {
+			return g.store.BindMTProtoTempKey(ctx, tempKeyID, permKeyID)
+		})
 		if inheritedUID != "" {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, tempKeyID, inheritedUID, layer)
+			retryDBOnce("BindMTProtoAuthKeyUser(temp)", func() error {
+				return g.store.BindMTProtoAuthKeyUser(ctx, tempKeyID, inheritedUID, layer)
+			})
 		}
 		if propagateToPermUID != "" {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, propagateToPermUID, layer)
+			retryDBOnce("BindMTProtoAuthKeyUser(perm)", func() error {
+				return g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, propagateToPermUID, layer)
+			})
+		}
+	}
+	// Restore canonical DB session ID for this permanent auth key if it exists in store.
+	if sid := mtSessionIDForPermKey(permKeyID); sid != "" && g.store != nil {
+		if dbSess, err := g.store.GetSessionByID(ctx, sid); err == nil && dbSess != nil {
+			sess.setDBSessionID(sid)
 		}
 	}
 }
@@ -1122,24 +1242,90 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 	}
 	g.mu.Unlock()
 
+	effectivePerm := permKeyID
+	if effectivePerm == 0 {
+		effectivePerm = sess.AuthKeyID64
+	}
+	if uid != "" {
+		g.clearRevoked(effectivePerm, mtSessionIDForPermKey(effectivePerm))
+	}
+
 	if g.store != nil {
 		if uid == "" {
-			effectivePerm := permKeyID
-			if effectivePerm == 0 {
-				effectivePerm = sess.AuthKeyID64
-			}
-			_ = g.store.UnbindMTProtoKeysByPermID(ctx, effectivePerm)
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, "", layer)
+			retryDBOnce("UnbindMTProtoKeysByPermID", func() error {
+				return g.store.UnbindMTProtoKeysByPermID(ctx, effectivePerm)
+			})
+			retryDBOnce("BindMTProtoAuthKeyUser(logout)", func() error {
+				return g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, "", layer)
+			})
 		} else {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, layer)
+			retryDBOnce("BindMTProtoAuthKeyUser(self)", func() error {
+				return g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, layer)
+			})
 			if permKeyID != 0 {
-				_ = g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, layer)
+				retryDBOnce("BindMTProtoAuthKeyUser(perm)", func() error {
+					return g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, layer)
+				})
 			}
 			for _, kid := range siblingTempIDs {
-				_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, uid, layer)
+				k := kid
+				retryDBOnce("BindMTProtoAuthKeyUser(sibling)", func() error {
+					return g.store.BindMTProtoAuthKeyUser(ctx, k, uid, layer)
+				})
 			}
 		}
 	}
+}
+
+// finalizeMTProtoKick marks keys/sessions revoked, nudges live victim sockets with
+// tg.UpdatesTooLong{} so they immediately call updates.getDifference and receive
+// 401 SESSION_REVOKED within <200ms, physically deletes DB keys immediately, and
+// after kickFlushDelay removes RAM authKeys & closes TCP sockets.
+func (g *Gateway) finalizeMTProtoKick(toClose []*liveSession, keyIDsToDelete []int64, dbSessIDs []string, permKeyIDs []int64) {
+	for _, pk := range permKeyIDs {
+		g.markRevoked(pk, mtSessionIDForPermKey(pk))
+	}
+	for _, sid := range dbSessIDs {
+		g.markRevoked(0, sid)
+	}
+	liveWithConn := make([]*liveSession, 0, len(toClose))
+	for _, sess := range toClose {
+		if sess != nil && sess.getConn() != nil {
+			g.pushUpdatesTooLong(sess)
+			liveWithConn = append(liveWithConn, sess)
+		}
+	}
+	cleanupRAMAndSockets := func() {
+		g.mu.Lock()
+		for _, kid := range keyIDsToDelete {
+			delete(g.authKeys, kid)
+		}
+		for _, sess := range toClose {
+			if sess == nil {
+				continue
+			}
+			sk := sess.key()
+			if cur, ok := g.liveSessions[sk]; ok && cur == sess {
+				delete(g.liveSessions, sk)
+			}
+			sess.setUserUID("")
+		}
+		g.mu.Unlock()
+		for _, sess := range toClose {
+			if sess == nil {
+				continue
+			}
+			if c := sess.getConn(); c != nil {
+				_ = c.Close()
+			}
+		}
+	}
+	if len(liveWithConn) == 0 {
+		cleanupRAMAndSockets()
+		return
+	}
+	delay := g.effectiveKickFlushDelay()
+	time.AfterFunc(delay, cleanupRAMAndSockets)
 }
 
 // kickUserSessions immediately revokes all MTProto auth keys (RAM + DB) and closes all active TCP connections for uid.
@@ -1148,26 +1334,165 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 		return 0
 	}
 	var toClose []*liveSession
+	var keyIDs []int64
+	var permIDs []int64
+	var dbSessIDs []string
 	seen := make(map[*liveSession]struct{})
+	seenKeys := make(map[int64]struct{})
+
 	g.mu.Lock()
-	for _, ke := range g.authKeys {
+	for kid, ke := range g.authKeys {
 		if ke.UserUID == uid {
 			ke.UserUID = ""
+			if _, dup := seenKeys[kid]; !dup {
+				seenKeys[kid] = struct{}{}
+				keyIDs = append(keyIDs, kid)
+			}
+			pk := ke.PermAuthKeyID
+			if pk == 0 {
+				pk = kid
+			}
+			permIDs = append(permIDs, pk)
 		}
 	}
 	if m := g.sessionsByUser[uid]; m != nil {
 		for _, sess := range m {
-			sess.setUserUID("")
 			if _, ok := seen[sess]; !ok {
 				seen[sess] = struct{}{}
 				toClose = append(toClose, sess)
+			}
+			_, _, _, _, _, _, sid := sess.getClientMeta()
+			if sid != "" {
+				dbSessIDs = append(dbSessIDs, sid)
+			}
+			pk := g.permKeyForAuthKeyLocked(sess.AuthKeyID64)
+			if pk != 0 {
+				permIDs = append(permIDs, pk)
 			}
 		}
 		delete(g.sessionsByUser, uid)
 	}
 	for _, ls := range g.liveSessions {
 		if ls.getUserUID() == uid {
-			ls.setUserUID("")
+			if _, ok := seen[ls]; !ok {
+				seen[ls] = struct{}{}
+				toClose = append(toClose, ls)
+			}
+			_, _, _, _, _, _, sid := ls.getClientMeta()
+			if sid != "" {
+				dbSessIDs = append(dbSessIDs, sid)
+			}
+			pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
+			if pk != 0 {
+				permIDs = append(permIDs, pk)
+			}
+		}
+	}
+	g.mu.Unlock()
+
+	if g.store != nil {
+		_ = g.store.DeleteMTProtoKeysByUser(ctx, uid)
+	}
+	g.finalizeMTProtoKick(toClose, keyIDs, dbSessIDs, permIDs)
+	return len(toClose)
+}
+
+func (g *Gateway) permKeyForAuthKeyLocked(authKeyID int64) int64 {
+	if authKeyID == 0 {
+		return 0
+	}
+	if ke := g.authKeys[authKeyID]; ke != nil && ke.PermAuthKeyID != 0 {
+		return ke.PermAuthKeyID
+	}
+	return authKeyID
+}
+
+// kickMTProtoSession atomically revokes a single MTProto device session (by dbSessionID and/or permAuthKeyID).
+func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string, permAuthKeyID int64) int {
+	if permAuthKeyID == 0 && sessionID != "" {
+		if parsed, ok := parsePermAuthKeyIDFromSessionID(sessionID); ok {
+			permAuthKeyID = parsed
+		} else if g.store != nil {
+			if dbSess, err := g.store.GetSessionByID(ctx, sessionID); err == nil && dbSess != nil && dbSess.PermAuthKeyID != 0 {
+				permAuthKeyID = dbSess.PermAuthKeyID
+			}
+		}
+	}
+	var toClose []*liveSession
+	var keyIDs []int64
+	var permIDs []int64
+	var dbSessIDs []string
+	if sessionID != "" {
+		dbSessIDs = append(dbSessIDs, sessionID)
+	}
+	if permAuthKeyID != 0 {
+		permIDs = append(permIDs, permAuthKeyID)
+	}
+	seen := make(map[*liveSession]struct{})
+	seenKeys := make(map[int64]struct{})
+
+	g.mu.Lock()
+	for kid, ke := range g.authKeys {
+		match := permAuthKeyID != 0 && (kid == permAuthKeyID || ke.PermAuthKeyID == permAuthKeyID)
+		if !match {
+			continue
+		}
+		ke.UserUID = ""
+		if _, dup := seenKeys[kid]; !dup {
+			seenKeys[kid] = struct{}{}
+			keyIDs = append(keyIDs, kid)
+		}
+	}
+	matchSession := func(ls *liveSession) bool {
+		if ls == nil {
+			return false
+		}
+		_, _, _, _, _, _, sid := ls.getClientMeta()
+		if sessionID != "" && sid == sessionID {
+			return true
+		}
+		if permAuthKeyID != 0 {
+			pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
+			if ls.AuthKeyID64 == permAuthKeyID || pk == permAuthKeyID {
+				return true
+			}
+		}
+		return false
+	}
+	for u, m := range g.sessionsByUser {
+		if uid != "" && u != uid {
+			continue
+		}
+		for sk, ls := range m {
+			if matchSession(ls) {
+				delete(m, sk)
+				if _, ok := seen[ls]; !ok {
+					seen[ls] = struct{}{}
+					toClose = append(toClose, ls)
+				}
+				pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
+				if pk != 0 {
+					permIDs = append(permIDs, pk)
+					if _, dup := seenKeys[ls.AuthKeyID64]; !dup {
+						seenKeys[ls.AuthKeyID64] = struct{}{}
+						keyIDs = append(keyIDs, ls.AuthKeyID64)
+					}
+					if _, dup := seenKeys[pk]; !dup {
+						seenKeys[pk] = struct{}{}
+						keyIDs = append(keyIDs, pk)
+					}
+				}
+			}
+		}
+		if len(m) == 0 {
+			delete(g.sessionsByUser, u)
+		}
+	}
+	for _, ls := range g.liveSessions {
+		if uid != "" && ls.getUserUID() != "" && ls.getUserUID() != uid {
+			continue
+		}
+		if matchSession(ls) {
 			if _, ok := seen[ls]; !ok {
 				seen[ls] = struct{}{}
 				toClose = append(toClose, ls)
@@ -1176,14 +1501,10 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 	}
 	g.mu.Unlock()
 
-	if g.store != nil {
-		_ = g.store.UnbindMTProtoKeysByUser(ctx, uid)
+	if g.store != nil && permAuthKeyID != 0 {
+		_ = g.store.DeleteMTProtoKeysByPermID(ctx, permAuthKeyID)
 	}
-	for _, sess := range toClose {
-		if c := sess.getConn(); c != nil {
-			_ = c.Close()
-		}
-	}
+	g.finalizeMTProtoKick(toClose, keyIDs, dbSessIDs, permIDs)
 	return len(toClose)
 }
 
@@ -1192,26 +1513,38 @@ func (g *Gateway) kickOtherUserSessions(ctx context.Context, uid string, keepSes
 	if uid == "" {
 		return 0
 	}
+	keepPerm := int64(0)
+	if keepSess != nil {
+		keepPerm = g.permKeyForAuthKey(keepSess.AuthKeyID64)
+	}
+	return g.kickOtherUserSessionsByPermKey(ctx, uid, keepPerm, keepSess)
+}
+
+// kickOtherUserSessionsByPermKey revokes and deletes all MTProto keys/sessions of uid except keepPerm (and keepSess).
+func (g *Gateway) kickOtherUserSessionsByPermKey(ctx context.Context, uid string, keepPerm int64, keepSess *liveSession) int {
+	if uid == "" {
+		return 0
+	}
 	var toClose []*liveSession
-	var toUnbindKeys []int64
+	var keyIDs []int64
+	var permIDs []int64
+	var dbSessIDs []string
 	seen := make(map[*liveSession]struct{})
+	seenKeys := make(map[int64]struct{})
 
 	g.mu.Lock()
-	keepPerm := int64(0)
 	keepAuthID := int64(0)
 	if keepSess != nil {
 		keepAuthID = keepSess.AuthKeyID64
-		if cur := g.authKeys[keepAuthID]; cur != nil && cur.PermAuthKeyID != 0 {
-			keepPerm = cur.PermAuthKeyID
-		} else {
-			keepPerm = keepAuthID
+		if keepPerm == 0 {
+			keepPerm = g.permKeyForAuthKeyLocked(keepAuthID)
 		}
 	}
 	isKeptKey := func(authID int64) bool {
-		if keepAuthID == 0 {
+		if keepPerm == 0 && keepAuthID == 0 {
 			return false
 		}
-		if authID == keepAuthID || authID == keepPerm {
+		if (keepAuthID != 0 && authID == keepAuthID) || (keepPerm != 0 && authID == keepPerm) {
 			return true
 		}
 		if ke := g.authKeys[authID]; ke != nil && keepPerm != 0 && ke.PermAuthKeyID == keepPerm {
@@ -1223,19 +1556,33 @@ func (g *Gateway) kickOtherUserSessions(ctx context.Context, uid string, keepSes
 	for kid, ke := range g.authKeys {
 		if ke.UserUID == uid && !isKeptKey(kid) {
 			ke.UserUID = ""
-			toUnbindKeys = append(toUnbindKeys, kid)
+			if _, dup := seenKeys[kid]; !dup {
+				seenKeys[kid] = struct{}{}
+				keyIDs = append(keyIDs, kid)
+			}
+			pk := ke.PermAuthKeyID
+			if pk == 0 {
+				pk = kid
+			}
+			permIDs = append(permIDs, pk)
 		}
 	}
 	if m := g.sessionsByUser[uid]; m != nil {
 		for sk, ls := range m {
-			if ls == keepSess || isKeptKey(ls.AuthKeyID64) {
+			if (keepSess != nil && ls == keepSess) || isKeptKey(ls.AuthKeyID64) {
 				continue
 			}
-			ls.setUserUID("")
 			delete(m, sk)
 			if _, ok := seen[ls]; !ok {
 				seen[ls] = struct{}{}
 				toClose = append(toClose, ls)
+			}
+			_, _, _, _, _, _, sid := ls.getClientMeta()
+			if sid != "" {
+				dbSessIDs = append(dbSessIDs, sid)
+			}
+			if pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64); pk != 0 {
+				permIDs = append(permIDs, pk)
 			}
 		}
 		if len(m) == 0 {
@@ -1243,29 +1590,30 @@ func (g *Gateway) kickOtherUserSessions(ctx context.Context, uid string, keepSes
 		}
 	}
 	for _, ls := range g.liveSessions {
-		if ls == keepSess || isKeptKey(ls.AuthKeyID64) {
+		if (keepSess != nil && ls == keepSess) || isKeptKey(ls.AuthKeyID64) {
 			continue
 		}
 		if ls.getUserUID() == uid {
-			ls.setUserUID("")
 			if _, ok := seen[ls]; !ok {
 				seen[ls] = struct{}{}
 				toClose = append(toClose, ls)
+			}
+			_, _, _, _, _, _, sid := ls.getClientMeta()
+			if sid != "" {
+				dbSessIDs = append(dbSessIDs, sid)
+			}
+			if pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64); pk != 0 {
+				permIDs = append(permIDs, pk)
 			}
 		}
 	}
 	g.mu.Unlock()
 
 	if g.store != nil {
-		for _, kid := range toUnbindKeys {
-			_ = g.store.BindMTProtoAuthKeyUser(ctx, kid, "", tg.Layer)
-		}
+		// SQL batch delete covers offline keys too!
+		_ = g.store.DeleteOtherMTProtoKeysByUser(ctx, uid, keepPerm)
 	}
-	for _, sess := range toClose {
-		if c := sess.getConn(); c != nil {
-			_ = c.Close()
-		}
-	}
+	g.finalizeMTProtoKick(toClose, keyIDs, dbSessIDs, permIDs)
 	return len(toClose)
 }
 
@@ -1338,6 +1686,22 @@ func (g *Gateway) consumeAuthExport(tokKey string) (string, int64, bool) {
 
 func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *mtConn) (*liveSession, bool) {
 	sk := sessionKey{authKeyID: uint64(entry.KeyID64), sessionID: sessionID}
+	effectivePerm := entry.PermAuthKeyID
+	if effectivePerm == 0 {
+		effectivePerm = entry.KeyID64
+	}
+	canonicalSID := mtSessionIDForPermKey(effectivePerm)
+
+	// Restore persisted DBSessionID if the session row exists in DB (avoids false positives for legacy/test sessions).
+	restoredSID := ""
+	if entry.UserUID != "" && canonicalSID != "" && g.store != nil {
+		qctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if dbSess, err := g.store.GetSessionByID(qctx, canonicalSID); err == nil && dbSess != nil {
+			restoredSID = canonicalSID
+		}
+		cancel()
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if existing, ok := g.liveSessions[sk]; ok {
@@ -1349,6 +1713,12 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 			}
 			g.sessionsByUser[entry.UserUID][sk] = existing
 		}
+		if restoredSID != "" {
+			_, _, _, _, _, _, curSID := existing.getClientMeta()
+			if curSID == "" {
+				existing.setDBSessionID(restoredSID)
+			}
+		}
 		return existing, false
 	}
 	sess := &liveSession{
@@ -1359,6 +1729,7 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 		UserUID:     entry.UserUID,
 		Layer:       entry.Layer,
 		Conn:        conn,
+		DBSessionID: restoredSID,
 	}
 	g.liveSessions[sk] = sess
 	if entry.UserUID != "" {
@@ -1389,14 +1760,24 @@ func (g *Gateway) unregisterLiveSession(sk sessionKey, conn *mtConn) {
 }
 
 func (g *Gateway) sendProtoError(ctx context.Context, conn *mtConn, code int32) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	var buf bin.Buffer
 	buf.PutInt32(-code)
 	return conn.Send(ctx, &buf)
 }
 
 func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType proto.MessageType, contentRelated bool, payload bin.Encoder) error {
+	return g.sendEncryptedOnConn(ctx, sess, nil, msgType, contentRelated, payload)
+}
+
+func (g *Gateway) sendEncryptedOnConn(ctx context.Context, sess *liveSession, targetConn *mtConn, msgType proto.MessageType, contentRelated bool, payload bin.Encoder) error {
 	if sess == nil {
 		return errors.New("nil session")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	var plain bin.Buffer
 	if err := payload.Encode(&plain); err != nil {
@@ -1404,7 +1785,13 @@ func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType 
 	}
 	sess.sendMu.Lock()
 	defer sess.sendMu.Unlock()
-	conn := sess.getConn()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	conn := targetConn
+	if conn == nil {
+		conn = sess.getConn()
+	}
 	if conn == nil {
 		return errors.New("nil session")
 	}
@@ -1424,17 +1811,23 @@ func (g *Gateway) sendEncrypted(ctx context.Context, sess *liveSession, msgType 
 }
 
 func (g *Gateway) sendResult(r *reqCtx, obj bin.Encoder) error {
+	if r != nil && r.ctx != nil && r.ctx.Err() != nil {
+		return r.ctx.Err()
+	}
 	var body bin.Buffer
 	if err := obj.Encode(&body); err != nil {
 		return err
 	}
-	return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, true, &proto.Result{
+	return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, true, &proto.Result{
 		RequestMessageID: r.msgID,
 		Result:           body.Raw(),
 	})
 }
 
 func (g *Gateway) sendRPCError(r *reqCtx, code int, msg string) error {
+	if r != nil && r.ctx != nil && r.ctx.Err() != nil {
+		return nil
+	}
 	return g.sendResult(r, &mt.RPCError{
 		ErrorCode:    code,
 		ErrorMessage: msg,
@@ -1449,6 +1842,9 @@ func (g *Gateway) sendBool(r *reqCtx, v bool) error {
 }
 
 func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return errRequestCanceled
+	}
 	if r.buf.Len() < 4 {
 		return nil
 	}
@@ -1464,10 +1860,14 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		for _, m := range container.Messages {
+			if r.ctx != nil && r.ctx.Err() != nil {
+				return errRequestCanceled
+			}
 			bodyCopy := append([]byte(nil), m.Body...)
 			child := &reqCtx{
 				ctx:       r.ctx,
 				session:   r.session,
+				reqConn:   r.reqConn,
 				msgID:     m.ID,
 				buf:       &bin.Buffer{Buf: bodyCopy},
 				mediaPool: r.mediaPool,
@@ -1477,10 +1877,6 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 					_ = g.dispatchEnvelope(child)
 				})
 			} else {
-				childID, _ := child.buf.PeekID()
-				if r.mediaPool != nil && childID != mt.MsgsAckTypeID && childID != mt.PingRequestTypeID && childID != mt.PingDelayDisconnectRequestTypeID {
-					r.mediaPool.wait()
-				}
 				_ = g.dispatchEnvelope(child)
 			}
 		}
@@ -1504,7 +1900,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err := req.Decode(r.buf); err != nil {
 			return err
 		}
-		return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, false, &mt.Pong{
+		return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, false, &mt.Pong{
 			MsgID:  r.msgID,
 			PingID: req.PingID,
 		})
@@ -1514,7 +1910,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err := req.Decode(r.buf); err != nil {
 			return err
 		}
-		return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, false, &mt.Pong{
+		return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, false, &mt.Pong{
 			MsgID:  r.msgID,
 			PingID: req.PingID,
 		})
@@ -1525,7 +1921,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		now := int(time.Now().Unix())
-		return g.sendEncrypted(r.ctx, r.session, proto.MessageServerResponse, false, &mt.FutureSalts{
+		return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, false, &mt.FutureSalts{
 			ReqMsgID: r.msgID,
 			Now:      now,
 			Salts: []mt.FutureSalt{{
@@ -1626,13 +2022,16 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		return g.dispatchEnvelope(r)
 	}
 
-	// Acknowledge receipt of client RPC cleanly
-	_ = g.sendEncrypted(r.ctx, r.session, proto.MessageFromServer, false, &mt.MsgsAck{
+	// Acknowledge receipt of client RPC cleanly on originating socket
+	_ = g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageFromServer, false, &mt.MsgsAck{
 		MsgIDs: []int64{r.msgID},
 	})
 
 	obj, err := g.dispatchRPC(r, id)
 	if err != nil {
+		if errors.Is(err, errRequestCanceled) || (r.ctx != nil && r.ctx.Err() != nil) {
+			return nil
+		}
 		var rpcErr *tgerr.Error
 		if errors.As(err, &rpcErr) {
 			return g.sendRPCError(r, rpcErr.Code, rpcErr.Message)
@@ -1693,16 +2092,66 @@ func (h *initConnectionHeader) decodeHeader(b *bin.Buffer) error {
 }
 
 func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
-	uid := r.session.getUserUID()
-	if uid == "" {
+	if r == nil || r.session == nil {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 	}
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return nil, errRequestCanceled
+	}
+	_, _, _, _, _, _, dbSid := r.session.getClientMeta()
+	permID := g.permKeyForAuthKey(r.session.AuthKeyID64)
+
+	// 1. Instant revocation check (in-memory revoked map or DB revoked_at).
+	if g.isRevokedInMemory(permID, r.session.AuthKeyID64, dbSid) {
+		return nil, tgerr.New(401, "SESSION_REVOKED")
+	}
+	if dbSid != "" && g.store != nil {
+		revoked, err := g.store.IsSessionRevoked(r.ctx, dbSid)
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return nil, errRequestCanceled
+		}
+		if err != nil {
+			return nil, tgerr.New(500, "INTERNAL")
+		}
+		if revoked {
+			g.markRevoked(permID, dbSid)
+			return nil, tgerr.New(401, "SESSION_REVOKED")
+		}
+	}
+
+	// 2. Check bound UID; distinguish unbound PFS temp key (AUTH_KEY_PERM_EMPTY) from unregistered key!
+	uid := r.session.getUserUID()
+	if uid == "" {
+		g.mu.RLock()
+		entry := g.authKeys[r.session.AuthKeyID64]
+		g.mu.RUnlock()
+		if entry != nil && entry.IsTemp && entry.PermAuthKeyID == 0 {
+			return nil, tgerr.New(401, "AUTH_KEY_PERM_EMPTY")
+		}
+		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+	}
+
+	// 3. Load user; distinguish ErrNotFound from canceled ctx or transient DB failures.
 	u, err := g.store.GetUserByUID(r.ctx, uid)
-	if err != nil || u == nil {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return nil, errRequestCanceled
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		return nil, tgerr.New(500, "INTERNAL")
+	}
+	if u == nil {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 	}
 	if u.Status != "active" {
 		return nil, tgerr.New(401, "USER_DEACTIVATED_BAN")
+	}
+
+	// 4. Keep session fresh in DB (throttled to once every 5 minutes per session).
+	if dbSid != "" {
+		g.touchSessionThrottled(r.ctx, dbSid)
 	}
 	return u, nil
 }
@@ -1741,6 +2190,10 @@ func (b *bufferedConn) Recv(ctx context.Context, buf *bin.Buffer) error {
 func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
 	// 0. Official Mini Apps (AttachMenu, WebView, BotApp, PopularAppBots)
 	if res, handled, err := g.handleMiniAppsRPC(r, id); handled {
+		return res, err
+	}
+	// 0b. 1-on-1 E2E Voice Calls (messages.getDhConfig, phone.*)
+	if res, handled, err := g.handleCallsRPC(r, id); handled {
 		return res, err
 	}
 	// 1. System, Config, LangPack & Bootstrap RPCs

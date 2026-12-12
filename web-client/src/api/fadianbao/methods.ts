@@ -52,6 +52,8 @@ import {
 } from './idMap';
 import {
   apiEntitiesToServerEntities,
+  bytesToBase64,
+  decodeBase64OrBytes,
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
@@ -62,12 +64,25 @@ import {
   mapGoTopicToApiTopicWithState,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
+  mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
   mediaUrlRegistry,
   registerDirectStreamUrl,
   registerMediaUrl,
   serverEntitiesToApiEntities,
 } from './mappers';
+import {
+  acceptPhoneCall as phoneCallAcceptDh,
+  confirmPhoneCall as phoneCallConfirmDh,
+  createPhoneCallState as phoneCallCreateState,
+  decodePhoneCallData as phoneCallDecodeData,
+  destroyPhoneCallState as phoneCallDestroyState,
+  drainPhoneCallSignalingData as phoneCallDrainSignaling,
+  encodePhoneCallData as phoneCallEncodeData,
+  requestPhoneCall as phoneCallRequestDh,
+  setPhoneCallSctpEnabled as phoneCallSetSctpEnabled,
+  verifyPhoneCallKeyFingerprint as phoneCallVerifyFingerprint,
+} from '../gramjs/methods/phoneCallState';
 import {
   getInlineMiniAppSvg,
   getMiniAppByBotId,
@@ -272,19 +287,19 @@ async function captureVideoPoster(
       }
       resolve(res);
     };
-    const timer = window.setTimeout(() => finish({}), 2500);
+    const timer = window.setTimeout(() => finish({}), 3500);
     try {
       url = URL.createObjectURL(blob);
       const video = document.createElement('video');
       video.muted = true;
       video.playsInline = true;
-      video.preload = 'metadata';
+      video.preload = 'auto';
       video.src = url;
-      video.onerror = () => {
-        window.clearTimeout(timer);
-        finish({});
-      };
-      video.onloadeddata = () => {
+      let drewFrame = false;
+
+      const drawFrame = () => {
+        if (drewFrame || settled) return;
+        drewFrame = true;
         const vw = video.videoWidth || 640;
         const vh = video.videoHeight || 360;
         const duration = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : undefined;
@@ -310,6 +325,27 @@ async function captureVideoPoster(
         }
         window.clearTimeout(timer);
         finish({ width: vw, height: vh, duration });
+      };
+
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        finish({});
+      };
+      video.onseeked = drawFrame;
+      video.onloadeddata = () => {
+        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+        const seekTarget = dur > 0.12 ? Math.min(0.5, dur / 4) : 0;
+        if (seekTarget > 0.05 && Math.abs(video.currentTime - seekTarget) > 0.05) {
+          try {
+            video.currentTime = seekTarget;
+            // Fallback in case onseeked does not fire for malformed containers
+            window.setTimeout(drawFrame, 1200);
+            return;
+          } catch {
+            // draw current frame directly
+          }
+        }
+        drawFrame();
       };
     } catch {
       window.clearTimeout(timer);
@@ -806,7 +842,7 @@ export async function dispatchFdbMethod(
       ).catch(() => ({ pins: [] }));
 
       const topPin = pinsRes?.pins?.[0];
-      const pinnedMessageId = topPin ? goMsgIdToTgNum(chat.id, topPin.message_id) : undefined;
+      const pinnedMessageId = topPin ? goMsgIdToTgNum(chat.id, topPin.message_id, topPin.pinned_at) : undefined;
 
       if (peer.channelType === 2) {
         const allowViewMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
@@ -2017,7 +2053,7 @@ export async function dispatchFdbMethod(
           if (!todoRes?.todo || !todoRes.message_id) {
             throw new Error('创建待办清单失败');
           }
-          const msgNum = goMsgIdToTgNum(chat.id, todoRes.message_id);
+          const msgNum = goMsgIdToTgNum(chat.id, todoRes.message_id, todoRes.todo.created_at);
           const apiMsg: ApiMessage = {
             id: msgNum,
             chatId: chat.id,
@@ -2274,7 +2310,11 @@ export async function dispatchFdbMethod(
           if (!schedRes?.scheduled) {
             throw new Error('创建定时消息失败');
           }
-          const msgNum = goMsgIdToTgNum(chat.id, `sched_${schedRes.scheduled.id}`);
+          const msgNum = goMsgIdToTgNum(
+            chat.id,
+            `sched_${schedRes.scheduled.id}`,
+            schedRes.scheduled.send_at || sendAtIso,
+          );
           const apiMsg: ApiMessage = {
             id: msgNum,
             chatId: chat.id,
@@ -2293,9 +2333,18 @@ export async function dispatchFdbMethod(
           return undefined;
         }
 
+        const clientRand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+          : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        const clientMessageId = `web_${clientRand}`;
+        if (!payload.message_id) {
+          payload.message_id = clientMessageId;
+        }
+
         const sendRes = await fdbClient.apiFetch<{ message?: GoAuditMessage }>('/api/v1/messages/send', {
           method: 'POST',
           body: JSON.stringify({
+            message_id: clientMessageId,
             channel_id: peer.channelId,
             channel_type: peer.channelType,
             topic_id: topicId || '',
@@ -2348,6 +2397,7 @@ export async function dispatchFdbMethod(
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
         const isPolicyRejection = errCode === 'USER_MUTED'
           || errCode === 'ACCOUNT_FROZEN'
+          || errCode === 'ACCOUNT_BANNED'
           || (err instanceof FdbApiError && err.status === 403);
         const errMsg = errCode === 'ACCOUNT_FROZEN'
           ? '账号已冻结，请联系客服解冻'
@@ -2384,7 +2434,7 @@ export async function dispatchFdbMethod(
       const messages: ApiMessage[] = (res?.scheduled || []).map((sm) => {
         let pay: Record<string, any> = {};
         try { pay = JSON.parse(sm.payload_json || '{}'); } catch { /* ignore */ }
-        const num = goMsgIdToTgNum(chat.id, `sched_${sm.id}`);
+        const num = goMsgIdToTgNum(chat.id, `sched_${sm.id}`, sm.created_at || sm.send_at);
         return {
           id: num,
           chatId: chat.id,
@@ -2754,7 +2804,7 @@ export async function dispatchFdbMethod(
       const chatMap = fdbClient.messagesByChatTgId.get(chat.id);
       const messages = (res?.pins || [])
         .map((pin) => {
-          const num = goMsgIdToTgNum(chat.id, pin.message_id);
+          const num = goMsgIdToTgNum(chat.id, pin.message_id, pin.pinned_at);
           return chatMap?.get(num);
         })
         .filter(Boolean) as ApiMessage[];
@@ -2794,32 +2844,22 @@ export async function dispatchFdbMethod(
       const goMsgIds = msgs
         .map((m) => tgMsgNumToGoId(fromChatId || m.chatId, m.id))
         .filter(Boolean) as string[];
+      if (goMsgIds.length === 0) {
+        fdbClient.showToast('该消息暂不支持转发');
+        return false;
+      }
       try {
-        if (goMsgIds.length > 0) {
-          await fdbClient.apiFetch('/api/v1/messages/forward', {
-            method: 'POST',
-            body: JSON.stringify({
-              message_ids: goMsgIds,
-              from_channel_id: fromPeer?.channelId || '',
-              from_channel_type: fromPeer?.channelType || 1,
-              target_channel_id: toPeer.channelId,
-              target_channel_type: toPeer.channelType,
-              hide_sender: Boolean(p?.withoutAuthor),
-            }),
-          });
-        } else {
-          for (const m of msgs) {
-            const text = m.content?.text?.text || '[转发媒体消息]';
-            await fdbClient.apiFetch('/api/v1/messages/send', {
-              method: 'POST',
-              body: JSON.stringify({
-                channel_id: toPeer.channelId,
-                channel_type: toPeer.channelType,
-                payload: { type: 1, text: `↪️ 转发：${text}` },
-              }),
-            });
-          }
-        }
+        await fdbClient.apiFetch('/api/v1/messages/forward', {
+          method: 'POST',
+          body: JSON.stringify({
+            message_ids: goMsgIds,
+            from_channel_id: fromPeer?.channelId || '',
+            from_channel_type: fromPeer?.channelType || 1,
+            target_channel_id: toPeer.channelId,
+            target_channel_type: toPeer.channelType,
+            hide_sender: Boolean(p?.withoutAuthor),
+          }),
+        });
         return true;
       } catch (err: any) {
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
@@ -2974,9 +3014,25 @@ export async function dispatchFdbMethod(
         };
       }
 
-      const baseKey = url.split('?')[0];
-      let targetUrl = mediaUrlRegistry.get(url)?.url || mediaUrlRegistry.get(baseKey)?.url;
-      let mimeType = mediaUrlRegistry.get(url)?.mimeType || mediaUrlRegistry.get(baseKey)?.mimeType;
+      const [baseKey, rawQuery = ''] = url.split('?');
+      const isThumbSizeLookup = /(?:^|&)size=(?:m|x|s|a|b|c|v)(?:&|$)/i.test(rawQuery);
+      const exactEntry = mediaUrlRegistry.get(url);
+      const baseEntry = mediaUrlRegistry.get(baseKey);
+      let targetUrl = exactEntry?.url;
+      let mimeType = exactEntry?.mimeType;
+
+      if (!targetUrl && baseEntry) {
+        const baseMime = String(baseEntry.mimeType || '').toLowerCase();
+        const isVideoOrAudioBase = baseMime.startsWith('video/')
+          || baseMime.startsWith('audio/')
+          || /\.(?:mp4|mov|m4v|webm|mkv|mp3|ogg|wav|m4a)(?:[?#]|$)/i.test(baseEntry.url || '');
+        // CRITICAL (Module 6): NEVER fall back to a video/* or audio/* file when requesting an image thumbnail!
+        if (isThumbSizeLookup && isVideoOrAudioBase) {
+          return undefined;
+        }
+        targetUrl = baseEntry.url;
+        mimeType = baseEntry.mimeType;
+      }
 
       if (!targetUrl) {
         const stickerMatch = baseKey.match(/^(?:document|sticker|stickerSet)(.+)$/);
@@ -2999,10 +3055,10 @@ export async function dispatchFdbMethod(
         headerMap.Authorization = `Bearer ${fdbClient.token}`;
       }
       const rangeStart = typeof p?.start === 'number' && p.start >= 0 ? Math.floor(p.start) : undefined;
-      const rangeEnd = typeof p?.end === 'number' && p.end > 0 ? Math.floor(p.end) : undefined;
+      const rangeEnd = typeof p?.end === 'number' && p.end >= 0 ? Math.floor(p.end) : undefined;
       if (rangeStart !== undefined) {
-        // Telegram's end is exclusive in progressive callers; HTTP Range end is inclusive
-        const inclusiveEnd = rangeEnd !== undefined && rangeEnd > rangeStart ? rangeEnd - 1 : '';
+        // CRITICAL (Module 6): Service Worker already passes inclusive Range end (`start + partSize - 1`)
+        const inclusiveEnd = rangeEnd !== undefined && rangeEnd >= rangeStart ? rangeEnd : '';
         headerMap.Range = `bytes=${rangeStart}-${inclusiveEnd}`;
       }
 
@@ -3504,7 +3560,7 @@ export async function dispatchFdbMethod(
         };
       } catch (err: any) {
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
-        if (errCode === 'USERNAME_CHANGE_LOCKED' || err?.status === 403) {
+        if (errCode === 'USERNAME_CHANGE_LOCKED') {
           if (fdbClient.currentUser) {
             fdbClient.syncUserProfile({ uid: fdbClient.currentUser.uid, username_locked: true });
           }
@@ -3543,7 +3599,7 @@ export async function dispatchFdbMethod(
         return true;
       } catch (err: any) {
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
-        const isLocked = errCode === 'USERNAME_CHANGE_LOCKED' || err?.status === 403;
+        const isLocked = errCode === 'USERNAME_CHANGE_LOCKED';
         const msg = isLocked
           ? '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员'
           : (err?.message || '修改用户名失败');
@@ -3685,13 +3741,28 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchAuthorizations': {
-      const res = await fdbClient.apiFetch<{ sessions?: GoUserSession[] }>('/api/v1/account/sessions').catch(() => ({ sessions: [] }));
+      const res = await fdbClient.apiFetch<{ sessions?: GoUserSession[]; ttl_days?: number }>('/api/v1/account/sessions').catch(() => ({ sessions: [], ttl_days: 365 }));
       const authorizations: Record<string, any> = {};
       (res?.sessions || []).forEach((s) => {
         const mapped = mapGoSessionToApiSession(s, fdbClient.sessionId);
         authorizations[mapped.hash] = mapped;
       });
-      return { authorizations, ttlDays: 180 };
+      return { authorizations, ttlDays: res?.ttl_days || 365 };
+    }
+
+    case 'changeSessionSettings': {
+      const hash = String(p?.hash || '');
+      if (hash && hash !== '0') {
+        const body: Record<string, any> = {};
+        if (p?.isConfirmed !== undefined) body.confirmed = Boolean(p.isConfirmed);
+        if (p?.areCallsEnabled !== undefined) body.calls_enabled = Boolean(p.areCallsEnabled);
+        if (p?.areSecretChatsEnabled !== undefined) body.secret_chats_enabled = Boolean(p.areSecretChatsEnabled);
+        await fdbClient.apiFetch(`/api/v1/account/sessions/${encodeURIComponent(hash)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        });
+      }
+      return true;
     }
 
     case 'terminateAuthorization': {
@@ -3709,7 +3780,96 @@ export async function dispatchFdbMethod(
       return true;
     }
 
-    // --- 1v1 WebRTC Audio/Video Calls ---
+    // --- 1v1 MTProto Voice Calls (Web <-> Native Android/iOS/Windows via vibecalls) + WebRTC Fallback ---
+    case 'createPhoneCallState': {
+      phoneCallCreateState({
+        isOutgoing: Boolean(p?.isOutgoing),
+        shouldUseSctp: p?.shouldUseSctp ?? true,
+      });
+      return true;
+    }
+
+    case 'setPhoneCallSctpEnabled': {
+      phoneCallSetSctpEnabled(Boolean(args[0] ?? p));
+      return true;
+    }
+
+    case 'destroyPhoneCallState': {
+      phoneCallDestroyState();
+      return true;
+    }
+
+    case 'requestPhoneCall': {
+      return phoneCallRequestDh(p);
+    }
+
+    case 'acceptPhoneCall': {
+      return phoneCallAcceptDh(p);
+    }
+
+    case 'confirmPhoneCall': {
+      return phoneCallConfirmDh(p);
+    }
+
+    case 'verifyPhoneCallKeyFingerprint': {
+      phoneCallVerifyFingerprint(p);
+      return true;
+    }
+
+    case 'encodePhoneCallData': {
+      return phoneCallEncodeData(p);
+    }
+
+    case 'decodePhoneCallData': {
+      return phoneCallDecodeData(p);
+    }
+
+    case 'drainPhoneCallSignalingData': {
+      return phoneCallDrainSignaling();
+    }
+
+    case 'fetchDhConfig': {
+      try {
+        const res = await fdbClient.apiFetch<{
+          g?: number;
+          p?: string | number[];
+          p_b64?: string;
+          random?: string | number[];
+          random_b64?: string;
+        }>('/api/v1/calls/mtproto/dh-config');
+        const pBytes = decodeBase64OrBytes(res?.p ?? res?.p_b64);
+        const randBytes = decodeBase64OrBytes(res?.random ?? res?.random_b64);
+        if (res?.g && pBytes?.length && randBytes?.length) {
+          return {
+            g: Number(res.g),
+            p: pBytes,
+            random: randBytes,
+          };
+        }
+      } catch {
+        // Fallback when MTProto call bridge is not active on this node
+      }
+      return undefined;
+    }
+
+    case 'fetchCallConfig': {
+      try {
+        const res = await fdbClient.apiFetch<{
+          should_use_sctp?: boolean;
+          network_signaling_nosctp?: boolean;
+        }>('/api/v1/calls/mtproto/config');
+        if (typeof res?.should_use_sctp === 'boolean') {
+          return { shouldUseSctp: res.should_use_sctp };
+        }
+        if (typeof res?.network_signaling_nosctp === 'boolean') {
+          return { shouldUseSctp: !res.network_signaling_nosctp };
+        }
+      } catch {
+        // ignore
+      }
+      return { shouldUseSctp: true };
+    }
+
     case 'requestCall': {
       const user: ApiUser | undefined = p?.user;
       const isVideo = Boolean(p?.isVideo);
@@ -3717,27 +3877,164 @@ export async function dispatchFdbMethod(
         fdbClient.emit({
           '@type': 'error',
           error: {
-            message: isVideo ? '管理员已关闭视频通话功能' : '管理员已关闭语音通话功能',
+            message: isVideo ? '管理员已关闭视频通话功能' : '当前仅管理员可发起语音呼叫',
             isSlowMode: false,
           },
         });
         return undefined;
       }
-      if (user?.id) {
-        const targetUid = tgIdToGoUserId(user.id);
-        if (targetUid) {
-          void webrtcCallManager.startCall(
-            targetUid,
-            user.id,
-            user.firstName || user.usernames?.[0]?.username || targetUid,
-            isVideo,
-          );
+      if (!user?.id) return undefined;
+      const targetUid = tgIdToGoUserId(user.id);
+      if (!targetUid) return undefined;
+
+      // Primary path: MTProto / vibecalls bridge (works across Web <-> Web AND Web Admin <-> Android/iOS/Windows!)
+      const gAHash: number[] | undefined = Array.isArray(p?.gAHash) ? p.gAHash : undefined;
+      if (gAHash && gAHash.length > 0 && !isVideo) {
+        try {
+          const res = await fdbClient.apiFetch<{ call?: any; phone_call?: any }>('/api/v1/calls/mtproto/request', {
+            method: 'POST',
+            body: JSON.stringify({
+              target_uid: targetUid,
+              user_uid: targetUid,
+              g_a_hash: bytesToBase64(gAHash),
+              g_a_hash_b64: bytesToBase64(gAHash),
+              g_a_hash_bytes: gAHash,
+              is_video: false,
+              video: false,
+              protocol: {
+                min_layer: 65,
+                max_layer: 92,
+                udp_p2p: true,
+                udp_reflector: true,
+                library_versions: ['13.0.0'],
+              },
+            }),
+          });
+          const rawCall = res?.call || res?.phone_call || res;
+          const mapped = mapServerPhoneCallToApiPhoneCall(rawCall);
+          if (mapped) {
+            fdbClient.emit({
+              '@type': 'updatePhoneCall',
+              call: mapped,
+            });
+            return true;
+          }
+        } catch (err: any) {
+          if (err instanceof FdbApiError && err.status === 403) {
+            fdbClient.showToast(err.message || '当前账号无权发起语音呼叫');
+            return undefined;
+          }
+          // Fall through to legacy WebRTC call overlay if MTProto endpoint unavailable (404)
         }
       }
+
+      void webrtcCallManager.startCall(
+        targetUid,
+        user.id,
+        user.firstName || user.usernames?.[0]?.username || targetUid,
+        isVideo,
+      );
       return undefined;
     }
+
+    case 'acceptCall': {
+      const call = p?.call;
+      const gB: number[] | undefined = Array.isArray(p?.gB) ? p.gB : undefined;
+      if (!call?.id || !gB?.length) return undefined;
+      const callPathId = encodeURIComponent(String(call.id));
+      try {
+        const res = await fdbClient.apiFetch<{ call?: any; phone_call?: any }>(`/api/v1/calls/mtproto/${callPathId}/accept`, {
+          method: 'POST',
+          body: JSON.stringify({
+            g_b_b64: bytesToBase64(gB),
+          }),
+        });
+        const rawCall = res?.call || res?.phone_call || res;
+        const mapped = mapServerPhoneCallToApiPhoneCall(rawCall);
+        if (mapped) {
+          fdbClient.emit({
+            '@type': 'updatePhoneCall',
+            call: mapped,
+          });
+        }
+        return true;
+      } catch {
+        return undefined;
+      }
+    }
+
+    case 'confirmCall': {
+      const call = p?.call;
+      const gA: number[] | undefined = Array.isArray(p?.gA) ? p.gA : undefined;
+      const rawFp = String(p?.keyFingerprint ?? '0').trim();
+      if (!call?.id || !gA?.length) return undefined;
+      const callPathId = encodeURIComponent(String(call.id));
+      // Preserve exact 64-bit signed integer in JSON for Go's int64 decoder without JS float rounding
+      const fpLiteral = /^-?\d+$/.test(rawFp) ? rawFp : '0';
+      const bodyStr = `{"g_a_b64":${JSON.stringify(bytesToBase64(gA))},"key_fingerprint":${fpLiteral}}`;
+      try {
+        const res = await fdbClient.apiFetch<{ call?: any; phone_call?: any }>(`/api/v1/calls/mtproto/${callPathId}/confirm`, {
+          method: 'POST',
+          body: bodyStr,
+        });
+        const rawCall = res?.call || res?.phone_call || res;
+        const mapped = mapServerPhoneCallToApiPhoneCall(rawCall);
+        if (mapped) {
+          fdbClient.emit({
+            '@type': 'updatePhoneCall',
+            call: mapped,
+          });
+        }
+        return true;
+      } catch {
+        return undefined;
+      }
+    }
+
+    case 'receivedCall': {
+      const call = p?.call;
+      if (!call?.id) return false;
+      const callPathId = encodeURIComponent(String(call.id));
+      await fdbClient.apiFetch(`/api/v1/calls/mtproto/${callPathId}/received`, {
+        method: 'POST',
+        body: '{}',
+      }).catch(() => undefined);
+      return true;
+    }
+
+    case 'sendSignalingData': {
+      const call = p?.call;
+      const data: number[] | undefined = Array.isArray(p?.data) ? p.data : undefined;
+      if (!call?.id || !data?.length) return false;
+      const callPathId = encodeURIComponent(String(call.id));
+      await fdbClient.apiFetch(`/api/v1/calls/mtproto/${callPathId}/signaling`, {
+        method: 'POST',
+        body: JSON.stringify({
+          data_b64: bytesToBase64(data),
+        }),
+      }).catch(() => undefined);
+      return true;
+    }
+
     case 'discardCall': {
-      webrtcCallManager.hangUp();
+      const call = p?.call;
+      if (call?.id) {
+        const callPathId = encodeURIComponent(String(call.id));
+        await fdbClient.apiFetch(`/api/v1/calls/mtproto/${callPathId}/discard`, {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: p?.isBusy ? 'busy' : 'hangup',
+            duration: Number(call.duration || 0),
+          }),
+        }).catch(() => undefined);
+      }
+      if (webrtcCallManager.getState()) {
+        webrtcCallManager.hangUp();
+      }
+      return true;
+    }
+
+    case 'setCallRating': {
       return true;
     }
 
@@ -3784,7 +4081,7 @@ export async function dispatchFdbMethod(
         `/api/v1/channels/${encodeURIComponent(peer.channelId)}/posts/${encodeURIComponent(goMsgId)}/comments`,
       ).catch(() => ({ comments: [] }));
       const messages: ApiMessage[] = (res?.comments || []).map((c) => ({
-        id: goMsgIdToTgNum(chat.id, `cmt_${c.comment_id}`),
+        id: goMsgIdToTgNum(chat.id, `cmt_${c.comment_id}`, c.created_at),
         chatId: chat.id,
         content: { text: { text: String(c.text || '') } },
         date: isoToUnixSec(c.created_at),
@@ -4487,7 +4784,7 @@ export async function dispatchFdbMethod(
       const resolvedUrl = routeConfig.initialRoute.url || targetUrl;
       const isSameOrigin = Boolean(routeConfig.initialRoute.isSameOrigin);
 
-      const isFs = Boolean(p?.isFullscreen || p?.mode === 'fullscreen' || isMiniAppFullscreenMode(app?.open_mode));
+      const isFs = app?.open_mode !== 'external_browser' || isMiniAppFullscreenMode(app?.open_mode);
       return {
         url: resolvedUrl,
         originalUrl: targetUrl,

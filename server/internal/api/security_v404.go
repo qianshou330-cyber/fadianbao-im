@@ -12,7 +12,6 @@ import (
 	"fadianbao/server/internal/models"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 // redactedSettings returns a shallow copy of SystemSettings with all server-only
@@ -203,20 +202,18 @@ func (s *Server) parseOptionalMediaClaims(r *http.Request) (*Claims, bool) {
 	if raw == "" {
 		return nil, false
 	}
-	claims := &Claims{}
-	tok, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
-		return []byte(s.cfg.JWTSecret), nil
-	})
-	if err != nil || !tok.Valid {
+	claims, err := s.parseHS256Claims(raw)
+	if err != nil {
 		return nil, false
 	}
 	if claims.SessionID != "" {
-		if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+		revoked, revErr := s.store.IsSessionRevoked(r.Context(), claims.SessionID)
+		if revErr != nil || revoked {
 			return nil, false
 		}
 	}
 	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
-	if err != nil || u == nil || u.Status != "active" {
+	if err != nil || u == nil || u.Status != "active" || u.IsFrozen() {
 		return nil, false
 	}
 	claims.Role = u.Role
@@ -289,6 +286,10 @@ func (s *Server) handleJoinPublicGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.store.IsGroupMember(r.Context(), gid, claims.UID) {
 		writeJSON(w, http.StatusOK, map[string]any{"group": g, "joined": true})
+		return
+	}
+	if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), gid, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被移出该群组，无法重新加入")
 		return
 	}
 	if strings.TrimSpace(g.PublicUsername) == "" && g.Kind != models.GroupKindChannel && !models.IsAdminRole(claims.Role) {

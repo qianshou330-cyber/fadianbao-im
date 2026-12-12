@@ -20,6 +20,7 @@ type Endpoint struct {
 	WSURL           string `json:"ws_url"`
 	MTProtoHost     string `json:"mtproto_host,omitempty"`
 	MTProtoPort     int    `json:"mtproto_port,omitempty"`
+	MTProtoWSURL    string `json:"mtproto_ws_url,omitempty"`
 	UpdateURLPrefix string `json:"update_url_prefix,omitempty"`
 	Priority        int    `json:"priority"`
 	Region          string `json:"region,omitempty"`
@@ -31,6 +32,7 @@ type RoutePayload struct {
 	SchemaVersion int        `json:"schema_version"`
 	ClusterID     string     `json:"cluster_id"`
 	Revision      int64      `json:"revision"`
+	Version       int64      `json:"version,omitempty"`
 	IssuedAt      string     `json:"issued_at"`
 	ExpiresAt     string     `json:"expires_at"`
 	Endpoints     []Endpoint `json:"endpoints"`
@@ -39,9 +41,9 @@ type RoutePayload struct {
 }
 
 // SignedManifest wraps the canonical JSON payload alongside its Ed25519
-// signature (base64). Signing the exact `payload_b64` bytes guarantees cross-
-// language canonical verification between Go and Dart with zero JSON key-order
-// ambiguity!
+// signature (base64). Signing the exact raw `payload_b64` ASCII bytes guarantees
+// cross-language canonical verification across Go, TypeScript, Kotlin, Swift,
+// and C++ with zero JSON key-order ambiguity.
 type SignedManifest struct {
 	Payload      RoutePayload `json:"payload"`
 	PayloadB64   string       `json:"payload_b64"`
@@ -76,6 +78,11 @@ func Sign(payload RoutePayload, privateKeyB64 string) (*SignedManifest, error) {
 	if payload.SchemaVersion == 0 {
 		payload.SchemaVersion = 1
 	}
+	if payload.Version == 0 && payload.Revision > 0 {
+		payload.Version = payload.Revision
+	} else if payload.Revision == 0 && payload.Version > 0 {
+		payload.Revision = payload.Version
+	}
 	if payload.IssuedAt == "" {
 		payload.IssuedAt = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -89,10 +96,11 @@ func Sign(payload RoutePayload, privateKeyB64 string) (*SignedManifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	sig := ed25519.Sign(ed25519.PrivateKey(privBytes), rawBytes)
+	payloadB64 := base64.StdEncoding.EncodeToString(rawBytes)
+	sig := ed25519.Sign(ed25519.PrivateKey(privBytes), []byte(payloadB64))
 	return &SignedManifest{
 		Payload:      payload,
-		PayloadB64:   base64.StdEncoding.EncodeToString(rawBytes),
+		PayloadB64:   payloadB64,
 		SignatureB64: base64.StdEncoding.EncodeToString(sig),
 	}, nil
 }
@@ -116,12 +124,20 @@ func Verify(manifest *SignedManifest, publicKeyB64 string, now time.Time) (*Rout
 	if err != nil {
 		return nil, fmt.Errorf("decode signature_b64: %w", err)
 	}
-	if !ed25519.Verify(ed25519.PublicKey(pubBytes), rawBytes, sigBytes) {
+	// Canonical v4.5 verification signs the raw payload_b64 bytes; accept legacy decoded-JSON signatures too.
+	validCanonical := ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(manifest.PayloadB64), sigBytes)
+	validLegacy := !validCanonical && ed25519.Verify(ed25519.PublicKey(pubBytes), rawBytes, sigBytes)
+	if !validCanonical && !validLegacy {
 		return nil, errors.New("ed25519 signature verification failed")
 	}
 	var parsed RoutePayload
 	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
 		return nil, fmt.Errorf("unmarshal verified payload: %w", err)
+	}
+	if parsed.Version == 0 && parsed.Revision > 0 {
+		parsed.Version = parsed.Revision
+	} else if parsed.Revision == 0 && parsed.Version > 0 {
+		parsed.Revision = parsed.Version
 	}
 	if parsed.ExpiresAt != "" {
 		exp, err := time.Parse(time.RFC3339, parsed.ExpiresAt)

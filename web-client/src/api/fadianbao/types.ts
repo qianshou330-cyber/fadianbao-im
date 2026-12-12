@@ -203,6 +203,8 @@ export interface GoUserSession {
   created_at: string;
   last_active_at: string;
   revoked_at?: string;
+  unconfirmed?: boolean;
+  confirmed_at?: string;
 }
 
 export interface GoPinnedMessage {

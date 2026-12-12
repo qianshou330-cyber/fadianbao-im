@@ -30,7 +30,7 @@ export function getIsTablet() {
 }
 
 export function getIsWebAppsFullscreenSupported() {
-  return !getIsMobile();
+  return true;
 }
 
 function handleMediaQueryChange() {

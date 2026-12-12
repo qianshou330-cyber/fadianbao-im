@@ -40,7 +40,7 @@ func TestRound3StoreSessionGovernanceAnd14DayTTL(t *testing.T) {
 	ctx := context.Background()
 	st := NewMemoryStore()
 
-	// Create 5 sessions with identical (uid, platform, device_name): only <=3 should remain active
+	// Round 9: 5 sessions with identical (uid, platform, device_name) must ALL stay active (no silent 3-device eviction!)
 	for i := 1; i <= 5; i++ {
 		err := st.CreateSession(ctx, &models.UserSession{
 			SessionID:     fmt.Sprintf("sess_same_%d", i),
@@ -48,7 +48,7 @@ func TestRound3StoreSessionGovernanceAnd14DayTTL(t *testing.T) {
 			Platform:      "iOS",
 			DeviceName:    "iPhone 16 Pro",
 			SystemVersion: "iOS 18.2",
-			AppVersion:    "4.0.4",
+			AppVersion:    "4.5.0",
 			IPAddr:        "198.51.100.1",
 			LastActiveAt:  time.Now(),
 		})
@@ -61,15 +61,15 @@ func TestRound3StoreSessionGovernanceAnd14DayTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSessions: %v", err)
 	}
-	if len(active) > 3 {
-		t.Fatalf("expected <=3 active sessions for same device tuple, got %d", len(active))
+	if len(active) != 5 {
+		t.Fatalf("expected all 5 same-device sessions to remain active in v4.5, got %d", len(active))
 	}
-	if active[0].SystemVersion != "iOS 18.2" || active[0].AppVersion != "4.0.4" {
+	if active[0].SystemVersion != "iOS 18.2" || active[0].AppVersion != "4.5.0" {
 		t.Fatalf("expected persisted SystemVersion/AppVersion, got %+v", active[0])
 	}
 
-	// Create 25 distinct devices: total active per user must cap at 20
-	for i := 1; i <= 25; i++ {
+	// Create 55 distinct devices: total active per user must cap at 50
+	for i := 1; i <= 55; i++ {
 		_ = st.CreateSession(ctx, &models.UserSession{
 			SessionID:    fmt.Sprintf("sess_cap_%d", i),
 			UID:          "u_cap",
@@ -80,12 +80,12 @@ func TestRound3StoreSessionGovernanceAnd14DayTTL(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	capActive, _ := st.ListSessions(ctx, "u_cap")
-	if len(capActive) > 20 {
-		t.Fatalf("expected <=20 active sessions per user, got %d", len(capActive))
+	if len(capActive) > 50 {
+		t.Fatalf("expected <=50 active sessions per user, got %d", len(capActive))
 	}
 
-	// Inject a stale 15-day-old session: filtered by ListSessions and revoked by RevokeStaleSessions
-	staleTS := time.Now().Add(-15 * 24 * time.Hour)
+	// Inject a stale 366-day-old session: filtered by ListSessions and revoked by RevokeStaleSessions (365-day TTL)
+	staleTS := time.Now().Add(-366 * 24 * time.Hour)
 	_ = st.CreateSession(ctx, &models.UserSession{
 		SessionID:    "sess_stale",
 		UID:          "u_stale",
@@ -100,9 +100,9 @@ func TestRound3StoreSessionGovernanceAnd14DayTTL(t *testing.T) {
 
 	listed, _ := st.ListSessions(ctx, "u_stale")
 	if len(listed) != 0 {
-		t.Fatalf("expected 15-day stale session to be filtered out by ListSessions, got %d", len(listed))
+		t.Fatalf("expected 366-day stale session to be filtered out by ListSessions, got %d", len(listed))
 	}
-	revokedCount, err := st.RevokeStaleSessions(ctx, time.Now().Add(-14*24*time.Hour))
+	revokedCount, err := st.RevokeStaleSessions(ctx, time.Now().Add(-365*24*time.Hour))
 	if err != nil || revokedCount < 1 {
 		t.Fatalf("expected RevokeStaleSessions >= 1, got count=%d err=%v", revokedCount, err)
 	}

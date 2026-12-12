@@ -177,12 +177,8 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 		msgs = []models.AuditMessage{}
 	}
 	settings, _ := s.store.GetSettings(r.Context())
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
-	for i := range msgs {
-		if msgs[i].IsRecalled && !allowOriginal {
-			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]"}`
-		}
-	}
+	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 	// Collect referenced senders
 	userMap := make(map[string]models.User)
 	for _, m := range msgs {
@@ -446,11 +442,18 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Module 3: Atomically revoke and kick all OTHER Web + MTProto sessions on password change!
+	_ = s.store.RevokeOtherSessions(r.Context(), claims.UID, claims.SessionID)
+	if s.hub != nil {
+		s.hub.KickOtherSessions(claims.UID, claims.SessionID, "password_changed")
+	}
+	keepPermID, _ := parseMTProtoPermKeyFromSessionID(claims.SessionID)
+	_ = s.store.DeleteOtherMTProtoKeysByUser(r.Context(), claims.UID, keepPermID)
 	_, _ = s.SendServiceNotification(
 		r.Context(),
 		claims.UID,
 		"登录密码已修改",
-		"您的发电报账号登录密码已成功修改。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
+		"您的发电报账号登录密码已成功修改，其他设备会话已自动下线。\n连接方式：安全加密连接\n\n如非本人操作，请立即联系管理员或重新修改密码并下线异常设备。",
 		false,
 	)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

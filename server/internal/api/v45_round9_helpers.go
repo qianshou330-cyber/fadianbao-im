@@ -1,0 +1,567 @@
+package api
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/config"
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+const (
+	jwtSessionTTL          = 365 * 24 * time.Hour
+	jwtSlidingRefreshLeft  = 90 * 24 * time.Hour
+	sessionTouchInterval   = 5 * time.Minute
+	maskedSessionIPDisplay = "安全加密连接"
+)
+
+// SetMTProtoOnlineChecker registers a callback reporting whether a specific UID currently has an
+// active MTProto TCP/WSS session (used by Module 2 777000 in-app OTP delivery).
+func (s *Server) SetMTProtoOnlineChecker(fn func(uid string) bool) {
+	s.mtprotoUserOnlineFn = fn
+}
+
+// SetMTProtoWSHandler mounts the /mtproto-ws binary WebSocket relay handler from cmd/server/main.go
+// without introducing an api -> mtproto circular dependency.
+func (s *Server) SetMTProtoWSHandler(h http.HandlerFunc) {
+	s.mtprotoWSHandler = h
+}
+
+// SetMTProtoCallBridge registers the live MTProto Gateway call state machine so Web REST calls
+// interoperate directly with native Android/iOS/Windows clients.
+func (s *Server) SetMTProtoCallBridge(b MTProtoCallBridge) {
+	s.mtprotoCallBridge = b
+}
+
+// SetAPNSSender allows injecting a configured or mock APNSSender.
+func (s *Server) SetAPNSSender(sender *APNSSender) {
+	s.apnsSender = sender
+}
+
+func (s *Server) handleMTProtoWS(w http.ResponseWriter, r *http.Request) {
+	if s.mtprotoWSHandler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "mtproto-ws unavailable")
+		return
+	}
+	s.mtprotoWSHandler(w, r)
+}
+
+func (s *Server) parseHS256Claims(raw string) (*Claims, error) {
+	claims := &Claims{}
+	tok, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+		return []byte(s.cfg.JWTSecret), nil
+	}, jwt.WithValidMethods([]string{"HS256"}))
+	if err != nil || !tok.Valid {
+		return nil, jwt.ErrTokenInvalidClaims
+	}
+	return claims, nil
+}
+
+func (s *Server) touchSessionThrottled(ctx context.Context, sessionID string) {
+	if sessionID == "" || s.store == nil {
+		return
+	}
+	now := time.Now()
+	s.sessionTouchMu.Lock()
+	if s.sessionLastTouch == nil {
+		s.sessionLastTouch = make(map[string]time.Time)
+	}
+	if last, ok := s.sessionLastTouch[sessionID]; ok && now.Sub(last) < sessionTouchInterval {
+		s.sessionTouchMu.Unlock()
+		return
+	}
+	if len(s.sessionLastTouch) > 50000 {
+		s.sessionLastTouch = make(map[string]time.Time)
+	}
+	s.sessionLastTouch[sessionID] = now
+	s.sessionTouchMu.Unlock()
+	_ = s.store.TouchSession(ctx, sessionID)
+}
+
+// EffectiveWatchdogToken returns the configured WATCHDOG_TOKEN or a deterministic HMAC-derived
+// token bound to JWTSecret so watchdog probes and daily triage never need /api/v1/auth/login.
+func (s *Server) EffectiveWatchdogToken() string {
+	if tok := strings.TrimSpace(s.cfg.WatchdogToken); tok != "" {
+		return tok
+	}
+	mac := hmac.New(sha256.New, []byte(s.cfg.JWTSecret))
+	_, _ = mac.Write([]byte("fdb-watchdog-v45:" + s.clusterID()))
+	return "wd_" + hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
+func (s *Server) isWatchdogTokenValid(r *http.Request) bool {
+	got := strings.TrimSpace(r.Header.Get("X-Watchdog-Token"))
+	if got == "" {
+		return false
+	}
+	expected := s.EffectiveWatchdogToken()
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+func (s *Server) watchdogOrAdminMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isWatchdogTokenValid(r) {
+			ctx := context.WithValue(r.Context(), ctxClaimsKey, &Claims{
+				UID:      "sys_watchdog",
+				Username: "watchdog",
+				Role:     models.RoleSuperAdmin,
+			})
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		s.authMiddleware(s.adminMiddleware(next)).ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) routeSignPublicKey() string {
+	if k := strings.TrimSpace(s.cfg.RouteSignPublicKey); k != "" {
+		return k
+	}
+	return config.DefaultRouteSignPublicKey
+}
+
+func parseMTProtoPermKeyFromSessionID(sid string) (int64, bool) {
+	if !strings.HasPrefix(sid, "mt_") {
+		return 0, false
+	}
+	u, err := strconv.ParseUint(strings.TrimPrefix(sid, "mt_"), 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return int64(u), true
+}
+
+// handleRefreshToken serves POST /api/v1/auth/refresh, extending the caller's 365-day session JWT.
+func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
+	if err != nil || u == nil {
+		writeErr(w, http.StatusUnauthorized, "账号不存在")
+		return
+	}
+	fresh, err := s.signJWTWithSession(u, claims.SessionID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to refresh token")
+		return
+	}
+	_ = s.store.TouchSession(r.Context(), claims.SessionID)
+	w.Header().Set("X-Fdb-Refresh-Token", fresh)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"token":      fresh,
+		"session_id": claims.SessionID,
+		"expires_in": int64(jwtSessionTTL.Seconds()),
+	})
+}
+
+// handleGetFeatures serves GET /api/v1/features with role-aware feature flags (including voice_call_policy).
+func (s *Server) handleGetFeatures(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	role := models.RoleMember
+	if claims != nil && claims.Role != "" {
+		role = claims.Role
+	}
+	feat := settings.Features
+	policy := models.EffectiveVoiceCallPolicy(settings)
+	feat.VoiceCallPolicy = policy
+	feat.AllowVoiceCall = models.CanInitiateVoiceCall(settings, role)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"features":                  feat,
+		"voice_call_policy":         policy,
+		"allow_voice_call":          feat.AllowVoiceCall,
+		"allow_incoming_admin_call": models.CanReceiveAdminVoiceCall(settings),
+		"admin_bypass_flags":        settings.AdminBypassFlags,
+	})
+}
+
+// handleConfirmSession serves PATCH /api/v1/account/sessions/{sessionID} ({"confirmed": true})
+// to dismiss the new-device confirmation banner across Web and MTProto sessions.
+func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	sid := strings.TrimSpace(chi.URLParam(r, "sessionID"))
+	if sid == "" {
+		writeErr(w, http.StatusBadRequest, "sessionID required")
+		return
+	}
+	var req struct {
+		Confirmed bool `json:"confirmed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if !req.Confirmed {
+		writeErr(w, http.StatusBadRequest, "confirmed must be true")
+		return
+	}
+	if err := s.store.ConfirmSession(r.Context(), claims.UID, sid); err != nil {
+		writeErr(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if s.hub != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"session_id": sid,
+			"confirmed":  true,
+		})
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+			Type:      "session.authorization_confirmed",
+			TargetUID: claims.UID,
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"session_id": sid,
+		"confirmed":  true,
+	})
+}
+
+func (s *Server) notifyNewAuthorizationSession(uid string, sess *models.UserSession) {
+	if s == nil || s.hub == nil || sess == nil || uid == "" {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"session_id":       sess.SessionID,
+		"perm_auth_key_id": sess.PermAuthKeyID,
+		"device_name":      sess.DeviceName,
+		"platform":         sess.Platform,
+		"location":         maskedSessionIPDisplay,
+		"unconfirmed":      sess.Unconfirmed,
+		"date":             time.Now().UTC().Unix(),
+	})
+	s.hub.PushToOtherSessions(uid, sess.SessionID, wshub.Event{
+		Type:      "session.new_authorization",
+		TargetUID: uid,
+		Payload:   payload,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
+// antiRecallVisibility resolves whether a viewer may see original recalled payloads or if
+// recalled rows should be hidden completely (when anti_recall_policy == "disabled").
+func antiRecallVisibility(settings models.SystemSettings, role string) (allowOriginal bool, hideRecalled bool) {
+	switch settings.AntiRecallPolicy {
+	case models.PolicyDisabled:
+		return false, true
+	case models.PolicyAllUsers:
+		return true, false
+	default: // admins_only
+		return models.IsAdminRole(role), false
+	}
+}
+
+// applyAntiRecallToMessages applies anti_recall_policy consistently across history, search, mentions, and reactions.
+func applyAntiRecallToMessages(msgs []models.AuditMessage, settings models.SystemSettings, role string) []models.AuditMessage {
+	allowOriginal, hideRecalled := antiRecallVisibility(settings, role)
+	if hideRecalled {
+		filtered := make([]models.AuditMessage, 0, len(msgs))
+		for _, m := range msgs {
+			if m.IsRecalled {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		return filtered
+	}
+	if !allowOriginal {
+		for i := range msgs {
+			if msgs[i].IsRecalled {
+				redacted, _ := json.Marshal(map[string]any{
+					"type":       models.MsgTypeText,
+					"message_id": msgs[i].MessageID,
+					"text":       "[对方已撤回一条消息]",
+					"redacted":   true,
+				})
+				msgs[i].PayloadJSON = string(redacted)
+			}
+		}
+	}
+	return msgs
+}
+
+// hydrateAuditMessageMedia dynamically re-signs and hydrates media URLs inside a message payload
+// using the 50k LRU mediaCache so historical media never breaks after 7-day signature rotation or CDN changes.
+func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.AuditMessage) {
+	if s == nil || msg == nil || msg.PayloadJSON == "" {
+		return
+	}
+	if !strings.Contains(msg.PayloadJSON, "file_id") && !strings.Contains(msg.PayloadJSON, "/api/v1/media/") {
+		return
+	}
+	var pm map[string]any
+	if err := json.Unmarshal([]byte(msg.PayloadJSON), &pm); err != nil || pm == nil {
+		return
+	}
+	lookupMF := func(fileID string) *models.MediaFile {
+		fileID = strings.TrimSpace(fileID)
+		if fileID == "" {
+			return nil
+		}
+		if mf, ok := s.mediaCache.Get(fileID); ok && mf != nil {
+			cp := *mf
+			s.populateMediaURLs(&cp)
+			return &cp
+		}
+		if mf, err := s.store.GetMediaFile(ctx, fileID); err == nil && mf != nil {
+			s.populateMediaURLs(mf)
+			s.mediaCache.Put(mf)
+			return mf
+		}
+		return nil
+	}
+
+	changed := false
+	hydrateMap := func(obj map[string]any) {
+		fid, _ := obj["file_id"].(string)
+		if strings.TrimSpace(fid) == "" {
+			if rawURL, _ := obj["url"].(string); rawURL != "" {
+				if m := mediaFileIDRe.FindStringSubmatch(rawURL); len(m) >= 2 {
+					fid = m[1]
+					obj["file_id"] = fid
+					changed = true
+				}
+			}
+		}
+		if strings.TrimSpace(fid) == "" {
+			return
+		}
+		mf := lookupMF(fid)
+		if mf == nil {
+			return
+		}
+		if mf.URL != "" {
+			obj["url"] = mf.URL
+			changed = true
+		}
+		if mf.PreviewURL != "" {
+			obj["preview_url"] = mf.PreviewURL
+			if _, hasThumb := obj["thumb_url"]; hasThumb {
+				obj["thumb_url"] = mf.PreviewURL
+			}
+			changed = true
+		}
+		if mf.DisplayURL != "" {
+			obj["display_url"] = mf.DisplayURL
+			changed = true
+		}
+		if mf.PosterURL != "" {
+			obj["poster_url"] = mf.PosterURL
+			changed = true
+		}
+		if mf.ThumbDataURI != "" {
+			if cur, _ := obj["thumb_data_uri"].(string); cur == "" {
+				obj["thumb_data_uri"] = mf.ThumbDataURI
+				changed = true
+			}
+		}
+	}
+
+	hydrateMap(pm)
+	if items, ok := pm["items"].([]any); ok {
+		for _, rawIt := range items {
+			if itMap, ok := rawIt.(map[string]any); ok {
+				hydrateMap(itMap)
+			}
+		}
+	}
+	if changed {
+		if raw, err := json.Marshal(pm); err == nil {
+			msg.PayloadJSON = string(raw)
+		}
+	}
+}
+
+func (s *Server) hydrateAuditMessagesMedia(ctx context.Context, msgs []models.AuditMessage) {
+	for i := range msgs {
+		s.hydrateAuditMessageMedia(ctx, &msgs[i])
+	}
+}
+
+// resolveEffectiveAutoDeleteTTL determines the active auto-delete TTL (seconds) for a chat,
+// combining explicit per-message TTL, per-chat auto_delete_sec, and user default_history_ttl.
+func (s *Server) resolveEffectiveAutoDeleteTTL(ctx context.Context, selfUID, targetChannelID string, channelType uint8, explicitTTL int) int {
+	if explicitTTL > 0 {
+		return explicitTTL
+	}
+	if s == nil || s.store == nil || targetChannelID == "" {
+		return 0
+	}
+	findPrefTTL := func(ownerUID, chID string, chType uint8) int {
+		prefs, err := s.store.ListChannelPrefs(ctx, ownerUID)
+		if err != nil {
+			return 0
+		}
+		for _, p := range prefs {
+			if p.ChannelID == chID && p.ChannelType == chType {
+				if p.HistoryTTLSec > 0 {
+					return p.HistoryTTLSec
+				}
+				if p.AutoDeleteTTLSec > 0 {
+					return p.AutoDeleteTTLSec
+				}
+			}
+		}
+		return 0
+	}
+	if ttl := findPrefTTL(selfUID, targetChannelID, channelType); ttl > 0 {
+		return ttl
+	}
+	if channelType == models.ChannelTypePerson && targetChannelID != selfUID {
+		if ttl := findPrefTTL(targetChannelID, selfUID, models.ChannelTypePerson); ttl > 0 {
+			return ttl
+		}
+		if ttl, err := s.store.GetUserDefaultHistoryTTL(ctx, selfUID); err == nil && ttl > 0 {
+			return ttl
+		}
+	}
+	return 0
+}
+
+type apiBannedRights struct {
+	ViewMessages    bool `json:"view_messages,omitempty"`
+	SendMessages    bool `json:"send_messages,omitempty"`
+	SendMedia       bool `json:"send_media,omitempty"`
+	SendStickers    bool `json:"send_stickers,omitempty"`
+	SendGifs        bool `json:"send_gifs,omitempty"`
+	SendPolls       bool `json:"send_polls,omitempty"`
+	SendPhotos      bool `json:"send_photos,omitempty"`
+	SendVideos      bool `json:"send_videos,omitempty"`
+	SendRoundvideos bool `json:"send_roundvideos,omitempty"`
+	SendAudios      bool `json:"send_audios,omitempty"`
+	SendVoices      bool `json:"send_voices,omitempty"`
+	SendDocs        bool `json:"send_docs,omitempty"`
+	SendPlain       bool `json:"send_plain,omitempty"`
+	UntilDate       int  `json:"until_date,omitempty"`
+}
+
+func decodeAPIBannedRights(raw string, isMuted bool, until *time.Time) (apiBannedRights, bool) {
+	now := time.Now()
+	if until != nil && !until.After(now) {
+		return apiBannedRights{}, false
+	}
+	var br apiBannedRights
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &br)
+	}
+	if isMuted {
+		br.SendMessages = true
+	}
+	hasAny := br.ViewMessages || br.SendMessages || br.SendMedia || br.SendStickers ||
+		br.SendGifs || br.SendPolls || br.SendPhotos || br.SendVideos ||
+		br.SendRoundvideos || br.SendAudios || br.SendVoices || br.SendDocs || br.SendPlain
+	return br, hasAny
+}
+
+func checkBannedRightsForMsg(br apiBannedRights, msgType int, isGIF bool) (bool, string) {
+	if br.SendMessages {
+		return false, "您在该群组中已被禁止发言"
+	}
+	if isGIF {
+		if br.SendGifs || br.SendStickers || br.SendMedia {
+			return false, "该群组禁止发送动图 GIF"
+		}
+		return true, ""
+	}
+	switch msgType {
+	case models.MsgTypeText:
+		if br.SendPlain {
+			return false, "该群组禁止发送文本消息"
+		}
+	case models.MsgTypeImage, models.MsgTypeAlbum:
+		if br.SendPhotos || br.SendMedia {
+			return false, "该群组禁止发送图片"
+		}
+	case models.MsgTypeVideoNote:
+		if br.SendVideos || br.SendRoundvideos || br.SendMedia {
+			return false, "该群组禁止发送视频"
+		}
+	case models.MsgTypeVoice:
+		if br.SendVoices || br.SendAudios || br.SendMedia {
+			return false, "该群组禁止发送语音消息"
+		}
+	case models.MsgTypeFile:
+		if br.SendDocs || br.SendMedia {
+			return false, "该群组禁止发送文件"
+		}
+	case models.MsgTypeSticker:
+		if br.SendStickers || br.SendMedia {
+			return false, "该群组禁止发送贴纸"
+		}
+	case models.MsgTypePoll:
+		if br.SendPolls {
+			return false, "该群组禁止发起投票"
+		}
+	}
+	return true, ""
+}
+
+// checkGroupSendRestrictions enforces channel ownership, group mute, default/member banned rights,
+// and slow mode while honoring group owner/admin and system admin bypass.
+func (s *Server) checkGroupSendRestrictions(ctx context.Context, claims *Claims, g *models.Group, msgType int, isGIF bool, recordSlowMode bool) (int, string) {
+	if g == nil || claims == nil {
+		return 0, ""
+	}
+	isGroupMgr := g.OwnerUID == claims.UID || models.IsAdminRole(claims.Role) || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID)
+	if isGroupMgr {
+		return 0, ""
+	}
+	if g.Kind == models.GroupKindChannel {
+		return http.StatusForbidden, "仅频道管理员可发布频道帖"
+	}
+	if g.IsMutedAll {
+		return http.StatusForbidden, "当前群组已开启全员禁言"
+	}
+	if s.store.IsGroupMemberMuted(ctx, g.GroupID, claims.UID) {
+		return http.StatusForbidden, "您在该群组中已被禁言"
+	}
+	if defBR, ok := decodeAPIBannedRights(g.DefaultBannedRightsJSON, g.IsMutedAll, nil); ok {
+		if allowed, reason := checkBannedRightsForMsg(defBR, msgType, isGIF); !allowed {
+			return http.StatusForbidden, reason
+		}
+	}
+	if info, err := s.store.GetGroupMemberInfo(ctx, g.GroupID, claims.UID); err == nil && info != nil {
+		if mbr, ok := decodeAPIBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); ok {
+			if allowed, reason := checkBannedRightsForMsg(mbr, msgType, isGIF); !allowed {
+				return http.StatusForbidden, reason
+			}
+		}
+	}
+	if g.SlowModeSec > 0 && recordSlowMode {
+		key := g.GroupID + ":" + claims.UID
+		now := time.Now()
+		s.slowModeMu.Lock()
+		if s.slowModeLastSent == nil {
+			s.slowModeLastSent = make(map[string]time.Time)
+		}
+		if last, ok := s.slowModeLastSent[key]; ok {
+			wait := time.Duration(g.SlowModeSec)*time.Second - now.Sub(last)
+			if wait > 0 {
+				s.slowModeMu.Unlock()
+				sec := int(wait.Seconds()) + 1
+				return http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", sec)
+			}
+		}
+		s.slowModeLastSent[key] = now
+		s.slowModeMu.Unlock()
+	}
+	return 0, ""
+}

@@ -78,7 +78,8 @@ const ChatListPanes = ({
   const unconfirmedSession = useMemo(() => {
     const sessionsArray = Object.values(sessions || {});
     const current = sessionsArray.find((session) => session.isCurrent);
-    if (!current || getServerTime() - current.dateCreated < FRESH_AUTH_PERIOD) return undefined;
+    if (!current) return undefined;
+    if (FRESH_AUTH_PERIOD > 0 && getServerTime() - current.dateCreated < FRESH_AUTH_PERIOD) return undefined;
 
     return sessionsArray.find((session) => session.isUnconfirmed);
   }, [sessions]);

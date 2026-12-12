@@ -19,7 +19,20 @@ const (
 	maxPresenceSubscribe   = 100
 	fanoutShards           = 16
 	parallelFanoutMinCount = 64
+
+	CloseCodeSessionRevoked websocket.StatusCode = 4001
+	CloseCodeAccountBanned  websocket.StatusCode = 4003
 )
+
+func wsRevokeCloseCode(reason string) websocket.StatusCode {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if strings.Contains(low, "ban") || strings.Contains(low, "disable") ||
+		strings.Contains(low, "froze") || strings.Contains(low, "freeze") ||
+		strings.Contains(low, "禁用") || strings.Contains(low, "冻结") || strings.Contains(low, "封禁") {
+		return CloseCodeAccountBanned
+	}
+	return CloseCodeSessionRevoked
+}
 
 // Event is the canonical JSON envelope pushed over `/ws` to connected clients.
 type Event struct {
@@ -37,6 +50,8 @@ type ClientConn struct {
 	SessionID string
 	Platform  string
 	conn      *websocket.Conn
+	writeMu   sync.Mutex
+	closed    bool
 	sendCh    chan []byte
 	closeOnce sync.Once
 	cancel    context.CancelFunc
@@ -44,13 +59,60 @@ type ClientConn struct {
 
 func (c *ClientConn) Close(reason string) {
 	c.closeOnce.Do(func() {
+		if c.conn != nil {
+			c.writeMu.Lock()
+			c.closed = true
+			c.writeMu.Unlock()
+			close(c.sendCh)
+			go func() {
+				_ = c.conn.Close(websocket.StatusNormalClosure, reason)
+				if c.cancel != nil {
+					c.cancel()
+				}
+			}()
+			return
+		}
 		if c.cancel != nil {
 			c.cancel()
 		}
-		if c.conn != nil {
-			_ = c.conn.Close(websocket.StatusNormalClosure, reason)
-		}
 		close(c.sendCh)
+	})
+}
+
+// CloseWithEvent synchronously writes a final JSON event frame (200ms deadline)
+// BEFORE sending the WebSocket close frame with a custom close code (4001 revoked / 4003 banned/frozen).
+func (c *ClientConn) CloseWithEvent(evtRaw []byte, code websocket.StatusCode, reason string) {
+	c.closeOnce.Do(func() {
+		if c.conn == nil {
+			if len(evtRaw) > 0 {
+				select {
+				case c.sendCh <- evtRaw:
+				default:
+				}
+			}
+			if c.cancel != nil {
+				c.cancel()
+			}
+			close(c.sendCh)
+			return
+		}
+		c.writeMu.Lock()
+		c.closed = true
+		if len(evtRaw) > 0 {
+			wctx, wcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			_ = c.conn.Write(wctx, websocket.MessageText, evtRaw)
+			wcancel()
+		}
+		c.writeMu.Unlock()
+		close(c.sendCh)
+		// Send close frame BEFORE canceling read ctx so the peer observes exact code 4001/4003,
+		// running the close handshake asynchronously so half-open clients never block HTTP revoke/ban handlers.
+		go func() {
+			_ = c.conn.Close(code, reason)
+			if c.cancel != nil {
+				c.cancel()
+			}
+		}()
 	})
 }
 
@@ -329,7 +391,11 @@ func (h *Hub) SendMessage(ctx context.Context, fromUID, channelID string, channe
 		Timestamp:   time.Now().UnixMilli(),
 	}
 	targets := h.resolveTargets(fromUID, channelID, channelType)
-	h.PushToUIDs(targets, evt)
+	if len(targets) > 0 {
+		h.PushToUIDs(targets, evt)
+	} else if channelType == 2 {
+		h.notifyEventListeners(nil, evt)
+	}
 
 	if h.external != nil {
 		return h.external.SendMessage(ctx, fromUID, channelID, channelType, payloadJSON)
@@ -384,14 +450,26 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 				if !ok {
 					return
 				}
+				cc.writeMu.Lock()
+				if cc.closed {
+					cc.writeMu.Unlock()
+					return
+				}
 				wctx, wcancel := context.WithTimeout(ctx, 8*time.Second)
 				err := conn.Write(wctx, websocket.MessageText, msg)
 				wcancel()
+				cc.writeMu.Unlock()
 				if err != nil {
 					cc.Close("write_error")
 					return
 				}
 			case <-ticker.C:
+				cc.writeMu.Lock()
+				isClosed := cc.closed
+				cc.writeMu.Unlock()
+				if isClosed {
+					return
+				}
 				pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
 				err := conn.Ping(pctx)
 				pcancel()
@@ -662,8 +740,48 @@ func (h *Hub) BroadcastAll(evt Event) {
 	wg.Wait()
 }
 
+func (h *Hub) notifyEventListeners(uids []string, evt Event) {
+	h.mu.RLock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
+	h.mu.RUnlock()
+	for _, fn := range listeners {
+		go fn(uids, evt)
+	}
+}
+
+// PushToOtherSessions sends evt to all live WebSocket sessions of uid EXCEPT excludeSessionID.
+func (h *Hub) PushToOtherSessions(uid, excludeSessionID string, evt Event) {
+	if uid == "" {
+		return
+	}
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		return
+	}
+	h.mu.RLock()
+	var conns []*ClientConn
+	for sid, cc := range h.byUID[uid] {
+		if excludeSessionID != "" && sid == excludeSessionID {
+			continue
+		}
+		conns = append(conns, cc)
+	}
+	h.mu.RUnlock()
+	for _, cc := range conns {
+		cc.trySend(raw)
+	}
+}
+
 // PushToGroupOnline delivers an event strictly to online members of groupID (O(online), zero DB).
+// Even when zero WebSocket clients are online in the group (MTProto-only group), eventListeners
+// are still invoked so the MTProto bridge fans out group events to native sessions.
 func (h *Hub) PushToGroupOnline(groupID, excludeUID string, evt Event) {
+	if evt.ChannelID == "" {
+		evt.ChannelID = groupID
+	}
+	if evt.ChannelType == 0 {
+		evt.ChannelType = 2
+	}
 	targets := h.resolveTargets("", groupID, 2)
 	if excludeUID != "" {
 		filtered := make([]string, 0, len(targets))
@@ -674,10 +792,14 @@ func (h *Hub) PushToGroupOnline(groupID, excludeUID string, evt Event) {
 		}
 		targets = filtered
 	}
-	h.PushToUIDs(targets, evt)
+	if len(targets) > 0 {
+		h.PushToUIDs(targets, evt)
+	} else {
+		h.notifyEventListeners(nil, evt)
+	}
 }
 
-// KickUser disconnects all live sessions for a user (used on ban or admin force-kick).
+// KickUser disconnects all live sessions for a user (used on ban, freeze, or admin force-kick).
 func (h *Hub) KickUser(uid, reason string) int {
 	evt := Event{
 		Type:      "session.revoked",
@@ -686,6 +808,7 @@ func (h *Hub) KickUser(uid, reason string) int {
 		Timestamp: time.Now().UnixMilli(),
 	}
 	evtRaw, _ := json.Marshal(evt)
+	code := wsRevokeCloseCode(reason)
 	h.mu.Lock()
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	sessions := h.byUID[uid]
@@ -693,8 +816,7 @@ func (h *Hub) KickUser(uid, reason string) int {
 	h.detachOnlineIndexesLocked(uid)
 	h.mu.Unlock()
 	for _, cc := range sessions {
-		cc.trySend(evtRaw)
-		cc.Close(reason)
+		cc.CloseWithEvent(evtRaw, code, reason)
 	}
 	for _, fn := range listeners {
 		fn([]string{uid}, evt)
@@ -711,6 +833,7 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 		Timestamp: time.Now().UnixMilli(),
 	}
 	evtRaw, _ := json.Marshal(evt)
+	code := wsRevokeCloseCode(reason)
 	h.mu.Lock()
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	m := h.byUID[uid]
@@ -728,11 +851,46 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 		fn([]string{uid}, evt)
 	}
 	if target != nil {
-		target.trySend(evtRaw)
-		target.Close(reason)
+		target.CloseWithEvent(evtRaw, code, reason)
 		return true
 	}
 	return false
+}
+
+// KickOtherSessions disconnects all live sessions for uid EXCEPT keepSessionID.
+func (h *Hub) KickOtherSessions(uid, keepSessionID, reason string) int {
+	evt := Event{
+		Type:      "session.revoked",
+		TargetUID: uid,
+		Payload:   mustJSON(map[string]any{"keep_session_id": keepSessionID, "reason": reason}),
+		Timestamp: time.Now().UnixMilli(),
+	}
+	evtRaw, _ := json.Marshal(evt)
+	code := wsRevokeCloseCode(reason)
+	h.mu.Lock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
+	var kicked []*ClientConn
+	if m := h.byUID[uid]; m != nil {
+		for sid, cc := range m {
+			if keepSessionID != "" && sid == keepSessionID {
+				continue
+			}
+			kicked = append(kicked, cc)
+			delete(m, sid)
+		}
+		if len(m) == 0 {
+			delete(h.byUID, uid)
+			h.detachOnlineIndexesLocked(uid)
+		}
+	}
+	h.mu.Unlock()
+	for _, cc := range kicked {
+		cc.CloseWithEvent(evtRaw, code, reason)
+	}
+	for _, fn := range listeners {
+		fn([]string{uid}, evt)
+	}
+	return len(kicked)
 }
 
 func (h *Hub) IsOnline(uid string) bool {

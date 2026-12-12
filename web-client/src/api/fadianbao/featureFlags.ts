@@ -1,8 +1,10 @@
 // Live Feature Flags Store synchronized with FaDianBao Admin Console via REST + WS `config.updated`
 import { useEffect, useState } from '../../lib/teact/teact';
 
-import { getServerBaseUrl } from './endpointRouter';
+import { getServerBaseUrl, setMediaCdnBaseUrl } from './endpointRouter';
 import { setLocalCacheEnabled } from './localCache';
+
+export type VoiceCallPolicy = 'disabled' | 'admin_to_member' | 'all_users';
 
 export interface FdbFeatureFlags {
   allow_send_image: boolean;
@@ -109,12 +111,24 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_media_download: true,
 };
 
-// Call feature flags are globally enforced for everyone (including admins) until turned ON in Admin Console.
+// Call feature flags are governed by explicit policy instead of generic admin_bypass_flags.
 const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
   'allow_voice_call',
   'allow_video_call',
   'allow_group_call',
 ]);
+
+function normalizeVoiceCallPolicy(raw?: string): VoiceCallPolicy | undefined {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'disabled' || val === 'admin_to_member' || val === 'all_users') {
+    return val;
+  }
+  return undefined;
+}
+
+function isAdminRole(role?: string): boolean {
+  return role === 'admin' || role === 'super_admin';
+}
 
 export interface FdbFeatureSnapshot {
   flags: FdbFeatureFlags;
@@ -126,6 +140,9 @@ export interface FdbFeatureSnapshot {
   groupMessageRetentionDays: number;
   privateMessageRetentionDays: number;
   loginLogoTgsUrl: string;
+  voiceCallPolicy: VoiceCallPolicy;
+  allowIncomingAdminCall: boolean;
+  mediaCdnBaseUrl: string;
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
@@ -140,6 +157,10 @@ class FdbFeatureFlagStore {
   private groupMessageRetentionDays = 3;
   private privateMessageRetentionDays = 30;
   private loginLogoTgsUrl = '';
+  private voiceCallPolicy: VoiceCallPolicy = 'admin_to_member';
+  private hasExplicitVoicePolicy = false;
+  private allowIncomingAdminCall = true;
+  private mediaCdnBaseUrl = '';
   private listeners = new Set<Listener>();
 
   public getSnapshot(): FdbFeatureSnapshot {
@@ -153,11 +174,14 @@ class FdbFeatureFlagStore {
       groupMessageRetentionDays: this.groupMessageRetentionDays,
       privateMessageRetentionDays: this.privateMessageRetentionDays,
       loginLogoTgsUrl: this.loginLogoTgsUrl,
+      voiceCallPolicy: this.voiceCallPolicy,
+      allowIncomingAdminCall: this.allowIncomingAdminCall,
+      mediaCdnBaseUrl: this.mediaCdnBaseUrl,
     };
   }
 
   public isEffectiveAdminBypass(): boolean {
-    return this.adminBypassFlags && (this.currentRole === 'admin' || this.currentRole === 'super_admin');
+    return this.adminBypassFlags && isAdminRole(this.currentRole);
   }
 
   public isAllowed(key: keyof FdbFeatureFlags): boolean {
@@ -165,11 +189,26 @@ class FdbFeatureFlagStore {
       if (this.isEffectiveAdminBypass()) return false;
       return Boolean(this.flags.global_protect_content);
     }
+    if (key === 'allow_voice_call') {
+      if (this.hasExplicitVoicePolicy) {
+        if (this.voiceCallPolicy === 'all_users') return true;
+        if (this.voiceCallPolicy === 'disabled') return false;
+        return isAdminRole(this.currentRole);
+      }
+      if (this.flags.allow_voice_call) return true;
+      return this.voiceCallPolicy === 'admin_to_member' && isAdminRole(this.currentRole);
+    }
     if (NO_ADMIN_BYPASS_FLAGS.has(key)) {
       return Boolean(this.flags[key]);
     }
     if (this.isEffectiveAdminBypass()) return true;
     return Boolean(this.flags[key]);
+  }
+
+  public canAcceptIncomingVoiceCall(): boolean {
+    if (this.isAllowed('allow_voice_call')) return true;
+    if (this.voiceCallPolicy === 'disabled') return false;
+    return Boolean(this.allowIncomingAdminCall);
   }
 
   public isEnabled(key: keyof FdbFeatureFlags): boolean {
@@ -194,6 +233,11 @@ class FdbFeatureFlagStore {
     group_message_retention_days?: number;
     private_message_retention_days?: number;
     login_logo_tgs_url?: string;
+    voice_call_policy?: string;
+    allow_incoming_admin_call?: boolean;
+    fdb_allow_incoming_admin_call?: boolean;
+    media_cdn_base_url?: string;
+    cdn_base_url?: string;
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -220,6 +264,25 @@ class FdbFeatureFlagStore {
     if (typeof settings.login_logo_tgs_url === 'string') {
       this.loginLogoTgsUrl = settings.login_logo_tgs_url.trim();
     }
+    const parsedPolicy = normalizeVoiceCallPolicy(settings.voice_call_policy);
+    if (parsedPolicy) {
+      this.voiceCallPolicy = parsedPolicy;
+      this.hasExplicitVoicePolicy = true;
+      if (parsedPolicy === 'disabled') {
+        this.allowIncomingAdminCall = false;
+      } else if (settings.allow_incoming_admin_call === undefined && settings.fdb_allow_incoming_admin_call === undefined) {
+        this.allowIncomingAdminCall = true;
+      }
+    }
+    if (typeof settings.allow_incoming_admin_call === 'boolean') {
+      this.allowIncomingAdminCall = settings.allow_incoming_admin_call;
+    } else if (typeof settings.fdb_allow_incoming_admin_call === 'boolean') {
+      this.allowIncomingAdminCall = settings.fdb_allow_incoming_admin_call;
+    }
+    const cdnRaw = settings.media_cdn_base_url ?? settings.cdn_base_url;
+    if (typeof cdnRaw === 'string') {
+      this.mediaCdnBaseUrl = setMediaCdnBaseUrl(cdnRaw);
+    }
     if (settings.features && typeof settings.features === 'object') {
       this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
     }
@@ -231,8 +294,16 @@ class FdbFeatureFlagStore {
   public async fetchPublicConfig(baseUrl = getServerBaseUrl()): Promise<void> {
     if (!baseUrl) return;
     try {
+      const headers: Record<string, string> = {};
+      try {
+        const tok = localStorage.getItem('fdb_jwt_token');
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+      } catch {
+        // ignore
+      }
       const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/api/v1/config/public`, {
         cache: 'no-store',
+        headers,
       });
       if (!res.ok) return;
       const data = await res.json();
@@ -245,6 +316,11 @@ class FdbFeatureFlagStore {
         group_message_retention_days?: number;
         private_message_retention_days?: number;
         login_logo_tgs_url?: string;
+        voice_call_policy?: string;
+        allow_incoming_admin_call?: boolean;
+        fdb_allow_incoming_admin_call?: boolean;
+        media_cdn_base_url?: string;
+        cdn_base_url?: string;
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
       };
@@ -271,6 +347,19 @@ class FdbFeatureFlagStore {
       }
       if (typeof data?.login_logo_tgs_url === 'string') {
         merged.login_logo_tgs_url = data.login_logo_tgs_url;
+      }
+      if (typeof data?.voice_call_policy === 'string') {
+        merged.voice_call_policy = data.voice_call_policy;
+      }
+      if (typeof data?.allow_incoming_admin_call === 'boolean') {
+        merged.allow_incoming_admin_call = data.allow_incoming_admin_call;
+      } else if (typeof data?.fdb_allow_incoming_admin_call === 'boolean') {
+        merged.fdb_allow_incoming_admin_call = data.fdb_allow_incoming_admin_call;
+      }
+      if (typeof data?.media_cdn_base_url === 'string') {
+        merged.media_cdn_base_url = data.media_cdn_base_url;
+      } else if (typeof data?.cdn_base_url === 'string') {
+        merged.cdn_base_url = data.cdn_base_url;
       }
       if (Object.keys(merged).length > 0) {
         this.applyServerSettings(merged);
@@ -309,18 +398,8 @@ export function useFdbFeatureFlags() {
     return fdbFeatureFlags.subscribe((next) => setSnap(next));
   }, []);
 
-  const bypass = snap.adminBypassFlags
-    && (snap.currentRole === 'admin' || snap.currentRole === 'super_admin');
-
-  const isAllowed = (key: keyof FdbFeatureFlags): boolean => {
-    if (key === 'global_protect_content') {
-      return bypass ? false : Boolean(snap.flags.global_protect_content);
-    }
-    if (NO_ADMIN_BYPASS_FLAGS.has(key)) {
-      return Boolean(snap.flags[key]);
-    }
-    return bypass ? true : Boolean(snap.flags[key]);
-  };
+  const isAllowed = (key: keyof FdbFeatureFlags): boolean => fdbFeatureFlags.isAllowed(key);
+  const canAcceptIncomingVoiceCall = (): boolean => fdbFeatureFlags.canAcceptIncomingVoiceCall();
 
   return {
     flags: snap.flags,
@@ -331,8 +410,12 @@ export function useFdbFeatureFlags() {
     groupMessageRetentionDays: snap.groupMessageRetentionDays,
     privateMessageRetentionDays: snap.privateMessageRetentionDays,
     loginLogoTgsUrl: snap.loginLogoTgsUrl,
+    voiceCallPolicy: snap.voiceCallPolicy,
+    allowIncomingAdminCall: snap.allowIncomingAdminCall,
+    mediaCdnBaseUrl: snap.mediaCdnBaseUrl,
     isAllowed,
     isEnabled: isAllowed,
+    canAcceptIncomingVoiceCall,
   };
 }
 

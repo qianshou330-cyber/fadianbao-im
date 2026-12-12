@@ -54,9 +54,17 @@ type SMSLogEntry struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+type AuthCodeResult struct {
+	DeliveryChannel string `json:"delivery_channel"` // "app" | "sms"
+	CanFallbackSMS  bool   `json:"can_fallback_sms"`
+	CooldownSec     int    `json:"cooldown_sec"`
+	ExpiresInSec    int    `json:"expires_in_sec"`
+}
+
 type smsCodeEntry struct {
 	Code      string
 	Scene     string
+	Channel   string // "app" | "sms"
 	SentAt    time.Time
 	ExpiresAt time.Time
 	Attempts  int
@@ -399,9 +407,61 @@ func IsSMSRegisterRequired(settings models.SystemSettings, cfg config.Config) bo
 	return settings.RegistrationMode == models.RegModeSMSOpen || settings.RegistrationMode == models.RegModeSMSAndInvite
 }
 
-// sendSMSCodeInternal enforces atomic concurrency lock, 60s cooldown, daily/hourly caps, dispatches SMS via gateway,
-// and stores the single-use 5-minute OTP. If notifyUID is non-empty, also delivers the login code via 777000 Service Notifications.
-func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene, notifyUID string, smsCfg resolvedSMSConfig) (int, *SMSError) {
+// hasActiveLoggedInDevice reports whether uid has at least one active WebSocket, MTProto,
+// unexpired session row, or bound MTProto auth key capable of receiving 777000 login codes.
+func (s *Server) hasActiveLoggedInDevice(ctx context.Context, uid string) bool {
+	if uid == "" {
+		return false
+	}
+	if s.hub != nil && s.hub.IsOnline(uid) {
+		return true
+	}
+	if s.mtprotoUserOnlineFn != nil && s.mtprotoUserOnlineFn(uid) {
+		return true
+	}
+	if s.store != nil {
+		if sessions, err := s.store.ListSessions(ctx, uid); err == nil {
+			for _, sess := range sessions {
+				if sess.RevokedAt == nil {
+					return true
+				}
+			}
+		}
+		if hasKey, err := s.store.HasBoundMTProtoAuthKey(ctx, uid); err == nil && hasKey {
+			return true
+		}
+	}
+	return false
+}
+
+// GetStoredOTPChannel returns the delivery channel ("app" | "sms" | "") of the active OTP for rawPhone.
+func (s *Server) GetStoredOTPChannel(rawPhone string) string {
+	phone, ok := NormalizeChinaPhone(rawPhone)
+	if !ok || s.sms == nil {
+		return ""
+	}
+	now := s.sms.now()
+	s.sms.mu.Lock()
+	defer s.sms.mu.Unlock()
+	entry, exists := s.sms.codes[phone]
+	if !exists || entry == nil || entry.InFlight || now.After(entry.ExpiresAt) {
+		return ""
+	}
+	return entry.Channel
+}
+
+// CancelAuthCode invalidates any pending login OTP for rawPhone (MTProto auth.cancelCode).
+func (s *Server) CancelAuthCode(rawPhone string) {
+	if phone, ok := NormalizeChinaPhone(rawPhone); ok && s.sms != nil {
+		s.sms.mu.Lock()
+		delete(s.sms.codes, phone)
+		s.sms.mu.Unlock()
+	}
+}
+
+// sendInApp777000OTP generates a 6-digit OTP and delivers it exclusively via 777000 Service Notifications
+// without touching the external SMS gateway (works even when SMS gateway is disabled).
+func (s *Server) sendInApp777000OTP(ctx context.Context, clientIP, phone, uid string, canFallbackSMS bool) (*AuthCodeResult, *SMSError) {
 	now := s.sms.now()
 	ip := strings.TrimSpace(clientIP)
 	s.sms.mu.Lock()
@@ -414,11 +474,89 @@ func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene
 				remainSec = 1
 			}
 			s.sms.mu.Unlock()
-			return 0, &SMSError{
+			return nil, &SMSError{
 				Status:        http.StatusTooManyRequests,
 				RPCCode:       fmt.Sprintf("FLOOD_WAIT_%d", remainSec),
 				Message:       fmt.Sprintf("验证码发送过于频繁，请 %d 秒后重试", remainSec),
 				RetryAfterSec: remainSec,
+			}
+		}
+	}
+	dayHits := pruneTimeWindow(s.sms.phoneDaily[phone], now.Add(-24*time.Hour))
+	s.sms.phoneDaily[phone] = dayHits
+	if len(dayHits) >= smsMaxPhonePerDay {
+		s.sms.mu.Unlock()
+		return nil, &SMSError{Status: http.StatusTooManyRequests, RPCCode: "FLOOD_WAIT_3600", Message: "该手机号今日获取验证码次数已达上限，请明天再试", RetryAfterSec: 3600}
+	}
+	if ip != "" {
+		ipHits := pruneTimeWindow(s.sms.ipHourly[ip], now.Add(-time.Hour))
+		s.sms.ipHourly[ip] = ipHits
+		if len(ipHits) >= smsMaxIPPerHour {
+			s.sms.mu.Unlock()
+			return nil, &SMSError{Status: http.StatusTooManyRequests, RPCCode: "FLOOD_WAIT_600", Message: "当前网络请求验证码过于频繁，请稍后再试", RetryAfterSec: 600}
+		}
+	}
+	code := generateNumericSMSCode()
+	s.sms.codes[phone] = &smsCodeEntry{
+		Code:      code,
+		Scene:     "auth",
+		Channel:   "app",
+		SentAt:    now,
+		ExpiresAt: now.Add(smsCodeTTL),
+		Attempts:  0,
+		InFlight:  false,
+	}
+	s.sms.phoneDaily[phone] = append(s.sms.phoneDaily[phone], now)
+	if ip != "" {
+		s.sms.ipHourly[ip] = append(s.sms.ipHourly[ip], now)
+	}
+	s.sms.mu.Unlock()
+
+	_, _ = s.SendServiceNotification(
+		ctx,
+		uid,
+		"登录验证码",
+		fmt.Sprintf("您的发电报登录验证码为：%s（5 分钟内有效）。\n连接方式：安全加密连接\n\n请勿将此验证码告知任何人，如非本人操作请忽略本通知。", code),
+		true,
+	)
+	s.sms.appendLog(SMSLogEntry{
+		PhoneMasked: MaskPhone(phone),
+		Scene:       "auth_app_777000",
+		Status:      "success",
+		Message:     "delivered_via_777000",
+	})
+	return &AuthCodeResult{
+		DeliveryChannel: "app",
+		CanFallbackSMS:  canFallbackSMS,
+		CooldownSec:     int(smsCooldownDuration.Seconds()),
+		ExpiresInSec:    int(smsCodeTTL.Seconds()),
+	}, nil
+}
+
+// sendSMSCodeInternal enforces atomic concurrency lock, 60s cooldown, daily/hourly caps, dispatches SMS via gateway,
+// and stores the single-use 5-minute OTP. When allowUpgradeFromApp is true (forceSMS fallback), an active "app"-channel
+// cooldown is bypassed so users can immediately switch from 777000 to SMS.
+func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene, notifyUID string, smsCfg resolvedSMSConfig, allowUpgradeFromApp bool) (int, *SMSError) {
+	now := s.sms.now()
+	ip := strings.TrimSpace(clientIP)
+	s.sms.mu.Lock()
+	prevEntry, hadPrev := s.sms.codes[phone]
+	if hadPrev && prevEntry != nil {
+		bypassAppCooldown := allowUpgradeFromApp && !prevEntry.InFlight && prevEntry.Channel == "app"
+		if !bypassAppCooldown {
+			elapsed := now.Sub(prevEntry.SentAt)
+			if prevEntry.InFlight || elapsed < smsCooldownDuration {
+				remainSec := int((smsCooldownDuration - elapsed).Seconds())
+				if remainSec < 1 {
+					remainSec = 1
+				}
+				s.sms.mu.Unlock()
+				return 0, &SMSError{
+					Status:        http.StatusTooManyRequests,
+					RPCCode:       fmt.Sprintf("FLOOD_WAIT_%d", remainSec),
+					Message:       fmt.Sprintf("验证码发送过于频繁，请 %d 秒后重试", remainSec),
+					RetryAfterSec: remainSec,
+				}
 			}
 		}
 	}
@@ -439,6 +577,7 @@ func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene
 	// Reserve in-flight cooldown slot BEFORE calling the remote SMS gateway to prevent concurrent bombing!
 	placeholder := &smsCodeEntry{
 		Scene:     scene,
+		Channel:   "sms",
 		SentAt:    now,
 		ExpiresAt: now.Add(smsCodeTTL),
 		InFlight:  true,
@@ -477,6 +616,7 @@ func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene
 	s.sms.codes[phone] = &smsCodeEntry{
 		Code:      code,
 		Scene:     scene,
+		Channel:   "sms",
 		SentAt:    now,
 		ExpiresAt: now.Add(smsCodeTTL),
 		Attempts:  0,
@@ -508,23 +648,21 @@ func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene
 	return int(smsCooldownDuration.Seconds()), nil
 }
 
-// SendAuthSMSCode sends a unified 6-digit OTP for 1-step SMS login-or-auto-register.
-// - Existing active accounts: skip registration/occupied checks and send login OTP.
-// - Unregistered mobiles: enforce AllowUserRegister and RegistrationMode != RegModeAdminOnly, then send OTP.
-// Always fails closed if SMS gateway is disabled or unconfigured.
-func (s *Server) SendAuthSMSCode(ctx context.Context, clientIP, rawPhone string) (int, *SMSError) {
+// SendAuthCode delivers a 6-digit login/register OTP:
+// - Existing active user with an active logged-in device AND !forceSMS -> 777000 in-app ("app"), no SMS cost!
+// - New user OR no active logged-in device OR forceSMS == true -> external SMS gateway ("sms").
+func (s *Server) SendAuthCode(ctx context.Context, clientIP, rawPhone string, forceSMS bool) (*AuthCodeResult, *SMSError) {
 	phone, ok := NormalizeChinaPhone(rawPhone)
 	if !ok {
-		return 0, &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_NUMBER_INVALID", Message: "请输入正确的 11 位中国大陆手机号"}
+		return nil, &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_NUMBER_INVALID", Message: "请输入正确的 11 位中国大陆手机号"}
 	}
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
-		return 0, &SMSError{Status: http.StatusInternalServerError, RPCCode: "SMS_SEND_FAILED", Message: "读取系统配置失败"}
+		return nil, &SMSError{Status: http.StatusInternalServerError, RPCCode: "SMS_SEND_FAILED", Message: "读取系统配置失败"}
 	}
 	smsCfg := resolveSMSConfig(settings, s.cfg)
-	if !smsCfg.Enabled || !smsCfg.isConfigured() {
-		return 0, &SMSError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "服务端未启用或未完整配置短信验证码通道"}
-	}
+	smsAvailable := smsCfg.Enabled && smsCfg.isConfigured()
+
 	var existing *models.User
 	if u, err := s.store.GetUserByPhone(ctx, phone); err == nil && u != nil {
 		existing = u
@@ -533,16 +671,44 @@ func (s *Server) SendAuthSMSCode(ctx context.Context, clientIP, rawPhone string)
 	}
 	notifyUID := ""
 	if existing != nil {
+		if existing.IsFrozen() {
+			return nil, &SMSError{Status: http.StatusForbidden, RPCCode: "ACCOUNT_FROZEN", Message: "账号已冻结，请联系客服解冻"}
+		}
 		if existing.Status != "active" {
-			return 0, &SMSError{Status: http.StatusForbidden, RPCCode: "PHONE_NUMBER_BANNED", Message: "该账号已被管理员禁用"}
+			return nil, &SMSError{Status: http.StatusForbidden, RPCCode: "PHONE_NUMBER_BANNED", Message: "该账号已被管理员禁用"}
 		}
 		notifyUID = existing.UID
+		if !forceSMS && s.hasActiveLoggedInDevice(ctx, existing.UID) {
+			return s.sendInApp777000OTP(ctx, clientIP, phone, existing.UID, smsAvailable)
+		}
 	} else {
 		if !settings.Features.AllowUserRegister || settings.RegistrationMode == models.RegModeAdminOnly {
-			return 0, &SMSError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "管理员已关闭自助注册功能"}
+			return nil, &SMSError{Status: http.StatusForbidden, RPCCode: "SIGNUP_DISABLED", Message: "管理员已关闭自助注册功能"}
 		}
 	}
-	return s.sendSMSCodeInternal(ctx, clientIP, phone, "auth", notifyUID, smsCfg)
+
+	if !smsAvailable {
+		return nil, &SMSError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "服务端未启用或未完整配置短信验证码通道"}
+	}
+	cooldown, smsErr := s.sendSMSCodeInternal(ctx, clientIP, phone, "auth", notifyUID, smsCfg, forceSMS)
+	if smsErr != nil {
+		return nil, smsErr
+	}
+	return &AuthCodeResult{
+		DeliveryChannel: "sms",
+		CanFallbackSMS:  false,
+		CooldownSec:     cooldown,
+		ExpiresInSec:    int(smsCodeTTL.Seconds()),
+	}, nil
+}
+
+// SendAuthSMSCode preserves backwards compatibility with legacy callers expecting (cooldownSec, *SMSError).
+func (s *Server) SendAuthSMSCode(ctx context.Context, clientIP, rawPhone string) (int, *SMSError) {
+	res, smsErr := s.SendAuthCode(ctx, clientIP, rawPhone, false)
+	if smsErr != nil {
+		return 0, smsErr
+	}
+	return res.CooldownSec, nil
 }
 
 // SendRegisterSMSCode validates mobile, enforces anti-bombing limits, sends the 6-digit SMS via v2sms.aspx,
@@ -574,7 +740,7 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 		return 0, &SMSError{Status: http.StatusConflict, RPCCode: "PHONE_NUMBER_OCCUPIED", Message: "该手机号已被注册，请直接登录或更换手机号"}
 	}
 
-	return s.sendSMSCodeInternal(ctx, clientIP, phone, "register", "", smsCfg)
+	return s.sendSMSCodeInternal(ctx, clientIP, phone, "register", "", smsCfg, false)
 }
 
 // VerifyRegisterSMSCode validates the 6-digit SMS code without consuming it yet (so username conflicts don't burn the code).
@@ -623,8 +789,9 @@ func (s *Server) ConsumeRegisterSMSCode(rawPhone string) {
 
 func (s *Server) handleSendRegisterSMS(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Phone string `json:"phone"`
-		Scene string `json:"scene"`
+		Phone    string `json:"phone"`
+		Scene    string `json:"scene"`
+		ForceSMS bool   `json:"force_sms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -632,14 +799,31 @@ func (s *Server) handleSendRegisterSMS(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := clientIP(r)
 	scene := strings.ToLower(strings.TrimSpace(req.Scene))
-	var cooldown int
-	var smsErr *SMSError
 	if scene == "register" {
-		cooldown, smsErr = s.SendRegisterSMSCode(r.Context(), ip, req.Phone)
-	} else {
-		scene = "auth"
-		cooldown, smsErr = s.SendAuthSMSCode(r.Context(), ip, req.Phone)
+		cooldown, smsErr := s.SendRegisterSMSCode(r.Context(), ip, req.Phone)
+		if smsErr != nil {
+			payload := map[string]any{
+				"error": smsErr.Message,
+				"code":  smsErr.RPCCode,
+			}
+			if smsErr.RetryAfterSec > 0 {
+				payload["retry_after_sec"] = smsErr.RetryAfterSec
+			}
+			writeJSON(w, smsErr.Status, payload)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"scene":            "register",
+			"delivery_channel": "sms",
+			"can_fallback_sms": false,
+			"cooldown_sec":     cooldown,
+			"expires_in_sec":   int(smsCodeTTL.Seconds()),
+		})
+		return
 	}
+
+	res, smsErr := s.SendAuthCode(r.Context(), ip, req.Phone, req.ForceSMS)
 	if smsErr != nil {
 		payload := map[string]any{
 			"error": smsErr.Message,
@@ -652,10 +836,12 @@ func (s *Server) handleSendRegisterSMS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"scene":          scene,
-		"cooldown_sec":   cooldown,
-		"expires_in_sec": int(smsCodeTTL.Seconds()),
+		"ok":               true,
+		"scene":            "auth",
+		"delivery_channel": res.DeliveryChannel,
+		"can_fallback_sms": res.CanFallbackSMS,
+		"cooldown_sec":     res.CooldownSec,
+		"expires_in_sec":   res.ExpiresInSec,
 	})
 }
 

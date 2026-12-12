@@ -282,9 +282,9 @@ func TestV33ChinaNetworkAndOfficialParity(t *testing.T) {
 	if u3.Status != "disabled" {
 		t.Fatalf("expected test03 disabled after delete_and_ban, got %s", u3.Status)
 	}
-	m3, _ := st.GetMessageByID(ctx, sent3.Message.MessageID)
-	if !m3.IsRecalled {
-		t.Fatalf("expected reported message recalled after delete_and_ban")
+	m3, m3Err := st.GetMessageByID(ctx, sent3.Message.MessageID)
+	if m3 != nil || m3Err == nil {
+		t.Fatalf("expected reported message hard-deleted after delete_and_ban, got m3=%+v err=%v", m3, m3Err)
 	}
 
 	// 9. Verify new v3.3 feature flags enforce 403 when disabled

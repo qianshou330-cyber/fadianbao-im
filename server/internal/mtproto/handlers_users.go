@@ -763,7 +763,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					target = u
 				}
 			}
-			if target == nil {
+			if target == nil || models.IsSystemUser(target.UID, target.Role) || target.Status != "active" || target.IsFrozen() {
 				continue
 			}
 			remark := models.TruncateRunes(strings.TrimSpace(strings.TrimSpace(c.FirstName)+" "+strings.TrimSpace(c.LastName)), models.ContactRemarkMaxRunes)
@@ -812,8 +812,13 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if targetUID == "" || targetUID == me.UID {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
-		// Admins can always add/edit contacts even when allow_add_contact=false; regular members obey allow_add_contact.
-		if !models.IsAdminRole(me.Role) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
+		targetUser, uErr := g.store.GetUserByUID(r.ctx, targetUID)
+		if uErr != nil || targetUser == nil || models.IsSystemUser(targetUser.UID, targetUser.Role) || targetUser.Status != "active" || targetUser.IsFrozen() {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		// Existing friends may always update their contact remark even when allow_add_contact=false!
+		alreadyFriend := g.store.IsFriend(r.ctx, me.UID, targetUID)
+		if !alreadyFriend && !models.IsAdminRole(me.Role) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
 			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
 		}
 		remark := models.TruncateRunes(strings.TrimSpace(strings.TrimSpace(req.FirstName)+" "+strings.TrimSpace(req.LastName)), models.ContactRemarkMaxRunes)
@@ -822,7 +827,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			note := models.TruncateRunes(noteVal.Text, models.ContactNoteMaxRunes)
 			_ = g.store.UpdateContactNote(r.ctx, me.UID, targetUID, note)
 		}
-		u, _ := g.store.GetUserByUID(r.ctx, targetUID)
+		u := targetUser
 		var users []tg.UserClass
 		var updList []tg.UpdateClass
 		if u != nil {

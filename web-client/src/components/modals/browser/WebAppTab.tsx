@@ -49,14 +49,12 @@ import { reportClientAnomaly } from '../../../utils/telemetry';
 import { REM } from '../../common/helpers/mediaDimensions';
 import renderText from '../../common/helpers/renderText';
 
-import { getIsWebAppsFullscreenSupported } from '../../../hooks/useAppLayout';
 import useCurrentOrPrev from '../../../hooks/useCurrentOrPrev';
 import useEffectWithPrevDeps from '../../../hooks/useEffectWithPrevDeps';
 import useFlag from '../../../hooks/useFlag';
 import useLang from '../../../hooks/useLang';
 import useLastCallback from '../../../hooks/useLastCallback';
 import useSyncEffect from '../../../hooks/useSyncEffect';
-import useFullscreen, { checkIfFullscreen } from '../../../hooks/window/useFullscreen';
 import usePopupLimit from './hooks/usePopupLimit';
 import useWebAppFrame from './hooks/useWebAppFrame';
 import useWebAppMediaAccess from './hooks/useWebAppMediaAccess';
@@ -122,7 +120,6 @@ type StateProps = {
 
 const MAIN_BUTTON_ANIMATION_TIME = 250;
 const ANIMATION_WAIT = 400;
-const COLLAPSING_WAIT = 350;
 const POPUP_SEQUENTIAL_LIMIT = 3;
 const POPUP_RESET_DELAY = 2000; // 2s
 const POPUP_TITLE_MAX_LENGTH = 64;
@@ -211,24 +208,9 @@ const WebAppTab = ({
 
   const headerButtonCaptionRef = useRef<HTMLDivElement>();
 
-  const isFullscreenOwnerRef = useRef(false);
   const isFullscreen = modalState === 'fullScreen';
   const isMinimizedState = modalState === 'minimized';
   const isInForeground = isActive && !isMinimizedState;
-
-  const exitFullScreenCallback = useLastCallback(() => {
-    setTimeout(() => {
-      changeBrowserModalState({ state: 'maximized' });
-    }, COLLAPSING_WAIT);
-  });
-
-  const fullscreenElementRef = useRef<HTMLElement>();
-
-  useEffect(() => {
-    fullscreenElementRef.current = document.querySelector('#portals') as HTMLElement;
-  }, []);
-
-  const [, setFullscreen, exitFullscreen] = useFullscreen(fullscreenElementRef, exitFullScreenCallback);
 
   const { appName, backgroundColor } = webApp || {};
   const {
@@ -730,26 +712,6 @@ const WebAppTab = ({
     return () => clearTimeout(timeout);
   }, [themePalette, sendThemeCallback]);
 
-  const setFullscreenCallback = useLastCallback(() => {
-    if (!checkIfFullscreen() && isActive) {
-      setFullscreen?.();
-      isFullscreenOwnerRef.current = true;
-    }
-  });
-
-  const exitIfFullscreenCallback = useLastCallback(() => {
-    const isBrowserFullscreen = checkIfFullscreen();
-    if (!isBrowserFullscreen) {
-      isFullscreenOwnerRef.current = false;
-      return;
-    }
-
-    if (!isActive && !isFullscreenOwnerRef.current) return;
-
-    exitFullscreen?.();
-    isFullscreenOwnerRef.current = false;
-  });
-
   const sendFullScreenChangedCallback = useLastCallback(
     (value: boolean) => {
       if (isActive) sendFullScreenChanged(value);
@@ -757,14 +719,8 @@ const WebAppTab = ({
   );
 
   useEffect(() => {
-    if (isFullscreen) {
-      setFullscreenCallback();
-      sendFullScreenChangedCallback(true);
-    } else {
-      exitIfFullscreenCallback();
-      sendFullScreenChangedCallback(false);
-    }
-  }, [isFullscreen]);
+    sendFullScreenChangedCallback(Boolean(isFullscreen));
+  }, [isFullscreen, sendFullScreenChangedCallback]);
 
   const visibilityChangedCallBack = useLastCallback((visibility: boolean) => {
     sendEvent({
@@ -1019,21 +975,11 @@ const WebAppTab = ({
 
     if (eventType === 'web_app_request_fullscreen') {
       if (!isInForeground) return;
-
-      if (getIsWebAppsFullscreenSupported()) {
-        changeBrowserModalState({ state: 'fullScreen' });
-      } else {
-        sendEvent({
-          eventType: 'fullscreen_failed',
-          eventData: {
-            error: 'UNSUPPORTED',
-          },
-        });
-      }
+      changeBrowserModalState({ state: 'fullScreen' });
     }
 
     if (eventType === 'web_app_exit_fullscreen') {
-      exitIfFullscreenCallback();
+      changeBrowserModalState({ state: 'maximized' });
     }
 
     if (eventType === 'web_app_open_tg_link') {
@@ -1445,15 +1391,22 @@ const WebAppTab = ({
         eventType: 'back_button_pressed',
       });
     } else {
-      exitIfFullscreenCallback();
       sendFullScreenChanged(false);
-      changeBrowserModalState({ state: 'maximized' });
       closeBrowserModal();
     }
   });
 
-  const handleCollapseClick = useLastCallback(() => {
-    exitIfFullscreenCallback();
+  const handleMinimizeClick = useLastCallback(() => {
+    changeBrowserModalState({ state: 'minimized' });
+  });
+
+  const handleCloseFullscreenClick = useLastCallback(() => {
+    sendFullScreenChanged(false);
+    if (modal && Object.keys(modal.openedTabs).length > 1 && webAppKey) {
+      closeBrowserTab({ key: webAppKey });
+    } else {
+      closeBrowserModal();
+    }
   });
 
   const handleShowContextMenu = useLastCallback((e: React.MouseEvent) => {
@@ -1503,49 +1456,73 @@ const WebAppTab = ({
   }
 
   function renderFullscreenHeaderPanel() {
+    const displayAppName = appName || bot?.firstName || '小程序';
     return (
       <div className={styles.headerPanel}>
-        <div ref={headerButtonRef} className={styles.headerButton} onClick={handleBackClick}>
-          <div className={styles.backIconContainer}>
-            <div className={backIconClass} />
-          </div>
-          {renderFullscreenBackButtonCaption()}
-        </div>
-        <div className={styles.headerSplitButton}>
+        {isBackButtonVisible ? (
           <div
-            className={buildClassName(
-              styles.headerButton,
-              styles.left,
-            )}
-            tabIndex={0}
+            ref={headerButtonRef}
+            className={buildClassName(styles.titlePill, styles.titlePillInteractive)}
             role="button"
-            aria-label={lang('WebAppCollapse')}
-            onClick={handleCollapseClick}
+            tabIndex={0}
+            aria-label={lang('Back')}
+            onClick={handleBackClick}
           >
-            <Icon
-              name="down"
-              className={styles.icon}
-            />
+            <div className={styles.backIconContainer}>
+              <div className={backIconClass} />
+            </div>
+            {renderFullscreenBackButtonCaption()}
           </div>
-          <div
-            className={buildClassName(
-              styles.headerButton,
-              styles.right,
-            )}
-            tabIndex={0}
-            role="button"
+        ) : (
+          <div className={styles.titlePill} aria-label={displayAppName}>
+            <span className={styles.titlePillDot} aria-hidden="true" />
+            <span className={styles.titlePillText}>{displayAppName}</span>
+          </div>
+        )}
+        <div className={styles.capsule} role="toolbar" aria-label="小程序控制栏">
+          <button
+            type="button"
+            className={styles.capsuleBtn}
             aria-haspopup="menu"
             aria-label={lang('AriaMoreButton')}
+            title="更多 / 切换线路"
             onClick={handleShowContextMenu}
           >
-            <Icon
-              name="more"
-              className={buildClassName(
-                styles.icon,
-                styles.moreIcon,
-              )}
-            />
-          </div>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <circle cx="3" cy="8" r="1.4" />
+              <circle cx="8" cy="8" r="1.4" />
+              <circle cx="13" cy="8" r="1.4" />
+            </svg>
+          </button>
+          <span className={styles.capsuleDivider} aria-hidden="true" />
+          <button
+            type="button"
+            className={styles.capsuleBtn}
+            aria-label="最小化"
+            title="最小化浮窗（后台运行）"
+            onClick={handleMinimizeClick}
+          >
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M2.5 7H11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+          <span className={styles.capsuleDivider} aria-hidden="true" />
+          <button
+            type="button"
+            className={buildClassName(styles.capsuleBtn, styles.capsuleCloseBtn)}
+            aria-label={lang('Close')}
+            title="关闭小程序"
+            onClick={handleCloseFullscreenClick}
+          >
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path
+                d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
         </div>
       </div>
     );
@@ -1626,7 +1603,7 @@ const WebAppTab = ({
         isMultiTabSupported && styles.multiTab,
       )}
     >
-      {isFullscreen && getIsWebAppsFullscreenSupported() && renderFullscreenHeaderPanel()}
+      {isFullscreen && renderFullscreenHeaderPanel()}
       {!isMinimizedState && renderPlaceholder()}
       {isMediaReloadPanelVisible && !isMinimizedState && (
         <div className={buildClassName(styles.mediaReloadPanel, isFullscreen && styles.mediaReloadPanelFullscreen)}>

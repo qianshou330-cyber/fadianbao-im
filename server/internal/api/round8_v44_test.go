@@ -137,17 +137,14 @@ func TestRound8TelemetryScrubbingDedupAlertsAndWatchdog(t *testing.T) {
 		t.Fatalf("expected redaction markers in scrubbed telemetry, got msg=%q stack=%q", rep1.Issue.Message, rep1.Issue.StackSample)
 	}
 
-	// Verify brand-new P0 triggered a 777000 service notification to admin (u_admin)
+	// Round 9: Telemetry & Watchdog alerts stay in Admin Console and MUST emit ZERO sys_777000 messages!
 	svcChan := canonicalPersonChannel(models.SystemServiceUID, "u_admin")
 	svcMsgs, err := st.ListChannelMessages(context.Background(), svcChan, models.ChannelTypePerson, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(svcMsgs) == 0 {
-		t.Fatalf("expected 777000 service notification to u_admin on new P0 issue")
-	}
-	if !strings.Contains(svcMsgs[len(svcMsgs)-1].PayloadJSON, "故障告警 [P0]") {
-		t.Fatalf("expected P0 fault alert in 777000 message, got %s", svcMsgs[len(svcMsgs)-1].PayloadJSON)
+	if len(svcMsgs) != 0 {
+		t.Fatalf("expected ZERO 777000 messages from telemetry P0 alert in v4.5, got %d", len(svcMsgs))
 	}
 
 	// 2. Deduplication with different dynamic chunk number (1001 vs 2002)
@@ -190,8 +187,7 @@ func TestRound8TelemetryScrubbingDedupAlertsAndWatchdog(t *testing.T) {
 		t.Fatalf("expected native iOS AVAudioSession issue to have hot_updatable=false")
 	}
 
-	// 4. Spike milestone (10 occurrences of a P2 issue triggers 777000 alert)
-	beforeSpikeMsgs, _ := st.ListChannelMessages(context.Background(), svcChan, models.ChannelTypePerson, 100)
+	// 4. Spike milestone (10 occurrences of a P2 issue recorded in telemetry_issues with ZERO 777000 spam)
 	for i := 0; i < 10; i++ {
 		r := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/telemetry/report", "", map[string]any{
 			"platform": "admin",
@@ -204,11 +200,11 @@ func TestRound8TelemetryScrubbingDedupAlertsAndWatchdog(t *testing.T) {
 		}
 	}
 	afterSpikeMsgs, _ := st.ListChannelMessages(context.Background(), svcChan, models.ChannelTypePerson, 100)
-	if len(afterSpikeMsgs) != len(beforeSpikeMsgs)+1 {
-		t.Fatalf("expected exactly 1 spike alert at 10 occurrences, before=%d after=%d", len(beforeSpikeMsgs), len(afterSpikeMsgs))
+	if len(afterSpikeMsgs) != 0 {
+		t.Fatalf("expected ZERO 777000 messages even on 10x spike, got %d", len(afterSpikeMsgs))
 	}
 
-	// 5. Watchdog runs & 5-minute alert dedup cooldown
+	// 5. Watchdog runs & 5-minute alert dedup cooldown (Admin Console only, ZERO 777000 spam)
 	wdOK := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/admin/health/watchdog-run", adminTok, map[string]any{
 		"probe_type": "protocol_5m",
 		"status":     "ok",
@@ -236,12 +232,17 @@ func TestRound8TelemetryScrubbingDedupAlertsAndWatchdog(t *testing.T) {
 		t.Fatalf("watchdog fail1 failed: %d %s", wdFail1.Code, wdFail1.Body.String())
 	}
 	var wdFail1Resp struct {
-		AlertSent bool               `json:"alert_sent"`
-		Run       models.WatchdogRun `json:"run"`
+		AlertSent     bool               `json:"alert_sent"`
+		AlertRecorded bool               `json:"alert_recorded"`
+		Run           models.WatchdogRun `json:"run"`
 	}
 	_ = json.Unmarshal(wdFail1.Body.Bytes(), &wdFail1Resp)
-	if !wdFail1Resp.AlertSent {
-		t.Fatalf("expected first failing watchdog run to send 777000 alert")
+	if wdFail1Resp.AlertSent || !wdFail1Resp.AlertRecorded {
+		t.Fatalf("expected alert_sent=false & alert_recorded=true on first failing watchdog run, got %+v", wdFail1Resp)
+	}
+	afterWDMsgs, _ := st.ListChannelMessages(context.Background(), svcChan, models.ChannelTypePerson, 100)
+	if len(afterWDMsgs) != 0 {
+		t.Fatalf("expected ZERO 777000 messages after watchdog fail, got %d", len(afterWDMsgs))
 	}
 
 	// Immediate second failing run for same probe_type must be deduplicated by 5m cooldown
@@ -252,11 +253,12 @@ func TestRound8TelemetryScrubbingDedupAlertsAndWatchdog(t *testing.T) {
 		"summary":    "still failing",
 	})
 	var wdFail2Resp struct {
-		AlertSent bool `json:"alert_sent"`
+		AlertSent     bool `json:"alert_sent"`
+		AlertRecorded bool `json:"alert_recorded"`
 	}
 	_ = json.Unmarshal(wdFail2.Body.Bytes(), &wdFail2Resp)
-	if wdFail2Resp.AlertSent {
-		t.Fatalf("expected second failing watchdog run within 5m cooldown to skip duplicate alert")
+	if wdFail2Resp.AlertSent || wdFail2Resp.AlertRecorded {
+		t.Fatalf("expected second failing watchdog run within 5m cooldown to skip duplicate alert, got %+v", wdFail2Resp)
 	}
 
 	// 6. Admin overview & issue list/resolve
@@ -759,15 +761,19 @@ func TestRound8MiniAppWSRelayEchoMeteringConcurrencyAndQuota(t *testing.T) {
 	}
 	svcChan := canonicalPersonChannel(models.SystemServiceUID, "u_admin")
 	svcMsgs, _ := st.ListChannelMessages(context.Background(), svcChan, models.ChannelTypePerson, 50)
-	foundQuotaAlert := false
-	for _, m := range svcMsgs {
-		if strings.Contains(m.PayloadJSON, "小程序流量配额告警") {
-			foundQuotaAlert = true
+	if len(svcMsgs) != 0 {
+		t.Fatalf("expected ZERO 777000 messages on miniapp monthly quota alert in v4.5, got %d", len(svcMsgs))
+	}
+	issues, _ := st.ListTelemetryIssues(context.Background(), "open", "", "", 50)
+	foundQuotaIssue := false
+	for _, iss := range issues {
+		if strings.Contains(iss.Message, "流量配额") || strings.Contains(iss.Category, "quota") {
+			foundQuotaIssue = true
 			break
 		}
 	}
-	if !foundQuotaAlert {
-		t.Fatalf("expected 777000 monthly quota alert to u_admin, got %d messages", len(svcMsgs))
+	if !foundQuotaIssue {
+		t.Fatalf("expected monthly quota alert to be persisted in telemetry_issues, got %+v", issues)
 	}
 }
 

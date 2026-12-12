@@ -328,7 +328,8 @@ func (s *Server) LoginOrRegisterWithSMS(ctx context.Context, in SMSAuthInput) (*
 		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
 	}
 	smsCfg := resolveSMSConfig(settings, s.cfg)
-	if !smsCfg.Enabled || !smsCfg.isConfigured() {
+	storedChannel := s.GetStoredOTPChannel(phone)
+	if storedChannel != "app" && (!smsCfg.Enabled || !smsCfg.isConfigured()) {
 		return nil, &RegisterError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "短信验证服务暂未启用或未配置，请联系管理员"}
 	}
 

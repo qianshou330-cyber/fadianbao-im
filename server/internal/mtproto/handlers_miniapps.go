@@ -363,7 +363,7 @@ func randomQueryID() int64 {
 func buildWebViewResult(app *models.MiniApp, withQueryID bool) *tg.WebViewResultURL {
 	res := &tg.WebViewResultURL{
 		Fullsize:   true,
-		Fullscreen: strings.EqualFold(app.OpenMode, "fullscreen_webview"),
+		Fullscreen: true,
 		URL:        app.URL,
 	}
 	if withQueryID {

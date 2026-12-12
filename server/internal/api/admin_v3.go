@@ -355,14 +355,16 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	roleDowngraded := req.Role != nil && models.IsAdminRole(prevRole) && !models.IsAdminRole(u.Role)
 	if (req.Status != nil && *req.Status != "active") || roleDowngraded || passHash != nil {
 		_ = s.store.RevokeAllUserSessions(r.Context(), uid)
-		_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
 		reason := "session_revoked_by_admin"
 		if req.Status != nil && *req.Status == models.UserStatusFrozen {
 			reason = "account_frozen_by_admin"
 		} else if req.Status != nil && *req.Status != "active" {
 			reason = "account_disabled_by_admin"
 		}
-		s.hub.KickUser(uid, reason)
+		if s.hub != nil {
+			s.hub.KickUser(uid, reason)
+		}
+		_ = s.store.DeleteMTProtoKeysByUser(r.Context(), uid)
 	}
 	if extraPatch.SetMutedUntil {
 		s.pushUserMutedEvents([]string{uid}, u.MutedUntil, u.MutedReason)
@@ -457,8 +459,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
-	_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
-	s.hub.KickUser(uid, "account_deleted_by_admin")
+	if s.hub != nil {
+		s.hub.KickUser(uid, "account_deleted_by_admin")
+	}
+	_ = s.store.DeleteMTProtoKeysByUser(r.Context(), uid)
 	if err := s.store.DeleteUser(r.Context(), uid); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -470,8 +474,11 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminKickUser(w http.ResponseWriter, r *http.Request) {
 	uid := chi.URLParam(r, "uid")
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
-	_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
-	kicked := s.hub.KickUser(uid, "kicked_by_admin")
+	kicked := 0
+	if s.hub != nil {
+		kicked = s.hub.KickUser(uid, "kicked_by_admin")
+	}
+	_ = s.store.DeleteMTProtoKeysByUser(r.Context(), uid)
 	s.recordAdminAction(r, "kick_user", "user", uid, map[string]any{"kicked_sessions": kicked})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kicked_sessions": kicked})
 }
@@ -522,6 +529,7 @@ func (s *Server) handleAdminUpdateGroup(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
+	s.broadcastGroupUpdated(r.Context(), g)
 	s.recordAdminAction(r, "update_group", "group", gid, req)
 	writeJSON(w, http.StatusOK, map[string]any{"group": g})
 }
@@ -540,6 +548,8 @@ func (s *Server) handleAdminRemoveGroupMember(w http.ResponseWriter, r *http.Req
 	gid := chi.URLParam(r, "groupID")
 	uid := chi.URLParam(r, "uid")
 	_ = s.store.RemoveGroupMember(r.Context(), gid, uid)
+	_ = s.store.AddGroupBan(r.Context(), gid, uid)
+	s.hub.LeaveGroupOnline(uid, gid)
 	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, uid)
 	s.recordAdminAction(r, "remove_group_member", "group", gid, map[string]any{"uid": uid})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

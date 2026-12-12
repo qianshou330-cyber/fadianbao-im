@@ -111,13 +111,15 @@ const Auth = (_props: StateProps) => {
   const [smsStep, setSmsStep] = useState<'phone' | 'code'>('phone');
   const [passwordSubMode, setPasswordSubMode] = useState<'login' | 'register'>('login');
 
-  // SMS flow state
+  // SMS / In-App 777000 OTP flow state
   const [phone, setPhone] = useState('');
   const [lastSentPhone, setLastSentPhone] = useState('');
   const [smsCode, setSmsCode] = useState('');
   const [smsCooldown, setSmsCooldown] = useState(0);
   const [isSendingSms, setIsSendingSms] = useState(false);
   const [smsNotice, setSmsNotice] = useState('');
+  const [deliveryChannel, setDeliveryChannel] = useState<'app' | 'sms'>('sms');
+  const [canFallbackSms, setCanFallbackSms] = useState(false);
   const [inviteCode, setInviteCode] = useState('');
 
   // Password flow state (admins / legacy accounts)
@@ -224,7 +226,7 @@ const Auth = (_props: StateProps) => {
     setIsChecking(false);
   };
 
-  const requestSmsCode = async (advanceStep = true) => {
+  const requestSmsCode = async (advanceStep = true, forceSms = false) => {
     if (isSendingSms || isSubmitting) return;
     setErrorMsg('');
     setIsNetError(false);
@@ -235,26 +237,34 @@ const Auth = (_props: StateProps) => {
       return;
     }
 
-    // If a valid code was already just sent to this exact phone, advance straight to code entry
-    if (advanceStep && smsCooldown > 0 && lastSentPhone === cleanPhone) {
+    // If a valid code was already just sent to this exact phone (and user is not requesting SMS fallback), advance straight to code entry
+    if (!forceSms && advanceStep && smsCooldown > 0 && lastSentPhone === cleanPhone) {
       setPhone(cleanPhone);
       setSmsStep('code');
       return;
     }
-    if (smsCooldown > 0) return;
+    if (!forceSms && smsCooldown > 0) return;
 
     const activeServer = getServerBaseUrl();
     setIsSendingSms(true);
     try {
-      const res = await fdbClient.sendRegisterSmsCode(cleanPhone, activeServer, 'login_or_register');
+      const res = await fdbClient.sendRegisterSmsCode(cleanPhone, activeServer, 'login_or_register', forceSms);
+      const channel: 'app' | 'sms' = res?.delivery_channel === 'app' && !forceSms ? 'app' : 'sms';
+      const allowFallback = channel === 'app' && (res?.can_fallback_sms !== false);
       const cooldown = res?.cooldown_sec && res.cooldown_sec > 0 ? res.cooldown_sec : 60;
       const expireMins = Math.max(1, Math.round((res?.expires_in_sec || 300) / 60));
       setPhone(cleanPhone);
       setLastSentPhone(cleanPhone);
+      setDeliveryChannel(channel);
+      setCanFallbackSms(allowFallback);
       setSmsCooldown(cooldown);
       setSmsCode('');
       lastSubmittedCodeRef.current = '';
-      setSmsNotice(`验证码已发送至 +86 ${maskCnPhone(cleanPhone)}，${expireMins} 分钟内有效`);
+      setSmsNotice(
+        channel === 'app'
+          ? `验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看（${expireMins} 分钟内有效）`
+          : `验证码已发送至 +86 ${maskCnPhone(cleanPhone)}，${expireMins} 分钟内有效`,
+      );
       if (advanceStep) {
         setSmsStep('code');
       }
@@ -277,7 +287,7 @@ const Auth = (_props: StateProps) => {
       return;
     }
     if (!/^\d{6}$/.test(cleanCode)) {
-      setErrorMsg('请输入完整的 6 位短信验证码');
+      setErrorMsg('请输入完整的 6 位验证码');
       return;
     }
 
@@ -437,7 +447,9 @@ const Auth = (_props: StateProps) => {
           {authMode === 'sms'
             ? (smsStep === 'phone'
               ? '输入手机号快捷登录，未注册将自动创建账号'
-              : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`)
+              : (deliveryChannel === 'app'
+                ? '验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看'
+                : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`))
             : (passwordSubMode === 'register' && canPasswordRegister
               ? '创建您的发电报专属账号'
               : '管理员与老用户账号密码登录')}
@@ -551,9 +563,18 @@ const Auth = (_props: StateProps) => {
               </button>
             </div>
 
+            {deliveryChannel === 'app' && (
+              <div className="FdbAuth__appOtpBanner">
+                <div className="FdbAuth__appOtpTitle">原设备免短信安全验证</div>
+                <div className="FdbAuth__appOtpDesc">
+                  验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看
+                </div>
+              </div>
+            )}
+
             <div className="FdbAuth__field">
               <label className="FdbAuth__label" htmlFor="fdb-sms-otp">
-                6 位短信验证码
+                {deliveryChannel === 'app' ? '6 位原设备验证码' : '6 位短信验证码'}
               </label>
               <input
                 ref={otpInputRef}
@@ -576,7 +597,7 @@ const Auth = (_props: StateProps) => {
                 <button
                   type="button"
                   className="FdbAuth__inlineLink"
-                  onClick={() => void requestSmsCode(false)}
+                  onClick={() => void requestSmsCode(false, deliveryChannel === 'sms')}
                   disabled={isSendingSms || isSubmitting || smsCooldown > 0}
                 >
                   {isSendingSms
@@ -585,6 +606,17 @@ const Auth = (_props: StateProps) => {
                 </button>
               </div>
             </div>
+
+            {deliveryChannel === 'app' && canFallbackSms && (
+              <button
+                type="button"
+                className="FdbAuth__fallbackSmsBtn"
+                onClick={() => void requestSmsCode(false, true)}
+                disabled={isSendingSms || isSubmitting}
+              >
+                {isSendingSms ? '正在切换至手机短信发送…' : '未收到？改用手机短信接收验证码'}
+              </button>
+            )}
 
             {errorMsg && (
               <div className="FdbAuth__error" role="alert">

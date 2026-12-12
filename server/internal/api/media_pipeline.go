@@ -436,8 +436,10 @@ func readTopLevelMP4Atoms(f *os.File, fileSize int64) ([]mp4Atom, error) {
 	return atoms, nil
 }
 
-// patchMoovChunkOffsets walks container atoms inside moov and shifts every stco/co64 offset by +delta.
-func patchMoovChunkOffsets(buf []byte, delta int64) error {
+// patchMoovChunkOffsets walks container atoms inside moov and shifts stco/co64 offsets
+// that pointed BEFORE the original moov box by +delta. Offsets already located after
+// oldMoovOffset remain unchanged when moov is moved ahead of mdat (fixes multi-mdat MP4s).
+func patchMoovChunkOffsets(buf []byte, delta int64, oldMoovOffset int64) error {
 	var walk func(slice []byte) error
 	walk = func(slice []byte) error {
 		pos := 0
@@ -478,6 +480,9 @@ func patchMoovChunkOffsets(buf []byte, delta int64) error {
 				for i := 0; i < entryCount; i++ {
 					off := 8 + i*4
 					cur := int64(binary.BigEndian.Uint32(body[off : off+4]))
+					if oldMoovOffset > 0 && cur >= oldMoovOffset {
+						continue
+					}
 					next := cur + delta
 					if next > math.MaxUint32 || next < 0 {
 						return fmt.Errorf("stco offset overflow")
@@ -495,6 +500,9 @@ func patchMoovChunkOffsets(buf []byte, delta int64) error {
 				for i := 0; i < entryCount; i++ {
 					off := 8 + i*8
 					cur := binary.BigEndian.Uint64(body[off : off+8])
+					if oldMoovOffset > 0 && int64(cur) >= oldMoovOffset {
+						continue
+					}
 					binary.BigEndian.PutUint64(body[off:off+8], cur+uint64(delta))
 				}
 			}
@@ -558,7 +566,7 @@ func relocateMP4MoovFastStart(path string) (bool, bool, error) {
 		f.Close()
 		return false, false, err
 	}
-	if err := patchMoovChunkOffsets(moovBytes, moovAtom.size); err != nil {
+	if err := patchMoovChunkOffsets(moovBytes, moovAtom.size, moovAtom.offset); err != nil {
 		f.Close()
 		return false, false, err
 	}

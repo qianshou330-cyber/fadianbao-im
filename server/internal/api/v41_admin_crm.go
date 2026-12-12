@@ -403,10 +403,10 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		affected = n
 		for _, uid := range eligibleUIDs {
 			_ = s.store.RevokeAllUserSessions(r.Context(), uid)
-			_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
 			if s.hub != nil {
 				s.hub.KickUser(uid, "account_frozen_by_admin")
 			}
+			_ = s.store.DeleteMTProtoKeysByUser(r.Context(), uid)
 		}
 
 	case "unfreeze":
@@ -456,10 +456,10 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 	case "kick":
 		for _, uid := range eligibleUIDs {
 			_ = s.store.RevokeAllUserSessions(r.Context(), uid)
-			_ = s.store.UnbindMTProtoKeysByUser(r.Context(), uid)
 			if s.hub != nil {
 				s.hub.KickUser(uid, "kicked_by_admin")
 			}
+			_ = s.store.DeleteMTProtoKeysByUser(r.Context(), uid)
 			affected++
 		}
 

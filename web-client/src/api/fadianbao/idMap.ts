@@ -133,7 +133,7 @@ export function goMsgIdToTgNum(tgChatId: string, goMsgId: string, createdAtIso?:
     const ms = Date.parse(createdAtIso);
     if (!Number.isNaN(ms)) {
       const secDelta = Math.max(1, Math.floor(ms / 1000) - EPOCH_BASE_SEC);
-      base = Math.min(MAX_MSG_ID - 10000, secDelta * 10 + (Math.floor(ms % 1000) % 10));
+      base = Math.min(MAX_MSG_ID - 10000, secDelta * 10 + Math.floor((ms % 1000) / 100));
     } else {
       base = ++monotonicMsgSeed;
     }

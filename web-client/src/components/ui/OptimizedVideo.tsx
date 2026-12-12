@@ -80,7 +80,14 @@ function OptimizedVideo({
 
   return (
 
-    <video ref={ref} autoPlay {...restProps} {...mergedOtherBufferingHandlers} onPlaying={handlePlaying}>
+    <video
+      ref={ref}
+      autoPlay
+      crossOrigin="anonymous"
+      {...restProps}
+      {...mergedOtherBufferingHandlers}
+      onPlaying={handlePlaying}
+    >
       {children}
     </video>
   );

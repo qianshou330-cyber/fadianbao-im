@@ -269,6 +269,19 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
+		if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != "" && rp.TargetID != me.UID && !models.IsSystemUser(rp.TargetID, "") {
+			settings, _ := g.store.GetSettings(r.ctx)
+			adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+			if !adminBypass && !settings.Features.AllowStrangerDM && !g.store.IsFriend(r.ctx, me.UID, rp.TargetID) {
+				targetIsAdmin := false
+				if tu, uErr := g.store.GetUserByUID(r.ctx, rp.TargetID); uErr == nil && tu != nil && models.IsAdminRole(tu.Role) {
+					targetIsAdmin = true
+				}
+				if !targetIsAdmin {
+					return nil, true, tgerr.New(403, "PEER_STRANGER_DM_DISABLED")
+				}
+			}
+		}
 		return g.handleMessagesGetHistory(r.ctx, me, rp, &req), true, nil
 
 	case tg.MessagesGetMessagesRequestTypeID:
@@ -479,7 +492,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		return g.handleBatchDelete(r.ctx, me, "", models.ChannelTypePerson, req.ID)
+		return g.handleBatchDelete(r.ctx, me, "", models.ChannelTypePerson, req.ID, req.Revoke)
 
 	case tg.ChannelsDeleteMessagesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -497,7 +510,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if gid == "" {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		return g.handleBatchDelete(r.ctx, me, gid, models.ChannelTypeGroup, req.ID)
+		return g.handleBatchDelete(r.ctx, me, gid, models.ChannelTypeGroup, req.ID, true)
 
 	case tg.MessagesEditMessageRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -528,6 +541,14 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		if orig.FromUID != me.UID && !models.IsAdminRole(me.Role) {
 			return nil, true, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
+		}
+		if me.IsMuted(time.Now()) {
+			return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
+		if rp.ChannelType == models.ChannelTypeGroup {
+			if err := g.checkGroupEditAllowed(r.ctx, me, rp.TargetID); err != nil {
+				return nil, true, err
+			}
 		}
 		payload := map[string]any{}
 		_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
@@ -572,6 +593,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if !bypass && !sys.Features.AllowMessageEdit {
 				return nil, true, tgerr.New(403, "MESSAGE_EDIT_TIME_EXPIRED")
 			}
+		}
+		if orig.IsRecalled {
+			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
 		oldText := payload["text"]
 		nowISO := time.Now().UTC().Format(time.RFC3339)
@@ -658,7 +682,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		advanced := false
 		if rp, err := g.resolveInputPeer(r.ctx, me, req.Peer); err == nil && g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
-			advanced = g.markReadAndNotify(r.ctx, me, rp, req.MaxID)
+			advanced = g.markReadAndNotify(r.ctx, r.session.key(), me, rp, req.MaxID)
 		}
 		if advanced {
 			return &tg.MessagesAffectedMessages{
@@ -682,7 +706,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		if ic, ok := req.Channel.(*tg.InputChannel); ok {
 			if gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID); gid != "" && g.canAccessChannel(r.ctx, me.UID, gid, models.ChannelTypeGroup) {
-				g.markReadAndNotify(r.ctx, me, &resolvedPeer{
+				g.markReadAndNotify(r.ctx, r.session.key(), me, &resolvedPeer{
 					ChannelType: models.ChannelTypeGroup,
 					TargetID:    gid,
 					ChannelKey:  gid,
@@ -1467,7 +1491,15 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			}
 		}
 		if len(addUIDs) > 0 {
+			for _, u := range addUIDs {
+				_ = g.store.RemoveGroupBan(r.ctx, gid, u)
+			}
 			_ = g.store.AddGroupMembers(r.ctx, gid, addUIDs)
+			if g.hub != nil {
+				for _, u := range addUIDs {
+					g.hub.JoinGroupOnline(u, gid)
+				}
+			}
 		}
 		return &tg.MessagesInvitedUsers{
 			Updates: &tg.Updates{Date: int(time.Now().Unix()), Seq: 0},
@@ -1952,7 +1984,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
 			return nil, true, err
 		}
-		if err := g.checkMediaAllowed(r.ctx, me, "sticker"); err != nil {
+		if err := g.checkMediaAllowed(r.ctx, me, "gif"); err != nil {
 			return nil, true, err
 		}
 		if err := g.checkGroupGranularMediaAllowed(r.ctx, me, rp, "gif", false); err != nil {
@@ -3134,6 +3166,68 @@ func (g *Gateway) recordSlowModeSend(rp *resolvedPeer, uid string) {
 	g.slowModeMu.Unlock()
 }
 
+func (g *Gateway) checkGroupEditAllowed(ctx context.Context, me *models.User, groupID string) error {
+	if me == nil || groupID == "" {
+		return nil
+	}
+	settings, _ := g.store.GetSettings(ctx)
+	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+	grp, err := g.store.GetGroup(ctx, groupID)
+	if err != nil || grp == nil {
+		return tgerr.New(400, "CHANNEL_INVALID")
+	}
+	if !g.store.IsGroupMember(ctx, groupID, me.UID) {
+		return tgerr.New(403, "CHANNEL_PRIVATE")
+	}
+	if grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, groupID, me.UID) {
+		return nil
+	}
+	if grp.IsMutedAll {
+		return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+	}
+	if defBR, hasDef := decodeChatBannedRights(grp.DefaultBannedRightsJSON, grp.IsMutedAll, nil); hasDef && defBR.SendMessages {
+		return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+	}
+	if g.store.IsGroupMemberMuted(ctx, groupID, me.UID) {
+		return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+	}
+	if info, err := g.store.GetGroupMemberInfo(ctx, groupID, me.UID); err == nil && info != nil {
+		if mbr, hasM := decodeChatBannedRights(info.BannedRightsJSON, info.IsMuted, info.BannedUntil); hasM && mbr.SendMessages {
+			return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) resolveAutoDeleteExpiresAt(ctx context.Context, selfUID string, rp *resolvedPeer) *time.Time {
+	if rp == nil || g.store == nil || rp.TargetID == "" {
+		return nil
+	}
+	prefTTL := func(p models.ChannelPref) int {
+		if p.HistoryTTLSec > 0 {
+			return p.HistoryTTLSec
+		}
+		if p.AutoDeleteTTLSec > 0 {
+			return p.AutoDeleteTTLSec
+		}
+		return 0
+	}
+	ttl := prefTTL(g.loadChannelPref(ctx, selfUID, rp.TargetID, rp.ChannelType))
+	if ttl == 0 && rp.ChannelType == models.ChannelTypePerson && rp.TargetID != selfUID {
+		ttl = prefTTL(g.loadChannelPref(ctx, rp.TargetID, selfUID, models.ChannelTypePerson))
+		if ttl == 0 {
+			if defTTL, err := g.store.GetUserDefaultHistoryTTL(ctx, selfUID); err == nil && defTTL > 0 {
+				ttl = defTTL
+			}
+		}
+	}
+	if ttl <= 0 {
+		return nil
+	}
+	exp := time.Now().UTC().Add(time.Duration(ttl) * time.Second)
+	return &exp
+}
+
 func (g *Gateway) checkGroupGranularMediaAllowed(ctx context.Context, me *models.User, rp *resolvedPeer, kind string, hasLink bool) error {
 	if rp == nil || rp.ChannelType != models.ChannelTypeGroup {
 		return nil
@@ -3592,7 +3686,7 @@ func (g *Gateway) buildSavedGIFDocument(ctx context.Context, sg models.SavedGIF,
 			&tg.DocumentAttributeFilename{FileName: fn},
 		}
 		if strings.HasPrefix(strings.ToLower(mime), "video/") {
-			attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: dur, W: w, H: h, SupportsStreaming: true})
+			attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: dur, W: w, H: h, SupportsStreaming: mf != nil && mf.FastStartReady})
 		} else {
 			attrs = append(attrs, &tg.DocumentAttributeImageSize{W: w, H: h})
 		}
@@ -3769,6 +3863,7 @@ func (g *Gateway) persistAndFanoutMessage(
 		FromUID:     me.UID,
 		MsgType:     msgType,
 		PayloadJSON: string(rawBytes),
+		ExpiresAt:   g.resolveAutoDeleteExpiresAt(ctx, me.UID, rp),
 		CreatedAt:   time.Now(),
 	}
 	if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
@@ -4495,6 +4590,38 @@ func (g *Gateway) handleSendMultiMedia(
 	chatMap := map[int64]*tg.Channel{}
 
 	for i, item := range req.MultiMedia {
+		// Pre-check granular group banned rights per album item before committing media.
+		mediaKind := "file"
+		switch m := item.Media.(type) {
+		case *tg.InputMediaUploadedPhoto, *tg.InputMediaPhoto:
+			mediaKind = "image"
+		case *tg.InputMediaUploadedDocument:
+			if isGIFUploadedDocument(m) {
+				mediaKind = "gif"
+			} else {
+				for _, attr := range m.Attributes {
+					switch a := attr.(type) {
+					case *tg.DocumentAttributeSticker:
+						mediaKind = "sticker"
+					case *tg.DocumentAttributeAudio:
+						if a.Voice {
+							mediaKind = "voice"
+						}
+					case *tg.DocumentAttributeVideo:
+						if a.RoundMessage {
+							mediaKind = "roundvideo"
+						} else if mediaKind != "sticker" {
+							mediaKind = "video"
+						}
+					}
+				}
+			}
+		}
+		hasLink := strings.Contains(item.Message, "http://") || strings.Contains(item.Message, "https://")
+		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKind, hasLink); err != nil {
+			return nil, true, err
+		}
+
 		msgID := uuid.NewString()
 		msgType, payload, err := g.buildMediaPayloadFromInput(ctx, me, msgID, item.Message, item.Media, nowISO)
 		if err != nil {
@@ -4520,6 +4647,7 @@ func (g *Gateway) handleSendMultiMedia(
 			FromUID:     me.UID,
 			MsgType:     msgType,
 			PayloadJSON: string(rawBytes),
+			ExpiresAt:   g.resolveAutoDeleteExpiresAt(ctx, me.UID, rp),
 			CreatedAt:   time.Now(),
 		}
 		if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
@@ -4550,6 +4678,7 @@ func (g *Gateway) handleSendMultiMedia(
 			allUpdates = append(allUpdates, &tg.UpdateNewMessage{Message: tgMsg, Pts: pts, PtsCount: 1})
 		}
 	}
+	g.recordSlowModeSend(rp, me.UID)
 
 	return &tg.Updates{
 		Updates: allUpdates,
@@ -4612,8 +4741,9 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		if err != nil || srcAudit == nil {
 			continue
 		}
-		// P0-1 IDOR fix: source message MUST belong to fromRP AND caller must have access to its channel.
-		if srcAudit.ChannelID != fromRP.ChannelKey || srcAudit.ChannelType != fromRP.ChannelType ||
+		// P0-1 IDOR fix + Round 9: block forwarding recalled messages or unauthorized channels.
+		if srcAudit.IsRecalled ||
+			srcAudit.ChannelID != fromRP.ChannelKey || srcAudit.ChannelType != fromRP.ChannelType ||
 			!g.canAccessChannel(ctx, me.UID, srcAudit.ChannelID, srcAudit.ChannelType) {
 			denied++
 			continue
@@ -4668,6 +4798,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			FromUID:     me.UID,
 			MsgType:     srcAudit.MsgType,
 			PayloadJSON: string(rawBytes),
+			ExpiresAt:   g.resolveAutoDeleteExpiresAt(ctx, me.UID, toRP),
 			CreatedAt:   time.Now(),
 		}
 		if err := g.store.SaveAuditMessage(ctx, newAudit); err != nil {
@@ -4712,7 +4843,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 	}, true, nil
 }
 
-func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupID string, channelType uint8, tgIDs []int) (*tg.MessagesAffectedMessages, bool, error) {
+func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupID string, channelType uint8, tgIDs []int, revoke bool) (*tg.MessagesAffectedMessages, bool, error) {
 	settings, _ := g.store.GetSettings(ctx)
 	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
 	if !settings.Features.AllowMessageRecall && !adminBypass {
@@ -4757,7 +4888,24 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 			denied++
 			continue
 		}
-		// P0-2: caller MUST be message author, group admin/owner, or system admin.
+		// When revoke==false on a 1v1 DM, any DM participant can delete locally from their own devices without recalling for peer.
+		if audit.ChannelType == models.ChannelTypePerson && !revoke {
+			deletedGoIDs = append(deletedGoIDs, goID)
+			targetID := peerUIDFromAuditKey(me.UID, audit.ChannelID)
+			if targetID == "" {
+				targetID = me.UID
+			}
+			bKey := "self:" + targetID
+			b := batches[bKey]
+			if b == nil {
+				b = &deletedBatch{channelType: models.ChannelTypePerson, channelID: targetID}
+				batches[bKey] = b
+			}
+			b.goIDs = append(b.goIDs, goID)
+			continue
+		}
+
+		// P0-2: global recall (revoke=true) requires message author, group admin/owner, or system admin.
 		allowed := audit.FromUID == me.UID || isSysAdmin
 		if !allowed && audit.ChannelType == models.ChannelTypeGroup {
 			isMgr, ok := groupAdminCache[audit.ChannelID]
@@ -4808,11 +4956,21 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 	}
 
 	if len(deletedGoIDs) > 0 && g.hub != nil {
-		if antiRecallActive {
-			// Anti-recall retention: emit MsgTypeRecall (102) with dual target_message_id / target_msg_id keys.
-			// updates_bridge.go decides per viewer via AntiRecallPolicy whether to push UpdateEditMessage (retained)
-			// or UpdateDeleteMessages/UpdateDeleteChannelMessages (hidden).
-			for _, b := range batches {
+		for bKey, b := range batches {
+			if strings.HasPrefix(bKey, "self:") {
+				payload, _ := json.Marshal(map[string]any{"message_ids": b.goIDs})
+				g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
+					Type:        "message.deleted",
+					ChannelID:   b.channelID,
+					ChannelType: models.ChannelTypePerson,
+					FromUID:     me.UID,
+					Payload:     payload,
+					Timestamp:   time.Now().UnixMilli(),
+				})
+				continue
+			}
+			if antiRecallActive {
+				// Anti-recall retention: emit MsgTypeRecall (102) with dual target_message_id / target_msg_id keys.
 				for _, goID := range b.goIDs {
 					cmd, _ := json.Marshal(map[string]any{
 						"type":               models.MsgTypeRecall,
@@ -4825,9 +4983,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 						_ = g.hub.SendMessage(ctx, me.UID, b.channelID, b.channelType, cmd)
 					}
 				}
-			}
-		} else {
-			for _, b := range batches {
+			} else {
 				payload, _ := json.Marshal(map[string]any{"message_ids": b.goIDs})
 				if b.channelType == models.ChannelTypeGroup && b.channelID != "" {
 					memberUIDs := g.groupMemberUIDs(ctx, b.channelID, nil)
@@ -4871,7 +5027,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 	}, true, nil
 }
 
-func (g *Gateway) markReadAndNotify(ctx context.Context, me *models.User, rp *resolvedPeer, maxID int) bool {
+func (g *Gateway) markReadAndNotify(ctx context.Context, originSessionKey sessionKey, me *models.User, rp *resolvedPeer, maxID int) bool {
 	goMsgID := g.idMap.ResolveGoMsgID(maxID)
 	if goMsgID == "" {
 		if latest, err := g.store.GetChannelLatestMessage(ctx, rp.ChannelKey, rp.ChannelType); err == nil && latest != nil {
@@ -4889,22 +5045,37 @@ func (g *Gateway) markReadAndNotify(ctx context.Context, me *models.User, rp *re
 		_ = g.store.RecordMessageRead(ctx, msg.MessageID, rp.ChannelKey, rp.ChannelType, me.UID)
 	}
 	advanced, _ := g.store.UpsertChannelReadState(ctx, rp.ChannelKey, rp.ChannelType, me.UID, msg.MessageID, msg.CreatedAt, msg.FromUID)
-	if !advanced || g.hub == nil {
+	if g.hub == nil {
 		return advanced
 	}
-	if sys, err := g.store.GetSettings(ctx); err == nil {
-		bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
-		if !bypass && !sys.Features.AllowReadReceipts {
-			return advanced
-		}
-	}
+	g.markOriginSession("read:"+me.UID+":"+msg.MessageID, originSessionKey, 0)
 	cmd, _ := json.Marshal(map[string]any{
 		"type":                models.MsgTypeRead,
 		"reader_uid":          me.UID,
 		"last_msg_id":         msg.MessageID,
 		"last_msg_created_at": msg.CreatedAt.UTC().Format(time.RFC3339),
 	})
-	_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
+
+	allowReceipts := true
+	if sys, err := g.store.GetSettings(ctx); err == nil {
+		bypass := sys.AdminBypassFlags && models.IsAdminRole(me.Role)
+		if !bypass && !sys.Features.AllowReadReceipts {
+			allowReceipts = false
+		}
+	}
+	if advanced && allowReceipts {
+		_ = g.hub.SendMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, cmd)
+	} else {
+		// Always sync reader's own other devices (Web + other Native) to clear unread badges!
+		g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
+			Type:        "message",
+			FromUID:     me.UID,
+			ChannelID:   rp.TargetID,
+			ChannelType: rp.ChannelType,
+			Payload:     cmd,
+			Timestamp:   time.Now().UnixMilli(),
+		})
+	}
 	return advanced
 }
 
@@ -5767,7 +5938,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 					attrs = []tg.DocumentAttributeClass{
 						&tg.DocumentAttributeFilename{FileName: fileName},
 						&tg.DocumentAttributeVideo{
-							SupportsStreaming: true,
+							SupportsStreaming: mf != nil && mf.FastStartReady,
 							Duration:          dur,
 							W:                 gw,
 							H:                 gh,
@@ -5821,7 +5992,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 					}
 					attrs = append(attrs, &tg.DocumentAttributeVideo{
 						RoundMessage:      roundMsg,
-						SupportsStreaming: true,
+						SupportsStreaming: mf != nil && mf.FastStartReady,
 						Duration:          dur,
 						W:                 vw,
 						H:                 vh,

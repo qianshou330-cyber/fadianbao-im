@@ -341,21 +341,133 @@
   pointer-events: none;
 
   position: absolute;
-  z-index: 100;
+  z-index: 120;
   top: 0;
   right: 0;
   left: 0;
 
   display: flex;
   flex-direction: row;
+  align-items: center;
   justify-content: space-between;
 
-  padding: 1rem;
-  padding-inline-end: calc(1rem + var(--scrollbar-width));
+  padding: calc(env(safe-area-inset-top, 0px) + 0.75rem) 0.875rem 0.5rem;
+  padding-inline-end: calc(0.875rem + var(--scrollbar-width));
 }
 
 .icon {
-  font-size: 1.25rem;
+  font-size: 1.125rem;
+}
+
+.titlePill {
+  pointer-events: none;
+
+  display: inline-flex;
+  gap: 0.4rem;
+  align-items: center;
+
+  max-width: min(13rem, 48vw);
+  height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+
+  font-size: 0.8125rem;
+  font-weight: var(--font-weight-medium);
+  color: rgba(255, 255, 255, 0.94);
+
+  background: rgba(16, 20, 28, 0.54);
+  backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+.titlePillInteractive {
+  pointer-events: auto;
+  cursor: var(--custom-cursor, pointer);
+
+  transition: background-color 0.15s ease;
+
+  &:hover {
+    background: rgba(16, 20, 28, 0.74);
+  }
+}
+
+.titlePillDot {
+  flex: none;
+
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 50%;
+
+  background: #34d399;
+}
+
+.titlePillText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.capsule {
+  pointer-events: auto;
+
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+
+  height: 2rem;
+  padding: 0 0.125rem;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+
+  color: #fff;
+
+  background: rgba(16, 20, 28, 0.62);
+  backdrop-filter: blur(20px) saturate(160%);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.26);
+}
+
+.capsuleBtn {
+  cursor: var(--custom-cursor, pointer);
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+
+  width: 2.25rem;
+  height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+
+  color: rgba(255, 255, 255, 0.94);
+
+  background: transparent;
+  outline: none !important;
+
+  transition: background-color 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  &:active {
+    background: rgba(255, 255, 255, 0.22);
+  }
+}
+
+.capsuleCloseBtn {
+  &:hover {
+    color: #fff;
+    background: rgba(239, 68, 68, 0.68);
+  }
+}
+
+.capsuleDivider {
+  flex: none;
+  width: 1px;
+  height: 0.875rem;
+  background: rgba(255, 255, 255, 0.22);
 }
 
 .headerSplitButton {

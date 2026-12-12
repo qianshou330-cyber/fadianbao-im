@@ -314,7 +314,13 @@ function severityBadgeClass(severity: string): string {
   return 'bg-sky-500/20 text-sky-300 border-sky-500/40';
 }
 
-export default function HealthWatchdogPage({ client }: { client: AdminApiClient }) {
+export default function HealthWatchdogPage({
+  client,
+  onUnreadAlertsChange,
+}: {
+  client: AdminApiClient;
+  onUnreadAlertsChange?: (count: number) => void;
+}) {
   const [overview, setOverview] = useState<HealthOverview | null>(null);
   const [issues, setIssues] = useState<HealthIssue[]>([]);
   const [loadingOverview, setLoadingOverview] = useState(true);
@@ -322,6 +328,8 @@ export default function HealthWatchdogPage({ client }: { client: AdminApiClient 
   const [errorMsg, setErrorMsg] = useState('');
   const [toast, setToast] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [purgingLegacy777000, setPurgingLegacy777000] = useState(false);
+  const [backfillingMedia, setBackfillingMedia] = useState(false);
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('open');
@@ -336,7 +344,7 @@ export default function HealthWatchdogPage({ client }: { client: AdminApiClient 
 
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(''), 3200);
+    window.setTimeout(() => setToast(''), 4200);
   };
 
   const loadOverview = async () => {
@@ -344,11 +352,51 @@ export default function HealthWatchdogPage({ client }: { client: AdminApiClient 
     try {
       const data = await client.getHealthOverview();
       setOverview(data);
+      const unread =
+        typeof data.unread_alerts_count === 'number'
+          ? data.unread_alerts_count
+          : Array.isArray(data.recent_alerts)
+            ? data.recent_alerts.filter((a) => a.read !== true).length
+            : 0;
+      onUnreadAlertsChange?.(Math.max(0, unread));
       setErrorMsg('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '加载巡检总览失败');
     } finally {
       setLoadingOverview(false);
+    }
+  };
+
+  const handlePurgeLegacy777000 = async () => {
+    if (purgingLegacy777000) return;
+    setPurgingLegacy777000(true);
+    setErrorMsg('');
+    try {
+      const res = await client.purgeLegacy777000Watchdog();
+      const count = res.deleted_count ?? res.purged_count ?? 0;
+      showToast(res.message || `已清理 ${count} 条历史 777000 巡检告警消息，并同步广播全端清缓存`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '清理历史 777000 巡检消息失败');
+    } finally {
+      setPurgingLegacy777000(false);
+    }
+  };
+
+  const handleBackfillMedia = async () => {
+    if (backfillingMedia) return;
+    setBackfillingMedia(true);
+    setErrorMsg('');
+    try {
+      const res = await client.backfillMedia(200);
+      const updated = res.updated ?? res.processed ?? 0;
+      const scanned = res.scanned ?? updated;
+      showToast(
+        res.message || `存量媒体回填完成：扫描 ${scanned} 项，成功补齐 ${updated} 项缩略图/视频封面/faststart`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '执行存量媒体回填失败');
+    } finally {
+      setBackfillingMedia(false);
     }
   };
 
@@ -516,6 +564,97 @@ export default function HealthWatchdogPage({ client }: { client: AdminApiClient 
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
+      )}
+
+      {/* Watchdog & Quota Isolation Notice + One-Click Maintenance */}
+      <div className="bg-slate-900/90 border border-sky-500/25 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+          <div className="text-xs text-slate-300 leading-relaxed">
+            <span className="font-semibold text-white">运维告警隔离策略：</span>
+            所有健康巡检告警、异常飙升与小程序流量配额提醒均仅留存在管理后台红点与下方告警条，
+            <span className="text-sky-300 font-medium">绝不向 777000「发电报 服务通知」打扰用户聊天</span>。
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handlePurgeLegacy777000()}
+            disabled={purgingLegacy777000}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-500/20 hover:text-rose-200 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Wrench className={`w-3.5 h-3.5 ${purgingLegacy777000 ? 'animate-spin' : ''}`} />
+            {purgingLegacy777000 ? '清理中...' : '清理历史 777000 巡检消息'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleBackfillMedia()}
+            disabled={backfillingMedia}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-sky-500/20 hover:text-sky-200 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Sparkles className={`w-3.5 h-3.5 ${backfillingMedia ? 'animate-spin' : ''}`} />
+            {backfillingMedia ? '回填中...' : '存量媒体缩略图/封面回填'}
+          </button>
+        </div>
+      </div>
+
+      {/* Recent Admin Console Alerts (Watchdog / Quota) */}
+      {Array.isArray(overview?.recent_alerts) && overview.recent_alerts.length > 0 && (
+        <section
+          data-testid="health-recent-alerts"
+          className="bg-rose-950/25 border border-rose-500/35 rounded-2xl p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400" />
+              <h3 className="text-sm font-semibold text-white">最新巡检与配额告警（仅后台可见）</h3>
+              {(overview.unread_alerts_count ?? 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[11px] font-bold">
+                  未读 {overview.unread_alerts_count}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] text-rose-200/80">共 {overview.recent_alerts.length} 条近期告警</span>
+          </div>
+          <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+            {overview.recent_alerts.map((alert, idx) => (
+              <div
+                key={alert.id ?? idx}
+                className="px-3.5 py-2.5 rounded-xl bg-[#111318]/90 border border-rose-500/20 flex flex-wrap items-start justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {alert.read !== true && <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />}
+                    {alert.severity && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${severityBadgeClass(alert.severity)}`}
+                      >
+                        {alert.severity}
+                      </span>
+                    )}
+                    {(alert.source || alert.category) && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
+                        {alert.source || alert.category}
+                      </span>
+                    )}
+                    <span className="font-semibold text-white">
+                      {alert.title || alert.message || '运维巡检告警'}
+                    </span>
+                  </div>
+                  {alert.title && alert.message && (
+                    <p className="text-slate-300 leading-relaxed">{alert.message}</p>
+                  )}
+                  {alert.detail && (
+                    <p className="text-[11px] text-slate-400 leading-relaxed">{alert.detail}</p>
+                  )}
+                </div>
+                <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                  {formatShortTime(alert.created_at || alert.timestamp)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Top KPI Strip */}

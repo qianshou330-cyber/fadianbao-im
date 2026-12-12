@@ -134,7 +134,7 @@ func TestRound4UnifiedOneStepSMSLoginOrAutoRegister(t *testing.T) {
 	srv.sms.nowFn = func() time.Time { return time.Now().Add(2 * time.Minute) }
 
 	rrLoginSend := httptest.NewRecorder()
-	reqLoginSend := httptest.NewRequest(http.MethodPost, "/api/v1/auth/sms/send", bytes.NewBufferString(`{"phone":"13811112222","scene":"auth"}`))
+	reqLoginSend := httptest.NewRequest(http.MethodPost, "/api/v1/auth/sms/send", bytes.NewBufferString(`{"phone":"13811112222","scene":"auth","force_sms":true}`))
 	reqLoginSend.Header.Set("Content-Type", "application/json")
 	srv.Handler().ServeHTTP(rrLoginSend, reqLoginSend)
 	if rrLoginSend.Code != http.StatusOK {

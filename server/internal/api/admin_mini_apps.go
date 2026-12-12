@@ -98,10 +98,12 @@ func ValidateMiniAppURL(raw string) (string, error) {
 
 func normalizeMiniAppOpenMode(v string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "inline_webview":
-		return "inline_webview", true
+	case "", "fullscreen":
+		return "fullscreen", true
 	case "fullscreen_webview":
 		return "fullscreen_webview", true
+	case "inline_webview":
+		return "inline_webview", true
 	case "external_browser":
 		return "external_browser", true
 	default:

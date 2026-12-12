@@ -168,6 +168,9 @@ func newRound6APITestServer(t *testing.T) (*Server, *store.MemoryStore, string, 
 	_ = st.AddFriend(ctx, bob.UID, alice.UID, "")
 
 	adminUser, _ := st.GetUserByUID(ctx, "u_admin")
+	_ = st.CreateSession(ctx, &models.UserSession{SessionID: "sess_admin", UID: adminUser.UID, Platform: "admin_web", DeviceName: "AdminTest", LastActiveAt: time.Now()})
+	_ = st.CreateSession(ctx, &models.UserSession{SessionID: "sess_alice", UID: alice.UID, Platform: "web", DeviceName: "AliceTest", LastActiveAt: time.Now()})
+	_ = st.CreateSession(ctx, &models.UserSession{SessionID: "sess_bob", UID: bob.UID, Platform: "web", DeviceName: "BobTest", LastActiveAt: time.Now()})
 	adminTok, _ := srv.signJWTWithSession(adminUser, "sess_admin")
 	aliceTok, _ := srv.signJWTWithSession(alice, "sess_alice")
 	bobTok, _ := srv.signJWTWithSession(bob, "sess_bob")
@@ -185,7 +188,7 @@ func TestRound6CallsHiddenGloballyIncludingAdminsAndLiveToggle(t *testing.T) {
 	}
 	_ = st.CreateGroup(ctx, grp)
 
-	// 1. Public config defaults have all 3 call flags OFF even with AdminBypassFlags=true
+	// 1. Public config defaults have voice_call_policy=admin_to_member (public allow_voice_call=false, video/group=false)
 	rec := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/config/public", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("config/public status %d", rec.Code)
@@ -194,11 +197,29 @@ func TestRound6CallsHiddenGloballyIncludingAdminsAndLiveToggle(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &pub)
 	feats := pub["features"].(map[string]any)
 	if feats["allow_voice_call"].(bool) || feats["allow_video_call"].(bool) || feats["allow_group_call"].(bool) {
-		t.Fatalf("expected all 3 call flags false by default, got voice=%v video=%v group=%v",
+		t.Fatalf("expected public call flags false by default, got voice=%v video=%v group=%v",
 			feats["allow_voice_call"], feats["allow_video_call"], feats["allow_group_call"])
 	}
+	if pub["voice_call_policy"] != models.VoiceCallPolicyAdminToMember {
+		t.Fatalf("expected default voice_call_policy=admin_to_member, got %v", pub["voice_call_policy"])
+	}
 
-	// 2. Both member AND admin are blocked (403) from voice/video/group calls when OFF
+	// 2a. Under default admin_to_member: member is blocked (403), admin can initiate 1v1 voice call!
+	if rMem := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/calls/signal", aliceTok, map[string]any{
+		"target_uid": "u_r6_bob", "signal_type": "offer", "is_video": false,
+	}); rMem.Code != http.StatusForbidden {
+		t.Fatalf("member voice call should be 403 under admin_to_member, got %d %s", rMem.Code, rMem.Body.String())
+	}
+	if rAdm := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/calls/signal", adminTok, map[string]any{
+		"target_uid": "u_r6_bob", "signal_type": "offer", "is_video": false,
+	}); rAdm.Code != http.StatusOK {
+		t.Fatalf("admin voice call should succeed under admin_to_member, got %d %s", rAdm.Code, rAdm.Body.String())
+	}
+
+	// 2b. Set voice_call_policy=disabled -> BOTH member AND admin are blocked (403) from voice/video/group calls!
+	_ = doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/admin/settings", adminTok, map[string]any{
+		"voice_call_policy": models.VoiceCallPolicyDisabled,
+	})
 	for _, tc := range []struct {
 		who string
 		tok string
@@ -207,7 +228,7 @@ func TestRound6CallsHiddenGloballyIncludingAdminsAndLiveToggle(t *testing.T) {
 			"target_uid": "u_r6_bob", "signal_type": "offer", "is_video": false,
 		})
 		if r1.Code != http.StatusForbidden {
-			t.Fatalf("%s voice call should be 403 when hidden globally, got %d %s", tc.who, r1.Code, r1.Body.String())
+			t.Fatalf("%s voice call should be 403 when disabled globally, got %d %s", tc.who, r1.Code, r1.Body.String())
 		}
 		r2 := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/calls/signal", tc.tok, map[string]any{
 			"target_uid": "u_r6_bob", "signal_type": "offer", "is_video": true,
@@ -225,6 +246,7 @@ func TestRound6CallsHiddenGloballyIncludingAdminsAndLiveToggle(t *testing.T) {
 
 	// 3. Admin toggles call flags ON -> both member and admin immediately succeed!
 	upd := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/admin/settings", adminTok, map[string]any{
+		"voice_call_policy": models.VoiceCallPolicyAllUsers,
 		"features": map[string]any{
 			"allow_voice_call": true,
 			"allow_video_call": true,

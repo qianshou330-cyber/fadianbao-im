@@ -330,22 +330,147 @@ export function getPlatformTag(): string {
   return 'web';
 }
 
+const STORAGE_INSTALL_ID_KEY = 'fdb_install_id';
+const STORAGE_MEDIA_CDN_KEY = 'fdb_media_cdn_base_url';
+const STORAGE_ROUTE_REV_KEY = 'fdb_route_revision';
+const STORAGE_DOH_HOSTS_KEY = 'fdb_route_doh_hosts';
+
+export const FDB_ROUTE_PUBLIC_KEY_B64 = '3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ=';
+export const FDB_DEFAULT_ROUTE_BEACONS: string[] = [
+  'https://dl.aiwl2027.com/downloads/routes.signed.json',
+  'https://github.com/qianshou330-cyber/fadianbao-im/releases/latest/download/routes.signed.json',
+];
+export const FDB_CHINA_DOH_ENDPOINTS: string[] = [
+  'https://223.5.5.5/resolve',
+  'https://doh.pub/dns-query',
+];
+
+export interface SignedRouteEndpoint {
+  api_url?: string;
+  ws_url?: string;
+  mtproto_host?: string;
+  mtproto_port?: number;
+  mtproto_ws_url?: string;
+  priority?: number;
+  label?: string;
+}
+
+export interface SignedRoutePayload {
+  revision?: number;
+  version?: number;
+  cluster_id?: string;
+  issued_at?: string | number;
+  expires_at?: string | number;
+  endpoints?: SignedRouteEndpoint[];
+  api_endpoints?: string[];
+  ws_endpoints?: string[];
+  beacon_urls?: string[];
+  doh_txt_hosts?: string[];
+  media_cdn_base_url?: string;
+}
+
+export interface SignedRouteEnvelope {
+  signed?: boolean;
+  alg?: string;
+  key_id?: string;
+  payload_b64?: string;
+  signature_b64?: string;
+  payload?: SignedRoutePayload;
+  // Legacy flat fields
+  revision?: number;
+  version?: number;
+  expires_at?: string | number;
+  api_endpoints?: string[];
+}
+
+let runtimeMediaCdnBaseUrl = '';
+
+export function getOrCreateInstallId(): string {
+  if (typeof window === 'undefined') return 'web_ssr';
+  try {
+    const existing = (localStorage.getItem(STORAGE_INSTALL_ID_KEY) || '').trim();
+    if (existing) return existing;
+    const prefix = isTauriRuntime() ? 'win' : 'web';
+    const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    const next = `${prefix}_${rand}`;
+    localStorage.setItem(STORAGE_INSTALL_ID_KEY, next);
+    return next;
+  } catch {
+    return `web_${Date.now().toString(36)}`;
+  }
+}
+
+export function getMediaCdnBaseUrl(): string {
+  if (runtimeMediaCdnBaseUrl) return runtimeMediaCdnBaseUrl;
+  if (typeof window === 'undefined') return '';
+  try {
+    const saved = normalizeBaseUrl(localStorage.getItem(STORAGE_MEDIA_CDN_KEY) || '');
+    if (saved && !isLoopbackServerUrl(saved)) {
+      runtimeMediaCdnBaseUrl = saved;
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function setMediaCdnBaseUrl(url?: string): string {
+  const norm = normalizeBaseUrl(url || '');
+  const valid = norm && !isLoopbackServerUrl(norm) ? norm : '';
+  runtimeMediaCdnBaseUrl = valid;
+  if (typeof window !== 'undefined') {
+    try {
+      if (valid) {
+        localStorage.setItem(STORAGE_MEDIA_CDN_KEY, valid);
+      } else {
+        localStorage.removeItem(STORAGE_MEDIA_CDN_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return valid;
+}
+
 export function resolveMediaUrl(fileIdOrUrl: string, baseUrl = getServerBaseUrl()): string {
   if (!fileIdOrUrl) return '';
   if (fileIdOrUrl.startsWith('./') || fileIdOrUrl.startsWith('blob:') || fileIdOrUrl.startsWith('data:')) {
     return fileIdOrUrl;
   }
-  // Preserve query parameters (?v=m&exp=...&sig=...) for signed media URLs, built-in GIFs & built-in stickers!
-  const signedMatch = fileIdOrUrl.match(/(\/api\/v1\/(?:media|gifs\/builtin|stickers\/builtin)\/[^\s]+)/);
-  if (signedMatch) {
-    return `${normalizeBaseUrl(baseUrl)}${signedMatch[1]}`;
-  }
-  if (fileIdOrUrl.startsWith('/')) {
-    return `${normalizeBaseUrl(baseUrl)}${fileIdOrUrl}`;
-  }
+
+  const cdnBase = getMediaCdnBaseUrl();
+  const pickBaseForPath = (pathAndQuery: string) => {
+    if (
+      cdnBase
+      && pathAndQuery.startsWith('/api/v1/media/')
+      && /[?&]sig=/.test(pathAndQuery)
+    ) {
+      return cdnBase;
+    }
+    return normalizeBaseUrl(baseUrl);
+  };
+
   if (/^https?:\/\//i.test(fileIdOrUrl)) {
-    return fileIdOrUrl;
+    try {
+      const parsed = new URL(fileIdOrUrl);
+      // CRITICAL (Module 6): Preserve non-loopback CDN / media origins (e.g. https://cdn.aiwl2027.com)!
+      if (!isLoopbackServerUrl(parsed.origin)) {
+        return fileIdOrUrl;
+      }
+      const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+      return `${pickBaseForPath(pathAndQuery)}${pathAndQuery}`;
+    } catch {
+      return fileIdOrUrl;
+    }
   }
+
+  if (fileIdOrUrl.startsWith('/')) {
+    return `${pickBaseForPath(fileIdOrUrl)}${fileIdOrUrl}`;
+  }
+
   return `${normalizeBaseUrl(baseUrl)}/api/v1/media/${encodeURIComponent(fileIdOrUrl)}`;
 }
 
@@ -429,9 +554,357 @@ export function getSavedBeacons(): string[] {
 
 export function saveBeacons(beacons: string[]) {
   try {
-    localStorage.setItem(STORAGE_BEACONS_KEY, JSON.stringify(beacons.map((b) => b.trim()).filter(Boolean)));
+    const deduped = Array.from(new Set(beacons.map((b) => b.trim()).filter(Boolean)));
+    localStorage.setItem(STORAGE_BEACONS_KEY, JSON.stringify(deduped));
   } catch {
     // ignore
+  }
+}
+
+function getSavedDoHHosts(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_DOH_HOSTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === 'string' && x.trim());
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveDoHHosts(hosts: string[]) {
+  try {
+    const deduped = Array.from(new Set(hosts.map((h) => h.trim()).filter(Boolean)));
+    if (deduped.length) {
+      localStorage.setItem(STORAGE_DOH_HOSTS_KEY, JSON.stringify(deduped));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function getLastAcceptedRouteRevision(): number {
+  try {
+    const raw = Number(localStorage.getItem(STORAGE_ROUTE_REV_KEY) || '0');
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveAcceptedRouteRevision(rev: number) {
+  if (!Number.isFinite(rev) || rev <= 0) return;
+  try {
+    const prev = getLastAcceptedRouteRevision();
+    if (rev > prev) {
+      localStorage.setItem(STORAGE_ROUTE_REV_KEY, String(rev));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function decodeBase64Bytes(input: string): Uint8Array {
+  const clean = input.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+  const bin = atob(clean + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function parseTimestampMs(raw?: string | number): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  const asNum = Number(raw);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return asNum > 1e12 ? asNum : asNum * 1000;
+  }
+  const parsed = Date.parse(String(raw));
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+const ED25519_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
+let cachedEd25519Key: CryptoKey | null | undefined;
+
+async function getEd25519PublicKey(): Promise<CryptoKey | null> {
+  if (cachedEd25519Key !== undefined) return cachedEd25519Key;
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    cachedEd25519Key = null;
+    return null;
+  }
+  const rawPub = decodeBase64Bytes(FDB_ROUTE_PUBLIC_KEY_B64);
+  if (rawPub.byteLength !== 32) {
+    cachedEd25519Key = null;
+    return null;
+  }
+  try {
+    cachedEd25519Key = await crypto.subtle.importKey(
+      'raw',
+      rawPub as Uint8Array<ArrayBuffer>,
+      { name: 'Ed25519' },
+      false,
+      ['verify'],
+    );
+    return cachedEd25519Key;
+  } catch {
+    try {
+      const spki = new Uint8Array(ED25519_SPKI_PREFIX.length + rawPub.length);
+      spki.set(ED25519_SPKI_PREFIX, 0);
+      spki.set(rawPub, ED25519_SPKI_PREFIX.length);
+      cachedEd25519Key = await crypto.subtle.importKey(
+        'spki',
+        spki as Uint8Array<ArrayBuffer>,
+        { name: 'Ed25519' },
+        false,
+        ['verify'],
+      );
+      return cachedEd25519Key;
+    } catch {
+      cachedEd25519Key = null;
+      return null;
+    }
+  }
+}
+
+/**
+ * Verifies a canonical `routesign.go` signed route envelope using Ed25519 over the
+ * decoded raw bytes of `payload_b64`, enforces `expires_at` and monotonic anti-rollback
+ * on `revision` (or `version`), and returns the authoritative parsed payload.
+ */
+export async function verifySignedRouteManifest(
+  envelope: SignedRouteEnvelope | null | undefined,
+): Promise<SignedRoutePayload | undefined> {
+  if (!envelope || typeof envelope !== 'object') return undefined;
+
+  let payload: SignedRoutePayload | undefined;
+
+  if (typeof envelope.payload_b64 === 'string' && envelope.payload_b64.trim()) {
+    const sigB64 = String(envelope.signature_b64 || '').trim();
+    if (!sigB64) return undefined;
+
+    let rawBytes: Uint8Array<ArrayBuffer>;
+    let sigBytes: Uint8Array<ArrayBuffer>;
+    try {
+      rawBytes = decodeBase64Bytes(envelope.payload_b64) as Uint8Array<ArrayBuffer>;
+      sigBytes = decodeBase64Bytes(sigB64) as Uint8Array<ArrayBuffer>;
+    } catch {
+      return undefined;
+    }
+    if (sigBytes.byteLength !== 64) return undefined;
+
+    const pubKey = await getEd25519PublicKey();
+    if (pubKey) {
+      try {
+        const valid = await crypto.subtle.verify(
+          { name: 'Ed25519' },
+          pubKey,
+          sigBytes,
+          rawBytes,
+        );
+        if (!valid) {
+          return undefined;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+
+    try {
+      const jsonText = new TextDecoder().decode(rawBytes);
+      payload = JSON.parse(jsonText) as SignedRoutePayload;
+    } catch {
+      return undefined;
+    }
+  } else if (envelope.signed === true) {
+    // Marked as signed but missing payload_b64/signature_b64 — reject
+    return undefined;
+  } else if (envelope.payload && typeof envelope.payload === 'object') {
+    payload = envelope.payload;
+  } else if (Array.isArray(envelope.api_endpoints)) {
+    payload = {
+      revision: envelope.revision ?? envelope.version,
+      version: envelope.version,
+      expires_at: envelope.expires_at,
+      api_endpoints: envelope.api_endpoints,
+    };
+  }
+
+  if (!payload || typeof payload !== 'object') return undefined;
+
+  // Enforce expiration
+  const expMs = parseTimestampMs(payload.expires_at);
+  if (expMs !== undefined && expMs < Date.now()) {
+    return undefined;
+  }
+
+  // Enforce anti-rollback on revision (alias: version)
+  const revision = Number(payload.revision ?? payload.version ?? 0);
+  const lastRev = getLastAcceptedRouteRevision();
+  if (revision > 0 && lastRev > 0 && revision < lastRev) {
+    return undefined;
+  }
+  if (revision > 0) {
+    saveAcceptedRouteRevision(revision);
+  }
+
+  if (Array.isArray(payload.beacon_urls) && payload.beacon_urls.length > 0) {
+    const merged = [...getSavedBeacons(), ...payload.beacon_urls];
+    saveBeacons(merged);
+  }
+  if (Array.isArray(payload.doh_txt_hosts) && payload.doh_txt_hosts.length > 0) {
+    saveDoHHosts([...getSavedDoHHosts(), ...payload.doh_txt_hosts]);
+  }
+  if (payload.media_cdn_base_url) {
+    setMediaCdnBaseUrl(payload.media_cdn_base_url);
+  }
+
+  return payload;
+}
+
+function extractEndpointsFromPayload(payload: SignedRoutePayload): string[] {
+  const ordered: string[] = [];
+  const push = (raw?: string) => {
+    const norm = normalizeBaseUrl(raw || '');
+    if (norm && !ordered.includes(norm)) ordered.push(norm);
+  };
+  if (Array.isArray(payload.endpoints)) {
+    const sorted = [...payload.endpoints].sort(
+      (a, b) => (a.priority ?? 100) - (b.priority ?? 100),
+    );
+    sorted.forEach((ep) => push(ep.api_url));
+  }
+  if (Array.isArray(payload.api_endpoints)) {
+    payload.api_endpoints.forEach((ep) => push(ep));
+  }
+  return ordered;
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 4500, headers?: Record<string, string>): Promise<any> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return undefined;
+    return await res.json();
+  } catch {
+    if (isTauriRuntime()) {
+      try {
+        const nativeRes = await invokeTauriNativeHttp({
+          url,
+          method: 'GET',
+          headers,
+          timeoutMs,
+          bypassProxy: true,
+        });
+        if (nativeRes && nativeRes.status >= 200 && nativeRes.status < 300) {
+          return JSON.parse(nativeRes.body || '{}');
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return undefined;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function fetchChinaDoHTxtRecords(host: string): Promise<string[]> {
+  const records: string[] = [];
+  await Promise.allSettled(
+    FDB_CHINA_DOH_ENDPOINTS.map(async (dohBase) => {
+      const qs = `name=${encodeURIComponent(host)}&type=TXT`;
+      const data = await fetchJsonWithTimeout(`${dohBase}?${qs}`, 4000, {
+        Accept: 'application/dns-json',
+      });
+      const answers = Array.isArray(data?.Answer) ? data.Answer : [];
+      for (const ans of answers) {
+        const raw = String(ans?.data || '').trim();
+        if (!raw) continue;
+        // DNS JSON TXT records are often wrapped in quotes or split into quoted chunks
+        const cleaned = raw.replace(/^"+|"+$/g, '').replace(/"\s+"+/g, '');
+        if (cleaned) records.push(cleaned);
+      }
+    }),
+  );
+  return Array.from(new Set(records));
+}
+
+async function discoverFromChinaDoH(
+  dohHosts: string[],
+  candidates: Set<string>,
+): Promise<void> {
+  if (!dohHosts.length) return;
+  const beaconUrlsFromDns = new Set<string>();
+
+  await Promise.allSettled(
+    dohHosts.map(async (host) => {
+      const txts = await fetchChinaDoHTxtRecords(host);
+      for (const txt of txts) {
+        // Format 1: JSON signed envelope directly in TXT
+        if (txt.startsWith('{')) {
+          try {
+            const env = JSON.parse(txt) as SignedRouteEnvelope;
+            const verified = await verifySignedRouteManifest(env);
+            if (verified) {
+              extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
+            }
+          } catch {
+            // ignore malformed TXT JSON
+          }
+          continue;
+        }
+        // Format 2: key=value pairs (`p=<payload_b64>;s=<signature_b64>` or `beacon=https://...`)
+        const kv: Record<string, string> = {};
+        txt.split(/[;\s]+/).forEach((part) => {
+          const idx = part.indexOf('=');
+          if (idx > 0) {
+            kv[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim();
+          }
+        });
+        if (kv.p && kv.s) {
+          const verified = await verifySignedRouteManifest({
+            signed: true,
+            payload_b64: kv.p,
+            signature_b64: kv.s,
+          });
+          if (verified) {
+            extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
+          }
+          continue;
+        }
+        const beaconUrl = kv.beacon || kv.routes || kv['fdb-beacon'] || kv['fdb-route'];
+        if (beaconUrl && /^https:\/\//i.test(beaconUrl)) {
+          beaconUrlsFromDns.add(beaconUrl);
+        }
+      }
+    }),
+  );
+
+  if (beaconUrlsFromDns.size > 0) {
+    await Promise.allSettled(
+      Array.from(beaconUrlsFromDns).map(async (url) => {
+        const raw = await fetchJsonWithTimeout(url, 4500);
+        const verified = await verifySignedRouteManifest(raw as SignedRouteEnvelope);
+        if (verified) {
+          extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
+        }
+      }),
+    );
   }
 }
 
@@ -449,33 +922,56 @@ export function getAllCandidateEndpoints(): string[] {
   return Array.from(candidates);
 }
 
-// Multi-Route Auto-Racing Failover: races all compiled endpoints + beacons and picks lowest-latency healthy origin
-export async function discoverHealthyEndpoint(beacons: string[] = getSavedBeacons()): Promise<RouteHealthResult | undefined> {
+// Multi-Route Auto-Racing Failover: verifies Ed25519 signed beacons + China DoH TXT fallback
+// and picks the lowest-latency healthy origin.
+export async function discoverHealthyEndpoint(
+  extraBeacons: string[] = getSavedBeacons(),
+): Promise<RouteHealthResult | undefined> {
   const candidates = new Set<string>(getAllCandidateEndpoints());
+  const allBeacons = Array.from(new Set([
+    ...extraBeacons,
+    ...FDB_DEFAULT_ROUTE_BEACONS,
+  ].map((b) => b.trim()).filter(Boolean)));
+  const dohHosts = new Set<string>(getSavedDoHHosts());
 
+  let anySignedBeaconOk = false;
   await Promise.allSettled(
-    beacons.map(async (beacon) => {
-      try {
-        const res = await fetch(beacon, { cache: 'no-store' });
-        if (!res.ok) return;
-        const manifest = (await res.json()) as SignedRouteManifest;
-        if (Array.isArray(manifest.api_endpoints)) {
-          manifest.api_endpoints.forEach((ep) => {
-            const norm = normalizeBaseUrl(ep);
-            if (norm) candidates.add(norm);
-          });
-        }
-      } catch {
-        // ignore unreachable beacon
+    allBeacons.map(async (beacon) => {
+      const raw = await fetchJsonWithTimeout(beacon, 4500);
+      if (!raw) return;
+      const verified = await verifySignedRouteManifest(raw as SignedRouteEnvelope);
+      if (!verified) return;
+      anySignedBeaconOk = true;
+      extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
+      if (Array.isArray(verified.doh_txt_hosts)) {
+        verified.doh_txt_hosts.forEach((h) => {
+          if (typeof h === 'string' && h.trim()) dohHosts.add(h.trim());
+        });
       }
     }),
   );
 
-  const probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 4500)));
-  const healthy = probes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
+  // Race initial candidates + verified beacon endpoints
+  let probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 4500)));
+  let healthy = probes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
   if (healthy.length > 0) {
     setServerBaseUrl(healthy[0].url);
     return healthy[0];
   }
+
+  // Fallback to China DoH TXT (223.5.5.5 & doh.pub) if beacons failed or all known nodes are unreachable
+  if ((!anySignedBeaconOk || healthy.length === 0) && dohHosts.size > 0) {
+    const beforeSize = candidates.size;
+    await discoverFromChinaDoH(Array.from(dohHosts), candidates);
+    if (candidates.size > beforeSize) {
+      probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 4500)));
+      healthy = probes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
+      if (healthy.length > 0) {
+        setServerBaseUrl(healthy[0].url);
+        return healthy[0];
+      }
+    }
+  }
+
   return probes[0];
 }

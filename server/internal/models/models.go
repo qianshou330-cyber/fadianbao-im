@@ -21,6 +21,7 @@ const (
 
 	PolicyAllUsers   = "all_users"
 	PolicyAdminsOnly = "admins_only"
+	PolicyDisabled   = "disabled"
 
 	ChannelTypePerson = 1
 	ChannelTypeGroup  = 2
@@ -130,6 +131,9 @@ type UserSession struct {
 	AppVersion    string     `json:"app_version,omitempty"`
 	IPAddr        string     `json:"ip_addr"`
 	UserAgent     string     `json:"user_agent"`
+	PermAuthKeyID int64      `json:"perm_auth_key_id,omitempty"`
+	Unconfirmed   bool       `json:"unconfirmed"`
+	ConfirmedAt   *time.Time `json:"confirmed_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	LastActiveAt  time.Time  `json:"last_active_at"`
 	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
@@ -200,17 +204,18 @@ type FeatureFlags struct {
 	AllowChannelStats  bool `json:"allow_channel_stats"`
 
 	// v4.0.2: Enterprise Operations & Anti-Poaching Full Controls (11 -> Total 48)
-	AllowStrangerDM        bool `json:"allow_stranger_dm"`
-	AllowChangeProfile     bool `json:"allow_change_profile"`
-	AllowChangeAvatar      bool `json:"allow_change_avatar"`
-	AllowChangeUsername    bool `json:"allow_change_username"`
-	AllowViewGroupMembers  bool `json:"allow_view_group_members"`
-	AllowGroupInviteLink   bool `json:"allow_group_invite_link"`
-	AllowPinMessages       bool `json:"allow_pin_messages"`
-	AllowClearHistory      bool `json:"allow_clear_history"`
-	AllowSavedMessages     bool `json:"allow_saved_messages"`
-	AllowGlobalSearch      bool `json:"allow_global_search"`
-	AllowMediaDownload     bool `json:"allow_media_download"`
+	AllowStrangerDM        bool   `json:"allow_stranger_dm"`
+	AllowChangeProfile     bool   `json:"allow_change_profile"`
+	AllowChangeAvatar      bool   `json:"allow_change_avatar"`
+	AllowChangeUsername    bool   `json:"allow_change_username"`
+	AllowViewGroupMembers  bool   `json:"allow_view_group_members"`
+	AllowGroupInviteLink   bool   `json:"allow_group_invite_link"`
+	AllowPinMessages       bool   `json:"allow_pin_messages"`
+	AllowClearHistory      bool   `json:"allow_clear_history"`
+	AllowSavedMessages     bool   `json:"allow_saved_messages"`
+	AllowGlobalSearch      bool   `json:"allow_global_search"`
+	AllowMediaDownload     bool   `json:"allow_media_download"`
+	VoiceCallPolicy        string `json:"voice_call_policy,omitempty"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
@@ -263,6 +268,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowSavedMessages:     true,
 		AllowGlobalSearch:      true,
 		AllowMediaDownload:     true,
+		VoiceCallPolicy:        VoiceCallPolicyAdminToMember,
 	}
 }
 
@@ -392,6 +398,7 @@ type SystemSettings struct {
 	SMSTemplate                 string       `json:"sms_template,omitempty"`
 	SMSExtNo                    string       `json:"sms_extno,omitempty"`
 	LoginLogoTgsURL             string       `json:"login_logo_tgs_url"`
+	VoiceCallPolicy             string       `json:"voice_call_policy"`
 }
 
 type Contact struct {
@@ -432,6 +439,7 @@ type Group struct {
 	DefaultBannedRightsJSON string            `json:"default_banned_rights_json,omitempty"`
 	MemberCount             int               `json:"member_count"`
 	MemberUIDs              []string          `json:"member_uids,omitempty"`
+	BannedUIDs              []string          `json:"banned_uids,omitempty"`
 	MemberTitles            map[string]string `json:"member_titles,omitempty"`
 	CreatedAt               time.Time         `json:"created_at"`
 }
@@ -1054,6 +1062,7 @@ type MTProtoAuthKey struct {
 	AuthKeyID     int64     `json:"auth_key_id"`
 	AuthKey       []byte    `json:"auth_key"`
 	PermAuthKeyID int64     `json:"perm_auth_key_id"`
+	IsTemp        bool      `json:"is_temp"`
 	UserUID       string    `json:"user_uid"`
 	Layer         int       `json:"layer"`
 	UpdatedAt     time.Time `json:"updated_at"`

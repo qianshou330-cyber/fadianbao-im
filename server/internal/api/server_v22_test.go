@@ -66,7 +66,7 @@ func TestV22FeaturesAntiDDoSStickersAlbumAndIdempotency(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Health returns cluster_id & security headers
+	// 1. Health hides brand/cluster_id anonymously (stealth hardening) & exposes cluster_id with X-Watchdog-Token
 	resp, err := http.Get(ts.URL + "/api/v1/health")
 	if err != nil {
 		t.Fatalf("health: %v", err)
@@ -74,11 +74,23 @@ func TestV22FeaturesAntiDDoSStickersAlbumAndIdempotency(t *testing.T) {
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing security header X-Content-Type-Options")
 	}
-	var healthBody map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&healthBody)
+	var pubHealth map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&pubHealth)
 	resp.Body.Close()
+	if pubHealth["status"] != "ok" || pubHealth["cluster_id"] != nil {
+		t.Fatalf("expected minimal stealth health anonymously, got %+v", pubHealth)
+	}
+	authHealthReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/health", nil)
+	authHealthReq.Header.Set("X-Watchdog-Token", srv.EffectiveWatchdogToken())
+	authHealthResp, err := http.DefaultClient.Do(authHealthReq)
+	if err != nil {
+		t.Fatalf("auth health: %v", err)
+	}
+	var healthBody map[string]any
+	_ = json.NewDecoder(authHealthResp.Body).Decode(&healthBody)
+	authHealthResp.Body.Close()
 	if healthBody["cluster_id"] != "fdb-cluster-ha-test" {
-		t.Fatalf("expected cluster_id fdb-cluster-ha-test, got %v", healthBody["cluster_id"])
+		t.Fatalf("expected cluster_id fdb-cluster-ha-test with watchdog token, got %v", healthBody["cluster_id"])
 	}
 
 	// 2. /api/v1/cluster/routes serves signed manifest that passes Ed25519 Verify

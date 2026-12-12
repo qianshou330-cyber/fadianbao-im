@@ -349,26 +349,33 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 	// right now, so persisted DB auth keys are immediately unbound!
 	if evt.Type == "session.revoked" {
 		var p struct {
-			SessionID string `json:"session_id"`
-			Reason    string `json:"reason"`
+			SessionID     string `json:"session_id"`
+			KeepSessionID string `json:"keep_session_id"`
+			PermAuthKeyID int64  `json:"perm_auth_key_id"`
+			Reason        string `json:"reason"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
-		if p.SessionID == "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			targets := append([]string(nil), uids...)
-			if evt.TargetUID != "" {
-				targets = append(targets, evt.TargetUID)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		targets := append([]string(nil), uids...)
+		if evt.TargetUID != "" {
+			targets = append(targets, evt.TargetUID)
+		}
+		seen := make(map[string]struct{}, len(targets))
+		for _, uid := range targets {
+			if uid == "" {
+				continue
 			}
-			seen := make(map[string]struct{}, len(targets))
-			for _, uid := range targets {
-				if uid == "" {
-					continue
-				}
-				if _, ok := seen[uid]; ok {
-					continue
-				}
-				seen[uid] = struct{}{}
+			if _, ok := seen[uid]; ok {
+				continue
+			}
+			seen[uid] = struct{}{}
+			if p.SessionID != "" || p.PermAuthKeyID != 0 {
+				g.kickMTProtoSession(ctx, uid, p.SessionID, p.PermAuthKeyID)
+			} else if p.KeepSessionID != "" {
+				keepPerm, _ := parsePermAuthKeyIDFromSessionID(p.KeepSessionID)
+				g.kickOtherUserSessionsByPermKey(ctx, uid, keepPerm, nil)
+			} else {
 				g.kickUserSessions(ctx, uid)
 			}
 		}
@@ -390,6 +397,100 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 	uids = g.resolveEventTargets(ctx, evt, uids)
 
 	switch evt.Type {
+	case "session.new_authorization":
+		var p struct {
+			SessionID   string `json:"session_id"`
+			Hash        int64  `json:"hash"`
+			DeviceName  string `json:"device_name"`
+			Location    string `json:"location"`
+			Unconfirmed bool   `json:"unconfirmed"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Hash == 0 && p.SessionID != "" {
+			p.Hash = g.sessionHash(p.SessionID)
+		}
+		if p.Location == "" {
+			p.Location = "安全加密连接"
+		}
+		if p.DeviceName == "" {
+			p.DeviceName = "新设备"
+		}
+		now := int(time.Now().Unix())
+		upd := &tg.UpdateNewAuthorization{
+			Unconfirmed: p.Unconfirmed,
+			Hash:        p.Hash,
+		}
+		upd.SetDate(now)
+		upd.SetDevice(p.DeviceName)
+		upd.SetLocation(p.Location)
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.UpdateShort{Update: upd, Date: now}
+		})
+		return
+
+	case "session.authorization_confirmed":
+		var p struct {
+			SessionID string `json:"session_id"`
+			Hash      int64  `json:"hash"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Hash == 0 && p.SessionID != "" {
+			p.Hash = g.sessionHash(p.SessionID)
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.UpdateShort{
+				Update: &tg.UpdateNewAuthorization{Unconfirmed: false, Hash: p.Hash},
+				Date:   now,
+			}
+		})
+		return
+
+	case "group.updated":
+		groupID := evt.ChannelID
+		if groupID == "" {
+			var p struct {
+				GroupID string `json:"group_id"`
+			}
+			_ = json.Unmarshal(evt.Payload, &p)
+			groupID = p.GroupID
+		}
+		if groupID == "" {
+			return
+		}
+		grp, err := g.store.GetGroup(ctx, groupID)
+		if err != nil || grp == nil {
+			return
+		}
+		gid := g.idMap.GroupID(ctx, g.store, groupID)
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: gid}},
+				Chats:   []tg.ChatClass{g.mapChannel(sessCtx, grp, viewerUID)},
+				Date:    now,
+			}
+		})
+		return
+
+	case "user.muted":
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			var users []tg.UserClass
+			if u, err := g.store.GetUserByUID(sessCtx, viewerUID); err == nil && u != nil {
+				users = []tg.UserClass{g.mapUser(sessCtx, u, viewerUID, true)}
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateConfig{},
+					&tg.UpdateUser{UserID: g.idMap.UserID(sessCtx, g.store, viewerUID)},
+				},
+				Users: users,
+				Date:  now,
+			}
+		})
+		return
+
 	case "config.updated":
 		// Live Admin Console feature-flag toggle -> immediately notify ALL online MTProto clients
 		// (Windows EXE, Android, iOS) to refresh help.getAppConfig with zero restart!
@@ -911,9 +1012,56 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				return
 			}
 			maxID := g.idMap.MsgID(lastID)
-			g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			readOrig := g.originForMsg("read:" + readerUID + ":" + lastID)
+			targets := uids
+			hasReader := false
+			for _, u := range targets {
+				if u == readerUID {
+					hasReader = true
+					break
+				}
+			}
+			if !hasReader {
+				targets = append(append([]string(nil), targets...), readerUID)
+			}
+			g.pushUpdatesToUsers(targets, readOrig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 				if viewerUID == readerUID {
-					return nil
+					// Multi-device read sync: clear unread badge on reader's OTHER logged-in devices!
+					if evt.ChannelType == models.ChannelTypeGroup {
+						gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
+						return &tg.Updates{
+							Updates: []tg.UpdateClass{
+								&tg.UpdateReadChannelInbox{
+									ChannelID:        gid,
+									MaxID:            maxID,
+									StillUnreadCount: 0,
+									Pts:              g.currentChannelPts(evt.ChannelID),
+								},
+							},
+							Date: int(time.Now().Unix()),
+							Seq:  0,
+						}
+					}
+					peerUID := evt.ChannelID
+					if peerUID == readerUID {
+						peerUID = evt.FromUID
+					}
+					if peerUID == "" {
+						return nil
+					}
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{
+							&tg.UpdateReadHistoryInbox{
+								Peer:             &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, peerUID)},
+								MaxID:            maxID,
+								StillUnreadCount: 0,
+								Pts:              g.nextUserPts(viewerUID),
+								PtsCount:         1,
+							},
+						},
+						Date: int(time.Now().Unix()),
+						Seq:  0,
+					}
 				}
 				if evt.ChannelType == models.ChannelTypeGroup {
 					gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)

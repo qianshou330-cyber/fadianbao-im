@@ -29,7 +29,7 @@ func defaultSeedMiniApp() *models.MiniApp {
 		Enabled:           true,
 		ShowInSideMenu:    true,
 		ShowInAttachMenu:  true,
-		OpenMode:          "inline_webview",
+		OpenMode:          "fullscreen",
 		Visibility:        "all",
 		SortOrder:         10,
 		UseCompatProxy:    true,
@@ -119,10 +119,10 @@ func normalizeMiniAppDefaults(app *models.MiniApp) {
 	app.IconSVG = strings.TrimSpace(app.IconSVG)
 	app.Description = strings.TrimSpace(app.Description)
 	switch strings.ToLower(strings.TrimSpace(app.OpenMode)) {
-	case "fullscreen_webview", "external_browser", "inline_webview":
+	case "fullscreen", "fullscreen_webview", "external_browser", "inline_webview":
 		app.OpenMode = strings.ToLower(strings.TrimSpace(app.OpenMode))
 	default:
-		app.OpenMode = "inline_webview"
+		app.OpenMode = "fullscreen"
 	}
 	switch strings.ToLower(strings.TrimSpace(app.Visibility)) {
 	case "admin_only":

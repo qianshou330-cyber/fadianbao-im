@@ -1,7 +1,9 @@
 package api
 
 import (
+	"container/list"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"net"
 	"net/http"
@@ -10,22 +12,35 @@ import (
 	"time"
 )
 
+const (
+	rateLimitShardCount    = 32
+	rateLimitMaxTotalItems = 50000
+	rateLimitMaxPerShard   = (rateLimitMaxTotalItems + rateLimitShardCount - 1) / rateLimitShardCount
+)
+
 type tokenBucket struct {
+	key      string
 	tokens   float64
 	lastRef  time.Time
 	lastSeen time.Time
+	elem     *list.Element
 }
 
-// IPRateLimiter provides lightweight zero-dependency token-bucket rate limiting
-// per client IP with trusted-proxy CIDR awareness and automatic stale cleanup.
+type rateLimitShard struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+	lru     *list.List // front = most recently used, back = least recently used
+	ops     int
+}
+
+// IPRateLimiter provides bounded, sharded LRU token-bucket rate limiting (max 50k entries)
+// per client IP with strict TRUSTED_PROXY_CIDRS awareness to prevent CC/botnet memory exhaustion.
 type IPRateLimiter struct {
 	ratePerSec   float64
 	burst        float64
 	trustedCIDRs []*net.IPNet
-
-	mu      sync.Mutex
-	buckets map[string]*tokenBucket
-	ops     int
+	strictCIDRs  bool
+	shards       [rateLimitShardCount]rateLimitShard
 }
 
 func NewIPRateLimiter(ratePerSec, burst float64, trustedCIDRsRaw string) *IPRateLimiter {
@@ -46,27 +61,33 @@ func NewIPRateLimiter(ratePerSec, burst float64, trustedCIDRsRaw string) *IPRate
 			cidrs = append(cidrs, ipNet)
 		}
 	}
-	return &IPRateLimiter{
+	rl := &IPRateLimiter{
 		ratePerSec:   ratePerSec,
 		burst:        burst,
 		trustedCIDRs: cidrs,
-		buckets:      make(map[string]*tokenBucket),
+		strictCIDRs:  len(cidrs) > 0,
 	}
+	for i := range rl.shards {
+		rl.shards[i].buckets = make(map[string]*tokenBucket, 64)
+		rl.shards[i].lru = list.New()
+	}
+	return rl
 }
 
 func (rl *IPRateLimiter) isTrustedProxy(remoteIP net.IP) bool {
 	if remoteIP == nil {
 		return false
 	}
-	if remoteIP.IsLoopback() || remoteIP.IsPrivate() {
-		return true
-	}
-	for _, c := range rl.trustedCIDRs {
-		if c.Contains(remoteIP) {
-			return true
+	if rl.strictCIDRs {
+		for _, c := range rl.trustedCIDRs {
+			if c.Contains(remoteIP) {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	// When TRUSTED_PROXY_CIDRS is unset, only loopback / RFC1918 local reverse proxies are trusted.
+	return remoteIP.IsLoopback() || remoteIP.IsPrivate()
 }
 
 func (rl *IPRateLimiter) clientIP(r *http.Request) string {
@@ -100,29 +121,67 @@ func (rl *IPRateLimiter) clientIP(r *http.Request) string {
 	return host
 }
 
+func (rl *IPRateLimiter) shardFor(key string) *rateLimitShard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &rl.shards[h.Sum32()%rateLimitShardCount]
+}
+
+// EntryCount returns the current total number of tracked buckets across all shards.
+func (rl *IPRateLimiter) EntryCount() int {
+	total := 0
+	for i := range rl.shards {
+		sh := &rl.shards[i]
+		sh.mu.Lock()
+		total += len(sh.buckets)
+		sh.mu.Unlock()
+	}
+	return total
+}
+
 func (rl *IPRateLimiter) Allow(key string) (bool, int) {
 	now := time.Now()
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	sh := rl.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	rl.ops++
-	if rl.ops%512 == 0 {
+	sh.ops++
+	if sh.ops%512 == 0 {
 		cutoff := now.Add(-10 * time.Minute)
-		for k, b := range rl.buckets {
-			if b.lastSeen.Before(cutoff) {
-				delete(rl.buckets, k)
+		for back := sh.lru.Back(); back != nil; {
+			prev := back.Prev()
+			tb := back.Value.(*tokenBucket)
+			if tb.lastSeen.Before(cutoff) {
+				sh.lru.Remove(back)
+				delete(sh.buckets, tb.key)
+				back = prev
+			} else {
+				break
 			}
 		}
 	}
 
-	b, ok := rl.buckets[key]
+	b, ok := sh.buckets[key]
 	if !ok {
+		for len(sh.buckets) >= rateLimitMaxPerShard {
+			oldest := sh.lru.Back()
+			if oldest == nil {
+				break
+			}
+			evicted := oldest.Value.(*tokenBucket)
+			sh.lru.Remove(oldest)
+			delete(sh.buckets, evicted.key)
+		}
 		b = &tokenBucket{
+			key:      key,
 			tokens:   rl.burst,
 			lastRef:  now,
 			lastSeen: now,
 		}
-		rl.buckets[key] = b
+		b.elem = sh.lru.PushFront(b)
+		sh.buckets[key] = b
+	} else if b.elem != nil {
+		sh.lru.MoveToFront(b.elem)
 	}
 	elapsed := now.Sub(b.lastRef).Seconds()
 	if elapsed > 0 {

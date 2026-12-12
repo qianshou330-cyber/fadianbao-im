@@ -610,15 +610,16 @@ export function mapGoSessionToApiSession(
     isCurrent: isCurrent || undefined,
     isOfficialApp: true,
     isPasswordPending: false,
+    isUnconfirmed: (!isCurrent && Boolean(s.unconfirmed)) || undefined,
     deviceModel: s.device_name || '发电报客户端',
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '3.4.2',
+    appVersion: '4.5.0',
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
-    ip: s.ip_addr || '127.0.0.1',
-    country: '私有节点',
+    ip: '安全加密连接',
+    country: '安全加密连接',
     region: '',
   };
 }
@@ -1000,7 +1001,11 @@ export function mapGoAuditMessageToApiMessage(
 
   let replyInfo: ApiMessage['replyInfo'];
   if (payload.reply_to_msg_id) {
-    const replyNum = goMsgIdToTgNum(tgChatId, String(payload.reply_to_msg_id));
+    const replyNum = goMsgIdToTgNum(
+      tgChatId,
+      String(payload.reply_to_msg_id),
+      payload.reply_to_created_at || undefined,
+    );
     replyInfo = {
       type: 'message',
       replyToMsgId: replyNum,
@@ -1036,4 +1041,129 @@ export function mapGoAuditMessageToApiMessage(
   };
 
   return apiMessage;
+}
+
+export function decodeBase64OrBytes(raw: unknown): number[] | undefined {
+  if (!raw) return undefined;
+  if (Array.isArray(raw)) {
+    return raw.map((v) => Number(v) & 0xff);
+  }
+  if (raw instanceof Uint8Array) {
+    return Array.from(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    try {
+      const clean = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+      const bin = atob(clean + pad);
+      const out: number[] = new Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function bytesToBase64(bytes: number[] | Uint8Array): string {
+  const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  let bin = '';
+  for (let i = 0; i < arr.length; i += 1) {
+    bin += String.fromCharCode(arr[i]);
+  }
+  return btoa(bin);
+}
+
+export function mapServerPhoneCallToApiPhoneCall(raw: any): any {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const id = String(raw.id ?? raw.call_id ?? '');
+  if (!id) return undefined;
+
+  const adminUid = raw.admin_uid ? String(raw.admin_uid) : undefined;
+  const participantUid = raw.participant_uid ? String(raw.participant_uid) : undefined;
+  const adminId = raw.admin_id !== undefined
+    ? String(raw.admin_id)
+    : (adminUid ? goUserIdToTgId(adminUid) : undefined);
+  const participantId = raw.participant_id !== undefined
+    ? String(raw.participant_id)
+    : (participantUid ? goUserIdToTgId(participantUid) : undefined);
+
+  const rawProto = raw.protocol && typeof raw.protocol === 'object' ? raw.protocol : undefined;
+  const protocol = rawProto ? {
+    minLayer: Number(rawProto.min_layer ?? rawProto.minLayer ?? 65),
+    maxLayer: Number(rawProto.max_layer ?? rawProto.maxLayer ?? 92),
+    isUdpP2p: Boolean(rawProto.udp_p2p ?? rawProto.isUdpP2p ?? true),
+    isUdpReflector: Boolean(rawProto.udp_reflector ?? rawProto.isUdpReflector ?? true),
+    libraryVersions: Array.isArray(rawProto.library_versions || rawProto.libraryVersions)
+      ? (rawProto.library_versions || rawProto.libraryVersions).map(String)
+      : ['13.0.0'],
+  } : {
+    minLayer: 65,
+    maxLayer: 92,
+    isUdpP2p: true,
+    isUdpReflector: true,
+    libraryVersions: ['13.0.0'],
+  };
+
+  const rawConns = Array.isArray(raw.connections) ? raw.connections : undefined;
+  const connections = rawConns?.map((c: any) => ({
+    ip: String(c.ip || ''),
+    ipv6: String(c.ipv6 || ''),
+    port: Number(c.port || 3478),
+    username: String(c.username || ''),
+    password: String(c.password || ''),
+    isTurn: Boolean(c.turn ?? c.is_turn ?? c.isTurn ?? true),
+    isStun: Boolean(c.stun ?? c.is_stun ?? c.isStun ?? true),
+  }));
+
+  const stateRaw = String(raw.state || '').toLowerCase();
+  const stateMap: Record<string, string> = {
+    requesting: 'requesting',
+    requested: 'requested',
+    waiting: 'waiting',
+    ringing: 'waiting',
+    accepted: 'accepted',
+    active: 'active',
+    discarded: 'discarded',
+    ended: 'discarded',
+  };
+  const state = stateMap[stateRaw] || (stateRaw || undefined);
+
+  const gAHash = decodeBase64OrBytes(raw.g_a_hash ?? raw.gAHash ?? raw.g_a_hash_b64);
+  const gB = decodeBase64OrBytes(raw.g_b ?? raw.gB ?? raw.g_b_b64);
+  const gAOrB = decodeBase64OrBytes(raw.g_a_or_b ?? raw.gAOrB ?? raw.g_a_or_b_b64 ?? raw.g_a_b64 ?? raw.g_a);
+  const receiveDate = raw.receive_date
+    ? Number(raw.receive_date)
+    : (stateRaw === 'ringing' ? Math.floor(Date.now() / 1000) : undefined);
+  const reason = raw.reason ?? raw.discard_reason;
+
+  return {
+    id,
+    accessHash: raw.access_hash !== undefined
+      ? String(raw.access_hash)
+      : (raw.accessHash !== undefined ? String(raw.accessHash) : '0'),
+    adminId,
+    participantId,
+    isVideo: Boolean(raw.is_video ?? raw.video ?? raw.isVideo ?? false),
+    state,
+    date: raw.date ? Number(raw.date) : Math.floor(Date.now() / 1000),
+    receiveDate,
+    startDate: raw.start_date ? Number(raw.start_date) : undefined,
+    duration: raw.duration !== undefined ? Number(raw.duration) : undefined,
+    reason: reason ? String(reason) : undefined,
+    isP2pAllowed: raw.p2p_allowed !== undefined ? Boolean(raw.p2p_allowed) : true,
+    keyFingerprint: raw.key_fingerprint !== undefined
+      ? String(raw.key_fingerprint)
+      : (raw.keyFingerprint !== undefined ? String(raw.keyFingerprint) : undefined),
+    gAHash,
+    gB,
+    gAOrB,
+    connections,
+    protocol,
+  };
 }

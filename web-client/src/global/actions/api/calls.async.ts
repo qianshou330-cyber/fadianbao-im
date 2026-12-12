@@ -271,7 +271,13 @@ addActionHandler('connectToActivePhoneCall', async (global, actions): Promise<vo
 
   const dhConfig = await callApi('fetchDhConfig');
 
-  if (!dhConfig) return;
+  if (!dhConfig) {
+    const fallbackResult = await callApi('requestCall', { user, gAHash: [], isVideo: phoneCall.isVideo });
+    if (!fallbackResult && 'hangUp' in actions) {
+      actions.hangUp({ tabId: getCurrentTabId() });
+    }
+    return;
+  }
 
   await callApi('createPhoneCallState', {
     isOutgoing: true,

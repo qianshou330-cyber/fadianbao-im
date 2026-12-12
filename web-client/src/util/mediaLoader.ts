@@ -387,14 +387,24 @@ if (IS_PROGRESSIVE_SUPPORTED) {
       return result;
     }
 
-    const result = await downloadWithRetry();
+    let result;
+    try {
+      result = await downloadWithRetry();
+    } catch {
+      result = undefined;
+    }
     if (!result) {
+      navigator.serviceWorker.controller?.postMessage({
+        type: 'partResponse',
+        messageId,
+        result: undefined,
+      });
       return;
     }
 
     const { arrayBuffer, mimeType, fullSize } = result;
 
-    navigator.serviceWorker.controller!.postMessage({
+    navigator.serviceWorker.controller?.postMessage({
       type: 'partResponse',
       messageId,
       result: {

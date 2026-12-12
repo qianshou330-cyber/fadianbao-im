@@ -229,7 +229,7 @@ class FdbWebRTCCallManager {
       const incomingIsVideo = Boolean(payload.is_video);
       const isAllowed = incomingIsVideo
         ? fdbFeatureFlags.isAllowed('allow_video_call')
-        : fdbFeatureFlags.isAllowed('allow_voice_call');
+        : fdbFeatureFlags.canAcceptIncomingVoiceCall();
       if (!isAllowed) {
         void this.sendSignal?.(fromUid, { call_id: callId, signal_type: 'reject' });
         return;
@@ -287,7 +287,7 @@ class FdbWebRTCCallManager {
   async acceptCall() {
     if (!this.state || this.state.phase !== 'incoming' || !this.pendingOffer) return;
     const { callId, peerUid, isVideo } = this.state;
-    if (isVideo ? !fdbFeatureFlags.isAllowed('allow_video_call') : !fdbFeatureFlags.isAllowed('allow_voice_call')) {
+    if (isVideo ? !fdbFeatureFlags.isAllowed('allow_video_call') : !fdbFeatureFlags.canAcceptIncomingVoiceCall()) {
       this.hangUp();
       return;
     }

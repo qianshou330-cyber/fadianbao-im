@@ -56,11 +56,18 @@ func (s *Server) mountV31Routes(pr chi.Router) {
 }
 
 // checkFeature returns true if flagKey is permitted for claims (honoring AdminBypassFlags,
-// except for globally non-bypassable call feature flags).
+// except for globally non-bypassable call feature flags, and routing allow_voice_call via voice_call_policy).
 func (s *Server) checkFeature(ctx context.Context, claims *Claims, flagKey string) bool {
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		return true
+	}
+	if flagKey == "allow_voice_call" {
+		role := models.RoleMember
+		if claims != nil && claims.Role != "" {
+			role = claims.Role
+		}
+		return models.CanInitiateVoiceCall(settings, role)
 	}
 	if !models.IsGlobalNonBypassFlag(flagKey) && settings.AdminBypassFlags && claims != nil && models.IsAdminRole(claims.Role) {
 		return true
@@ -121,8 +128,10 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	archived := strings.EqualFold(r.URL.Query().Get("archived"), "true") || r.URL.Query().Get("archived") == "1"
 	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 30
+	} else if limit > 500 {
+		limit = 500
 	}
 
 	dialogs, nextCursor, err := s.store.ListDialogs(r.Context(), claims.UID, archived, cursor, limit)
@@ -135,7 +144,7 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	viewer := s.viewerUser(r.Context(), claims)
 	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 	showPresence := isAdmin || settings.Features.AllowOnlinePresence
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || isAdmin
+	allowOriginal, hideRecalled := antiRecallVisibility(settings, claims.Role)
 
 	for i := range dialogs {
 		if dialogs[i].PeerUser != nil {
@@ -147,14 +156,23 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if dialogs[i].LastMessage != nil && dialogs[i].LastMessage.IsRecalled && !allowOriginal {
-			redacted, _ := json.Marshal(map[string]any{
-				"type":       models.MsgTypeText,
-				"message_id": dialogs[i].LastMessage.MessageID,
-				"text":       "[对方已撤回一条消息]",
-				"redacted":   true,
-			})
-			dialogs[i].LastMessage.PayloadJSON = string(redacted)
+		if dialogs[i].LastMessage != nil {
+			if dialogs[i].LastMessage.IsRecalled {
+				if hideRecalled {
+					dialogs[i].LastMessage = nil
+				} else if !allowOriginal {
+					redacted, _ := json.Marshal(map[string]any{
+						"type":       models.MsgTypeText,
+						"message_id": dialogs[i].LastMessage.MessageID,
+						"text":       "[对方已撤回一条消息]",
+						"redacted":   true,
+					})
+					dialogs[i].LastMessage.PayloadJSON = string(redacted)
+				}
+			}
+			if dialogs[i].LastMessage != nil {
+				s.hydrateAuditMessageMedia(r.Context(), dialogs[i].LastMessage)
+			}
 		}
 		if settings.Features.GlobalProtectContent && !(settings.AdminBypassFlags && isAdmin) {
 			dialogs[i].ProtectContent = true
@@ -426,9 +444,15 @@ func (s *Server) handleFindMessageByDate(w http.ResponseWriter, r *http.Request)
 	}
 	if msg != nil && msg.IsRecalled {
 		settings, _ := s.store.GetSettings(r.Context())
-		if settings.AntiRecallPolicy != models.PolicyAllUsers && !models.IsAdminRole(claims.Role) {
+		allowOriginal, hideRecalled := antiRecallVisibility(settings, claims.Role)
+		if hideRecalled {
+			msg = nil
+		} else if !allowOriginal {
 			msg.PayloadJSON = `{"type":1,"text":"[此消息已撤回]","redacted":true}`
 		}
+	}
+	if msg != nil {
+		s.hydrateAuditMessageMedia(r.Context(), msg)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": msg})
 }

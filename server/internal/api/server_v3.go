@@ -22,7 +22,6 @@ import (
 	"fadianbao/server/internal/wshub"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -156,14 +155,14 @@ func (s *Server) EnsureTestAccounts(ctx context.Context) error {
 
 // StartExpirySweeper periodically deletes auto-delete messages past their ExpiresAt
 // as well as group/private messages older than the configured retention days,
-// revokes stale 14-day sessions, prunes SMS maps, and notifies online clients via WebSocket.
+// revokes stale 365-day sessions, prunes SMS maps, and notifies online clients via WebSocket.
 func (s *Server) StartExpirySweeper(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	tickCount := 0
 	nowInit := time.Now()
 	s.runRetentionSweep(ctx, nowInit)
-	_, _ = s.store.RevokeStaleSessions(ctx, nowInit.Add(-14*24*time.Hour))
+	_, _ = s.store.RevokeStaleSessions(ctx, nowInit.Add(-jwtSessionTTL))
 	for {
 		select {
 		case <-ctx.Done():
@@ -177,9 +176,9 @@ func (s *Server) StartExpirySweeper(ctx context.Context) {
 			if tickCount%6 == 0 {
 				s.runRetentionSweep(ctx, now)
 			}
-			// Revoke 14-day stale sessions and prune SMS memory maps every 10 minutes.
+			// Revoke 365-day stale sessions and prune SMS memory maps every 10 minutes.
 			if tickCount%60 == 0 {
-				_, _ = s.store.RevokeStaleSessions(ctx, now.Add(-14*24*time.Hour))
+				_, _ = s.store.RevokeStaleSessions(ctx, now.Add(-jwtSessionTTL))
 				if s.sms != nil {
 					s.sms.Prune()
 				}
@@ -260,17 +259,23 @@ func (s *Server) cleanupUnreferencedMediaForMessages(ctx context.Context, expire
 		return
 	}
 	mediaDir := strings.TrimSpace(s.cfg.MediaDir)
+	absMediaDir, absErr := filepath.Abs(mediaDir)
+	if mediaDir == "" || absErr != nil {
+		return
+	}
+	absPrefix := absMediaDir + string(os.PathSeparator)
 	for _, mf := range deletedFiles {
-		if mediaDir == "" {
-			continue
-		}
 		for _, rel := range []string{mf.StorageKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey} {
-			rel = strings.TrimSpace(rel)
-			if rel == "" {
+			rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+			if rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") {
 				continue
 			}
-			full := filepath.Join(mediaDir, filepath.Base(rel))
-			_ = os.Remove(full)
+			full := filepath.Join(absMediaDir, filepath.FromSlash(rel))
+			absFull, err := filepath.Abs(full)
+			if err != nil || !strings.HasPrefix(absFull, absPrefix) {
+				continue
+			}
+			_ = os.Remove(absFull)
 		}
 	}
 }
@@ -366,17 +371,22 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "missing ws token")
 		return
 	}
-	claims := &Claims{}
-	tok, err := jwt.ParseWithClaims(rawToken, claims, func(token *jwt.Token) (any, error) {
-		return []byte(s.cfg.JWTSecret), nil
-	})
-	if err != nil || !tok.Valid {
+	claims, err := s.parseHS256Claims(rawToken)
+	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "invalid ws token")
 		return
 	}
 	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
-	if err != nil || u == nil {
-		writeErr(w, http.StatusForbidden, "account disabled")
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusServiceUnavailable, "service temporarily unavailable")
+			return
+		}
+		writeErr(w, http.StatusUnauthorized, "account not found")
+		return
+	}
+	if u == nil {
+		writeErr(w, http.StatusUnauthorized, "account not found")
 		return
 	}
 	if u.IsFrozen() {
@@ -384,12 +394,23 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if u.Status != "active" {
-		writeErr(w, http.StatusForbidden, "account disabled")
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "账号已被管理员禁用",
+			"code":  "ACCOUNT_BANNED",
+		})
 		return
 	}
-	if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
-		writeErr(w, http.StatusUnauthorized, "session revoked")
-		return
+	if claims.SessionID != "" {
+		revoked, revErr := s.store.IsSessionRevoked(r.Context(), claims.SessionID)
+		if revErr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "service temporarily unavailable")
+			return
+		}
+		if revoked {
+			writeErr(w, http.StatusUnauthorized, "session revoked")
+			return
+		}
+		s.touchSessionThrottled(r.Context(), claims.SessionID)
 	}
 
 	// Attach user's group IDs in O(G) without loading 50,000-member arrays!
@@ -423,7 +444,7 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 	ctx := context.Background()
 	switch frame.Type {
 	case "ping":
-		_ = s.store.TouchSession(ctx, sessionID)
+		s.touchSessionThrottled(ctx, sessionID)
 		s.hub.PushToUIDs([]string{uid}, wshub.Event{
 			Type:      "pong",
 			TargetUID: uid,
@@ -539,13 +560,14 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"user": map[string]any{
-			"uid":            u.UID,
-			"username":       u.Username,
-			"nickname":       u.Nickname,
-			"avatar_url":     u.AvatarURL,
-			"bio":            u.Bio,
-			"role":           u.Role,
-			"online_privacy": u.OnlinePrivacy,
+			"uid":             u.UID,
+			"username":        u.Username,
+			"nickname":        u.Nickname,
+			"avatar_url":      u.AvatarURL,
+			"bio":             u.Bio,
+			"role":            u.Role,
+			"online_privacy":  u.OnlinePrivacy,
+			"username_locked": u.UsernameLocked,
 		},
 	})
 	evt := wshub.Event{
@@ -620,6 +642,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range sessions {
+		sessions[i].IPAddr = maskedSessionIPDisplay
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"current_session_id": claims.SessionID,
 		"sessions":           sessions,
@@ -629,29 +654,37 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	sid := chi.URLParam(r, "sessionID")
+	var permKeyID int64
+	if sess, err := s.store.GetSessionByID(r.Context(), sid); err == nil && sess != nil && sess.UID == claims.UID && sess.PermAuthKeyID != 0 {
+		permKeyID = sess.PermAuthKeyID
+	} else if parsed, ok := parseMTProtoPermKeyFromSessionID(sid); ok {
+		permKeyID = parsed
+	}
 	if err := s.store.RevokeSession(r.Context(), claims.UID, sid); err != nil {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
-	s.hub.KickSession(claims.UID, sid, "revoked_by_user")
+	if s.hub != nil {
+		s.hub.KickSession(claims.UID, sid, "revoked_by_user")
+	}
+	if permKeyID != 0 {
+		_ = s.store.DeleteMTProtoKeysByPermID(r.Context(), permKeyID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": sid})
 }
 
 func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	sessions, _ := s.store.ListSessions(r.Context(), claims.UID)
 	if err := s.store.RevokeOtherSessions(r.Context(), claims.UID, claims.SessionID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	kicked := 0
-	for _, sess := range sessions {
-		if sess.SessionID != claims.SessionID {
-			if s.hub.KickSession(claims.UID, sess.SessionID, "revoked_other_sessions") {
-				kicked++
-			}
-		}
+	if s.hub != nil {
+		kicked = s.hub.KickOtherSessions(claims.UID, claims.SessionID, "revoked_other_sessions")
 	}
+	keepPermID, _ := parseMTProtoPermKeyFromSessionID(claims.SessionID)
+	_ = s.store.DeleteOtherMTProtoKeysByUser(r.Context(), claims.UID, keepPermID)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "kicked_live": kicked})
 }
 
@@ -1025,6 +1058,11 @@ func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request)
 		g = grp
 	}
 
+	if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), g.GroupID, claims.UID) {
+		writeErr(w, http.StatusForbidden, "您已被移出该群组，无法重新加入")
+		return
+	}
+
 	needApproval := g.JoinRequestRequired || (multiInv != nil && multiInv.RequestNeeded)
 	if needApproval && g.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), g.GroupID, claims.UID) {
 		jr := &models.GroupJoinRequest{
@@ -1072,6 +1110,9 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)
+	if claims.UID != targetUID {
+		_ = s.store.AddGroupBan(r.Context(), gid, targetUID)
+	}
 	s.hub.LeaveGroupOnline(targetUID, gid)
 	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1221,12 +1262,26 @@ func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request)
 
 // --- WebRTC 1v1 Audio/Video Call & Screen Share Signaling ---
 
-func (s *Server) handleGetICEServers(w http.ResponseWriter, _ *http.Request) {
-	var parsed any
+func (s *Server) handleGetICEServers(w http.ResponseWriter, r *http.Request) {
+	var parsed []map[string]any
 	if err := json.Unmarshal([]byte(s.cfg.ICEServersJSON), &parsed); err != nil {
 		parsed = []map[string]any{
 			{"urls": []string{"stun:stun.miwifi.com:3478", "stun:stun.qq.com:3478", "stun:stun.chat.bilibili.com:3478"}},
 		}
+	}
+	uid := "fdb"
+	if c := getClaims(r.Context()); c != nil && c.UID != "" {
+		uid = c.UID
+	}
+	if tc := GenerateTURNCredentials(s.cfg.TURNHost, s.cfg.TURNPort, s.cfg.TURNSecret, uid, 3600); tc != nil {
+		entry := map[string]any{
+			"urls": []string{tc.STUNURL, tc.TURNURL},
+		}
+		if tc.Password != "" {
+			entry["username"] = tc.Username
+			entry["credential"] = tc.Password
+		}
+		parsed = append([]map[string]any{entry}, parsed...)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ice_servers": parsed})
 }

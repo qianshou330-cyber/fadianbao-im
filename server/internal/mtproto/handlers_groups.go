@@ -338,6 +338,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		isMember := g.store.IsGroupMember(r.ctx, gid, me.UID)
 		if !isMember {
+			if !models.IsAdminRole(me.Role) && g.store.IsGroupBanned(r.ctx, gid, me.UID) {
+				return nil, true, tgerr.New(403, "USER_BANNED_IN_CHANNEL")
+			}
 			if strings.TrimSpace(grp.PublicUsername) == "" {
 				return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 			}
@@ -352,6 +355,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			if err := g.store.AddGroupMembers(r.ctx, gid, []string{me.UID}); err != nil {
 				return nil, true, tgerr.New(500, "CHANNEL_JOIN_FAILED")
+			}
+			if g.hub != nil {
+				g.hub.JoinGroupOnline(me.UID, gid)
 			}
 			if refreshed, err := g.store.GetGroup(r.ctx, gid); err == nil && refreshed != nil {
 				grp = refreshed
@@ -672,8 +678,13 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(403, "USER_CREATOR")
 		}
 		if req.BannedRights.ViewMessages {
-			// Kick / ban from group
+			// Kick / ban from group: persist ban list and remove from live hub immediately
 			_ = g.store.RemoveGroupMember(r.ctx, gid, targetRP.TargetID)
+			_ = g.store.AddGroupBan(r.ctx, gid, targetRP.TargetID)
+			if g.hub != nil {
+				g.hub.LeaveGroupOnline(targetRP.TargetID, gid)
+				g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetRP.TargetID)
+			}
 			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
 				GroupID:   gid,
 				ActorUID:  me.UID,
@@ -682,6 +693,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			})
 		} else {
 			// Granular restrictions (mute, no media, no stickers, no links, timed until_date)
+			_ = g.store.RemoveGroupBan(r.ctx, gid, targetRP.TargetID)
 			muted := req.BannedRights.SendMessages
 			brJSON, until := encodeChatBannedRights(req.BannedRights)
 			_ = g.store.UpdateGroupMemberBannedRights(r.ctx, gid, targetRP.TargetID, muted, brJSON, until)
@@ -1116,6 +1128,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
 		if !g.store.IsGroupMember(r.ctx, inv.GroupID, me.UID) {
+			if !models.IsAdminRole(me.Role) && g.store.IsGroupBanned(r.ctx, inv.GroupID, me.UID) {
+				return nil, true, tgerr.New(403, "USER_BANNED_IN_CHANNEL")
+			}
 			if inv.RequestNeeded || grp.JoinRequestRequired {
 				_ = g.store.CreateGroupJoinRequest(r.ctx, &models.GroupJoinRequest{
 					GroupID:    inv.GroupID,
@@ -1127,6 +1142,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				return nil, true, tgerr.New(400, "INVITE_REQUEST_SENT")
 			}
 			_ = g.store.AddGroupMembers(r.ctx, inv.GroupID, []string{me.UID})
+			if g.hub != nil {
+				g.hub.JoinGroupOnline(me.UID, inv.GroupID)
+			}
 			_ = g.store.RecordGroupInviteUse(r.ctx, slug, inv.GroupID, me.UID)
 			if refreshed, err := g.store.GetGroup(r.ctx, inv.GroupID); err == nil && refreshed != nil {
 				grp = refreshed

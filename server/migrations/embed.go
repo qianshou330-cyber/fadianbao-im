@@ -40,3 +40,10 @@ var V44TelemetrySQL string
 
 //go:embed 013_v44_miniapp_hosting_failover.sql
 var V44MiniAppSQL string
+
+//go:embed 014_v45_session_security.sql
+var V45SessionSecuritySQL string
+
+//go:embed 015_v45_service_notifications_log.sql
+var V45ServiceNotificationsSQL string
+

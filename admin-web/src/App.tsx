@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   Activity,
+  BellRing,
   Users,
   MessagesSquare,
   ShieldAlert,
@@ -24,6 +25,7 @@ import {
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import HealthWatchdogPage from './pages/HealthWatchdogPage';
+import NotificationsPage from './pages/NotificationsPage';
 import FeatureFlagsPage from './pages/FeatureFlagsPage';
 import UsersPage from './pages/UsersPage';
 import GroupsPage from './pages/GroupsPage';
@@ -40,6 +42,7 @@ import {
 type TabKey =
   | 'dashboard'
   | 'health'
+  | 'notifications'
   | 'features'
   | 'users'
   | 'groups'
@@ -54,6 +57,7 @@ type TabKey =
 const NAV_ITEMS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'dashboard', label: '运行总览', icon: <LayoutDashboard className="w-4 h-4" /> },
   { key: 'health', label: '健康巡检与修复', icon: <Activity className="w-4 h-4" /> },
+  { key: 'notifications', label: '官方通知服务', icon: <BellRing className="w-4 h-4" /> },
   { key: 'features', label: '功能总控开关', icon: <ToggleRight className="w-4 h-4" /> },
   { key: 'users', label: '用户账号管理', icon: <Users className="w-4 h-4" /> },
   { key: 'groups', label: '群组与频道', icon: <MessagesSquare className="w-4 h-4" /> },
@@ -70,11 +74,46 @@ export default function App() {
   const [session, setSession] = useState<StoredAdminSession | null>(() => loadAdminSession());
   const [tab, setTab] = useState<TabKey>('dashboard');
   const [autoOpenBatch, setAutoOpenBatch] = useState(false);
+  const [unreadHealthAlerts, setUnreadHealthAlerts] = useState(0);
+
+  const handleLogout = useCallback(() => {
+    saveAdminSession(null);
+    setUnreadHealthAlerts(0);
+    setSession(null);
+  }, []);
 
   const client = useMemo(
-    () => (session ? new AdminApiClient(session.apiBase, session.token) : null),
-    [session],
+    () => (session ? new AdminApiClient(session.apiBase, session.token, handleLogout) : null),
+    [session, handleLogout],
   );
+
+  // Poll health overview unread_alerts_count to drive sidebar red badge cleanly
+  useEffect(() => {
+    if (!client) return undefined;
+    let cancelled = false;
+    const pollAlerts = async () => {
+      try {
+        const overview = await client.getHealthOverview();
+        if (!cancelled) {
+          const count =
+            typeof overview.unread_alerts_count === 'number'
+              ? overview.unread_alerts_count
+              : Array.isArray(overview.recent_alerts)
+                ? overview.recent_alerts.filter((a) => a.read !== true).length
+                : 0;
+          setUnreadHealthAlerts(Math.max(0, count));
+        }
+      } catch {
+        // Ignore transient poll errors; 401 is handled by client callback
+      }
+    };
+    void pollAlerts();
+    const timer = window.setInterval(() => void pollAlerts(), 60000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [client]);
 
   if (!session || !client) {
     return (
@@ -86,11 +125,6 @@ export default function App() {
       />
     );
   }
-
-  const handleLogout = () => {
-    saveAdminSession(null);
-    setSession(null);
-  };
 
   const webChatHref = `${session.apiBase.replace(/\/+$/, '')}/`;
 
@@ -113,6 +147,7 @@ export default function App() {
         <nav className="flex-1 p-3 space-y-1">
           {NAV_ITEMS.map((item) => {
             const active = tab === item.key;
+            const showHealthBadge = item.key === 'health' && unreadHealthAlerts > 0;
             return (
               <button
                 key={item.key}
@@ -125,7 +160,15 @@ export default function App() {
                 }`}
               >
                 {item.icon}
-                <span>{item.label}</span>
+                <span className="truncate">{item.label}</span>
+                {showHealthBadge && (
+                  <span
+                    data-testid="health-unread-badge"
+                    className="ml-auto inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-rose-500 text-white text-[11px] font-bold leading-none shadow-sm shadow-rose-900/50"
+                  >
+                    {unreadHealthAlerts > 99 ? '99+' : unreadHealthAlerts}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -178,7 +221,13 @@ export default function App() {
               }}
             />
           )}
-          {tab === 'health' && <HealthWatchdogPage client={client} />}
+          {tab === 'health' && (
+            <HealthWatchdogPage
+              client={client}
+              onUnreadAlertsChange={setUnreadHealthAlerts}
+            />
+          )}
+          {tab === 'notifications' && <NotificationsPage client={client} />}
           {tab === 'features' && <FeatureFlagsPage client={client} />}
           {tab === 'users' && (
             <UsersPage

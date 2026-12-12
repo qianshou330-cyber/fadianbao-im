@@ -382,6 +382,23 @@ type Store interface {
 	CreateWatchdogRun(ctx context.Context, run *models.WatchdogRun) (*models.WatchdogRun, error)
 	ListWatchdogRuns(ctx context.Context, limit int) ([]models.WatchdogRun, error)
 	AddMiniAppRelayBytes(ctx context.Context, id int64, monthKey string, delta int64) (int64, error)
+
+	// v4.5 (Round 9): Persistent login/session security, physical key deletion, group bans, 777000 notification log & media backfill
+	ConfirmSession(ctx context.Context, uid, sessionID string) error
+	GetSessionByID(ctx context.Context, sessionID string) (*models.UserSession, error)
+	HasBoundMTProtoAuthKey(ctx context.Context, uid string) (bool, error)
+	DeleteMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64) error
+	DeleteMTProtoKeysByUser(ctx context.Context, userUID string) error
+	DeleteOtherMTProtoKeysByUser(ctx context.Context, userUID string, keepPermAuthKeyID int64) error
+	AddGroupBan(ctx context.Context, groupID, uid string) error
+	RemoveGroupBan(ctx context.Context, groupID, uid string) error
+	IsGroupBanned(ctx context.Context, groupID, uid string) bool
+	CreateAdminNotificationTask(ctx context.Context, task *models.AdminNotificationTask) error
+	ListAdminNotificationTasks(ctx context.Context, limit int) ([]models.AdminNotificationTask, error)
+	PurgeLegacy777000WatchdogMessages(ctx context.Context) ([]models.AuditMessage, error)
+	HardDeleteAuditMessage(ctx context.Context, messageID string) (*models.AuditMessage, error)
+	ListMediaFilesForBackfill(ctx context.Context, limit int) ([]models.MediaFile, error)
+	UpdateMediaFileMetadata(ctx context.Context, mf *models.MediaFile) error
 }
 
 func DefaultSettings() models.SystemSettings {
@@ -394,6 +411,7 @@ func DefaultSettings() models.SystemSettings {
 		Features:                    models.DefaultFeatureFlags(),
 		GroupMessageRetentionDays:   3,
 		PrivateMessageRetentionDays: 30,
+		VoiceCallPolicy:             models.VoiceCallPolicyAdminToMember,
 	}
 }
 

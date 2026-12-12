@@ -239,31 +239,8 @@ func (s *Server) handleTelemetryReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Alert all admins via 777000 Official Service Notification on brand-new P0 or occurrence spikes.
-	if (isNew && saved.Severity == "P0") || isTelemetrySpikeMilestone(saved.Occurrences) {
-		hotLabel := "否（需客户端发版）"
-		if saved.HotUpdatable {
-			hotLabel = "是（支持热更新）"
-		}
-		title := fmt.Sprintf("故障告警 [%s] %s/%s", saved.Severity, saved.Platform, saved.Category)
-		if !isNew {
-			title = fmt.Sprintf("故障飙升告警 [%s] 累计 %d 次", saved.Severity, saved.Occurrences)
-		}
-		body := fmt.Sprintf(
-			"平台：%s（版本：%s）\n分类：%s｜级别：%s｜累计触发：%d 次\n路由：%s\n摘要：%s\n可热更新：%s\n建议处置：%s",
-			saved.Platform,
-			nonEmptyOrDash(saved.AppVersion),
-			saved.Category,
-			saved.Severity,
-			saved.Occurrences,
-			nonEmptyOrDash(saved.RouteHint),
-			truncateUTF8(saved.Message, 240),
-			hotLabel,
-			saved.SuggestedFix,
-		)
-		s.pushAdminServiceNotice(r.Context(), title, body, saved.Severity == "P0")
-	}
-
+	// Module 5: Keep telemetry alerts strictly in the Admin Console (telemetry_issues);
+	// NEVER pollute 777000 official user chats with automated crash/spike noise.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"is_new": isNew,
@@ -293,8 +270,10 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 	}
 
 	var openP0, openP1, openP2 int
+	recentAlerts := make([]map[string]any, 0, 20)
 	for _, it := range openIssues {
-		switch strings.ToUpper(it.Severity) {
+		sev := strings.ToUpper(it.Severity)
+		switch sev {
 		case "P0":
 			openP0++
 		case "P1":
@@ -302,10 +281,23 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 		default:
 			openP2++
 		}
+		if (sev == "P0" || sev == "P1") && len(recentAlerts) < 20 {
+			recentAlerts = append(recentAlerts, map[string]any{
+				"source":      "telemetry",
+				"id":          it.ID,
+				"severity":    sev,
+				"platform":    it.Platform,
+				"category":    it.Category,
+				"title":       fmt.Sprintf("[%s] %s/%s", sev, it.Platform, it.Category),
+				"message":     truncateUTF8(it.Message, 240),
+				"occurrences": it.Occurrences,
+				"created_at":  it.LastSeenAt,
+			})
+		}
 	}
 
 	cutoff24h := time.Now().UTC().Add(-24 * time.Hour)
-	var runs24h, okRuns24h int
+	var runs24h, okRuns24h, alertRuns24h int
 	var latestProtocol *models.WatchdogRun
 	var latestPlaywright *models.WatchdogRun
 
@@ -315,6 +307,25 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 			runs24h++
 			if strings.EqualFold(run.Status, "ok") {
 				okRuns24h++
+			} else {
+				alertRuns24h++
+				if len(recentAlerts) < 30 {
+					sev := "P1"
+					if strings.EqualFold(run.Status, "fail") {
+						sev = "P0"
+					}
+					recentAlerts = append(recentAlerts, map[string]any{
+						"source":     "watchdog",
+						"id":         run.ID,
+						"severity":   sev,
+						"probe_type": run.ProbeType,
+						"status":     run.Status,
+						"title":      fmt.Sprintf("巡检告警 [%s] %s", strings.ToUpper(run.Status), run.ProbeType),
+						"message":    truncateUTF8(run.Summary, 240),
+						"latency_ms": run.LatencyMS,
+						"created_at": run.CreatedAt,
+					})
+				}
 			}
 		}
 		pt := strings.ToLower(strings.TrimSpace(run.ProbeType))
@@ -374,6 +385,8 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 		"open_p1":               openP1,
 		"open_p2":               openP2,
 		"total_open_issues":     len(openIssues),
+		"unread_alerts_count":   openP0 + openP1 + alertRuns24h,
+		"recent_alerts":         recentAlerts,
 		"latest_protocol_run":   latestProtocol,
 		"latest_playwright_run": latestPlaywright,
 		"recent_runs":           recentRuns,
@@ -507,37 +520,34 @@ func (s *Server) handleAdminCreateWatchdogRun(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	alertSent := false
-	if status != "ok" && s.shouldSendWatchdogAlert(probeType, time.Now().UTC()) {
-		failedNames := make([]string, 0)
-		for _, c := range checks {
-			if !c.OK {
-				line := c.Name
-				if strings.TrimSpace(c.Detail) != "" {
-					line += " (" + truncateUTF8(scrubTelemetryText(c.Detail), 120) + ")"
-				}
-				failedNames = append(failedNames, line)
-			}
-		}
-		detail := summary
-		if len(failedNames) > 0 {
-			if detail != "" {
-				detail += "\n"
-			}
-			detail += "失败探针：" + strings.Join(failedNames, "；")
-		}
-		if detail == "" {
-			detail = "请登录管理后台「运维巡检与自愈看板」查看详细巡检记录。"
-		}
-		title := fmt.Sprintf("巡检告警 [%s] %s", strings.ToUpper(status), probeType)
-		body := fmt.Sprintf("探针类型：%s\n巡检状态：%s\n总耗时：%d ms\n详情：%s", probeType, status, created.LatencyMS, detail)
-		s.pushAdminServiceNotice(r.Context(), title, body, status == "fail")
-		alertSent = true
-	}
-
+	// Module 5: Watchdog failures are surfaced exclusively in Admin Console health overview
+	// (unread_alerts_count + recent_alerts) and NEVER pushed into 777000 chat history.
+	alertRecorded := status != "ok" && s.shouldSendWatchdogAlert(probeType, time.Now().UTC())
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"ok":         true,
-		"alert_sent": alertSent,
-		"run":        created,
+		"ok":             true,
+		"alert_sent":     false,
+		"alert_recorded": alertRecorded,
+		"run":            created,
+	})
+}
+
+// handleAdminPurgeLegacy777000 serves POST /api/v1/admin/health/purge-legacy-777000.
+// Purges historical automated watchdog/telemetry/triage spam from sys_777000 chats
+// and broadcasts deletion events (including captured tg_msg_id) so online clients clear cache.
+func (s *Server) handleAdminPurgeLegacy777000(w http.ResponseWriter, r *http.Request) {
+	purged, err := s.store.PurgeLegacy777000WatchdogMessages(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(purged) > 0 {
+		s.broadcastDeletedMessages(r.Context(), purged, "purge_legacy_watchdog_777000")
+	}
+	s.recordAdminAction(r, "purge_legacy_777000", "system", "sys_777000", map[string]any{
+		"purged_count": len(purged),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"purged_count": len(purged),
 	})
 }

@@ -283,7 +283,27 @@ func TestRound6TTLZeroMonthFixAndCallsHiddenGloballyForAdmins(t *testing.T) {
 	curSet.AdminBypassFlags = true
 	_ = st.UpdateSettings(ctx, curSet)
 
-	// 2. Both member AND admin see call flags FALSE in HelpGetAppConfig, UsersGetFullUser, PhoneRequestCall, PhoneCreateGroupCall, and ManageCall!
+	// 2a. Under default voice_call_policy=admin_to_member: member is blocked from voice calls, admin CAN call!
+	admCfgRes, err := callRPC(t, gw, sessAdmin, &tg.HelpGetAppConfigRequest{})
+	if err != nil {
+		t.Fatalf("admin HelpGetAppConfig: %v", err)
+	}
+	if v, ok := appConfigLookupBool(admCfgRes.(*tg.HelpAppConfig), "fdb_allow_voice_call"); !ok || !v {
+		t.Fatalf("admin expected fdb_allow_voice_call=true under default admin_to_member, got (%v, %v)", v, ok)
+	}
+	memCfgRes, err := callRPC(t, gw, sessMember, &tg.HelpGetAppConfigRequest{})
+	if err != nil {
+		t.Fatalf("member HelpGetAppConfig: %v", err)
+	}
+	if v, ok := appConfigLookupBool(memCfgRes.(*tg.HelpAppConfig), "fdb_allow_voice_call"); !ok || v {
+		t.Fatalf("member expected fdb_allow_voice_call=false under default admin_to_member, got (%v, %v)", v, ok)
+	}
+
+	// 2b. Set voice_call_policy=disabled -> BOTH member AND admin see call flags FALSE in HelpGetAppConfig, UsersGetFullUser, PhoneRequestCall, PhoneCreateGroupCall, and ManageCall!
+	curSet.VoiceCallPolicy = models.VoiceCallPolicyDisabled
+	curSet.Features.VoiceCallPolicy = models.VoiceCallPolicyDisabled
+	_ = st.UpdateSettings(ctx, curSet)
+
 	for _, tc := range []struct {
 		name string
 		sess *liveSession
@@ -339,7 +359,9 @@ func TestRound6TTLZeroMonthFixAndCallsHiddenGloballyForAdmins(t *testing.T) {
 		t.Fatalf("expected ManageCall=false when allow_group_call=false")
 	}
 
-	// 3. Toggle calls ON -> UsersGetFullUser flips to true & ManageCall flips to true!
+	// 3. Toggle calls ON (all_users) -> UsersGetFullUser flips to true & ManageCall flips to true!
+	curSet.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
+	curSet.Features.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
 	curSet.Features.AllowVoiceCall = true
 	curSet.Features.AllowVideoCall = true
 	curSet.Features.AllowGroupCall = true

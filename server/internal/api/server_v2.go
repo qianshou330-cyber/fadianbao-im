@@ -411,6 +411,10 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			if err != nil || audit == nil {
 				continue
 			}
+			if audit.IsRecalled {
+				writeErr(w, http.StatusForbidden, "已撤回的消息不允许转发")
+				return
+			}
 			if !s.canAccessChannel(r.Context(), claims, audit.ChannelID, audit.ChannelType) {
 				writeErr(w, http.StatusForbidden, "无权转发该消息")
 				return
@@ -466,9 +470,32 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			if !s.requireGroupMember(w, r, t.ChannelID) {
 				return
 			}
-		} else if t.ChannelID != "" && !s.canInteractWithUser(r.Context(), claims, t.ChannelID) {
-			writeErr(w, http.StatusForbidden, "当前暂不支持向非好友转发消息")
-			return
+			if grp, err := s.store.GetGroup(r.Context(), t.ChannelID); err == nil && grp != nil {
+				for _, m := range req.Messages {
+					mType := m.MsgType
+					if mType == 0 {
+						mType = models.MsgTypeText
+					}
+					isGIF := strings.EqualFold(m.MimeType, "image/gif")
+					if code, msg := s.checkGroupSendRestrictions(r.Context(), claims, grp, mType, isGIF, false); code != 0 {
+						writeErr(w, code, msg)
+						return
+					}
+				}
+			}
+		} else if t.ChannelID != "" {
+			if models.IsSystemUser(t.ChannelID, "") {
+				writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持转发消息")
+				return
+			}
+			if !s.canInteractWithUser(r.Context(), claims, t.ChannelID) {
+				writeErr(w, http.StatusForbidden, "当前暂不支持向非好友转发消息")
+				return
+			}
+			if s.store.IsBlocked(r.Context(), t.ChannelID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "对方已拒收您的消息")
+				return
+			}
 		}
 	}
 	if len(req.Targets) == 0 || len(req.Messages) == 0 {

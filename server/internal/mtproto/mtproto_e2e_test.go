@@ -158,7 +158,7 @@ func (r obfs2Resolver) CDN(ctx context.Context, dc int, list dcs.List) (transpor
 }
 
 func TestMTProto20EndToEndWithOfficialClient(t *testing.T) {
-	_, st, apiSrv, privKey, host, port, cleanup := newTestGateway(t)
+	gw, st, apiSrv, privKey, host, port, cleanup := newTestGateway(t)
 	defer cleanup()
 
 	// Disable allow_add_contact globally to verify commercial enforcement + admin invite bypass!
@@ -296,15 +296,23 @@ func TestMTProto20EndToEndWithOfficialClient(t *testing.T) {
 				t.Fatalf("regular member MUST NOT have invite code, got %q", gotCode)
 			}
 
-			// 2d. Verify allow_add_contact=false blocks contacts.addContact for regular member!
-			_, errAdd := apiU.ContactsAddContact(ctx, &tg.ContactsAddContactRequest{
+			// 2d. Verify allow_add_contact=false STILL allows editing existing friend remark, while blocking adding a stranger!
+			if _, errRemark := apiU.ContactsAddContact(ctx, &tg.ContactsAddContactRequest{
 				ID:        &tg.InputUser{UserID: adminTGUser.ID, AccessHash: adminTGUser.AccessHash},
-				FirstName: "Try",
+				FirstName: "我的专属管理员",
+			}); errRemark != nil {
+				t.Fatalf("expected existing friend remark edit to succeed when allow_add_contact=false, got: %v", errRemark)
+			}
+			t1User, _ := st.GetUserByUsernameOrPhone(ctx, "test01")
+			t1TGID := gw.idMap.UserID(ctx, st, t1User.UID)
+			_, errAdd := apiU.ContactsAddContact(ctx, &tg.ContactsAddContactRequest{
+				ID:        &tg.InputUser{UserID: t1TGID, AccessHash: gw.idMap.AccessHash("user", t1TGID)},
+				FirstName: "Stranger",
 			})
 			if !tgerr.Is(errAdd, "CONTACT_ADD_DISABLED_BY_ADMIN") {
-				t.Fatalf("expected CONTACT_ADD_DISABLED_BY_ADMIN, got: %v", errAdd)
+				t.Fatalf("expected CONTACT_ADD_DISABLED_BY_ADMIN for stranger, got: %v", errAdd)
 			}
-			t.Logf("[PASS] Regular member blocked from manual contacts.addContact + has ZERO invite code")
+			t.Logf("[PASS] Regular member can edit existing friend remark, blocked from adding stranger + has ZERO invite code")
 
 			// 2e. Verify member's contacts ALREADY include Admin (auto-friend bypassed allow_add_contact=false!)
 			contactsRes, err := apiU.ContactsGetContacts(ctx, 0)
@@ -1781,7 +1789,7 @@ func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
 
 		// P2-4: phone.getCallConfig & phone.requestCall
 		cc, err := api1.PhoneGetCallConfig(ctx)
-		if err != nil || cc.Data != "{}" {
+		if err != nil || !strings.Contains(cc.Data, "audio_max_bitrate") {
 			t.Fatalf("P2-4 REGRESSION: phone.getCallConfig err=%v data=%+v", err, cc)
 		}
 		_, callErr := api1.PhoneRequestCall(ctx, &tg.PhoneRequestCallRequest{

@@ -108,6 +108,8 @@ type MemoryStore struct {
 	nextTelemetryIssueID   int64
 	watchdogRuns           []*models.WatchdogRun              // chronological runs
 	nextWatchdogRunID      int64
+	groupBannedUIDs        map[string]map[string]struct{}     // groupID -> banned UIDs
+	adminNotificationTasks []models.AdminNotificationTask     // official 777000 admin campaigns
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -188,6 +190,8 @@ func NewMemoryStore() *MemoryStore {
 		nextTelemetryIssueID:    1,
 		watchdogRuns:            make([]*models.WatchdogRun, 0),
 		nextWatchdogRunID:       1,
+		groupBannedUIDs:         make(map[string]map[string]struct{}),
+		adminNotificationTasks:  make([]models.AdminNotificationTask, 0),
 	}
 	return m
 }
@@ -394,7 +398,10 @@ func (m *MemoryStore) ConsumeInviteCode(_ context.Context, code string) error {
 func (m *MemoryStore) GetSettings(_ context.Context) (models.SystemSettings, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.settings, nil
+	out := m.settings
+	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
+	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
+	return out, nil
 }
 
 func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings) error {
@@ -414,6 +421,8 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	}
 	m.settings.AdminBypassFlags = s.AdminBypassFlags
 	m.settings.Features = s.Features
+	m.settings.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(s)
+	m.settings.Features.VoiceCallPolicy = m.settings.VoiceCallPolicy
 	m.settings.TranslateAPIURL = s.TranslateAPIURL
 	m.settings.TranslateAPIKey = s.TranslateAPIKey
 	m.settings.TranslateModel = s.TranslateModel
@@ -968,6 +977,9 @@ func (m *MemoryStore) UpsertMTProtoAuthKey(_ context.Context, k *models.MTProtoA
 		}
 		if cp.PermAuthKeyID == 0 {
 			cp.PermAuthKeyID = prev.PermAuthKeyID
+		}
+		if prev.IsTemp {
+			cp.IsTemp = true
 		}
 	}
 	cp.UpdatedAt = time.Now()

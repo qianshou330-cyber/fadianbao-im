@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -16,6 +17,7 @@ import (
 
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/ige"
 	"github.com/gotd/td/bin"
@@ -243,31 +245,37 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			return tgerr.New(code, rpcCode)
 		}
-		sendUnifiedSMS := func(mobile, inviteCode string) (bin.Encoder, bool, error) {
+		sendUnifiedAuthCode := func(mobile, inviteCode string, forceSMS bool) (bin.Encoder, bool, error) {
 			if g.apiSrv == nil {
 				return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
 			}
-			cooldown, smsErr := g.apiSrv.SendAuthSMSCode(r.ctx, ip, mobile)
+			res, smsErr := g.apiSrv.SendAuthCode(r.ctx, ip, mobile, forceSMS)
 			if smsErr != nil {
 				return nil, true, mapSMSErr(smsErr)
 			}
 			norm, _ := api.NormalizeChinaPhone(mobile)
-			return &tg.AuthSentCode{
-				Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
+			out := &tg.AuthSentCode{
 				PhoneCodeHash: "fdb-sms-auth:" + norm + "|" + strings.TrimSpace(inviteCode),
-				Timeout:       cooldown,
-			}, true, nil
+				Timeout:       res.CooldownSec,
+			}
+			if res.DeliveryChannel == "app" {
+				out.Type = &tg.AuthSentCodeTypeApp{Length: 6}
+				out.SetNextType(&tg.AuthCodeTypeSMS{})
+			} else {
+				out.Type = &tg.AuthSentCodeTypeSMS{Length: 6}
+			}
+			return out, true, nil
 		}
 		if strings.HasPrefix(lowPhone, "sms-auth:") {
 			rest := strings.TrimSpace(rawPhone[len("sms-auth:"):])
 			mobile, inviteCode, _ := strings.Cut(rest, "|")
-			return sendUnifiedSMS(strings.TrimSpace(mobile), strings.TrimSpace(inviteCode))
+			return sendUnifiedAuthCode(strings.TrimSpace(mobile), strings.TrimSpace(inviteCode), false)
 		}
 		if strings.HasPrefix(lowPhone, "sms:") {
 			rest := strings.TrimSpace(rawPhone[len("sms:"):])
 			if strings.Contains(rest, "|") {
 				mobile, inviteCode, _ := strings.Cut(rest, "|")
-				return sendUnifiedSMS(strings.TrimSpace(mobile), strings.TrimSpace(inviteCode))
+				return sendUnifiedAuthCode(strings.TrimSpace(mobile), strings.TrimSpace(inviteCode), false)
 			}
 			if g.apiSrv == nil {
 				return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
@@ -284,13 +292,74 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}, true, nil
 		}
 		if norm, ok := api.NormalizeChinaPhone(rawPhone); ok {
-			return sendUnifiedSMS(norm, "")
+			return sendUnifiedAuthCode(norm, "", false)
 		}
 		return &tg.AuthSentCode{
 			Type:          &tg.AuthSentCodeTypeApp{Length: 6},
 			PhoneCodeHash: "fdb-login",
 			Timeout:       300,
 		}, true, nil
+
+	case tg.AuthResendCodeRequestTypeID:
+		var req tg.AuthResendCodeRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		ip := g.remoteIP(r)
+		mobile := strings.TrimSpace(req.PhoneNumber)
+		inviteCode := ""
+		if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms-auth:") {
+			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms-auth:")
+			hMobile, hInvite, _ := strings.Cut(rest, "|")
+			if strings.TrimSpace(hMobile) != "" {
+				mobile = strings.TrimSpace(hMobile)
+			}
+			inviteCode = strings.TrimSpace(hInvite)
+		} else if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms:") {
+			if hMobile := strings.TrimSpace(strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms:")); hMobile != "" {
+				mobile = hMobile
+			}
+		}
+		if g.apiSrv == nil {
+			return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
+		}
+		res, smsErr := g.apiSrv.SendAuthCode(r.ctx, ip, mobile, true)
+		if smsErr != nil {
+			rpcCode := smsErr.RPCCode
+			if rpcCode == "" {
+				rpcCode = "SMS_SEND_FAILED"
+			}
+			code := smsErr.Status
+			if strings.HasPrefix(rpcCode, "FLOOD_WAIT_") {
+				code = 420
+			} else if rpcCode == "PHONE_NUMBER_OCCUPIED" || code == 409 {
+				code = 400
+			}
+			return nil, true, tgerr.New(code, rpcCode)
+		}
+		norm, _ := api.NormalizeChinaPhone(mobile)
+		return &tg.AuthSentCode{
+			Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
+			PhoneCodeHash: "fdb-sms-auth:" + norm + "|" + inviteCode,
+			Timeout:       res.CooldownSec,
+		}, true, nil
+
+	case tg.AuthCancelCodeRequestTypeID:
+		var req tg.AuthCancelCodeRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		mobile := strings.TrimSpace(req.PhoneNumber)
+		if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms-auth:") {
+			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms-auth:")
+			if hMobile, _, _ := strings.Cut(rest, "|"); strings.TrimSpace(hMobile) != "" {
+				mobile = strings.TrimSpace(hMobile)
+			}
+		}
+		if g.apiSrv != nil && mobile != "" {
+			g.apiSrv.CancelAuthCode(mobile)
+		}
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.AuthSignInRequestTypeID:
 		var req tg.AuthSignInRequest
@@ -478,15 +547,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		var req tg.AuthResetAuthorizationsRequest
 		_ = req.Decode(r.buf)
 		_, _, _, _, _, _, keepSid := r.session.getClientMeta()
-		// Fetch active sessions BEFORE revoking so live WS sessions are actually kicked!
-		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
+		if keepSid == "" {
+			keepSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+		}
 		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, keepSid)
 		if g.hub != nil {
-			for _, s := range sessions {
-				if s.SessionID != keepSid {
-					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
-				}
-			}
+			g.hub.KickOtherSessions(u.UID, keepSid, "revoked_by_user")
 		}
 		g.kickOtherUserSessions(r.ctx, u.UID, r.session)
 		return &tg.BoolTrue{}, true, nil
@@ -499,7 +565,6 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		now := time.Now()
 		g.qrLoginMu.Lock()
-		// Prune expired QR tokens and check if this session already has an accepted/active token.
 		var existing *qrLoginEntry
 		for k, entry := range g.qrLoginTokens {
 			if now.After(entry.ExpiresAt) {
@@ -595,7 +660,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			sysVer = plat
 		}
 		if appVer == "" {
-			appVer = "4.0.5"
+			appVer = "4.5.0"
 		}
 		if apiID <= 0 {
 			apiID = 2040
@@ -611,7 +676,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			AppVersion:    appVer,
 			DateCreated:   int(now.Unix()),
 			DateActive:    int(now.Unix()),
-			IP:            g.remoteIP(r),
+			IP:            "安全加密连接",
 			Country:       "安全加密连接",
 		}, true, nil
 
@@ -669,6 +734,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
 		now := int(time.Now().Unix())
 		apiID, devModel, sysVer, appVer, plat, createdAt, curDBSid := r.session.getClientMeta()
+		if curDBSid == "" {
+			curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+		}
 		if devModel == "" {
 			devModel = "发电报客户端"
 		}
@@ -679,7 +747,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			sysVer = plat
 		}
 		if appVer == "" {
-			appVer = "4.0.5"
+			appVer = "4.5.0"
 		}
 		if apiID <= 0 {
 			apiID = 2040
@@ -687,10 +755,6 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		createdTS := now
 		if !createdAt.IsZero() {
 			createdTS = int(createdAt.Unix())
-		}
-		ipAddr := g.remoteIP(r)
-		if ipAddr == "" {
-			ipAddr = "127.0.0.1"
 		}
 		auths := []tg.Authorization{
 			{
@@ -705,7 +769,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				AppVersion:    appVer,
 				DateCreated:   createdTS,
 				DateActive:    now,
-				IP:            ipAddr,
+				IP:            "安全加密连接",
 				Country:       "安全加密连接",
 			},
 		}
@@ -719,10 +783,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			av := s.AppVersion
 			if av == "" {
-				av = "4.0.5"
+				av = "4.5.0"
 			}
 			auths = append(auths, tg.Authorization{
 				Hash:          g.sessionHash(s.SessionID),
+				Unconfirmed:   s.Unconfirmed,
 				DeviceModel:   s.DeviceName,
 				Platform:      s.Platform,
 				SystemVersion: sv,
@@ -731,7 +796,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				AppVersion:    av,
 				DateCreated:   int(s.CreatedAt.Unix()),
 				DateActive:    int(s.LastActiveAt.Unix()),
-				IP:            s.IPAddr,
+				IP:            "安全加密连接",
 				Country:       "安全加密连接",
 			})
 		}
@@ -759,9 +824,69 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				if g.hub != nil {
 					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
 				}
+				g.kickMTProtoSession(r.ctx, u.UID, s.SessionID, s.PermAuthKeyID)
 				break
 			}
 		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.AccountChangeAuthorizationSettingsRequestTypeID:
+		u, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountChangeAuthorizationSettingsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if req.Confirmed {
+			sessions, _ := g.store.ListSessions(r.ctx, u.UID)
+			for _, s := range sessions {
+				if s.RevokedAt != nil {
+					continue
+				}
+				if g.sessionHash(s.SessionID) == req.Hash {
+					_ = g.store.ConfirmSession(r.ctx, u.UID, s.SessionID)
+					dismissUpd := &tg.UpdateNewAuthorization{
+						Unconfirmed: false,
+						Hash:        req.Hash,
+					}
+					g.pushUpdatesToUsers([]string{u.UID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+						return &tg.UpdateShort{Update: dismissUpd, Date: int(time.Now().Unix())}
+					})
+					if g.hub != nil {
+						payload, _ := json.Marshal(map[string]any{
+							"session_id": s.SessionID,
+							"hash":       req.Hash,
+							"confirmed":  true,
+						})
+						g.hub.PushToUIDs([]string{u.UID}, wshub.Event{
+							Type:      "session.authorization_confirmed",
+							TargetUID: u.UID,
+							Payload:   payload,
+							Timestamp: time.Now().UnixMilli(),
+						})
+					}
+					break
+				}
+			}
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.AccountSetAuthorizationTTLRequestTypeID:
+		u, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountSetAuthorizationTTLRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		days := req.AuthorizationTTLDays
+		if days <= 0 {
+			days = 365
+		}
+		_ = g.store.SetAccountTTL(r.ctx, u.UID, days)
 		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
@@ -771,19 +896,33 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
 	if r == nil || r.session == nil || uid == "" || g.store == nil {
 		return
 	}
-	_, devModel, sysVer, appVer, plat, _, existingSid := r.session.getClientMeta()
+	_, devModel, sysVer, appVer, plat, _, _ := r.session.getClientMeta()
 	if devModel == "" {
 		devModel = "发电报客户端"
 	}
 	if plat == "" {
 		plat = "mtproto"
 	}
-	sid := existingSid
-	if sid == "" {
-		sid = "mt_" + hex.EncodeToString(binary.LittleEndian.AppendUint64(nil, uint64(r.session.AuthKeyID64)))
-		r.session.setDBSessionID(sid)
+	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
+	if permKeyID == 0 {
+		permKeyID = r.session.AuthKeyID64
 	}
-	_ = g.store.CreateSession(r.ctx, &models.UserSession{
+	sid := mtSessionIDForPermKey(permKeyID)
+	r.session.setDBSessionID(sid)
+
+	// Check if user already has >=1 older active session -> mark new login unconfirmed for banner!
+	hasOlderActive := false
+	if existing, err := g.store.ListSessions(r.ctx, uid); err == nil {
+		for _, s := range existing {
+			if s.RevokedAt == nil && s.SessionID != sid {
+				hasOlderActive = true
+				break
+			}
+		}
+	}
+
+	now := time.Now()
+	sessRec := &models.UserSession{
 		SessionID:     sid,
 		UID:           uid,
 		DeviceName:    devModel,
@@ -791,7 +930,47 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
 		SystemVersion: sysVer,
 		AppVersion:    appVer,
 		IPAddr:        g.remoteIP(r),
-	})
+		PermAuthKeyID: permKeyID,
+		Unconfirmed:   hasOlderActive,
+		CreatedAt:     now,
+		LastActiveAt:  now,
+	}
+	_ = g.store.CreateSession(r.ctx, sessRec)
+
+	if hasOlderActive {
+		h := g.sessionHash(sid)
+		upd := &tg.UpdateNewAuthorization{
+			Unconfirmed: true,
+			Hash:        h,
+		}
+		upd.SetDate(int(now.Unix()))
+		upd.SetDevice(devModel)
+		upd.SetLocation("安全加密连接")
+		g.pushUpdatesToUsers([]string{uid}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.UpdateShort{
+				Update: upd,
+				Date:   int(now.Unix()),
+			}
+		})
+		if g.hub != nil {
+			evPayload, _ := json.Marshal(map[string]any{
+				"session_id":     sid,
+				"hash":           h,
+				"device_name":    devModel,
+				"platform":       plat,
+				"system_version": sysVer,
+				"location":       "安全加密连接",
+				"unconfirmed":    true,
+				"created_at":     now.UTC().Format(time.RFC3339),
+			})
+			g.hub.PushToOtherSessions(uid, sid, wshub.Event{
+				Type:      "session.new_authorization",
+				TargetUID: uid,
+				Payload:   evPayload,
+				Timestamp: now.UnixMilli(),
+			})
+		}
+	}
 }
 
 // handleBindTempAuthKey implements MTProto 2.0 PFS temporary-to-permanent auth key binding
@@ -813,7 +992,11 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 		log.Printf("[mtproto] bindTempAuthKey failed reason=perm_mismatch enc=%d req=%d", encPermID, req.PermAuthKeyID)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
-	permEntry, ok := g.lookupAuthKey(r.ctx, req.PermAuthKeyID)
+	permEntry, ok, lookupErr := g.lookupAuthKey(r.ctx, req.PermAuthKeyID)
+	if lookupErr != nil {
+		log.Printf("[mtproto] bindTempAuthKey transient lookup err perm=%d err=%v", req.PermAuthKeyID, lookupErr)
+		return nil, true, tgerr.New(500, "INTERNAL")
+	}
 	if !ok || permEntry == nil {
 		log.Printf("[mtproto] bindTempAuthKey failed reason=perm_not_found perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")

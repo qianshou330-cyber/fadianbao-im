@@ -357,7 +357,8 @@ func (s *Server) handleToggleNoForwards(w http.ResponseWriter, r *http.Request) 
 	_, peerEnabled := s.get1v1ProtectContentFlags(r.Context(), claims.UID, req.ChannelID)
 
 	if s.hub != nil {
-		payload, _ := json.Marshal(map[string]any{
+		nowMS := time.Now().UnixMilli()
+		actorPayload, _ := json.Marshal(map[string]any{
 			"channel_id":               req.ChannelID,
 			"channel_type":             models.ChannelTypePerson,
 			"actor_uid":                claims.UID,
@@ -367,14 +368,34 @@ func (s *Server) handleToggleNoForwards(w http.ResponseWriter, r *http.Request) 
 			"no_forwards_my_enabled":   req.Enabled,
 			"no_forwards_peer_enabled": peerEnabled,
 		})
-		s.hub.PushToUIDs([]string{claims.UID, req.ChannelID}, wshub.Event{
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 			Type:        "noforwards.updated",
 			ChannelID:   req.ChannelID,
 			ChannelType: models.ChannelTypePerson,
 			FromUID:     claims.UID,
 			TargetUID:   req.ChannelID,
-			Payload:     payload,
-			Timestamp:   time.Now().UnixMilli(),
+			Payload:     actorPayload,
+			Timestamp:   nowMS,
+		})
+
+		peerPayload, _ := json.Marshal(map[string]any{
+			"channel_id":               claims.UID,
+			"channel_type":             models.ChannelTypePerson,
+			"actor_uid":                claims.UID,
+			"peer_uid":                 claims.UID,
+			"prev_value":               prevVal,
+			"enabled":                  req.Enabled,
+			"no_forwards_my_enabled":   peerEnabled,
+			"no_forwards_peer_enabled": req.Enabled,
+		})
+		s.hub.PushToUIDs([]string{req.ChannelID}, wshub.Event{
+			Type:        "noforwards.updated",
+			ChannelID:   claims.UID,
+			ChannelType: models.ChannelTypePerson,
+			FromUID:     claims.UID,
+			TargetUID:   req.ChannelID,
+			Payload:     peerPayload,
+			Timestamp:   nowMS,
 		})
 	}
 

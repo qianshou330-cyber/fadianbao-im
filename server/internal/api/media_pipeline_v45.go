@@ -1,0 +1,550 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"image"
+	"image/jpeg"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Bounded worker pool (3 workers) for CPU-intensive ffmpeg video transcoding so uploads never OOM/starve the server.
+var videoTranscodeSem = make(chan struct{}, 3)
+
+// GenerateImagePyramid is the exported unified REST + MTProto 3-tier image pyramid generator.
+// Produces _m.jpg (480px), _x.jpg (1280px), 32px blur ThumbDataURI, and image dimensions.
+func GenerateImagePyramid(srcPath, mediaDir, blobBaseRel string) (thumbKey, previewKey, thumbDataURI string, width, height int, ok bool) {
+	tk, pk, uri, w, h, success := generateImagePyramid(srcPath, mediaDir, blobBaseRel)
+	return filepath.ToSlash(tk), filepath.ToSlash(pk), uri, w, h, success
+}
+
+// BuildTelegramStrippedThumb encodes img into Telegram's PhotoStrippedSize ("i") binary format:
+// [0x01, height, width, ...JPEG SOS scan data without trailing EOI 0xFF 0xD9].
+// Using standard Annex-K Quality=50 4:2:0 JPEG encoding matches Telegram clients' built-in stripped JPEG header.
+func BuildTelegramStrippedThumb(img image.Image) []byte {
+	if img == nil {
+		return nil
+	}
+	small := resizeImageAspect(img, 40)
+	b := small.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || w > 255 || h > 255 {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, small, &jpeg.Options{Quality: 50}); err != nil {
+		return nil
+	}
+	return stripJPEGToTelegramBytes(buf.Bytes(), w, h)
+}
+
+func stripJPEGToTelegramBytes(rawJPEG []byte, w, h int) []byte {
+	if len(rawJPEG) < 16 || w <= 0 || h <= 0 || w > 255 || h > 255 {
+		return nil
+	}
+	// Locate SOS marker (0xFF 0xDA) and extract entropy-coded scan body without trailing EOI (0xFF 0xD9).
+	sosIdx := -1
+	for i := 2; i+4 < len(rawJPEG); i++ {
+		if rawJPEG[i] == 0xFF && rawJPEG[i+1] == 0xDA {
+			sosIdx = i
+			break
+		}
+	}
+	if sosIdx < 0 || sosIdx+4 > len(rawJPEG) {
+		return nil
+	}
+	sosLen := int(binary.BigEndian.Uint16(rawJPEG[sosIdx+2 : sosIdx+4]))
+	scanStart := sosIdx + 2 + sosLen
+	if scanStart >= len(rawJPEG) {
+		return nil
+	}
+	scanEnd := len(rawJPEG)
+	if scanEnd >= 2 && rawJPEG[scanEnd-2] == 0xFF && rawJPEG[scanEnd-1] == 0xD9 {
+		scanEnd -= 2
+	}
+	if scanEnd <= scanStart {
+		return nil
+	}
+	out := make([]byte, 3+(scanEnd-scanStart))
+	out[0] = 0x01
+	out[1] = byte(h)
+	out[2] = byte(w)
+	copy(out[3:], rawJPEG[scanStart:scanEnd])
+	return out
+}
+
+// BuildTelegramStrippedThumbFromDataURI converts a stored "data:image/jpeg;base64,..." micro thumbnail
+// into Telegram's PhotoStrippedSize ("i") bytes without re-reading the full original image from disk.
+func BuildTelegramStrippedThumbFromDataURI(dataURI string) []byte {
+	const prefix = "data:image/jpeg;base64,"
+	if !strings.HasPrefix(dataURI, prefix) {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURI, prefix))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	return BuildTelegramStrippedThumb(img)
+}
+
+// FileSHA256 computes the SHA-256 hex digest and exact byte size of a file on disk.
+func FileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// VideoProbeInfo captures detailed stream metadata from ffprobe (rotation-aware).
+type VideoProbeInfo struct {
+	Width      int
+	Height     int
+	DurationMS int
+	CodecName  string
+}
+
+func probeVideoStreamDetails(ctx context.Context, path string) VideoProbeInfo {
+	var info VideoProbeInfo
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil || ffprobeBin == "" {
+		return info
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, ffprobeBin,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=width,height,codec_name:stream_tags=rotate:stream_side_data=rotation:format=duration",
+		"-of", "json",
+		path,
+	)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return info
+	}
+	var parsed struct {
+		Streams []struct {
+			Width     int               `json:"width"`
+			Height    int               `json:"height"`
+			CodecName string            `json:"codec_name"`
+			Tags      map[string]string `json:"tags"`
+			SideData  []struct {
+				Rotation any `json:"rotation"`
+			} `json:"side_data_list"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return info
+	}
+	if len(parsed.Streams) > 0 {
+		st := parsed.Streams[0]
+		w, h := st.Width, st.Height
+		rot := 0
+		if rStr, ok := st.Tags["rotate"]; ok {
+			rot, _ = strconv.Atoi(strings.TrimSpace(rStr))
+		}
+		if rot == 0 {
+			for _, sd := range st.SideData {
+				switch v := sd.Rotation.(type) {
+				case float64:
+					rot = int(math.Round(v))
+				case string:
+					rot, _ = strconv.Atoi(strings.TrimSpace(v))
+				}
+				if rot != 0 {
+					break
+				}
+			}
+		}
+		absRot := rot
+		if absRot < 0 {
+			absRot = -absRot
+		}
+		if absRot%180 == 90 {
+			w, h = h, w
+		}
+		info.Width = w
+		info.Height = h
+		info.CodecName = strings.ToLower(strings.TrimSpace(st.CodecName))
+	}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(parsed.Format.Duration), 64); err == nil && d > 0 && !math.IsNaN(d) && !math.IsInf(d, 0) {
+		info.DurationMS = int(math.Round(d * 1000))
+	}
+	return info
+}
+
+// VideoProcessResult holds post-processed video path, metadata, poster, and faststart status.
+type VideoProcessResult struct {
+	StorageKey     string
+	AbsPath        string
+	MimeType       string
+	SizeBytes      int64
+	SHA256         string
+	PosterKey      string
+	ThumbDataURI   string
+	Width          int
+	Height         int
+	DurationMS     int
+	FastStartReady bool
+	Transcoded     bool
+}
+
+// ProcessUploadedVideo runs unified video post-processing for BOTH REST and MTProto uploads:
+// 1. ffprobe (rotation-aware width/height, duration, codec)
+// 2. Bounded-semaphore (3 workers) ffmpeg H.264/AAC faststart transcode for HEVC/H.265/.mov/.mkv
+// 3. Pure-Go MP4 moov FastStart relocation (with SHA-256 recomputation)
+// 4. Server-side 0.5s JPEG poster extraction (fallback 0s) + 32px blur ThumbDataURI.
+// Gracefully degrades when ffmpeg/ffprobe is not installed.
+func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorageKey, absPath, origName string, allowTranscode bool) *VideoProcessResult {
+	res := &VideoProcessResult{
+		StorageKey: curStorageKey,
+		AbsPath:    absPath,
+	}
+	probe := probeVideoStreamDetails(ctx, absPath)
+	res.Width = probe.Width
+	res.Height = probe.Height
+	res.DurationMS = probe.DurationMS
+
+	ext := strings.ToLower(filepath.Ext(origName))
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(absPath))
+	}
+	needTranscode := allowTranscode &&
+		((probe.CodecName != "" && probe.CodecName != "h264") || ext == ".mov" || ext == ".mkv" || ext == ".avi" || ext == ".webm")
+
+	ffmpegBin, _ := exec.LookPath("ffmpeg")
+	if needTranscode && ffmpegBin != "" {
+		select {
+		case videoTranscodeSem <- struct{}{}:
+			func() {
+				defer func() { <-videoTranscodeSem }()
+				tCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+				defer cancel()
+				outRel := blobBaseRel + ".mp4"
+				outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
+				tmpOut := outAbs + ".x264." + randomHex(4) + ".mp4"
+				cmd := exec.CommandContext(tCtx, ffmpegBin,
+					"-y",
+					"-i", absPath,
+					"-c:v", "libx264",
+					"-preset", "veryfast",
+					"-crf", "23",
+					"-pix_fmt", "yuv420p",
+					"-c:a", "aac",
+					"-movflags", "+faststart",
+					tmpOut,
+				)
+				if err := cmd.Run(); err == nil {
+					if st, stErr := os.Stat(tmpOut); stErr == nil && st.Size() > 0 {
+						if os.Rename(tmpOut, outAbs) == nil {
+							if outAbs != absPath {
+								_ = os.Remove(absPath)
+							}
+							res.StorageKey = filepath.ToSlash(outRel)
+							res.AbsPath = outAbs
+							res.MimeType = "video/mp4"
+							res.FastStartReady = true
+							res.Transcoded = true
+							reprobe := probeVideoStreamDetails(tCtx, outAbs)
+							if reprobe.Width > 0 && reprobe.Height > 0 {
+								res.Width = reprobe.Width
+								res.Height = reprobe.Height
+							}
+							if reprobe.DurationMS > 0 {
+								res.DurationMS = reprobe.DurationMS
+							}
+							return
+						}
+					}
+				}
+				_ = os.Remove(tmpOut)
+			}()
+		case <-ctx.Done():
+		}
+	}
+
+	if !res.Transcoded {
+		if _, fsReady, err := relocateMP4MoovFastStart(res.AbsPath); err == nil && fsReady {
+			res.FastStartReady = true
+		}
+	}
+
+	// Recompute SHA-256 and exact size after any faststart relocation or transcode!
+	if sha, sz, err := FileSHA256(res.AbsPath); err == nil {
+		res.SHA256 = sha
+		res.SizeBytes = sz
+	}
+
+	// Extract 0.5s JPEG poster (fallback 0s) when ffmpeg is available.
+	if ffmpegBin != "" {
+		posterRel := blobBaseRel + "_poster.jpg"
+		posterAbs := filepath.Join(mediaDir, filepath.FromSlash(posterRel))
+		if _, statErr := os.Stat(posterAbs); statErr != nil {
+			extractPosterAt := func(ts string) bool {
+				pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				tmpPoster := posterAbs + ".tmp." + randomHex(4) + ".jpg"
+				cmd := exec.CommandContext(pCtx, ffmpegBin,
+					"-y",
+					"-ss", ts,
+					"-i", res.AbsPath,
+					"-vframes", "1",
+					"-vf", "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
+					"-q:v", "4",
+					tmpPoster,
+				)
+				if cmd.Run() == nil {
+					if data, rErr := os.ReadFile(tmpPoster); rErr == nil && len(data) > 0 {
+						_ = os.Remove(tmpPoster)
+						if atomicWriteFile(posterAbs, data) == nil {
+							res.PosterKey = filepath.ToSlash(posterRel)
+							if uri, pw, ph := generateMicroThumbFromBytes(data); uri != "" {
+								res.ThumbDataURI = uri
+								if res.Width <= 0 && pw > 0 {
+									res.Width = pw
+								}
+								if res.Height <= 0 && ph > 0 {
+									res.Height = ph
+								}
+							}
+							return true
+						}
+					}
+				}
+				_ = os.Remove(tmpPoster)
+				return false
+			}
+			if !extractPosterAt("00:00:00.500") {
+				extractPosterAt("00:00:00")
+			}
+		} else {
+			res.PosterKey = filepath.ToSlash(posterRel)
+			if raw, rErr := os.ReadFile(posterAbs); rErr == nil && len(raw) > 0 {
+				if uri, pw, ph := generateMicroThumbFromBytes(raw); uri != "" {
+					res.ThumbDataURI = uri
+					if res.Width <= 0 && pw > 0 {
+						res.Width = pw
+					}
+					if res.Height <= 0 && ph > 0 {
+						res.Height = ph
+					}
+				}
+			}
+		}
+	}
+
+	return res
+}
+
+// TranscodeVoiceToOgg converts Web-recorded audio/webm or audio/mp4 voice notes into standard
+// audio/ogg (libopus) so iOS, Android, Windows, and Web clients all play voice messages cleanly.
+func TranscodeVoiceToOgg(ctx context.Context, mediaDir, blobBaseRel, absPath, mimeType, origName string) (newStorageKey, newAbsPath, newMime string, size int64, sha string, ok bool) {
+	ml := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	ext := strings.ToLower(filepath.Ext(origName))
+	if ml != "audio/webm" && ml != "video/webm" && ml != "audio/mp4" && ml != "audio/x-m4a" && ext != ".webm" && ext != ".m4a" {
+		return "", "", "", 0, "", false
+	}
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil || ffmpegBin == "" {
+		return "", "", "", 0, "", false
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	outRel := blobBaseRel + ".ogg"
+	outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
+	tmpOut := outAbs + ".opus." + randomHex(4) + ".ogg"
+	cmd := exec.CommandContext(tCtx, ffmpegBin,
+		"-y",
+		"-i", absPath,
+		"-vn",
+		"-c:a", "libopus",
+		"-b:a", "32k",
+		"-vbr", "on",
+		"-application", "voip",
+		tmpOut,
+	)
+	if runErr := cmd.Run(); runErr != nil {
+		_ = os.Remove(tmpOut)
+		return "", "", "", 0, "", false
+	}
+	if err := os.Rename(tmpOut, outAbs); err != nil {
+		_ = os.Remove(tmpOut)
+		return "", "", "", 0, "", false
+	}
+	if outAbs != absPath {
+		_ = os.Remove(absPath)
+	}
+	shaHex, sz, shaErr := FileSHA256(outAbs)
+	if shaErr != nil || sz <= 0 {
+		return "", "", "", 0, "", false
+	}
+	return filepath.ToSlash(outRel), outAbs, "audio/ogg", sz, shaHex, true
+}
+
+// handleAdminMediaBackfill serves POST /api/v1/admin/media/backfill, non-destructively generating
+// missing thumbnails, video posters, dimensions, and MP4 FastStart relocation for legacy media_files.
+func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Limit int `json:"limit"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	files, err := s.store.ListMediaFilesForBackfill(r.Context(), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var updated, skipped, failed int
+	for i := range files {
+		mf := files[i]
+		rel := filepath.ToSlash(filepath.Clean(mf.StorageKey))
+		if rel == "" || strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") {
+			skipped++
+			continue
+		}
+		absPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(rel))
+		if _, statErr := os.Stat(absPath); statErr != nil {
+			skipped++
+			continue
+		}
+		ext := filepath.Ext(rel)
+		blobBaseRel := strings.TrimSuffix(rel, ext)
+		kindLower := strings.ToLower(strings.TrimSpace(mf.Kind))
+		mimeLower := strings.ToLower(strings.TrimSpace(mf.MimeType))
+		changed := false
+
+		isImage := (strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar") &&
+			mimeLower != "image/svg+xml" && mimeLower != "image/gif" && kindLower != "gif"
+		isVideo := strings.HasPrefix(mimeLower, "video/") || kindLower == "video" || kindLower == "video_note" ||
+			strings.EqualFold(ext, ".mp4") || strings.EqualFold(ext, ".mov") || strings.EqualFold(ext, ".m4v")
+
+		if isImage {
+			if mf.ThumbKey == "" || mf.PreviewKey == "" || mf.ThumbDataURI == "" || mf.Width <= 0 || mf.Height <= 0 {
+				if tk, pk, uri, wPx, hPx, ok := GenerateImagePyramid(absPath, s.cfg.MediaDir, blobBaseRel); ok {
+					if tk != "" && mf.ThumbKey == "" {
+						mf.ThumbKey = tk
+						changed = true
+					}
+					if pk != "" && mf.PreviewKey == "" {
+						mf.PreviewKey = pk
+						changed = true
+					}
+					if uri != "" && mf.ThumbDataURI == "" {
+						mf.ThumbDataURI = uri
+						changed = true
+					}
+					if wPx > 0 && mf.Width <= 0 {
+						mf.Width = wPx
+						changed = true
+					}
+					if hPx > 0 && mf.Height <= 0 {
+						mf.Height = hPx
+						changed = true
+					}
+				}
+			}
+		} else if isVideo {
+			// Non-destructive backfill: faststart + ffprobe dims + poster (never overwrite codec destructively).
+			vres := ProcessUploadedVideo(r.Context(), s.cfg.MediaDir, blobBaseRel, mf.StorageKey, absPath, mf.FileName, false)
+			if vres != nil {
+				if vres.FastStartReady && !mf.FastStartReady {
+					mf.FastStartReady = true
+					changed = true
+				}
+				if vres.SHA256 != "" && vres.SHA256 != mf.SHA256 {
+					mf.SHA256 = vres.SHA256
+					changed = true
+				}
+				if vres.SizeBytes > 0 && vres.SizeBytes != mf.SizeBytes {
+					mf.SizeBytes = vres.SizeBytes
+					changed = true
+				}
+				if vres.PosterKey != "" && mf.PosterKey == "" {
+					mf.PosterKey = vres.PosterKey
+					changed = true
+				}
+				if vres.ThumbDataURI != "" && mf.ThumbDataURI == "" {
+					mf.ThumbDataURI = vres.ThumbDataURI
+					changed = true
+				}
+				if vres.Width > 0 && mf.Width <= 0 {
+					mf.Width = vres.Width
+					changed = true
+				}
+				if vres.Height > 0 && mf.Height <= 0 {
+					mf.Height = vres.Height
+					changed = true
+				}
+				if vres.DurationMS > 0 && mf.DurationMS <= 0 {
+					mf.DurationMS = vres.DurationMS
+					changed = true
+				}
+			}
+		} else if kindLower == "voice" && mf.DurationMS <= 0 {
+			if dur := ProbeAudioDurationMS(absPath); dur > 0 {
+				mf.DurationMS = dur
+				changed = true
+			}
+		}
+
+		if !changed {
+			skipped++
+			continue
+		}
+		if err := s.store.UpdateMediaFileMetadata(r.Context(), &mf); err != nil {
+			failed++
+			continue
+		}
+		s.populateMediaURLs(&mf)
+		s.mediaCache.Put(&mf)
+		updated++
+	}
+
+	s.recordAdminAction(r, "media_backfill", "media", "batch", map[string]any{
+		"scanned": len(files),
+		"updated": updated,
+		"skipped": skipped,
+		"failed":  failed,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"scanned": len(files),
+		"updated": updated,
+		"skipped": skipped,
+		"failed":  failed,
+	})
+}

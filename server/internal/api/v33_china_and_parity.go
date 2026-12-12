@@ -139,12 +139,8 @@ func (s *Server) handleChannelBootstrap(w http.ResponseWriter, r *http.Request) 
 	}
 
 	settings, _ := s.store.GetSettings(r.Context())
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
-	for i := range msgs {
-		if msgs[i].IsRecalled && !allowOriginal {
-			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]"}`
-		}
-	}
+	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 
 	pins, _ := s.store.ListChannelPins(r.Context(), channelKey, chType)
 	if pins == nil {
@@ -813,12 +809,8 @@ func (s *Server) handleListUnreadMentions(w http.ResponseWriter, r *http.Request
 		return
 	}
 	settings, _ := s.store.GetSettings(r.Context())
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
-	for i := range msgs {
-		if msgs[i].IsRecalled && !allowOriginal {
-			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]","redacted":true}`
-		}
-	}
+	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
 
@@ -857,12 +849,8 @@ func (s *Server) handleListUnreadReactions(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	settings, _ := s.store.GetSettings(r.Context())
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
-	for i := range msgs {
-		if msgs[i].IsRecalled && !allowOriginal {
-			msgs[i].PayloadJSON = `{"type":1,"text":"[此消息已撤回]","redacted":true}`
-		}
-	}
+	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
 
@@ -1162,15 +1150,23 @@ func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request
 		finalStatus = "dismissed"
 	}
 
+	if (action == "ban_user" || action == "delete_and_ban") && rep.TargetUID != "" && rep.TargetUID != claims.UID {
+		targetUser, uErr := s.store.GetUserByUID(r.Context(), rep.TargetUID)
+		if uErr == nil && targetUser != nil {
+			if models.IsSystemUser(targetUser.UID, targetUser.Role) {
+				writeErr(w, http.StatusForbidden, "不能封禁官方系统服务通知账号")
+				return
+			}
+			if targetUser.Role == models.RoleSuperAdmin && claims.Role != models.RoleSuperAdmin {
+				writeErr(w, http.StatusForbidden, "普通管理员无权封禁超级管理员")
+				return
+			}
+		}
+	}
+
 	if (action == "delete_message" || action == "delete_and_ban") && rep.MessageID != "" {
-		_ = s.store.MarkMessageRecalled(r.Context(), rep.MessageID, claims.UID)
-		if msg, err := s.store.GetMessageByID(r.Context(), rep.MessageID); err == nil && msg != nil {
-			recallPayload, _ := json.Marshal(map[string]any{
-				"type":              models.MsgTypeRecall,
-				"target_message_id": rep.MessageID,
-				"recalled_by":       claims.UID,
-			})
-			_ = s.hub.SendMessage(r.Context(), claims.UID, msg.ChannelID, msg.ChannelType, recallPayload)
+		if deleted, err := s.store.HardDeleteAuditMessage(r.Context(), rep.MessageID); err == nil && deleted != nil {
+			s.broadcastDeletedMessages(r.Context(), []models.AuditMessage{*deleted}, "moderation_report_delete")
 		}
 	}
 
@@ -1182,7 +1178,10 @@ func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request
 		}
 		_, _ = s.store.AdminUpdateUser(r.Context(), rep.TargetUID, nil, nil, &disabled, &banReason, nil)
 		_ = s.store.RevokeAllUserSessions(r.Context(), rep.TargetUID)
-		s.hub.KickUser(rep.TargetUID, "账号已被封禁")
+		if s.hub != nil {
+			s.hub.KickUser(rep.TargetUID, "account_disabled_by_admin")
+		}
+		_ = s.store.DeleteMTProtoKeysByUser(r.Context(), rep.TargetUID)
 	}
 
 	updated, err := s.store.ResolveModerationReport(r.Context(), reportID, finalStatus, action, claims.UID)

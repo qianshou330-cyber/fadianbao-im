@@ -128,6 +128,8 @@ export interface InviteCode {
   created_at: string;
 }
 
+export type VoiceCallPolicy = 'disabled' | 'admin_to_member' | 'all_users';
+
 export interface FeatureFlags {
   allow_send_image: boolean;
   allow_send_original_image: boolean;
@@ -137,6 +139,7 @@ export interface FeatureFlags {
   allow_stickers_and_gif: boolean;
   allow_link_preview: boolean;
   allow_voice_call: boolean;
+  voice_call_policy?: VoiceCallPolicy;
   allow_video_call: boolean;
   allow_screen_share: boolean;
   allow_typing_indicator: boolean;
@@ -191,6 +194,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_stickers_and_gif: true,
   allow_link_preview: true,
   allow_voice_call: false,
+  voice_call_policy: 'admin_to_member',
   allow_video_call: false,
   allow_screen_share: true,
   allow_typing_indicator: true,
@@ -237,6 +241,7 @@ export interface SystemSettings {
   registration_mode: string;
   anti_recall_policy: string;
   broadcast_policy: string;
+  voice_call_policy?: VoiceCallPolicy;
   admin_bypass_flags?: boolean;
   invite_greeting_template?: string;
   features?: FeatureFlags;
@@ -405,6 +410,19 @@ export interface HealthComponentStatus {
   checked_at?: string;
 }
 
+export interface HealthAlertItem {
+  id?: number | string;
+  severity?: string;
+  category?: string;
+  title?: string;
+  message?: string;
+  detail?: string;
+  source?: string;
+  created_at?: string;
+  timestamp?: string;
+  read?: boolean;
+}
+
 export interface HealthOverview {
   status: HealthStatusLevel;
   uptime_24h_pct: number;
@@ -412,11 +430,103 @@ export interface HealthOverview {
   open_p1: number;
   open_p2: number;
   total_open_issues: number;
+  unread_alerts_count?: number;
+  recent_alerts?: HealthAlertItem[];
   latest_protocol_run?: HealthProbeRun | null;
   latest_playwright_run?: HealthProbeRun | null;
   recent_runs: HealthProbeRun[];
   components: HealthComponentStatus[] | Record<string, HealthComponentStatus | string>;
   updated_at?: string;
+}
+
+export type NotificationTargetMode = 'all' | 'keyword' | 'uids';
+
+export interface NotificationRecipient {
+  uid: string;
+  username?: string;
+  nickname?: string;
+  phone?: string;
+  role?: string;
+  status?: string;
+  admin_remark?: string;
+  matched_remark?: string;
+  staff_remarks?: StaffRemark[];
+}
+
+export interface NotificationPreviewPayload {
+  target_mode: NotificationTargetMode;
+  keyword?: string;
+  remark_only?: boolean;
+  include_member_remarks?: boolean;
+  uids?: string[];
+  exclude_uids?: string[];
+  limit?: number;
+}
+
+export interface NotificationPreviewResponse {
+  ok?: boolean;
+  total: number;
+  matched_count: number;
+  recipients: NotificationRecipient[];
+}
+
+export interface NotificationSendPayload {
+  target_mode: NotificationTargetMode;
+  keyword?: string;
+  remark_only?: boolean;
+  include_member_remarks?: boolean;
+  uids?: string[];
+  exclude_uids?: string[];
+  title: string;
+  body: string;
+  show_banner?: boolean;
+  delivery_mode?: string;
+}
+
+export interface NotificationTaskItem {
+  id: string;
+  admin_uid?: string;
+  admin_username?: string;
+  target_mode: NotificationTargetMode | string;
+  keyword?: string;
+  remark_only?: boolean;
+  delivery_mode?: string;
+  title: string;
+  body: string;
+  show_banner?: boolean;
+  matched_count: number;
+  sent_count: number;
+  failed_count: number;
+  recipient_preview_json?: string;
+  created_at: string;
+}
+
+export interface NotificationSendResponse {
+  ok?: boolean;
+  task?: NotificationTaskItem;
+  task_id?: string;
+  matched_count: number;
+  sent_count: number;
+  failed_count: number;
+  message?: string;
+}
+
+export interface PurgeLegacy777000Response {
+  ok?: boolean;
+  deleted_count?: number;
+  purged_count?: number;
+  affected_users?: number;
+  message?: string;
+}
+
+export interface BackfillMediaResponse {
+  ok?: boolean;
+  scanned?: number;
+  processed?: number;
+  updated?: number;
+  failed?: number;
+  skipped?: number;
+  message?: string;
 }
 
 export interface HealthIssue {
@@ -680,10 +790,38 @@ export function defaultApiBase(): string {
   return window.location.origin;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+
+function safeParseJsonObject(text: string): Record<string, unknown> {
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return { data: parsed };
+  } catch {
+    return { _non_json: true };
+  }
+}
+
+function formatHttpError(status: number, data: Record<string, unknown>, fallbackPrefix = '请求失败'): string {
+  const errStr = typeof data.error === 'string' ? data.error.trim() : '';
+  if (errStr) return errStr;
+  if (status === 401) return '管理员会话已失效，请重新登录';
+  if (status === 502 || status === 503 || status === 504) {
+    return `服务暂时不可用（HTTP ${status}，网关或后端正在重启，请稍后重试）`;
+  }
+  return `${fallbackPrefix}（HTTP ${status}）`;
+}
+
 export class AdminApiClient {
+  private unauthorizedTriggered = false;
+
   constructor(
     public apiBase: string,
     public token: string,
+    private onUnauthorized?: () => void,
   ) {}
 
   private url(path: string): string {
@@ -691,41 +829,114 @@ export class AdminApiClient {
     return `${base}${path}`;
   }
 
-  async req<T = Record<string, unknown>>(method: string, path: string, body?: unknown): Promise<T> {
+  private handleRefreshHeader(res: Response): void {
+    const refreshed = res.headers.get('X-Fdb-Refresh-Token');
+    if (refreshed && refreshed.trim() && refreshed.trim() !== this.token) {
+      this.token = refreshed.trim();
+      const stored = loadAdminSession();
+      if (stored) {
+        saveAdminSession({ ...stored, token: this.token });
+      }
+    }
+  }
+
+  private triggerUnauthorized(): void {
+    if (this.unauthorizedTriggered) return;
+    this.unauthorizedTriggered = true;
+    saveAdminSession(null);
+    this.onUnauthorized?.();
+  }
+
+  private async fetchWithTimeout(
+    input: string,
+    init: RequestInit,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(input, { ...init, signal: controller.signal });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s），请检查网络连接或服务端节点状态`);
+      }
+      throw err instanceof Error ? err : new Error('网络请求失败，请检查网络连接');
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  async req<T = Record<string, unknown>>(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const res = await fetch(this.url(path), {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const res = await this.fetchWithTimeout(
+      this.url(path),
+      {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      },
+      timeoutMs,
+    );
+    this.handleRefreshHeader(res);
     const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
+    const data = safeParseJsonObject(text);
+    if (res.status === 401) {
+      this.triggerUnauthorized();
+      throw new Error(formatHttpError(401, data));
+    }
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      throw new Error(formatHttpError(res.status, data));
+    }
+    if (data._non_json) {
+      throw new Error('服务端返回了非 JSON 响应，请检查反向代理或节点状态');
     }
     return data as T;
   }
 
   static async login(apiBase: string, username: string, password: string): Promise<StoredAdminSession> {
     const cleanBase = apiBase.replace(/\/+$/, '');
-    const res = await fetch(`${cleanBase}/api/v1/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username,
-        password,
-        device_name: '发电报独立管理后台',
-        platform: 'admin_web',
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `登录失败 (${res.status})`);
-    if (data.user?.role !== 'super_admin' && data.user?.role !== 'admin') {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(`${cleanBase}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          username,
+          password,
+          device_name: '发电报独立管理后台',
+          platform: 'admin_web',
+        }),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('登录请求超时（15s），请确认节点地址可达');
+      }
+      throw err instanceof Error ? err : new Error('无法连接到管理服务端');
+    } finally {
+      window.clearTimeout(timer);
+    }
+    const text = await res.text();
+    const data = safeParseJsonObject(text);
+    if (!res.ok) throw new Error(formatHttpError(res.status, data, '登录失败'));
+    const user = data.user as AdminUser | undefined;
+    const token = typeof data.token === 'string' ? data.token : '';
+    if (!user || !token) {
+      throw new Error('登录响应格式异常，请确认服务端地址是否正确');
+    }
+    if (user.role !== 'super_admin' && user.role !== 'admin') {
       throw new Error('该账号为普通成员，无权登录独立管理员后台');
     }
     localStorage.setItem('fdb_admin_last_api', cleanBase);
-    return { apiBase: cleanBase, token: data.token, user: data.user };
+    return { apiBase: cleanBase, token, user };
   }
 
   getDashboard() {
@@ -963,15 +1174,24 @@ export class AdminApiClient {
     form.append('kind', kind);
     const headers: Record<string, string> = {};
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const res = await fetch(this.url('/api/v1/media/upload'), {
-      method: 'POST',
-      headers,
-      body: form,
-    });
+    const res = await this.fetchWithTimeout(
+      this.url('/api/v1/media/upload'),
+      {
+        method: 'POST',
+        headers,
+        body: form,
+      },
+      60000,
+    );
+    this.handleRefreshHeader(res);
     const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
+    const data = safeParseJsonObject(text);
+    if (res.status === 401) {
+      this.triggerUnauthorized();
+      throw new Error(formatHttpError(401, data, '上传失败'));
+    }
     if (!res.ok) {
-      throw new Error(data.error || `上传失败 (HTTP ${res.status})`);
+      throw new Error(formatHttpError(res.status, data, '上传失败'));
     }
     const uploaded = (data.file || data) as UploadedMediaFile;
     if (!uploaded || (!uploaded.file_id && !uploaded.url)) {
@@ -1229,19 +1449,29 @@ export class AdminApiClient {
     form.append('file', file);
     const headers: Record<string, string> = {};
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const res = await fetch(this.url('/api/v1/admin/settings/login-logo'), {
-      method: 'POST',
-      headers,
-      body: form,
-    });
+    const res = await this.fetchWithTimeout(
+      this.url('/api/v1/admin/settings/login-logo'),
+      {
+        method: 'POST',
+        headers,
+        body: form,
+      },
+      30000,
+    );
+    this.handleRefreshHeader(res);
     const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
-    if (!res.ok) {
-      throw new Error(data.error || `上传失败 (HTTP ${res.status})`);
+    const data = safeParseJsonObject(text);
+    if (res.status === 401) {
+      this.triggerUnauthorized();
+      throw new Error(formatHttpError(401, data, '上传失败'));
     }
+    if (!res.ok) {
+      throw new Error(formatHttpError(res.status, data, '上传失败'));
+    }
+    const settingsObj = data.settings as SystemSettings | undefined;
     return {
-      login_logo_tgs_url: String(data.login_logo_tgs_url || data.url || data.settings?.login_logo_tgs_url || ''),
-      settings: data.settings as SystemSettings | undefined,
+      login_logo_tgs_url: String(data.login_logo_tgs_url || data.url || settingsObj?.login_logo_tgs_url || ''),
+      settings: settingsObj,
     };
   }
 
@@ -1249,6 +1479,85 @@ export class AdminApiClient {
     return this.req<{ ok?: boolean; login_logo_tgs_url?: string; settings?: SystemSettings }>(
       'DELETE',
       '/api/v1/admin/settings/login-logo',
+    );
+  }
+
+  async previewNotification(payload: NotificationPreviewPayload): Promise<NotificationPreviewResponse> {
+    const res = await this.req<{
+      ok?: boolean;
+      total?: number;
+      matched_count?: number;
+      recipients?: NotificationRecipient[];
+      users?: NotificationRecipient[];
+    }>('POST', '/api/v1/admin/notifications/preview', payload);
+    const recipients = Array.isArray(res.recipients)
+      ? res.recipients
+      : Array.isArray(res.users)
+        ? res.users
+        : [];
+    const total =
+      typeof res.matched_count === 'number'
+        ? res.matched_count
+        : typeof res.total === 'number'
+          ? res.total
+          : recipients.length;
+    return {
+      ok: res.ok !== false,
+      total,
+      matched_count: total,
+      recipients,
+    };
+  }
+
+  async sendNotification(payload: NotificationSendPayload): Promise<NotificationSendResponse> {
+    const res = await this.req<Partial<NotificationSendResponse>>(
+      'POST',
+      '/api/v1/admin/notifications/send',
+      payload,
+      30000,
+    );
+    return {
+      ok: res.ok !== false,
+      task: res.task,
+      task_id: res.task_id || res.task?.id,
+      matched_count: res.matched_count ?? res.task?.matched_count ?? 0,
+      sent_count: res.sent_count ?? res.task?.sent_count ?? 0,
+      failed_count: res.failed_count ?? res.task?.failed_count ?? 0,
+      message: res.message,
+    };
+  }
+
+  async listNotificationHistory(limit = 50): Promise<{ tasks: NotificationTaskItem[] }> {
+    const res = await this.req<{
+      tasks?: NotificationTaskItem[];
+      items?: NotificationTaskItem[];
+      history?: NotificationTaskItem[];
+    }>('GET', `/api/v1/admin/notifications/history?limit=${encodeURIComponent(String(limit))}`);
+    const tasks = Array.isArray(res.tasks)
+      ? res.tasks
+      : Array.isArray(res.items)
+        ? res.items
+        : Array.isArray(res.history)
+          ? res.history
+          : [];
+    return { tasks };
+  }
+
+  purgeLegacy777000Watchdog() {
+    return this.req<PurgeLegacy777000Response>(
+      'POST',
+      '/api/v1/admin/health/purge-legacy-777000',
+      {},
+      30000,
+    );
+  }
+
+  backfillMedia(limit = 200) {
+    return this.req<BackfillMediaResponse>(
+      'POST',
+      '/api/v1/admin/media/backfill',
+      { limit },
+      60000,
     );
   }
 }

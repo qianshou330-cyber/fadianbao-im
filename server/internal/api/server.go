@@ -59,11 +59,21 @@ type Server struct {
 	vapidPubKey                string
 	webPushMu                  sync.RWMutex
 	webPushHTTPClient          *http.Client
-	mtprotoOnlineFn            func() int
-	phoneRegMu                 sync.Mutex
-	phoneRegLocks              map[string]*sync.Mutex
-	builtinStickersFS          fs.FS
-	builtinStickerPacksFn      func() []models.StickerPack
+	mtprotoOnlineFn               func() int
+	mtprotoUserOnlineFn           func(uid string) bool
+	mtprotoWSHandler              http.HandlerFunc
+	mtprotoCallBridge             MTProtoCallBridge
+	fallbackCallOnce              sync.Once
+	fallbackCallBridge            *apiFallbackCallBridge
+	apnsSender                    *APNSSender
+	sessionTouchMu                sync.Mutex
+	sessionLastTouch              map[string]time.Time
+	slowModeMu                    sync.Mutex
+	slowModeLastSent              map[string]time.Time
+	phoneRegMu                    sync.Mutex
+	phoneRegLocks                 map[string]*sync.Mutex
+	builtinStickersFS             fs.FS
+	builtinStickerPacksFn         func() []models.StickerPack
 	miniAppProxyOnce              sync.Once
 	miniAppProxySafeClient        *http.Client
 	miniAppProxyInsecureClient    *http.Client
@@ -96,6 +106,9 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		hub:                 hub,
 		mediaCache:          newMediaMetaCache(mediaMetaCacheCapacity),
 		sms:                 newSMSManager(),
+		apnsSender:          NewAPNSSender(cfg),
+		sessionLastTouch:    make(map[string]time.Time),
+		slowModeLastSent:    make(map[string]time.Time),
 		phoneRegLocks:       make(map[string]*sync.Mutex),
 		watchdogLastAlert:   make(map[string]time.Time),
 		miniAppWSConns:      make(map[int64]*atomic.Int64),
@@ -184,7 +197,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeadersMiddleware)
 	r.Use(s.corsMiddleware)
-	r.Use(maxBodyBytesMiddleware(100 << 20))
+	r.Use(maxBodyBytesMiddleware(512 << 20))
 
 	var authLimiter *IPRateLimiter
 	var telemetryLimiter *IPRateLimiter
@@ -192,7 +205,7 @@ func (s *Server) routes() chi.Router {
 		genLimiter := NewIPRateLimiter(200, 600, s.cfg.TrustedProxyCIDRs)
 		r.Use(genLimiter.MiddlewareWithExempt("api", func(req *http.Request) bool {
 			p := req.URL.Path
-			return p == "/api/v1/health" || strings.HasPrefix(p, "/api/v1/media/")
+			return p == "/api/v1/health" || strings.HasPrefix(p, "/api/v1/media/") || p == "/mtproto-ws"
 		}))
 		authLimiter = NewIPRateLimiter(0.5, 20, s.cfg.TrustedProxyCIDRs)
 		telemetryLimiter = NewIPRateLimiter(1, 60, s.cfg.TrustedProxyCIDRs)
@@ -208,6 +221,8 @@ func (s *Server) routes() chi.Router {
 
 	// Built-in full-duplex WebSocket endpoint (works on single-port free cloud hosts!)
 	r.Get("/ws", s.handleWebSocket)
+	// MTProto-over-WSS binary tunnel for CDN/WSS anti-DDoS routing
+	r.Get("/mtproto-ws", s.handleMTProtoWS)
 
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
@@ -238,6 +253,14 @@ func (s *Server) routes() chi.Router {
 	s.mountPublicV33Routes(r)
 	s.mountPublicV34Routes(r)
 
+	// Watchdog-token OR Admin-JWT routes (allows automated probes without calling /auth/login)
+	r.Group(func(wr chi.Router) {
+		wr.Use(s.watchdogOrAdminMiddleware)
+		wr.Get("/api/v1/admin/health/overview", s.handleAdminHealthOverview)
+		wr.Get("/api/v1/admin/health/issues", s.handleAdminListTelemetryIssues)
+		wr.Post("/api/v1/admin/health/watchdog-run", s.handleAdminCreateWatchdogRun)
+	})
+
 	r.Group(func(authR chi.Router) {
 		if authLimiter != nil {
 			authR.Use(authLimiter.Middleware("auth"))
@@ -251,9 +274,23 @@ func (s *Server) routes() chi.Router {
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.authMiddleware)
 		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Post("/api/v1/auth/refresh", s.handleRefreshToken)
 		pr.Post("/api/v1/auth/logout", s.handleLogout)
 		pr.Get("/api/v1/auth/my-invite-code", s.handleMyInviteCode)
+		pr.Get("/api/v1/features", s.handleGetFeatures)
 		pr.Get("/api/v1/users/search", s.handleSearchUsers)
+		pr.Patch("/api/v1/account/sessions/{sessionID}", s.handleConfirmSession)
+
+		// MTProto <-> Web Unified Voice Call Bridge
+		pr.Route("/api/v1/calls/mtproto", func(cr chi.Router) {
+			cr.Get("/dh-config", s.handleCallMTProtoDHConfig)
+			cr.Post("/request", s.handleCallMTProtoRequest)
+			cr.Post("/{callID}/received", s.handleCallMTProtoReceived)
+			cr.Post("/{callID}/accept", s.handleCallMTProtoAccept)
+			cr.Post("/{callID}/confirm", s.handleCallMTProtoConfirm)
+			cr.Post("/{callID}/discard", s.handleCallMTProtoDiscard)
+			cr.Post("/{callID}/signaling", s.handleCallMTProtoSignaling)
+		})
 
 		// Contacts & Groups
 		pr.Get("/api/v1/contacts", s.handleListContacts)
@@ -321,10 +358,12 @@ func (s *Server) routes() chi.Router {
 			ar.Delete("/api/v1/admin/mini-apps/{id}", s.handleAdminDeleteMiniApp)
 			ar.Post("/api/v1/admin/mini-apps/{id}/upload-package", s.handleAdminUploadMiniAppPackage)
 			ar.Post("/api/v1/admin/mini-apps/{id}/rollback", s.handleAdminRollbackMiniAppPackage)
-			ar.Get("/api/v1/admin/health/overview", s.handleAdminHealthOverview)
-			ar.Get("/api/v1/admin/health/issues", s.handleAdminListTelemetryIssues)
 			ar.Patch("/api/v1/admin/health/issues/{id}", s.handleAdminUpdateTelemetryIssue)
-			ar.Post("/api/v1/admin/health/watchdog-run", s.handleAdminCreateWatchdogRun)
+			ar.Post("/api/v1/admin/health/purge-legacy-777000", s.handleAdminPurgeLegacy777000)
+			ar.Post("/api/v1/admin/notifications/preview", s.handleAdminPreviewNotification)
+			ar.Post("/api/v1/admin/notifications/send", s.handleAdminSendNotification)
+			ar.Get("/api/v1/admin/notifications/history", s.handleAdminNotificationHistory)
+			ar.Post("/api/v1/admin/media/backfill", s.handleAdminMediaBackfill)
 			ar.Get("/api/v1/admin/sms/overage", s.handleAdminSMSOverage)
 			ar.Post("/api/v1/admin/sms/test", s.handleAdminSMSTest)
 			ar.Get("/api/v1/admin/sms/logs", s.handleAdminSMSLogs)
@@ -365,8 +404,8 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				}
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match")
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, X-Cache-Status, X-Content-SHA256, X-Media-Variant")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match, X-Watchdog-Token")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, X-Cache-Status, X-Content-SHA256, X-Media-Variant, X-Fdb-Refresh-Token")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -384,16 +423,21 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		raw := strings.TrimPrefix(hdr, "Bearer ")
-		claims := &Claims{}
-		tok, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
-			return []byte(s.cfg.JWTSecret), nil
-		})
-		if err != nil || !tok.Valid {
+		claims, err := s.parseHS256Claims(raw)
+		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
 		u, err := s.store.GetUserByUID(r.Context(), claims.UID)
-		if err != nil || u == nil {
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusServiceUnavailable, "服务暂时繁忙，请稍后重试")
+				return
+			}
+			writeErr(w, http.StatusUnauthorized, "账号不存在或已被删除")
+			return
+		}
+		if u == nil {
 			writeErr(w, http.StatusUnauthorized, "账号不存在或已被删除")
 			return
 		}
@@ -402,16 +446,31 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if u.Status != "active" {
-			writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "账号已被管理员禁用",
+				"code":  "ACCOUNT_BANNED",
+			})
 			return
 		}
 		if claims.SessionID != "" {
-			if revoked, _ := s.store.IsSessionRevoked(r.Context(), claims.SessionID); revoked {
+			revoked, revErr := s.store.IsSessionRevoked(r.Context(), claims.SessionID)
+			if revErr != nil {
+				writeErr(w, http.StatusServiceUnavailable, "服务暂时繁忙，请稍后重试")
+				return
+			}
+			if revoked {
 				writeErr(w, http.StatusUnauthorized, "当前设备登录已被踢出，请重新登录")
 				return
 			}
+			s.touchSessionThrottled(r.Context(), claims.SessionID)
 		}
 		claims.Role = u.Role
+		// Sliding session renewal: when remaining JWT TTL < 90 days, transparently emit fresh 365-day token.
+		if claims.ExpiresAt != nil && time.Until(claims.ExpiresAt.Time) < jwtSlidingRefreshLeft {
+			if fresh, signErr := s.signJWTWithSession(u, claims.SessionID); signErr == nil {
+				w.Header().Set("X-Fdb-Refresh-Token", fresh)
+			}
+		}
 		ctx := context.WithValue(r.Context(), ctxClaimsKey, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -440,7 +499,7 @@ func (s *Server) signJWTWithSession(u *models.User, sessionID string) (string, e
 		Role:      u.Role,
 		SessionID: sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(14 * 24 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtSessionTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
@@ -467,6 +526,20 @@ func auditChannelKey(selfUID, targetChannelID string, channelType uint8) string 
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// Anti-DDoS / origin stealth: unauthenticated probes only receive minimal {"status":"ok"};
+	// detailed brand/version/cluster/online stats require valid X-Watchdog-Token or Bearer JWT.
+	authed := s.isWatchdogTokenValid(r)
+	if !authed {
+		if _, ok := s.parseOptionalMediaClaims(r); ok {
+			authed = true
+		}
+	}
+	if !authed {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ok",
+		})
+		return
+	}
 	wkOK := true
 	wkErr := ""
 	if s.messenger != nil {
@@ -483,7 +556,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "4.0.0",
+		"version":         "4.5.0",
 		"mtproto_enabled": s.cfg.MTProtoListenAddr != "",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
@@ -505,14 +578,30 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings := redactedSettings(settings)
 	resolvedSMS := resolveSMSConfig(settings, s.cfg)
 	pubSettings.SMSEnabled = resolvedSMS.Enabled
+	policy := models.EffectiveVoiceCallPolicy(settings)
+	pubSettings.VoiceCallPolicy = policy
+
+	viewerRole := models.RoleMember
+	if optClaims, ok := s.parseOptionalMediaClaims(r); ok && optClaims != nil {
+		viewerRole = optClaims.Role
+	}
+	effectiveFeatures := settings.Features
+	effectiveFeatures.VoiceCallPolicy = policy
+	effectiveFeatures.AllowVoiceCall = models.CanInitiateVoiceCall(settings, viewerRole)
+	pubSettings.Features = effectiveFeatures
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                          "发电报",
-		"version":                        "4.0.0",
+		"version":                        "4.5.0",
 		"cluster_id":                     s.clusterID(),
 		"ws_url":                         s.cfg.PublicWSURL,
 		"api_url":                        s.cfg.PublicAPIURL,
+		"media_cdn_base_url":             s.cfg.MediaCDNBaseURL,
+		"route_sign_public_key":          s.routeSignPublicKey(),
+		"voice_call_policy":              policy,
+		"allow_incoming_admin_call":      models.CanReceiveAdminVoiceCall(settings),
 		"settings":                       pubSettings,
-		"features":                       settings.Features,
+		"features":                       effectiveFeatures,
 		"admin_bypass_flags":             settings.AdminBypassFlags,
 		"registration_mode":              settings.RegistrationMode,
 		"sms_enabled":                    resolvedSMS.Enabled,
@@ -530,21 +619,29 @@ func (s *Server) handleClusterRoutes(w http.ResponseWriter, r *http.Request) {
 	if p := strings.TrimSpace(s.cfg.SignedRoutesFile); p != "" {
 		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(raw)
 			return
 		}
 	}
+	wsURL := s.cfg.PublicWSURL
+	mtWSURL := ""
+	if wsURL != "" {
+		mtWSURL = strings.TrimSuffix(strings.TrimRight(wsURL, "/"), "/ws") + "/mtproto-ws"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"signed":     false,
-		"cluster_id": s.clusterID(),
+		"signed":                false,
+		"cluster_id":            s.clusterID(),
+		"route_sign_public_key": s.routeSignPublicKey(),
 		"endpoints": []map[string]any{
 			{
-				"id":       "self",
-				"name":     "当前主节点",
-				"api_url":  s.cfg.PublicAPIURL,
-				"ws_url":   s.cfg.PublicWSURL,
-				"priority": 10,
+				"id":             "self",
+				"name":           "当前主节点",
+				"api_url":        s.cfg.PublicAPIURL,
+				"ws_url":         wsURL,
+				"mtproto_ws_url": mtWSURL,
+				"priority":       10,
 			},
 		},
 	})
@@ -737,14 +834,21 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 	if strings.TrimSpace(deviceName) == "" {
 		deviceName = "发电报客户端 (" + platform + ")"
 	}
-	_ = s.store.CreateSession(r.Context(), &models.UserSession{
-		SessionID:  sid,
-		UID:        u.UID,
-		DeviceName: deviceName,
-		Platform:   platform,
-		IPAddr:     clientIP(r),
-		UserAgent:  r.UserAgent(),
-	})
+	existingSessions, _ := s.store.ListSessions(r.Context(), u.UID)
+	isNewDevice := len(existingSessions) > 0
+	newSess := &models.UserSession{
+		SessionID:   sid,
+		UID:         u.UID,
+		DeviceName:  deviceName,
+		Platform:    platform,
+		IPAddr:      clientIP(r),
+		UserAgent:   r.UserAgent(),
+		Unconfirmed: isNewDevice,
+	}
+	_ = s.store.CreateSession(r.Context(), newSess)
+	if isNewDevice {
+		s.notifyNewAuthorizationSession(u.UID, newSess)
+	}
 
 	jwtToken, err := s.signJWTWithSession(u, sid)
 	if err != nil {
@@ -763,13 +867,14 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		_, _ = s.SendServiceNotification(r.Context(), u.UID, alertTitle, alertBody, false)
 	}
 	resp := map[string]any{
-		"token":      jwtToken,
-		"session_id": sid,
-		"im_token":   imToken,
-		"cluster_id": s.clusterID(),
-		"ws_url":     s.resolvedWSURL(r),
-		"user":       u,
-		"settings":   redactedSettings(settings),
+		"token":       jwtToken,
+		"session_id":  sid,
+		"unconfirmed": isNewDevice,
+		"im_token":    imToken,
+		"cluster_id":  s.clusterID(),
+		"ws_url":      s.resolvedWSURL(r),
+		"user":        u,
+		"settings":    redactedSettings(settings),
 	}
 	for k, v := range extra {
 		resp[k] = v
@@ -865,9 +970,6 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	isAdmin := claims != nil && models.IsAdminRole(claims.Role)
-	if !isAdmin && !s.requireFeature(w, r, "allow_add_contact") {
-		return
-	}
 	var req struct {
 		PeerUID   string `json:"peer_uid"`
 		TargetUID string `json:"target_uid"`
@@ -890,12 +992,24 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 	} else {
 		peer, err = s.store.GetUserByUsernameOrPhone(r.Context(), strings.TrimSpace(req.Username))
 	}
-	if err != nil {
+	if err != nil || peer == nil {
 		writeErr(w, http.StatusNotFound, "目标用户不存在")
 		return
 	}
 	if peer.UID == claims.UID {
 		writeErr(w, http.StatusBadRequest, "不能添加自己为好友")
+		return
+	}
+	if models.IsSystemUser(peer.UID, peer.Role) {
+		writeErr(w, http.StatusBadRequest, "不能添加官方系统服务账号为好友")
+		return
+	}
+	if peer.Status != "active" || peer.IsFrozen() {
+		writeErr(w, http.StatusBadRequest, "目标用户账号已被禁用或冻结，无法添加为好友")
+		return
+	}
+	alreadyFriend := s.store.IsFriend(r.Context(), claims.UID, peer.UID)
+	if !alreadyFriend && !isAdmin && !s.requireFeature(w, r, "allow_add_contact") {
 		return
 	}
 	remark := models.TruncateRunes(req.Remark, models.ContactRemarkMaxRunes)
@@ -907,7 +1021,9 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Note) != "" {
 		_ = s.store.UpdateContactNote(r.Context(), claims.UID, peer.UID, note)
 	}
-	_ = s.store.AddFriend(r.Context(), peer.UID, claims.UID, "")
+	if !alreadyFriend {
+		_ = s.store.AddFriend(r.Context(), peer.UID, claims.UID, "")
+	}
 
 	viewer := s.viewerUser(r.Context(), claims)
 	showPresence := isAdmin || s.checkFeature(r.Context(), claims, "allow_online_presence")
@@ -1028,6 +1144,9 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	for _, uid := range req.MemberUIDs {
+		_ = s.store.RemoveGroupBan(r.Context(), groupID, uid)
 	}
 	if err := s.store.AddGroupMembers(r.Context(), groupID, req.MemberUIDs); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1190,16 +1309,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if req.ChannelType == models.ChannelTypeGroup {
 		if g, err := s.store.GetGroup(r.Context(), req.ChannelID); err == nil {
-			if g.IsMutedAll && g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
-				writeErr(w, http.StatusForbidden, "当前群组已开启全员禁言")
-				return
-			}
-			if g.Kind == models.GroupKindChannel && g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
-				writeErr(w, http.StatusForbidden, "仅频道管理员可发布频道帖")
-				return
-			}
-			if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) && s.store.IsGroupMemberMuted(r.Context(), g.GroupID, claims.UID) {
-				writeErr(w, http.StatusForbidden, "您在该群组中已被禁言")
+			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, msgType, isGIFPayload, true); code != 0 {
+				writeErr(w, code, errMsg)
 				return
 			}
 			// Zero 50k member scan: Hub already tracks onlineGroupMembers on WS connect!
@@ -1227,8 +1338,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var expiresAt *time.Time
-	if req.TTLSec > 0 {
-		exp := time.Now().Add(time.Duration(req.TTLSec) * time.Second)
+	effectiveTTL := s.resolveEffectiveAutoDeleteTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, req.TTLSec)
+	if effectiveTTL > 0 {
+		exp := time.Now().Add(time.Duration(effectiveTTL) * time.Second)
 		expiresAt = &exp
 		req.Payload["expires_at"] = exp.UTC().Format(time.RFC3339)
 	}
@@ -1399,12 +1511,16 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_message_edit") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		MessageID   string `json:"message_id"`
 		ChannelID   string `json:"channel_id"`
 		ChannelType uint8  `json:"channel_type"`
 		NewText     string `json:"new_text"`
+		Entities    []any  `json:"entities"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1415,9 +1531,21 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "message not found")
 		return
 	}
+	if orig.IsRecalled {
+		writeErr(w, http.StatusForbidden, "已撤回的消息无法编辑")
+		return
+	}
 	if orig.FromUID != claims.UID && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅可编辑自己的消息")
 		return
+	}
+	if orig.ChannelType == models.ChannelTypeGroup {
+		if g, gErr := s.store.GetGroup(r.Context(), orig.ChannelID); gErr == nil && g != nil {
+			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, orig.MsgType, false, false); code != 0 {
+				writeErr(w, code, errMsg)
+				return
+			}
+		}
 	}
 	var payload map[string]any
 	_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
@@ -1432,6 +1560,11 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	})
 	payload["text"] = req.NewText
 	payload["edited_at"] = time.Now().UTC().Format(time.RFC3339)
+	if len(req.Entities) > 0 {
+		payload["entities"] = req.Entities
+	} else {
+		delete(payload, "entities")
+	}
 
 	newPayloadBytes, _ := json.Marshal(payload)
 	histBytes, _ := json.Marshal(hist)
@@ -1472,7 +1605,25 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "message not found")
 		return
 	}
-	if orig.FromUID != claims.UID && !models.IsAdminRole(claims.Role) {
+	// Verify channel match when ChannelID is supplied to prevent cross-channel recall spoofing.
+	if strings.TrimSpace(req.ChannelID) != "" {
+		reqChType := req.ChannelType
+		if reqChType == 0 {
+			reqChType = orig.ChannelType
+		}
+		expectedKey := auditChannelKey(claims.UID, strings.TrimSpace(req.ChannelID), reqChType)
+		if orig.ChannelID != expectedKey && orig.ChannelID != strings.TrimSpace(req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "消息不属于指定会话")
+			return
+		}
+	}
+	canRecall := orig.FromUID == claims.UID || models.IsAdminRole(claims.Role)
+	if !canRecall && orig.ChannelType == models.ChannelTypeGroup {
+		if s.store.IsGroupAdminOrOwner(r.Context(), orig.ChannelID, claims.UID) {
+			canRecall = true
+		}
+	}
+	if !canRecall {
 		writeErr(w, http.StatusForbidden, "无权撤回此消息")
 		return
 	}
@@ -1648,19 +1799,10 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	rawCount := len(msgs)
 	settings, _ := s.store.GetSettings(r.Context())
-	allowOriginal := settings.AntiRecallPolicy == models.PolicyAllUsers || models.IsAdminRole(claims.Role)
-	for i := range msgs {
-		if msgs[i].IsRecalled && !allowOriginal {
-			redacted, _ := json.Marshal(map[string]any{
-				"type":       models.MsgTypeText,
-				"message_id": msgs[i].MessageID,
-				"text":       "[对方已撤回一条消息]",
-				"redacted":   true,
-			})
-			msgs[i].PayloadJSON = string(redacted)
-		}
-	}
+	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 	var oldestTS int64
 	if len(msgs) > 0 {
 		oldestTS = msgs[0].CreatedAt.UnixMilli()
@@ -1669,7 +1811,7 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 		"messages":           msgs,
 		"anti_recall_policy": settings.AntiRecallPolicy,
 		"oldest_ts":          oldestTS,
-		"has_more":           len(msgs) == limit,
+		"has_more":           rawCount == limit,
 	})
 }
 
@@ -2034,7 +2176,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	maxBytes := s.cfg.MaxUploadMB << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(2<<20))
-	if err := r.ParseMultipartForm(maxBytes); err != nil {
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid or oversized multipart form")
 		return
 	}
@@ -2189,6 +2331,9 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 						mimeLower = "video/mp4"
 						written = int64(len(res.MP4Bytes))
 						fastStartReady = true
+						if recomputed, _, sErr := FileSHA256(dstPath); sErr == nil && recomputed != "" {
+							shaHex = recomputed
+						}
 					}
 				}
 				if len(res.ThumbJPEG) > 0 {
@@ -2230,23 +2375,21 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px)
 		isImage := strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar"
 		if isImage && mimeLower != "image/svg+xml" {
-			tk, pk, uri, wPx, hPx, ok := generateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
+			tk, pk, uri, wPx, hPx, ok := GenerateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
 			if ok {
-				thumbKey = filepath.ToSlash(tk)
-				previewKey = filepath.ToSlash(pk)
+				thumbKey = tk
+				previewKey = pk
 				thumbDataURI = uri
 				width = wPx
 				height = hPx
 			}
 		}
 
-		// Layer 1C: Pure-Go MP4/MOV moov FastStart relocation for <400ms HTTP 206 video playback!
-		isVideo := strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || kindLower == "video" || kindLower == "video_note"
+		// Layer 1C: Unified video post-processing (ffprobe rotation-aware dims, HEVC/MOV -> H.264 faststart,
+		// multi-mdat moov relocation + SHA-256 recompute, 0.5s server poster extraction).
+		isVideo := strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note"
 		if isVideo {
-			if _, fsReady, err := relocateMP4MoovFastStart(dstPath); err == nil && fsReady {
-				fastStartReady = true
-			}
-			// Optional client-captured first-frame video poster (0ms poster & blur preview!)
+			// Optional client-captured first-frame video poster (written first so server honors it if supplied)
 			if posterFile, _, pErr := r.FormFile("poster"); pErr == nil {
 				posterBytes, readErr := io.ReadAll(io.LimitReader(posterFile, 2<<20))
 				posterFile.Close()
@@ -2265,11 +2408,50 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			vres := ProcessUploadedVideo(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, header.Filename, true)
+			if vres != nil {
+				storageKey = vres.StorageKey
+				dstPath = vres.AbsPath
+				if vres.MimeType != "" {
+					mimeType = vres.MimeType
+					mimeLower = strings.ToLower(mimeType)
+				}
+				if vres.SizeBytes > 0 {
+					written = vres.SizeBytes
+				}
+				if vres.SHA256 != "" {
+					shaHex = vres.SHA256
+				}
+				fastStartReady = vres.FastStartReady
+				if posterKey == "" && vres.PosterKey != "" {
+					posterKey = vres.PosterKey
+				}
+				if thumbDataURI == "" && vres.ThumbDataURI != "" {
+					thumbDataURI = vres.ThumbDataURI
+				}
+				if vres.Width > 0 && vres.Height > 0 {
+					width, height = vres.Width, vres.Height
+				}
+				if durationMS <= 0 && vres.DurationMS > 0 {
+					durationMS = vres.DurationMS
+				}
+			}
 		}
 
-		if strings.EqualFold(kind, "voice") && durationMS <= 0 {
-			if probed := ProbeAudioDurationMS(dstPath); probed > 0 {
-				durationMS = probed
+		// Layer 1D: Normalize Web voice audio/webm or audio/mp4 -> standard audio/ogg (libopus) for iOS/Android/Windows.
+		if strings.EqualFold(kind, "voice") {
+			if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := TranscodeVoiceToOgg(r.Context(), s.cfg.MediaDir, blobBaseRel, dstPath, mimeType, header.Filename); ok {
+				storageKey = oggKey
+				dstPath = oggAbs
+				mimeType = oggMime
+				mimeLower = oggMime
+				written = oggSize
+				shaHex = oggSHA
+			}
+			if durationMS <= 0 {
+				if probed := ProbeAudioDurationMS(dstPath); probed > 0 {
+					durationMS = probed
+				}
 			}
 		}
 	}
@@ -2302,8 +2484,15 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
+	// Always allow cross-origin CDN/WebClient media loading on /api/v1/media/*.
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
 	fileID := chi.URLParam(r, "fileID")
-	variant := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("v")))
+	rawV := r.URL.Query().Get("v")
+	if rawV == "" {
+		rawV = r.URL.Query().Get("variant")
+	}
+	variant := strings.ToLower(strings.TrimSpace(rawV))
 	if variant != "" && variant != "m" && variant != "x" && variant != "poster" {
 		variant = ""
 	}
@@ -2354,6 +2543,9 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		s.mediaCache.Put(mf)
 	}
 
+	isVideoMedia := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") ||
+		strings.EqualFold(mf.Kind, "video") || strings.EqualFold(mf.Kind, "video_note")
+
 	relKey := mf.StorageKey
 	contentType := mf.MimeType
 	etagSuffix := "orig"
@@ -2363,18 +2555,44 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 			relKey = mf.ThumbKey
 			contentType = "image/jpeg"
 			etagSuffix = "m"
+		} else if isVideoMedia {
+			if mf.PosterKey != "" {
+				relKey = mf.PosterKey
+				contentType = "image/jpeg"
+				etagSuffix = "poster"
+			} else {
+				writeErr(w, http.StatusNotFound, "video thumbnail not available")
+				return
+			}
 		}
 	case "x":
 		if mf.PreviewKey != "" {
 			relKey = mf.PreviewKey
 			contentType = "image/jpeg"
 			etagSuffix = "x"
+		} else if isVideoMedia {
+			if mf.PosterKey != "" {
+				relKey = mf.PosterKey
+				contentType = "image/jpeg"
+				etagSuffix = "poster"
+			} else {
+				writeErr(w, http.StatusNotFound, "video preview not available")
+				return
+			}
 		}
 	case "poster":
 		if mf.PosterKey != "" {
 			relKey = mf.PosterKey
 			contentType = "image/jpeg"
 			etagSuffix = "poster"
+		} else if mf.ThumbKey != "" {
+			relKey = mf.ThumbKey
+			contentType = "image/jpeg"
+			etagSuffix = "m"
+		} else {
+			// NEVER fall through missing video poster to full MP4 bytes!
+			writeErr(w, http.StatusNotFound, "poster not found")
+			return
 		}
 	}
 
@@ -2390,8 +2608,13 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	etag := fmt.Sprintf("\"%s-%s\"", etagHash, etagSuffix)
 
-	// Layer 3B: Private immutable cache headers + XSS mitigation on active document MIME types
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	// Layer 3B: CDN-compliant Cache-Control: public 7d immutable for HMAC-signed URLs;
+	// private, no-store for token-only requests to prevent CDN cross-user cache leakage!
+	if hasValidSig {
+		w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", contentType)
@@ -2752,6 +2975,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		SMSTemplate                 *string         `json:"sms_template"`
 		SMSExtNo                    *string         `json:"sms_extno"`
 		LoginLogoTgsURL             *string         `json:"login_logo_tgs_url"`
+		VoiceCallPolicy             *string         `json:"voice_call_policy"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -2828,11 +3052,40 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if patch.LoginLogoTgsURL != nil {
 		cur.LoginLogoTgsURL = strings.TrimSpace(*patch.LoginLogoTgsURL)
 	}
+	policyExplicit := false
+	if patch.VoiceCallPolicy != nil && strings.TrimSpace(*patch.VoiceCallPolicy) != "" {
+		norm := models.NormalizeVoiceCallPolicy(*patch.VoiceCallPolicy)
+		cur.VoiceCallPolicy = norm
+		cur.Features.VoiceCallPolicy = norm
+		cur.Features.AllowVoiceCall = norm == models.VoiceCallPolicyAllUsers
+		policyExplicit = true
+	}
 	if len(patch.Features) > 0 && string(patch.Features) != "null" {
 		mergedFeat := cur.Features
 		if err := json.Unmarshal(patch.Features, &mergedFeat); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid features payload")
 			return
+		}
+		var featKeys map[string]json.RawMessage
+		_ = json.Unmarshal(patch.Features, &featKeys)
+		if !policyExplicit {
+			if rawPol, hasPol := featKeys["voice_call_policy"]; hasPol && len(rawPol) > 0 && string(rawPol) != `""` && string(rawPol) != "null" {
+				norm := models.NormalizeVoiceCallPolicy(mergedFeat.VoiceCallPolicy)
+				cur.VoiceCallPolicy = norm
+				mergedFeat.VoiceCallPolicy = norm
+				mergedFeat.AllowVoiceCall = norm == models.VoiceCallPolicyAllUsers
+			} else if _, hasAllow := featKeys["allow_voice_call"]; hasAllow {
+				if mergedFeat.AllowVoiceCall {
+					cur.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
+					mergedFeat.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
+				} else {
+					cur.VoiceCallPolicy = models.VoiceCallPolicyDisabled
+					mergedFeat.VoiceCallPolicy = models.VoiceCallPolicyDisabled
+				}
+			}
+		} else {
+			mergedFeat.VoiceCallPolicy = cur.VoiceCallPolicy
+			mergedFeat.AllowVoiceCall = cur.VoiceCallPolicy == models.VoiceCallPolicyAllUsers
 		}
 		cur.Features = mergedFeat
 	}

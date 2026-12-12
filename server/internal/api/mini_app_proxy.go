@@ -22,7 +22,6 @@ import (
 	"fadianbao/server/internal/models"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -166,15 +165,13 @@ func (s *Server) parseRawJWTClaims(ctx context.Context, raw string) (*Claims, bo
 	if raw == "" {
 		return nil, false
 	}
-	claims := &Claims{}
-	tok, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
-		return []byte(s.cfg.JWTSecret), nil
-	})
-	if err != nil || !tok.Valid {
+	claims, err := s.parseHS256Claims(raw)
+	if err != nil {
 		return nil, false
 	}
 	if claims.SessionID != "" {
-		if revoked, _ := s.store.IsSessionRevoked(ctx, claims.SessionID); revoked {
+		revoked, revErr := s.store.IsSessionRevoked(ctx, claims.SessionID)
+		if revErr != nil || revoked {
 			return nil, false
 		}
 	}

@@ -199,33 +199,98 @@
 }
 
 .minimized {
+  pointer-events: none;
+
   :global {
+    .modal-backdrop {
+      pointer-events: none;
+    }
+
     .modal-dialog {
-      cursor: grab !important;
-      min-width: 0;
-      max-width: 300px;
-      max-height: 2.5rem;
+      pointer-events: none;
+
+      position: fixed !important;
+      top: 0 !important;
+      left: 0 !important;
+      transform: none !important;
+
+      overflow: visible !important;
+
+      width: 0 !important;
+      min-width: 0 !important;
+      max-width: 0 !important;
+      height: 0 !important;
+      max-height: 0 !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: none !important;
+
+      background: transparent !important;
+      box-shadow: none !important;
+
+      &::before {
+        content: none !important;
+      }
+    }
+
+    // Keep the live Mini App iframe mounted and running smoothly offscreen while minimized
+    .modal-content {
+      pointer-events: none !important;
+
+      position: fixed !important;
+      top: 0 !important;
+      left: -9999px !important;
+
+      overflow: hidden !important;
+
+      width: 1px !important;
+      height: 1px !important;
+      margin: 0 !important;
+      padding: 0 !important;
+
+      opacity: 0 !important;
     }
   }
 }
 
 .fullScreen {
   :global {
-    // The full-screen window covers the app, so it stays opaque
+    // Crisp 100vw x 100dvh in-app fullscreen on both desktop and mobile
     .modal-dialog {
-      max-width: 100%;
-      max-height: 100%;
-      border-radius: 0;
+      position: fixed !important;
+      inset: 0 !important;
+      transform: none !important;
+
+      width: 100vw !important;
+      min-width: 100vw !important;
+      max-width: 100vw !important;
+      height: 100vh !important;
+      height: 100dvh !important;
+      max-height: 100dvh !important;
+      margin: 0 !important;
+      border-radius: 0 !important;
+
       background-color: var(--color-background);
+      box-shadow: none !important;
 
       &::before {
-        content: none;
+        content: none !important;
       }
     }
+
     .modal-content {
-      border-radius: 0;
+      flex: 1 1 auto;
+      width: 100%;
+      height: 100%;
+      max-height: none !important;
+      border-radius: 0 !important;
     }
   }
+}
+
+.fullscreen-more-menu {
+  position: fixed;
+  z-index: 250 !important;
 }
 
 .tabs {

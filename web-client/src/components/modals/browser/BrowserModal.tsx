@@ -200,12 +200,8 @@ const BrowserModal = ({
   const containerElement = ref.current;
 
   useEffect(() => {
-    setIsDraggingEnabled(Boolean(supportMultiTabMode && headerElement && containerElement && !isFullScreen));
-  }, [supportMultiTabMode, headerElement, containerElement, isFullScreen]);
-
-  useEffect(() => {
-    changeBrowserModalState({ state: 'maximized' });
-  }, [supportMultiTabMode]);
+    setIsDraggingEnabled(Boolean(supportMultiTabMode && headerElement && containerElement && !isFullScreen && !isMinimizedState));
+  }, [supportMultiTabMode, headerElement, containerElement, isFullScreen, isMinimizedState]);
 
   const {
     isDragging,
@@ -343,6 +339,11 @@ const BrowserModal = ({
   });
 
   const handleModalClose = useLastCallback(() => {
+    closeBrowserModal();
+  });
+
+  const handleModalEscClose = useLastCallback(() => {
+    if (isMinimizedState) return;
     closeBrowserModal();
   });
 
@@ -565,6 +566,7 @@ const BrowserModal = ({
         ref={menuRef}
         className={buildClassName(
           supportMultiTabMode ? styles.webAppTabMoreMenu : 'web-app-more-menu',
+          isFullScreen && styles.fullscreenMoreMenu,
           'with-menu-transitions',
         )}
         getTriggerElement={getTriggerElement}
@@ -761,13 +763,19 @@ const BrowserModal = ({
   }
 
   function renderHeader() {
+    if (isMinimizedState) {
+      return <MinimizedBrowserModal />;
+    }
+    if (isFullScreen && activeWebApp) {
+      return undefined;
+    }
     return (
       <div
         ref={headerRef}
       >
         {!supportMultiTabMode
           ? renderSinglePageModeHeader()
-          : (isMaximizedState ? renderMultiTabHeader() : <MinimizedBrowserModal />)}
+          : renderMultiTabHeader()}
       </div>
     );
   }
@@ -940,11 +948,11 @@ const BrowserModal = ({
         isFullScreen && styles.fullScreen,
       )}
       dialogClassName="browser-modal-dialog"
-      dialogStyle={supportMultiTabMode ? draggableStyle : undefined}
-      dialogContent={isDraggingEnabled && !isMinimizedState ? renderResizeHandles() : undefined}
+      dialogStyle={supportMultiTabMode && isMaximizedState ? draggableStyle : undefined}
+      dialogContent={isDraggingEnabled && isMaximizedState ? renderResizeHandles() : undefined}
       isOpen={isOpen}
       isLowStackPriority
-      onClose={handleModalClose}
+      onClose={handleModalEscClose}
       header={renderHeader()}
       style={`background-color: ${backgroundColor || 'var(--color-background)'}`}
       noBackdrop

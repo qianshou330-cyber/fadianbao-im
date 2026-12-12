@@ -20,6 +20,7 @@ import type {
 import {
   discoverHealthyEndpoint,
   getAllCandidateEndpoints,
+  getOrCreateInstallId,
   getPlatformTag,
   getServerBaseUrl,
   getWebSocketUrl,
@@ -38,6 +39,7 @@ import {
 } from './idMap';
 import {
   clearKnownContacts,
+  decodeBase64OrBytes,
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
@@ -47,7 +49,9 @@ import {
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
+  mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
+  serverEntitiesToApiEntities,
 } from './mappers';
 import { seedMemoryBlob } from '../../util/mediaLoader';
 import { fdbAppUpdater } from './appUpdater';
@@ -60,6 +64,16 @@ const STORAGE_TOKEN_KEY = 'fdb_jwt_token';
 const STORAGE_USER_KEY = 'fdb_current_user';
 const STORAGE_SESSION_ID_KEY = 'fdb_session_id';
 export const AUTH_NOTICE_STORAGE_KEY = 'fdb_auth_notice';
+const PRESERVED_FDB_KEYS = new Set([
+  'fdb_install_id',
+  'fdb_server_url',
+  'fdb_server_build_default',
+  'fdb_route_beacons',
+  'fdb_route_revision',
+  'fdb_route_doh_hosts',
+  'fdb_media_cdn_base_url',
+]);
+const WS_BACKOFF_CAPS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const MAX_CACHED_CHATS = 50;
 const MAX_CACHED_MSGS_PER_CHAT = 200;
 const MAX_RAW_MSGS = 10000;
@@ -95,6 +109,11 @@ class FdbClient {
   private pingTimer?: number;
   private pongTimeoutTimer?: number;
   private reconnectAttempts = 0;
+  private consecutiveWsFailures = 0;
+  private consecutive1006Count = 0;
+  private needsMeRetry = false;
+  private isSigningOut = false;
+  private meRefreshTimer?: number;
   private closedManually = false;
   private hasConnectedOnce = false;
 
@@ -147,6 +166,31 @@ class FdbClient {
       tgToUid: (tgId) => tgIdToGoUserId(tgId),
       uidToTg: (uid) => goUserIdToTgId(uid),
     });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        if (!this.token) return;
+        this.reconnectAttempts = 0;
+        if (this.needsMeRetry) {
+          void this.refreshCurrentUserMe();
+        }
+        if (!this.closedManually && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+          this.connectWS();
+        }
+      });
+      window.addEventListener('offline', () => {
+        if (this.reconnectTimer) {
+          window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = undefined;
+        }
+        if (this.token) {
+          this.emit({
+            '@type': 'updateConnectionState',
+            connectionState: 'connectionStateConnecting',
+          });
+        }
+      });
+    }
   }
 
   private restoreFromStorage() {
@@ -180,6 +224,11 @@ class FdbClient {
     this.sessionId = '';
     this.currentUser = undefined;
     this.activeChatPeer = undefined;
+    this.needsMeRetry = false;
+    if (this.meRefreshTimer) {
+      window.clearTimeout(this.meRefreshTimer);
+      this.meRefreshTimer = undefined;
+    }
     this.usersByUid.clear();
     this.groupsById.clear();
     this.messagesByChatTgId.clear();
@@ -192,9 +241,84 @@ class FdbClient {
       localStorage.removeItem(STORAGE_TOKEN_KEY);
       localStorage.removeItem(STORAGE_USER_KEY);
       localStorage.removeItem(STORAGE_SESSION_ID_KEY);
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (
+          (k.startsWith('fdb_') && !PRESERVED_FDB_KEYS.has(k))
+          || k === 'tt-global-state'
+          || k.startsWith('tt-global-state-')
+          || k === 'user_auth'
+          || /^account\d+$/.test(k)
+        ) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => {
+        try { localStorage.removeItem(k); } catch { /* ignore */ }
+      });
     } catch {
       // ignore
     }
+  }
+
+  public forceLocalSignOut(noticeMsg?: string) {
+    if (this.isSigningOut) return;
+    this.isSigningOut = true;
+    if (noticeMsg) {
+      try {
+        sessionStorage.setItem(AUTH_NOTICE_STORAGE_KEY, noticeMsg);
+      } catch {
+        // ignore
+      }
+    }
+    this.disconnectWS();
+    this.clearAuthStorage();
+    // Triggers full actions.signOut({ forceInitApi: true }) in apiUpdaters/initial.ts
+    // so Redux state, tt-global-state, and all caches are 100% wiped immediately!
+    this.emit({
+      '@type': 'updateConnectionState',
+      connectionState: 'connectionStateBroken',
+    });
+    this.emit({
+      '@type': 'updateAuthorizationState',
+      authorizationState: 'authorizationStateWaitPhoneNumber',
+    });
+  }
+
+  private scheduleMeRefresh() {
+    if (!this.token) return;
+    if (this.meRefreshTimer) window.clearTimeout(this.meRefreshTimer);
+    this.meRefreshTimer = window.setTimeout(() => {
+      this.meRefreshTimer = undefined;
+      void this.refreshCurrentUserMe();
+    }, 350);
+  }
+
+  public async refreshCurrentUserMe(): Promise<boolean> {
+    if (!this.token) return false;
+    try {
+      const me = await this.apiFetch<{ user: GoUser; settings?: any }>('/api/v1/auth/me');
+      if (me?.user) {
+        this.needsMeRetry = false;
+        this.currentUser = me.user;
+        fdbFeatureFlags.setCurrentRole(me.user.role);
+        if (me.settings) {
+          if (me.settings.anti_recall_policy) {
+            this.antiRecallPolicy = me.settings.anti_recall_policy;
+          }
+          fdbFeatureFlags.applyServerSettings(me.settings);
+        }
+        this.saveAuthToStorage(this.token, me.user, this.sessionId);
+        this.syncUserProfile(me.user);
+        return true;
+      }
+    } catch {
+      // Explicit 401/403 ACCOUNT_FROZEN/ACCOUNT_BANNED are already handled inside apiFetch via forceLocalSignOut.
+      // Transient errors keep session alive and retry on next reconnect/online!
+    }
+    return false;
   }
 
   public isAuthenticated(): boolean {
@@ -263,13 +387,14 @@ class FdbClient {
     init: RequestInit,
     headers: Headers,
     timeoutMs: number,
-  ): Promise<{ status: number; ok: boolean; text: string }> {
+  ): Promise<{ status: number; ok: boolean; text: string; refreshToken?: string }> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, { ...init, headers, signal: controller.signal });
       const text = await res.text();
-      return { status: res.status, ok: res.ok, text };
+      const refreshToken = res.headers.get('X-Fdb-Refresh-Token') || undefined;
+      return { status: res.status, ok: res.ok, text, refreshToken };
     } catch (fetchErr) {
       // Desktop EXE self-healing: when WebView2 fetch fails (Windows proxy/PAC/PNA/CORS),
       // seamlessly fall back to Rust reqwest direct native HTTP!
@@ -334,7 +459,7 @@ class FdbClient {
     const base = overrideBase || getServerBaseUrl();
     const url = path.startsWith('http') ? path : `${base}${path}`;
 
-    let rawResp: { status: number; ok: boolean; text: string } | undefined;
+    let rawResp: { status: number; ok: boolean; text: string; refreshToken?: string } | undefined;
     try {
       rawResp = await this.executeRawRequest(url, init, buildHeaders(), timeoutMs);
     } catch (firstErr) {
@@ -383,10 +508,25 @@ class FdbClient {
       }
     }
 
+    // Sliding JWT renewal: silently adopt refreshed token from X-Fdb-Refresh-Token response header
+    const nextToken = rawResp.refreshToken?.trim();
+    if (nextToken && this.token && nextToken !== this.token) {
+      this.token = nextToken;
+      try {
+        localStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
+      } catch {
+        // ignore
+      }
+    }
+
     let data: any = {};
     if (rawResp.text) {
       try {
-        data = JSON.parse(rawResp.text);
+        const safeText = rawResp.text.replace(
+          /"(call_id|access_hash|key_fingerprint|perm_auth_key_id)"\s*:\s*(-?\d{16,})/g,
+          '"$1":"$2"',
+        );
+        data = JSON.parse(safeText);
       } catch {
         data = { raw: rawResp.text };
       }
@@ -398,27 +538,20 @@ class FdbClient {
       || path.includes('/auth/sms/send')
       || path.includes('/auth/sms/login-or-register');
 
+    const isExplicitAccountBanOrFreeze = rawResp.status === 403
+      && (errCode === 'ACCOUNT_FROZEN' || errCode === 'ACCOUNT_BANNED');
+
     if (
-      (rawResp.status === 401 || (rawResp.status === 403 && errCode === 'ACCOUNT_FROZEN'))
+      (rawResp.status === 401 || isExplicitAccountBanOrFreeze)
       && this.token
       && !isAuthRoute
     ) {
       const kickMsg = errCode === 'ACCOUNT_FROZEN'
         ? (data.error || '账号已冻结，请联系客服解冻')
-        : (data.error || '登录已过期，请重新登录');
-      if (errCode === 'ACCOUNT_FROZEN') {
-        try {
-          sessionStorage.setItem(AUTH_NOTICE_STORAGE_KEY, kickMsg);
-        } catch {
-          // ignore
-        }
-      }
-      this.disconnectWS();
-      this.clearAuthStorage();
-      this.emit({
-        '@type': 'updateAuthorizationState',
-        authorizationState: 'authorizationStateWaitPhoneNumber',
-      });
+        : (errCode === 'ACCOUNT_BANNED'
+          ? (data.error || '账号已被封禁，请联系客服处理')
+          : (data.error || '登录状态已失效，请重新登录'));
+      this.forceLocalSignOut(kickMsg);
       throw new FdbApiError(kickMsg, rawResp.status, errCode, data);
     }
 
@@ -426,6 +559,8 @@ class FdbClient {
       let friendlyMsg = data.error || data.message || `请求失败 (${rawResp.status})`;
       if (errCode === 'ACCOUNT_FROZEN') {
         friendlyMsg = data.error || '账号已冻结，请联系客服解冻';
+      } else if (errCode === 'ACCOUNT_BANNED') {
+        friendlyMsg = data.error || '账号已被封禁，请联系客服处理';
       } else if (errCode === 'USERNAME_CHANGE_LOCKED') {
         friendlyMsg = data.error || '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员';
       } else if (errCode === 'CHAT_FORWARDS_RESTRICTED') {
@@ -466,6 +601,9 @@ class FdbClient {
   }
 
   public async bootstrapSession() {
+    this.isSigningOut = false;
+    this.restoreFromStorage();
+
     this.emit({
       '@type': 'updateConnectionState',
       connectionState: 'connectionStateReady',
@@ -484,6 +622,7 @@ class FdbClient {
     try {
       const me = await this.apiFetch<{ user: GoUser; settings?: any }>('/api/v1/auth/me');
       if (me?.user) {
+        this.needsMeRetry = false;
         this.currentUser = me.user;
         fdbFeatureFlags.setCurrentRole(me.user.role);
         if (me.settings) {
@@ -493,11 +632,38 @@ class FdbClient {
           fdbFeatureFlags.applyServerSettings(me.settings);
         }
         this.saveAuthToStorage(this.token, me.user, this.sessionId);
-        this.finishAuthenticatedBootstrap(me.user);
+        this.finishAuthenticatedBootstrap(me.user, false);
         return;
       }
-    } catch {
-      this.clearAuthStorage();
+    } catch (err: any) {
+      // CRITICAL (Module 1): NEVER call clearAuthStorage() on network error, timeout, or 5xx!
+      // Only log out on explicit 401 or 403 ACCOUNT_FROZEN / ACCOUNT_BANNED.
+      const isExplicitRevoke = err instanceof FdbApiError && (
+        err.status === 401
+        || (err.status === 403 && (err.code === 'ACCOUNT_FROZEN' || err.code === 'ACCOUNT_BANNED'))
+      );
+      if (isExplicitRevoke) {
+        // forceLocalSignOut already ran inside apiFetch; ensure login screen shows cleanly.
+        this.emit({
+          '@type': 'updateAuthorizationState',
+          authorizationState: 'authorizationStateWaitPhoneNumber',
+        });
+        return;
+      }
+
+      // Transient network/5xx/timeout failure: boot from cached localStorage['fdb_current_user'] in reconnecting mode!
+      if (this.currentUser && this.token) {
+        this.needsMeRetry = true;
+        this.finishAuthenticatedBootstrap(this.currentUser, true);
+        return;
+      }
+    }
+
+    // Fallback when token exists without a cached user profile and /auth/me could not return a user
+    if (this.currentUser && this.token) {
+      this.needsMeRetry = true;
+      this.finishAuthenticatedBootstrap(this.currentUser, true);
+      return;
     }
 
     this.emit({
@@ -507,6 +673,7 @@ class FdbClient {
   }
 
   public async login(creds: AuthCredentials): Promise<GoUser> {
+    this.isSigningOut = false;
     // Never poison localStorage with an unreachable serverUrl before login succeeds!
     const res = await this.apiFetch<{
       token: string;
@@ -520,6 +687,7 @@ class FdbClient {
         username: creds.username.trim(),
         password: creds.password,
         device_flag: 1,
+        install_id: getOrCreateInstallId(),
         platform: getPlatformTag(),
         device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
       }),
@@ -544,14 +712,28 @@ class FdbClient {
     phone: string,
     serverUrl?: string,
     scene = 'login_or_register',
-  ): Promise<{ ok: boolean; cooldown_sec: number; expires_in_sec: number }> {
-    return this.apiFetch<{ ok: boolean; cooldown_sec: number; expires_in_sec: number }>(
+    forceSms?: boolean,
+  ): Promise<{
+    ok: boolean;
+    delivery_channel?: 'app' | 'sms';
+    can_fallback_sms?: boolean;
+    cooldown_sec: number;
+    expires_in_sec: number;
+  }> {
+    return this.apiFetch<{
+      ok: boolean;
+      delivery_channel?: 'app' | 'sms';
+      can_fallback_sms?: boolean;
+      cooldown_sec: number;
+      expires_in_sec: number;
+    }>(
       '/api/v1/auth/sms/send',
       {
         method: 'POST',
         body: JSON.stringify({
           phone: phone.trim(),
           scene,
+          ...(forceSms ? { force_sms: true } : {}),
         }),
       },
       serverUrl,
@@ -565,6 +747,7 @@ class FdbClient {
     nickname?: string;
     serverUrl?: string;
   }): Promise<GoUser> {
+    this.isSigningOut = false;
     const cleanPhone = params.phone.trim();
     const cleanCode = params.code.trim();
     const cleanInvite = (params.inviteCode || '').trim();
@@ -583,6 +766,7 @@ class FdbClient {
         invite_code: cleanInvite || undefined,
         nickname: (params.nickname || '').trim() || undefined,
         device_flag: 1,
+        install_id: getOrCreateInstallId(),
         platform: getPlatformTag(),
         device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
       }),
@@ -604,6 +788,7 @@ class FdbClient {
   }
 
   public async register(creds: AuthCredentials): Promise<GoUser> {
+    this.isSigningOut = false;
     const cleanUsername = (creds.username || '').trim();
     const cleanPhone = (creds.phone || '').trim();
     const cleanSmsCode = (creds.smsCode || '').trim();
@@ -622,6 +807,9 @@ class FdbClient {
         nickname: (creds.nickname || cleanUsername || cleanPhone).trim(),
         invite_code: (creds.inviteCode || '').trim(),
         device_flag: 1,
+        install_id: getOrCreateInstallId(),
+        platform: getPlatformTag(),
+        device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
       }),
     }, creds.serverUrl);
 
@@ -640,14 +828,15 @@ class FdbClient {
     return res.user;
   }
 
-  private finishAuthenticatedBootstrap(user: GoUser) {
+  private finishAuthenticatedBootstrap(user: GoUser, isReconnecting = false) {
+    this.isSigningOut = false;
     this.usersByUid.set(user.uid, user);
     fdbFeatureFlags.setCurrentRole(user.role);
     const { user: apiUser, fullInfo } = mapGoUserToApiUser(user, user.uid);
 
     this.emit({
       '@type': 'updateConnectionState',
-      connectionState: 'connectionStateReady',
+      connectionState: isReconnecting ? 'connectionStateConnecting' : 'connectionStateReady',
     });
     this.emit({
       '@type': 'updateAuthorizationState',
@@ -799,6 +988,14 @@ class FdbClient {
   public connectWS() {
     this.disconnectWS();
     if (!this.token) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.closedManually = false;
+      this.emit({
+        '@type': 'updateConnectionState',
+        connectionState: 'connectionStateConnecting',
+      });
+      return;
+    }
     this.closedManually = false;
 
     const wsUrl = getWebSocketUrl(this.token);
@@ -807,13 +1004,19 @@ class FdbClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        if (this.ws !== ws) return;
         const isReconnect = this.hasConnectedOnce;
         this.hasConnectedOnce = true;
         this.reconnectAttempts = 0;
+        this.consecutiveWsFailures = 0;
+        this.consecutive1006Count = 0;
         this.emit({
           '@type': 'updateConnectionState',
           connectionState: 'connectionStateReady',
         });
+        if (this.needsMeRetry) {
+          void this.refreshCurrentUserMe();
+        }
         if (this.subscribedPresenceUids.length > 0) {
           this.sendWSJson({
             type: 'presence.subscribe',
@@ -826,11 +1029,13 @@ class FdbClient {
         // China ISP/4G/5G NAT-safe heartbeat: 15s ping + 6s dead-link detection
         if (this.pingTimer) window.clearInterval(this.pingTimer);
         this.pingTimer = window.setInterval(() => {
+          if (this.ws !== ws) return;
           if (this.ws?.readyState === WebSocket.OPEN) {
             try {
               this.ws.send(JSON.stringify({ type: 'ping' }));
               if (this.pongTimeoutTimer) window.clearTimeout(this.pongTimeoutTimer);
               this.pongTimeoutTimer = window.setTimeout(() => {
+                if (this.ws !== ws) return;
                 // Socket went silent across NAT — force clean reconnect immediately!
                 try {
                   this.ws?.close(4000, 'ping_timeout');
@@ -846,19 +1051,25 @@ class FdbClient {
       };
 
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
         if (this.pongTimeoutTimer) {
           window.clearTimeout(this.pongTimeoutTimer);
           this.pongTimeoutTimer = undefined;
         }
         try {
-          const evt = JSON.parse(String(ev.data)) as GoWSEvent;
+          const safeRaw = String(ev.data).replace(
+            /"(call_id|access_hash|key_fingerprint|perm_auth_key_id)"\s*:\s*(-?\d{16,})/g,
+            '"$1":"$2"',
+          );
+          const evt = JSON.parse(safeRaw) as GoWSEvent;
           this.handleWSEvent(evt);
         } catch {
           // ignore malformed frames
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev: CloseEvent) => {
+        if (this.ws !== ws) return;
         if (this.pingTimer) {
           window.clearInterval(this.pingTimer);
           this.pingTimer = undefined;
@@ -867,20 +1078,70 @@ class FdbClient {
           window.clearTimeout(this.pongTimeoutTimer);
           this.pongTimeoutTimer = undefined;
         }
+
+        // Handle explicit server kick/revocation/ban close codes immediately
+        if (ev.code === 4001) {
+          this.forceLocalSignOut(ev.reason || '当前设备已被下线，请重新登录');
+          return;
+        }
+        if (ev.code === 4003) {
+          this.forceLocalSignOut(ev.reason || '账号已冻结或封禁，请联系客服处理');
+          return;
+        }
+
         if (this.closedManually || !this.token) return;
+
+        // Detect revoked/banned session behind opaque proxy 1006 close on 2nd consecutive 1006
+        if (ev.code === 1006) {
+          this.consecutive1006Count += 1;
+          if (this.consecutive1006Count === 2 || (this.consecutive1006Count > 2 && this.consecutive1006Count % 3 === 0)) {
+            void this.refreshCurrentUserMe();
+          }
+        } else {
+          this.consecutive1006Count = 0;
+        }
+
         this.emit({
           '@type': 'updateConnectionState',
           connectionState: 'connectionStateConnecting',
         });
-        // Fast jittered backoff: 500ms -> 1s -> 2s -> 4s
-        const baseDelay = Math.min(4000, 500 * (2 ** Math.min(this.reconnectAttempts, 3)));
-        const jitter = Math.round(Math.random() * 300);
+
+        // Pause reconnect loop when browser is offline; `online` listener resumes immediately
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return;
+        }
+
+        this.consecutiveWsFailures += 1;
+        const capDelay = WS_BACKOFF_CAPS_MS[Math.min(this.reconnectAttempts, WS_BACKOFF_CAPS_MS.length - 1)];
+        // Truncated exponential backoff (1s -> 2s -> 4s -> 8s -> 15s -> 30s) with full jitter
+        const delayMs = Math.max(350, Math.round(Math.random() * capDelay));
         this.reconnectAttempts += 1;
-        this.reconnectTimer = window.setTimeout(() => this.connectWS(), baseDelay + jitter);
+        const shouldFailover = this.consecutiveWsFailures >= 2;
+
+        if (this.reconnectTimer) {
+          window.clearTimeout(this.reconnectTimer);
+        }
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = undefined;
+          if (this.closedManually || !this.token) return;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+          if (shouldFailover) {
+            void discoverHealthyEndpoint()
+              .catch(() => undefined)
+              .finally(() => {
+                if (!this.closedManually && this.token) {
+                  this.connectWS();
+                }
+              });
+            return;
+          }
+          this.connectWS();
+        }, delayMs);
       };
 
       ws.onerror = () => {
-        // onclose will trigger fast reconnect
+        if (this.ws !== ws) return;
+        // onclose will trigger backoff / failover reconnect
       };
     } catch {
       // ignore
@@ -906,12 +1167,13 @@ class FdbClient {
       this.presenceSubTimer = undefined;
     }
     if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = undefined;
       try {
-        this.ws.close(1000, 'client_close');
+        oldWs.close(1000, 'client_close');
       } catch {
         // ignore
       }
-      this.ws = undefined;
     }
   }
 
@@ -940,6 +1202,20 @@ class FdbClient {
       peerUid = evt.channel_id;
     }
     return { tgChatId: goUserIdToTgId(peerUid || myUid || 'u_unknown') };
+  }
+
+  private ensurePeerUserKnown(uid?: string, fallbackName?: string) {
+    if (!uid || uid === this.currentUser?.uid || this.usersByUid.has(uid)) return;
+    const stub: GoUser = {
+      uid,
+      username: uid,
+      nickname: fallbackName || uid,
+      role: 'member',
+      online: true,
+    };
+    this.usersByUid.set(uid, stub);
+    const { user, fullInfo } = mapGoUserToApiUser(stub, this.currentUser?.uid);
+    this.emit({ '@type': 'updateUser', id: user.id, user, fullInfo });
   }
 
   private handleWSEvent(evt: GoWSEvent) {
@@ -974,6 +1250,7 @@ class FdbClient {
             });
           });
         }
+        this.scheduleMeRefresh();
         break;
       }
 
@@ -984,6 +1261,9 @@ class FdbClient {
             markKnownContact(u.uid, true);
           }
           this.syncUserProfile(u);
+          if (this.currentUser && u.uid === this.currentUser.uid) {
+            this.scheduleMeRefresh();
+          }
           if (evt.payload?.auto_added_friend) {
             const tgId = goUserIdToTgId(u.uid);
             const chat: ApiChat = mapGoUserToPrivateChat(u, this.currentUser?.uid);
@@ -1035,7 +1315,7 @@ class FdbClient {
       }
 
       case 'presence.snapshot': {
-        const statuses: Record<string, boolean> = evt.payload?.statuses || {};
+        const statuses: Record<string, boolean> = evt.payload?.online || evt.payload?.statuses || {};
         const nowExp = Math.floor(Date.now() / 1000) + 600;
         Object.entries(statuses).forEach(([uid, online]) => {
           const tgId = goUserIdToTgId(uid);
@@ -1137,23 +1417,88 @@ class FdbClient {
         break;
       }
 
+      case 'phone.call': {
+        const rawCall = evt.payload?.call || evt.payload;
+        const mappedCall = mapServerPhoneCallToApiPhoneCall(rawCall);
+        if (!mappedCall) break;
+
+        // Ensure caller/participant exists in Redux store before updatePhoneCall triggers UI
+        if (rawCall?.admin_uid) {
+          this.ensurePeerUserKnown(String(rawCall.admin_uid), rawCall.admin_name || rawCall.caller_name);
+        }
+        if (rawCall?.participant_uid) {
+          this.ensurePeerUserKnown(String(rawCall.participant_uid), rawCall.participant_name);
+        }
+
+        const myTgId = this.currentUser?.uid ? goUserIdToTgId(this.currentUser.uid) : '';
+        const isIncomingRequest = mappedCall.state === 'requested' && mappedCall.adminId !== myTgId;
+        if (isIncomingRequest) {
+          const allowed = mappedCall.isVideo
+            ? fdbFeatureFlags.isAllowed('allow_video_call')
+            : fdbFeatureFlags.canAcceptIncomingVoiceCall();
+          if (!allowed) {
+            void this.apiFetch(`/api/v1/calls/mtproto/${encodeURIComponent(String(mappedCall.id))}/discard`, {
+              method: 'POST',
+              body: JSON.stringify({
+                call_id: mappedCall.id,
+                access_hash: mappedCall.accessHash,
+                reason: 'busy',
+                duration: 0,
+              }),
+            }).catch(() => undefined);
+            break;
+          }
+        }
+
+        this.emit({
+          '@type': 'updatePhoneCall',
+          call: mappedCall,
+        });
+        break;
+      }
+
+      case 'phone.signaling': {
+        const rawData = decodeBase64OrBytes(evt.payload?.data ?? evt.payload?.data_b64 ?? evt.payload?.bytes);
+        if (rawData && rawData.length > 0) {
+          this.emit({
+            '@type': 'updatePhoneCallSignalingData',
+            callId: String(evt.payload?.call_id ?? evt.payload?.callId ?? ''),
+            data: rawData,
+          });
+        }
+        break;
+      }
+
+      case 'session.new_authorization':
+      case 'session.confirmed':
+      case 'session.authorization_confirmed': {
+        const hash = String(evt.payload?.session_id || evt.payload?.hash || '');
+        this.emit({
+          '@type': 'updateNewAuthorization',
+          hash,
+          date: evt.payload?.date
+            ? Number(evt.payload.date)
+            : (evt.payload?.created_at ? isoToUnixSec(evt.payload.created_at) : Math.floor(Date.now() / 1000)),
+          device: String(evt.payload?.device_name || evt.payload?.device || '新设备'),
+          location: '安全加密连接',
+          isUnconfirmed: evt.type === 'session.new_authorization' ? true : undefined,
+        } as any);
+        break;
+      }
+
       case 'session.revoked': {
         const targetSid = evt.payload?.session_id;
         const revokeReason = String(evt.payload?.reason || evt.payload?.code || '').toLowerCase();
         if (!targetSid || targetSid === this.sessionId) {
+          let noticeMsg = '当前设备已被下线，请重新登录';
           if (revokeReason.includes('frozen') || revokeReason.includes('freeze')) {
-            try {
-              sessionStorage.setItem(AUTH_NOTICE_STORAGE_KEY, '账号已冻结，请联系客服解冻');
-            } catch {
-              // ignore
-            }
+            noticeMsg = '账号已冻结，请联系客服解冻';
+          } else if (revokeReason.includes('ban') || revokeReason.includes('disabled')) {
+            noticeMsg = '账号已被封禁，请联系客服处理';
+          } else if (revokeReason.includes('password')) {
+            noticeMsg = '账号密码已修改，请重新登录';
           }
-          this.disconnectWS();
-          this.clearAuthStorage();
-          this.emit({
-            '@type': 'updateAuthorizationState',
-            authorizationState: 'authorizationStateWaitPhoneNumber',
-          });
+          this.forceLocalSignOut(noticeMsg);
         }
         break;
       }
@@ -1284,18 +1629,29 @@ class FdbClient {
             chat: { isProtected: enabled },
           });
         } else {
-          const peerUid = String(payload.peer_uid || evt.from_uid || '');
-          const tgId = peerUid ? goUserIdToTgId(peerUid) : this.resolveTgChatIdFromEvent(evt).tgChatId;
-          const uid = tgIdToGoUserId(tgId);
+          const myUid = this.currentUser?.uid || '';
+          const rawPeerUid = String(payload.peer_uid || '');
+          const resolvedPeerUid = (rawPeerUid && rawPeerUid !== myUid)
+            ? rawPeerUid
+            : (evt.from_uid && evt.from_uid !== myUid ? evt.from_uid : '');
+          const tgId = resolvedPeerUid
+            ? goUserIdToTgId(resolvedPeerUid)
+            : this.resolveTgChatIdFromEvent(evt).tgChatId;
+          const uid = resolvedPeerUid || tgIdToGoUserId(tgId);
           const cached = uid ? (this.usersByUid.get(uid) as GoUser | undefined) : undefined;
+          const isFromSelf = Boolean(evt.from_uid && myUid && evt.from_uid === myUid);
+
           const myEnabled = payload.no_forwards_my_enabled !== undefined
             ? Boolean(payload.no_forwards_my_enabled)
-            : cached?.no_forwards_my_enabled;
+            : (isFromSelf && payload.enabled !== undefined
+              ? Boolean(payload.enabled)
+              : cached?.no_forwards_my_enabled);
           const peerEnabled = payload.no_forwards_peer_enabled !== undefined
             ? Boolean(payload.no_forwards_peer_enabled)
-            : (evt.from_uid && evt.from_uid !== this.currentUser?.uid
+            : (!isFromSelf && evt.from_uid && payload.enabled !== undefined
               ? Boolean(payload.enabled)
               : cached?.no_forwards_peer_enabled);
+
           if (cached) {
             if (myEnabled !== undefined) cached.no_forwards_my_enabled = myEnabled;
             if (peerEnabled !== undefined) cached.no_forwards_peer_enabled = peerEnabled;
@@ -1341,7 +1697,7 @@ class FdbClient {
           const tgChatId = isGroup
             ? goGroupIdToTgId(todo.channel_id)
             : goUserIdToTgId(todo.channel_id === this.currentUser?.uid ? todo.creator_uid : todo.channel_id);
-          const tgMsgId = goMsgIdToTgNum(tgChatId, msgIdStr);
+          const tgMsgId = goMsgIdToTgNum(tgChatId, msgIdStr, todo.created_at);
           const mappedTodo = mapGoTodoToApiMediaTodo(todo);
           const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
           if (existing) {
@@ -1468,15 +1824,18 @@ class FdbClient {
     }
 
     if (msgType === 101) {
-      // Message Edited
+      // Message Edited (propagate updated entities cleanly and clear stale ones)
       const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
       if (!targetGoId) return;
-      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId, payload.target_created_at || payload.created_at);
       const newText = String(payload.new_text ?? payload.text ?? '');
+      const parsedEntities = serverEntitiesToApiEntities(payload.entities);
       const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
       const updatedContent = {
         ...(existing?.content || {}),
-        text: { text: newText },
+        text: parsedEntities?.length
+          ? { text: newText, entities: parsedEntities }
+          : { text: newText },
       };
       if (existing) {
         existing.content = updatedContent;

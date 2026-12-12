@@ -72,6 +72,8 @@ type dhExchangeResult struct {
 	Key          crypto.AuthKey
 	ServerSalt   int64
 	NegotiatedDC int
+	IsTemp       bool
+	ExpiresIn    int
 }
 
 type dhReqPQ struct {
@@ -273,6 +275,8 @@ SendResPQ:
 	if negotiatedDC < 1 || negotiatedDC > 5 {
 		negotiatedDC = g.dcID
 	}
+	isTempKey := false
+	tempExpiresIn := 0
 
 	var innerData mt.PQInnerData
 	{
@@ -306,6 +310,8 @@ SendResPQ:
 				}
 			}
 			negotiatedDC = ndc
+			isTempKey = true
+			tempExpiresIn = innerDataDC.ExpiresIn
 		}
 
 		innerData = mt.PQInnerData{
@@ -390,5 +396,7 @@ SendResPQ:
 		Key:          authKey.WithID(),
 		ServerSalt:   crypto.ServerSalt(innerData.NewNonce, serverNonce),
 		NegotiatedDC: negotiatedDC,
+		IsTemp:       isTempKey,
+		ExpiresIn:    tempExpiresIn,
 	}, nil
 }

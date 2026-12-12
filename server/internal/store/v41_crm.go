@@ -52,6 +52,11 @@ func (m *MemoryStore) UpdateUsernameWithLock(_ context.Context, uid, newUsername
 	if !ok {
 		return nil, ErrNotFound
 	}
+	// Saving the identical username is a no-op and must never consume the one-time lock.
+	if strings.EqualFold(strings.TrimSpace(u.Username), newUsername) {
+		cp := *u
+		return &cp, nil
+	}
 	if lockAfter && u.UsernameLocked {
 		return nil, ErrUsernameLocked
 	}
@@ -588,12 +593,18 @@ func (s *PostgresStore) UpdateUsernameWithLock(ctx context.Context, uid, newUser
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var curUsername string
 	var locked bool
-	if err := tx.QueryRow(ctx, `SELECT username_locked FROM users WHERE uid = $1 FOR UPDATE`, uid).Scan(&locked); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT username, username_locked FROM users WHERE uid = $1 FOR UPDATE`, uid).Scan(&curUsername, &locked); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
+	}
+	// Saving the identical username is a no-op and must never consume the one-time lock.
+	if strings.EqualFold(strings.TrimSpace(curUsername), newUsername) {
+		_ = tx.Rollback(ctx)
+		return s.GetUserByUID(ctx, uid)
 	}
 	if lockAfter && locked {
 		return nil, ErrUsernameLocked

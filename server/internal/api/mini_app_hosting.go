@@ -1185,12 +1185,20 @@ func (s *Server) notifyMiniAppQuotaExceededOnce(ctx context.Context, app *models
 
 	usedGB := float64(usedBytes) / float64(1<<30)
 	quotaGB := float64(quotaBytes) / float64(1<<30)
-	title := fmt.Sprintf("小程序流量配额告警：%s", app.Title)
-	body := fmt.Sprintf(
-		"小程序「%s」(%s) 在 %s 的 WebSocket 中继流量已达上限。\n当前用量：%.2f GB / 配额：%.0f GB\n系统已自动熔断新增中继连接，如需继续放行请前往管理后台调高月度流量配额。",
+	msg := fmt.Sprintf(
+		"小程序「%s」(%s) 在 %s 的 WebSocket 中继流量已达上限（%.2f GB / %.0f GB），系统已自动熔断新增中继连接。",
 		app.Title, app.Slug, monthKey, usedGB, quotaGB,
 	)
-	s.pushAdminServiceNotice(ctx, title, body, true)
+	_, _, _ = s.store.UpsertTelemetryIssue(ctx, &models.TelemetryIssue{
+		Fingerprint:  computeTelemetryFingerprint("miniapp", "ws_quota_exceeded", app.Slug+":"+monthKey, "/api/v1/mini-apps/"+app.Slug+"/ws"),
+		Platform:     "miniapp",
+		Category:     "ws_quota_exceeded",
+		Severity:     "P1",
+		Message:      msg,
+		RouteHint:    "/api/v1/mini-apps/" + app.Slug + "/ws",
+		SuggestedFix: "请前往管理后台调高该小程序的月度流量配额或检查异常中继连接。",
+		HotUpdatable: true,
+	})
 }
 
 func (s *Server) parseMiniAppRequestClaims(r *http.Request) (*Claims, bool) {

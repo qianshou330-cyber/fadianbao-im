@@ -48,7 +48,21 @@ type Config struct {
 	SMSExtNo                 string
 	OSSSyncEnvFile           string
 	MiniAppCDNBaseURL        string
+	WatchdogToken            string
+	TURNHost                 string
+	TURNPort                 int
+	TURNSecret               string
+	APNSKeyPath              string
+	APNSKeyID                string
+	APNSTeamID               string
+	APNSBundleID             string
+	APNSSandbox              bool
+	RouteSignPublicKey       string
+	MTProtoMaxConns          int
+	MTProtoMaxConnsPerIP     int
 }
+
+const DefaultRouteSignPublicKey = "3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ="
 
 func Load() Config {
 	maxMB, err := strconv.ParseInt(getEnv("MAX_UPLOAD_MB", "500"), 10, 64)
@@ -83,6 +97,20 @@ func Load() Config {
 		mtPort = 18802
 	}
 
+	turnPort, err := strconv.Atoi(getEnv("TURN_PORT", "3478"))
+	if err != nil || turnPort <= 0 {
+		turnPort = 3478
+	}
+
+	mtMaxConns, err := strconv.Atoi(getEnv("MTPROTO_MAX_CONNS", "10000"))
+	if err != nil || mtMaxConns <= 0 {
+		mtMaxConns = 10000
+	}
+	mtMaxConnsPerIP, err := strconv.Atoi(getEnv("MTPROTO_MAX_CONNS_PER_IP", "64"))
+	if err != nil || mtMaxConnsPerIP <= 0 {
+		mtMaxConnsPerIP = 64
+	}
+
 	pubAPI := strings.TrimSpace(os.Getenv("PUBLIC_API_URL"))
 	if pubAPI == "" {
 		pubAPI = strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
@@ -90,6 +118,9 @@ func Load() Config {
 
 	smsEnabledRaw := strings.ToLower(strings.TrimSpace(os.Getenv("SMS_ENABLED")))
 	smsEnabled := smsEnabledRaw == "true" || smsEnabledRaw == "1"
+
+	apnsSandboxRaw := strings.ToLower(strings.TrimSpace(os.Getenv("APNS_SANDBOX")))
+	apnsSandbox := apnsSandboxRaw == "true" || apnsSandboxRaw == "1"
 
 	return Config{
 		Port:                     getEnv("PORT", "8080"),
@@ -133,6 +164,18 @@ func Load() Config {
 		SMSExtNo:                 strings.TrimSpace(os.Getenv("SMS_EXTNO")),
 		OSSSyncEnvFile:           strings.TrimSpace(os.Getenv("OSS_SYNC_ENV_FILE")),
 		MiniAppCDNBaseURL:        strings.TrimRight(strings.TrimSpace(getEnv("MINIAPP_CDN_BASE_URL", "https://app.aiwl2027.com")), "/"),
+		WatchdogToken:            strings.TrimSpace(os.Getenv("WATCHDOG_TOKEN")),
+		TURNHost:                 strings.TrimSpace(os.Getenv("TURN_HOST")),
+		TURNPort:                 turnPort,
+		TURNSecret:               strings.TrimSpace(os.Getenv("TURN_SECRET")),
+		APNSKeyPath:              strings.TrimSpace(os.Getenv("APNS_KEY_PATH")),
+		APNSKeyID:                strings.TrimSpace(os.Getenv("APNS_KEY_ID")),
+		APNSTeamID:               strings.TrimSpace(os.Getenv("APNS_TEAM_ID")),
+		APNSBundleID:             strings.TrimSpace(os.Getenv("APNS_BUNDLE_ID")),
+		APNSSandbox:              apnsSandbox,
+		RouteSignPublicKey:       strings.TrimSpace(getEnv("ROUTE_SIGN_PUBLIC_KEY", DefaultRouteSignPublicKey)),
+		MTProtoMaxConns:          mtMaxConns,
+		MTProtoMaxConnsPerIP:     mtMaxConnsPerIP,
 	}
 }
 

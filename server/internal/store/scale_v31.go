@@ -43,8 +43,10 @@ func parseOffsetCursor(cursor string) int {
 // ============================================================================
 
 func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bool, cursor string, limit int) ([]models.DialogSummary, string, error) {
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 30
+	} else if limit > 500 {
+		limit = 500
 	}
 	offset := parseOffsetCursor(cursor)
 
@@ -975,8 +977,10 @@ func (m *MemoryStore) UpdateScheduledMessageTime(_ context.Context, ownerUID, id
 // ============================================================================
 
 func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archived bool, cursor string, limit int) ([]models.DialogSummary, string, error) {
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 {
 		limit = 30
+	} else if limit > 500 {
+		limit = 500
 	}
 	offset := parseOffsetCursor(cursor)
 
