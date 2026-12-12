@@ -76,6 +76,11 @@ func (rl *IPRateLimiter) clientIP(r *http.Request) string {
 	}
 	remoteIP := net.ParseIP(strings.TrimSpace(host))
 	if rl.isTrustedProxy(remoteIP) {
+		if ali := strings.TrimSpace(r.Header.Get("Ali-CDN-Real-IP")); ali != "" {
+			if first := strings.TrimSpace(strings.Split(ali, ",")[0]); first != "" {
+				return first
+			}
+		}
 		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
 			return cf
 		}
@@ -137,9 +142,13 @@ func (rl *IPRateLimiter) Allow(key string) (bool, int) {
 }
 
 func (rl *IPRateLimiter) Middleware(scope string) func(http.Handler) http.Handler {
+	return rl.MiddlewareWithExempt(scope, nil)
+}
+
+func (rl *IPRateLimiter) MiddlewareWithExempt(scope string, exempt func(*http.Request) bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodOptions {
+			if r.Method == http.MethodOptions || (exempt != nil && exempt(r)) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -167,7 +176,9 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 func maxBodyBytesMiddleware(limitBytes int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil && !strings.HasPrefix(r.URL.Path, "/api/v1/media/upload") {
+			if r.Body != nil &&
+				!strings.HasPrefix(r.URL.Path, "/api/v1/media/upload") &&
+				!strings.HasSuffix(r.URL.Path, "/upload-package") {
 				r.Body = http.MaxBytesReader(w, r.Body, limitBytes)
 			}
 			next.ServeHTTP(w, r)

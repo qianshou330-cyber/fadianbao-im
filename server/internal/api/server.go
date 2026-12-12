@@ -64,10 +64,17 @@ type Server struct {
 	phoneRegLocks              map[string]*sync.Mutex
 	builtinStickersFS          fs.FS
 	builtinStickerPacksFn      func() []models.StickerPack
-	miniAppProxyOnce           sync.Once
-	miniAppProxySafeClient     *http.Client
-	miniAppProxyInsecureClient *http.Client
+	miniAppProxyOnce              sync.Once
+	miniAppProxySafeClient        *http.Client
+	miniAppProxyInsecureClient    *http.Client
 	allowLocalProxyTargetsForTest atomic.Bool
+	watchdogAlertMu               sync.Mutex
+	watchdogLastAlert             map[string]time.Time
+	miniAppWSMu                   sync.Mutex
+	miniAppWSConns                map[int64]*atomic.Int64
+	miniAppQuotaAlertMu           sync.Mutex
+	miniAppQuotaAlerted           map[string]bool
+	ossUploader                   func(ctx context.Context, objectKey, contentType string, data []byte) error
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -83,13 +90,16 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		}
 	})
 	s := &Server{
-		cfg:           cfg,
-		store:         st,
-		messenger:     hub,
-		hub:           hub,
-		mediaCache:    newMediaMetaCache(mediaMetaCacheCapacity),
-		sms:           newSMSManager(),
-		phoneRegLocks: make(map[string]*sync.Mutex),
+		cfg:                 cfg,
+		store:               st,
+		messenger:           hub,
+		hub:                 hub,
+		mediaCache:          newMediaMetaCache(mediaMetaCacheCapacity),
+		sms:                 newSMSManager(),
+		phoneRegLocks:       make(map[string]*sync.Mutex),
+		watchdogLastAlert:   make(map[string]time.Time),
+		miniAppWSConns:      make(map[int64]*atomic.Int64),
+		miniAppQuotaAlerted: make(map[string]bool),
 	}
 	s.router = s.routes()
 	return s
@@ -177,10 +187,15 @@ func (s *Server) routes() chi.Router {
 	r.Use(maxBodyBytesMiddleware(100 << 20))
 
 	var authLimiter *IPRateLimiter
+	var telemetryLimiter *IPRateLimiter
 	if s.cfg.RateLimitEnabled {
-		genLimiter := NewIPRateLimiter(30, 120, s.cfg.TrustedProxyCIDRs)
-		r.Use(genLimiter.Middleware("api"))
+		genLimiter := NewIPRateLimiter(200, 600, s.cfg.TrustedProxyCIDRs)
+		r.Use(genLimiter.MiddlewareWithExempt("api", func(req *http.Request) bool {
+			p := req.URL.Path
+			return p == "/api/v1/health" || strings.HasPrefix(p, "/api/v1/media/")
+		}))
 		authLimiter = NewIPRateLimiter(0.5, 20, s.cfg.TrustedProxyCIDRs)
+		telemetryLimiter = NewIPRateLimiter(1, 60, s.cfg.TrustedProxyCIDRs)
 	}
 	r.Use(s.miniAppProxyRefererMiddleware)
 
@@ -197,8 +212,13 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
 	r.Get("/api/v1/mini-apps", s.handleListMiniApps)
+	r.Get("/api/v1/mini-apps/{id}/launch", s.handleLaunchMiniApp)
 	r.HandleFunc("/api/v1/mini-apps/{id}/proxy", s.handleMiniAppProxy)
 	r.HandleFunc("/api/v1/mini-apps/{id}/proxy/*", s.handleMiniAppProxy)
+	r.Get("/api/v1/mini-apps/{id}/hosted/*", s.handleServeHostedMiniApp)
+	r.Head("/api/v1/mini-apps/{id}/hosted/*", s.handleServeHostedMiniApp)
+	r.Get("/api/v1/mini-apps/{id}/ws", s.handleMiniAppWSRelay)
+	r.Get("/api/v1/mini-apps/{id}/ws/*", s.handleMiniAppWSRelay)
 	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
@@ -209,6 +229,12 @@ func (s *Server) routes() chi.Router {
 	r.Head("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
 	r.Post("/api/v1/webhooks/sms/report", s.handleSMSReportWebhook)
 	r.Post("/api/v1/webhooks/sms/mo", s.handleSMSMOWebhook)
+	r.Group(func(tr chi.Router) {
+		if telemetryLimiter != nil {
+			tr.Use(telemetryLimiter.Middleware("telemetry"))
+		}
+		tr.Post("/api/v1/telemetry/report", s.handleTelemetryReport)
+	})
 	s.mountPublicV33Routes(r)
 	s.mountPublicV34Routes(r)
 
@@ -293,6 +319,12 @@ func (s *Server) routes() chi.Router {
 			ar.Post("/api/v1/admin/mini-apps", s.handleAdminCreateMiniApp)
 			ar.Patch("/api/v1/admin/mini-apps/{id}", s.handleAdminUpdateMiniApp)
 			ar.Delete("/api/v1/admin/mini-apps/{id}", s.handleAdminDeleteMiniApp)
+			ar.Post("/api/v1/admin/mini-apps/{id}/upload-package", s.handleAdminUploadMiniAppPackage)
+			ar.Post("/api/v1/admin/mini-apps/{id}/rollback", s.handleAdminRollbackMiniAppPackage)
+			ar.Get("/api/v1/admin/health/overview", s.handleAdminHealthOverview)
+			ar.Get("/api/v1/admin/health/issues", s.handleAdminListTelemetryIssues)
+			ar.Patch("/api/v1/admin/health/issues/{id}", s.handleAdminUpdateTelemetryIssue)
+			ar.Post("/api/v1/admin/health/watchdog-run", s.handleAdminCreateWatchdogRun)
 			ar.Get("/api/v1/admin/sms/overage", s.handleAdminSMSOverage)
 			ar.Post("/api/v1/admin/sms/test", s.handleAdminSMSTest)
 			ar.Get("/api/v1/admin/sms/logs", s.handleAdminSMSLogs)

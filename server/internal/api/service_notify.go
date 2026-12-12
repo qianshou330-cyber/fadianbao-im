@@ -184,3 +184,27 @@ func (s *Server) SendServiceNotification(ctx context.Context, targetUID, title, 
 	s.NotifyWebPushMessage(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, pushTitle, cleanBody)
 	return audit, nil
 }
+
+// pushAdminServiceNotice dispatches an Official 777000 Service Notification to all active admin accounts.
+func (s *Server) pushAdminServiceNotice(ctx context.Context, title, body string, showBanner bool) int {
+	if s.store == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	users, err := s.store.ListUsers(ctx, "", 10000)
+	if err != nil {
+		return 0
+	}
+	sent := 0
+	for _, u := range users {
+		if !models.IsAdminRole(u.Role) || u.Status != "active" || u.IsFrozen() {
+			continue
+		}
+		if _, err := s.SendServiceNotification(ctx, u.UID, title, body, showBanner); err == nil {
+			sent++
+		}
+	}
+	return sent
+}

@@ -1073,27 +1073,52 @@ type ChannelAdminLog struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// MiniAppPkgVersion records an immutable uploaded static bundle version for a hosted Mini App.
+type MiniAppPkgVersion struct {
+	Version    int       `json:"version"`
+	URL        string    `json:"url"`
+	SHA256     string    `json:"sha256"`
+	FileCount  int       `json:"file_count"`
+	SizeBytes  int64     `json:"size_bytes"`
+	Note       string    `json:"note,omitempty"`
+	UploadedBy string    `json:"uploaded_by,omitempty"`
+	UploadedAt time.Time `json:"uploaded_at"`
+	Storage    string    `json:"storage,omitempty"` // oss | local
+}
+
 // MiniApp represents an official Mini App entry rendered in Web/Desktop/Mobile side & attach menus.
 type MiniApp struct {
-	ID               int64     `json:"id"`
-	Slug             string    `json:"slug"`
-	Title            string    `json:"title"`
-	ShortName        string    `json:"short_name"`
-	BotUsername      string    `json:"bot_username"`
-	URL              string    `json:"url"`
-	IconEmoji        string    `json:"icon_emoji"`
-	IconSVG          string    `json:"icon_svg"`
-	Description      string    `json:"description"`
-	Enabled          bool      `json:"enabled"`
-	ShowInSideMenu   bool      `json:"show_in_side_menu"`
-	ShowInAttachMenu bool      `json:"show_in_attach_menu"`
-	OpenMode         string    `json:"open_mode"`  // inline_webview | fullscreen_webview | external_browser
-	Visibility       string    `json:"visibility"` // all | admin_only
-	SortOrder        int       `json:"sort_order"`
-	UseCompatProxy   bool      `json:"use_compat_proxy"`
-	AllowInsecureSSL bool      `json:"allow_insecure_ssl"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID                int64               `json:"id"`
+	Slug              string              `json:"slug"`
+	Title             string              `json:"title"`
+	ShortName         string              `json:"short_name"`
+	BotUsername       string              `json:"bot_username"`
+	URL               string              `json:"url"`
+	IconEmoji         string              `json:"icon_emoji"`
+	IconSVG           string              `json:"icon_svg"`
+	Description       string              `json:"description"`
+	Enabled           bool                `json:"enabled"`
+	ShowInSideMenu    bool                `json:"show_in_side_menu"`
+	ShowInAttachMenu  bool                `json:"show_in_attach_menu"`
+	OpenMode          string              `json:"open_mode"`  // inline_webview | fullscreen_webview | external_browser
+	Visibility        string              `json:"visibility"` // all | admin_only
+	SortOrder         int                 `json:"sort_order"`
+	UseCompatProxy    bool                `json:"use_compat_proxy"`
+	AllowInsecureSSL  bool                `json:"allow_insecure_ssl"`
+	HostingMode       string              `json:"hosting_mode"`        // external_url | oss_static
+	RouteMode         string              `json:"route_mode"`          // enterprise_first | cdn_first | proxy_only
+	FallbackURL       string              `json:"fallback_url"`
+	CurrentPkgVersion int                 `json:"current_pkg_version"`
+	PkgHistory        []MiniAppPkgVersion `json:"pkg_history"`
+	WSRelayEnabled    bool                `json:"ws_relay_enabled"`
+	WSUpstreamURL     string              `json:"ws_upstream_url"`
+	WSMaxConns        int                 `json:"ws_max_conns"`
+	WSActiveConns     int                 `json:"ws_active_conns"`
+	MonthlyQuotaGB    int                 `json:"monthly_quota_gb"`
+	UsedBytesMonth    int64               `json:"used_bytes_month"`
+	UsedBytesMonthKey string              `json:"used_bytes_month_key"`
+	CreatedAt         time.Time           `json:"created_at"`
+	UpdatedAt         time.Time           `json:"updated_at"`
 }
 
 // PushDeviceToken persists APNs / FCM / WebPush / HMS device tokens registered via MTProto account.registerDevice.

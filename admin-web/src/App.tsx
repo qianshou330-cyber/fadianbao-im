@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   LayoutDashboard,
+  Activity,
   Users,
   MessagesSquare,
   ShieldAlert,
@@ -22,6 +23,7 @@ import {
 } from './api';
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
+import HealthWatchdogPage from './pages/HealthWatchdogPage';
 import FeatureFlagsPage from './pages/FeatureFlagsPage';
 import UsersPage from './pages/UsersPage';
 import GroupsPage from './pages/GroupsPage';
@@ -37,6 +39,7 @@ import {
 
 type TabKey =
   | 'dashboard'
+  | 'health'
   | 'features'
   | 'users'
   | 'groups'
@@ -50,6 +53,7 @@ type TabKey =
 
 const NAV_ITEMS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'dashboard', label: '运行总览', icon: <LayoutDashboard className="w-4 h-4" /> },
+  { key: 'health', label: '健康巡检与修复', icon: <Activity className="w-4 h-4" /> },
   { key: 'features', label: '功能总控开关', icon: <ToggleRight className="w-4 h-4" /> },
   { key: 'users', label: '用户账号管理', icon: <Users className="w-4 h-4" /> },
   { key: 'groups', label: '群组与频道', icon: <MessagesSquare className="w-4 h-4" /> },
@@ -174,6 +178,7 @@ export default function App() {
               }}
             />
           )}
+          {tab === 'health' && <HealthWatchdogPage client={client} />}
           {tab === 'features' && <FeatureFlagsPage client={client} />}
           {tab === 'users' && (
             <UsersPage

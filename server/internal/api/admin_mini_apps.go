@@ -120,6 +120,41 @@ func normalizeMiniAppVisibility(v string) (string, bool) {
 	}
 }
 
+func normalizeMiniAppHostingMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "external_url":
+		return "external_url", true
+	case "oss_static":
+		return "oss_static", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeMiniAppRouteMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "enterprise_first":
+		return "enterprise_first", true
+	case "cdn_first":
+		return "cdn_first", true
+	case "proxy_only":
+		return "proxy_only", true
+	default:
+		return "", false
+	}
+}
+
+func validateMiniAppFallbackURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(u, "/api/v1/mini-apps/") {
+		return u, nil
+	}
+	return ValidateMiniAppURL(u)
+}
+
 func (s *Server) broadcastMiniAppsUpdated(ctx context.Context) {
 	if s.hub == nil {
 		return
@@ -180,17 +215,21 @@ func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(app.Visibility, "admin_only") && !isAdmin {
 			continue
 		}
+		app.WSActiveConns = s.getMiniAppWSActiveConns(app.ID)
 		visible = append(visible, app)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": visible})
 }
 
-// handleAdminListMiniApps serves GET /api/v1/admin/mini-apps (returns enabled + disabled).
+// handleAdminListMiniApps serves GET /api/v1/admin/mini-apps (returns enabled + disabled + live ws_active_conns).
 func (s *Server) handleAdminListMiniApps(w http.ResponseWriter, r *http.Request) {
 	apps, err := s.store.ListMiniApps(r.Context(), true)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range apps {
+		apps[i].WSActiveConns = s.getMiniAppWSActiveConns(apps[i].ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": apps})
 }
@@ -214,6 +253,13 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		SortOrder        *int   `json:"sort_order"`
 		UseCompatProxy   *bool  `json:"use_compat_proxy"`
 		AllowInsecureSSL *bool  `json:"allow_insecure_ssl"`
+		HostingMode      string `json:"hosting_mode"`
+		RouteMode        string `json:"route_mode"`
+		FallbackURL      string `json:"fallback_url"`
+		WSRelayEnabled   *bool  `json:"ws_relay_enabled"`
+		WSUpstreamURL    string `json:"ws_upstream_url"`
+		WSMaxConns       *int   `json:"ws_max_conns"`
+		MonthlyQuotaGB   *int   `json:"monthly_quota_gb"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -251,9 +297,36 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "bot_username 需为 3-32 位字母开头、仅含字母/数字/下划线")
 		return
 	}
-	validURL, err := ValidateMiniAppURL(req.URL)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	hostingMode, ok := normalizeMiniAppHostingMode(req.HostingMode)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "hosting_mode 仅支持 external_url / oss_static")
+		return
+	}
+	routeMode, ok := normalizeMiniAppRouteMode(req.RouteMode)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "route_mode 仅支持 enterprise_first / cdn_first / proxy_only")
+		return
+	}
+	var validURL string
+	if strings.TrimSpace(req.URL) != "" {
+		u, err := ValidateMiniAppURL(req.URL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		validURL = u
+	} else if hostingMode != "oss_static" {
+		writeErr(w, http.StatusBadRequest, "小程序链接不能为空")
+		return
+	}
+	fallbackURL, fbErr := validateMiniAppFallbackURL(req.FallbackURL)
+	if fbErr != nil {
+		writeErr(w, http.StatusBadRequest, fbErr.Error())
+		return
+	}
+	wsUpstreamURL, wsErr := ValidateMiniAppWSURL(req.WSUpstreamURL)
+	if wsErr != nil {
+		writeErr(w, http.StatusBadRequest, wsErr.Error())
 		return
 	}
 	openMode, ok := normalizeMiniAppOpenMode(req.OpenMode)
@@ -294,6 +367,18 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 	if req.AllowInsecureSSL != nil {
 		allowInsecureSSL = *req.AllowInsecureSSL
 	}
+	wsRelayEnabled := false
+	if req.WSRelayEnabled != nil {
+		wsRelayEnabled = *req.WSRelayEnabled
+	}
+	wsMaxConns := 200
+	if req.WSMaxConns != nil && *req.WSMaxConns > 0 {
+		wsMaxConns = *req.WSMaxConns
+	}
+	monthlyQuotaGB := 50
+	if req.MonthlyQuotaGB != nil && *req.MonthlyQuotaGB > 0 {
+		monthlyQuotaGB = *req.MonthlyQuotaGB
+	}
 
 	app := &models.MiniApp{
 		Slug:             slug,
@@ -312,6 +397,14 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		SortOrder:        sortOrder,
 		UseCompatProxy:   useCompatProxy,
 		AllowInsecureSSL: allowInsecureSSL,
+		HostingMode:      hostingMode,
+		RouteMode:        routeMode,
+		FallbackURL:      fallbackURL,
+		PkgHistory:       []models.MiniAppPkgVersion{},
+		WSRelayEnabled:   wsRelayEnabled,
+		WSUpstreamURL:    wsUpstreamURL,
+		WSMaxConns:       wsMaxConns,
+		MonthlyQuotaGB:   monthlyQuotaGB,
 	}
 	if err := s.store.CreateMiniApp(r.Context(), app); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -321,6 +414,7 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	app.WSActiveConns = s.getMiniAppWSActiveConns(app.ID)
 	s.recordAdminAction(r, "create_mini_app", "mini_app", strconv.FormatInt(app.ID, 10), app)
 	s.broadcastMiniAppsUpdated(r.Context())
 	writeJSON(w, http.StatusCreated, map[string]any{"mini_app": app})
@@ -355,6 +449,13 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 		SortOrder        *int    `json:"sort_order"`
 		UseCompatProxy   *bool   `json:"use_compat_proxy"`
 		AllowInsecureSSL *bool   `json:"allow_insecure_ssl"`
+		HostingMode      *string `json:"hosting_mode"`
+		RouteMode        *string `json:"route_mode"`
+		FallbackURL      *string `json:"fallback_url"`
+		WSRelayEnabled   *bool   `json:"ws_relay_enabled"`
+		WSUpstreamURL    *string `json:"ws_upstream_url"`
+		WSMaxConns       *int    `json:"ws_max_conns"`
+		MonthlyQuotaGB   *int    `json:"monthly_quota_gb"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -392,13 +493,42 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 		}
 		patched.BotUsername = bu
 	}
-	if req.URL != nil {
-		validURL, uErr := ValidateMiniAppURL(*req.URL)
-		if uErr != nil {
-			writeErr(w, http.StatusBadRequest, uErr.Error())
+	if req.HostingMode != nil {
+		hm, ok := normalizeMiniAppHostingMode(*req.HostingMode)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "hosting_mode 仅支持 external_url / oss_static")
 			return
 		}
-		patched.URL = validURL
+		patched.HostingMode = hm
+	}
+	if req.RouteMode != nil {
+		rm, ok := normalizeMiniAppRouteMode(*req.RouteMode)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "route_mode 仅支持 enterprise_first / cdn_first / proxy_only")
+			return
+		}
+		patched.RouteMode = rm
+	}
+	if req.URL != nil {
+		rawURL := strings.TrimSpace(*req.URL)
+		if rawURL == "" && patched.HostingMode == "oss_static" {
+			patched.URL = ""
+		} else {
+			validURL, uErr := ValidateMiniAppURL(rawURL)
+			if uErr != nil {
+				writeErr(w, http.StatusBadRequest, uErr.Error())
+				return
+			}
+			patched.URL = validURL
+		}
+	}
+	if req.FallbackURL != nil {
+		fb, fbErr := validateMiniAppFallbackURL(*req.FallbackURL)
+		if fbErr != nil {
+			writeErr(w, http.StatusBadRequest, fbErr.Error())
+			return
+		}
+		patched.FallbackURL = fb
 	}
 	if req.IconEmoji != nil {
 		em := strings.TrimSpace(*req.IconEmoji)
@@ -447,6 +577,31 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 	if req.AllowInsecureSSL != nil {
 		patched.AllowInsecureSSL = *req.AllowInsecureSSL
 	}
+	if req.WSRelayEnabled != nil {
+		patched.WSRelayEnabled = *req.WSRelayEnabled
+	}
+	if req.WSUpstreamURL != nil {
+		wsURL, wsErr := ValidateMiniAppWSURL(*req.WSUpstreamURL)
+		if wsErr != nil {
+			writeErr(w, http.StatusBadRequest, wsErr.Error())
+			return
+		}
+		patched.WSUpstreamURL = wsURL
+	}
+	if req.WSMaxConns != nil {
+		if *req.WSMaxConns <= 0 {
+			writeErr(w, http.StatusBadRequest, "ws_max_conns 必须大于 0")
+			return
+		}
+		patched.WSMaxConns = *req.WSMaxConns
+	}
+	if req.MonthlyQuotaGB != nil {
+		if *req.MonthlyQuotaGB <= 0 {
+			writeErr(w, http.StatusBadRequest, "monthly_quota_gb 必须大于 0")
+			return
+		}
+		patched.MonthlyQuotaGB = *req.MonthlyQuotaGB
+	}
 
 	updated, err := s.store.UpdateMiniApp(r.Context(), &patched)
 	if err != nil {
@@ -461,6 +616,7 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	updated.WSActiveConns = s.getMiniAppWSActiveConns(updated.ID)
 	s.recordAdminAction(r, "update_mini_app", "mini_app", strconv.FormatInt(updated.ID, 10), updated)
 	s.broadcastMiniAppsUpdated(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"mini_app": updated})

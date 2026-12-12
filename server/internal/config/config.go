@@ -46,6 +46,8 @@ type Config struct {
 	SMSPassword              string
 	SMSTemplate              string
 	SMSExtNo                 string
+	OSSSyncEnvFile           string
+	MiniAppCDNBaseURL        string
 }
 
 func Load() Config {
@@ -129,6 +131,8 @@ func Load() Config {
 		SMSPassword:              strings.TrimSpace(os.Getenv("SMS_PASSWORD")),
 		SMSTemplate:              strings.TrimSpace(os.Getenv("SMS_TEMPLATE")),
 		SMSExtNo:                 strings.TrimSpace(os.Getenv("SMS_EXTNO")),
+		OSSSyncEnvFile:           strings.TrimSpace(os.Getenv("OSS_SYNC_ENV_FILE")),
+		MiniAppCDNBaseURL:        strings.TrimRight(strings.TrimSpace(getEnv("MINIAPP_CDN_BASE_URL", "https://app.aiwl2027.com")), "/"),
 	}
 }
 

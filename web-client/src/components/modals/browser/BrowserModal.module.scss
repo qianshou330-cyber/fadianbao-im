@@ -607,3 +607,14 @@
     padding-left: 2rem;
   }
 }
+
+.route-switch-button {
+  flex-shrink: 0;
+
+  height: 1.75rem;
+  margin-inline-end: 0.25rem;
+  padding-inline: 0.5rem;
+
+  font-size: 0.75rem;
+  white-space: nowrap;
+}

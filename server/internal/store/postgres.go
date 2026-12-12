@@ -139,6 +139,12 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V43SQL); err != nil {
 		return fmt.Errorf("init v4.3 schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V44TelemetrySQL); err != nil {
+		return fmt.Errorf("init v4.4 telemetry schema: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, migrations.V44MiniAppSQL); err != nil {
+		return fmt.Errorf("init v4.4 miniapp hosting schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{

@@ -99,10 +99,15 @@ type MemoryStore struct {
 	nextChannelAdminLogID int64
 	friendUpdatedAt       map[string]map[string]time.Time           // uid -> peerUID -> updatedAt
 	auditArchive          map[string]models.ArchivedAuditMessage    // messageID -> archived audit row
-	miniApps              map[int64]*models.MiniApp                 // id -> mini app
-	nextMiniAppID         int64
-	pushTokens            map[string]*models.PushDeviceToken        // "uid:type:token" -> device token
-	nextPushTokenID       int64
+	miniApps               map[int64]*models.MiniApp          // id -> mini app
+	nextMiniAppID          int64
+	pushTokens             map[string]*models.PushDeviceToken // "uid:type:token" -> device token
+	nextPushTokenID        int64
+	telemetryIssues        map[int64]*models.TelemetryIssue   // id -> issue
+	telemetryByFingerprint map[string]int64                   // fingerprint -> id
+	nextTelemetryIssueID   int64
+	watchdogRuns           []*models.WatchdogRun              // chronological runs
+	nextWatchdogRunID      int64
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -178,6 +183,11 @@ func NewMemoryStore() *MemoryStore {
 		nextMiniAppID:           2,
 		pushTokens:              make(map[string]*models.PushDeviceToken),
 		nextPushTokenID:         1,
+		telemetryIssues:         make(map[int64]*models.TelemetryIssue),
+		telemetryByFingerprint:  make(map[string]int64),
+		nextTelemetryIssueID:    1,
+		watchdogRuns:            make([]*models.WatchdogRun, 0),
+		nextWatchdogRunID:       1,
 	}
 	return m
 }

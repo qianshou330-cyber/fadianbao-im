@@ -261,6 +261,18 @@ export interface SystemSettings {
 
 export type MiniAppOpenMode = 'inline_webview' | 'fullscreen_webview' | 'external_browser';
 export type MiniAppVisibility = 'all' | 'admin_only';
+export type MiniAppHostingMode = 'external_url' | 'oss_static';
+export type MiniAppRouteMode = 'enterprise_first' | 'cdn_first' | 'proxy_only';
+
+export interface MiniAppPkgHistoryItem {
+  version: number;
+  url: string;
+  sha256: string;
+  file_count: number;
+  size_bytes: number;
+  uploaded_at: string;
+  note?: string;
+}
 
 export interface AdminMiniApp {
   id: number | string;
@@ -280,9 +292,22 @@ export interface AdminMiniApp {
   sort_order: number;
   use_compat_proxy?: boolean;
   allow_insecure_ssl?: boolean;
+  hosting_mode?: MiniAppHostingMode | string;
+  route_mode?: MiniAppRouteMode | string;
+  fallback_url?: string;
+  current_pkg_version?: number;
+  pkg_history?: MiniAppPkgHistoryItem[];
+  ws_relay_enabled?: boolean;
+  ws_upstream_url?: string;
+  ws_max_conns?: number;
+  ws_active_conns?: number;
+  monthly_quota_gb?: number;
+  used_bytes_month?: number;
   created_at?: string;
   updated_at?: string;
 }
+
+export type MiniApp = AdminMiniApp;
 
 export interface UpsertMiniAppPayload {
   slug?: string;
@@ -301,6 +326,124 @@ export interface UpsertMiniAppPayload {
   sort_order: number;
   use_compat_proxy: boolean;
   allow_insecure_ssl: boolean;
+  hosting_mode?: MiniAppHostingMode;
+  route_mode?: MiniAppRouteMode;
+  fallback_url?: string;
+  ws_relay_enabled?: boolean;
+  ws_upstream_url?: string;
+  ws_max_conns?: number;
+  monthly_quota_gb?: number;
+}
+
+export interface UploadMiniAppPackageResponse {
+  ok?: boolean;
+  item?: AdminMiniApp;
+  mini_app?: AdminMiniApp;
+  app?: AdminMiniApp;
+  version?: number;
+  url?: string;
+  fallback_url?: string;
+  sha256?: string;
+  file_count?: number;
+  size_bytes?: number;
+  pkg?: MiniAppPkgHistoryItem;
+  message?: string;
+}
+
+export interface RollbackMiniAppPackageResponse {
+  ok?: boolean;
+  item?: AdminMiniApp;
+  mini_app?: AdminMiniApp;
+  app?: AdminMiniApp;
+  version?: number;
+  url?: string;
+  fallback_url?: string;
+  message?: string;
+}
+
+export type HealthStatusLevel = 'healthy' | 'degraded' | 'down' | 'unknown' | string;
+export type HealthIssueStatus = 'open' | 'resolved' | 'ignored';
+export type HealthIssueSeverity = 'P0' | 'P1' | 'P2' | string;
+
+export interface HealthProbeCheckItem {
+  name?: string;
+  ok?: boolean;
+  status?: HealthStatusLevel;
+  latency_ms?: number;
+  detail?: string;
+  message?: string;
+}
+
+export interface HealthProbeRun {
+  id?: number | string;
+  run_type?: 'protocol' | 'playwright' | string;
+  probe_type?: string;
+  kind?: string;
+  status: HealthStatusLevel;
+  ok?: boolean;
+  latency_ms?: number;
+  duration_ms?: number;
+  started_at?: string;
+  finished_at?: string;
+  created_at?: string;
+  timestamp?: string;
+  summary?: string;
+  error?: string;
+  checks?: Record<string, HealthProbeCheckItem | boolean | string> | HealthProbeCheckItem[];
+  checks_json?: string;
+}
+
+export interface HealthComponentStatus {
+  key?: string;
+  name?: string;
+  label?: string;
+  status: HealthStatusLevel;
+  ok?: boolean;
+  latency_ms?: number;
+  detail?: string;
+  message?: string;
+  checked_at?: string;
+}
+
+export interface HealthOverview {
+  status: HealthStatusLevel;
+  uptime_24h_pct: number;
+  open_p0: number;
+  open_p1: number;
+  open_p2: number;
+  total_open_issues: number;
+  latest_protocol_run?: HealthProbeRun | null;
+  latest_playwright_run?: HealthProbeRun | null;
+  recent_runs: HealthProbeRun[];
+  components: HealthComponentStatus[] | Record<string, HealthComponentStatus | string>;
+  updated_at?: string;
+}
+
+export interface HealthIssue {
+  id: number;
+  fingerprint: string;
+  severity: HealthIssueSeverity;
+  platform: string;
+  version?: string;
+  app_version?: string;
+  category: string;
+  message: string;
+  sanitized_message?: string;
+  stack_sample?: string;
+  route_hint?: string;
+  suggested_fix?: string;
+  root_cause?: string;
+  hot_updatable?: boolean;
+  can_hot_update?: boolean;
+  fix_delivery?: string;
+  occurrences: number;
+  count?: number;
+  status: HealthIssueStatus | string;
+  first_seen_at?: string;
+  last_seen_at?: string;
+  resolved_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export type AnnouncementChannel = 'service_777000' | 'groups' | 'both';
@@ -992,6 +1135,92 @@ export class AdminApiClient {
     return this.req<{ ok?: boolean }>(
       'DELETE',
       `/api/v1/admin/mini-apps/${encodeURIComponent(String(id))}`,
+    );
+  }
+
+  uploadMiniAppPackage(
+    id: number | string,
+    file: File,
+    note?: string,
+    onProgress?: (pct: number) => void,
+  ): Promise<UploadMiniAppPackageResponse> {
+    const form = new FormData();
+    form.append('file', file);
+    if (note && note.trim()) {
+      form.append('note', note.trim());
+    }
+    const targetUrl = this.url(`/api/v1/admin/mini-apps/${encodeURIComponent(String(id))}/upload-package`);
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', targetUrl, true);
+      if (this.token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        if (onProgress) onProgress(100);
+        let data: UploadMiniAppPackageResponse & { error?: string } = {};
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        } catch {
+          data = {};
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(data.error || `静态包上传失败 (HTTP ${xhr.status})`));
+          return;
+        }
+        resolve(data);
+      };
+      xhr.onerror = () => {
+        reject(new Error('静态包上传网络中断，请稍后重试'));
+      };
+      xhr.send(form);
+    });
+  }
+
+  rollbackMiniAppPackage(id: number | string, version: number) {
+    return this.req<RollbackMiniAppPackageResponse>(
+      'POST',
+      `/api/v1/admin/mini-apps/${encodeURIComponent(String(id))}/rollback`,
+      { version },
+    );
+  }
+
+  getHealthOverview() {
+    return this.req<HealthOverview>('GET', '/api/v1/admin/health/overview');
+  }
+
+  async listHealthIssues(params?: {
+    status?: string;
+    platform?: string;
+    severity?: string;
+  }): Promise<{ issues: HealthIssue[] }> {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.platform && params.platform !== 'all') qs.set('platform', params.platform);
+    if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await this.req<{ issues?: HealthIssue[]; items?: HealthIssue[] }>(
+      'GET',
+      `/api/v1/admin/health/issues${suffix}`,
+    );
+    const issues = Array.isArray(res.issues)
+      ? res.issues
+      : Array.isArray(res.items)
+        ? res.items
+        : [];
+    return { issues };
+  }
+
+  updateHealthIssueStatus(id: number, status: HealthIssueStatus) {
+    return this.req<{ ok?: boolean; issue?: HealthIssue }>(
+      'PATCH',
+      `/api/v1/admin/health/issues/${encodeURIComponent(String(id))}`,
+      { status },
     );
   }
 

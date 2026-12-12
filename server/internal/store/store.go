@@ -374,6 +374,14 @@ type Store interface {
 	UpsertPushDeviceToken(ctx context.Context, tok *models.PushDeviceToken) error
 	DeletePushDeviceToken(ctx context.Context, uid string, tokenType int, token string) error
 	ListPushDeviceTokens(ctx context.Context, uid string) ([]models.PushDeviceToken, error)
+
+	// v4.4 (Round 8): Self-healing telemetry, watchdog probe runs & Mini-App WSS relay metering
+	UpsertTelemetryIssue(ctx context.Context, issue *models.TelemetryIssue) (*models.TelemetryIssue, bool, error)
+	ListTelemetryIssues(ctx context.Context, status, platform, severity string, limit int) ([]models.TelemetryIssue, error)
+	UpdateTelemetryIssueStatus(ctx context.Context, id int64, status string) (*models.TelemetryIssue, error)
+	CreateWatchdogRun(ctx context.Context, run *models.WatchdogRun) (*models.WatchdogRun, error)
+	ListWatchdogRuns(ctx context.Context, limit int) ([]models.WatchdogRun, error)
+	AddMiniAppRelayBytes(ctx context.Context, id int64, monthKey string, delta int64) (int64, error)
 }
 
 func DefaultSettings() models.SystemSettings {

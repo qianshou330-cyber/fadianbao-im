@@ -69,12 +69,12 @@ import {
   serverEntitiesToApiEntities,
 } from './mappers';
 import {
-  buildMiniAppProxyUrl,
   getInlineMiniAppSvg,
   getMiniAppByBotId,
   getMiniAppDisplayName,
   type GoMiniApp,
   isMiniAppFullscreenMode,
+  resolveMiniAppRoutes,
   setMiniAppHiddenLocally,
   syncMiniAppsCatalog,
 } from './miniApps';
@@ -4483,10 +4483,9 @@ export async function dispatchFdbMethod(
       }
 
       const apiBase = getServerBaseUrl();
-      const shouldUseCompatProxy = Boolean(app && app.use_compat_proxy !== false && apiBase);
-      const resolvedUrl = shouldUseCompatProxy
-        ? buildMiniAppProxyUrl(app!, apiBase, fdbClient.token)
-        : targetUrl;
+      const routeConfig = resolveMiniAppRoutes(app, targetUrl, apiBase, fdbClient.token);
+      const resolvedUrl = routeConfig.initialRoute.url || targetUrl;
+      const isSameOrigin = Boolean(routeConfig.initialRoute.isSameOrigin);
 
       const isFs = Boolean(p?.isFullscreen || p?.mode === 'fullscreen' || isMiniAppFullscreenMode(app?.open_mode));
       return {
@@ -4495,7 +4494,7 @@ export async function dispatchFdbMethod(
         queryId: `fdb_wa_${Date.now()}`,
         isFullscreen: isFs,
         isFullScreen: isFs,
-        isSameOrigin: shouldUseCompatProxy,
+        isSameOrigin,
       };
     }
 

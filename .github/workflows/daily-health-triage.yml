@@ -1,0 +1,341 @@
+name: Daily Automated Health & Root-Cause Triage
+
+on:
+  schedule:
+    # Daily at 09:00 UTC+8 (01:00 UTC)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: daily-health-triage
+  cancel-in-progress: true
+
+jobs:
+  health-triage:
+    name: Daily Health Watchdog & Root-Cause Triage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run health inspection & generate sanitized triage report
+        id: triage
+        env:
+          FDB_ADMIN_API_BASE: ${{ secrets.FDB_ADMIN_API_BASE }}
+          FDB_ADMIN_USER: ${{ secrets.FDB_ADMIN_USER }}
+          FDB_ADMIN_PASS: ${{ secrets.FDB_ADMIN_PASS }}
+        run: |
+          python3 - <<'PYEOF'
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          output_path = os.environ.get("GITHUB_OUTPUT", "")
+
+          def write_summary(md: str) -> None:
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(md + "\n")
+              print(md)
+
+          def set_output(k: str, v: str) -> None:
+              if output_path:
+                  with open(output_path, "a", encoding="utf-8") as f:
+                      f.write(f"{k}={v}\n")
+
+          def sanitize(text: str, max_len: int = 400) -> str:
+              if not text:
+                  return ""
+              s = str(text)
+              # Redact Alibaba Cloud AccessKey IDs
+              s = re.sub(r"LTAI[A-Za-z0-9]{10,24}", "[REDACTED_AK]", s)
+              # Redact JWTs
+              s = re.sub(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "[REDACTED_JWT]", s)
+              # Redact Bearer/Basic headers
+              s = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 [REDACTED]", s, flags=re.IGNORECASE)
+              # Redact sensitive query/body values
+              s = re.sub(
+                  r"([?&\"'\s](?:token|fdb_proxy_token|access_token|refresh_token|sig|password|passwd|secret|api_key|ak|sk)\s*[=:]\s*[\"']?)([^&\s\"',;)}]+)",
+                  r"\1[REDACTED]",
+                  s,
+                  flags=re.IGNORECASE,
+              )
+              # Redact emails
+              s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", s)
+              # Redact China mobile numbers
+              s = re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[REDACTED_PHONE]", s)
+              # Redact IPv4 addresses
+              s = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[REDACTED_IP]", s)
+              s = re.sub(r"\s+", " ", s).strip()
+              if len(s) > max_len:
+                  return s[:max_len] + "…"
+              return s
+
+          api_base = (os.environ.get("FDB_ADMIN_API_BASE") or "").strip().rstrip("/")
+          admin_user = (os.environ.get("FDB_ADMIN_USER") or "").strip()
+          admin_pass = (os.environ.get("FDB_ADMIN_PASS") or "").strip()
+
+          if not api_base or not admin_user or not admin_pass:
+              write_summary(
+                  "### 每日健康巡检已跳过（未配置 Secrets）\n\n"
+                  "尚未在仓库 Secrets 中配置完整的 `FDB_ADMIN_API_BASE`、`FDB_ADMIN_USER`、`FDB_ADMIN_PASS`，本次巡检安全退出。"
+              )
+              set_output("needs_issue", "false")
+              sys.exit(0)
+
+          def http_json(method: str, url: str, token: str = "", payload=None, timeout: int = 20):
+              headers = {"Accept": "application/json", "User-Agent": "FaDianBao-Daily-Health-Triage/1.0"}
+              body = None
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(payload).encode("utf-8")
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(url, data=body, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  raw = resp.read().decode("utf-8", errors="replace")
+                  return json.loads(raw) if raw.strip() else {}
+
+          now_cst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+          date_label = now_cst.strftime("%Y-%m-%d")
+          time_label = now_cst.strftime("%Y-%m-%d %H:%M:%S UTC+8")
+
+          try:
+              login_res = http_json(
+                  "POST",
+                  f"{api_base}/api/v1/auth/login",
+                  payload={
+                      "username": admin_user,
+                      "password": admin_pass,
+                      "device_name": "GitHub Actions Daily Health Triage",
+                      "platform": "admin_web",
+                  },
+              )
+              token = str(login_res.get("token") or "").strip()
+              if not token:
+                  raise RuntimeError("管理端登录未返回有效令牌")
+
+              overview = http_json("GET", f"{api_base}/api/v1/admin/health/overview", token=token)
+              issues_res = http_json("GET", f"{api_base}/api/v1/admin/health/issues?status=open", token=token)
+          except Exception as exc:
+              err_text = sanitize(str(exc), 240)
+              report_md = (
+                  f"## 发电报每日健康巡检告警（{date_label}）\n\n"
+                  f"> 巡检时间：{time_label}\n\n"
+                  f"### 巡检接口连接异常\n\n"
+                  f"每日巡检任务在拉取管理后台健康概览时发生异常：`{err_text}`\n\n"
+                  f"### 建议排查步骤\n"
+                  f"1. 检查主站网关与后端 API 服务存活状态。\n"
+                  f"2. 确认 Secrets 中的巡检管理员账号具备管理员权限且凭据未过期。\n"
+                  f"3. 检查管理后台「健康巡检与修复」页面确认 5 分钟协议探针是否持续运行。\n\n"
+                  f"---\n"
+                  f"_本工单由每日自动巡检工作流生成，仅作根因定位与修复建议，绝不自动修改生产代码。_\n"
+              )
+              with open("/tmp/health_triage_report.md", "w", encoding="utf-8") as f:
+                  f.write(report_md)
+              set_output("needs_issue", "true")
+              set_output("issue_title", "[Auto Watchdog] 发电报 24×7 健康巡检诊断与修复建议")
+              write_summary(report_md)
+              sys.exit(0)
+
+          status_raw = str(overview.get("status") or "unknown").lower().strip()
+          try:
+              uptime_pct = float(overview.get("uptime_24h_pct", 100.0))
+          except (TypeError, ValueError):
+              uptime_pct = 100.0
+          open_p0 = int(overview.get("open_p0") or 0)
+          open_p1 = int(overview.get("open_p1") or 0)
+          open_p2 = int(overview.get("open_p2") or 0)
+          total_open = int(overview.get("total_open_issues") or (open_p0 + open_p1 + open_p2))
+
+          issues = issues_res.get("issues") or issues_res.get("items") or []
+          if not isinstance(issues, list):
+              issues = []
+
+          critical_issues = [
+              it for it in issues
+              if str(it.get("severity") or "").upper() in ("P0", "P1")
+          ]
+
+          is_healthy = (
+              status_raw in ("healthy", "ok", "normal")
+              and uptime_pct >= 99.5
+              and open_p0 == 0
+              and open_p1 == 0
+              and len(critical_issues) == 0
+          )
+
+          def fmt_run(run):
+              if not isinstance(run, dict):
+                  return "暂无记录"
+              st = sanitize(str(run.get("status") or ("ok" if run.get("ok") else "unknown")), 24)
+              lat = run.get("latency_ms", run.get("duration_ms"))
+              lat_str = f"{int(lat)} ms" if isinstance(lat, (int, float)) else "-"
+              ts = sanitize(str(run.get("finished_at") or run.get("created_at") or run.get("timestamp") or "-"), 32)
+              return f"`{st}` · {lat_str} · {ts}"
+
+          def is_hot_updatable(it) -> bool:
+              if isinstance(it.get("hot_updatable"), bool):
+                  return it["hot_updatable"]
+              if isinstance(it.get("can_hot_update"), bool):
+                  return it["can_hot_update"]
+              plat = str(it.get("platform") or "").lower()
+              return plat in ("web", "admin", "server", "watchdog")
+
+          if is_healthy:
+              ok_md = (
+                  f"### 发电报每日健康巡检通过（{date_label}）\n\n"
+                  f"- 巡检时间：{time_label}\n"
+                  f"- 系统状态：`{status_raw}`\n"
+                  f"- 24 小时可用率：`{uptime_pct:.2f}%`\n"
+                  f"- 未解决异常：P0=`{open_p0}` / P1=`{open_p1}` / P2=`{open_p2}`（共 `{total_open}` 条）\n"
+                  f"- 5 分钟协议探针：{fmt_run(overview.get('latest_protocol_run'))}\n"
+                  f"- 30 分钟浏览器巡检：{fmt_run(overview.get('latest_playwright_run'))}\n\n"
+                  f"系统运行健康，无需创建或更新告警工单。"
+              )
+              write_summary(ok_md)
+              set_output("needs_issue", "false")
+              sys.exit(0)
+
+          # Build sanitized Chinese diagnostic Markdown report
+          lines = [
+              f"## 发电报 24×7 每日健康巡检诊断报告（{date_label}）",
+              "",
+              f"> 最近刷新时间：{time_label}",
+              "",
+              "### 1. 系统运行态势概览",
+              "",
+              "| 指标 | 当前状态 |",
+              "| --- | --- |",
+              f"| 综合健康状态 | `{sanitize(status_raw, 32)}` |",
+              f"| 24 小时可用率 | **{uptime_pct:.2f}%**（SLA 阈值 99.50%） |",
+              f"| 未解决异常统计 | P0: **{open_p0}** · P1: **{open_p1}** · P2: **{open_p2}**（合计 {total_open}） |",
+              f"| 5 分钟协议探针 | {fmt_run(overview.get('latest_protocol_run'))} |",
+              f"| 30 分钟真实浏览器巡检 | {fmt_run(overview.get('latest_playwright_run'))} |",
+              "",
+          ]
+
+          components = overview.get("components")
+          comp_rows = []
+          if isinstance(components, list):
+              for c in components:
+                  if isinstance(c, dict):
+                      name = sanitize(str(c.get("label") or c.get("name") or c.get("key") or "组件"), 48)
+                      st = sanitize(str(c.get("status") or ("ok" if c.get("ok") else "unknown")), 24)
+                      lat = c.get("latency_ms")
+                      lat_str = f"{int(lat)} ms" if isinstance(lat, (int, float)) else "-"
+                      comp_rows.append(f"| {name} | `{st}` | {lat_str} |")
+          elif isinstance(components, dict):
+              for k, v in components.items():
+                  if isinstance(v, dict):
+                      name = sanitize(str(v.get("label") or v.get("name") or k), 48)
+                      st = sanitize(str(v.get("status") or ("ok" if v.get("ok") else "unknown")), 24)
+                      lat = v.get("latency_ms")
+                      lat_str = f"{int(lat)} ms" if isinstance(lat, (int, float)) else "-"
+                      comp_rows.append(f"| {name} | `{st}` | {lat_str} |")
+                  else:
+                      comp_rows.append(f"| {sanitize(str(k), 48)} | `{sanitize(str(v), 24)}` | - |")
+
+          if comp_rows:
+              lines.extend([
+                  "### 2. 核心组件健康状态",
+                  "",
+                  "| 组件 | 状态 | 耗时 |",
+                  "| --- | --- | --- |",
+                  *comp_rows,
+                  "",
+              ])
+
+          lines.extend([
+              "### 3. 待处理高优异常（P0 / P1）与根因修复建议",
+              "",
+          ])
+
+          if not critical_issues:
+              lines.append("当前无未解决的 P0 / P1 异常，本次工单因 24 小时可用率或系统状态降级触发，请重点检查探针记录与链路延迟。")
+          else:
+              lines.extend([
+                  "| 级别 | 端侧 / 版本 | 分类 | 频次 | 发布方式 | 脱敏异常摘要 |",
+                  "| --- | --- | --- | --- | --- | --- |",
+              ])
+              for it in critical_issues[:20]:
+                  sev = sanitize(str(it.get("severity") or "P1").upper(), 8)
+                  plat = sanitize(str(it.get("platform") or "-"), 24)
+                  ver = sanitize(str(it.get("version") or it.get("app_version") or "-"), 24)
+                  cat = sanitize(str(it.get("category") or "runtime"), 32)
+                  occ = int(it.get("occurrences") or it.get("count") or 1)
+                  delivery = "⚡ 可热更新秒级修复" if is_hot_updatable(it) else "📦 需客户端发版"
+                  msg = sanitize(str(it.get("sanitized_message") or it.get("message") or "-"), 120).replace("|", "\\|")
+                  lines.append(f"| **{sev}** | {plat} `v{ver}` | `{cat}` | {occ} | {delivery} | {msg} |")
+
+              lines.append("")
+              lines.append("#### 逐项根因诊断与建议修复方案")
+              lines.append("")
+              for idx, it in enumerate(critical_issues[:15], start=1):
+                  sev = sanitize(str(it.get("severity") or "P1").upper(), 8)
+                  fp = sanitize(str(it.get("fingerprint") or "-"), 64)
+                  plat = sanitize(str(it.get("platform") or "-"), 24)
+                  route = sanitize(str(it.get("route_hint") or "-"), 120)
+                  delivery = "可热更新秒级修复" if is_hot_updatable(it) else "需客户端发版"
+                  msg = sanitize(str(it.get("sanitized_message") or it.get("message") or "-"), 260)
+                  fix = sanitize(
+                      str(it.get("suggested_fix") or it.get("root_cause") or "请登录管理后台「健康巡检与修复」查看完整脱敏堆栈并人工确认修复方案。"),
+                      400,
+                  )
+                  lines.extend([
+                      f"{idx}. **[{sev}]** `{plat}` · 指纹 `{fp}` · _{delivery}_",
+                      f"   - 脱敏摘要：{msg}",
+                      f"   - 路由线索：`{route}`",
+                      f"   - 修复建议：{fix}",
+                  ])
+
+          lines.extend([
+              "",
+              "---",
+              "_本工单由每日自动巡检工作流生成，所有异常摘要均已经过脱敏过滤（不含真实 IP、凭据、手机号或隐私内容）。本流程仅作根因定位与人工修复参考，绝不自动修改或提交生产代码。_",
+          ])
+
+          report_md = "\n".join(lines) + "\n"
+          with open("/tmp/health_triage_report.md", "w", encoding="utf-8") as f:
+              f.write(report_md)
+
+          set_output("needs_issue", "true")
+          set_output("issue_title", "[Auto Watchdog] 发电报 24×7 健康巡检诊断与修复建议")
+          write_summary(report_md)
+          PYEOF
+
+      - name: Open or update deduplicated auto-watchdog GitHub Issue
+        if: steps.triage.outputs.needs_issue == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_TITLE: ${{ steps.triage.outputs.issue_title }}
+        run: |
+          gh label create "auto-watchdog" \
+            --description "Automated daily health & root-cause triage report" \
+            --color "d93f0b" 2>/dev/null || true
+
+          EXISTING_ISSUE="$(gh issue list \
+            --label "auto-watchdog" \
+            --state open \
+            --limit 1 \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          if [ -n "$EXISTING_ISSUE" ]; then
+            echo "Updating existing deduplicated issue #$EXISTING_ISSUE"
+            gh issue edit "$EXISTING_ISSUE" \
+              --title "$ISSUE_TITLE" \
+              --body-file /tmp/health_triage_report.md
+          else
+            echo "Creating new auto-watchdog triage issue"
+            gh issue create \
+              --title "$ISSUE_TITLE" \
+              --label "auto-watchdog" \
+              --body-file /tmp/health_triage_report.md
+          fi

@@ -5,6 +5,40 @@ import { resolveMediaUrl } from './endpointRouter';
 import { goUserIdToTgId } from './idMap';
 import { registerAvatarUrls, registerMediaUrl } from './mappers';
 
+export type MiniAppHostingMode = 'external_url' | 'oss_static';
+export type MiniAppRouteMode = 'enterprise_first' | 'cdn_first' | 'proxy_only';
+export type MiniAppRouteId = 'primary' | 'fallback' | 'proxy';
+
+export interface MiniAppRouteOption {
+  id: MiniAppRouteId;
+  label: string;
+  url: string;
+  isSameOrigin?: boolean;
+}
+
+export interface MiniAppRouteConfig {
+  appId: string;
+  routeMode: MiniAppRouteMode;
+  primaryUrl: string;
+  fallbackUrl?: string;
+  proxyUrl?: string;
+  routes: MiniAppRouteOption[];
+  initialRoute: MiniAppRouteOption;
+  wsRelayEnabled: boolean;
+  wsRelayUrl?: string;
+}
+
+export interface FdbNetworkBridgePayload {
+  type: 'fdb:network_bridge';
+  activeRoute: MiniAppRouteId;
+  activeRouteLabel: string;
+  routeMode: MiniAppRouteMode;
+  fallbackUrl: string;
+  wsRelayUrl: string;
+  wsRelayEnabled: boolean;
+  appId: string;
+}
+
 export interface GoMiniApp {
   id: number | string;
   slug?: string;
@@ -25,6 +59,13 @@ export interface GoMiniApp {
   enabled?: boolean;
   use_compat_proxy?: boolean;
   allow_insecure_ssl?: boolean;
+  hosting_mode?: StringAutocomplete<MiniAppHostingMode>;
+  route_mode?: StringAutocomplete<MiniAppRouteMode>;
+  fallback_url?: string;
+  current_pkg_version?: number;
+  ws_relay_enabled?: boolean;
+  ws_relay_url?: string;
+  ws_upstream_url?: string;
 }
 
 export const DEFAULT_MINI_APP_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 5.5C4 4.67 4.67 4 5.5 4H9.5C10.33 4 11 4.67 11 5.5V9.5C11 10.33 10.33 11 9.5 11H5.5C4.67 11 4 10.33 4 9.5V5.5ZM13 5.5C13 4.67 13.67 4 14.5 4H18.5C19.33 4 20 4.67 20 5.5V9.5C20 10.33 19.33 11 18.5 11H14.5C13.67 11 13 10.33 13 9.5V5.5ZM4 14.5C4 13.67 4.67 13 5.5 13H9.5C10.33 13 11 13.67 11 14.5V18.5C11 19.33 10.33 20 9.5 20H5.5C4.67 20 4 19.33 4 18.5V14.5ZM13 14.5C13 13.67 13.67 13 14.5 13H18.5C19.33 13 20 13.67 20 14.5V18.5C20 19.33 19.33 20 18.5 20H14.5C13.67 20 13 19.33 13 18.5V14.5Z" fill="#fff"/></svg>';
@@ -35,6 +76,8 @@ const miniAppsByBotId = new Map<string, GoMiniApp>();
 const miniAppsByAppId = new Map<string, GoMiniApp>();
 const inlineSvgByDocId = new Map<string, string>();
 const hiddenBotIdsLocally = new Set<string>();
+const activeBridgeByAppId = new Map<string, FdbNetworkBridgePayload>();
+let latestActiveBridge: FdbNetworkBridgePayload | undefined;
 
 export function getMiniAppDisplayName(app: GoMiniApp): string {
   return (app.title || app.short_name || app.name || app.slug || '应用中心').trim();
@@ -71,6 +114,130 @@ export function buildMiniAppProxyUrl(app: GoMiniApp, apiBaseUrl: string, token?:
     return `${basePath}?fdb_proxy_token=${encodeURIComponent(cleanToken)}`;
   }
   return basePath;
+}
+
+export function normalizeMiniAppRouteMode(app?: GoMiniApp): MiniAppRouteMode {
+  const raw = String(app?.route_mode || '').trim().toLowerCase();
+  if (raw === 'enterprise_first' || raw === 'cdn_first' || raw === 'proxy_only') {
+    return raw;
+  }
+  if ((app?.fallback_url || '').trim()) {
+    return 'enterprise_first';
+  }
+  if (app?.use_compat_proxy === false) {
+    return 'enterprise_first';
+  }
+  return 'proxy_only';
+}
+
+export function buildMiniAppWsRelayUrl(
+  app: GoMiniApp | undefined,
+  apiBaseUrl: string,
+  token?: string,
+): string | undefined {
+  if (!app || !app.ws_relay_enabled) return undefined;
+  const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
+  const wsBase = cleanBase
+    .replace(/^https:\/\//i, 'wss://')
+    .replace(/^http:\/\//i, 'ws://');
+  const cleanToken = (token || '').trim();
+
+  const rawRelay = (app.ws_relay_url || '').trim();
+  let resolved = '';
+  if (rawRelay) {
+    if (/^wss?:\/\//i.test(rawRelay)) {
+      resolved = rawRelay;
+    } else if (rawRelay.startsWith('/') && wsBase) {
+      resolved = `${wsBase}${rawRelay}`;
+    } else if (/^https?:\/\//i.test(rawRelay)) {
+      resolved = rawRelay.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+    }
+  } else if (wsBase) {
+    resolved = `${wsBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/ws-relay`;
+  }
+
+  if (!resolved) return undefined;
+  if (cleanToken && !resolved.includes('token=')) {
+    const sep = resolved.includes('?') ? '&' : '?';
+    return `${resolved}${sep}token=${encodeURIComponent(cleanToken)}`;
+  }
+  return resolved;
+}
+
+export function resolveMiniAppRoutes(
+  app: GoMiniApp | undefined,
+  fallbackTargetUrl: string,
+  apiBaseUrl: string,
+  token?: string,
+): MiniAppRouteConfig {
+  const routeMode = normalizeMiniAppRouteMode(app);
+  const primaryUrl = (app?.url || fallbackTargetUrl || '').trim();
+  const fallbackUrl = (app?.fallback_url || '').trim() || undefined;
+  const shouldBuildProxy = Boolean(
+    app && apiBaseUrl && (app.use_compat_proxy !== false || routeMode === 'proxy_only'),
+  );
+  const proxyUrl = shouldBuildProxy ? buildMiniAppProxyUrl(app!, apiBaseUrl, token) : undefined;
+
+  const routes: MiniAppRouteOption[] = [];
+  const seenUrls = new Set<string>();
+  const pushRoute = (opt: MiniAppRouteOption) => {
+    if (!opt.url || seenUrls.has(opt.url)) return;
+    seenUrls.add(opt.url);
+    routes.push(opt);
+  };
+
+  if (primaryUrl) {
+    pushRoute({ id: 'primary', label: '主线路', url: primaryUrl, isSameOrigin: false });
+  }
+  if (fallbackUrl) {
+    pushRoute({ id: 'fallback', label: '高速分发', url: fallbackUrl, isSameOrigin: false });
+  }
+  if (proxyUrl) {
+    pushRoute({ id: 'proxy', label: '兼容线路', url: proxyUrl, isSameOrigin: true });
+  }
+
+  const findById = (id: MiniAppRouteId) => routes.find((r) => r.id === id);
+  let initialRoute: MiniAppRouteOption | undefined;
+  if (routeMode === 'enterprise_first') {
+    initialRoute = findById('primary') || findById('fallback') || findById('proxy');
+  } else if (routeMode === 'cdn_first') {
+    initialRoute = findById('fallback') || findById('primary') || findById('proxy');
+  } else {
+    initialRoute = findById('proxy') || findById('fallback') || findById('primary');
+  }
+
+  if (!initialRoute) {
+    initialRoute = { id: 'primary', label: '主线路', url: primaryUrl || fallbackTargetUrl, isSameOrigin: false };
+    routes.push(initialRoute);
+  }
+
+  const wsRelayEnabled = Boolean(app?.ws_relay_enabled);
+  const wsRelayUrl = buildMiniAppWsRelayUrl(app, apiBaseUrl, token);
+
+  return {
+    appId: app ? String(app.id) : '',
+    routeMode,
+    primaryUrl: primaryUrl || initialRoute.url,
+    fallbackUrl,
+    proxyUrl,
+    routes,
+    initialRoute,
+    wsRelayEnabled,
+    wsRelayUrl,
+  };
+}
+
+export function publishFdbNetworkBridgeState(payload: FdbNetworkBridgePayload): void {
+  latestActiveBridge = payload;
+  if (payload.appId) {
+    activeBridgeByAppId.set(payload.appId, payload);
+  }
+  if (typeof window !== 'undefined') {
+    (window as unknown as Record<string, unknown>).FdbNetworkBridge = {
+      getCurrent: () => latestActiveBridge,
+      getByAppId: (appId: string | number) => activeBridgeByAppId.get(String(appId)),
+    };
+  }
 }
 
 export function getMiniAppByAppId(appId?: number | string): GoMiniApp | undefined {
@@ -217,6 +384,10 @@ export function syncMiniAppsCatalog(
       showSide ? 1 : 0,
       app.open_mode || 'inline_webview',
       proxyFlag,
+      app.route_mode || '',
+      app.fallback_url || '',
+      String(app.current_pkg_version || 0),
+      app.ws_relay_enabled ? 1 : 0,
     ].join(':'));
   }
 

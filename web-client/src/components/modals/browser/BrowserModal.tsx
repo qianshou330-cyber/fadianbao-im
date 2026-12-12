@@ -30,7 +30,7 @@ import { copyTextToClipboard } from '../../../util/clipboard';
 import { getColorLuma } from '../../../util/colors';
 import { formatPercent } from '../../../util/text/textFormat';
 import windowSize from '../../../util/windowSize';
-import { getMiniAppOriginalUrl } from '../../../api/fadianbao/miniApps';
+import { getMiniAppOriginalUrl, type MiniAppRouteId } from '../../../api/fadianbao/miniApps';
 
 import useInterval from '../../../hooks/schedulers/useInterval';
 import useAppLayout from '../../../hooks/useAppLayout';
@@ -50,7 +50,7 @@ import Modal from '../../ui/Modal';
 import InstantViewTab from './InstantViewTab';
 import MinimizedBrowserModal from './MinimizedBrowserModal';
 import MoreAppsTabContent from './MoreAppsTabContent';
-import WebAppTab from './WebAppTab';
+import WebAppTab, { type MiniAppRouteHeaderInfo } from './WebAppTab';
 
 import styles from './BrowserModal.module.scss';
 
@@ -285,6 +285,15 @@ const BrowserModal = ({
   const sendEventCallbackRef = useRef<((event: WebAppOutboundEvent) => void) | null>(null);
   // eslint-disable-next-line no-null/no-null
   const reloadFrameCallbackRef = useRef<((url: string) => void) | null>(null);
+  // eslint-disable-next-line no-null/no-null
+  const switchRouteCallbackRef = useRef<((targetRouteId?: MiniAppRouteId) => void) | null>(null);
+  const [activeRouteInfo, setActiveRouteInfo] = useState<MiniAppRouteHeaderInfo>();
+
+  useEffect(() => {
+    if (!isOpen || !activeWebApp) {
+      setActiveRouteInfo(undefined);
+    }
+  }, [isOpen, activeWebApp]);
 
   const registerSendEventCallback = useLastCallback((callback: (event: WebAppOutboundEvent) => void) => {
     sendEventCallbackRef.current = callback;
@@ -303,6 +312,21 @@ const BrowserModal = ({
   const reloadFrame = useLastCallback((url: string) => {
     if (reloadFrameCallbackRef.current) {
       reloadFrameCallbackRef.current(url);
+    }
+  });
+
+  const registerSwitchRouteCallback = useLastCallback((callback: (targetRouteId?: MiniAppRouteId) => void) => {
+    switchRouteCallbackRef.current = callback;
+  });
+
+  const handleRouteInfoChange = useLastCallback((info?: MiniAppRouteHeaderInfo) => {
+    setActiveRouteInfo(info);
+  });
+
+  const handleSwitchRouteClick = useLastCallback(() => {
+    handleContextMenuClose();
+    if (switchRouteCallbackRef.current) {
+      switchRouteCallbackRef.current();
     }
   });
 
@@ -455,6 +479,11 @@ const BrowserModal = ({
   function renderWebAppMenuItems() {
     return (
       <>
+        {activeRouteInfo && activeRouteInfo.routeCount > 1 && (
+          <MenuItem icon="replace-round" onClick={handleSwitchRouteClick}>
+            {`切换线路（${activeRouteInfo.activeLabel}）`}
+          </MenuItem>
+        )}
         {activeWebApp?.url && (
           <MenuItem icon="open-in-new-tab" onClick={handleOpenWebAppExternal}>新窗口打开</MenuItem>
         )}
@@ -768,6 +797,22 @@ const BrowserModal = ({
         {activeBrowserTab && renderMoreMenu()}
 
         <div className={styles.toolBar}>
+          {!isMoreAppsTabActive && activeWebApp && activeRouteInfo && activeRouteInfo.routeCount > 1 && (
+            <Button
+              className={buildClassName(
+                styles.routeSwitchButton,
+                'no-drag',
+              )}
+              color="translucent"
+              size="tiny"
+              isText
+              ariaLabel={`切换线路（当前：${activeRouteInfo.activeLabel}）`}
+              onClick={handleSwitchRouteClick}
+            >
+              切换线路
+            </Button>
+          )}
+
           {!isMoreAppsTabActive && renderMoreAppsButton()}
 
           {!isMoreAppsTabActive && activeWebApp?.url && (
@@ -838,6 +883,18 @@ const BrowserModal = ({
           <div className={backButtonClassName} />
         </Button>
         <div className="modal-title">{getBrowserTabTitle(activeTab, attachBot)}</div>
+        {!isMoreAppsTabActive && activeWebApp && activeRouteInfo && activeRouteInfo.routeCount > 1 && (
+          <Button
+            className={styles.routeSwitchButton}
+            color="translucent"
+            size="tiny"
+            isText
+            ariaLabel={`切换线路（当前：${activeRouteInfo.activeLabel}）`}
+            onClick={handleSwitchRouteClick}
+          >
+            切换线路
+          </Button>
+        )}
         {!isMoreAppsTabActive && activeWebApp?.url && (
           <Button
             color="translucent"
@@ -905,6 +962,8 @@ const BrowserModal = ({
             isActive={key === activeTabKey}
             registerSendEventCallback={registerSendEventCallback}
             registerReloadFrameCallback={registerReloadFrameCallback}
+            registerSwitchRouteCallback={registerSwitchRouteCallback}
+            onRouteInfoChange={handleRouteInfoChange}
             webApp={browserTab.webApp}
             isTransforming={isDragging || isResizing}
             onContextMenuButtonClick={handleContextMenu}

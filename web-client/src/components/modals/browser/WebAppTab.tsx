@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from '../../../lib/teact/teact';
+import { memo, useEffect, useMemo, useRef, useState } from '../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../global';
 
 import type { ApiAttachBot, ApiBotAppSettings, ApiUser } from '../../../api/types';
@@ -35,7 +35,17 @@ import { buildColorFromHex, buildHexFromColor } from '../../../util/colors';
 import download from '../../../util/download';
 import { isLiteralObject } from '../../../util/iteratees';
 import { extractCurrentThemeParams, FALLBACK_THEME_PARAMS, validateHexColor } from '../../../util/themeStyle';
+import { fdbClient } from '../../../api/fadianbao/client';
+import { getServerBaseUrl } from '../../../api/fadianbao/endpointRouter';
+import {
+  type FdbNetworkBridgePayload,
+  getMiniAppByBotId,
+  type MiniAppRouteId,
+  publishFdbNetworkBridgeState,
+  resolveMiniAppRoutes,
+} from '../../../api/fadianbao/miniApps';
 import { callApi } from '../../../api/gramjs';
+import { reportClientAnomaly } from '../../../utils/telemetry';
 import { REM } from '../../common/helpers/mediaDimensions';
 import renderText from '../../common/helpers/renderText';
 
@@ -61,6 +71,13 @@ import Transition from '../../ui/Transition';
 
 import styles from './WebAppTab.module.scss';
 
+export interface MiniAppRouteHeaderInfo {
+  activeId: MiniAppRouteId;
+  activeLabel: string;
+  routeCount: number;
+  routes: { id: MiniAppRouteId; label: string }[];
+}
+
 type WebAppButton = {
   isVisible: boolean;
   isActive: boolean;
@@ -82,6 +99,8 @@ export type OwnProps = {
   modalHeight: number;
   registerSendEventCallback: (callback: (event: WebAppOutboundEvent) => void) => void;
   registerReloadFrameCallback: (callback: (url: string) => void) => void;
+  registerSwitchRouteCallback?: (callback: (targetRouteId?: MiniAppRouteId) => void) => void;
+  onRouteInfoChange?: (info?: MiniAppRouteHeaderInfo) => void;
   onContextMenuButtonClick: (e: React.MouseEvent) => void;
 };
 
@@ -121,6 +140,8 @@ const DEFAULT_BUTTON_TEXT: Record<string, RegularLangKey> = {
 };
 
 const NBSP = '\u00A0';
+const ENTERPRISE_FAILOVER_TIMEOUT_MS = 3500;
+const ENTERPRISE_PROBE_TIMEOUT_MS = 3200;
 
 const WebAppTab = ({
   modal,
@@ -142,6 +163,8 @@ const WebAppTab = ({
   verifyAgeBotUsername,
   registerSendEventCallback,
   registerReloadFrameCallback,
+  registerSwitchRouteCallback,
+  onRouteInfoChange,
   onContextMenuButtonClick,
 }: OwnProps & StateProps) => {
   const {
@@ -214,14 +237,72 @@ const WebAppTab = ({
 
   const isOpen = modal?.isModalOpen || false;
 
+  // Stage 4: Multi-route failover & FdbNetworkBridge
+  const miniApp = webApp?.botId ? getMiniAppByBotId(webApp.botId) : undefined;
+  const routeConfig = useMemo(() => {
+    if (!miniApp) return undefined;
+    const baseUrl = getServerBaseUrl();
+    return resolveMiniAppRoutes(
+      miniApp,
+      webApp?.requestUrl || miniApp.url || url || '',
+      baseUrl,
+      fdbClient.token,
+    );
+  }, [miniApp, webApp?.requestUrl, url]);
+
+  const [activeRouteId, setActiveRouteId] = useState<MiniAppRouteId | undefined>(
+    () => routeConfig?.initialRoute.id,
+  );
+  const failoverTriggeredRef = useRef(false);
+  const frameConfirmedLoadedRef = useRef(false);
+
   useEffect(() => {
-    if (!url || !isOpen) return undefined;
+    setActiveRouteId(routeConfig?.initialRoute.id);
+    failoverTriggeredRef.current = false;
+    frameConfirmedLoadedRef.current = false;
+  }, [webApp?.botId, routeConfig?.initialRoute.id, routeConfig?.primaryUrl]);
+
+  const activeRouteOption = useMemo(() => {
+    if (!routeConfig) return undefined;
+    return routeConfig.routes.find((r) => r.id === activeRouteId) || routeConfig.initialRoute;
+  }, [routeConfig, activeRouteId]);
+
+  const effectiveUrl = activeRouteOption?.url || url;
+
+  const effectiveWebApp = useMemo<WebApp | undefined>(() => {
+    if (!webApp) return undefined;
+    if (!activeRouteOption) return webApp;
+    return {
+      ...webApp,
+      url: activeRouteOption.url,
+      isSameOrigin: activeRouteOption.isSameOrigin ? true : undefined,
+    };
+  }, [webApp, activeRouteOption]);
+
+  const buildNetworkBridgePayload = useLastCallback((): FdbNetworkBridgePayload => ({
+    type: 'fdb:network_bridge',
+    activeRoute: activeRouteOption?.id || 'primary',
+    activeRouteLabel: activeRouteOption?.label || '主线路',
+    routeMode: routeConfig?.routeMode || 'enterprise_first',
+    fallbackUrl: routeConfig?.fallbackUrl || '',
+    wsRelayUrl: routeConfig?.wsRelayUrl || '',
+    wsRelayEnabled: Boolean(routeConfig?.wsRelayEnabled),
+    appId: routeConfig?.appId || '',
+  }));
+
+  useEffect(() => {
+    if (!isOpen || !isActive || !routeConfig) return;
+    publishFdbNetworkBridgeState(buildNetworkBridgePayload());
+  }, [isOpen, isActive, routeConfig, activeRouteOption, buildNetworkBridgePayload]);
+
+  useEffect(() => {
+    if (!effectiveUrl || !isOpen) return undefined;
     // Reveal proxied/standard web pages even if they never post Telegram's `web_app_ready`
     const timer = window.setTimeout(() => {
       markLoaded();
-    }, 800);
+    }, 900);
     return () => window.clearTimeout(timer);
-  }, [url, isOpen, markLoaded]);
+  }, [effectiveUrl, isOpen, markLoaded]);
 
   const {
     placeholderPath,
@@ -278,24 +359,226 @@ const WebAppTab = ({
 
   const frameRef = useRef<HTMLIFrameElement>();
 
+  const postNetworkBridgeToFrame = useLastCallback(() => {
+    const win = frameRef.current?.contentWindow;
+    if (!win || !routeConfig) return;
+    const payload = buildNetworkBridgePayload();
+    publishFdbNetworkBridgeState(payload);
+    try {
+      win.postMessage(payload, '*');
+    } catch {
+      // Cross-origin frame may reject during transition
+    }
+  });
+
+  const handleFrameLoaded = useLastCallback(() => {
+    frameConfirmedLoadedRef.current = true;
+    markLoaded();
+    postNetworkBridgeToFrame();
+  });
+
+  const triggerEnterpriseFailover = useLastCallback((reason: string) => {
+    if (!routeConfig || failoverTriggeredRef.current) return;
+    const backupRoute = routeConfig.routes.find((r) => r.id === 'fallback')
+      || routeConfig.routes.find((r) => r.id === 'proxy');
+    if (!backupRoute) {
+      reportClientAnomaly(
+        'miniapp_failover',
+        `Mini-app primary route failed with no backup (${reason})`,
+        `miniapp/${routeConfig.appId || 'unknown'}`,
+        'P1',
+      );
+      return;
+    }
+    failoverTriggeredRef.current = true;
+    frameConfirmedLoadedRef.current = false;
+    markUnloaded();
+    setActiveRouteId(backupRoute.id);
+    showNotification({
+      message: backupRoute.id === 'fallback'
+        ? '主线路连接较慢，已自动切换高速加速线路'
+        : '主线路连接较慢，已自动切换兼容线路',
+    });
+    reportClientAnomaly(
+      'miniapp_failover',
+      `Mini-app auto-switched from primary to ${backupRoute.id} (${reason})`,
+      `miniapp/${routeConfig.appId || 'unknown'}`,
+      'P2',
+    );
+  });
+
+  // 3.5s Enterprise-First smart health timer + non-blocking reachability check
+  useEffect(() => {
+    if (!isOpen || !routeConfig || routeConfig.routeMode !== 'enterprise_first') return undefined;
+    if (activeRouteOption?.id !== 'primary' || failoverTriggeredRef.current) return undefined;
+    const hasBackup = routeConfig.routes.some((r) => r.id === 'fallback' || r.id === 'proxy');
+    if (!hasBackup) return undefined;
+
+    frameConfirmedLoadedRef.current = false;
+    let cancelled = false;
+
+    const failoverTimer = window.setTimeout(() => {
+      if (!cancelled && !frameConfirmedLoadedRef.current && !failoverTriggeredRef.current) {
+        triggerEnterpriseFailover('timeout_3500ms');
+      }
+    }, ENTERPRISE_FAILOVER_TIMEOUT_MS);
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+    const probeTimer = window.setTimeout(() => {
+      controller?.abort();
+    }, ENTERPRISE_PROBE_TIMEOUT_MS);
+
+    if (typeof fetch === 'function' && routeConfig.primaryUrl) {
+      void fetch(routeConfig.primaryUrl, {
+        mode: 'no-cors',
+        cache: 'no-store',
+        signal: controller?.signal,
+      }).catch(() => {
+        if (!cancelled && !frameConfirmedLoadedRef.current && !failoverTriggeredRef.current) {
+          triggerEnterpriseFailover('primary_unreachable');
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(failoverTimer);
+      window.clearTimeout(probeTimer);
+      controller?.abort();
+    };
+  }, [isOpen, routeConfig, activeRouteOption?.id, triggerEnterpriseFailover]);
+
+  // Listen for iframe error events & FdbNetworkBridge postMessage requests
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame || !isOpen) return undefined;
+
+    const handleFrameError = () => {
+      if (
+        routeConfig?.routeMode === 'enterprise_first'
+        && activeRouteOption?.id === 'primary'
+        && !failoverTriggeredRef.current
+      ) {
+        triggerEnterpriseFailover('iframe_error');
+        return;
+      }
+      if (routeConfig && activeRouteOption?.id === 'fallback') {
+        const proxyBackup = routeConfig.routes.find((r) => r.id === 'proxy');
+        if (proxyBackup) {
+          frameConfirmedLoadedRef.current = false;
+          markUnloaded();
+          setActiveRouteId(proxyBackup.id);
+          showNotification({ message: '当前线路连接较慢，已自动切换兼容线路' });
+          return;
+        }
+      }
+      reportClientAnomaly(
+        'miniapp_failover',
+        `Mini-app route failed to load (route=${activeRouteOption?.id || 'default'})`,
+        `miniapp/${routeConfig?.appId || 'unknown'}`,
+        'P1',
+      );
+    };
+
+    frame.addEventListener('error', handleFrameError);
+    return () => {
+      frame.removeEventListener('error', handleFrameError);
+    };
+  }, [isOpen, routeConfig, activeRouteOption?.id, triggerEnterpriseFailover, markUnloaded, showNotification]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+
+    const handleBridgeMessage = (event: MessageEvent) => {
+      const frame = frameRef.current;
+      if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
+
+      let parsed: Record<string, unknown> | undefined;
+      if (typeof event.data === 'string') {
+        try {
+          const obj = JSON.parse(event.data);
+          if (obj && typeof obj === 'object') {
+            parsed = obj as Record<string, unknown>;
+          }
+        } catch {
+          return;
+        }
+      } else if (event.data && typeof event.data === 'object') {
+        parsed = event.data as Record<string, unknown>;
+      }
+
+      if (!parsed) return;
+      const msgType = typeof parsed.type === 'string'
+        ? parsed.type
+        : (typeof parsed.eventType === 'string' ? parsed.eventType : '');
+      if (msgType === 'fdb:get_network_bridge') {
+        frameConfirmedLoadedRef.current = true;
+        markLoaded();
+        postNetworkBridgeToFrame();
+      } else if (msgType === 'fdb:ready') {
+        frameConfirmedLoadedRef.current = true;
+        markLoaded();
+      }
+    };
+
+    window.addEventListener('message', handleBridgeMessage);
+    return () => window.removeEventListener('message', handleBridgeMessage);
+  }, [isOpen, markLoaded, postNetworkBridgeToFrame]);
+
   const lang = useLang();
   const isSimple = Boolean(buttonText);
 
   const {
     reloadFrame, forceReloadFrame, sendEvent, sendFullScreenChanged, sendViewport, sendSafeArea, sendTheme,
-  } = useWebAppFrame(frameRef, isOpen, isFullscreen, isSimple, handleEvent, webApp, markLoaded, isInForeground);
+  } = useWebAppFrame(
+    frameRef,
+    isOpen,
+    isFullscreen,
+    isSimple,
+    handleEvent,
+    effectiveWebApp,
+    handleFrameLoaded,
+    isInForeground,
+  );
 
   const {
     allowAttribute, isReloadRequired: isMediaReloadRequired, handleMediaAccessEvent, markPermissionsApplied,
-  } = useWebAppMediaAccess(sendEvent, forceReloadFrame, webApp, bot, botAppPermissions, isMediaAccessModalOpen);
+  } = useWebAppMediaAccess(
+    sendEvent,
+    forceReloadFrame,
+    effectiveWebApp,
+    bot,
+    botAppPermissions,
+    isMediaAccessModalOpen,
+  );
 
   const handleReloadFrame = useLastCallback((frameUrl: string) => {
     markPermissionsApplied();
-    reloadFrame(frameUrl);
+    reloadFrame(effectiveUrl || frameUrl);
+  });
+
+  const handleSwitchRoute = useLastCallback((targetRouteId?: MiniAppRouteId) => {
+    if (!routeConfig || routeConfig.routes.length <= 1) return;
+    let nextOption = targetRouteId
+      ? routeConfig.routes.find((r) => r.id === targetRouteId)
+      : undefined;
+    if (!nextOption) {
+      const currentIdx = routeConfig.routes.findIndex((r) => r.id === activeRouteOption?.id);
+      const nextIdx = (currentIdx + 1) % routeConfig.routes.length;
+      nextOption = routeConfig.routes[nextIdx];
+    }
+    if (!nextOption || nextOption.id === activeRouteOption?.id) return;
+    failoverTriggeredRef.current = true;
+    frameConfirmedLoadedRef.current = false;
+    markUnloaded();
+    setActiveRouteId(nextOption.id);
+    showNotification({
+      message: `已切换至${nextOption.label}`,
+    });
   });
 
   const handleMediaReloadClick = useLastCallback(() => {
-    handleReloadFrame(url!);
+    handleReloadFrame(effectiveUrl || url!);
   });
 
   // Any permission change replaces the object, so the panel shows again
@@ -313,6 +596,26 @@ const WebAppTab = ({
   useEffect(() => {
     if (isActive) registerReloadFrameCallback(handleReloadFrame);
   }, [handleReloadFrame, registerReloadFrameCallback, isActive]);
+
+  useEffect(() => {
+    if (isActive && registerSwitchRouteCallback) {
+      registerSwitchRouteCallback(handleSwitchRoute);
+    }
+  }, [handleSwitchRoute, registerSwitchRouteCallback, isActive]);
+
+  useEffect(() => {
+    if (!isActive || !onRouteInfoChange) return;
+    if (!routeConfig || !activeRouteOption) {
+      onRouteInfoChange(undefined);
+      return;
+    }
+    onRouteInfoChange({
+      activeId: activeRouteOption.id,
+      activeLabel: activeRouteOption.label,
+      routeCount: routeConfig.routes.length,
+      routes: routeConfig.routes.map((r) => ({ id: r.id, label: r.label })),
+    });
+  }, [isActive, onRouteInfoChange, routeConfig, activeRouteOption]);
 
   function hasBottomButtonContent(text: string | undefined, iconCustomEmojiId?: string) {
     return Boolean(text?.trim().length || iconCustomEmojiId);
@@ -1336,7 +1639,7 @@ const WebAppTab = ({
           !isLoaded && styles.hide,
         )}
         style={frameStyle}
-        src={url}
+        src={effectiveUrl}
         title={lang('AriaMiniApp', { bot: bot?.firstName })}
         sandbox={WEB_APP_SANDBOX_ATTRIBUTES}
         allow={allowAttribute}

@@ -34,3 +34,9 @@ var V42SQL string
 
 //go:embed 011_v43_miniapp_compat_flags.sql
 var V43SQL string
+
+//go:embed 012_v44_telemetry_issues.sql
+var V44TelemetrySQL string
+
+//go:embed 013_v44_miniapp_hosting_failover.sql
+var V44MiniAppSQL string

@@ -410,7 +410,17 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 		}
 	}
 
-	baseURL, err := url.Parse(strings.TrimSpace(app.URL))
+	rawTargetURL := strings.TrimSpace(app.URL)
+	if rawTargetURL == "" {
+		rawTargetURL = strings.TrimSpace(app.FallbackURL)
+	}
+	if strings.HasPrefix(rawTargetURL, "/api/v1/mini-apps/") {
+		w.Header().Del("X-Frame-Options")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		http.Redirect(w, r, rawTargetURL, http.StatusFound)
+		return
+	}
+	baseURL, err := url.Parse(rawTargetURL)
 	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Hostname() == "" {
 		writeErr(w, http.StatusBadGateway, "invalid mini app target url")
 		return

@@ -2,8 +2,11 @@
 import { getPendingWebLogin } from './util/routing';
 import { webLoginHandoffPromise } from './util/webLoginHandoff';
 import './util/handleError';
+import { initClientTelemetry } from './utils/telemetry';
 import './util/setupServiceWorker';
 import './global/init';
+
+initClientTelemetry();
 
 import TeactDOM from './lib/teact/teact-dom';
 import {

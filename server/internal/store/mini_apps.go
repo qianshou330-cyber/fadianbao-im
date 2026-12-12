@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -16,25 +17,36 @@ import (
 func defaultSeedMiniApp() *models.MiniApp {
 	now := time.Now().UTC()
 	return &models.MiniApp{
-		ID:               1,
-		Slug:             "xwl1287",
-		Title:            "应用中心",
-		ShortName:        "应用中心",
-		BotUsername:      "xwl1287_app_bot",
-		URL:              "https://xwl1287.com",
-		IconEmoji:        "🚀",
-		IconSVG:          "",
-		Description:      "发电报官方应用中心",
-		Enabled:          true,
-		ShowInSideMenu:   true,
-		ShowInAttachMenu: true,
-		OpenMode:         "inline_webview",
-		Visibility:       "all",
-		SortOrder:        10,
-		UseCompatProxy:   true,
-		AllowInsecureSSL: false,
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                1,
+		Slug:              "xwl1287",
+		Title:             "应用中心",
+		ShortName:         "应用中心",
+		BotUsername:       "xwl1287_app_bot",
+		URL:               "https://xwl1287.com",
+		IconEmoji:         "🚀",
+		IconSVG:           "",
+		Description:       "发电报官方应用中心",
+		Enabled:           true,
+		ShowInSideMenu:    true,
+		ShowInAttachMenu:  true,
+		OpenMode:          "inline_webview",
+		Visibility:        "all",
+		SortOrder:         10,
+		UseCompatProxy:    true,
+		AllowInsecureSSL:  false,
+		HostingMode:       "external_url",
+		RouteMode:         "enterprise_first",
+		FallbackURL:       "",
+		CurrentPkgVersion: 0,
+		PkgHistory:        []models.MiniAppPkgVersion{},
+		WSRelayEnabled:    false,
+		WSUpstreamURL:     "",
+		WSMaxConns:        200,
+		MonthlyQuotaGB:    50,
+		UsedBytesMonth:    0,
+		UsedBytesMonthKey: "",
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 }
 
@@ -53,6 +65,42 @@ func defaultSystemServiceUser() *models.User {
 		UsernameLocked: true,
 		CreatedAt:      time.Now().UTC(),
 	}
+}
+
+func cloneMiniApp(src *models.MiniApp) models.MiniApp {
+	if src == nil {
+		return models.MiniApp{PkgHistory: []models.MiniAppPkgVersion{}}
+	}
+	cp := *src
+	if len(src.PkgHistory) > 0 {
+		cp.PkgHistory = append([]models.MiniAppPkgVersion(nil), src.PkgHistory...)
+	} else {
+		cp.PkgHistory = []models.MiniAppPkgVersion{}
+	}
+	return cp
+}
+
+func encodeMiniAppPkgHistory(hist []models.MiniAppPkgVersion) string {
+	if len(hist) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(hist)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func decodeMiniAppPkgHistory(raw string) []models.MiniAppPkgVersion {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" {
+		return []models.MiniAppPkgVersion{}
+	}
+	var out []models.MiniAppPkgVersion
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []models.MiniAppPkgVersion{}
+	}
+	return out
 }
 
 func normalizeMiniAppDefaults(app *models.MiniApp) {
@@ -85,10 +133,40 @@ func normalizeMiniAppDefaults(app *models.MiniApp) {
 	if app.SortOrder == 0 {
 		app.SortOrder = 10
 	}
+	switch strings.ToLower(strings.TrimSpace(app.HostingMode)) {
+	case "oss_static":
+		app.HostingMode = "oss_static"
+	default:
+		app.HostingMode = "external_url"
+	}
+	switch strings.ToLower(strings.TrimSpace(app.RouteMode)) {
+	case "cdn_first", "proxy_only", "enterprise_first":
+		app.RouteMode = strings.ToLower(strings.TrimSpace(app.RouteMode))
+	default:
+		app.RouteMode = "enterprise_first"
+	}
+	app.FallbackURL = strings.TrimSpace(app.FallbackURL)
+	if app.CurrentPkgVersion < 0 {
+		app.CurrentPkgVersion = 0
+	}
+	if app.PkgHistory == nil {
+		app.PkgHistory = []models.MiniAppPkgVersion{}
+	}
+	app.WSUpstreamURL = strings.TrimSpace(app.WSUpstreamURL)
+	if app.WSMaxConns <= 0 {
+		app.WSMaxConns = 200
+	}
+	if app.MonthlyQuotaGB <= 0 {
+		app.MonthlyQuotaGB = 50
+	}
+	if app.UsedBytesMonth < 0 {
+		app.UsedBytesMonth = 0
+	}
+	app.UsedBytesMonthKey = strings.TrimSpace(app.UsedBytesMonthKey)
 }
 
 // ============================================================================
-// MemoryStore v4.2 Implementations (Mini Apps & Push Device Tokens)
+// MemoryStore v4.2/v4.4 Implementations (Mini Apps & Push Device Tokens)
 // ============================================================================
 
 func (m *MemoryStore) ensureSeedMiniAppsLocked() {
@@ -113,7 +191,7 @@ func (m *MemoryStore) ListMiniApps(_ context.Context, includeDisabled bool) ([]m
 		if !includeDisabled && !app.Enabled {
 			continue
 		}
-		out = append(out, *app)
+		out = append(out, cloneMiniApp(app))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].SortOrder != out[j].SortOrder {
@@ -131,7 +209,7 @@ func (m *MemoryStore) GetMiniAppByID(_ context.Context, id int64) (*models.MiniA
 	if !ok || app == nil {
 		return nil, ErrNotFound
 	}
-	cp := *app
+	cp := cloneMiniApp(app)
 	return &cp, nil
 }
 
@@ -141,7 +219,7 @@ func (m *MemoryStore) GetMiniAppBySlug(_ context.Context, slug string) (*models.
 	want := strings.ToLower(strings.TrimSpace(slug))
 	for _, app := range m.miniApps {
 		if app != nil && strings.ToLower(app.Slug) == want {
-			cp := *app
+			cp := cloneMiniApp(app)
 			return &cp, nil
 		}
 	}
@@ -154,7 +232,7 @@ func (m *MemoryStore) GetMiniAppByBotUsername(_ context.Context, botUsername str
 	want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(botUsername), "@"))
 	for _, app := range m.miniApps {
 		if app != nil && strings.ToLower(app.BotUsername) == want {
-			cp := *app
+			cp := cloneMiniApp(app)
 			return &cp, nil
 		}
 	}
@@ -184,7 +262,7 @@ func (m *MemoryStore) CreateMiniApp(_ context.Context, app *models.MiniApp) erro
 	m.nextMiniAppID++
 	app.CreatedAt = now
 	app.UpdatedAt = now
-	cp := *app
+	cp := cloneMiniApp(app)
 	m.miniApps[app.ID] = &cp
 	return nil
 }
@@ -209,9 +287,9 @@ func (m *MemoryStore) UpdateMiniApp(_ context.Context, app *models.MiniApp) (*mo
 	}
 	app.CreatedAt = cur.CreatedAt
 	app.UpdatedAt = time.Now().UTC()
-	cp := *app
+	cp := cloneMiniApp(app)
 	m.miniApps[app.ID] = &cp
-	out := cp
+	out := cloneMiniApp(&cp)
 	return &out, nil
 }
 
@@ -297,18 +375,48 @@ func (m *MemoryStore) ListPushDeviceTokens(_ context.Context, uid string) ([]mod
 }
 
 // ============================================================================
-// PostgresStore v4.2 Implementations (Mini Apps & Push Device Tokens)
+// PostgresStore v4.2/v4.4 Implementations (Mini Apps & Push Device Tokens)
 // ============================================================================
 
+const miniAppSelectCols = `
+	id, slug, title, short_name, bot_username, url,
+	COALESCE(icon_emoji, '🚀'), COALESCE(icon_svg, ''), COALESCE(description, ''),
+	enabled, show_in_side_menu, show_in_attach_menu,
+	COALESCE(open_mode, 'inline_webview'), COALESCE(visibility, 'all'),
+	sort_order, COALESCE(use_compat_proxy, TRUE), COALESCE(allow_insecure_ssl, FALSE),
+	COALESCE(hosting_mode, 'external_url'), COALESCE(route_mode, 'enterprise_first'),
+	COALESCE(fallback_url, ''), COALESCE(current_pkg_version, 0), COALESCE(pkg_history_json, '[]'),
+	COALESCE(ws_relay_enabled, FALSE), COALESCE(ws_upstream_url, ''),
+	COALESCE(ws_max_conns, 200), COALESCE(monthly_quota_gb, 50),
+	COALESCE(used_bytes_month, 0), COALESCE(used_bytes_month_key, ''),
+	created_at, updated_at`
+
+func scanMiniAppRow(scan func(dest ...any) error) (models.MiniApp, error) {
+	var a models.MiniApp
+	var pkgHistRaw string
+	err := scan(
+		&a.ID, &a.Slug, &a.Title, &a.ShortName, &a.BotUsername, &a.URL,
+		&a.IconEmoji, &a.IconSVG, &a.Description,
+		&a.Enabled, &a.ShowInSideMenu, &a.ShowInAttachMenu,
+		&a.OpenMode, &a.Visibility,
+		&a.SortOrder, &a.UseCompatProxy, &a.AllowInsecureSSL,
+		&a.HostingMode, &a.RouteMode,
+		&a.FallbackURL, &a.CurrentPkgVersion, &pkgHistRaw,
+		&a.WSRelayEnabled, &a.WSUpstreamURL,
+		&a.WSMaxConns, &a.MonthlyQuotaGB,
+		&a.UsedBytesMonth, &a.UsedBytesMonthKey,
+		&a.CreatedAt, &a.UpdatedAt,
+	)
+	if err != nil {
+		return a, err
+	}
+	a.PkgHistory = decodeMiniAppPkgHistory(pkgHistRaw)
+	normalizeMiniAppDefaults(&a)
+	return a, nil
+}
+
 func (s *PostgresStore) ListMiniApps(ctx context.Context, includeDisabled bool) ([]models.MiniApp, error) {
-	q := `
-		SELECT id, slug, title, short_name, bot_username, url,
-		       COALESCE(icon_emoji, '🚀'), COALESCE(icon_svg, ''), COALESCE(description, ''),
-		       enabled, show_in_side_menu, show_in_attach_menu,
-		       COALESCE(open_mode, 'inline_webview'), COALESCE(visibility, 'all'),
-		       sort_order, COALESCE(use_compat_proxy, TRUE), COALESCE(allow_insecure_ssl, FALSE),
-		       created_at, updated_at
-		FROM mini_apps`
+	q := `SELECT ` + miniAppSelectCols + ` FROM mini_apps`
 	if !includeDisabled {
 		q += ` WHERE enabled = TRUE`
 	}
@@ -320,15 +428,8 @@ func (s *PostgresStore) ListMiniApps(ctx context.Context, includeDisabled bool) 
 	defer rows.Close()
 	out := make([]models.MiniApp, 0)
 	for rows.Next() {
-		var a models.MiniApp
-		if err := rows.Scan(
-			&a.ID, &a.Slug, &a.Title, &a.ShortName, &a.BotUsername, &a.URL,
-			&a.IconEmoji, &a.IconSVG, &a.Description,
-			&a.Enabled, &a.ShowInSideMenu, &a.ShowInAttachMenu,
-			&a.OpenMode, &a.Visibility,
-			&a.SortOrder, &a.UseCompatProxy, &a.AllowInsecureSSL,
-			&a.CreatedAt, &a.UpdatedAt,
-		); err != nil {
+		a, err := scanMiniAppRow(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -337,25 +438,8 @@ func (s *PostgresStore) ListMiniApps(ctx context.Context, includeDisabled bool) 
 }
 
 func (s *PostgresStore) scanSingleMiniApp(ctx context.Context, whereSQL string, arg any) (*models.MiniApp, error) {
-	var a models.MiniApp
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, slug, title, short_name, bot_username, url,
-		       COALESCE(icon_emoji, '🚀'), COALESCE(icon_svg, ''), COALESCE(description, ''),
-		       enabled, show_in_side_menu, show_in_attach_menu,
-		       COALESCE(open_mode, 'inline_webview'), COALESCE(visibility, 'all'),
-		       sort_order, COALESCE(use_compat_proxy, TRUE), COALESCE(allow_insecure_ssl, FALSE),
-		       created_at, updated_at
-		FROM mini_apps
-		WHERE `+whereSQL+`
-		LIMIT 1
-	`, arg).Scan(
-		&a.ID, &a.Slug, &a.Title, &a.ShortName, &a.BotUsername, &a.URL,
-		&a.IconEmoji, &a.IconSVG, &a.Description,
-		&a.Enabled, &a.ShowInSideMenu, &a.ShowInAttachMenu,
-		&a.OpenMode, &a.Visibility,
-		&a.SortOrder, &a.UseCompatProxy, &a.AllowInsecureSSL,
-		&a.CreatedAt, &a.UpdatedAt,
-	)
+	row := s.pool.QueryRow(ctx, `SELECT `+miniAppSelectCols+` FROM mini_apps WHERE `+whereSQL+` LIMIT 1`, arg)
+	a, err := scanMiniAppRow(row.Scan)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -376,17 +460,31 @@ func (s *PostgresStore) GetMiniAppByBotUsername(ctx context.Context, botUsername
 
 func (s *PostgresStore) CreateMiniApp(ctx context.Context, app *models.MiniApp) error {
 	normalizeMiniAppDefaults(app)
+	pkgHistJSON := encodeMiniAppPkgHistory(app.PkgHistory)
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO mini_apps (
 			slug, title, short_name, bot_username, url, icon_emoji, icon_svg, description,
 			enabled, show_in_side_menu, show_in_attach_menu, open_mode, visibility, sort_order,
-			use_compat_proxy, allow_insecure_ssl
+			use_compat_proxy, allow_insecure_ssl,
+			hosting_mode, route_mode, fallback_url, current_pkg_version, pkg_history_json,
+			ws_relay_enabled, ws_upstream_url, ws_max_conns, monthly_quota_gb,
+			used_bytes_month, used_bytes_month_key
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		VALUES (
+			$1, $2, $3, $4, $5, $6, $7, $8,
+			$9, $10, $11, $12, $13, $14,
+			$15, $16,
+			$17, $18, $19, $20, $21,
+			$22, $23, $24, $25,
+			$26, $27
+		)
 		RETURNING id, created_at, updated_at
 	`, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL, app.IconEmoji, app.IconSVG, app.Description,
 		app.Enabled, app.ShowInSideMenu, app.ShowInAttachMenu, app.OpenMode, app.Visibility, app.SortOrder,
 		app.UseCompatProxy, app.AllowInsecureSSL,
+		app.HostingMode, app.RouteMode, app.FallbackURL, app.CurrentPkgVersion, pkgHistJSON,
+		app.WSRelayEnabled, app.WSUpstreamURL, app.WSMaxConns, app.MonthlyQuotaGB,
+		app.UsedBytesMonth, app.UsedBytesMonthKey,
 	).Scan(&app.ID, &app.CreatedAt, &app.UpdatedAt)
 	if isUniqueViolation(err) {
 		return ErrConflict
@@ -396,32 +494,34 @@ func (s *PostgresStore) CreateMiniApp(ctx context.Context, app *models.MiniApp) 
 
 func (s *PostgresStore) UpdateMiniApp(ctx context.Context, app *models.MiniApp) (*models.MiniApp, error) {
 	normalizeMiniAppDefaults(app)
-	var out models.MiniApp
-	err := s.pool.QueryRow(ctx, `
+	pkgHistJSON := encodeMiniAppPkgHistory(app.PkgHistory)
+	row := s.pool.QueryRow(ctx, `
 		UPDATE mini_apps
 		SET slug = $2, title = $3, short_name = $4, bot_username = $5, url = $6,
 		    icon_emoji = $7, icon_svg = $8, description = $9,
 		    enabled = $10, show_in_side_menu = $11, show_in_attach_menu = $12,
 		    open_mode = $13, visibility = $14, sort_order = $15,
-		    use_compat_proxy = $16, allow_insecure_ssl = $17, updated_at = NOW()
+		    use_compat_proxy = $16, allow_insecure_ssl = $17,
+		    hosting_mode = $18, route_mode = $19, fallback_url = $20,
+		    current_pkg_version = $21, pkg_history_json = $22,
+		    ws_relay_enabled = $23, ws_upstream_url = $24,
+		    ws_max_conns = $25, monthly_quota_gb = $26,
+		    used_bytes_month = $27, used_bytes_month_key = $28,
+		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING id, slug, title, short_name, bot_username, url,
-		          icon_emoji, icon_svg, description,
-		          enabled, show_in_side_menu, show_in_attach_menu,
-		          open_mode, visibility, sort_order, use_compat_proxy, allow_insecure_ssl,
-		          created_at, updated_at
-	`, app.ID, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL,
+		RETURNING `+miniAppSelectCols,
+		app.ID, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL,
 		app.IconEmoji, app.IconSVG, app.Description,
 		app.Enabled, app.ShowInSideMenu, app.ShowInAttachMenu,
 		app.OpenMode, app.Visibility, app.SortOrder,
 		app.UseCompatProxy, app.AllowInsecureSSL,
-	).Scan(
-		&out.ID, &out.Slug, &out.Title, &out.ShortName, &out.BotUsername, &out.URL,
-		&out.IconEmoji, &out.IconSVG, &out.Description,
-		&out.Enabled, &out.ShowInSideMenu, &out.ShowInAttachMenu,
-		&out.OpenMode, &out.Visibility, &out.SortOrder, &out.UseCompatProxy, &out.AllowInsecureSSL,
-		&out.CreatedAt, &out.UpdatedAt,
+		app.HostingMode, app.RouteMode, app.FallbackURL,
+		app.CurrentPkgVersion, pkgHistJSON,
+		app.WSRelayEnabled, app.WSUpstreamURL,
+		app.WSMaxConns, app.MonthlyQuotaGB,
+		app.UsedBytesMonth, app.UsedBytesMonthKey,
 	)
+	out, err := scanMiniAppRow(row.Scan)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -9,6 +9,7 @@ import {
   selectCanGoNext, selectCanGoPrev, selectCurrentTrackKey, selectPlaybackItem, selectPlaybackMessage,
 } from '../../global/selectors/audioPlayer';
 import { selectTabState } from '../../global/selectors/tabs';
+import { reportClientAnomaly } from '../../utils/telemetry';
 import { animate } from '../animation';
 import { IS_SAFARI } from '../browser/windowEnvironment';
 import { createCallbackManager } from '../callbacks';
@@ -474,6 +475,12 @@ function scheduleStallWatchdog(element: HTMLMediaElement) {
       element.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
       && Math.abs(element.currentTime - stalledAtTime) < 0.05
     ) {
+      reportClientAnomaly(
+        'voice_playback',
+        `Audio playback stalled (type=${state.mediaType || 'audio'}, readyState=${element.readyState})`,
+        `audio_player/${state.mediaType || 'audio'}`,
+        'P2',
+      );
       resetFailedAudioElement(element);
     }
   }, STALL_RECOVERY_TIMEOUT_MS);
@@ -488,6 +495,14 @@ function bindElement(element: HTMLMediaElement) {
     clearEndWatchdog();
     clearStallWatchdog(element);
     if (!element.getAttribute('src')) return;
+    const errCode = element.error?.code;
+    const errMsg = element.error?.message || `MEDIA_ERR_${errCode ?? 'UNKNOWN'}`;
+    reportClientAnomaly(
+      'voice_playback',
+      `Audio playback error (type=${state.mediaType || 'audio'}, code=${errCode ?? 0}): ${errMsg}`,
+      `audio_player/${state.mediaType || 'audio'}`,
+      'P1',
+    );
     resetFailedAudioElement(element);
   });
 
