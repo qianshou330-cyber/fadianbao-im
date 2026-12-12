@@ -192,6 +192,9 @@ export default function InspectorPage({
     loading: false,
   });
 
+  const onSummaryChangeRef = React.useRef(onSummaryChange);
+  onSummaryChangeRef.current = onSummaryChange;
+
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
     window.setTimeout(() => setToast(null), 5000);
@@ -208,7 +211,7 @@ export default function InspectorPage({
       setSummary(sum);
       setFindings(fRes.findings || []);
       setJobs(jRes.jobs || []);
-      onSummaryChange?.(sum);
+      onSummaryChangeRef.current?.(sum);
     } catch (err) {
       if (!silent) {
         showToast('err', `加载自动巡检数据失败：${err instanceof Error ? err.message : '未知错误'}`);
@@ -216,7 +219,7 @@ export default function InspectorPage({
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [client, statusFilter, onSummaryChange, showToast]);
+  }, [client, statusFilter, showToast]);
 
   useEffect(() => {
     void loadAll();

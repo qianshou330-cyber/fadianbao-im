@@ -1160,6 +1160,8 @@ func (s *Server) handleAdminInspectorScan(w http.ResponseWriter, r *http.Request
 func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Actions    []string `json:"actions"`
+		ActionKeys []string `json:"action_keys"`
+		ActionKey  string   `json:"action_key"`
 		FindingIDs []int64  `json:"finding_ids"`
 		DryRun     bool     `json:"dry_run"`
 	}
@@ -1168,12 +1170,19 @@ func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	rawActions := make([]string, 0, len(req.Actions)+len(req.ActionKeys)+1)
+	rawActions = append(rawActions, req.Actions...)
+	rawActions = append(rawActions, req.ActionKeys...)
+	if strings.TrimSpace(req.ActionKey) != "" {
+		rawActions = append(rawActions, req.ActionKey)
+	}
+
 	// Collect requested actions from explicit actions + finding_ids
 	actionSet := map[string]struct{}{}
-	orderedActions := make([]string, 0, len(req.Actions)+len(req.FindingIDs))
+	orderedActions := make([]string, 0, len(rawActions)+len(req.FindingIDs))
 	findingIDStrs := make([]string, 0, len(req.FindingIDs))
 
-	for _, a := range req.Actions {
+	for _, a := range rawActions {
 		a = strings.TrimSpace(a)
 		if a == "" {
 			continue

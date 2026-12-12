@@ -246,15 +246,16 @@ func (s *PostgresStore) GetChannelLatestMessage(ctx context.Context, channelKey 
 func (s *PostgresStore) GetMessageByID(ctx context.Context, messageID string) (*models.AuditMessage, error) {
 	var msg models.AuditMessage
 	err := s.pool.QueryRow(ctx, `
-		SELECT message_id, channel_id, channel_type, COALESCE(topic_id,''), from_uid, msg_type, payload_json,
-		       is_edited, COALESCE(edit_history_json,''), is_recalled,
-		       COALESCE(views_count,0), COALESCE(comment_count,0), created_at
-		FROM message_audit_logs
-		WHERE message_id = $1
+		SELECT a.message_id, a.channel_id, a.channel_type, COALESCE(a.topic_id,''), a.from_uid, a.msg_type, a.payload_json,
+		       a.is_edited, COALESCE(a.edit_history_json,''), a.is_recalled,
+		       COALESCE(a.views_count,0), COALESCE(a.comment_count,0), COALESCE(m.tg_msg_id, 0), a.created_at
+		FROM message_audit_logs a
+		LEFT JOIN mtproto_msg_ids m ON m.message_id = a.message_id
+		WHERE a.message_id = $1
 	`, messageID).Scan(
 		&msg.MessageID, &msg.ChannelID, &msg.ChannelType, &msg.TopicID, &msg.FromUID, &msg.MsgType, &msg.PayloadJSON,
 		&msg.IsEdited, &msg.EditHistoryJSON, &msg.IsRecalled,
-		&msg.ViewsCount, &msg.CommentCount, &msg.CreatedAt,
+		&msg.ViewsCount, &msg.CommentCount, &msg.TGMsgID, &msg.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

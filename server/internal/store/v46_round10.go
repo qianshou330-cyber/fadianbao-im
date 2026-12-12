@@ -961,7 +961,7 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 	if err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM message_audit_logs m
-		JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
+		JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 		WHERE `+baseWhere, baseArgs...).Scan(&totalCount); err != nil {
 		return nil, 0, err
 	}
@@ -989,7 +989,7 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 		       m.is_edited, m.edit_history_json, m.is_recalled, m.recalled_by, m.recalled_at, m.expires_at,
 		       m.views_count, m.comment_count, m.link_preview_json, m.created_at, mi.tg_msg_id
 		FROM message_audit_logs m
-		JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
+		JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 	`
 	scanRows := func(rows pgx.Rows) ([]models.AuditMessage, error) {
 		defer rows.Close()
@@ -1136,7 +1136,7 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeyset(ctx context.Context, ch
 				ORDER BY m.created_at DESC, m.message_id DESC
 				LIMIT $%d
 			) sub
-			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = sub.message_id
+			LEFT JOIN mtproto_msg_ids mi ON mi.message_id = sub.message_id
 			ORDER BY sub.created_at ASC, sub.message_id ASC
 		`, strings.Join(conds, " AND "), idx)
 	} else if afterTS != nil {
@@ -1149,7 +1149,7 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeyset(ctx context.Context, ch
 			       m.is_edited, m.edit_history_json, m.is_recalled, m.recalled_by, m.recalled_at, m.expires_at,
 			       m.views_count, m.comment_count, m.link_preview_json, m.created_at, COALESCE(mi.tg_msg_id, 0)
 			FROM message_audit_logs m
-			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
+			LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 			WHERE %s
 			ORDER BY m.created_at ASC, m.message_id ASC
 			LIMIT $%d
@@ -1169,7 +1169,7 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeyset(ctx context.Context, ch
 				ORDER BY m.created_at DESC, m.message_id DESC
 				LIMIT $%d
 			) sub
-			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = sub.message_id
+			LEFT JOIN mtproto_msg_ids mi ON mi.message_id = sub.message_id
 			ORDER BY sub.created_at ASC, sub.message_id ASC
 		`, strings.Join(conds, " AND "), idx)
 	}
@@ -1210,7 +1210,7 @@ func (s *PostgresStore) DeleteForumTopicHistory(ctx context.Context, groupID, to
 		       d.is_edited, d.edit_history_json, d.is_recalled, d.recalled_by, d.recalled_at, d.expires_at,
 		       d.views_count, d.comment_count, d.link_preview_json, d.created_at, COALESCE(mi.tg_msg_id, 0)
 		FROM deleted d
-		LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = d.message_id
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = d.message_id
 	`, groupID, int(models.ChannelTypeGroup), filterSet)
 	if err != nil {
 		return nil, err
@@ -1234,21 +1234,21 @@ func (s *PostgresStore) CountMissingMTProtoMsgIDs(ctx context.Context) (int, err
 	err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM message_audit_logs m
-		LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
-		WHERE mi.go_msg_id IS NULL
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
+		WHERE mi.message_id IS NULL
 	`).Scan(&cnt)
 	return cnt, err
 }
 
 func (s *PostgresStore) ReindexMissingMTProtoMsgIDs(ctx context.Context) (int, error) {
 	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO mtproto_msg_ids (go_msg_id)
+		INSERT INTO mtproto_msg_ids (message_id)
 		SELECT m.message_id
 		FROM message_audit_logs m
-		LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
-		WHERE mi.go_msg_id IS NULL
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
+		WHERE mi.message_id IS NULL
 		ORDER BY m.created_at ASC, m.message_id ASC
-		ON CONFLICT (go_msg_id) DO NOTHING
+		ON CONFLICT (message_id) DO NOTHING
 	`)
 	if err != nil {
 		return 0, err

@@ -1528,7 +1528,7 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 				ORDER BY created_at DESC, message_id DESC
 				LIMIT $4
 			) sub
-			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = sub.message_id
+			LEFT JOIN mtproto_msg_ids mi ON mi.message_id = sub.message_id
 			ORDER BY sub.created_at ASC, sub.message_id ASC
 		`, channelID, channelType, *beforeTS, limit)
 	} else if afterTS != nil {
@@ -1537,7 +1537,7 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 			       m.is_edited, m.edit_history_json, m.is_recalled, m.recalled_by, m.recalled_at, m.expires_at,
 			       m.views_count, m.comment_count, m.link_preview_json, m.created_at, COALESCE(mi.tg_msg_id, 0)
 			FROM message_audit_logs m
-			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
+			LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 			WHERE m.channel_id = $1 AND m.channel_type = $2 AND m.created_at > $3
 			ORDER BY m.created_at ASC, m.message_id ASC
 			LIMIT $4
@@ -1556,7 +1556,7 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 				ORDER BY created_at DESC, message_id DESC
 				LIMIT $3
 			) sub
-			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = sub.message_id
+			LEFT JOIN mtproto_msg_ids mi ON mi.message_id = sub.message_id
 			ORDER BY sub.created_at ASC, sub.message_id ASC
 		`, channelID, channelType, limit)
 	}
