@@ -235,8 +235,10 @@
   overflow-x: auto;
   overflow-y: hidden;
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
 
+  min-width: 0;
   height: 100%;
   padding-right: 0.5rem;
   padding-left: 0.5rem;
@@ -256,8 +258,12 @@
 
 .tool-bar {
   display: flex;
-  flex-grow: 1;
+  flex-shrink: 0;
+  gap: 0.25rem;
+  align-items: center;
   justify-content: flex-end;
+
+  margin-inline-start: 0.375rem;
 }
 
 .tab-button-wrapper {
@@ -454,16 +460,17 @@
 .more-apps-button,
 .window-state-button,
 .header-button {
+  flex-shrink: 0;
   width: 1.75rem !important;
   height: 1.75rem !important;
 }
 
 .more-apps-button {
-  margin-right: auto;
+  margin-right: 0;
 }
 
 .fullscreenButton {
-  margin-inline: 0.5rem;
+  margin-inline: 0;
 }
 
 .tab-close-button {
@@ -611,10 +618,17 @@
 .route-switch-button {
   flex-shrink: 0;
 
-  height: 1.75rem;
-  margin-inline-end: 0.25rem;
-  padding-inline: 0.5rem;
+  width: auto !important;
+  height: 1.5rem !important;
+  margin-inline-end: 0.125rem;
+  padding-inline: 0.5rem !important;
+  border-radius: 999px !important;
 
-  font-size: 0.75rem;
+  font-size: 0.75rem !important;
+  font-weight: var(--font-weight-medium);
+  line-height: 1.5rem;
+  color: var(--color-primary) !important;
   white-space: nowrap;
+
+  background-color: rgba(51, 144, 236, 0.12) !important;
 }
