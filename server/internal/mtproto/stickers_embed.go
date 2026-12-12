@@ -630,7 +630,7 @@ func (g *Gateway) buildStickerDocument(item builtinStickerDef, dcID int) *tg.Doc
 	return doc
 }
 
-const builtinStickerPackRevision = 10 // Round 10: replaced 22+1 white/blank .tgs stickers
+const builtinStickerPackRevision = 11 // Round 10b: restored Lottie x-axes/easings + Frame-0 visibility across all 282 stickers
 
 func builtinPackContentHash(p builtinStickerPackDef) int {
 	h := fnv.New32a()
