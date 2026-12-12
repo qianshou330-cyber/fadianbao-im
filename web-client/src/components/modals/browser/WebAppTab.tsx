@@ -255,11 +255,13 @@ const WebAppTab = ({
   );
   const failoverTriggeredRef = useRef(false);
   const frameConfirmedLoadedRef = useRef(false);
+  const primaryProbeSucceededRef = useRef(false);
 
   useEffect(() => {
     setActiveRouteId(routeConfig?.initialRoute.id);
     failoverTriggeredRef.current = false;
     frameConfirmedLoadedRef.current = false;
+    primaryProbeSucceededRef.current = false;
   }, [webApp?.botId, routeConfig?.initialRoute.id, routeConfig?.primaryUrl]);
 
   const activeRouteOption = useMemo(() => {
@@ -415,10 +417,17 @@ const WebAppTab = ({
     if (!hasBackup) return undefined;
 
     frameConfirmedLoadedRef.current = false;
+    primaryProbeSucceededRef.current = false;
     let cancelled = false;
+    const hasProbe = typeof fetch === 'function' && Boolean(routeConfig.primaryUrl);
 
     const failoverTimer = window.setTimeout(() => {
-      if (!cancelled && !frameConfirmedLoadedRef.current && !failoverTriggeredRef.current) {
+      // Note: Chromium fires iframe.onload even for chrome-error://chromewebdata/, so require
+      // the no-cors reachability probe to have succeeded when a probe is active.
+      const primaryHealthy = hasProbe
+        ? (frameConfirmedLoadedRef.current && primaryProbeSucceededRef.current)
+        : frameConfirmedLoadedRef.current;
+      if (!cancelled && !primaryHealthy && !failoverTriggeredRef.current) {
         triggerEnterpriseFailover('timeout_3500ms');
       }
     }, ENTERPRISE_FAILOVER_TIMEOUT_MS);
@@ -428,13 +437,17 @@ const WebAppTab = ({
       controller?.abort();
     }, ENTERPRISE_PROBE_TIMEOUT_MS);
 
-    if (typeof fetch === 'function' && routeConfig.primaryUrl) {
+    if (hasProbe) {
       void fetch(routeConfig.primaryUrl, {
         mode: 'no-cors',
         cache: 'no-store',
         signal: controller?.signal,
+      }).then(() => {
+        primaryProbeSucceededRef.current = true;
       }).catch(() => {
-        if (!cancelled && !frameConfirmedLoadedRef.current && !failoverTriggeredRef.current) {
+        // no-cors fetch rejects ONLY on genuine DNS/TCP/TLS/abort network failure;
+        // always fail over even if Chromium already fired iframe.onload for chrome-error://.
+        if (!cancelled && !failoverTriggeredRef.current) {
           triggerEnterpriseFailover('primary_unreachable');
         }
       });
