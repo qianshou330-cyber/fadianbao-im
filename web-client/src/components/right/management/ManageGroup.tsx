@@ -8,6 +8,7 @@ import type {
 } from '../../../api/types';
 import { ManagementProgress, ManagementScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   getChatAvatarHash,
   getHasAdminRight,
@@ -131,6 +132,8 @@ const ManageGroup = ({
   const imageHash = getChatAvatarHash(chat);
   const isPublicGroup = useMemo(() => isChatPublic(chat), [chat]);
   const lang = useLang();
+  const { isAllowed } = useFdbFeatureFlags();
+  const allowForumTopics = isAllowed('allow_forum_topics');
   const isPreHistoryHiddenCheckboxRef = useRef<HTMLDivElement>();
 
   useHistoryBack({
@@ -412,7 +415,7 @@ const ManageGroup = ({
               onClick={handleClickRequests}
             />
           )}
-          {canEditForum && (
+          {canEditForum && allowForumTopics && (
             <>
               <Row
                 before={<RowIcon name="forums" />}

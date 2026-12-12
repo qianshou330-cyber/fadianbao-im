@@ -158,6 +158,67 @@ func isIdempotentMediaPayload(raw []byte) bool {
 	return false
 }
 
+// isAsyncMediaSendPayload reports whether a raw TL payload is a potentially I/O-heavy media send/upload
+// RPC (messages.sendMedia, messages.uploadMedia, messages.sendMultiMedia) that must run off the
+// handleRawConn read loop so ping_delay_disconnect never blocks during large video commits.
+func isAsyncMediaSendPayload(raw []byte) bool {
+	if len(raw) < 4 {
+		return false
+	}
+	b := &bin.Buffer{Buf: raw}
+	for depth := 0; depth < 6; depth++ {
+		id, err := b.PeekID()
+		if err != nil {
+			return false
+		}
+		switch id {
+		case tg.MessagesSendMediaRequestTypeID,
+			tg.MessagesUploadMediaRequestTypeID,
+			tg.MessagesSendMultiMediaRequestTypeID:
+			return true
+		case tg.InvokeWithoutUpdatesRequestTypeID:
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+		case tg.InvokeWithLayerRequestTypeID:
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			if _, err := b.Int(); err != nil {
+				return false
+			}
+		case tg.InitConnectionRequestTypeID:
+			var h initConnectionHeader
+			if err := h.decodeHeader(b); err != nil {
+				return false
+			}
+		case tg.InvokeAfterMsgRequestTypeID:
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			if _, err := b.Long(); err != nil {
+				return false
+			}
+		case tg.InvokeAfterMsgsRequestTypeID:
+			if _, err := b.ID(); err != nil {
+				return false
+			}
+			n, err := b.VectorHeader()
+			if err != nil {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				if _, err := b.Long(); err != nil {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // tgEntitiesToTranslateEntities converts MTProto UTF-16 entities to shared API TranslateEntity items.
 func tgEntitiesToTranslateEntities(entities []tg.MessageEntityClass) []api.TranslateEntity {
 	if len(entities) == 0 {

@@ -383,7 +383,10 @@ func TestMTProto20EndToEndWithOfficialClient(t *testing.T) {
 			}
 			t.Logf("[PASS] Native drag multi-select batch messages.forwardMessages (3 messages in exact order + FwdFrom headers)")
 
-			// 3b. Batch delete 2 selected messages!
+			// 3b. Batch delete 2 selected messages! (Switch to keep_with_notice since Round 10 default hide_member_revoke blocks member global revoke)
+			sys3b, _ := st.GetSettings(ctx)
+			sys3b.AntiRecallMode = models.AntiRecallModeKeepWithNotice
+			_ = st.UpdateSettings(ctx, sys3b)
 			delRes, err := apiU.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
 				Revoke: true,
 				ID:     sentIDs[:2],
@@ -2304,7 +2307,10 @@ func TestMTProto20Wave5GroupManagementPoliciesAndPolish(t *testing.T) {
 						msgID = mid.ID
 					}
 				}
-				// test01 attempts recall -> AntiRecallPolicy=PolicyAllUsers -> test02 MUST receive UpdateEditMessage with retention banner!
+				// test01 attempts recall -> keep_with_notice + PolicyAllUsers -> test02 MUST receive UpdateEditMessage with retention banner!
+				sysW5, _ := st.GetSettings(ctx)
+				sysW5.AntiRecallMode = models.AntiRecallModeKeepWithNotice
+				_ = st.UpdateSettings(ctx, sysW5)
 				if _, err := api1.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{Revoke: true, ID: []int{msgID}}); err != nil {
 					t.Fatalf("recall DM: %v", err)
 				}

@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.5.0';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.0';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.5.0：原设备永久在线与777000站内验证码、拒绝新设备跨端秒踢、微信风全屏/浮窗小程序、管理后台官方通知群发、中国大陆图片/视频CDN加速与封面转码、签名路由抗攻击切线、管理员语音通话提醒上线',
+          changelog: 'v4.6.0：持久化tg_msg_id根治刷新漂移与双气泡、全9套内置动态贴纸零白框修复、弱网/断网1.5秒可靠退出登录与服务端会话吊销、语音通话receivedCall时序修复、隐藏普通成员撤回防撤回默认模式、动态视频头像上传与论坛话题模式全量打通',
         }, null, 2),
       });
     },

@@ -106,9 +106,9 @@ func Load() Config {
 	if err != nil || mtMaxConns <= 0 {
 		mtMaxConns = 10000
 	}
-	mtMaxConnsPerIP, err := strconv.Atoi(getEnv("MTPROTO_MAX_CONNS_PER_IP", "64"))
+	mtMaxConnsPerIP, err := strconv.Atoi(getEnv("MTPROTO_MAX_CONNS_PER_IP", "256"))
 	if err != nil || mtMaxConnsPerIP <= 0 {
-		mtMaxConnsPerIP = 64
+		mtMaxConnsPerIP = 256
 	}
 
 	pubAPI := strings.TrimSpace(os.Getenv("PUBLIC_API_URL"))

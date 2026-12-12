@@ -905,8 +905,11 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		URL       string `json:"url"`
-		IsPrimary *bool  `json:"is_primary"`
+		URL              string  `json:"url"`
+		VideoFileID      string  `json:"video_file_id"`
+		VideoStartTS     float64 `json:"video_start_ts"`
+		VideoEmojiMarkup string  `json:"video_emoji_markup"`
+		IsPrimary        *bool   `json:"is_primary"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
 		writeErr(w, http.StatusBadRequest, "url is required")
@@ -917,10 +920,13 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		isPrimary = *req.IsPrimary
 	}
 	ph := &models.UserProfilePhoto{
-		PhotoID:   "av_" + randomHex(6),
-		UserUID:   uid,
-		URL:       strings.TrimSpace(req.URL),
-		IsPrimary: isPrimary,
+		PhotoID:          "av_" + randomHex(6),
+		UserUID:          uid,
+		URL:              strings.TrimSpace(req.URL),
+		VideoFileID:      strings.TrimSpace(req.VideoFileID),
+		VideoStartTS:     req.VideoStartTS,
+		VideoEmojiMarkup: strings.TrimSpace(req.VideoEmojiMarkup),
+		IsPrimary:        isPrimary,
 	}
 	if err := s.store.AddUserProfilePhoto(r.Context(), ph); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

@@ -103,8 +103,8 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSess
 			app_version = CASE WHEN EXCLUDED.app_version <> '' THEN EXCLUDED.app_version ELSE user_sessions.app_version END,
 			ip_addr = CASE WHEN EXCLUDED.ip_addr <> '' THEN EXCLUDED.ip_addr ELSE user_sessions.ip_addr END,
 			perm_auth_key_id = CASE WHEN EXCLUDED.perm_auth_key_id <> 0 THEN EXCLUDED.perm_auth_key_id ELSE user_sessions.perm_auth_key_id END,
-			unconfirmed = EXCLUDED.unconfirmed,
-			confirmed_at = COALESCE(EXCLUDED.confirmed_at, user_sessions.confirmed_at),
+			unconfirmed = CASE WHEN user_sessions.confirmed_at IS NOT NULL THEN FALSE ELSE EXCLUDED.unconfirmed END,
+			confirmed_at = COALESCE(user_sessions.confirmed_at, EXCLUDED.confirmed_at),
 			last_active_at = NOW(),
 			revoked_at = NULL
 	`, sess.SessionID, sess.UID, sess.DeviceName, sess.Platform, sess.SystemVersion, sess.AppVersion, sess.IPAddr, sess.UserAgent, sess.PermAuthKeyID, sess.Unconfirmed, sess.ConfirmedAt)
@@ -112,16 +112,17 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSess
 		return err
 	}
 	if sess.UID != "" {
-		// Generous 50-session-per-user cap (no silent 3-same-device eviction that kicks active tabs/devices).
+		// Round 10: NEVER evict confirmed sessions (confirmed_at IS NOT NULL)!
+		// Only bound old unconfirmed sessions so approved devices are never silently kicked.
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE user_sessions SET revoked_at = NOW()
-			WHERE session_id IN (
+			WHERE confirmed_at IS NULL AND session_id <> $2 AND session_id IN (
 				SELECT session_id FROM user_sessions
-				WHERE uid = $1 AND revoked_at IS NULL
-				ORDER BY last_active_at DESC, created_at DESC
+				WHERE uid = $1 AND revoked_at IS NULL AND confirmed_at IS NULL
+				ORDER BY (session_id = $2) DESC, last_active_at DESC, created_at DESC
 				OFFSET 50
 			)
-		`, sess.UID)
+		`, sess.UID, sess.SessionID)
 	}
 	return nil
 }

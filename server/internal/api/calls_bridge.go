@@ -143,18 +143,28 @@ type MTProtoCallBridge interface {
 }
 
 // BuildCallConnections constructs dynamic STUN/TURN WebRTC endpoints for a user.
+// Round 10: STUN and TURN are emitted as separate entries so Android/libtgcalls never drops P2P STUN.
 func (s *Server) BuildCallConnections(uid string) []CallConnectionDTO {
 	conns := make([]CallConnectionDTO, 0, 3)
 	if tc := GenerateTURNCredentials(s.cfg.TURNHost, s.cfg.TURNPort, s.cfg.TURNSecret, uid, 3600); tc != nil {
 		conns = append(conns, CallConnectionDTO{
-			ID:       1,
-			IP:       tc.Host,
-			Port:     tc.Port,
-			Username: tc.Username,
-			Password: tc.Password,
-			Turn:     tc.Password != "",
-			Stun:     true,
+			ID:   1,
+			IP:   tc.Host,
+			Port: tc.Port,
+			Stun: true,
+			Turn: false,
 		})
+		if tc.Password != "" {
+			conns = append(conns, CallConnectionDTO{
+				ID:       2,
+				IP:       tc.Host,
+				Port:     tc.Port,
+				Username: tc.Username,
+				Password: tc.Password,
+				Stun:     false,
+				Turn:     true,
+			})
+		}
 	}
 	if len(conns) == 0 {
 		conns = append(conns, CallConnectionDTO{
@@ -162,6 +172,7 @@ func (s *Server) BuildCallConnections(uid string) []CallConnectionDTO {
 			IP:   "stun.miwifi.com",
 			Port: 3478,
 			Stun: true,
+			Turn: false,
 		})
 	}
 	return conns
@@ -347,6 +358,9 @@ func (b *apiFallbackCallBridge) ReceivedCall(_ context.Context, calleeUID string
 	}
 	if ent.dto.ParticipantUID != calleeUID {
 		return ErrCallForbidden
+	}
+	if ent.dto.State != "waiting" {
+		return nil
 	}
 	ent.dto.State = "ringing"
 	b.pushWSPhoneCall([]string{ent.dto.AdminUID}, ent.dto)

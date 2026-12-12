@@ -122,6 +122,13 @@ type Gateway struct {
 	callByUser  map[string]int64
 	callSeq     atomic.Int64
 
+	// v4.6 (Round 10): Persistent PTS pruning counter, serialized per-channel bridge workers,
+	// and 5-minute (uid, random_id) send idempotency cache.
+	bridgeShards [ptsBridgeShardCount]chan func()
+	randIDMu     sync.Mutex
+	randIDCache  map[string]randIDCacheEntry
+	ptsWrites    atomic.Int64
+
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
@@ -178,10 +185,15 @@ type liveSession struct {
 	CreatedAt     time.Time
 	DBSessionID   string
 
+	// Round 10: media/helper connections using invokeWithoutUpdates NEVER receive
+	// business updates or allocate PTS.
+	withoutUpdates atomic.Bool
+
 	mu          sync.Mutex
 	sendMu      sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
 	seqNo       int32
 	sentCreated bool
+	msgStates   map[int64]byte // msgID -> mt.MsgsStateInfo status byte (3=received, 4=answered)
 }
 
 func (s *liveSession) setClientMeta(apiID int, deviceModel, systemVersion, appVersion, langPack string) {
@@ -365,12 +377,13 @@ func (p *connMediaPool) wait() {
 }
 
 type reqCtx struct {
-	ctx       context.Context
-	session   *liveSession
-	reqConn   *mtConn
-	msgID     int64
-	buf       *bin.Buffer
-	mediaPool *connMediaPool
+	ctx           context.Context
+	session       *liveSession
+	reqConn       *mtConn
+	msgID         int64
+	buf           *bin.Buffer
+	mediaPool     *connMediaPool
+	sendMediaPool *connMediaPool
 }
 
 // uploadKey scopes in-flight upload.saveFilePart chunks by authenticated UploaderUID + FileID
@@ -470,7 +483,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	}
 	maxConnsPerIP := cfg.MTProtoMaxConnsPerIP
 	if maxConnsPerIP <= 0 {
-		maxConnsPerIP = 64
+		maxConnsPerIP = 256
 	}
 
 	g := &Gateway{
@@ -518,7 +531,9 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		sessionLastTouch: make(map[string]time.Time),
 		activeCalls:      make(map[int64]*mtPhoneCall),
 		callByUser:       make(map[string]int64),
+		randIDCache:      make(map[string]randIDCacheEntry),
 	}
+	g.startBridgeWorkers()
 	g.lastUploadSweep.Store(time.Now().Unix())
 	g.ptsCounter.Store(100)
 	g.seqCounter.Store(1)
@@ -656,6 +671,9 @@ func (g *Gateway) isOnlinePresenceAllowedForViewer(ctx context.Context, viewerUI
 }
 
 func (g *Gateway) shouldRetainRecalledForViewer(ctx context.Context, settings models.SystemSettings, viewerUID string) bool {
+	if models.EffectiveAntiRecallMode(settings) != models.AntiRecallModeKeepWithNotice {
+		return false
+	}
 	switch settings.AntiRecallPolicy {
 	case models.PolicyAllUsers:
 		return true
@@ -685,7 +703,7 @@ func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
 	c, ok := g.userPts[uid]
 	if !ok {
 		c = &atomic.Int64{}
-		c.Store(g.ptsBaseline())
+		c.Store(g.seedScopePts(userPtsScope(uid)))
 		g.userPts[uid] = c
 	}
 	return c
@@ -696,14 +714,14 @@ func (g *Gateway) currentUserPts(uid string) int {
 }
 
 func (g *Gateway) nextUserPts(uid string) int {
-	return int(g.getUserPtsCounter(uid).Add(1))
+	return g.advanceUserPtsLogged(context.Background(), uid, 1, nil)
 }
 
 func (g *Gateway) addUserPts(uid string, delta int) int {
 	if delta <= 0 {
 		delta = 1
 	}
-	return int(g.getUserPtsCounter(uid).Add(int64(delta)))
+	return g.advanceUserPtsLogged(context.Background(), uid, delta, nil)
 }
 
 func (g *Gateway) getChannelPtsCounter(gid string) *atomic.Int64 {
@@ -712,7 +730,7 @@ func (g *Gateway) getChannelPtsCounter(gid string) *atomic.Int64 {
 	c, ok := g.channelPts[gid]
 	if !ok {
 		c = &atomic.Int64{}
-		c.Store(g.ptsBaseline())
+		c.Store(g.seedScopePts(channelPtsScope(gid)))
 		g.channelPts[gid] = c
 	}
 	return c
@@ -723,14 +741,14 @@ func (g *Gateway) currentChannelPts(gid string) int {
 }
 
 func (g *Gateway) nextChannelPts(gid string) int {
-	return int(g.getChannelPtsCounter(gid).Add(1))
+	return g.advanceChannelPtsLogged(context.Background(), gid, 1, nil)
 }
 
 func (g *Gateway) addChannelPts(gid string, delta int) int {
 	if delta <= 0 {
 		delta = 1
 	}
-	return int(g.getChannelPtsCounter(gid).Add(int64(delta)))
+	return g.advanceChannelPtsLogged(context.Background(), gid, delta, nil)
 }
 
 func (g *Gateway) setMediaDims(goFileID string, w, h int) {
@@ -877,11 +895,13 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	mediaPool := newConnMediaPool(connMediaWorkerPoolSize)
+	sendMediaPool := newConnMediaPool(1)
 	connSessions := make(map[sessionKey]struct{})
 	defer func() {
 		cancelConn()
 		_ = conn.Close()
 		mediaPool.wait()
+		sendMediaPool.wait()
 		for sk := range connSessions {
 			g.unregisterLiveSession(sk, conn)
 		}
@@ -1003,17 +1023,27 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 
 		reqData := append([]byte(nil), plain.Data()...)
 		rc := &reqCtx{
-			ctx:       withSessionDC(connCtx, g.connDC(sess)),
-			session:   sess,
-			reqConn:   conn,
-			msgID:     plain.MessageID,
-			buf:       &bin.Buffer{Buf: reqData},
-			mediaPool: mediaPool,
+			ctx:           withSessionDC(connCtx, g.connDC(sess)),
+			session:       sess,
+			reqConn:       conn,
+			msgID:         plain.MessageID,
+			buf:           &bin.Buffer{Buf: reqData},
+			mediaPool:     mediaPool,
+			sendMediaPool: sendMediaPool,
 		}
 		if isIdempotentMediaPayload(reqData) {
 			mediaPool.submit(func() {
 				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
 					log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
+				}
+			})
+		} else if isAsyncMediaSendPayload(reqData) {
+			sendMediaPool.submit(func() {
+				sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(connCtx), g.connDC(sess)), 60*time.Second)
+				defer sendCancel()
+				rc.ctx = sendCtx
+				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
+					log.Printf("[mtproto] async media send err uid=%s: %v", sess.getUserUID(), err)
 				}
 			})
 		} else {
@@ -1818,10 +1848,22 @@ func (g *Gateway) sendResult(r *reqCtx, obj bin.Encoder) error {
 	if err := obj.Encode(&body); err != nil {
 		return err
 	}
-	return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, true, &proto.Result{
+	resObj := &proto.Result{
 		RequestMessageID: r.msgID,
 		Result:           body.Raw(),
-	})
+	}
+	err := g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, true, resObj)
+	if err != nil && r.session != nil {
+		// Round 10: if the original TCP socket closed while a large media send was finishing,
+		// deliver the result on the session's current live socket if reconnected.
+		if curConn := r.session.getConn(); curConn != nil && curConn != r.reqConn {
+			err = g.sendEncryptedOnConn(r.ctx, r.session, curConn, proto.MessageServerResponse, true, resObj)
+		}
+	}
+	if err == nil && r.session != nil && r.msgID != 0 {
+		r.session.setMsgState(r.msgID, 4) // 4 = received & response sent
+	}
+	return err
 }
 
 func (g *Gateway) sendRPCError(r *reqCtx, code int, msg string) error {
@@ -1865,15 +1907,23 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			}
 			bodyCopy := append([]byte(nil), m.Body...)
 			child := &reqCtx{
-				ctx:       r.ctx,
-				session:   r.session,
-				reqConn:   r.reqConn,
-				msgID:     m.ID,
-				buf:       &bin.Buffer{Buf: bodyCopy},
-				mediaPool: r.mediaPool,
+				ctx:           r.ctx,
+				session:       r.session,
+				reqConn:       r.reqConn,
+				msgID:         m.ID,
+				buf:           &bin.Buffer{Buf: bodyCopy},
+				mediaPool:     r.mediaPool,
+				sendMediaPool: r.sendMediaPool,
 			}
 			if r.mediaPool != nil && isIdempotentMediaPayload(bodyCopy) {
 				r.mediaPool.submit(func() {
+					_ = g.dispatchEnvelope(child)
+				})
+			} else if r.sendMediaPool != nil && isAsyncMediaSendPayload(bodyCopy) {
+				r.sendMediaPool.submit(func() {
+					sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(r.ctx), g.connDC(r.session)), 60*time.Second)
+					defer sendCancel()
+					child.ctx = sendCtx
 					_ = g.dispatchEnvelope(child)
 				})
 			} else {
@@ -1894,6 +1944,12 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		var ack mt.MsgsAck
 		_ = ack.Decode(r.buf)
 		return nil
+
+	case mt.MsgsStateReqTypeID:
+		return g.handleMsgsStateReq(r)
+
+	case destroyAuthKeyRequestTypeID:
+		return g.handleDestroyAuthKey(r)
 
 	case mt.PingRequestTypeID:
 		var req mt.PingRequest
@@ -1976,6 +2032,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.ID(); err != nil {
 			return err
 		}
+		if r.session != nil {
+			r.session.withoutUpdates.Store(true)
+		}
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeAfterMsgRequestTypeID:
@@ -2020,6 +2079,10 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		return g.dispatchEnvelope(r)
+	}
+
+	if r.session != nil && r.msgID != 0 {
+		r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
 	}
 
 	// Acknowledge receipt of client RPC cleanly on originating socket

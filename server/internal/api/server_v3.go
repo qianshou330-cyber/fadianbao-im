@@ -1005,6 +1005,11 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if req.Kind != nil && strings.EqualFold(strings.TrimSpace(*req.Kind), models.GroupKindForum) {
+		if !s.requireFeature(w, r, "allow_forum_topics") {
+			return
+		}
+	}
 	updated, err := s.store.UpdateGroupSettings(r.Context(), gid, req.Name, req.Description, req.Announcement, req.InviteSlug, req.SlowModeSec, req.IsMutedAll)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1196,6 +1201,14 @@ func (s *Server) handleUpdateForumTopic(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "topic not found")
 		return
 	}
+	payload, _ := json.Marshal(updated)
+	s.hub.PushToGroupOnline(gid, "", wshub.Event{
+		Type:        "topic.updated",
+		ChannelID:   gid,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"topic": updated})
 }
 

@@ -47,3 +47,7 @@ var V45SessionSecuritySQL string
 //go:embed 015_v45_service_notifications_log.sql
 var V45ServiceNotificationsSQL string
 
+//go:embed 016_v46_pts_log_and_inspector.sql
+var V46PtsLogAndInspectorSQL string
+
+

@@ -74,6 +74,12 @@ func main() {
 			log.Fatalf("init MTProto 2.0 gateway failed: %v", err)
 		}
 		srv.SetMTProtoOnlineCounter(gw.OnlineUserCount)
+		srv.SetInspectorHooks(api.InspectorHooks{
+			CheckBuiltinStickers: gw.CheckBuiltinStickersIntegrity,
+			ReloadIDMap:          gw.ReloadIDMap,
+			RefreshRoutes:        gw.ReloadSignedRoutesNow,
+			SweepUploadTemps:     gw.SweepStaleUploadsNow,
+		})
 		srv.SetMTProtoWSHandler(func(w http.ResponseWriter, r *http.Request) {
 			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 				InsecureSkipVerify: true,
@@ -97,21 +103,20 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
 
 	go srv.StartScheduler(ctx)
 	go srv.StartExpirySweeper(ctx)
+	go srv.StartInspectorLoop(ctx)
 
 	go func() {
 		engine := "builtin-ws"
 		if cfg.WuKongAPIURL != "" {
 			engine = "wukongim:" + cfg.WuKongAPIURL
 		}
-		log.Printf("发电报 im-api v4.5.0 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws MTProtoWS=/mtproto-ws SeedTests=%v)",
+		log.Printf("发电报 im-api v4.6.0 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws MTProtoWS=/mtproto-ws SeedTests=%v)",
 			cfg.Port, cfg.ClusterID, engine, cfg.MTProtoListenAddr, cfg.SeedTestAccounts)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)

@@ -359,29 +359,39 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 		if cp.PermAuthKeyID == 0 {
 			cp.PermAuthKeyID = prev.PermAuthKeyID
 		}
-		if cp.ConfirmedAt == nil {
+		if prev.ConfirmedAt != nil {
+			cp.ConfirmedAt = prev.ConfirmedAt
+			cp.Unconfirmed = false
+		} else if cp.ConfirmedAt == nil {
 			cp.ConfirmedAt = prev.ConfirmedAt
 		}
 	}
 	cp.RevokedAt = nil
 	m.sessions[sess.SessionID] = &cp
 	if sess.UID != "" {
-		// Generous 50-session-per-user cap (no silent 3-same-device eviction).
-		var active []*models.UserSession
+		// Round 10: NEVER evict confirmed sessions (ConfirmedAt != nil)!
+		// Only cap old unconfirmed sessions so approved multi-device logins stay active permanently.
+		var unconfirmedActive []*models.UserSession
 		for _, s := range m.sessions {
-			if s.UID == sess.UID && s.RevokedAt == nil {
-				active = append(active, s)
+			if s.UID == sess.UID && s.RevokedAt == nil && s.ConfirmedAt == nil {
+				unconfirmedActive = append(unconfirmedActive, s)
 			}
 		}
-		if len(active) > 50 {
-			sort.Slice(active, func(i, j int) bool {
-				if !active[i].LastActiveAt.Equal(active[j].LastActiveAt) {
-					return active[i].LastActiveAt.After(active[j].LastActiveAt)
+		if len(unconfirmedActive) > 50 {
+			sort.Slice(unconfirmedActive, func(i, j int) bool {
+				if unconfirmedActive[i].SessionID == sess.SessionID {
+					return true
 				}
-				return active[i].CreatedAt.After(active[j].CreatedAt)
+				if unconfirmedActive[j].SessionID == sess.SessionID {
+					return false
+				}
+				if !unconfirmedActive[i].LastActiveAt.Equal(unconfirmedActive[j].LastActiveAt) {
+					return unconfirmedActive[i].LastActiveAt.After(unconfirmedActive[j].LastActiveAt)
+				}
+				return unconfirmedActive[i].CreatedAt.After(unconfirmedActive[j].CreatedAt)
 			})
-			for _, old := range active[50:] {
-				if old.SessionID == sess.SessionID {
+			for _, old := range unconfirmedActive[50:] {
+				if old.SessionID == sess.SessionID || old.ConfirmedAt != nil {
 					continue
 				}
 				t := now

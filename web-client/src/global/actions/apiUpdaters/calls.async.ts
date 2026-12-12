@@ -279,7 +279,6 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
             }
 
             if (!isOutgoing) {
-              await callApi('receivedCall', { call });
               global = getGlobal();
               if (global.phoneCall?.id !== activeCallId) {
                 return;

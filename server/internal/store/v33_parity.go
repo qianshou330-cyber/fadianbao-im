@@ -1279,16 +1279,20 @@ func (s *PostgresStore) AddUserProfilePhoto(ctx context.Context, ph *models.User
 		_, _ = s.pool.Exec(ctx, `UPDATE user_profile_photos SET is_primary = FALSE WHERE user_uid = $1`, ph.UserUID)
 		_, _ = s.pool.Exec(ctx, `UPDATE users SET avatar_url = $2 WHERE uid = $1`, ph.UserUID, ph.URL)
 	}
+	var emojiArg any
+	if strings.TrimSpace(ph.VideoEmojiMarkup) != "" {
+		emojiArg = strings.TrimSpace(ph.VideoEmojiMarkup)
+	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO user_profile_photos (photo_id, user_uid, url, is_primary)
-		VALUES ($1,$2,$3,$4)
+		INSERT INTO user_profile_photos (photo_id, user_uid, url, video_file_id, video_start_ts, video_emoji_markup, is_primary)
+		VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
 		RETURNING created_at
-	`, ph.PhotoID, ph.UserUID, ph.URL, ph.IsPrimary).Scan(&ph.CreatedAt)
+	`, ph.PhotoID, ph.UserUID, ph.URL, ph.VideoFileID, ph.VideoStartTS, emojiArg, ph.IsPrimary).Scan(&ph.CreatedAt)
 }
 
 func (s *PostgresStore) ListUserProfilePhotos(ctx context.Context, userUID string) ([]models.UserProfilePhoto, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT photo_id, user_uid, url, is_primary, created_at
+		SELECT photo_id, user_uid, url, COALESCE(video_file_id,''), COALESCE(video_start_ts,0), COALESCE(video_emoji_markup::text,''), is_primary, created_at
 		FROM user_profile_photos
 		WHERE user_uid = $1
 		ORDER BY is_primary DESC, created_at DESC
@@ -1301,7 +1305,7 @@ func (s *PostgresStore) ListUserProfilePhotos(ctx context.Context, userUID strin
 	out := make([]models.UserProfilePhoto, 0)
 	for rows.Next() {
 		var p models.UserProfilePhoto
-		if err := rows.Scan(&p.PhotoID, &p.UserUID, &p.URL, &p.IsPrimary, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.PhotoID, &p.UserUID, &p.URL, &p.VideoFileID, &p.VideoStartTS, &p.VideoEmojiMarkup, &p.IsPrimary, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

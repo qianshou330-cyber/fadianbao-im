@@ -865,6 +865,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			upds = append(upds, &tg.UpdateMessageID{ID: topicIntID, RandomID: req.RandomID})
 		}
 		upds = append(upds, &tg.UpdateNewChannelMessage{Message: svcMsg, Pts: pts, PtsCount: 1})
+		g.broadcastTopicUpdatedWS(grp.GroupID, topic, "")
 		return &tg.Updates{
 			Updates: upds,
 			Chats:   []tg.ChatClass{ch},
@@ -898,15 +899,18 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if limit <= 0 || limit > 100 {
 			limit = 50
 		}
-		// Compute latest message per topic for TopMessage & Messages
+		// Compute latest message per topic (supporting both t_ and top_ prefixes)
 		latestByTopic := map[string]*models.AuditMessage{}
 		if msgs, err := g.store.ListChannelMessages(r.ctx, grp.GroupID, models.ChannelTypeGroup, 200); err == nil {
 			for i := range msgs {
 				tid := strings.TrimSpace(msgs[i].TopicID)
-				if tid != "" {
-					if prev, ok := latestByTopic[tid]; !ok || msgs[i].CreatedAt.After(prev.CreatedAt) {
+				if tid == "" {
+					tid = "t_general"
+				}
+				for _, alias := range NormalizeTopicIDAliases(tid) {
+					if prev, ok := latestByTopic[alias]; !ok || msgs[i].CreatedAt.After(prev.CreatedAt) {
 						mCopy := msgs[i]
-						latestByTopic[tid] = &mCopy
+						latestByTopic[alias] = &mCopy
 					}
 				}
 			}
@@ -1039,9 +1043,11 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if c, ok := req.GetClosed(); ok {
 			closedPtr = &c
 		}
-		if _, err := g.store.UpdateForumTopic(r.ctx, grp.GroupID, matched.TopicID, titlePtr, nil, closedPtr); err != nil {
+		updatedTopic, err := g.store.UpdateForumTopic(r.ctx, grp.GroupID, matched.TopicID, titlePtr, nil, closedPtr)
+		if err != nil {
 			return nil, true, tgerr.New(500, "TOPIC_EDIT_FAILED")
 		}
+		g.broadcastTopicUpdatedWS(grp.GroupID, updatedTopic, "")
 		ch := g.mapChannel(r.ctx, grp, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
@@ -1081,15 +1087,29 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(400, "TOPIC_ID_INVALID")
 		}
 		pinned := req.Pinned
-		if _, err := g.store.UpdateForumTopic(r.ctx, grp.GroupID, matched.TopicID, nil, &pinned, nil); err != nil {
+		updatedTopic, err := g.store.UpdateForumTopic(r.ctx, grp.GroupID, matched.TopicID, nil, &pinned, nil)
+		if err != nil {
 			return nil, true, tgerr.New(500, "TOPIC_PIN_FAILED")
 		}
+		g.broadcastTopicUpdatedWS(grp.GroupID, updatedTopic, "")
 		ch := g.mapChannel(r.ctx, grp, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
 			Chats:   []tg.ChatClass{ch},
 			Date:    int(time.Now().Unix()),
 		}, true, nil
+
+	case tg.MessagesGetRepliesRequestTypeID:
+		return g.handleMessagesGetReplies(r)
+
+	case tg.MessagesDeleteTopicHistoryRequestTypeID:
+		return g.handleMessagesDeleteTopicHistory(r)
+
+	case tg.MessagesGetSearchResultsCalendarRequestTypeID:
+		return g.handleMessagesGetSearchResultsCalendar(r)
+
+	case tg.MessagesGetSearchResultsPositionsRequestTypeID:
+		return g.handleMessagesGetSearchResultsPositions(r)
 
 	// ==================== 3. 24h Stories / Moments (stories.*) ====================
 

@@ -60,7 +60,7 @@ import { destroySharedStatePort, resetSharedStatePort } from '../../shared/share
 let resetStoragePromise: Promise<boolean> | undefined;
 let isInitializingApi = false;
 
-const API_DESTROY_TIMEOUT_MS = 3000;
+const API_DESTROY_TIMEOUT_MS = 2000;
 
 addActionHandler('initApi', async (global, actions): Promise<void> => {
   if (isInitializingApi) return;
@@ -241,9 +241,14 @@ addActionHandler('signOut', async (global, actions, payload): Promise<void> => {
   try {
     resetInitialLocationHash();
     resetLocationHash();
-    await unregisterPushAccount();
-    await Promise.race([callApi('destroy'), pause(API_DESTROY_TIMEOUT_MS)]);
-    await forceWebsync(false);
+    await Promise.race([
+      Promise.allSettled([
+        unregisterPushAccount().catch(() => undefined),
+        callApi('destroy'),
+      ]),
+      pause(API_DESTROY_TIMEOUT_MS),
+    ]);
+    await Promise.race([forceWebsync(false), pause(500)]);
   } catch (err) {
     // Do nothing
   }
@@ -277,7 +282,10 @@ addActionHandler('reset', async (global, actions): Promise<void> => {
   void cacheApi.clear(MEDIA_PROGRESSIVE_CACHE_NAME);
 
   const hasAccounts = await resetStorage();
-  await unregisterPushAccount().catch(() => undefined);
+  await Promise.race([
+    unregisterPushAccount().catch(() => undefined),
+    pause(API_DESTROY_TIMEOUT_MS),
+  ]);
   if (hasAccounts) {
     destroySharedStatePort();
   } else {

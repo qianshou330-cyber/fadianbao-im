@@ -19,13 +19,14 @@ import {
 } from 'lucide-react';
 import {
   AdminApiClient,
+  AntiRecallMode,
   DEFAULT_FEATURE_FLAGS,
   FeatureFlags,
   SystemSettings,
   VoiceCallPolicy,
 } from '../api';
 
-type FlagKey = Exclude<keyof FeatureFlags, 'voice_call_policy'>;
+type FlagKey = Exclude<keyof FeatureFlags, 'voice_call_policy' | 'anti_recall_mode'>;
 type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
 
 interface FlagMeta {
@@ -65,12 +66,51 @@ const VOICE_CALL_POLICY_OPTIONS: {
   },
 ];
 
+const ANTI_RECALL_MODE_OPTIONS: {
+  value: AntiRecallMode;
+  label: string;
+  shortLabel: string;
+  desc: string;
+  badge?: string;
+}[] = [
+  {
+    value: 'hide_member_revoke',
+    label: '隐藏普通成员撤回按钮',
+    shortLabel: '隐藏普通成员撤回（默认）',
+    desc: '私聊仅本地删（隐藏「同时为对方删除」），群聊隐藏普通成员撤回按钮，管理员保留完整撤回权限。',
+    badge: '默认推荐',
+  },
+  {
+    value: 'keep_with_notice',
+    label: '允许撤回但留痕防撤回',
+    shortLabel: '允许撤回·留痕防撤回',
+    desc: '成员可点击撤回，服务端保留原文并按可见策略在客户端展示防撤回提示。',
+  },
+  {
+    value: 'allow_normal',
+    label: '允许正常撤回',
+    shortLabel: '允许正常撤回',
+    desc: '恢复标准双向删除与撤回体验，私聊与群聊成员均可正常撤回已发消息。',
+  },
+];
+
 function resolveVoiceCallPolicy(settings?: SystemSettings | null): VoiceCallPolicy {
   const raw = (settings?.voice_call_policy || settings?.features?.voice_call_policy || '').toLowerCase();
   if (raw === 'disabled' || raw === 'admin_to_member' || raw === 'all_users') {
     return raw;
   }
   return settings?.features?.allow_voice_call ? 'all_users' : 'admin_to_member';
+}
+
+function resolveAntiRecallMode(settings?: SystemSettings | null): AntiRecallMode {
+  const raw = (settings?.anti_recall_mode || settings?.features?.anti_recall_mode || '').toLowerCase();
+  if (raw === 'hide_member_revoke' || raw === 'keep_with_notice' || raw === 'allow_normal') {
+    return raw;
+  }
+  if ((settings?.anti_recall_policy || '').toLowerCase() === 'disabled') {
+    return 'allow_normal';
+  }
+  return 'hide_member_revoke';
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
@@ -141,7 +181,13 @@ const FLAG_CATALOG: FlagMeta[] = [
 
   // 5. Security & Compliance (9)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
-  { key: 'allow_message_recall', label: '撤回已发送消息', desc: '关闭后隐藏撤回入口，所有消息均不可撤回', category: 'security' },
+  {
+    key: 'allow_message_recall',
+    label: '消息防撤回模式',
+    desc: '支持三档精准防撤回模式（隐藏普通成员撤回按钮 / 允许撤回但留痕防撤回 / 允许正常撤回），切换后全四端秒级生效',
+    category: 'security',
+    defaultBadge: '三档防撤回策略',
+  },
   { key: 'allow_forward_messages', label: '转发消息到其他会话', desc: '关闭后隐藏单选/多选转发按钮，全端与后端禁止转发', category: 'security' },
   { key: 'allow_media_download', label: '本地保存/导出媒体与文件', desc: '关闭后禁止另存图片/视频/文件，安卓端自动启用防截屏 FLAG_SECURE', category: 'security' },
   { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
@@ -168,6 +214,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [flags, setFlags] = useState<FeatureFlags>({ ...DEFAULT_FEATURE_FLAGS });
   const [voiceCallPolicy, setVoiceCallPolicy] = useState<VoiceCallPolicy>('admin_to_member');
+  const [antiRecallMode, setAntiRecallMode] = useState<AntiRecallMode>('hide_member_revoke');
   const [adminBypass, setAdminBypass] = useState(true);
   const [translateUrl, setTranslateUrl] = useState('');
   const [translateKey, setTranslateKey] = useState('');
@@ -190,9 +237,16 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     try {
       const res = await client.getSettings();
       const resolvedPolicy = resolveVoiceCallPolicy(res.settings);
+      const resolvedAntiRecall = resolveAntiRecallMode(res.settings);
       setSettings(res.settings);
-      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}), voice_call_policy: resolvedPolicy });
+      setFlags({
+        ...DEFAULT_FEATURE_FLAGS,
+        ...(res.settings.features || {}),
+        voice_call_policy: resolvedPolicy,
+        anti_recall_mode: resolvedAntiRecall,
+      });
       setVoiceCallPolicy(resolvedPolicy);
+      setAntiRecallMode(resolvedAntiRecall);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
@@ -213,18 +267,22 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     label: string,
     translateOverride?: { translate_api_url: string; translate_api_key: string; translate_model: string },
     voicePolicyOverride?: VoiceCallPolicy,
+    antiRecallModeOverride?: AntiRecallMode,
   ) => {
     if (savingRef.current || loading) return;
     savingRef.current = true;
     const effectiveVoicePolicy = voicePolicyOverride ?? voiceCallPolicy;
+    const effectiveAntiRecallMode = antiRecallModeOverride ?? antiRecallMode;
     const syncedFlags: FeatureFlags = {
       ...nextFlags,
       voice_call_policy: effectiveVoicePolicy,
       allow_voice_call: effectiveVoicePolicy === 'all_users',
+      anti_recall_mode: effectiveAntiRecallMode,
     };
     setSavingKey(keyTag);
     setFlags(syncedFlags);
     setVoiceCallPolicy(effectiveVoicePolicy);
+    setAntiRecallMode(effectiveAntiRecallMode);
     setAdminBypass(nextBypass);
     try {
       const {
@@ -239,6 +297,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       const res = await client.updateSettings({
         ...baseSettings,
         voice_call_policy: effectiveVoicePolicy,
+        anti_recall_mode: effectiveAntiRecallMode,
         admin_bypass_flags: nextBypass,
         features: syncedFlags,
         translate_api_url: translateOverride ? translateOverride.translate_api_url : translateUrl,
@@ -246,9 +305,16 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         translate_model: translateOverride ? translateOverride.translate_model : translateModel,
       });
       const returnedPolicy = resolveVoiceCallPolicy(res.settings);
+      const returnedAntiRecall = resolveAntiRecallMode(res.settings);
       setSettings(res.settings);
-      setFlags({ ...DEFAULT_FEATURE_FLAGS, ...(res.settings.features || {}), voice_call_policy: returnedPolicy });
+      setFlags({
+        ...DEFAULT_FEATURE_FLAGS,
+        ...(res.settings.features || {}),
+        voice_call_policy: returnedPolicy,
+        anti_recall_mode: returnedAntiRecall,
+      });
       setVoiceCallPolicy(returnedPolicy);
+      setAntiRecallMode(returnedAntiRecall);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
@@ -276,6 +342,25 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     );
   };
 
+  const changeAntiRecallMode = (nextMode: AntiRecallMode) => {
+    if (isBusy || nextMode === antiRecallMode) return;
+    const opt = ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === nextMode);
+    const nextFlags: FeatureFlags = {
+      ...flags,
+      allow_message_recall: true,
+      anti_recall_mode: nextMode,
+    };
+    void persist(
+      nextFlags,
+      adminBypass,
+      'anti_recall_mode',
+      `防撤回模式已切换为「${opt?.shortLabel || nextMode}」`,
+      undefined,
+      undefined,
+      nextMode,
+    );
+  };
+
   const toggleFlag = (item: FlagMeta) => {
     if (isBusy) return;
     const nextVal = !flags[item.key];
@@ -287,7 +372,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     const next: FeatureFlags = { ...flags };
     for (const item of FLAG_CATALOG) {
       if (item.category !== catId) continue;
-      if (item.key === 'allow_voice_call') continue;
+      if (item.key === 'allow_voice_call' || item.key === 'allow_message_recall') continue;
       if (item.dangerWhenOn) {
         next[item.key] = !enable;
       } else {
@@ -296,6 +381,8 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
     }
     const nextVoicePolicy: VoiceCallPolicy | undefined =
       catId === 'calls' ? (enable ? 'all_users' : 'disabled') : undefined;
+    const nextAntiRecall: AntiRecallMode | undefined =
+      catId === 'security' ? (enable ? 'allow_normal' : 'hide_member_revoke') : undefined;
     const cat = CATEGORIES.find((c) => c.id === catId);
     void persist(
       next,
@@ -304,6 +391,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       `${cat?.title || catId}已一键${enable ? '全开' : '全关'}`,
       undefined,
       nextVoicePolicy,
+      nextAntiRecall,
     );
   };
 
@@ -323,7 +411,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_stranger_dm: true,
       global_protect_content: false,
     };
-    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准全开模式', undefined, 'admin_to_member');
+    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准全开模式', undefined, 'admin_to_member', 'hide_member_revoke');
   };
 
   const applyPresetAntiPoach = () => {
@@ -341,7 +429,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_global_search: false,
       global_protect_content: false,
     };
-    void persist(antiPoach, adminBypass, 'preset_antipoach', '已切换商业防挖人运营模式', undefined, 'admin_to_member');
+    void persist(antiPoach, adminBypass, 'preset_antipoach', '已切换商业防挖人运营模式', undefined, 'admin_to_member', 'hide_member_revoke');
   };
 
   const applyPresetStrict = () => {
@@ -371,16 +459,17 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       allow_multi_account: false,
       global_protect_content: true,
     };
-    void persist(strict, adminBypass, 'preset_strict', '已切换一键高安全防泄密模式', undefined, 'disabled');
+    void persist(strict, adminBypass, 'preset_strict', '已切换一键高安全防泄密模式', undefined, 'disabled', 'hide_member_revoke');
   };
 
   const enabledCount = useMemo(
     () =>
       FLAG_CATALOG.filter((f) => {
         if (f.key === 'allow_voice_call') return voiceCallPolicy !== 'disabled';
+        if (f.key === 'allow_message_recall') return antiRecallMode !== 'hide_member_revoke';
         return f.dangerWhenOn ? !flags[f.key] : flags[f.key];
       }).length,
-    [flags, voiceCallPolicy],
+    [flags, voiceCallPolicy, antiRecallMode],
   );
 
   const filteredByCategory = useMemo(() => {
@@ -591,6 +680,75 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
                               </div>
                               <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">{opt.desc}</p>
                             </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (item.key === 'allow_message_recall') {
+                  return (
+                    <div
+                      key={item.key}
+                      data-flag-key="anti_recall_mode"
+                      className="md:col-span-2 xl:col-span-3 p-4 rounded-xl border bg-amber-500/5 border-amber-500/30 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
+                            <Lock className="w-4 h-4 text-amber-400" />
+                            <span>{item.label}（三档防撤回策略）</span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                              {ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === antiRecallMode)?.shortLabel || antiRecallMode}
+                            </span>
+                          </div>
+                          <code className="text-[11px] text-slate-500 block mt-0.5">anti_recall_mode</code>
+                        </div>
+                        <span className="text-[11px] text-slate-400">
+                          默认隐藏普通成员撤回按钮 · 管理员始终保留完整撤回权限
+                        </span>
+                      </div>
+
+                      <div
+                        role="radiogroup"
+                        aria-label="消息防撤回模式"
+                        className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+                      >
+                        {ANTI_RECALL_MODE_OPTIONS.map((opt) => {
+                          const selected = antiRecallMode === opt.value;
+                          return (
+                            <label
+                              key={opt.value}
+                              data-anti-recall-mode={opt.value}
+                              className={`flex items-start gap-2.5 p-3 rounded-xl border text-left transition ${
+                                selected
+                                  ? 'bg-emerald-500/15 border-emerald-400/60 text-white shadow-sm shadow-emerald-950/40'
+                                  : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                              } ${isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                            >
+                              <input
+                                type="radio"
+                                name="flags_anti_recall_mode"
+                                value={opt.value}
+                                checked={selected}
+                                disabled={isBusy}
+                                onChange={() => changeAntiRecallMode(opt.value)}
+                                className="mt-0.5 accent-emerald-500 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <span className="text-xs font-semibold leading-snug text-white">{opt.label}</span>
+                                  {opt.badge && (
+                                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                                      {opt.badge}
+                                    </span>
+                                  )}
+                                </div>
+                                <code className="text-[10px] text-slate-500 block mt-0.5">{opt.value}</code>
+                                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                              </div>
+                            </label>
                           );
                         })}
                       </div>

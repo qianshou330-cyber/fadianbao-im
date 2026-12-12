@@ -38,6 +38,7 @@ import { getMessageKey, isLocalMessageId } from '../../util/keys/messageKey';
 import { getTranslationCacheKey, parseTranslationCacheKey } from '../../util/keys/translationKey';
 import { isIpRevealingMedia } from '../../util/media/ipRevealingMedia';
 import { getServerTime } from '../../util/serverTime';
+import { fdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { getDocumentExtension } from '../../components/common/helpers/documentInfo';
 import { API_GENERAL_ID_LIMIT } from '../../limits';
 import {
@@ -770,16 +771,23 @@ export function selectAllowedMessageActionsSlow<T extends GlobalState>(
   const canNotDeleteBoostMessage = isBoostMessage && isOwn
     && !getHasAdminRight(chat, 'deleteMessages');
 
+  const hideMemberRevoke = fdbFeatureFlags.shouldHideMemberRevoke();
+  const isGroupAdminWithDelete = Boolean(chat.isOwner || getHasAdminRight(chat, 'deleteMessages'));
+
   const canDelete = (!isLocal || isFailed) && !isServiceNotification && !canNotDeleteBoostMessage && (
-    isPrivate
-    || isOwn
-    || isBasicGroup
-    || getHasAdminRight(chat, 'deleteMessages')
+    hideMemberRevoke
+      ? (isPrivate || isGroupAdminWithDelete)
+      : (
+        isPrivate
+        || isOwn
+        || isBasicGroup
+        || getHasAdminRight(chat, 'deleteMessages')
+      )
   );
 
   const canReport = !isPrivate && !isOwn;
 
-  const canDeleteForAll = canDelete && !chat.isForbidden && (
+  const canDeleteForAll = canDelete && !chat.isForbidden && !hideMemberRevoke && (
     (isPrivate && !isChatWithSelf && !isBotChat && !content.dice)
     || (isBasicGroup && (
       isOwn || getHasAdminRight(chat, 'deleteMessages')

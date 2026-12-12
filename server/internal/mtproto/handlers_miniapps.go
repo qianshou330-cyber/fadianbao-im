@@ -193,6 +193,7 @@ func (g *Gateway) buildMiniAppBotUser(app models.MiniApp) *tg.User {
 	u.SetFirstName(app.Title)
 	u.SetUsername(app.BotUsername)
 	u.SetBotInfoVersion(1)
+	u.SetPhoto(g.brandUserProfilePhoto(context.Background(), brandPhotoIDMiniAppBase+app.ID))
 	u.SetStatus(&tg.UserStatusEmpty{})
 	return u
 }

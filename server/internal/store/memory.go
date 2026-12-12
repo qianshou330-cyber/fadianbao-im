@@ -110,6 +110,16 @@ type MemoryStore struct {
 	nextWatchdogRunID      int64
 	groupBannedUIDs        map[string]map[string]struct{}     // groupID -> banned UIDs
 	adminNotificationTasks []models.AdminNotificationTask     // official 777000 admin campaigns
+
+	// v4.6 (Round 10): Persistent PTS state/log, inspector findings & repair jobs
+	ptsState                  map[string]int64
+	ptsLog                    map[string][]models.MTProtoPtsLogEntry
+	nextPtsLogID              int64
+	inspectorFindings         map[int64]*models.InspectorFinding
+	inspectorByFingerprint    map[string]int64
+	nextInspectorFindingID    int64
+	repairJobs                []*models.RepairJob
+	nextRepairJobID           int64
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -192,6 +202,14 @@ func NewMemoryStore() *MemoryStore {
 		nextWatchdogRunID:       1,
 		groupBannedUIDs:         make(map[string]map[string]struct{}),
 		adminNotificationTasks:  make([]models.AdminNotificationTask, 0),
+		ptsState:                make(map[string]int64),
+		ptsLog:                  make(map[string][]models.MTProtoPtsLogEntry),
+		nextPtsLogID:            1,
+		inspectorFindings:       make(map[int64]*models.InspectorFinding),
+		inspectorByFingerprint:  make(map[string]int64),
+		nextInspectorFindingID:  1,
+		repairJobs:              make([]*models.RepairJob, 0),
+		nextRepairJobID:         1,
 	}
 	return m
 }
@@ -401,6 +419,8 @@ func (m *MemoryStore) GetSettings(_ context.Context) (models.SystemSettings, err
 	out := m.settings
 	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
 	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
+	out.AntiRecallMode = models.EffectiveAntiRecallMode(out)
+	out.Features.AntiRecallMode = out.AntiRecallMode
 	return out, nil
 }
 
@@ -423,6 +443,8 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	m.settings.Features = s.Features
 	m.settings.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(s)
 	m.settings.Features.VoiceCallPolicy = m.settings.VoiceCallPolicy
+	m.settings.AntiRecallMode = models.EffectiveAntiRecallMode(s)
+	m.settings.Features.AntiRecallMode = m.settings.AntiRecallMode
 	m.settings.TranslateAPIURL = s.TranslateAPIURL
 	m.settings.TranslateAPIKey = s.TranslateAPIKey
 	m.settings.TranslateModel = s.TranslateModel
@@ -624,7 +646,11 @@ func memChannelKey(channelID string, channelType uint8) string {
 func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.messages[msg.MessageID]; exists {
+	if existing, exists := m.messages[msg.MessageID]; exists {
+		if existing != nil {
+			msg.CreatedAt = existing.CreatedAt
+			msg.TGMsgID = m.mtprotoMsgGoToTG[msg.MessageID]
+		}
 		return nil
 	}
 	if msg.EditHistoryJSON == "" {
@@ -633,12 +659,13 @@ func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessa
 	if msg.CreatedAt.IsZero() {
 		msg.CreatedAt = time.Now()
 	}
+	tgID := m.allocMTProtoMsgIDLocked(msg.MessageID)
+	msg.TGMsgID = tgID
 	cp := *msg
 	m.messages[msg.MessageID] = &cp
 	m.messageOrder = append(m.messageOrder, msg.MessageID)
 	ck := memChannelKey(msg.ChannelID, msg.ChannelType)
 	m.msgsByChannel[ck] = append(m.msgsByChannel[ck], &cp)
-	m.allocMTProtoMsgIDLocked(msg.MessageID)
 	return nil
 }
 
@@ -650,6 +677,9 @@ func (m *MemoryStore) GetAuditMessage(_ context.Context, messageID string) (*mod
 		return nil, ErrNotFound
 	}
 	cp := *msg
+	if cp.TGMsgID == 0 {
+		cp.TGMsgID = m.mtprotoMsgGoToTG[cp.MessageID]
+	}
 	return &cp, nil
 }
 
@@ -694,7 +724,11 @@ func (m *MemoryStore) ListChannelMessages(_ context.Context, channelID string, c
 	}
 	out := make([]models.AuditMessage, 0, len(bucket)-start)
 	for i := start; i < len(bucket); i++ {
-		out = append(out, *bucket[i])
+		cp := *bucket[i]
+		if cp.TGMsgID == 0 {
+			cp.TGMsgID = m.mtprotoMsgGoToTG[cp.MessageID]
+		}
+		out = append(out, cp)
 	}
 	return out, nil
 }
@@ -1245,7 +1279,9 @@ func (m *MemoryStore) ListChannelMessagesAfterTGID(_ context.Context, channelID 
 	for _, msg := range bucket {
 		tgID := m.mtprotoMsgGoToTG[msg.MessageID]
 		if tgID > afterTGID {
-			out = append(out, *msg)
+			cp := *msg
+			cp.TGMsgID = tgID
+			out = append(out, cp)
 			if len(out) >= limit {
 				break
 			}

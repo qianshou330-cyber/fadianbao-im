@@ -408,7 +408,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			g.idMap.RegisterUser(res.User)
 			g.bindSessionUser(r.ctx, r.session, res.User.UID)
-			g.recordMTProtoUserSession(r, res.User.UID)
+			if err := g.recordMTProtoUserSession(r, res.User.UID); err != nil {
+				g.bindSessionUser(r.ctx, r.session, "")
+				return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+			}
 			g.notifyNewDeviceLogin(r, res.User)
 			log.Printf("[mtproto] auth.signIn(sms-auth) ok uid=%s new=%v remote=%s key=%d", res.User.UID, res.IsNewUser, ip, r.session.AuthKeyID64)
 			return &tg.AuthAuthorization{
@@ -448,7 +451,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
-		g.recordMTProtoUserSession(r, u.UID)
+		if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
+			g.bindSessionUser(r.ctx, r.session, "")
+			return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+		}
 		g.notifyNewDeviceLogin(r, u)
 		log.Printf("[mtproto] auth.signIn ok uid=%s remote=%s key=%d", u.UID, ip, r.session.AuthKeyID64)
 		return &tg.AuthAuthorization{
@@ -521,7 +527,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		g.idMap.RegisterUser(res.User)
 		g.bindSessionUser(r.ctx, r.session, res.User.UID)
-		g.recordMTProtoUserSession(r, res.User.UID)
+		if err := g.recordMTProtoUserSession(r, res.User.UID); err != nil {
+			g.bindSessionUser(r.ctx, r.session, "")
+			return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+		}
 		g.notifyNewDeviceLogin(r, res.User)
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, res.User, res.User.UID, true),
@@ -530,11 +539,18 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 	case tg.AuthLogOutRequestTypeID:
 		var req tg.AuthLogOutRequest
 		_ = req.Decode(r.buf)
+		permID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 		if uid := r.session.getUserUID(); uid != "" {
 			_, _, _, _, _, _, dbSid := r.session.getClientMeta()
+			if dbSid == "" && permID != 0 {
+				dbSid = mtSessionIDForPermKey(permID)
+			}
 			if dbSid != "" {
 				_ = g.store.RevokeSession(r.ctx, uid, dbSid)
 			}
+		}
+		if permID != 0 {
+			_ = g.store.UnbindMTProtoKeysByPermID(r.ctx, permID)
 		}
 		g.bindSessionUser(r.ctx, r.session, "")
 		return &tg.AuthLoggedOut{}, true, nil
@@ -587,7 +603,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
 			}
 			g.bindSessionUser(r.ctx, r.session, u.UID)
-			g.recordMTProtoUserSession(r, u.UID)
+			if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
+				g.bindSessionUser(r.ctx, r.session, "")
+				return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+			}
 			g.notifyNewDeviceLogin(r, u)
 			return &tg.AuthLoginTokenSuccess{
 				Authorization: &tg.AuthAuthorization{
@@ -705,7 +724,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(401, "AUTH_TOKEN_EXPIRED")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
-		g.recordMTProtoUserSession(r, u.UID)
+		if err := g.recordMTProtoUserSession(r, u.UID); err != nil {
+			g.bindSessionUser(r.ctx, r.session, "")
+			return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+		}
 		g.notifyNewDeviceLogin(r, u)
 		return &tg.AuthLoginTokenSuccess{
 			Authorization: &tg.AuthAuthorization{
@@ -892,9 +914,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 	return nil, false, nil
 }
 
-func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
+func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	if r == nil || r.session == nil || uid == "" || g.store == nil {
-		return
+		return nil
 	}
 	_, devModel, sysVer, appVer, plat, _, _ := r.session.getClientMeta()
 	if devModel == "" {
@@ -935,7 +957,13 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
 		CreatedAt:     now,
 		LastActiveAt:  now,
 	}
-	_ = g.store.CreateSession(r.ctx, sessRec)
+	if err := g.store.CreateSession(r.ctx, sessRec); err != nil {
+		time.Sleep(50 * time.Millisecond)
+		if err2 := g.store.CreateSession(r.ctx, sessRec); err2 != nil {
+			log.Printf("[mtproto] CreateSession failed after retry uid=%s sid=%s: %v", uid, sid, err2)
+			return err2
+		}
+	}
 
 	if hasOlderActive {
 		h := g.sessionHash(sid)
@@ -954,6 +982,7 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
 		})
 		if g.hub != nil {
 			evPayload, _ := json.Marshal(map[string]any{
+				"origin":         "mtproto",
 				"session_id":     sid,
 				"hash":           h,
 				"device_name":    devModel,
@@ -971,6 +1000,7 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) {
 			})
 		}
 	}
+	return nil
 }
 
 // handleBindTempAuthKey implements MTProto 2.0 PFS temporary-to-permanent auth key binding
@@ -1084,11 +1114,13 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 			Support:    true,
 			FirstName:  models.SystemServiceNickname,
 			Username:   models.SystemServiceUsername,
+			Photo:      g.brandUserProfilePhoto(ctx, brandPhotoID777000),
 			Status:     &tg.UserStatusEmpty{},
 		}
 		res.SetAccessHash(res.AccessHash)
 		res.SetFirstName(models.SystemServiceNickname)
 		res.SetUsername(models.SystemServiceUsername)
+		res.SetPhoto(res.Photo)
 		res.SetStatus(&tg.UserStatusEmpty{})
 		return res
 	}
@@ -1156,13 +1188,14 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		}
 	}
 
+	fileID, avatarMF, hasVideo, _, _, _ := g.resolveUserAvatarMeta(ctx, u)
 	res := &tg.User{
 		ID:            tgID,
 		AccessHash:    g.idMap.AccessHash("user", tgID),
 		Self:          isSelf,
 		Contact:       isContact && !isSelf,
 		MutualContact: isContact && !isSelf,
-		Premium:       isSelf,
+		Premium:       isSelf || hasVideo,
 		FirstName:     firstName,
 		Status:        status,
 		Verified:      models.IsAdminRole(u.Role),
@@ -1174,19 +1207,17 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	if models.CanViewUserPhone(viewer, u, canContactCheck, phoneRule) && strings.TrimSpace(u.Phone) != "" {
 		res.SetPhone(strings.TrimSpace(u.Phone))
 	}
-	if fileID := extractMediaFileIDFromURL(u.AvatarURL); fileID != "" {
+	if fileID != "" {
 		pid := g.idMap.FileID(fileID)
-		hasVideo := false
-		if g.store != nil {
-			if mf, err := g.store.GetMediaFile(ctx, fileID); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
-				hasVideo = true
-			}
-		}
-		res.Photo = &tg.UserProfilePhoto{
+		up := &tg.UserProfilePhoto{
 			HasVideo: hasVideo,
 			PhotoID:  pid,
 			DCID:     g.dcFromCtx(ctx),
 		}
+		if stripped := g.avatarStrippedThumb(ctx, avatarMF); len(stripped) > 3 {
+			up.SetStrippedThumb(stripped)
+		}
+		res.Photo = up
 	}
 	return res
 }

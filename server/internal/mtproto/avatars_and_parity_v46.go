@@ -1,0 +1,1518 @@
+package mtproto
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"html"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+
+	"fadianbao/server/internal/api"
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/wshub"
+)
+
+// ==================== 1. Official Brand Avatars (777000 / @gif / MiniApp bots) ====================
+
+const (
+	brandPhotoID777000      int64 = 8_800_000_001
+	brandPhotoIDGifBot      int64 = 8_800_000_002
+	brandPhotoIDMiniAppBase int64 = 8_800_001_000
+	brandPhotoIDMiniAppMax  int64 = 8_800_999_999
+)
+
+type brandAvatarAsset struct {
+	JPEGBytes     []byte
+	StrippedThumb []byte
+}
+
+var (
+	brandAvatarOnce     sync.Once
+	brandAvatar777000   brandAvatarAsset
+	brandAvatarGifBot   brandAvatarAsset
+	brandAvatarMiniApp  brandAvatarAsset
+)
+
+func initBrandAvatars() {
+	brandAvatarOnce.Do(func() {
+		brandAvatar777000 = renderBrandBadgeAvatar(
+			color.RGBA{R: 37, G: 99, B: 235, A: 255},  // Brand Royal Blue
+			color.RGBA{R: 56, G: 189, B: 248, A: 255}, // Sky Cyan highlight
+			"bolt",
+		)
+		brandAvatarGifBot = renderBrandBadgeAvatar(
+			color.RGBA{R: 124, G: 58, B: 237, A: 255}, // Vivid Violet
+			color.RGBA{R: 236, G: 72, B: 153, A: 255}, // Pink gradient
+			"play",
+		)
+		brandAvatarMiniApp = renderBrandBadgeAvatar(
+			color.RGBA{R: 13, G: 148, B: 136, A: 255}, // Teal
+			color.RGBA{R: 59, G: 130, B: 246, A: 255}, // Blue gradient
+			"grid",
+		)
+	})
+}
+
+// renderBrandBadgeAvatar synthesizes a crisp 256x256 geometric brand avatar JPEG + Telegram StrippedThumb in RAM.
+func renderBrandBadgeAvatar(c1, c2 color.RGBA, glyph string) brandAvatarAsset {
+	const size = 256
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	cx, cy := float64(size)/2.0, float64(size)/2.0
+
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			t := (float64(x) + float64(y)) / (2.0 * float64(size))
+			r := uint8(float64(c1.R)*(1-t) + float64(c2.R)*t)
+			g := uint8(float64(c1.G)*(1-t) + float64(c2.G)*t)
+			b := uint8(float64(c1.B)*(1-t) + float64(c2.B)*t)
+
+			// Subtle concentric glow
+			dx, dy := (float64(x)-cx)/float64(size), (float64(y)-cy)/float64(size)
+			dist := math.Hypot(dx, dy)
+			if dist < 0.42 {
+				boost := (0.42 - dist) * 32
+				r = clampU8(float64(r) + boost)
+				g = clampU8(float64(g) + boost)
+				b = clampU8(float64(b) + boost)
+			}
+
+			// Crisp white centered geometric emblem
+			nx := (float64(x) - cx) / 72.0
+			ny := (float64(y) - cy) / 72.0
+			drawWhite := false
+			switch glyph {
+			case "bolt":
+				// Lightning / paper-plane hybrid glyph for 发电报 official 777000
+				if ny >= -0.85 && ny <= 0.08 {
+					// Upper slanted blade: x from (0.15 - 0.55*(ny+0.85)) to (0.55 - 0.45*(ny+0.85))
+					left := 0.12 - 0.60*(ny+0.85)
+					right := 0.52 - 0.35*(ny+0.85)
+					if nx >= left && nx <= right {
+						drawWhite = true
+					}
+				}
+				if ny >= -0.08 && ny <= 0.85 {
+					left := -0.05 - 0.42*(ny+0.08)
+					right := 0.55 - 0.72*(ny+0.08)
+					if nx >= left && nx <= right {
+						drawWhite = true
+					}
+				}
+			case "play":
+				// Play triangle for @gif bot
+				if nx >= -0.45 && nx <= 0.65 {
+					halfH := 0.65 * (0.65 - nx) / 1.10
+					if math.Abs(ny) <= halfH {
+						drawWhite = true
+					}
+				}
+			case "grid":
+				// 2x2 rounded tiles for MiniApp bots
+				ax, ay := math.Abs(nx), math.Abs(ny)
+				if ax >= 0.12 && ax <= 0.68 && ay >= 0.12 && ay <= 0.68 {
+					drawWhite = true
+				}
+			}
+			if drawWhite {
+				r, g, b = 255, 255, 255
+			}
+			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 88})
+	stripped := api.BuildTelegramStrippedThumb(img)
+	return brandAvatarAsset{
+		JPEGBytes:     buf.Bytes(),
+		StrippedThumb: stripped,
+	}
+}
+
+func clampU8(v float64) uint8 {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
+func (g *Gateway) brandUserProfilePhoto(ctx context.Context, photoID int64) *tg.UserProfilePhoto {
+	initBrandAvatars()
+	up := &tg.UserProfilePhoto{
+		PhotoID: photoID,
+		DCID:    g.dcFromCtx(ctx),
+	}
+	if asset, ok := lookupBrandAvatarAsset(photoID); ok && len(asset.StrippedThumb) > 3 {
+		up.SetStrippedThumb(asset.StrippedThumb)
+	}
+	return up
+}
+
+func lookupBrandAvatarAsset(photoID int64) (brandAvatarAsset, bool) {
+	initBrandAvatars()
+	switch {
+	case photoID == brandPhotoID777000:
+		return brandAvatar777000, true
+	case photoID == brandPhotoIDGifBot:
+		return brandAvatarGifBot, true
+	case photoID >= brandPhotoIDMiniAppBase && photoID <= brandPhotoIDMiniAppMax:
+		return brandAvatarMiniApp, true
+	default:
+		return brandAvatarAsset{}, false
+	}
+}
+
+// lookupBrandAvatarBytes serves synthetic brand avatars in serveUploadGetFile (zero disk dependency).
+func (g *Gateway) lookupBrandAvatarBytes(ctx context.Context, loc tg.InputFileLocationClass) ([]byte, bool) {
+	var photoID int64
+	switch l := loc.(type) {
+	case *tg.InputPeerPhotoFileLocation:
+		photoID = l.PhotoID
+		if asset, ok := lookupBrandAvatarAsset(photoID); ok {
+			return asset.JPEGBytes, true
+		}
+		if p, ok := l.Peer.(*tg.InputPeerUser); ok {
+			switch p.UserID {
+			case models.SystemServiceTGID:
+				initBrandAvatars()
+				return brandAvatar777000.JPEGBytes, true
+			case virtualGifBotID:
+				initBrandAvatars()
+				return brandAvatarGifBot.JPEGBytes, true
+			default:
+				if p.UserID >= miniAppBotIDBase && p.UserID < miniAppBotIDBase+1_000_000 {
+					initBrandAvatars()
+					return brandAvatarMiniApp.JPEGBytes, true
+				}
+			}
+		}
+	case *tg.InputPhotoFileLocation:
+		photoID = l.ID
+		if asset, ok := lookupBrandAvatarAsset(photoID); ok {
+			return asset.JPEGBytes, true
+		}
+	}
+	return nil, false
+}
+
+// ==================== 2. iOS Avatar StrippedThumb, Peer Fallback & Video Avatar Helpers ====================
+
+// avatarStrippedThumb returns Telegram PhotoStrippedSize bytes for a MediaFile from ThumbDataURI
+// or by reading the on-disk poster/thumb/original JPEG fallback.
+func (g *Gateway) avatarStrippedThumb(ctx context.Context, mf *models.MediaFile) []byte {
+	if mf == nil {
+		return nil
+	}
+	if mf.ThumbDataURI != "" {
+		if stripped := api.BuildTelegramStrippedThumbFromDataURI(mf.ThumbDataURI); len(stripped) > 3 {
+			return stripped
+		}
+	}
+	// Fallback: decode PosterKey -> ThumbKey -> StorageKey (if static image)
+	candidates := []string{mf.PosterKey, mf.ThumbKey}
+	if !strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+		candidates = append(candidates, mf.StorageKey)
+	}
+	for _, rel := range candidates {
+		if rel == "" {
+			continue
+		}
+		absPath, _, ok := g.mediaVariantAbsPath(rel)
+		if !ok {
+			continue
+		}
+		raw, err := os.ReadFile(absPath)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		img, _, err := image.Decode(bytes.NewReader(raw))
+		if err != nil {
+			continue
+		}
+		if stripped := api.BuildTelegramStrippedThumb(img); len(stripped) > 3 {
+			return stripped
+		}
+	}
+	return nil
+}
+
+// resolveUserAvatarMeta loads media + video metadata for a user's current AvatarURL.
+func (g *Gateway) resolveUserAvatarMeta(ctx context.Context, u *models.User) (fileID string, mf *models.MediaFile, hasVideo bool, videoFileID string, videoStartTS float64, videoEmojiMarkup string) {
+	if u == nil {
+		return
+	}
+	fileID = extractMediaFileIDFromURL(u.AvatarURL)
+	if fileID == "" {
+		return
+	}
+	if g.store != nil {
+		mf, _ = g.getMediaFileCached(ctx, fileID)
+		if mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+			hasVideo = true
+			videoFileID = mf.FileID
+		}
+		if photos, err := g.store.ListUserProfilePhotos(ctx, u.UID); err == nil {
+			for _, pp := range photos {
+				if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID || pp.IsPrimary {
+					if pp.VideoFileID != "" {
+						hasVideo = true
+						videoFileID = pp.VideoFileID
+					}
+					if pp.VideoStartTS > 0 {
+						videoStartTS = pp.VideoStartTS
+					}
+					if strings.TrimSpace(pp.VideoEmojiMarkup) != "" {
+						hasVideo = true
+						videoEmojiMarkup = pp.VideoEmojiMarkup
+					}
+					if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID {
+						break
+					}
+				}
+			}
+		}
+	}
+	return
+}
+
+// resolveAvatarFileIDFromPeer resolves a peer's current avatar file ID when InputPeerPhotoFileLocation.PhotoID misses.
+func (g *Gateway) resolveAvatarFileIDFromPeer(ctx context.Context, viewerUID string, peer tg.InputPeerClass) string {
+	if g.store == nil || peer == nil {
+		return ""
+	}
+	switch p := peer.(type) {
+	case *tg.InputPeerSelf:
+		if viewerUID != "" {
+			if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil {
+				return extractMediaFileIDFromURL(u.AvatarURL)
+			}
+		}
+	case *tg.InputPeerUser:
+		if uid := g.idMap.ResolveUserUID(ctx, g.store, p.UserID); uid != "" {
+			if u, err := g.store.GetUserByUID(ctx, uid); err == nil && u != nil {
+				return extractMediaFileIDFromURL(u.AvatarURL)
+			}
+		}
+	case *tg.InputPeerChannel:
+		if gid := g.idMap.ResolveGroupID(ctx, g.store, p.ChannelID); gid != "" {
+			if grp, err := g.store.GetGroup(ctx, gid); err == nil && grp != nil {
+				return extractMediaFileIDFromURL(grp.AvatarURL)
+			}
+		}
+	}
+	return ""
+}
+
+// resolveLinkedVideoAvatarFileID finds the video MediaFile associated with a static avatar PhotoID if any.
+func (g *Gateway) resolveLinkedVideoAvatarFileID(ctx context.Context, staticFileID string) *models.MediaFile {
+	if g.store == nil || staticFileID == "" {
+		return nil
+	}
+	mf, err := g.getMediaFileCached(ctx, staticFileID)
+	if err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+		return mf
+	}
+	if mf != nil && mf.UploaderUID != "" {
+		if photos, err := g.store.ListUserProfilePhotos(ctx, mf.UploaderUID); err == nil {
+			for _, pp := range photos {
+				if (pp.PhotoID == staticFileID || extractMediaFileIDFromURL(pp.URL) == staticFileID) && pp.VideoFileID != "" {
+					if vmf, err := g.getMediaFileCached(ctx, pp.VideoFileID); err == nil && vmf != nil {
+						return vmf
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type storedVideoEmojiMarkup struct {
+	Kind             string `json:"kind"` // "emoji" | "sticker"
+	EmojiID          int64  `json:"emoji_id,omitempty"`
+	StickerSetID     int64  `json:"sticker_set_id,omitempty"`
+	StickerID        int64  `json:"sticker_id,omitempty"`
+	BackgroundColors []int  `json:"background_colors,omitempty"`
+}
+
+func encodeVideoEmojiMarkupJSON(v tg.VideoSizeClass) string {
+	if v == nil {
+		return ""
+	}
+	var payload storedVideoEmojiMarkup
+	switch m := v.(type) {
+	case *tg.VideoSizeEmojiMarkup:
+		payload = storedVideoEmojiMarkup{
+			Kind:             "emoji",
+			EmojiID:          m.EmojiID,
+			BackgroundColors: m.BackgroundColors,
+		}
+	case *tg.VideoSizeStickerMarkup:
+		payload = storedVideoEmojiMarkup{
+			Kind:             "sticker",
+			StickerID:        m.StickerID,
+			BackgroundColors: m.BackgroundColors,
+		}
+		if ss, ok := m.Stickerset.(*tg.InputStickerSetID); ok {
+			payload.StickerSetID = ss.ID
+		}
+	default:
+		return ""
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeVideoEmojiMarkupJSON(raw string) tg.VideoSizeClass {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var p storedVideoEmojiMarkup
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return nil
+	}
+	switch p.Kind {
+	case "emoji":
+		if p.EmojiID != 0 {
+			return &tg.VideoSizeEmojiMarkup{
+				EmojiID:          p.EmojiID,
+				BackgroundColors: p.BackgroundColors,
+			}
+		}
+	case "sticker":
+		if p.StickerID != 0 {
+			return &tg.VideoSizeStickerMarkup{
+				Stickerset:       &tg.InputStickerSetID{ID: p.StickerSetID},
+				StickerID:        p.StickerID,
+				BackgroundColors: p.BackgroundColors,
+			}
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) buildAvatarVideoSizes(ctx context.Context, videoFileID string, videoStartTS float64, videoEmojiMarkup string) []tg.VideoSizeClass {
+	var out []tg.VideoSizeClass
+	if videoFileID != "" {
+		w, h := 640, 640
+		size := 65536
+		if vmf, err := g.getMediaFileCached(ctx, videoFileID); err == nil && vmf != nil {
+			if vmf.Width > 0 && vmf.Height > 0 {
+				w, h = vmf.Width, vmf.Height
+			}
+			if vmf.SizeBytes > 0 {
+				size = int(vmf.SizeBytes)
+			}
+		}
+		vs := &tg.VideoSize{
+			Type: "u",
+			W:    w,
+			H:    h,
+			Size: size,
+		}
+		if videoStartTS > 0 {
+			vs.SetVideoStartTs(videoStartTS)
+		}
+		out = append(out, vs)
+	}
+	if em := decodeVideoEmojiMarkupJSON(videoEmojiMarkup); em != nil {
+		out = append(out, em)
+	}
+	return out
+}
+
+// ==================== 3. SSRF-Safe messages.getWebPage ====================
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// Block CGNAT 100.64.0.0/10, 0.0.0.0/8, 192.0.2.0/24, 198.18.0.0/15, cloud metadata 169.254.169.254
+		if ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) ||
+			(ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) {
+			return true
+		}
+	}
+	return false
+}
+
+func ssrfSafeHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("dns lookup failed")
+			}
+			for _, ipa := range ips {
+				if isBlockedSSRFIP(ipa.IP) {
+					return nil, fmt.Errorf("ssrf blocked ip: %s", ipa.IP.String())
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+		MaxIdleConns:        16,
+		IdleConnTimeout:     15 * time.Second,
+		TLSHandshakeTimeout: 3 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return errors.New("invalid redirect scheme")
+			}
+			return nil
+		},
+	}
+}
+
+var (
+	reHTMLTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reMetaTag   = regexp.MustCompile(`(?is)<meta\s+[^>]*>`)
+	reAttrProp  = regexp.MustCompile(`(?i)\b(?:property|name)\s*=\s*["']([^"']+)["']`)
+	reAttrCont  = regexp.MustCompile(`(?i)\bcontent\s*=\s*["']([^"']*)["']`)
+)
+
+func parseHTMLOpenGraph(rawHTML string) (title, desc, siteName, imageURL string) {
+	if m := reHTMLTitle.FindStringSubmatch(rawHTML); len(m) == 2 {
+		title = strings.TrimSpace(html.UnescapeString(m[1]))
+	}
+	for _, tag := range reMetaTag.FindAllString(rawHTML, 64) {
+		pm := reAttrProp.FindStringSubmatch(tag)
+		cm := reAttrCont.FindStringSubmatch(tag)
+		if len(pm) < 2 || len(cm) < 2 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(pm[1]))
+		val := strings.TrimSpace(html.UnescapeString(cm[1]))
+		if val == "" {
+			continue
+		}
+		switch key {
+		case "og:title", "twitter:title":
+			title = val
+		case "og:description", "twitter:description":
+			desc = val
+		case "description":
+			if desc == "" {
+				desc = val
+			}
+		case "og:site_name":
+			siteName = val
+		case "og:image", "twitter:image":
+			if imageURL == "" {
+				imageURL = val
+			}
+		}
+	}
+	return
+}
+
+func (g *Gateway) handleMessagesGetWebPage(ctx context.Context, req *tg.MessagesGetWebPageRequest) *tg.MessagesWebPage {
+	rawURL := strings.TrimSpace(req.URL)
+	if rawURL == "" {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	if !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+		rawURL = "https://" + rawURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	if ip := net.ParseIP(parsed.Hostname()); ip != nil && isBlockedSSRFIP(ip) {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	lowHost := strings.ToLower(parsed.Hostname())
+	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	httpReq.Header.Set("User-Agent", "FaDianBaoBot/4.6 (+https://aiwl2027.com)")
+	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")
+
+	client := ssrfSafeHTTPClient()
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil || len(bodyBytes) == 0 {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	title, desc, siteName, _ := parseHTMLOpenGraph(string(bodyBytes))
+	if title == "" && desc == "" {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	if siteName == "" {
+		siteName = parsed.Hostname()
+	}
+	if len(title) > 200 {
+		title = title[:200]
+	}
+	if len(desc) > 500 {
+		desc = desc[:500]
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(parsed.String() + "|" + title + "|" + desc))
+	wpID := int64(h.Sum64()&0x7fffffffffffffff) + 1
+	wpHash := int(h.Sum64() & 0x7fffffff)
+	if wpHash == 0 {
+		wpHash = 1
+	}
+	if req.Hash != 0 && req.Hash == wpHash {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageNotModified{}}
+	}
+	displayURL := parsed.Host + parsed.Path
+	wp := &tg.WebPage{
+		ID:         wpID,
+		URL:        parsed.String(),
+		DisplayURL: displayURL,
+		Hash:       wpHash,
+	}
+	wp.SetType("article")
+	wp.SetSiteName(siteName)
+	if title != "" {
+		wp.SetTitle(title)
+	}
+	if desc != "" {
+		wp.SetDescription(desc)
+	}
+	return &tg.MessagesWebPage{Webpage: wp}
+}
+
+// ==================== 4. Official Parity RPC Handlers ====================
+
+func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	if !g.isFeatureAllowed(r.ctx, me, "allow_change_avatar") {
+		return nil, true, tgerr.New(403, "AVATAR_EDIT_DISABLED_BY_ADMIN")
+	}
+	var req tg.PhotosUpdateProfilePhotoRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+
+	switch id := req.ID.(type) {
+	case *tg.InputPhotoEmpty:
+		empty := ""
+		updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &empty, nil)
+		if err != nil || updated == nil {
+			updated = me
+			updated.AvatarURL = ""
+		}
+		g.broadcastProfileUpdate(r.ctx, updated)
+		return &tg.PhotosPhoto{
+			Photo: &tg.PhotoEmpty{ID: 0},
+			Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
+		}, true, nil
+
+	case *tg.InputPhoto:
+		goFID := g.idMap.ResolveGoFileID(id.ID)
+		photos, _ := g.store.ListUserProfilePhotos(r.ctx, me.UID)
+		var matched *models.UserProfilePhoto
+		for i := range photos {
+			ppFID := extractMediaFileIDFromURL(photos[i].URL)
+			if (goFID != "" && (photos[i].PhotoID == goFID || ppFID == goFID)) ||
+				(ppFID != "" && g.idMap.FileID(ppFID) == id.ID) {
+				matched = &photos[i]
+				break
+			}
+		}
+		avatarURL := ""
+		if matched != nil {
+			if uURL, err := g.store.SetPrimaryProfilePhoto(r.ctx, me.UID, matched.PhotoID); err == nil && uURL != "" {
+				avatarURL = uURL
+			} else {
+				avatarURL = matched.URL
+			}
+		} else if goFID != "" {
+			avatarURL = "/api/v1/media/" + goFID
+		} else {
+			return nil, true, tgerr.New(400, "PHOTO_ID_INVALID")
+		}
+		updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
+		if err != nil || updated == nil {
+			return nil, true, tgerr.New(500, "PHOTO_UPDATE_FAILED")
+		}
+		g.broadcastProfileUpdate(r.ctx, updated)
+		fid := extractMediaFileIDFromURL(avatarURL)
+		w, h := g.getMediaDims(fid)
+		if w <= 0 || h <= 0 {
+			w, h = 512, 512
+		}
+		photo := g.buildPhotoForDC(g.idMap.FileID(fid), time.Now(), w, h, 0, g.sessionDC(r))
+		if matched != nil {
+			if vs := g.buildAvatarVideoSizes(r.ctx, matched.VideoFileID, matched.VideoStartTS, matched.VideoEmojiMarkup); len(vs) > 0 {
+				photo.SetVideoSizes(vs)
+			}
+		}
+		return &tg.PhotosPhoto{
+			Photo: photo,
+			Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
+		}, true, nil
+	}
+	return nil, true, tgerr.New(400, "PHOTO_ID_INVALID")
+}
+
+func (g *Gateway) handlePhotosUploadContactProfilePhoto(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	var req tg.PhotosUploadContactProfilePhotoRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	var target *models.User
+	switch u := req.UserID.(type) {
+	case *tg.InputUser:
+		if uid := g.idMap.ResolveUserUID(r.ctx, g.store, u.UserID); uid != "" {
+			target, _ = g.store.GetUserByUID(r.ctx, uid)
+		}
+	case *tg.InputUserFromMessage:
+		if uid := g.idMap.ResolveUserUID(r.ctx, g.store, u.UserID); uid != "" {
+			target, _ = g.store.GetUserByUID(r.ctx, uid)
+		}
+	}
+	if target == nil {
+		return nil, true, tgerr.New(400, "USER_ID_INVALID")
+	}
+
+	var mf *models.MediaFile
+	var w, h int
+	if videoObj, ok := req.GetVideo(); ok && videoObj != nil {
+		mf, w, h, err = g.commitInputFile(r.ctx, me.UID, videoObj, "avatar", "video/mp4")
+		if err != nil {
+			return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
+		}
+	} else if fileObj, ok := req.GetFile(); ok && fileObj != nil {
+		mf, w, h, err = g.commitInputFile(r.ctx, me.UID, fileObj, "avatar", "image/jpeg")
+		if err != nil {
+			return nil, true, tgerr.New(400, "PHOTO_INVALID")
+		}
+	}
+
+	if mf == nil {
+		// Remove personal custom contact photo
+		_ = g.store.SetContactCustomPhoto(r.ctx, me.UID, target.UID, "")
+		return &tg.PhotosPhoto{
+			Photo: &tg.PhotoEmpty{ID: 0},
+			Users: []tg.UserClass{g.mapUser(r.ctx, target, me.UID, false)},
+		}, true, nil
+	}
+
+	customURL := "/api/v1/media/" + mf.FileID
+	if !req.Suggest {
+		_ = g.store.SetContactCustomPhoto(r.ctx, me.UID, target.UID, customURL)
+	}
+	if w <= 0 || h <= 0 {
+		w, h = 512, 512
+	}
+	pid := g.idMap.FileID(mf.FileID)
+	photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
+	if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+		startTS, _ := req.GetVideoStartTs()
+		vs := g.buildAvatarVideoSizes(r.ctx, mf.FileID, startTS, "")
+		if len(vs) > 0 {
+			photo.SetVideoSizes(vs)
+		}
+	}
+	return &tg.PhotosPhoto{
+		Photo: photo,
+		Users: []tg.UserClass{g.mapUser(r.ctx, target, me.UID, false)},
+	}, true, nil
+}
+
+func (g *Gateway) handleMessagesGetPeerSettings(r *reqCtx) (bin.Encoder, bool, error) {
+	var req tg.MessagesGetPeerSettingsRequest
+	_ = req.Decode(r.buf)
+	uid := r.session.getUserUID()
+	if uid == "" || g.store == nil {
+		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+	}
+	me, err := g.store.GetUserByUID(r.ctx, uid)
+	if err != nil || me == nil {
+		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+	}
+	rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+	if err != nil {
+		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+	}
+	if rp.ChannelType == models.ChannelTypeGroup {
+		var chats []tg.ChatClass
+		if grp, err := g.store.GetGroup(r.ctx, rp.TargetID); err == nil && grp != nil {
+			chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
+		}
+		return &tg.MessagesPeerSettings{
+			Settings: tg.PeerSettings{},
+			Chats:    chats,
+		}, true, nil
+	}
+	target, err := g.store.GetUserByUID(r.ctx, rp.TargetID)
+	if err != nil || target == nil {
+		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+	}
+	tgTarget := g.mapUser(r.ctx, target, me.UID, target.UID == me.UID)
+	ps := tg.PeerSettings{}
+	if target.UID != me.UID && !models.IsSystemUser(target.UID, target.Role) && !g.store.IsFriend(r.ctx, me.UID, target.UID) {
+		ps.AddContact = true
+		ps.BlockContact = true
+		ps.ReportSpam = true
+		ps.ShareContact = true
+	}
+	return &tg.MessagesPeerSettings{
+		Settings: ps,
+		Users:    []tg.UserClass{tgTarget},
+	}, true, nil
+}
+
+func (g *Gateway) handleMessagesGetTopReactions(req *tg.MessagesGetTopReactionsRequest) *tg.MessagesReactions {
+	emojis := []string{"👍", "❤️", "🔥", "🎉", "😂", "😮", "😢", "🙏", "💯", "👌"}
+	limit := req.Limit
+	if limit > 0 && limit < len(emojis) {
+		emojis = emojis[:limit]
+	}
+	out := make([]tg.ReactionClass, 0, len(emojis))
+	for _, e := range emojis {
+		out = append(out, &tg.ReactionEmoji{Emoticon: e})
+	}
+	return &tg.MessagesReactions{
+		Hash:      46010,
+		Reactions: out,
+	}
+}
+
+func (g *Gateway) handleMessagesGetEmojiGroups(reqHash int) tg.MessagesEmojiGroupsClass {
+	const groupsHash = 46020
+	if reqHash != 0 && reqHash == groupsHash {
+		return &tg.MessagesEmojiGroupsNotModified{}
+	}
+	groups := []tg.EmojiGroupClass{
+		&tg.EmojiGroup{
+			Title:       "表情",
+			IconEmojiID: 5368324170671202286,
+			Emoticons:   []string{"😀", "😂", "🥰", "😎", "🤔", "😮", "😢", "😡"},
+		},
+		&tg.EmojiGroup{
+			Title:       "手势",
+			IconEmojiID: 5368324170671202287,
+			Emoticons:   []string{"👍", "👎", "👌", "🙏", "👏", "🤝", "✌️", "💪"},
+		},
+		&tg.EmojiGroup{
+			Title:       "爱心",
+			IconEmojiID: 5368324170671202288,
+			Emoticons:   []string{"❤️", "🧡", "💛", "💚", "💙", "💜", "💖", "💔"},
+		},
+		&tg.EmojiGroup{
+			Title:       "庆祝",
+			IconEmojiID: 5368324170671202289,
+			Emoticons:   []string{"🎉", "🎊", "🔥", "⭐", "✨", "🏆", "💯", "🎁"},
+		},
+		&tg.EmojiGroup{
+			Title:       "工作",
+			IconEmojiID: 5368324170671202290,
+			Emoticons:   []string{"💼", "📌", "✅", "❌", "📝", "📅", "📞", "💡"},
+		},
+		&tg.EmojiGroup{
+			Title:       "自然",
+			IconEmojiID: 5368324170671202291,
+			Emoticons:   []string{"☀️", "🌙", "🌈", "🌸", "🍀", "🌊", "⚡", "❄️"},
+		},
+	}
+	return &tg.MessagesEmojiGroups{
+		Hash:   groupsHash,
+		Groups: groups,
+	}
+}
+
+func (g *Gateway) handleAccountGetNotifyExceptions(r *reqCtx) (bin.Encoder, bool, error) {
+	var req tg.AccountGetNotifyExceptionsRequest
+	_ = req.Decode(r.buf)
+	uid := r.session.getUserUID()
+	if uid == "" || g.store == nil {
+		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+	}
+	prefs, err := g.store.ListChannelPrefs(r.ctx, uid)
+	if err != nil {
+		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+	}
+	now := time.Now()
+	var updates []tg.UpdateClass
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+
+	for _, p := range prefs {
+		isMuted := p.IsMuted || (p.MuteUntil != nil && p.MuteUntil.After(now))
+		if !isMuted {
+			continue
+		}
+		ns := tg.PeerNotifySettings{}
+		ns.SetShowPreviews(true)
+		ns.SetSilent(true)
+		if p.MuteUntil != nil && p.MuteUntil.After(now) {
+			ns.SetMuteUntil(int(p.MuteUntil.Unix()))
+		} else {
+			ns.SetMuteUntil(2147483647)
+		}
+
+		if p.ChannelType == models.ChannelTypeGroup {
+			if grp, err := g.store.GetGroup(r.ctx, p.ChannelID); err == nil && grp != nil {
+				ch := g.mapChannel(r.ctx, grp, uid)
+				chatMap[ch.ID] = ch
+				updates = append(updates, &tg.UpdateNotifySettings{
+					Peer:           &tg.NotifyPeer{Peer: &tg.PeerChannel{ChannelID: ch.ID}},
+					NotifySettings: ns,
+				})
+			}
+		} else {
+			if u, err := g.store.GetUserByUID(r.ctx, p.ChannelID); err == nil && u != nil {
+				tu := g.mapUser(r.ctx, u, uid, false)
+				userMap[tu.ID] = tu
+				updates = append(updates, &tg.UpdateNotifySettings{
+					Peer:           &tg.NotifyPeer{Peer: &tg.PeerUser{UserID: tu.ID}},
+					NotifySettings: ns,
+				})
+			}
+		}
+	}
+	return &tg.Updates{
+		Updates: updates,
+		Users:   mapValuesUsers(userMap),
+		Chats:   mapValuesChats(chatMap),
+		Date:    int(now.Unix()),
+	}, true, nil
+}
+
+// matchSearchFilter checks whether an AuditMessage matches a Telegram MessagesFilterClass.
+func matchSearchFilter(m models.AuditMessage, filter tg.MessagesFilterClass) bool {
+	if filter == nil {
+		return true
+	}
+	switch filter.(type) {
+	case *tg.InputMessagesFilterEmpty:
+		return true
+	case *tg.InputMessagesFilterPhotos:
+		return m.MsgType == models.MsgTypeImage
+	case *tg.InputMessagesFilterVideo:
+		return m.MsgType == models.MsgTypeVideoNote && !strings.Contains(m.PayloadJSON, `"round_message":true`)
+	case *tg.InputMessagesFilterPhotoVideo:
+		return m.MsgType == models.MsgTypeImage || m.MsgType == models.MsgTypeVideoNote
+	case *tg.InputMessagesFilterDocument:
+		return m.MsgType == models.MsgTypeFile && !strings.Contains(m.PayloadJSON, `"is_animated":true`)
+	case *tg.InputMessagesFilterURL:
+		low := strings.ToLower(m.PayloadJSON)
+		return strings.Contains(low, "http://") || strings.Contains(low, "https://")
+	case *tg.InputMessagesFilterGif:
+		return strings.Contains(m.PayloadJSON, `"is_animated":true`) || strings.Contains(strings.ToLower(m.PayloadJSON), `"image/gif"`)
+	case *tg.InputMessagesFilterVoice:
+		return m.MsgType == models.MsgTypeVoice
+	case *tg.InputMessagesFilterRoundVoice:
+		return m.MsgType == models.MsgTypeVoice || (m.MsgType == models.MsgTypeVideoNote && strings.Contains(m.PayloadJSON, `"round_message":true`))
+	case *tg.InputMessagesFilterRoundVideo:
+		return m.MsgType == models.MsgTypeVideoNote && strings.Contains(m.PayloadJSON, `"round_message":true`)
+	case *tg.InputMessagesFilterMusic:
+		return m.MsgType == models.MsgTypeFile && strings.Contains(strings.ToLower(m.PayloadJSON), `"audio/`)
+	case *tg.InputMessagesFilterPinned:
+		return true
+	default:
+		return true
+	}
+}
+
+func (g *Gateway) handleMessagesGetSearchResultsCalendar(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	var req tg.MessagesGetSearchResultsCalendarRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+	if err != nil {
+		return nil, true, err
+	}
+	if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+	}
+
+	rawMsgs, _, err := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
+		ChannelID:   rp.ChannelKey,
+		ChannelType: rp.ChannelType,
+		Limit:       500,
+	})
+	if err != nil {
+		return nil, true, tgerr.New(500, "INTERNAL")
+	}
+	settings, _ := g.store.GetSettings(r.ctx)
+	// Filter messages (newest first)
+	var matched []models.AuditMessage
+	for _, m := range rawMsgs {
+		if m.IsRecalled && !g.shouldRetainRecalledForViewer(r.ctx, settings, me.Role) {
+			continue
+		}
+		if !matchSearchFilter(m, req.Filter) {
+			continue
+		}
+		if req.OffsetDate > 0 && int(m.CreatedAt.Unix()) > req.OffsetDate {
+			continue
+		}
+		if req.OffsetID > 0 {
+			tgID := int(m.TGMsgID)
+			if tgID <= 0 {
+				tgID = g.idMap.MsgID(m.MessageID)
+			}
+			if tgID >= req.OffsetID {
+				continue
+			}
+		}
+		matched = append(matched, m)
+	}
+
+	type dayBucket struct {
+		dayStart int
+		minMsgID int
+		maxMsgID int
+		count    int
+		sample   models.AuditMessage
+	}
+	buckets := map[int]*dayBucket{}
+	var dayKeys []int
+	minDate := 0
+	minMsgID := 0
+
+	for _, m := range matched {
+		tgID := int(m.TGMsgID)
+		if tgID <= 0 {
+			tgID = g.idMap.MsgID(m.MessageID)
+		}
+		ts := int(m.CreatedAt.Unix())
+		if minDate == 0 || ts < minDate {
+			minDate = ts
+		}
+		if minMsgID == 0 || tgID < minMsgID {
+			minMsgID = tgID
+		}
+		utc := m.CreatedAt.UTC()
+		dayStart := int(time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC).Unix())
+		b, ok := buckets[dayStart]
+		if !ok {
+			b = &dayBucket{
+				dayStart: dayStart,
+				minMsgID: tgID,
+				maxMsgID: tgID,
+				sample:   m,
+			}
+			buckets[dayStart] = b
+			dayKeys = append(dayKeys, dayStart)
+		}
+		b.count++
+		if tgID < b.minMsgID {
+			b.minMsgID = tgID
+		}
+		if tgID > b.maxMsgID {
+			b.maxMsgID = tgID
+			b.sample = m
+		}
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(dayKeys)))
+
+	periods := make([]tg.SearchResultsCalendarPeriod, 0, len(dayKeys))
+	tgMsgs := make([]tg.MessageClass, 0, len(dayKeys))
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+
+	for i, dk := range dayKeys {
+		b := buckets[dk]
+		periods = append(periods, tg.SearchResultsCalendarPeriod{
+			Date:     b.dayStart,
+			MinMsgID: b.minMsgID,
+			MaxMsgID: b.maxMsgID,
+			Count:    b.count,
+		})
+		if i < 50 {
+			tgM, us, cs := g.mapAuditMessage(r.ctx, &b.sample, me.UID)
+			tgMsgs = append(tgMsgs, tgM)
+			for _, u := range us {
+				if tu, ok := u.(*tg.User); ok {
+					userMap[tu.ID] = tu
+				}
+			}
+			for _, c := range cs {
+				if tc, ok := c.(*tg.Channel); ok {
+					chatMap[tc.ID] = tc
+				}
+			}
+		}
+	}
+	return &tg.MessagesSearchResultsCalendar{
+		Count:    len(matched),
+		MinDate:  minDate,
+		MinMsgID: minMsgID,
+		Periods:  periods,
+		Messages: tgMsgs,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+	}, true, nil
+}
+
+func (g *Gateway) handleMessagesGetSearchResultsPositions(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	var req tg.MessagesGetSearchResultsPositionsRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+	if err != nil {
+		return nil, true, err
+	}
+	if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+	}
+
+	rawMsgs, _, err := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
+		ChannelID:   rp.ChannelKey,
+		ChannelType: rp.ChannelType,
+		Limit:       500,
+	})
+	if err != nil {
+		return nil, true, tgerr.New(500, "INTERNAL")
+	}
+
+	settings, _ := g.store.GetSettings(r.ctx)
+	var allMatched []models.AuditMessage
+	for _, m := range rawMsgs {
+		if m.IsRecalled && !g.shouldRetainRecalledForViewer(r.ctx, settings, me.Role) {
+			continue
+		}
+		if !matchSearchFilter(m, req.Filter) {
+			continue
+		}
+		allMatched = append(allMatched, m)
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	positions := make([]tg.SearchResultPosition, 0, minInt(limit, len(allMatched)))
+	for idx, m := range allMatched {
+		tgID := int(m.TGMsgID)
+		if tgID <= 0 {
+			tgID = g.idMap.MsgID(m.MessageID)
+		}
+		if req.OffsetID > 0 && tgID >= req.OffsetID {
+			continue
+		}
+		positions = append(positions, tg.SearchResultPosition{
+			MsgID:  tgID,
+			Date:   int(m.CreatedAt.Unix()),
+			Offset: idx,
+		})
+		if len(positions) >= limit {
+			break
+		}
+	}
+	return &tg.MessagesSearchResultsPositions{
+		Count:     len(allMatched),
+		Positions: positions,
+	}, true, nil
+}
+
+// ==================== 5. Forum Mode End-to-End (Problem 10) ====================
+
+// NormalizeTopicIDAliases returns all equivalent t_/top_ variants for a topic ID so Web & Native share one thread.
+func NormalizeTopicIDAliases(topicID string) []string {
+	t := strings.TrimSpace(topicID)
+	if t == "" {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 4)
+	add := func(v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	add(t)
+	if strings.HasPrefix(t, "top_") {
+		suffix := strings.TrimPrefix(t, "top_")
+		add("t_" + suffix)
+	} else if strings.HasPrefix(t, "t_") {
+		suffix := strings.TrimPrefix(t, "t_")
+		add("top_" + suffix)
+	}
+	if IsGeneralForumTopicID(t) {
+		add("t_general")
+		add("top_general")
+		add("general")
+	}
+	return out
+}
+
+func IsGeneralForumTopicID(topicID string) bool {
+	low := strings.ToLower(strings.TrimSpace(topicID))
+	return low == "t_general" || low == "top_general" || low == "general" || low == "1"
+}
+
+func (g *Gateway) resolveTopicByTopMsgID(ctx context.Context, groupID string, topMsgID int) (topicID string, aliases []string, includeUntagged bool, topic *models.ForumTopic) {
+	list, _ := g.store.ListForumTopics(ctx, groupID)
+	for i := range list {
+		if g.idMap.MsgID(list[i].TopicID) == topMsgID {
+			t := list[i]
+			return t.TopicID, NormalizeTopicIDAliases(t.TopicID), IsGeneralForumTopicID(t.TopicID), &t
+		}
+	}
+	if topMsgID == 1 {
+		for i := range list {
+			if IsGeneralForumTopicID(list[i].TopicID) || strings.Contains(strings.ToLower(list[i].Title), "综合") || strings.EqualFold(list[i].Title, "General") {
+				t := list[i]
+				return t.TopicID, NormalizeTopicIDAliases(t.TopicID), true, &t
+			}
+		}
+		return "t_general", NormalizeTopicIDAliases("t_general"), true, nil
+	}
+	if goID := g.idMap.ResolveGoMsgID(topMsgID); goID != "" {
+		return goID, NormalizeTopicIDAliases(goID), IsGeneralForumTopicID(goID), nil
+	}
+	fallback := "top_" + strconv.Itoa(topMsgID)
+	return fallback, NormalizeTopicIDAliases(fallback), false, nil
+}
+
+func (g *Gateway) broadcastTopicUpdatedWS(groupID string, topic *models.ForumTopic, deletedTopicID string) {
+	if g.hub == nil || groupID == "" {
+		return
+	}
+	var payloadBytes []byte
+	if topic != nil {
+		payloadBytes, _ = json.Marshal(topic)
+	} else {
+		payloadBytes, _ = json.Marshal(map[string]any{
+			"group_id": groupID,
+			"topic_id": deletedTopicID,
+			"deleted":  true,
+		})
+	}
+	g.hub.PushToGroupOnline(groupID, "", wshub.Event{
+		Type:        "topic.updated",
+		ChannelID:   groupID,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payloadBytes,
+		Timestamp:   time.Now().UnixMilli(),
+	})
+}
+
+func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	var req tg.MessagesGetRepliesRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+	if err != nil {
+		return nil, true, err
+	}
+	if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+	}
+
+	limit := req.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+
+	var topicID string
+	var aliases []string
+	var includeUntagged bool
+	var matchedTopic *models.ForumTopic
+	var grp *models.Group
+
+	if rp.ChannelType == models.ChannelTypeGroup {
+		grp, _ = g.store.GetGroup(r.ctx, rp.TargetID)
+		topicID, aliases, includeUntagged, matchedTopic = g.resolveTopicByTopMsgID(r.ctx, rp.TargetID, req.MsgID)
+	} else {
+		topicID = g.idMap.ResolveGoMsgID(req.MsgID)
+		aliases = NormalizeTopicIDAliases(topicID)
+	}
+
+	msgs, total, err := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
+		ChannelID:       rp.ChannelKey,
+		ChannelType:     rp.ChannelType,
+		OffsetID:        req.OffsetID,
+		AddOffset:       req.AddOffset,
+		Limit:           limit,
+		MaxID:           req.MaxID,
+		MinID:           req.MinID,
+		TopicID:         topicID,
+		TopicAliases:    aliases,
+		IncludeUntagged: includeUntagged,
+	})
+	if err != nil {
+		return nil, true, tgerr.New(500, "INTERNAL")
+	}
+
+	settings, _ := g.store.GetSettings(r.ctx)
+	tgMsgs := make([]tg.MessageClass, 0, len(msgs))
+	userMap := map[int64]*tg.User{}
+	chatMap := map[int64]*tg.Channel{}
+	meTG := g.mapUser(r.ctx, me, me.UID, true)
+	userMap[meTG.ID] = meTG
+
+	for i := range msgs {
+		if msgs[i].IsRecalled && !g.shouldRetainRecalledForViewer(r.ctx, settings, me.Role) {
+			continue
+		}
+		tgM, us, cs := g.mapAuditMessage(r.ctx, &msgs[i], me.UID)
+		tgMsgs = append(tgMsgs, tgM)
+		for _, u := range us {
+			if tu, ok := u.(*tg.User); ok {
+				userMap[tu.ID] = tu
+			}
+		}
+		for _, c := range cs {
+			if tc, ok := c.(*tg.Channel); ok {
+				chatMap[tc.ID] = tc
+			}
+		}
+	}
+
+	if rp.ChannelType == models.ChannelTypeGroup && grp != nil {
+		ch := g.mapChannel(r.ctx, grp, me.UID)
+		chatMap[ch.ID] = ch
+		var topics []tg.ForumTopicClass
+		if matchedTopic != nil {
+			topID := g.idMap.MsgID(matchedTopic.TopicID)
+			if len(tgMsgs) > 0 {
+				if m0, ok := tgMsgs[0].(*tg.Message); ok && m0.ID > 0 {
+					topID = m0.ID
+				}
+			}
+			topics = append(topics, g.mapForumTopic(r.ctx, *matchedTopic, grp, me, topID))
+		}
+		return &tg.MessagesChannelMessages{
+			Inexact:  false,
+			Pts:      g.currentChannelPts(grp.GroupID),
+			Count:    total,
+			Messages: tgMsgs,
+			Topics:   topics,
+			Chats:    mapValuesChats(chatMap),
+			Users:    mapValuesUsers(userMap),
+		}, true, nil
+	}
+
+	return &tg.MessagesMessages{
+		Messages: tgMsgs,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
+	}, true, nil
+}
+
+func (g *Gateway) handleMessagesDeleteTopicHistory(r *reqCtx) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	var req tg.MessagesDeleteTopicHistoryRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+	if err != nil || rp.ChannelType != models.ChannelTypeGroup {
+		return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
+	if err != nil || grp == nil {
+		return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+	}
+	topicID, aliases, _, matchedTopic := g.resolveTopicByTopMsgID(r.ctx, grp.GroupID, req.TopMsgID)
+	isCreator := matchedTopic != nil && matchedTopic.CreatorUID == me.UID
+	if !g.isGroupManager(r.ctx, grp, me) && !isCreator {
+		return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+	}
+
+	deleted, err := g.store.DeleteForumTopicHistory(r.ctx, grp.GroupID, topicID, aliases)
+	if err != nil {
+		return nil, true, tgerr.New(500, "TOPIC_DELETE_FAILED")
+	}
+	if !IsGeneralForumTopicID(topicID) {
+		_ = g.store.DeleteForumTopic(r.ctx, grp.GroupID, topicID)
+	}
+
+	deletedTGIDs := make([]int, 0, len(deleted))
+	for _, dm := range deleted {
+		if dm.TGMsgID > 0 {
+			deletedTGIDs = append(deletedTGIDs, int(dm.TGMsgID))
+		} else if tid := g.idMap.LookupMsgID(dm.MessageID); tid > 0 {
+			deletedTGIDs = append(deletedTGIDs, tid)
+		}
+	}
+
+	chID := g.idMap.GroupID(r.ctx, g.store, grp.GroupID)
+	payloadRaw, _ := json.Marshal(map[string]any{"msg_ids": deletedTGIDs, "topic_id": topicID})
+	pts := g.advanceChannelPtsLogged(r.ctx, grp.GroupID, 1, &models.MTProtoPtsLogEntry{
+		Kind:        "delete_channel_messages",
+		ChannelID:   grp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		PayloadJSON: string(payloadRaw),
+	})
+
+	if len(deletedTGIDs) > 0 {
+		members, _ := g.store.ListGroupMemberUIDs(r.ctx, grp.GroupID)
+		upd := &tg.UpdateDeleteChannelMessages{
+			ChannelID: chID,
+			Messages:  deletedTGIDs,
+			Pts:       pts,
+			PtsCount:  1,
+		}
+		g.pushUpdatesToUsers(members, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{upd},
+				Date:    int(time.Now().Unix()),
+			}
+		})
+	}
+	g.broadcastTopicUpdatedWS(grp.GroupID, nil, topicID)
+
+	return &tg.MessagesAffectedHistory{
+		Pts:      pts,
+		PtsCount: 1,
+		Offset:   0,
+	}, true, nil
+}
+
+// ==================== 6. Auto-Inspector Hooks on MTProto Gateway ====================
+
+// ReloadIDMap refreshes the MTProto IDMapper from persistent DB mappings after a repair reindex.
+func (g *Gateway) ReloadIDMap(ctx context.Context) {
+	if g == nil || g.idMap == nil || g.store == nil {
+		return
+	}
+	g.idMap.SeedFromStore(ctx, g.store)
+}
+
+// ReloadSignedRoutesNow forces re-reading SIGNED_ROUTES_FILE and broadcasts tg.UpdateConfig on success.
+func (g *Gateway) ReloadSignedRoutesNow() bool {
+	if g == nil {
+		return false
+	}
+	g.routesMu.Lock()
+	g.routesMtime = time.Time{}
+	g.routesMu.Unlock()
+	ok := g.loadSignedRoutesFile()
+	if ok || len(g.currentRouteEndpoints()) > 0 {
+		g.broadcastUpdateConfig()
+		return true
+	}
+	return false
+}
+
+// SweepStaleUploadsNow evicts idle in-flight upload buffers (>30 min old) and returns count removed.
+func (g *Gateway) SweepStaleUploadsNow() int {
+	if g == nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-30 * time.Minute)
+	removed := 0
+	g.uploadsMu.Lock()
+	for fid, u := range g.uploads {
+		if u == nil {
+			delete(g.uploads, fid)
+			continue
+		}
+		if u.committing > 0 || u.inFlight > 0 {
+			continue
+		}
+		u.mu.Lock()
+		last := u.lastActiveAt
+		if last.IsZero() {
+			last = u.createdAt
+		}
+		stale := !last.IsZero() && last.Before(cutoff)
+		u.mu.Unlock()
+		if stale {
+			u.cleanup()
+			delete(g.uploads, fid)
+			removed++
+		}
+	}
+	g.uploadsMu.Unlock()
+	return removed
+}
+
+// CheckBuiltinStickersIntegrity verifies all built-in sticker packs have readable embedded .tgs payloads.
+func (g *Gateway) CheckBuiltinStickersIntegrity() (checked int, missing []string) {
+	for _, pack := range builtinStickerPacks {
+		for _, item := range pack.Items {
+			checked++
+			if raw, ok := lookupBuiltinStickerBytes(item.DocID); !ok || len(raw) == 0 {
+				missing = append(missing, fmt.Sprintf("%s:%d", pack.ShortName, item.DocID))
+			}
+		}
+	}
+	return checked, missing
+}
+

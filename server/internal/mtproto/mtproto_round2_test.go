@@ -1081,7 +1081,8 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 			CreatedAt:   time.Now(),
 		}
 
-		// admins_only: regular user sees "该消息已撤回", admin sees original text + banner!
+		// admins_only under keep_with_notice mode: regular user sees "该消息已撤回", admin sees original text + banner!
+		settings.AntiRecallMode = models.AntiRecallModeKeepWithNotice
 		settings.AntiRecallPolicy = models.PolicyAdminsOnly
 		_ = st.UpdateSettings(ctx, settings)
 		msgMember, _, _ := gw.mapAuditMessage(ctx, recalledAudit, u2.UID)

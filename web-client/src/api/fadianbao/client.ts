@@ -11,6 +11,7 @@ import { MAIN_THREAD_ID } from '../types';
 import type {
   GoAuditMessage,
   GoContact,
+  GoForumTopic,
   GoGroup,
   GoUploadedMedia,
   GoUser,
@@ -33,6 +34,7 @@ import {
   clearIdMappings,
   goGroupIdToTgId,
   goMsgIdToTgNum,
+  goTopicIdToTgId,
   goUserIdToTgId,
   tgIdToGoUserId,
   tgMsgNumToGoId,
@@ -889,6 +891,7 @@ class FdbClient {
   public syncUserProfile(
     patch: Partial<GoUser> & { uid: string },
     seedAvatarBlob?: Blob,
+    seedVideoBlob?: Blob,
   ): { user: ApiUser; fullInfo: any } {
     const existing = this.usersByUid.get(patch.uid);
     const merged: GoUser = {
@@ -898,6 +901,12 @@ class FdbClient {
       username: patch.username ?? existing?.username ?? '',
       nickname: patch.nickname ?? existing?.nickname ?? '',
       avatar_url: patch.avatar_url !== undefined ? patch.avatar_url : (existing?.avatar_url || ''),
+      avatar_video_url: patch.avatar_video_url !== undefined
+        ? patch.avatar_video_url
+        : (existing?.avatar_video_url || ''),
+      avatar_video_start_ts: patch.avatar_video_start_ts !== undefined
+        ? patch.avatar_video_start_ts
+        : existing?.avatar_video_start_ts,
       bio: patch.bio !== undefined ? patch.bio : (existing?.bio || ''),
       role: patch.role ?? existing?.role ?? 'member',
       status: (patch as GoUser).status ?? (existing as GoUser | undefined)?.status ?? 'active',
@@ -921,8 +930,15 @@ class FdbClient {
       seedMemoryBlob(`avatar${tgId}?${avatarPhotoId}`, seedAvatarBlob);
       seedMemoryBlob(`profile${tgId}?${avatarPhotoId}`, seedAvatarBlob);
       seedMemoryBlob(`photo${avatarPhotoId}`, seedAvatarBlob);
+      seedMemoryBlob(`photo${avatarPhotoId}?size=c`, seedAvatarBlob);
+      seedMemoryBlob(`photo${avatarPhotoId}?size=x`, seedAvatarBlob);
+      seedMemoryBlob(`photo${avatarPhotoId}?size=m`, seedAvatarBlob);
       seedMemoryBlob(`avatar${tgId}`, seedAvatarBlob);
       seedMemoryBlob(`profile${tgId}`, seedAvatarBlob);
+    }
+    if (seedVideoBlob && avatarPhotoId) {
+      seedMemoryBlob(`photo${avatarPhotoId}?size=u`, seedVideoBlob);
+      seedMemoryBlob(`avatar${tgId}?${avatarPhotoId}&size=u`, seedVideoBlob);
     }
 
     const chat = mapGoUserToPrivateChat(merged, this.currentUser?.uid);
@@ -1550,7 +1566,8 @@ class FdbClient {
         const peerUid = String(payload.peer_uid || '');
         const scope = String(payload.scope || '');
         const rawIds: string[] = Array.isArray(payload.message_ids) ? payload.message_ids : [];
-        const clearAll = Boolean(payload.clear_all) || rawIds.length === 0;
+        const rawTgIds: number[] = Array.isArray(payload.tg_msg_ids) ? payload.tg_msg_ids : [];
+        const clearAll = Boolean(payload.clear_all) || (rawIds.length === 0 && rawTgIds.length === 0);
 
         let tgChatId = '';
         if (channelType === 2 && channelId) {
@@ -1567,13 +1584,23 @@ class FdbClient {
 
         const clearOneChat = (chatId: string, isGroupChat: boolean) => {
           const cachedMap = this.messagesByChatTgId.get(chatId);
-          if (!clearAll && rawIds.length > 0) {
+          if (!clearAll && (rawIds.length > 0 || rawTgIds.length > 0)) {
             const numIds: number[] = [];
-            rawIds.forEach((goId) => {
-              const num = goMsgIdToTgNum(chatId, String(goId));
+            rawIds.forEach((goId, idx) => {
+              const srvId = Number(rawTgIds[idx] || 0);
+              const num = goMsgIdToTgNum(chatId, String(goId), undefined, srvId > 0 ? srvId : undefined);
               numIds.push(num);
               cachedMap?.delete(num);
             });
+            if (rawIds.length === 0 && rawTgIds.length > 0) {
+              rawTgIds.forEach((id) => {
+                const n = Number(id);
+                if (Number.isSafeInteger(n) && n > 0) {
+                  numIds.push(n);
+                  cachedMap?.delete(n);
+                }
+              });
+            }
             if (numIds.length > 0) {
               this.emit({
                 '@type': 'deleteMessages',
@@ -1674,11 +1701,24 @@ class FdbClient {
         const rawIds: string[] = Array.isArray(evt.payload?.message_ids)
           ? evt.payload.message_ids
           : (evt.payload?.message_id ? [String(evt.payload.message_id)] : []);
-        rawIds.forEach((goId) => {
-          const num = goMsgIdToTgNum(tgChatId, goId);
+        const rawTgIds: number[] = Array.isArray(evt.payload?.tg_msg_ids)
+          ? evt.payload.tg_msg_ids
+          : (evt.payload?.tg_msg_id ? [Number(evt.payload.tg_msg_id)] : []);
+        rawIds.forEach((goId, idx) => {
+          const srvId = Number(rawTgIds[idx] || 0);
+          const num = goMsgIdToTgNum(tgChatId, goId, undefined, srvId > 0 ? srvId : undefined);
           ids.push(num);
           this.messagesByChatTgId.get(tgChatId)?.delete(num);
         });
+        if (rawIds.length === 0 && rawTgIds.length > 0) {
+          rawTgIds.forEach((id) => {
+            const n = Number(id);
+            if (Number.isSafeInteger(n) && n > 0) {
+              ids.push(n);
+              this.messagesByChatTgId.get(tgChatId)?.delete(n);
+            }
+          });
+        }
         if (ids.length) {
           this.emit({
             '@type': 'deleteMessages',
@@ -1686,6 +1726,40 @@ class FdbClient {
             ids,
           });
         }
+        break;
+      }
+
+      case 'topic.updated':
+      case 'topic.deleted': {
+        const rawTopic = (evt.payload?.topic || evt.payload) as (Partial<GoForumTopic> & {
+          action?: string;
+          deleted?: boolean;
+        }) | undefined;
+        const groupId = String(rawTopic?.group_id || evt.channel_id || '');
+        if (!groupId) break;
+        const tgChatId = goGroupIdToTgId(groupId);
+        const rawTopicId = String(rawTopic?.topic_id || '');
+        const isDeleted = evt.type === 'topic.deleted'
+          || rawTopic?.action === 'deleted'
+          || rawTopic?.deleted === true;
+
+        if (rawTopicId && !isDeleted) {
+          const tgTopicId = goTopicIdToTgId(groupId, rawTopicId);
+          this.emit({
+            '@type': 'updateTopicEdit',
+            chatId: tgChatId,
+            topicId: tgTopicId,
+            topicEdit: {
+              ...(rawTopic?.title !== undefined ? { title: rawTopic.title } : {}),
+              ...(rawTopic?.is_pinned !== undefined ? { isPinned: Boolean(rawTopic.is_pinned) } : {}),
+              ...(rawTopic?.is_closed !== undefined ? { isClosed: Boolean(rawTopic.is_closed) } : {}),
+            },
+          });
+        }
+        this.emit({
+          '@type': 'updateTopics',
+          chatId: tgChatId,
+        });
         break;
       }
 
@@ -1697,7 +1771,8 @@ class FdbClient {
           const tgChatId = isGroup
             ? goGroupIdToTgId(todo.channel_id)
             : goUserIdToTgId(todo.channel_id === this.currentUser?.uid ? todo.creator_uid : todo.channel_id);
-          const tgMsgId = goMsgIdToTgNum(tgChatId, msgIdStr, todo.created_at);
+          const srvTgId = Number(evt.payload?.tg_msg_id || todo?.tg_msg_id || 0);
+          const tgMsgId = goMsgIdToTgNum(tgChatId, msgIdStr, todo.created_at, srvTgId > 0 ? srvTgId : undefined);
           const mappedTodo = mapGoTodoToApiMediaTodo(todo);
           const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
           if (existing) {
@@ -1827,7 +1902,13 @@ class FdbClient {
       // Message Edited (propagate updated entities cleanly and clear stale ones)
       const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
       if (!targetGoId) return;
-      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId, payload.target_created_at || payload.created_at);
+      const srvTgId = Number(payload.target_tg_msg_id || payload.tg_msg_id || 0);
+      const tgMsgId = goMsgIdToTgNum(
+        tgChatId,
+        targetGoId,
+        payload.target_created_at || payload.created_at,
+        srvTgId > 0 ? srvTgId : undefined,
+      );
       const newText = String(payload.new_text ?? payload.text ?? '');
       const parsedEntities = serverEntitiesToApiEntities(payload.entities);
       const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
@@ -1858,7 +1939,8 @@ class FdbClient {
       // Anti-Recall Retained or Redacted
       const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
       if (!targetGoId) return;
-      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      const srvTgId = Number(payload.target_tg_msg_id || payload.tg_msg_id || 0);
+      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId, undefined, srvTgId > 0 ? srvTgId : undefined);
       if (payload.hard_delete === true || payload.deleted === true) {
         this.messagesByChatTgId.get(tgChatId)?.delete(tgMsgId);
         this.emit({
@@ -1882,7 +1964,8 @@ class FdbClient {
       const isUnpin = payload.action === 'unpin' || payload.unpin === true;
       const isPinned = !isUnpin;
       if (targetGoId) {
-        const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+        const srvTgId = Number(payload.target_tg_msg_id || payload.tg_msg_id || 0);
+        const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId, undefined, srvTgId > 0 ? srvTgId : undefined);
         const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
         if (existing) {
           existing.isPinned = isPinned || undefined;
@@ -1916,7 +1999,8 @@ class FdbClient {
       // Reaction update (full reactions map from REST or refresh from MTProto bridge)
       const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
       if (!targetGoId) return;
-      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId);
+      const srvTgId = Number(payload.target_tg_msg_id || payload.tg_msg_id || 0);
+      const tgMsgId = goMsgIdToTgNum(tgChatId, targetGoId, undefined, srvTgId > 0 ? srvTgId : undefined);
       if (payload.reactions && typeof payload.reactions === 'object' && !Array.isArray(payload.reactions)) {
         this.applyReactionsMap(tgChatId, tgMsgId, payload.reactions as Record<string, string[]>);
       } else if (payload.emoji) {
@@ -1967,7 +2051,10 @@ class FdbClient {
       const lastGoMsgId = String(payload.last_msg_id || payload.last_read_message_id || '');
       const lastMsgCreatedAt = payload.last_msg_created_at || payload.read_at;
       const readerUid = String(payload.reader_uid || evt.from_uid || '');
-      const tgMsgId = lastGoMsgId ? goMsgIdToTgNum(tgChatId, lastGoMsgId, lastMsgCreatedAt) : 0;
+      const srvTgId = Number(payload.last_tg_msg_id || payload.tg_msg_id || 0);
+      const tgMsgId = lastGoMsgId
+        ? goMsgIdToTgNum(tgChatId, lastGoMsgId, lastMsgCreatedAt, srvTgId > 0 ? srvTgId : undefined)
+        : (srvTgId > 0 ? srvTgId : 0);
       if (tgMsgId > 0) {
         if (readerUid && readerUid !== this.currentUser?.uid) {
           this.emit({
@@ -2047,8 +2134,10 @@ class FdbClient {
       }
     }
     const goMsgId = String(payload.message_id || `ws_${evt.ts || Date.now()}`);
+    const rawSrvTgId = Number(payload.tg_msg_id || (evt as any).tg_msg_id || 0);
     const auditMsg: GoAuditMessage = {
       message_id: goMsgId,
+      tg_msg_id: Number.isSafeInteger(rawSrvTgId) && rawSrvTgId > 0 ? rawSrvTgId : undefined,
       channel_id: evt.channel_id || '',
       channel_type: evt.channel_type || 1,
       topic_id: payload.topic_id,

@@ -216,6 +216,7 @@ type FeatureFlags struct {
 	AllowGlobalSearch      bool   `json:"allow_global_search"`
 	AllowMediaDownload     bool   `json:"allow_media_download"`
 	VoiceCallPolicy        string `json:"voice_call_policy,omitempty"`
+	AntiRecallMode         string `json:"anti_recall_mode,omitempty"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
@@ -269,6 +270,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowGlobalSearch:      true,
 		AllowMediaDownload:     true,
 		VoiceCallPolicy:        VoiceCallPolicyAdminToMember,
+		AntiRecallMode:         AntiRecallModeHideMemberRevoke,
 	}
 }
 
@@ -399,6 +401,7 @@ type SystemSettings struct {
 	SMSExtNo                    string       `json:"sms_extno,omitempty"`
 	LoginLogoTgsURL             string       `json:"login_logo_tgs_url"`
 	VoiceCallPolicy             string       `json:"voice_call_policy"`
+	AntiRecallMode              string       `json:"anti_recall_mode"`
 }
 
 type Contact struct {
@@ -421,6 +424,9 @@ type Group struct {
 	Kind                    string            `json:"kind"` // group | channel | forum
 	Description             string            `json:"description"`
 	AvatarURL               string            `json:"avatar_url"`
+	VideoFileID             string            `json:"video_file_id,omitempty"`
+	VideoStartTS            float64           `json:"video_start_ts,omitempty"`
+	VideoEmojiMarkup        string            `json:"video_emoji_markup,omitempty"`
 	OwnerUID                string            `json:"owner_uid"`
 	Announcement            string            `json:"announcement"`
 	InviteSlug              string            `json:"invite_slug"`
@@ -839,11 +845,14 @@ type UserSticker struct {
 }
 
 type UserProfilePhoto struct {
-	PhotoID   string    `json:"photo_id"`
-	UserUID   string    `json:"user_uid"`
-	URL       string    `json:"url"`
-	IsPrimary bool      `json:"is_primary"`
-	CreatedAt time.Time `json:"created_at"`
+	PhotoID          string    `json:"photo_id"`
+	UserUID          string    `json:"user_uid"`
+	URL              string    `json:"url"`
+	VideoFileID      string    `json:"video_file_id,omitempty"`
+	VideoStartTS     float64   `json:"video_start_ts,omitempty"`
+	VideoEmojiMarkup string    `json:"video_emoji_markup,omitempty"`
+	IsPrimary        bool      `json:"is_primary"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 type ModerationReport struct {

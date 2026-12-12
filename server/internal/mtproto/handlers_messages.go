@@ -9,7 +9,6 @@ import (
 	"hash/fnv"
 	"log"
 	"math/big"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -282,7 +281,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 			}
 		}
-		return g.handleMessagesGetHistory(r.ctx, me, rp, &req), true, nil
+		res, hErr := g.handleMessagesGetHistory(r.ctx, me, rp, &req)
+		if hErr != nil {
+			return nil, true, hErr
+		}
+		return res, true, nil
 
 	case tg.MessagesGetMessagesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -333,6 +336,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		var req tg.MessagesSendMessageRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if cached, hit := g.getCachedRandomIDResult(me.UID, req.RandomID); hit {
+			return cached, true, nil
 		}
 		// A3: Save Quick Reply shortcut message when QuickReplyShortcut is provided
 		if qrs, hasQR := req.GetQuickReplyShortcut(); hasQR && qrs != nil {
@@ -421,7 +427,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			return g.scheduleMTProtoMessage(r.ctx, me, rp, msgID, models.MsgTypeText, payload, schedDate, req.RandomID)
 		}
 		g.recordSlowModeSend(rp, me.UID)
-		return g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
+		upd, handled, sendErr := g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeText, payload, req.RandomID)
+		if sendErr == nil && upd != nil {
+			g.putCachedRandomIDResult(me.UID, req.RandomID, upd)
+		}
+		return upd, handled, sendErr
 
 	case tg.MessagesUploadMediaRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -443,6 +453,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if cached, hit := g.getCachedRandomIDResult(me.UID, req.RandomID); hit {
+			return cached, true, nil
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -450,7 +463,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
 			return nil, true, err
 		}
-		return g.handleSendMedia(r, me, rp, &req)
+		res, handled, sendErr := g.handleSendMedia(r, me, rp, &req)
+		if sendErr == nil && res != nil {
+			g.putCachedRandomIDResult(me.UID, req.RandomID, res)
+		}
+		return res, handled, sendErr
 
 	case tg.MessagesSendMultiMediaRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -461,6 +478,13 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		var firstRandID int64
+		if len(req.MultiMedia) > 0 {
+			firstRandID = req.MultiMedia[0].RandomID
+		}
+		if cached, hit := g.getCachedRandomIDResult(me.UID, firstRandID); hit {
+			return cached, true, nil
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -468,7 +492,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := g.checkCanSend(r.ctx, me, rp); err != nil {
 			return nil, true, err
 		}
-		return g.handleSendMultiMedia(r, me, rp, &req)
+		res, handled, sendErr := g.handleSendMultiMedia(r, me, rp, &req)
+		if sendErr == nil && firstRandID != 0 && res != nil {
+			g.putCachedRandomIDResult(me.UID, firstRandID, res)
+		}
+		return res, handled, sendErr
 
 	// PRIORITY #1 FOR NATIVE DRAG MULTI-SELECT: Batch Forward Messages (with DropAuthor & DropMediaCaptions!)
 	case tg.MessagesForwardMessagesRequestTypeID:
@@ -492,7 +520,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		return g.handleBatchDelete(r.ctx, me, "", models.ChannelTypePerson, req.ID, req.Revoke)
+		return g.handleBatchDelete(r.ctx, r.session.key(), me, "", models.ChannelTypePerson, req.ID, req.Revoke)
 
 	case tg.ChannelsDeleteMessagesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -510,7 +538,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if gid == "" {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		return g.handleBatchDelete(r.ctx, me, gid, models.ChannelTypeGroup, req.ID, true)
+		return g.handleBatchDelete(r.ctx, r.session.key(), me, gid, models.ChannelTypeGroup, req.ID, true)
 
 	case tg.MessagesEditMessageRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1076,13 +1104,62 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
 		}
+		var unpinnedTGIDs []int
+		if existingPins, pErr := g.store.ListChannelPins(r.ctx, rp.ChannelKey, rp.ChannelType); pErr == nil {
+			for _, pm := range existingPins {
+				if tid := g.idMap.LookupMsgID(pm.MessageID); tid > 0 {
+					unpinnedTGIDs = append(unpinnedTGIDs, tid)
+				}
+			}
+		}
 		_ = g.store.ClearAllChannelPins(r.ctx, rp.ChannelKey, rp.ChannelType)
 		_ = g.store.ClearPinnedMessage(r.ctx, rp.ChannelKey, rp.ChannelType)
 		var pts int
+		now := int(time.Now().Unix())
 		if rp.ChannelType == models.ChannelTypeGroup {
-			pts = g.nextChannelPts(rp.ChannelKey)
+			pts = g.logChannelPtsPin(r.ctx, rp.ChannelKey, unpinnedTGIDs, false)
+			if len(unpinnedTGIDs) > 0 {
+				targets := g.groupMemberUIDs(r.ctx, rp.TargetID, nil)
+				chID := g.idMap.GroupID(r.ctx, g.store, rp.TargetID)
+				g.pushUpdatesToUsers(targets, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdatePinnedChannelMessages{
+							Pinned:    false,
+							ChannelID: chID,
+							Messages:  unpinnedTGIDs,
+							Pts:       pts,
+							PtsCount:  1,
+						}},
+						Date: now,
+					}
+				})
+			}
 		} else {
-			pts = g.nextUserPts(me.UID)
+			pts = g.logUserPtsPin(r.ctx, me.UID, rp.TargetID, unpinnedTGIDs, false)
+			if len(unpinnedTGIDs) > 0 {
+				targets := []string{me.UID}
+				if rp.TargetID != "" && rp.TargetID != me.UID {
+					targets = append(targets, rp.TargetID)
+				}
+				g.pushUpdatesToUsers(targets, r.session.key(), func(pctx context.Context, viewerUID string) tg.UpdatesClass {
+					uPts := pts
+					otherUID := rp.TargetID
+					if viewerUID != me.UID {
+						otherUID = me.UID
+						uPts = g.logUserPtsPin(pctx, viewerUID, otherUID, unpinnedTGIDs, false)
+					}
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdatePinnedMessages{
+							Pinned:   false,
+							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(pctx, g.store, otherUID)},
+							Messages: unpinnedTGIDs,
+							Pts:      uPts,
+							PtsCount: 1,
+						}},
+						Date: now,
+					}
+				})
+			}
 		}
 		return &tg.MessagesAffectedHistory{
 			Pts:      pts,
@@ -1284,7 +1361,17 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		var chatPhoto tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
 		if fid := extractMediaFileIDFromURL(grp.AvatarURL); fid != "" {
 			w, h := g.getMediaDims(fid)
-			chatPhoto = g.buildPhotoForDC(g.idMap.FileID(fid), grp.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+			photo := g.buildPhotoForDC(g.idMap.FileID(fid), grp.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+			videoFID := grp.VideoFileID
+			if videoFID == "" {
+				if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+					videoFID = mf.FileID
+				}
+			}
+			if vs := g.buildAvatarVideoSizes(r.ctx, videoFID, grp.VideoStartTS, grp.VideoEmojiMarkup); len(vs) > 0 {
+				photo.SetVideoSizes(vs)
+			}
+			chatPhoto = photo
 		}
 		pref := g.loadChannelPref(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup)
 		notify := tg.PeerNotifySettings{}
@@ -2089,7 +2176,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		readCount := 0
+		var readTGIDs []int
 		for _, mid := range req.ID {
 			goID := g.idMap.ResolveGoMsgID(mid)
 			if goID == "" {
@@ -2099,7 +2186,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if err != nil || audit == nil || !g.canAccessChannel(r.ctx, me.UID, audit.ChannelID, audit.ChannelType) {
 				continue
 			}
-			readCount++
+			readTGIDs = append(readTGIDs, mid)
 			if audit.FromUID != me.UID {
 				_ = g.store.RecordMessageRead(r.ctx, audit.MessageID, audit.ChannelID, audit.ChannelType, me.UID)
 			}
@@ -2113,9 +2200,16 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 			}
 		}
-		if readCount > 0 {
+		if len(readTGIDs) > 0 {
+			raw, _ := json.Marshal(ptsLogDeletePayload{TGIDs: readTGIDs})
+			pts := g.advanceUserPtsLogged(r.ctx, me.UID, 1, &models.MTProtoPtsLogEntry{
+				Kind:        "read_contents",
+				ChannelType: models.ChannelTypePerson,
+				PtsCount:    1,
+				PayloadJSON: string(raw),
+			})
 			return &tg.MessagesAffectedMessages{
-				Pts:      g.nextUserPts(me.UID),
+				Pts:      pts,
 				PtsCount: 1,
 			}, true, nil
 		}
@@ -3304,9 +3398,14 @@ func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyTo
 	if rtm.ReplyToMsgID > 0 {
 		if replyGoID := g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID); replyGoID != "" {
 			payload["reply_to_msg_id"] = replyGoID
-			if strings.HasPrefix(replyGoID, "top_") {
+			if strings.HasPrefix(replyGoID, "top_") || strings.HasPrefix(replyGoID, "t_") {
 				payload["topic_id"] = replyGoID
 				payload["reply_to_top_id"] = rtm.ReplyToMsgID
+			} else if g.store != nil {
+				if repliedMsg, err := g.store.GetMessageByID(context.Background(), replyGoID); err == nil && repliedMsg != nil && strings.TrimSpace(repliedMsg.TopicID) != "" {
+					payload["topic_id"] = strings.TrimSpace(repliedMsg.TopicID)
+					payload["reply_to_top_id"] = g.idMap.MsgID(strings.TrimSpace(repliedMsg.TopicID))
+				}
 			}
 		}
 	}
@@ -3314,6 +3413,8 @@ func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyTo
 		payload["reply_to_top_id"] = topID
 		if topGoID := g.idMap.ResolveGoMsgID(topID); topGoID != "" {
 			payload["topic_id"] = topGoID
+		} else if topID == 1 {
+			payload["topic_id"] = "t_general"
 		} else {
 			payload["topic_id"] = "top_" + strconv.Itoa(topID)
 		}
@@ -3522,7 +3623,9 @@ func (g *Gateway) virtualGifBotUser() *tg.User {
 		AccessHash: g.idMap.AccessHash("user", virtualGifBotID),
 		FirstName:  "发电报 GIF 动图",
 		Username:   "gif",
+		Photo:      g.brandUserProfilePhoto(context.Background(), brandPhotoIDGifBot),
 	}
+	u.SetPhoto(u.Photo)
 	u.SetBotInlinePlaceholder("搜索动图...")
 	return u
 }
@@ -3869,16 +3972,22 @@ func (g *Gateway) persistAndFanoutMessage(
 	if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
 		return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
 	}
+	if audit.TGMsgID > 0 {
+		payload["tg_msg_id"] = audit.TGMsgID
+		if updatedBytes, mErr := json.Marshal(payload); mErr == nil {
+			rawBytes = updatedBytes
+		}
+	}
 
-	// Assign exact monotonic PTS BEFORE fanout and record origin session + channelPts so
+	// Assign exact monotonic PTS BEFORE fanout and record origin session + pts so
 	// onHubEvent skips echoing back to this originating session and uses the exact same PTS for receivers.
 	var pts int
 	if rp.ChannelType == models.ChannelTypeGroup {
-		pts = g.nextChannelPts(rp.ChannelKey)
+		pts = g.logChannelPtsMessage(ctx, rp.ChannelKey, "new_message", audit)
 		g.markOriginSession(msgID, originSessionKey, pts)
 	} else {
-		pts = g.nextUserPts(me.UID)
-		g.markOriginSession(msgID, originSessionKey, 0)
+		pts = g.logUserPtsMessage(ctx, me.UID, "new_message", audit)
+		g.markOriginSession(msgID, originSessionKey, pts)
 	}
 
 	// Fan out via shared wshub.Hub (delivers to Web Client + other online Desktop sessions!)
@@ -4028,23 +4137,27 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		var stickerEmoji string
 		var attrW, attrH int
 		var audioWaveform []byte
-		isGIF := isGIFUploadedDocument(media)
+		isGIF := !media.ForceFile && isGIFUploadedDocument(media)
 		for _, attr := range media.Attributes {
 			switch a := attr.(type) {
 			case *tg.DocumentAttributeSticker:
-				isSticker = true
-				stickerEmoji = strings.TrimSpace(a.Alt)
-				kind = "sticker"
-				msgType = models.MsgTypeSticker
+				if !media.ForceFile {
+					isSticker = true
+					stickerEmoji = strings.TrimSpace(a.Alt)
+					kind = "sticker"
+					msgType = models.MsgTypeSticker
+				}
 			case *tg.DocumentAttributeAnimated:
-				isAnimated = true
+				if !media.ForceFile {
+					isAnimated = true
+				}
 			case *tg.DocumentAttributeImageSize:
 				if a.W > 0 && a.H > 0 {
 					attrW, attrH = a.W, a.H
 				}
 			case *tg.DocumentAttributeAudio:
 				if !isSticker {
-					if a.Voice {
+					if a.Voice && !media.ForceFile {
 						kind = "voice"
 						msgType = models.MsgTypeVoice
 					}
@@ -4055,28 +4168,38 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				}
 			case *tg.DocumentAttributeVideo:
 				if !isSticker {
-					if !isGIF {
+					if !media.ForceFile && !isGIF {
 						kind = "video"
 						msgType = models.MsgTypeVideoNote
 					}
 					durationMS = int64(a.Duration * 1000)
-					roundMessage = a.RoundMessage
+					if !media.ForceFile {
+						roundMessage = a.RoundMessage
+					}
 					if a.W > 0 && a.H > 0 {
 						attrW, attrH = a.W, a.H
 					}
 				}
 			}
 		}
-		if strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
+		if !media.ForceFile && strings.EqualFold(strings.TrimSpace(media.MimeType), "application/x-tgsticker") {
 			isSticker = true
 			isGIF = false
 			kind = "sticker"
 			msgType = models.MsgTypeSticker
 		}
-		if isGIF && !isSticker {
+		if !media.ForceFile && isGIF && !isSticker {
 			kind = "gif"
 			msgType = models.MsgTypeFile
 			isAnimated = true
+		}
+		if media.ForceFile {
+			kind = "file"
+			msgType = models.MsgTypeFile
+			isGIF = false
+			isAnimated = false
+			isSticker = false
+			roundMessage = false
 		}
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
@@ -4123,6 +4246,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"size_bytes":    mf.SizeBytes,
 			"duration_ms":   durationMS,
 			"sent_at":       nowISO,
+		}
+		if media.ForceFile {
+			payload["force_file"] = true
 		}
 		if mf.ThumbKey != "" {
 			payload["thumb_path"] = mf.ThumbKey
@@ -4596,7 +4722,9 @@ func (g *Gateway) handleSendMultiMedia(
 		case *tg.InputMediaUploadedPhoto, *tg.InputMediaPhoto:
 			mediaKind = "image"
 		case *tg.InputMediaUploadedDocument:
-			if isGIFUploadedDocument(m) {
+			if m.ForceFile {
+				mediaKind = "file"
+			} else if isGIFUploadedDocument(m) {
 				mediaKind = "gif"
 			} else {
 				for _, attr := range m.Attributes {
@@ -4843,10 +4971,13 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 	}, true, nil
 }
 
-func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupID string, channelType uint8, tgIDs []int, revoke bool) (*tg.MessagesAffectedMessages, bool, error) {
+func (g *Gateway) handleBatchDelete(ctx context.Context, originSessionKey sessionKey, me *models.User, groupID string, channelType uint8, tgIDs []int, revoke bool) (*tg.MessagesAffectedMessages, bool, error) {
 	settings, _ := g.store.GetSettings(ctx)
+	mode := models.EffectiveAntiRecallMode(settings)
 	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
-	if !settings.Features.AllowMessageRecall && !adminBypass {
+	// Allow DM local-only delete (!revoke) even if global recall flag is disabled.
+	isPureDMLocalDelete := channelType == models.ChannelTypePerson && !revoke
+	if !isPureDMLocalDelete && !settings.Features.AllowMessageRecall && !adminBypass {
 		return nil, true, tgerr.New(403, "MESSAGE_DELETE_FORBIDDEN")
 	}
 	if channelType == models.ChannelTypeGroup && groupID != "" {
@@ -4854,17 +4985,28 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 	}
-	antiRecallActive := settings.AntiRecallPolicy == models.PolicyAllUsers || settings.AntiRecallPolicy == models.PolicyAdminsOnly
+	antiRecallKeepNotice := mode == models.AntiRecallModeKeepWithNotice &&
+		(settings.AntiRecallPolicy == models.PolicyAllUsers || settings.AntiRecallPolicy == models.PolicyAdminsOnly)
 	isSysAdmin := models.IsAdminRole(me.Role)
 	groupAdminCache := map[string]bool{}
+	isGroupMgr := func(gid string) bool {
+		if isMgr, ok := groupAdminCache[gid]; ok {
+			return isMgr
+		}
+		isMgr := g.store.IsGroupAdminOrOwner(ctx, gid, me.UID)
+		groupAdminCache[gid] = isMgr
+		return isMgr
+	}
 
 	type deletedBatch struct {
 		channelType uint8
 		channelID   string // groupID for group, peerUID for DM
 		goIDs       []string
+		tgIDs       []int
 	}
 	batches := map[string]*deletedBatch{}
 	var deletedGoIDs []string
+	var deletedTGIDs []int
 	denied := 0
 
 	for _, mid := range tgIDs {
@@ -4891,6 +5033,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 		// When revoke==false on a 1v1 DM, any DM participant can delete locally from their own devices without recalling for peer.
 		if audit.ChannelType == models.ChannelTypePerson && !revoke {
 			deletedGoIDs = append(deletedGoIDs, goID)
+			deletedTGIDs = append(deletedTGIDs, mid)
 			targetID := peerUIDFromAuditKey(me.UID, audit.ChannelID)
 			if targetID == "" {
 				targetID = me.UID
@@ -4902,18 +5045,24 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 				batches[bKey] = b
 			}
 			b.goIDs = append(b.goIDs, goID)
+			b.tgIDs = append(b.tgIDs, mid)
 			continue
+		}
+
+		// Round 10 Problem 7: in hide_member_revoke mode, strictly block non-admin revoke=true and group deletes.
+		// System admins and group admins/owners retain full delete/revoke capabilities.
+		if mode == models.AntiRecallModeHideMemberRevoke {
+			allowedMgr := isSysAdmin || (audit.ChannelType == models.ChannelTypeGroup && isGroupMgr(audit.ChannelID))
+			if !allowedMgr {
+				denied++
+				continue
+			}
 		}
 
 		// P0-2: global recall (revoke=true) requires message author, group admin/owner, or system admin.
 		allowed := audit.FromUID == me.UID || isSysAdmin
 		if !allowed && audit.ChannelType == models.ChannelTypeGroup {
-			isMgr, ok := groupAdminCache[audit.ChannelID]
-			if !ok {
-				isMgr = g.store.IsGroupAdminOrOwner(ctx, audit.ChannelID, me.UID)
-				groupAdminCache[audit.ChannelID] = isMgr
-			}
-			allowed = isMgr
+			allowed = isGroupMgr(audit.ChannelID)
 		}
 		if !allowed {
 			denied++
@@ -4922,6 +5071,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 
 		_ = g.store.MarkMessageRecalled(ctx, goID, me.UID)
 		deletedGoIDs = append(deletedGoIDs, goID)
+		deletedTGIDs = append(deletedTGIDs, mid)
 		if audit.ChannelType == models.ChannelTypeGroup {
 			_ = g.store.AppendChannelAdminLog(ctx, &models.ChannelAdminLog{
 				GroupID:     audit.ChannelID,
@@ -4949,16 +5099,42 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 			batches[bKey] = b
 		}
 		b.goIDs = append(b.goIDs, goID)
+		b.tgIDs = append(b.tgIDs, mid)
 	}
 
 	if len(deletedGoIDs) == 0 && denied > 0 {
 		return nil, true, tgerr.New(403, "MESSAGE_DELETE_FORBIDDEN")
 	}
 
+	// Allocate & log PTS ONCE before hub fanout and mark origin session so onHubEvent never double-increments!
+	ptsCount := maxInt(len(deletedGoIDs), 1)
+	if len(deletedGoIDs) == 0 {
+		ptsCount = 0
+	}
+	var pts int
+	if ptsCount > 0 {
+		if channelType == models.ChannelTypeGroup && groupID != "" {
+			pts = g.logChannelPtsDelete(ctx, groupID, deletedTGIDs, ptsCount)
+		} else {
+			pts = g.logUserPtsDelete(ctx, me.UID, deletedTGIDs, ptsCount)
+		}
+		for _, b := range batches {
+			if len(b.goIDs) > 0 {
+				g.markOriginSession("del:"+b.goIDs[0], originSessionKey, pts)
+			}
+		}
+	} else {
+		if channelType == models.ChannelTypeGroup && groupID != "" {
+			pts = g.currentChannelPts(groupID)
+		} else {
+			pts = g.currentUserPts(me.UID)
+		}
+	}
+
 	if len(deletedGoIDs) > 0 && g.hub != nil {
 		for bKey, b := range batches {
 			if strings.HasPrefix(bKey, "self:") {
-				payload, _ := json.Marshal(map[string]any{"message_ids": b.goIDs})
+				payload, _ := json.Marshal(map[string]any{"message_ids": b.goIDs, "tg_msg_ids": b.tgIDs})
 				g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
 					Type:        "message.deleted",
 					ChannelID:   b.channelID,
@@ -4969,14 +5145,16 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 				})
 				continue
 			}
-			if antiRecallActive {
+			if antiRecallKeepNotice {
 				// Anti-recall retention: emit MsgTypeRecall (102) with dual target_message_id / target_msg_id keys.
 				for _, goID := range b.goIDs {
+					g.markOriginSession("del:"+goID, originSessionKey, pts)
 					cmd, _ := json.Marshal(map[string]any{
 						"type":               models.MsgTypeRecall,
 						"target_message_id":  goID,
 						"target_msg_id":      goID,
 						"recalled_by":        me.UID,
+						"anti_recall_mode":   mode,
 						"anti_recall_policy": settings.AntiRecallPolicy,
 					})
 					if b.channelID != "" {
@@ -4984,7 +5162,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 					}
 				}
 			} else {
-				payload, _ := json.Marshal(map[string]any{"message_ids": b.goIDs})
+				payload, _ := json.Marshal(map[string]any{"message_ids": b.goIDs, "tg_msg_ids": b.tgIDs})
 				if b.channelType == models.ChannelTypeGroup && b.channelID != "" {
 					memberUIDs := g.groupMemberUIDs(ctx, b.channelID, nil)
 					if len(memberUIDs) > 0 {
@@ -5013,13 +5191,6 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, me *models.User, groupI
 				}
 			}
 		}
-	}
-	ptsCount := maxInt(len(deletedGoIDs), 1)
-	var pts int
-	if channelType == models.ChannelTypeGroup && groupID != "" {
-		pts = g.addChannelPts(groupID, ptsCount)
-	} else {
-		pts = g.addUserPts(me.UID, ptsCount)
 	}
 	return &tg.MessagesAffectedMessages{
 		Pts:      pts,
@@ -5513,10 +5684,23 @@ func (g *Gateway) mapChannel(ctx context.Context, grp *models.Group, viewerUID s
 	}
 	var photo tg.ChatPhotoClass = &tg.ChatPhotoEmpty{}
 	if fid := extractMediaFileIDFromURL(grp.AvatarURL); fid != "" {
-		photo = &tg.ChatPhoto{
-			PhotoID: g.idMap.FileID(fid),
-			DCID:    g.dcFromCtx(ctx),
+		hasVideo := grp.VideoFileID != "" || strings.TrimSpace(grp.VideoEmojiMarkup) != ""
+		var avatarMF *models.MediaFile
+		if g.store != nil {
+			avatarMF, _ = g.getMediaFileCached(ctx, fid)
+			if avatarMF != nil && strings.HasPrefix(strings.ToLower(avatarMF.MimeType), "video/") {
+				hasVideo = true
+			}
 		}
+		cp := &tg.ChatPhoto{
+			HasVideo: hasVideo,
+			PhotoID:  g.idMap.FileID(fid),
+			DCID:     g.dcFromCtx(ctx),
+		}
+		if stripped := g.avatarStrippedThumb(ctx, avatarMF); len(stripped) > 3 {
+			cp.SetStrippedThumb(stripped)
+		}
+		photo = cp
 	}
 	noForwards := grp.ProtectContent || g.isGlobalProtectContentActiveForViewer(ctx, viewerUID)
 	ch := &tg.Channel{
@@ -6360,7 +6544,7 @@ func (g *Gateway) fetchNewerMessages(ctx context.Context, channelKey string, cha
 	return acc
 }
 
-func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User, rp *resolvedPeer, req *tg.MessagesGetHistoryRequest) tg.MessagesMessagesClass {
+func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User, rp *resolvedPeer, req *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
 	limit := req.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 40
@@ -6373,149 +6557,33 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 		addOffset = 1000
 	}
 
-	seen := make(map[string]struct{}, limit+64)
-	var rawMsgs []models.AuditMessage
-	addBatch := func(batch []models.AuditMessage) {
-		for _, m := range batch {
-			if _, ok := seen[m.MessageID]; ok {
-				continue
-			}
-			seen[m.MessageID] = struct{}{}
-			rawMsgs = append(rawMsgs, m)
-		}
+	q := models.TGHistoryQuery{
+		ChannelID:   rp.ChannelKey,
+		ChannelType: rp.ChannelType,
+		OffsetID:    req.OffsetID,
+		OffsetDate:  req.OffsetDate,
+		AddOffset:   addOffset,
+		Limit:       limit,
+		MaxID:       req.MaxID,
+		MinID:       req.MinID,
+	}
+	rawMsgs, totalCount, err := g.store.ListChannelMessagesByTGID(ctx, q)
+	if err != nil {
+		// Round 10: NEVER return a fake empty history on transient DB error (which causes clients to wipe local chat!).
+		return nil, tgerr.New(500, "INTERNAL")
 	}
 
-	posOffset := addOffset
-	if posOffset < 0 {
-		posOffset = 0
-	}
-	negOffset := 0
-	if addOffset < 0 {
-		negOffset = -addOffset
-	}
-
-	anchorFound := false
-	switch {
-	case req.OffsetID > 0:
-		var anchor *models.AuditMessage
-		for _, candID := range []int{req.OffsetID, req.OffsetID - 1} {
-			if candID <= 0 {
-				continue
-			}
-			if goID := g.idMap.ResolveGoMsgID(candID); goID != "" {
-				if m, err := g.store.GetAuditMessage(ctx, goID); err == nil && m != nil &&
-					m.ChannelID == rp.ChannelKey && m.ChannelType == rp.ChannelType {
-					anchor = m
-					break
-				}
-			}
-		}
-		if anchor != nil {
-			anchorFound = true
-			addBatch([]models.AuditMessage{*anchor})
-			olderNeed := limit + posOffset + 32
-			beforeTS := anchor.CreatedAt.Add(time.Second)
-			addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, &beforeTS, olderNeed))
-			if negOffset > 0 {
-				newerNeed := negOffset + 32
-				afterTS := anchor.CreatedAt.Add(-time.Second)
-				addBatch(g.fetchNewerMessages(ctx, rp.ChannelKey, rp.ChannelType, &afterTS, newerNeed))
-			}
-		} else if req.OffsetID == 1 && negOffset > 0 {
-			// tdesktop firstLoadFromTheStart: offset_id=1, add_offset=-loadCount/2
-			epoch := time.Unix(0, 0)
-			addBatch(g.fetchNewerMessages(ctx, rp.ChannelKey, rp.ChannelType, &epoch, negOffset+limit+32))
-		} else {
-			need := limit + posOffset + 32
-			if need < 200 {
-				need = 200
-			}
-			addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, nil, need))
-		}
-
-	case req.OffsetDate > 0:
-		anchorTS := time.Unix(int64(req.OffsetDate), 0)
-		beforeTS := anchorTS.Add(time.Second)
-		addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, &beforeTS, limit+posOffset+32))
-		if negOffset > 0 {
-			afterTS := anchorTS.Add(-time.Second)
-			addBatch(g.fetchNewerMessages(ctx, rp.ChannelKey, rp.ChannelType, &afterTS, negOffset+32))
-		}
-
-	default:
-		need := limit + posOffset + 16
-		addBatch(g.fetchOlderMessages(ctx, rp.ChannelKey, rp.ChannelType, nil, need))
-	}
-
-	// Sort chronologically ASC before mapping so any previously unseen messages receive monotonic IDs
-	sort.Slice(rawMsgs, func(i, j int) bool {
-		if !rawMsgs[i].CreatedAt.Equal(rawMsgs[j].CreatedAt) {
-			return rawMsgs[i].CreatedAt.Before(rawMsgs[j].CreatedAt)
-		}
-		return rawMsgs[i].MessageID < rawMsgs[j].MessageID
-	})
-
-	type mappedItem struct {
-		msg   *tg.Message
-		users []tg.UserClass
-		chats []tg.ChatClass
-	}
-	items := make([]mappedItem, 0, len(rawMsgs))
-	for i := range rawMsgs {
-		m, us, cs := g.mapAuditMessage(ctx, &rawMsgs[i], me.UID)
-		items = append(items, mappedItem{msg: m, users: us, chats: cs})
-	}
-	// Sort newest-first (ID DESC) per MTProto messages.getHistory specification
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].msg.ID > items[j].msg.ID
-	})
-
-	anchorIdx := 0
-	if req.OffsetID > 0 {
-		anchorIdx = len(items)
-		for i, it := range items {
-			if it.msg.ID < req.OffsetID {
-				anchorIdx = i
-				break
-			}
-		}
-	} else if req.OffsetDate > 0 {
-		anchorIdx = len(items)
-		for i, it := range items {
-			if it.msg.Date < req.OffsetDate {
-				anchorIdx = i
-				break
-			}
-		}
-	}
-
-	rawStart := anchorIdx + addOffset
-	rawEnd := rawStart + limit
-	if rawStart < 0 {
-		rawStart = 0
-	}
-	if rawEnd < 0 {
-		rawEnd = 0
-	}
-	if rawStart > len(items) {
-		rawStart = len(items)
-	}
-	if rawEnd > len(items) {
-		rawEnd = len(items)
-	}
-	if rawStart > rawEnd {
-		rawStart = rawEnd
-	}
-
-	// Stale-anchor recovery: if a client restarted (e.g., after switching language pack) and
-	// requested an "around" load (-limit < add_offset < 0) using an outdated/deleted OffsetID
-	// that yielded an empty slice even though the channel has history, return the latest page
-	// instead of locking the chat view blank.
-	if rawStart == rawEnd && len(items) > 0 && req.OffsetID > 0 && !anchorFound && addOffset < 0 && -addOffset < limit {
-		rawStart = 0
-		rawEnd = limit
-		if rawEnd > len(items) {
-			rawEnd = len(items)
+	// Stale-anchor recovery: if a client restarted and requested an "around" load (-limit < add_offset < 0)
+	// using an outdated/deleted OffsetID that yielded an empty slice even though the channel has history,
+	// return the latest page instead of locking the chat view blank.
+	if len(rawMsgs) == 0 && totalCount > 0 && req.OffsetID > 0 && addOffset < 0 && -addOffset < limit && req.MinID == 0 && req.MaxID == 0 {
+		if latest, latestTotal, lErr := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
+			ChannelID:   rp.ChannelKey,
+			ChannelType: rp.ChannelType,
+			Limit:       limit,
+		}); lErr == nil {
+			rawMsgs = latest
+			totalCount = latestTotal
 		}
 	}
 
@@ -6524,22 +6592,12 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 	meTG := g.mapUser(ctx, me, me.UID, true)
 	userMap[meTG.ID] = meTG
 
-	out := make([]tg.MessageClass, 0, rawEnd-rawStart)
-	for i := rawStart; i < rawEnd; i++ {
-		m := items[i].msg
-		if req.MinID > 0 && m.ID <= req.MinID {
-			continue
-		}
-		if req.MaxID > 0 && m.ID >= req.MaxID {
-			continue
-		}
-		collectUsersAndChats(userMap, chatMap, items[i].users, items[i].chats)
+	out := make([]tg.MessageClass, 0, len(rawMsgs))
+	for i := range rawMsgs {
+		m, us, cs := g.mapAuditMessage(ctx, &rawMsgs[i], me.UID)
+		collectUsersAndChats(userMap, chatMap, us, cs)
+		g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
 		out = append(out, m)
-	}
-
-	totalCount := len(items)
-	if dbTotal, err := g.store.CountChannelMessages(ctx, rp.ChannelKey, rp.ChannelType); err == nil && dbTotal > totalCount {
-		totalCount = dbTotal
 	}
 
 	if rp.ChannelType == models.ChannelTypeGroup {
@@ -6553,20 +6611,20 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 			Messages: out,
 			Chats:    mapValuesChats(chatMap),
 			Users:    mapValuesUsers(userMap),
-		}
+		}, nil
 	}
-	if rawStart > 0 || rawEnd < len(items) || len(out) < totalCount {
+	if len(out) < totalCount || req.OffsetID > 0 || addOffset > 0 {
 		return &tg.MessagesMessagesSlice{
 			Count:    totalCount,
 			Messages: out,
 			Chats:    mapValuesChats(chatMap),
 			Users:    mapValuesUsers(userMap),
-		}
+		}, nil
 	}
 	return &tg.MessagesMessages{
 		Messages: out,
 		Chats:    mapValuesChats(chatMap),
 		Users:    mapValuesUsers(userMap),
-	}
+	}, nil
 }
 

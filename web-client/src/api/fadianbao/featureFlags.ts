@@ -5,6 +5,7 @@ import { getServerBaseUrl, setMediaCdnBaseUrl } from './endpointRouter';
 import { setLocalCacheEnabled } from './localCache';
 
 export type VoiceCallPolicy = 'disabled' | 'admin_to_member' | 'all_users';
+export type AntiRecallMode = 'hide_member_revoke' | 'keep_with_notice' | 'allow_normal';
 
 export interface FdbFeatureFlags {
   allow_send_image: boolean;
@@ -126,6 +127,20 @@ function normalizeVoiceCallPolicy(raw?: string): VoiceCallPolicy | undefined {
   return undefined;
 }
 
+function normalizeAntiRecallMode(raw?: string): AntiRecallMode | undefined {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'hide_member_revoke' || val === 'hide' || val === 'hide_revoke' || val === 'block_member_revoke') {
+    return 'hide_member_revoke';
+  }
+  if (val === 'keep_with_notice' || val === 'keep' || val === 'notice' || val === 'retain' || val === 'keep_notice') {
+    return 'keep_with_notice';
+  }
+  if (val === 'allow_normal' || val === 'normal' || val === 'disabled' || val === 'off' || val === 'allow') {
+    return 'allow_normal';
+  }
+  return undefined;
+}
+
 function isAdminRole(role?: string): boolean {
   return role === 'admin' || role === 'super_admin';
 }
@@ -142,6 +157,7 @@ export interface FdbFeatureSnapshot {
   loginLogoTgsUrl: string;
   voiceCallPolicy: VoiceCallPolicy;
   allowIncomingAdminCall: boolean;
+  antiRecallMode: AntiRecallMode;
   mediaCdnBaseUrl: string;
 }
 
@@ -160,6 +176,7 @@ class FdbFeatureFlagStore {
   private voiceCallPolicy: VoiceCallPolicy = 'admin_to_member';
   private hasExplicitVoicePolicy = false;
   private allowIncomingAdminCall = true;
+  private antiRecallMode: AntiRecallMode = 'hide_member_revoke';
   private mediaCdnBaseUrl = '';
   private listeners = new Set<Listener>();
 
@@ -176,8 +193,21 @@ class FdbFeatureFlagStore {
       loginLogoTgsUrl: this.loginLogoTgsUrl,
       voiceCallPolicy: this.voiceCallPolicy,
       allowIncomingAdminCall: this.allowIncomingAdminCall,
+      antiRecallMode: this.antiRecallMode,
       mediaCdnBaseUrl: this.mediaCdnBaseUrl,
     };
+  }
+
+  public isCurrentUserAdmin(): boolean {
+    return isAdminRole(this.currentRole);
+  }
+
+  public getAntiRecallMode(): AntiRecallMode {
+    return this.antiRecallMode;
+  }
+
+  public shouldHideMemberRevoke(): boolean {
+    return this.antiRecallMode === 'hide_member_revoke' && !isAdminRole(this.currentRole);
   }
 
   public isEffectiveAdminBypass(): boolean {
@@ -227,7 +257,7 @@ class FdbFeatureFlagStore {
   public applyServerSettings(settings?: {
     registration_mode?: string;
     admin_bypass_flags?: boolean;
-    features?: Partial<FdbFeatureFlags>;
+    features?: Partial<FdbFeatureFlags> & { anti_recall_mode?: string; voice_call_policy?: string };
     sms_enabled?: boolean;
     sms_register_required?: boolean;
     group_message_retention_days?: number;
@@ -236,6 +266,8 @@ class FdbFeatureFlagStore {
     voice_call_policy?: string;
     allow_incoming_admin_call?: boolean;
     fdb_allow_incoming_admin_call?: boolean;
+    anti_recall_mode?: string;
+    anti_recall_policy?: string;
     media_cdn_base_url?: string;
     cdn_base_url?: string;
   }) {
@@ -264,7 +296,7 @@ class FdbFeatureFlagStore {
     if (typeof settings.login_logo_tgs_url === 'string') {
       this.loginLogoTgsUrl = settings.login_logo_tgs_url.trim();
     }
-    const parsedPolicy = normalizeVoiceCallPolicy(settings.voice_call_policy);
+    const parsedPolicy = normalizeVoiceCallPolicy(settings.voice_call_policy ?? settings.features?.voice_call_policy);
     if (parsedPolicy) {
       this.voiceCallPolicy = parsedPolicy;
       this.hasExplicitVoicePolicy = true;
@@ -278,6 +310,14 @@ class FdbFeatureFlagStore {
       this.allowIncomingAdminCall = settings.allow_incoming_admin_call;
     } else if (typeof settings.fdb_allow_incoming_admin_call === 'boolean') {
       this.allowIncomingAdminCall = settings.fdb_allow_incoming_admin_call;
+    }
+    const parsedAntiRecall = normalizeAntiRecallMode(
+      settings.anti_recall_mode ?? settings.features?.anti_recall_mode,
+    );
+    if (parsedAntiRecall) {
+      this.antiRecallMode = parsedAntiRecall;
+    } else if (settings.anti_recall_policy === 'disabled') {
+      this.antiRecallMode = 'allow_normal';
     }
     const cdnRaw = settings.media_cdn_base_url ?? settings.cdn_base_url;
     if (typeof cdnRaw === 'string') {
@@ -310,7 +350,7 @@ class FdbFeatureFlagStore {
       const merged: {
         registration_mode?: string;
         admin_bypass_flags?: boolean;
-        features?: Partial<FdbFeatureFlags>;
+        features?: Partial<FdbFeatureFlags> & { anti_recall_mode?: string; voice_call_policy?: string };
         sms_enabled?: boolean;
         sms_register_required?: boolean;
         group_message_retention_days?: number;
@@ -319,6 +359,8 @@ class FdbFeatureFlagStore {
         voice_call_policy?: string;
         allow_incoming_admin_call?: boolean;
         fdb_allow_incoming_admin_call?: boolean;
+        anti_recall_mode?: string;
+        anti_recall_policy?: string;
         media_cdn_base_url?: string;
         cdn_base_url?: string;
       } = {
@@ -355,6 +397,12 @@ class FdbFeatureFlagStore {
         merged.allow_incoming_admin_call = data.allow_incoming_admin_call;
       } else if (typeof data?.fdb_allow_incoming_admin_call === 'boolean') {
         merged.fdb_allow_incoming_admin_call = data.fdb_allow_incoming_admin_call;
+      }
+      if (typeof data?.anti_recall_mode === 'string' && data.anti_recall_mode) {
+        merged.anti_recall_mode = data.anti_recall_mode;
+      }
+      if (typeof data?.anti_recall_policy === 'string' && data.anti_recall_policy) {
+        merged.anti_recall_policy = data.anti_recall_policy;
       }
       if (typeof data?.media_cdn_base_url === 'string') {
         merged.media_cdn_base_url = data.media_cdn_base_url;
@@ -400,6 +448,7 @@ export function useFdbFeatureFlags() {
 
   const isAllowed = (key: keyof FdbFeatureFlags): boolean => fdbFeatureFlags.isAllowed(key);
   const canAcceptIncomingVoiceCall = (): boolean => fdbFeatureFlags.canAcceptIncomingVoiceCall();
+  const shouldHideMemberRevoke = (): boolean => fdbFeatureFlags.shouldHideMemberRevoke();
 
   return {
     flags: snap.flags,
@@ -412,10 +461,12 @@ export function useFdbFeatureFlags() {
     loginLogoTgsUrl: snap.loginLogoTgsUrl,
     voiceCallPolicy: snap.voiceCallPolicy,
     allowIncomingAdminCall: snap.allowIncomingAdminCall,
+    antiRecallMode: snap.antiRecallMode,
     mediaCdnBaseUrl: snap.mediaCdnBaseUrl,
     isAllowed,
     isEnabled: isAllowed,
     canAcceptIncomingVoiceCall,
+    shouldHideMemberRevoke,
   };
 }
 

@@ -175,7 +175,14 @@ func TestEndToEndBusinessFlows(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &bobAuth)
 	_ = st.AddFriend(context.Background(), aliceAuth.User.UID, bobResp.User.UID, "")
 
-	// 5. Send message & recall -> verify Anti-Recall policy all_users vs admins_only
+	// 5. Send message & recall -> verify Anti-Recall policy all_users vs admins_only under keep_with_notice mode
+	// (Round 10 default mode is hide_member_revoke, covered in TestRound10AntiRecallHideMemberRevokeDefaultAndModes.)
+	rec = doReq(t, h, http.MethodPatch, "/api/v1/admin/settings", adminLogin.Token, map[string]any{
+		"anti_recall_mode": "keep_with_notice",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch to keep_with_notice failed: %d %s", rec.Code, rec.Body.String())
+	}
 	rec = doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceAuth.Token, map[string]any{
 		"message_id":   "msg-secret-1",
 		"channel_id":   bobResp.User.UID,

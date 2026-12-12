@@ -10,6 +10,7 @@ import type { ApiChat, ApiChatMember, ApiUser } from '../../api/types';
 import type { ReactionDeletionContext } from '../../global/types';
 import type { IRadioOption } from '../ui/CheckboxGroup';
 
+import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   getHasAdminRight,
   getUserFirstOrLastName, isChatBasicGroup,
@@ -128,6 +129,9 @@ const DeleteMessageModal = ({
     permissions, havePermissionChanged, handlePermissionChange, resetPermissions,
   } = useManagePermissions(chat?.defaultBannedRights);
 
+  const { antiRecallMode } = useFdbFeatureFlags();
+  const effectiveCanDeleteForAll = Boolean(canDeleteForAll && !(antiRecallMode === 'hide_member_revoke' && !fdbFeatureFlags.isCurrentUserAdmin()));
+
   const [peerIdsToDeleteAll, setPeerIdsToDeleteAll] = useState<string[]>([]);
   const [shouldDeleteAllMessages, setShouldDeleteAllMessages] = useState(false);
   const [shouldDeleteAllReactions, setShouldDeleteAllReactions] = useState(false);
@@ -135,7 +139,7 @@ const DeleteMessageModal = ({
   const [peerIdsToReportSpam, setPeerIdsToReportSpam] = useState<string[]>([]);
   const [isMediaDropdownOpen, setIsMediaDropdownOpen] = useState(false);
   const [isAdditionalOptionsVisible, setIsAdditionalOptionsVisible] = useState(false);
-  const [shouldDeleteForAll, setShouldDeleteForAll] = useState(true);
+  const [shouldDeleteForAll, setShouldDeleteForAll] = useState(effectiveCanDeleteForAll);
 
   const peerList = useMemo(() => {
     if (isChannel || !messageIds || !chat) {
@@ -405,11 +409,13 @@ const DeleteMessageModal = ({
         }
       }
 
+      const effectiveDeleteForAll = Boolean(willDeleteForAll || (effectiveCanDeleteForAll && shouldDeleteForAll));
       if (!peerIdsToReportSpam?.length || !peerIdsToDeleteAll?.length || !peerIdsToBan?.length) {
-        deleteMessages({ messageIds, shouldDeleteForAll });
+        deleteMessages({ messageIds, shouldDeleteForAll: effectiveDeleteForAll });
       }
     } else {
-      deleteMessages({ messageIds, shouldDeleteForAll });
+      const effectiveDeleteForAll = Boolean(willDeleteForAll || (effectiveCanDeleteForAll && shouldDeleteForAll));
+      deleteMessages({ messageIds, shouldDeleteForAll: effectiveDeleteForAll });
     }
 
     closeDeleteMessageModal();
@@ -421,18 +427,21 @@ const DeleteMessageModal = ({
   });
 
   useEffect(() => {
+    if (isOpen && !prevIsOpen) {
+      setShouldDeleteForAll(effectiveCanDeleteForAll);
+    }
     if (!isOpen && prevIsOpen) {
       setPeerIdsToReportSpam([]);
       setPeerIdsToDeleteAll([]);
       setShouldDeleteAllMessages(false);
       setShouldDeleteAllReactions(false);
       setPeerIdsToBan([]);
-      setShouldDeleteForAll(true);
+      setShouldDeleteForAll(effectiveCanDeleteForAll);
       setIsMediaDropdownOpen(false);
       setIsAdditionalOptionsVisible(false);
       resetPermissions();
     }
-  }, [isOpen, prevIsOpen, resetPermissions]);
+  }, [isOpen, prevIsOpen, resetPermissions, effectiveCanDeleteForAll]);
 
   function renderHeader() {
     return (
@@ -509,6 +518,10 @@ const DeleteMessageModal = ({
     );
   }
 
+  const effectiveWillDeleteForCurrentUserOnly = Boolean(
+    willDeleteForCurrentUserOnly || (chat && isUserId(chat.id) && !effectiveCanDeleteForAll),
+  );
+
   return (
     <Modal
       isOpen={isOpen}
@@ -539,13 +552,13 @@ const DeleteMessageModal = ({
             ) : setIsAdditionalOptionsVisible(false)}
           </>
         )}
-        {!reactionContext && (canDeleteForAll || chatBot || !shouldShowOption) && (
+        {!reactionContext && (effectiveCanDeleteForAll || chatBot || !shouldShowOption) && (
           <>
             <p>
               {messageIds && messageIds.length > 1
                 ? lang('AreYouSureDeleteFewMessages') : lang('AreYouSureDeleteSingleMessage')}
             </p>
-            {willDeleteForCurrentUserOnly && (
+            {effectiveWillDeleteForCurrentUserOnly && (
               <p>{lang('DeleteForMeChatHint', undefined, { pluralValue: 1 })}</p>
             )}
             {willDeleteForAll && (
@@ -553,7 +566,7 @@ const DeleteMessageModal = ({
             )}
           </>
         )}
-        {canDeleteForAll && (
+        {effectiveCanDeleteForAll && (
           <Checkbox
             className="dialog-checkbox"
             label={contactName ? renderText(lang('DeleteMessagesOptionAlso', { user: contactName }))

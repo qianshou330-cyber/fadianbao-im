@@ -617,20 +617,38 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		avatarURL := ""
+		videoFileID := ""
+		var videoStartTS float64
+		videoEmojiMarkup := ""
 		switch ph := req.Photo.(type) {
 		case *tg.InputChatUploadedPhoto:
-			if ph.File != nil {
-				mf, _, _, err := g.commitInputFile(r.ctx, me.UID, ph.File, "image", "image/jpeg")
+			if vObj, ok := ph.GetVideo(); ok && vObj != nil {
+				vmf, _, _, err := g.commitInputFile(r.ctx, me.UID, vObj, "avatar", "video/mp4")
+				if err != nil {
+					return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
+				}
+				_ = g.idMap.FileID(vmf.FileID)
+				videoFileID = vmf.FileID
+				avatarURL = "/api/v1/media/" + vmf.FileID
+				if ts, ok := ph.GetVideoStartTs(); ok && ts > 0 {
+					videoStartTS = ts
+				}
+			}
+			if fObj, ok := ph.GetFile(); ok && fObj != nil {
+				mf, _, _, err := g.commitInputFile(r.ctx, me.UID, fObj, "avatar", "image/jpeg")
 				if err != nil {
 					return nil, true, tgerr.New(400, "PHOTO_INVALID")
 				}
 				_ = g.idMap.FileID(mf.FileID)
 				avatarURL = "/api/v1/media/" + mf.FileID
 			}
+			if em, ok := ph.GetVideoEmojiMarkup(); ok && em != nil {
+				videoEmojiMarkup = encodeVideoEmojiMarkupJSON(em)
+			}
 		case *tg.InputChatPhotoEmpty:
 			avatarURL = ""
 		}
-		updated, err := g.store.UpdateGroupExtra(r.ctx, gid, &avatarURL, nil, nil)
+		updated, err := g.store.UpdateGroupAvatarVideo(r.ctx, gid, avatarURL, videoFileID, videoStartTS, videoEmojiMarkup)
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "CHAT_PHOTO_FAILED")
 		}
@@ -641,6 +659,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			PrevValue: grp.AvatarURL,
 			NewValue:  avatarURL,
 		})
+		g.broadcastChannelUpdate(r.ctx, updated)
 		ch := g.mapChannel(r.ctx, updated, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},

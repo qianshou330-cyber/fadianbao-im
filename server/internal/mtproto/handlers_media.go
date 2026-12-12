@@ -101,14 +101,15 @@ func (g *Gateway) handleMediaRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.UploadGetFileRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.UploadGetFileRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		return g.serveUploadGetFile(r.ctx, &req)
+		return g.serveUploadGetFileForViewer(r.ctx, me.UID, &req)
 	}
 	return nil, false, nil
 }
@@ -194,11 +195,14 @@ func (g *Gateway) sweepStaleUploads(now time.Time) {
 	}
 }
 
-func (b *uploadBuffer) spillToDiskLocked() error {
+func (b *uploadBuffer) spillToDiskLocked(tmpDir string) error {
 	if b.spillFile != nil {
 		return nil
 	}
-	tmp, err := os.CreateTemp("", "fdb-upload-*.tmp")
+	if strings.TrimSpace(tmpDir) != "" {
+		_ = os.MkdirAll(tmpDir, 0o755)
+	}
+	tmp, err := os.CreateTemp(tmpDir, "fdb-upload-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -322,7 +326,11 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 		buf.totalParts = totalParts
 	}
 	if buf.spillFile == nil && newTotal > uploadSpillThresholdBytes {
-		if err := buf.spillToDiskLocked(); err != nil {
+		tmpDir := ""
+		if strings.TrimSpace(g.cfg.MediaDir) != "" {
+			tmpDir = filepath.Join(g.cfg.MediaDir, ".tmp")
+		}
+		if err := buf.spillToDiskLocked(tmpDir); err != nil {
 			return tgerr.New(500, "FILE_PART_WRITE_FAILED")
 		}
 	}
@@ -826,7 +834,12 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 					}
 				}
 			}
-		} else if kind == "image" || kind == "avatar" {
+		}
+		isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
+		needsAsyncVideo := false
+		if kind == "gif" {
+			// already handled above
+		} else if (kind == "image" || kind == "avatar") && !isVideoAvatar {
 			if tk, pk, uri, pw, ph, ok := api.GenerateImagePyramid(fullPath, mediaDir, goFileID); ok {
 				thumbKey = tk
 				previewKey = pk
@@ -835,8 +848,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 					w, h = pw, ph
 				}
 			}
-		} else if kind == "video" {
-			if vRes := api.ProcessUploadedVideo(ctx, mediaDir, goFileID, relKey, fullPath, finalName, true); vRes != nil {
+		} else if kind == "video" || isVideoAvatar {
+			hasClientPoster := len(uploadedThumbBytes) > 0
+			if vRes, asyncNeeded := api.ProcessUploadedVideoFast(ctx, mediaDir, goFileID, relKey, fullPath, finalName, hasClientPoster); vRes != nil {
+				needsAsyncVideo = asyncNeeded
 				if vRes.StorageKey != "" {
 					relKey = vRes.StorageKey
 				}
@@ -900,6 +915,23 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		}
 		g.setMediaDims(mf.FileID, w, h)
 		g.putMediaFileCache(mf)
+		if needsAsyncVideo {
+			api.EnqueueVideoPostProcess(api.VideoPostProcessJob{
+				FileID:      mf.FileID,
+				MediaDir:    mediaDir,
+				BlobBaseRel: goFileID,
+				StorageKey:  relKey,
+				AbsPath:     fullPath,
+				OrigName:    finalName,
+				Store:       g.store,
+				OnUpdated: func(updated *models.MediaFile) {
+					if updated != nil {
+						g.setMediaDims(updated.FileID, updated.Width, updated.Height)
+						g.putMediaFileCache(updated)
+					}
+				},
+			})
+		}
 		committed = true
 		return mf, w, h, nil
 	}
@@ -978,7 +1010,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		return nil, 0, 0, err
 	}
 	sizeBytes := int64(len(assembled))
-	if kind == "image" || kind == "avatar" {
+	isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
+	needsAsyncVideo := false
+	if (kind == "image" || kind == "avatar") && !isVideoAvatar {
 		if tk, pk, uri, pw, ph, ok := api.GenerateImagePyramid(fullPath, mediaDir, goFileID); ok {
 			thumbKey = tk
 			previewKey = pk
@@ -987,8 +1021,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				w, h = pw, ph
 			}
 		}
-	} else if kind == "video" {
-		if vRes := api.ProcessUploadedVideo(ctx, mediaDir, goFileID, relKey, fullPath, finalName, true); vRes != nil {
+	} else if kind == "video" || isVideoAvatar {
+		hasClientPoster := len(uploadedThumbBytes) > 0
+		if vRes, asyncNeeded := api.ProcessUploadedVideoFast(ctx, mediaDir, goFileID, relKey, fullPath, finalName, hasClientPoster); vRes != nil {
+			needsAsyncVideo = asyncNeeded
 			if vRes.StorageKey != "" {
 				relKey = vRes.StorageKey
 			}
@@ -1052,6 +1088,23 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	}
 	g.setMediaDims(mf.FileID, w, h)
 	g.putMediaFileCache(mf)
+	if needsAsyncVideo {
+		api.EnqueueVideoPostProcess(api.VideoPostProcessJob{
+			FileID:      mf.FileID,
+			MediaDir:    mediaDir,
+			BlobBaseRel: goFileID,
+			StorageKey:  relKey,
+			AbsPath:     fullPath,
+			OrigName:    finalName,
+			Store:       g.store,
+			OnUpdated: func(updated *models.MediaFile) {
+				if updated != nil {
+					g.setMediaDims(updated.FileID, updated.Width, updated.Height)
+					g.putMediaFileCache(updated)
+				}
+			},
+		})
+	}
 	committed = true
 	return mf, w, h, nil
 }
@@ -1120,7 +1173,7 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 // isGIFUploadedDocument detects GIF / silent looping animation uploads across Desktop, Android, and iOS
 // (NosoundVideo flag, image/gif MIME, DocumentAttributeAnimated, or .gif filename — excluding stickers/voice/round videos).
 func isGIFUploadedDocument(media *tg.InputMediaUploadedDocument) bool {
-	if media == nil {
+	if media == nil || media.ForceFile {
 		return false
 	}
 	mt := strings.ToLower(strings.TrimSpace(media.MimeType))
@@ -1219,10 +1272,10 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
-		isGIF := isGIFUploadedDocument(media)
+		isGIF := !media.ForceFile && isGIFUploadedDocument(media)
 		if isGIF {
 			kind = "gif"
-		} else {
+		} else if !media.ForceFile {
 			for _, attr := range media.Attributes {
 				switch a := attr.(type) {
 				case *tg.DocumentAttributeSticker:
@@ -1415,6 +1468,19 @@ func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
 }
 
 func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
+	return g.serveUploadGetFileForViewer(ctx, "", req)
+}
+
+func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID string, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
+	// 0. Zero-disk RAM brand avatars for 777000 / @gif / MiniApp bots
+	if brandBytes, ok := g.lookupBrandAvatarBytes(ctx, req.Location); ok && len(brandBytes) > 0 {
+		return &tg.UploadFile{
+			Type:  &tg.StorageFileJpeg{},
+			Mtime: builtinStickerInstall,
+			Bytes: sliceUploadBytes(brandBytes, req.Offset, req.Limit),
+		}, true, nil
+	}
+
 	// 1. Fast zero-disk RAM path for Mini App icons, embedded 60fps .tgs stickers, DB stickers, built-in GIFs & sticker set thumbs!
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
@@ -1510,6 +1576,7 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 	var goFileID string
 	var docThumbRequested bool
 	var photoThumbSize string
+	var isPhotoOrPeerAvatar bool
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
 		if loc.AccessHash != g.idMap.AccessHash("doc", loc.ID) {
@@ -1523,11 +1590,17 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 		}
 		goFileID = g.idMap.ResolveGoFileID(loc.ID)
 		photoThumbSize = strings.ToLower(strings.TrimSpace(loc.ThumbSize))
+		isPhotoOrPeerAvatar = true
 	case *tg.InputPeerPhotoFileLocation:
 		goFileID = g.idMap.ResolveGoFileID(loc.PhotoID)
+		if goFileID == "" {
+			// Round 10 iOS/mobile avatar fallback: if PhotoID misses in idMap, resolve peer's current avatar!
+			goFileID = g.resolveAvatarFileIDFromPeer(ctx, viewerUID, loc.Peer)
+		}
 		if !loc.Big {
 			photoThumbSize = "m"
 		}
+		isPhotoOrPeerAvatar = true
 	default:
 		return nil, true, tgerr.New(400, "LOCATION_INVALID")
 	}
@@ -1562,20 +1635,59 @@ func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileR
 		}, true, nil
 	}
 
-	// Honor InputPhotoFileLocation.ThumbSize ("m"/"s" -> _m.jpg, "x" -> _x.jpg for >1280px photos, else original).
+	// Round 10 dual-track avatar serving:
+	// - Explicit video avatar ThumbSize ("u", "v", "f") returns the MP4 video stream.
+	// - Static avatar / photo requests (empty, "a", "b", "c", "m", "s", "x", "y", InputPeerPhotoFileLocation)
+	//   ALWAYS return PosterKey/ThumbKey JPEG when mf is a video (never raw MP4 bytes to iOS UIImage!).
 	targetRelKey := mf.StorageKey
 	targetFileType := storageFileTypeForMime(mf.MimeType)
-	switch photoThumbSize {
-	case "m", "s":
-		if _, _, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok {
-			targetRelKey = mf.ThumbKey
-			targetFileType = &tg.StorageFileJpeg{}
+	isVideoMF := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/")
+	isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f")
+
+	if isVideoAvatarStreamReq {
+		if isVideoMF {
+			targetRelKey = mf.StorageKey
+			targetFileType = &tg.StorageFileMp4{}
+		} else if vmf := g.resolveLinkedVideoAvatarFileID(ctx, goFileID); vmf != nil {
+			targetRelKey = vmf.StorageKey
+			targetFileType = &tg.StorageFileMp4{}
 		}
-	case "x":
-		if (mf.Width > 1280 || mf.Height > 1280) && mf.PreviewKey != "" {
-			if _, _, ok := g.mediaVariantAbsPath(mf.PreviewKey); ok {
-				targetRelKey = mf.PreviewKey
+	} else if isPhotoOrPeerAvatar && isVideoMF {
+		// Static avatar requested for a video avatar -> return PosterKey / ThumbKey JPEG!
+		if mf.PosterKey != "" {
+			if _, _, ok := g.mediaVariantAbsPath(mf.PosterKey); ok {
+				targetRelKey = mf.PosterKey
 				targetFileType = &tg.StorageFileJpeg{}
+			}
+		} else if mf.ThumbKey != "" {
+			if _, _, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok {
+				targetRelKey = mf.ThumbKey
+				targetFileType = &tg.StorageFileJpeg{}
+			}
+		}
+		if _, isJPEG := targetFileType.(*tg.StorageFileJpeg); !isJPEG {
+			// Fallback to in-memory brand JPEG if video had no extracted poster (e.g. headless test env without ffmpeg)
+			initBrandAvatars()
+			return &tg.UploadFile{
+				Type:  &tg.StorageFileJpeg{},
+				Mtime: int(mf.CreatedAt.Unix()),
+				Bytes: sliceUploadBytes(brandAvatar777000.JPEGBytes, req.Offset, req.Limit),
+			}, true, nil
+		}
+	} else {
+		// Honor InputPhotoFileLocation.ThumbSize ("m"/"s" -> _m.jpg, "x" -> _x.jpg for >1280px photos, else original).
+		switch photoThumbSize {
+		case "m", "s":
+			if _, _, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok {
+				targetRelKey = mf.ThumbKey
+				targetFileType = &tg.StorageFileJpeg{}
+			}
+		case "x":
+			if (mf.Width > 1280 || mf.Height > 1280) && mf.PreviewKey != "" {
+				if _, _, ok := g.mediaVariantAbsPath(mf.PreviewKey); ok {
+					targetRelKey = mf.PreviewKey
+					targetFileType = &tg.StorageFileJpeg{}
+				}
 			}
 		}
 	}

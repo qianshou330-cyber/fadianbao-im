@@ -8,6 +8,9 @@ export interface GoUser {
   phone_visible?: boolean;
   nickname: string;
   avatar_url?: string;
+  avatar_video_url?: string;
+  avatar_video_start_ts?: number;
+  has_video_avatar?: boolean;
   bio?: string;
   birthday?: string;
   default_history_ttl_sec?: number;
@@ -37,6 +40,9 @@ export interface GoContact {
   phone_visible?: boolean;
   nickname: string;
   avatar_url?: string;
+  avatar_video_url?: string;
+  avatar_video_start_ts?: number;
+  has_video_avatar?: boolean;
   bio?: string;
   role?: string;
   remark?: string;
@@ -55,6 +61,9 @@ export interface GoGroup {
   kind?: 'group' | 'channel' | 'forum' | string;
   description?: string;
   avatar_url?: string;
+  avatar_video_url?: string;
+  avatar_video_start_ts?: number;
+  has_video_avatar?: boolean;
   owner_uid: string;
   announcement?: string;
   invite_slug?: string;
@@ -122,8 +131,10 @@ export interface GoDialogSummary {
   unread_count?: number;
   last_read_outbox_msg_id?: string;
   last_read_outbox_msg_at?: string;
+  last_read_outbox_tg_msg_id?: number;
   last_read_inbox_msg_id?: string;
   last_read_inbox_msg_at?: string;
+  last_read_inbox_tg_msg_id?: number;
   sort_ts?: number;
 }
 
@@ -159,6 +170,7 @@ export interface GoForumTopic {
 
 export interface GoAuditMessage {
   message_id: string;
+  tg_msg_id?: number;
   channel_id: string;
   channel_type: number;
   topic_id?: string;
@@ -211,6 +223,7 @@ export interface GoPinnedMessage {
   channel_id: string;
   channel_type: number;
   message_id: string;
+  tg_msg_id?: number;
   preview_text?: string;
   pinned_by?: string;
   pinned_at?: string;

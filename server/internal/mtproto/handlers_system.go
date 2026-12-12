@@ -164,12 +164,31 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				Port:      ep.MTProtoPort,
 			})
 		}
+		revokeLimit := 86400 * 365
+		revokePmLimit := 86400 * 365
+		revokePmInbox := false
+		if settings, err := g.store.GetSettings(r.ctx); err == nil {
+			mode := models.EffectiveAntiRecallMode(settings)
+			isAdmin := false
+			if uid := r.session.getUserUID(); uid != "" {
+				if u, uErr := g.store.GetUserByUID(r.ctx, uid); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
+					isAdmin = true
+				}
+			}
+			if mode == models.AntiRecallModeHideMemberRevoke && !isAdmin {
+				revokeLimit = 0
+				revokePmLimit = 0
+				revokePmInbox = false
+			} else if isAdmin || mode == models.AntiRecallModeAllowNormal {
+				revokePmInbox = true
+			}
+		}
 		cfg := &tg.Config{
-			Date:      now,
-			Expires:   now + 3600,
-			TestMode:  false,
-			ThisDC:    thisDC,
-			DCOptions: dcOptions,
+			Date:                    now,
+			Expires:                 now + 3600,
+			TestMode:                false,
+			ThisDC:                  thisDC,
+			DCOptions:               dcOptions,
 			DCTxtDomainName:         "fadianbao.local",
 			ChatSizeMax:             50000,
 			MegagroupSizeMax:        50000,
@@ -183,9 +202,9 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			PushChatPeriodMs:        60000,
 			PushChatLimit:           2,
 			EditTimeLimit:           86400 * 365,
-			RevokeTimeLimit:         86400 * 365,
-			RevokePmTimeLimit:       86400 * 365,
-			RevokePmInbox:           false,
+			RevokeTimeLimit:         revokeLimit,
+			RevokePmTimeLimit:       revokePmLimit,
+			RevokePmInbox:           revokePmInbox,
 			RatingEDecay:            2419200,
 			StickersRecentLimit:     50,
 			ChannelsReadMediaPeriod: 604800,
@@ -193,7 +212,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			CallRingTimeoutMs:       90000,
 			CallConnectTimeoutMs:    30000,
 			CallPacketTimeoutMs:     10000,
-			MeURLPrefix:             "https://fadianbao.local/",
+			MeURLPrefix:             "https://t.me/",
 			AutoupdateURLPrefix:     updPrefix,
 			CaptionLengthMax:        4096,
 			MessageLengthMax:        8192,
@@ -700,9 +719,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}, true, nil
 
 	case tg.AccountGetNotifyExceptionsRequestTypeID:
-		var req tg.AccountGetNotifyExceptionsRequest
-		_ = req.Decode(r.buf)
-		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		return g.handleAccountGetNotifyExceptions(r)
 
 	case tg.MessagesGetAvailableReactionsRequestTypeID:
 		var req tg.MessagesGetAvailableReactionsRequest
@@ -915,19 +932,17 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return g.buildPinnedDialogsResponse(r.ctx, me, req.FolderID), true, nil
 
 	case tg.MessagesGetPeerSettingsRequestTypeID:
-		var req tg.MessagesGetPeerSettingsRequest
-		_ = req.Decode(r.buf)
-		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+		return g.handleMessagesGetPeerSettings(r)
 
 	case tg.MessagesGetTopReactionsRequestTypeID:
 		var req tg.MessagesGetTopReactionsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesReactions{Hash: 1}, true, nil
+		return g.handleMessagesGetTopReactions(&req), true, nil
 
 	case tg.MessagesGetRecentReactionsRequestTypeID:
 		var req tg.MessagesGetRecentReactionsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesReactions{Hash: 1}, true, nil
+		return g.handleMessagesGetTopReactions(&tg.MessagesGetTopReactionsRequest{Limit: req.Limit, Hash: req.Hash}), true, nil
 
 	case tg.MessagesGetSavedReactionTagsRequestTypeID:
 		var req tg.MessagesGetSavedReactionTagsRequest
@@ -1207,7 +1222,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetWebPageRequestTypeID:
 		var req tg.MessagesGetWebPageRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}, true, nil
+		return g.handleMessagesGetWebPage(r.ctx, &req), true, nil
 
 	case tg.MessagesGetSponsoredMessagesRequestTypeID:
 		var req tg.MessagesGetSponsoredMessagesRequest
@@ -1237,22 +1252,22 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetEmojiGroupsRequestTypeID:
 		var req tg.MessagesGetEmojiGroupsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+		return g.handleMessagesGetEmojiGroups(req.Hash), true, nil
 
 	case tg.MessagesGetEmojiStickerGroupsRequestTypeID:
 		var req tg.MessagesGetEmojiStickerGroupsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+		return g.handleMessagesGetEmojiGroups(req.Hash), true, nil
 
 	case tg.MessagesGetEmojiProfilePhotoGroupsRequestTypeID:
 		var req tg.MessagesGetEmojiProfilePhotoGroupsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+		return g.handleMessagesGetEmojiGroups(req.Hash), true, nil
 
 	case tg.MessagesGetEmojiStatusGroupsRequestTypeID:
 		var req tg.MessagesGetEmojiStatusGroupsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesEmojiGroups{Hash: 1}, true, nil
+		return g.handleMessagesGetEmojiGroups(req.Hash), true, nil
 
 	case tg.MessagesGetDefaultHistoryTTLRequestTypeID:
 		var req tg.MessagesGetDefaultHistoryTTLRequest
@@ -1580,6 +1595,13 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		insecureHostValues = append(insecureHostValues, &tg.JSONString{Value: h})
 	}
 
+	maxUploadMB := g.cfg.MaxUploadMB
+	if maxUploadMB <= 0 {
+		maxUploadMB = 500
+	}
+	maxFileParts := float64(maxUploadMB * 2) // 512KB per MTProto big file part
+	antiRecallMode := models.EffectiveAntiRecallMode(settings)
+
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
@@ -1593,6 +1615,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "todo_items_max", Value: &tg.JSONNumber{Value: 30}},
 		{Key: "todo_title_length_max", Value: &tg.JSONNumber{Value: 128}},
 		{Key: "todo_item_length_max", Value: &tg.JSONNumber{Value: 256}},
+		{Key: "upload_max_fileparts_default", Value: &tg.JSONNumber{Value: maxFileParts}},
+		{Key: "upload_max_fileparts_premium", Value: &tg.JSONNumber{Value: maxFileParts}},
 		// S2: Enable all 6 official interactive dice/game animations
 		{Key: "emojies_send_dice", Value: &tg.JSONArray{Value: []tg.JSONValueClass{
 			&tg.JSONString{Value: "🎲"},
@@ -1627,7 +1651,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.5.0"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.0"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
@@ -1640,6 +1664,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_miniapp_insecure_hosts", Value: &tg.JSONArray{Value: insecureHostValues}},
 		{Key: "fdb_voice_call_policy", Value: &tg.JSONString{Value: voicePolicy}},
 		{Key: "fdb_allow_incoming_admin_call", Value: &tg.JSONBool{Value: canReceiveAdminCall}},
+		{Key: "fdb_anti_recall_mode", Value: &tg.JSONString{Value: antiRecallMode}},
+		{Key: "fdb_anti_recall_policy", Value: &tg.JSONString{Value: settings.AntiRecallPolicy}},
 
 		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig; call flags are policy-driven without blind bypass)
 		{Key: "fdb_allow_send_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendImage)}},

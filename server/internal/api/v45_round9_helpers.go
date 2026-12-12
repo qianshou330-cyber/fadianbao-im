@@ -257,8 +257,12 @@ func (s *Server) notifyNewAuthorizationSession(uid string, sess *models.UserSess
 }
 
 // antiRecallVisibility resolves whether a viewer may see original recalled payloads or if
-// recalled rows should be hidden completely (when anti_recall_policy == "disabled").
+// recalled rows should be hidden completely (in allow_normal / hide_member_revoke / disabled).
 func antiRecallVisibility(settings models.SystemSettings, role string) (allowOriginal bool, hideRecalled bool) {
+	mode := models.EffectiveAntiRecallMode(settings)
+	if mode == models.AntiRecallModeAllowNormal || mode == models.AntiRecallModeHideMemberRevoke {
+		return false, true
+	}
 	switch settings.AntiRecallPolicy {
 	case models.PolicyDisabled:
 		return false, true

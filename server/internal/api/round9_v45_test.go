@@ -766,6 +766,10 @@ func TestRound9Module7CommercialFixesAndModule8AntiDDoSAndModule9CallsAPNs(t *te
 	}
 
 	// --- Module 7: Block forwarding recalled messages + anti_recall_policy=disabled hides for admin too ---
+	// Explicitly select keep_with_notice mode (Round 10 default is hide_member_revoke).
+	sysInit, _ := st.GetSettings(ctx)
+	sysInit.AntiRecallMode = models.AntiRecallModeKeepWithNotice
+	_ = st.UpdateSettings(ctx, sysInit)
 	sentRec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
 		"channel_id": "u_r6_bob", "channel_type": 1, "msg_type": 1, "payload": map[string]any{"type": 1, "text": "secret msg"},
 	})

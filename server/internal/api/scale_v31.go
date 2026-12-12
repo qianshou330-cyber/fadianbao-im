@@ -406,6 +406,14 @@ func (s *Server) handleDeleteForumTopic(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "话题不存在")
 		return
 	}
+	payload, _ := json.Marshal(map[string]any{"group_id": gid, "topic_id": tid, "deleted": true})
+	s.hub.PushToGroupOnline(gid, "", wshub.Event{
+		Type:        "topic.updated",
+		ChannelID:   gid,
+		ChannelType: models.ChannelTypeGroup,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic_id": tid})
 }
 

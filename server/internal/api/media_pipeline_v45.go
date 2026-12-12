@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -18,11 +19,105 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 )
 
 // Bounded worker pool (3 workers) for CPU-intensive ffmpeg video transcoding so uploads never OOM/starve the server.
-var videoTranscodeSem = make(chan struct{}, 3)
+var (
+	videoTranscodeSem = make(chan struct{}, 3)
+
+	asyncVideoOnce  sync.Once
+	asyncVideoQueue chan VideoPostProcessJob
+)
+
+// VideoPostProcessJob describes an asynchronous background FastStart / lossless remux / H.264 transcode task.
+type VideoPostProcessJob struct {
+	FileID      string
+	MediaDir    string
+	BlobBaseRel string
+	StorageKey  string
+	AbsPath     string
+	OrigName    string
+	Store       store.Store
+	OnUpdated   func(*models.MediaFile)
+}
+
+func startAsyncVideoWorkers() {
+	asyncVideoOnce.Do(func() {
+		asyncVideoQueue = make(chan VideoPostProcessJob, 256)
+		for i := 0; i < 3; i++ {
+			go func() {
+				for job := range asyncVideoQueue {
+					runAsyncVideoPostProcessJob(job)
+				}
+			}()
+		}
+	})
+}
+
+// EnqueueVideoPostProcess queues a large or non-MP4 video for asynchronous background FastStart / remux / transcode
+// so upload/send hot-paths ALWAYS complete in <1.5s and never time out on >100MB videos.
+func EnqueueVideoPostProcess(job VideoPostProcessJob) bool {
+	if job.FileID == "" || job.AbsPath == "" || job.Store == nil {
+		return false
+	}
+	startAsyncVideoWorkers()
+	select {
+	case asyncVideoQueue <- job:
+		return true
+	default:
+		log.Printf("[media] async video queue full; skipping background transcode for file_id=%s", job.FileID)
+		return false
+	}
+}
+
+func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	vres := ProcessUploadedVideo(ctx, job.MediaDir, job.BlobBaseRel, job.StorageKey, job.AbsPath, job.OrigName, true)
+	if vres == nil {
+		return
+	}
+	mf, err := job.Store.GetMediaFile(ctx, job.FileID)
+	if err != nil || mf == nil {
+		return
+	}
+	if vres.StorageKey != "" {
+		mf.StorageKey = vres.StorageKey
+	}
+	if vres.MimeType != "" {
+		mf.MimeType = vres.MimeType
+	}
+	if vres.SizeBytes > 0 {
+		mf.SizeBytes = vres.SizeBytes
+	}
+	if vres.SHA256 != "" {
+		mf.SHA256 = vres.SHA256
+	}
+	if vres.FastStartReady {
+		mf.FastStartReady = true
+	}
+	if mf.PosterKey == "" && vres.PosterKey != "" {
+		mf.PosterKey = vres.PosterKey
+	}
+	if mf.ThumbDataURI == "" && vres.ThumbDataURI != "" {
+		mf.ThumbDataURI = vres.ThumbDataURI
+	}
+	if vres.Width > 0 && vres.Height > 0 {
+		mf.Width = vres.Width
+		mf.Height = vres.Height
+	}
+	if mf.DurationMS <= 0 && vres.DurationMS > 0 {
+		mf.DurationMS = vres.DurationMS
+	}
+	if err := job.Store.UpdateMediaFileMetadata(ctx, mf); err == nil && job.OnUpdated != nil {
+		job.OnUpdated(mf)
+	}
+}
 
 // GenerateImagePyramid is the exported unified REST + MTProto 3-tier image pyramid generator.
 // Produces _m.jpg (480px), _x.jpg (1280px), 32px blur ThumbDataURI, and image dimensions.
@@ -128,12 +223,19 @@ type VideoProbeInfo struct {
 }
 
 func probeVideoStreamDetails(ctx context.Context, path string) VideoProbeInfo {
+	return probeVideoStreamDetailsWithTimeout(ctx, path, 8*time.Second)
+}
+
+func probeVideoStreamDetailsWithTimeout(ctx context.Context, path string, timeout time.Duration) VideoProbeInfo {
 	var info VideoProbeInfo
 	ffprobeBin, err := exec.LookPath("ffprobe")
 	if err != nil || ffprobeBin == "" {
 		return info
 	}
-	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(pCtx, ffprobeBin,
 		"-v", "error",
@@ -216,12 +318,128 @@ type VideoProcessResult struct {
 	Transcoded     bool
 }
 
-// ProcessUploadedVideo runs unified video post-processing for BOTH REST and MTProto uploads:
+func extractVideoPosterFast(ctx context.Context, ffmpegBin, mediaDir, blobBaseRel, videoAbs string, timeout time.Duration, res *VideoProcessResult) {
+	if ffmpegBin == "" || res == nil {
+		return
+	}
+	posterRel := blobBaseRel + "_poster.jpg"
+	posterAbs := filepath.Join(mediaDir, filepath.FromSlash(posterRel))
+	if _, statErr := os.Stat(posterAbs); statErr == nil {
+		res.PosterKey = filepath.ToSlash(posterRel)
+		if raw, rErr := os.ReadFile(posterAbs); rErr == nil && len(raw) > 0 {
+			if uri, pw, ph := generateMicroThumbFromBytes(raw); uri != "" {
+				res.ThumbDataURI = uri
+				if res.Width <= 0 && pw > 0 {
+					res.Width = pw
+				}
+				if res.Height <= 0 && ph > 0 {
+					res.Height = ph
+				}
+			}
+		}
+		return
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	extractAt := func(ts string) bool {
+		pCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		tmpPoster := posterAbs + ".tmp." + randomHex(4) + ".jpg"
+		cmd := exec.CommandContext(pCtx, ffmpegBin,
+			"-y",
+			"-ss", ts,
+			"-i", videoAbs,
+			"-vframes", "1",
+			"-vf", "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
+			"-q:v", "4",
+			tmpPoster,
+		)
+		if cmd.Run() == nil {
+			if data, rErr := os.ReadFile(tmpPoster); rErr == nil && len(data) > 0 {
+				_ = os.Remove(tmpPoster)
+				if atomicWriteFile(posterAbs, data) == nil {
+					res.PosterKey = filepath.ToSlash(posterRel)
+					if uri, pw, ph := generateMicroThumbFromBytes(data); uri != "" {
+						res.ThumbDataURI = uri
+						if res.Width <= 0 && pw > 0 {
+							res.Width = pw
+						}
+						if res.Height <= 0 && ph > 0 {
+							res.Height = ph
+						}
+					}
+					return true
+				}
+			}
+		}
+		_ = os.Remove(tmpPoster)
+		return false
+	}
+	if !extractAt("00:00:00.500") {
+		extractAt("00:00:00")
+	}
+}
+
+// ProcessUploadedVideoFast runs the Round 10 <1.5s upload hot-path:
+//   - strict 3s ffprobe
+//   - strict 3s poster extraction (SKIPPED when client already supplied thumb/poster)
+//   - pure-Go instant moov FastStart ONLY for tiny <=4MB H.264 .mp4 files
+//   - sets needsAsync=true for >4MB MP4s, .mov/.mkv/.avi/.webm, or HEVC/non-H.264 so heavy work
+//     runs asynchronously in the bounded background worker queue without ever blocking sendMedia/upload!
+func ProcessUploadedVideoFast(ctx context.Context, mediaDir, blobBaseRel, curStorageKey, absPath, origName string, hasClientPoster bool) (*VideoProcessResult, bool) {
+	res := &VideoProcessResult{
+		StorageKey: curStorageKey,
+		AbsPath:    absPath,
+	}
+	probe := probeVideoStreamDetailsWithTimeout(ctx, absPath, 3*time.Second)
+	res.Width = probe.Width
+	res.Height = probe.Height
+	res.DurationMS = probe.DurationMS
+
+	ext := strings.ToLower(filepath.Ext(origName))
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(absPath))
+	}
+	var fileSize int64
+	if st, err := os.Stat(absPath); err == nil {
+		fileSize = st.Size()
+		res.SizeBytes = fileSize
+	}
+
+	if !hasClientPoster {
+		if ffmpegBin, _ := exec.LookPath("ffmpeg"); ffmpegBin != "" {
+			extractVideoPosterFast(ctx, ffmpegBin, mediaDir, blobBaseRel, absPath, 3*time.Second, res)
+		}
+	}
+
+	needTranscodeOrRemux := (probe.CodecName != "" && probe.CodecName != "h264") ||
+		ext == ".mov" || ext == ".mkv" || ext == ".avi" || ext == ".webm" || ext == ".m4v"
+
+	if !needTranscodeOrRemux && fileSize > 0 && fileSize <= 4<<20 {
+		// Small H.264 MP4 (<=4MB): pure-Go moov relocation finishes in <5ms synchronously!
+		if changed, fsReady, err := relocateMP4MoovFastStart(absPath); err == nil && fsReady {
+			res.FastStartReady = true
+			if changed {
+				if sha, sz, sErr := FileSHA256(absPath); sErr == nil {
+					res.SHA256 = sha
+					res.SizeBytes = sz
+				}
+			}
+			return res, false
+		}
+	}
+
+	// Large MP4 (>4MB) or non-MP4 / HEVC: return immediately and process asynchronously!
+	return res, true
+}
+
+// ProcessUploadedVideo runs unified video post-processing for BOTH REST and MTProto uploads (and async workers):
 // 1. ffprobe (rotation-aware width/height, duration, codec)
-// 2. Bounded-semaphore (3 workers) ffmpeg H.264/AAC faststart transcode for HEVC/H.265/.mov/.mkv
-// 3. Pure-Go MP4 moov FastStart relocation (with SHA-256 recomputation)
-// 4. Server-side 0.5s JPEG poster extraction (fallback 0s) + 32px blur ThumbDataURI.
-// Gracefully degrades when ffmpeg/ffprobe is not installed.
+// 2. Lossless -c copy -movflags +faststart remux for H.264 .mov/.m4v/.mkv and large H.264 .mp4
+// 3. Bounded-semaphore (3 workers) ffmpeg H.264/AAC faststart transcode for HEVC/H.265/non-H.264
+// 4. Pure-Go MP4 moov FastStart fallback when ffmpeg is absent
+// 5. Server-side 0.5s JPEG poster extraction (fallback 0s) + 32px blur ThumbDataURI.
 func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorageKey, absPath, origName string, allowTranscode bool) *VideoProcessResult {
 	res := &VideoProcessResult{
 		StorageKey: curStorageKey,
@@ -236,52 +454,77 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 	if ext == "" {
 		ext = strings.ToLower(filepath.Ext(absPath))
 	}
-	needTranscode := allowTranscode &&
-		((probe.CodecName != "" && probe.CodecName != "h264") || ext == ".mov" || ext == ".mkv" || ext == ".avi" || ext == ".webm")
+	var fileSize int64
+	if st, err := os.Stat(absPath); err == nil {
+		fileSize = st.Size()
+	}
+
+	isNonMP4Container := ext == ".mov" || ext == ".m4v" || ext == ".mkv" || ext == ".avi" || ext == ".webm"
+	isH264 := probe.CodecName == "h264"
+	needLosslessRemux := allowTranscode && isH264 && (ext == ".mov" || ext == ".m4v" || ext == ".mkv" || (ext == ".mp4" && fileSize > 32<<20))
+	needFullTranscode := allowTranscode && !needLosslessRemux &&
+		((probe.CodecName != "" && probe.CodecName != "h264") || isNonMP4Container)
 
 	ffmpegBin, _ := exec.LookPath("ffmpeg")
-	if needTranscode && ffmpegBin != "" {
+	if (needLosslessRemux || needFullTranscode) && ffmpegBin != "" {
 		select {
 		case videoTranscodeSem <- struct{}{}:
 			func() {
 				defer func() { <-videoTranscodeSem }()
-				tCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+				tCtx, cancel := context.WithTimeout(ctx, 240*time.Second)
 				defer cancel()
 				outRel := blobBaseRel + ".mp4"
 				outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
 				tmpOut := outAbs + ".x264." + randomHex(4) + ".mp4"
-				cmd := exec.CommandContext(tCtx, ffmpegBin,
-					"-y",
-					"-i", absPath,
-					"-c:v", "libx264",
-					"-preset", "veryfast",
-					"-crf", "23",
-					"-pix_fmt", "yuv420p",
-					"-c:a", "aac",
-					"-movflags", "+faststart",
-					tmpOut,
-				)
-				if err := cmd.Run(); err == nil {
-					if st, stErr := os.Stat(tmpOut); stErr == nil && st.Size() > 0 {
-						if os.Rename(tmpOut, outAbs) == nil {
-							if outAbs != absPath {
-								_ = os.Remove(absPath)
-							}
-							res.StorageKey = filepath.ToSlash(outRel)
-							res.AbsPath = outAbs
-							res.MimeType = "video/mp4"
-							res.FastStartReady = true
-							res.Transcoded = true
-							reprobe := probeVideoStreamDetails(tCtx, outAbs)
-							if reprobe.Width > 0 && reprobe.Height > 0 {
-								res.Width = reprobe.Width
-								res.Height = reprobe.Height
-							}
-							if reprobe.DurationMS > 0 {
-								res.DurationMS = reprobe.DurationMS
-							}
-							return
+
+				var args []string
+				if needLosslessRemux {
+					// Sub-second lossless container remux for H.264 .mov/.m4v/.mkv and >32MB MP4 faststart!
+					args = []string{"-y", "-i", absPath, "-c", "copy", "-movflags", "+faststart", tmpOut}
+				} else {
+					args = []string{
+						"-y", "-i", absPath,
+						"-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+						"-c:a", "aac", "-movflags", "+faststart",
+						tmpOut,
+					}
+				}
+				cmd := exec.CommandContext(tCtx, ffmpegBin, args...)
+				if err := cmd.Run(); err != nil && needLosslessRemux {
+					// Audio stream incompatible with mp4 container (e.g. PCM in .mov): keep video copy, transcode audio to AAC
+					_ = os.Remove(tmpOut)
+					cmd2 := exec.CommandContext(tCtx, ffmpegBin,
+						"-y", "-i", absPath,
+						"-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", tmpOut,
+					)
+					err = cmd2.Run()
+					if err != nil {
+						_ = os.Remove(tmpOut)
+						return
+					}
+				} else if err != nil {
+					_ = os.Remove(tmpOut)
+					return
+				}
+				if st, stErr := os.Stat(tmpOut); stErr == nil && st.Size() > 0 {
+					if os.Rename(tmpOut, outAbs) == nil {
+						if outAbs != absPath {
+							_ = os.Remove(absPath)
 						}
+						res.StorageKey = filepath.ToSlash(outRel)
+						res.AbsPath = outAbs
+						res.MimeType = "video/mp4"
+						res.FastStartReady = true
+						res.Transcoded = true
+						reprobe := probeVideoStreamDetails(tCtx, outAbs)
+						if reprobe.Width > 0 && reprobe.Height > 0 {
+							res.Width = reprobe.Width
+							res.Height = reprobe.Height
+						}
+						if reprobe.DurationMS > 0 {
+							res.DurationMS = reprobe.DurationMS
+						}
+						return
 					}
 				}
 				_ = os.Remove(tmpOut)
@@ -304,60 +547,7 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 
 	// Extract 0.5s JPEG poster (fallback 0s) when ffmpeg is available.
 	if ffmpegBin != "" {
-		posterRel := blobBaseRel + "_poster.jpg"
-		posterAbs := filepath.Join(mediaDir, filepath.FromSlash(posterRel))
-		if _, statErr := os.Stat(posterAbs); statErr != nil {
-			extractPosterAt := func(ts string) bool {
-				pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				defer cancel()
-				tmpPoster := posterAbs + ".tmp." + randomHex(4) + ".jpg"
-				cmd := exec.CommandContext(pCtx, ffmpegBin,
-					"-y",
-					"-ss", ts,
-					"-i", res.AbsPath,
-					"-vframes", "1",
-					"-vf", "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
-					"-q:v", "4",
-					tmpPoster,
-				)
-				if cmd.Run() == nil {
-					if data, rErr := os.ReadFile(tmpPoster); rErr == nil && len(data) > 0 {
-						_ = os.Remove(tmpPoster)
-						if atomicWriteFile(posterAbs, data) == nil {
-							res.PosterKey = filepath.ToSlash(posterRel)
-							if uri, pw, ph := generateMicroThumbFromBytes(data); uri != "" {
-								res.ThumbDataURI = uri
-								if res.Width <= 0 && pw > 0 {
-									res.Width = pw
-								}
-								if res.Height <= 0 && ph > 0 {
-									res.Height = ph
-								}
-							}
-							return true
-						}
-					}
-				}
-				_ = os.Remove(tmpPoster)
-				return false
-			}
-			if !extractPosterAt("00:00:00.500") {
-				extractPosterAt("00:00:00")
-			}
-		} else {
-			res.PosterKey = filepath.ToSlash(posterRel)
-			if raw, rErr := os.ReadFile(posterAbs); rErr == nil && len(raw) > 0 {
-				if uri, pw, ph := generateMicroThumbFromBytes(raw); uri != "" {
-					res.ThumbDataURI = uri
-					if res.Width <= 0 && pw > 0 {
-						res.Width = pw
-					}
-					if res.Height <= 0 && ph > 0 {
-						res.Height = ph
-					}
-				}
-			}
-		}
+		extractVideoPosterFast(ctx, ffmpegBin, mediaDir, blobBaseRel, res.AbsPath, 15*time.Second, res)
 	}
 
 	return res

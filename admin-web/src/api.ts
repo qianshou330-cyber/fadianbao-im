@@ -129,6 +129,7 @@ export interface InviteCode {
 }
 
 export type VoiceCallPolicy = 'disabled' | 'admin_to_member' | 'all_users';
+export type AntiRecallMode = 'hide_member_revoke' | 'keep_with_notice' | 'allow_normal';
 
 export interface FeatureFlags {
   allow_send_image: boolean;
@@ -140,6 +141,7 @@ export interface FeatureFlags {
   allow_link_preview: boolean;
   allow_voice_call: boolean;
   voice_call_policy?: VoiceCallPolicy;
+  anti_recall_mode?: AntiRecallMode;
   allow_video_call: boolean;
   allow_screen_share: boolean;
   allow_typing_indicator: boolean;
@@ -195,6 +197,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_link_preview: true,
   allow_voice_call: false,
   voice_call_policy: 'admin_to_member',
+  anti_recall_mode: 'hide_member_revoke',
   allow_video_call: false,
   allow_screen_share: true,
   allow_typing_indicator: true,
@@ -240,6 +243,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
 export interface SystemSettings {
   registration_mode: string;
   anti_recall_policy: string;
+  anti_recall_mode?: AntiRecallMode;
   broadcast_policy: string;
   voice_call_policy?: VoiceCallPolicy;
   admin_bypass_flags?: boolean;
@@ -1560,4 +1564,195 @@ export class AdminApiClient {
       60000,
     );
   }
+
+  // --- Round 10: 24x7 Auto-Inspector & Safe One-Click Deep Repair ---
+  async getInspectorSummary(): Promise<InspectorSummary> {
+    const raw = await this.req<any>('GET', '/api/v1/admin/inspector/summary');
+    const src = raw?.summary && typeof raw.summary === 'object' ? raw.summary : raw || {};
+    const openP0 = Number(src.open_p0 ?? 0) || 0;
+    const openP1 = Number(src.open_p1 ?? 0) || 0;
+    const openP2 = Number(src.open_p2 ?? 0) || 0;
+    const openCount = Number(
+      src.open_count ?? src.open_total ?? raw?.open_count ?? raw?.open_total ?? (openP0 + openP1 + openP2),
+    ) || 0;
+    const autoRepairable = Number(
+      src.auto_repairable_count ?? src.repairable_count ?? raw?.auto_repairable_count ?? 0,
+    ) || 0;
+    const codeDefect = Number(
+      src.code_defect_count ?? src.code_level_count ?? raw?.code_defect_count ?? Math.max(0, openCount - autoRepairable),
+    ) || 0;
+    return {
+      status: String(src.status || (openP0 > 0 ? 'critical' : openCount > 0 ? 'degraded' : 'healthy')),
+      open_count: openCount,
+      open_total: openCount,
+      open_p0: openP0,
+      open_p1: openP1,
+      open_p2: openP2,
+      auto_repairable_count: autoRepairable,
+      code_defect_count: codeDefect,
+      last_scan_at: src.last_scan_at ?? raw?.last_scan_at ?? null,
+      probes_total: Number(src.probes_total ?? 9) || 9,
+      probes_healthy: Number(src.probes_healthy ?? 0) || 0,
+      probes_failing: Number(src.probes_failing ?? 0) || 0,
+    };
+  }
+
+  async listInspectorFindings(params?: {
+    status?: string;
+    severity?: string;
+  }): Promise<{ findings: InspectorFinding[]; summary?: InspectorSummary }> {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await this.req<any>('GET', `/api/v1/admin/inspector/findings${suffix}`);
+    const findings: InspectorFinding[] = Array.isArray(res)
+      ? res
+      : Array.isArray(res?.findings)
+        ? res.findings
+        : Array.isArray(res?.items)
+          ? res.items
+          : [];
+    return { findings, summary: res?.summary };
+  }
+
+  async triggerInspectorScan(): Promise<InspectorScanResponse> {
+    return this.req<InspectorScanResponse>(
+      'POST',
+      '/api/v1/admin/inspector/scan',
+      {},
+      60000,
+    );
+  }
+
+  async runInspectorRepair(payload: InspectorRepairRequest): Promise<InspectorRepairResponse> {
+    return this.req<InspectorRepairResponse>(
+      'POST',
+      '/api/v1/admin/inspector/repair',
+      payload,
+      120000,
+    );
+  }
+
+  async listInspectorJobs(limit = 30): Promise<{ jobs: InspectorRepairJob[] }> {
+    const res = await this.req<any>(
+      'GET',
+      `/api/v1/admin/inspector/jobs?limit=${encodeURIComponent(String(limit))}`,
+    );
+    const jobs: InspectorRepairJob[] = Array.isArray(res)
+      ? res
+      : Array.isArray(res?.jobs)
+        ? res.jobs
+        : Array.isArray(res?.items)
+          ? res.items
+          : [];
+    return { jobs };
+  }
+
+  async exportInspectorFindingTicket(id: number): Promise<InspectorTicketResponse> {
+    const res = await this.req<any>(
+      'POST',
+      `/api/v1/admin/inspector/findings/${encodeURIComponent(String(id))}/ticket`,
+      {},
+      20000,
+    );
+    const markdown =
+      typeof res?.markdown === 'string' && res.markdown.trim()
+        ? res.markdown
+        : typeof res?.ticket === 'string' && res.ticket.trim()
+          ? res.ticket
+          : typeof res?.content === 'string' && res.content.trim()
+            ? res.content
+            : JSON.stringify(res?.ticket || res, null, 2);
+    return {
+      ok: res?.ok !== false,
+      finding_id: Number(res?.finding_id ?? id),
+      title: String(res?.title || res?.ticket?.title || `缺陷诊断工单 #${id}`),
+      markdown,
+      ticket: res?.ticket,
+    };
+  }
+}
+
+export interface InspectorSummary {
+  status: string;
+  open_count: number;
+  open_total: number;
+  open_p0: number;
+  open_p1: number;
+  open_p2: number;
+  auto_repairable_count: number;
+  code_defect_count: number;
+  last_scan_at?: string | null;
+  probes_total: number;
+  probes_healthy: number;
+  probes_failing: number;
+}
+
+export interface InspectorFinding {
+  id: number;
+  fingerprint: string;
+  probe_key: string;
+  severity: 'P0' | 'P1' | 'P2' | string;
+  category: string;
+  title: string;
+  summary: string;
+  root_cause: string;
+  affected_platforms: string;
+  repair_action: string;
+  status: 'open' | 'verified_fixed' | 'resolved' | 'ignored' | string;
+  occurrence_count: number;
+  sample_json?: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  resolved_at?: string | null;
+}
+
+export interface InspectorRepairJob {
+  id: number;
+  action_key: string;
+  dry_run: boolean;
+  triggered_by: string;
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | string;
+  finding_ids: string;
+  preview_json?: string;
+  result_json?: string;
+  error_text?: string;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface InspectorScanResponse {
+  ok?: boolean;
+  summary?: InspectorSummary;
+  findings?: InspectorFinding[];
+  probes?: Record<string, any>[];
+  message?: string;
+}
+
+export interface InspectorRepairRequest {
+  dry_run: boolean;
+  action_key?: string;
+  action_keys?: string[];
+  finding_ids?: number[];
+}
+
+export interface InspectorRepairResponse {
+  ok?: boolean;
+  dry_run: boolean;
+  jobs?: InspectorRepairJob[];
+  job?: InspectorRepairJob;
+  previews?: Record<string, any>[];
+  preview?: Record<string, any>;
+  results?: Record<string, any>[];
+  summary?: InspectorSummary;
+  message?: string;
+}
+
+export interface InspectorTicketResponse {
+  ok: boolean;
+  finding_id: number;
+  title: string;
+  markdown: string;
+  ticket?: any;
 }

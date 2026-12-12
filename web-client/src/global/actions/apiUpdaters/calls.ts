@@ -119,6 +119,8 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
       const isOutgoing = call?.adminId === currentUserId;
 
       if (!isOutgoing && call.state === 'requested') {
+        void callApi('receivedCall', { call });
+
         onTickEnd(() => {
           global = getGlobal();
           const user = selectPhoneCallUser(global);

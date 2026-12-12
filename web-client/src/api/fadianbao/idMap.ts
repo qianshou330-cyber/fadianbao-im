@@ -121,7 +121,25 @@ export function tgTopicIdToGoId(groupId: string, tgTopicId?: number): string | u
   return tgToGoTopic.get(`${groupId}:${tgTopicId}`);
 }
 
-export function goMsgIdToTgNum(tgChatId: string, goMsgId: string, createdAtIso?: string): number {
+export function goMsgIdToTgNum(
+  tgChatId: string,
+  goMsgId: string,
+  createdAtIso?: string,
+  serverTgMsgId?: number,
+): number {
+  const numericServerId = typeof serverTgMsgId === 'number'
+    ? Math.trunc(serverTgMsgId)
+    : Number.NaN;
+  if (Number.isSafeInteger(numericServerId) && numericServerId > 0 && numericServerId <= MAX_MSG_ID) {
+    const prev = goMsgToTg.get(goMsgId);
+    if (prev && prev !== numericServerId && tgToGoMsg.get(`${tgChatId}:${prev}`) === goMsgId) {
+      tgToGoMsg.delete(`${tgChatId}:${prev}`);
+    }
+    goMsgToTg.set(goMsgId, numericServerId);
+    tgToGoMsg.set(`${tgChatId}:${numericServerId}`, goMsgId);
+    return numericServerId;
+  }
+
   const existing = goMsgToTg.get(goMsgId);
   if (existing) {
     tgToGoMsg.set(`${tgChatId}:${existing}`, goMsgId);

@@ -258,6 +258,7 @@ const HeaderMenuContainer = ({
   const allowVoiceCall = Boolean((canVoiceCall ?? canCall) && fdbFlags.isAllowed('allow_voice_call'));
   const allowVideoCall = Boolean((canVideoCall ?? canCall) && fdbFlags.isAllowed('allow_video_call'));
   const allowGroupCall = fdbFlags.isAllowed('allow_group_call');
+  const allowForumTopics = fdbFlags.isAllowed('allow_forum_topics');
 
   const { isMobile } = useAppLayout();
   const [isMenuOpen, setIsMenuOpen] = useState(true);
@@ -687,7 +688,7 @@ const HeaderMenuContainer = ({
               {lang('Search')}
             </MenuItem>
           )}
-          {withForumActions && canCreateTopic && (
+          {withForumActions && canCreateTopic && allowForumTopics && (
             <>
               <MenuItem
                 icon="message"

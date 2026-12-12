@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   Activity,
+  ShieldCheck,
   BellRing,
   Users,
   MessagesSquare,
@@ -15,9 +16,12 @@ import {
   Network,
   LogOut,
   ExternalLink,
+  Wrench,
+  X,
 } from 'lucide-react';
 import {
   AdminApiClient,
+  InspectorSummary,
   loadAdminSession,
   saveAdminSession,
   StoredAdminSession,
@@ -25,6 +29,7 @@ import {
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import HealthWatchdogPage from './pages/HealthWatchdogPage';
+import InspectorPage from './pages/InspectorPage';
 import NotificationsPage from './pages/NotificationsPage';
 import FeatureFlagsPage from './pages/FeatureFlagsPage';
 import UsersPage from './pages/UsersPage';
@@ -41,6 +46,7 @@ import {
 
 type TabKey =
   | 'dashboard'
+  | 'inspector'
   | 'health'
   | 'notifications'
   | 'features'
@@ -56,6 +62,7 @@ type TabKey =
 
 const NAV_ITEMS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'dashboard', label: '运行总览', icon: <LayoutDashboard className="w-4 h-4" /> },
+  { key: 'inspector', label: '24h 自动巡检与深度修复', icon: <ShieldCheck className="w-4 h-4" /> },
   { key: 'health', label: '健康巡检与修复', icon: <Activity className="w-4 h-4" /> },
   { key: 'notifications', label: '官方通知服务', icon: <BellRing className="w-4 h-4" /> },
   { key: 'features', label: '功能总控开关', icon: <ToggleRight className="w-4 h-4" /> },
@@ -74,11 +81,16 @@ export default function App() {
   const [session, setSession] = useState<StoredAdminSession | null>(() => loadAdminSession());
   const [tab, setTab] = useState<TabKey>('dashboard');
   const [autoOpenBatch, setAutoOpenBatch] = useState(false);
+  const [autoOpenRepair, setAutoOpenRepair] = useState(false);
   const [unreadHealthAlerts, setUnreadHealthAlerts] = useState(0);
+  const [inspectorSummary, setInspectorSummary] = useState<InspectorSummary | null>(null);
+  const [bannerDismissedCount, setBannerDismissedCount] = useState<number | null>(null);
 
   const handleLogout = useCallback(() => {
     saveAdminSession(null);
     setUnreadHealthAlerts(0);
+    setInspectorSummary(null);
+    setBannerDismissedCount(null);
     setSession(null);
   }, []);
 
@@ -87,11 +99,11 @@ export default function App() {
     [session, handleLogout],
   );
 
-  // Poll health overview unread_alerts_count to drive sidebar red badge cleanly
+  // Poll health overview unread_alerts_count + 24x7 Auto-Inspector summary to drive sidebar badges and global top alert banner
   useEffect(() => {
     if (!client) return undefined;
     let cancelled = false;
-    const pollAlerts = async () => {
+    const pollAll = async () => {
       try {
         const overview = await client.getHealthOverview();
         if (!cancelled) {
@@ -106,9 +118,17 @@ export default function App() {
       } catch {
         // Ignore transient poll errors; 401 is handled by client callback
       }
+      try {
+        const sum = await client.getInspectorSummary();
+        if (!cancelled) {
+          setInspectorSummary(sum);
+        }
+      } catch {
+        // Ignore if inspector endpoint is temporarily unreachable
+      }
     };
-    void pollAlerts();
-    const timer = window.setInterval(() => void pollAlerts(), 60000);
+    void pollAll();
+    const timer = window.setInterval(() => void pollAll(), 60000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -127,6 +147,11 @@ export default function App() {
   }
 
   const webChatHref = `${session.apiBase.replace(/\/+$/, '')}/`;
+  const inspectorOpenCount = inspectorSummary?.open_count ?? 0;
+  const inspectorRepairable = inspectorSummary?.auto_repairable_count ?? 0;
+  const inspectorCodeDefects = inspectorSummary?.code_defect_count ?? 0;
+  const showGlobalInspectorBanner =
+    inspectorOpenCount > 0 && bannerDismissedCount !== inspectorOpenCount;
 
   return (
     <div className="min-h-screen bg-[#0B0D11] text-slate-100 flex">
@@ -144,10 +169,11 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1">
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
           {NAV_ITEMS.map((item) => {
             const active = tab === item.key;
             const showHealthBadge = item.key === 'health' && unreadHealthAlerts > 0;
+            const showInspectorBadge = item.key === 'inspector' && inspectorOpenCount > 0;
             return (
               <button
                 key={item.key}
@@ -161,6 +187,14 @@ export default function App() {
               >
                 {item.icon}
                 <span className="truncate">{item.label}</span>
+                {showInspectorBadge && (
+                  <span
+                    data-testid="inspector-open-badge"
+                    className="ml-auto inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-amber-500 text-slate-950 text-[11px] font-bold leading-none shadow-sm"
+                  >
+                    {inspectorOpenCount > 99 ? '99+' : inspectorOpenCount}
+                  </span>
+                )}
                 {showHealthBadge && (
                   <span
                     data-testid="health-unread-badge"
@@ -211,6 +245,55 @@ export default function App() {
           <span className="text-xs text-slate-500">商业版独立管理控制台 · 权限隔离</span>
         </header>
 
+        {/* Global 24x7 Auto-Inspector Alert Banner */}
+        {showGlobalInspectorBanner && (
+          <div
+            data-testid="inspector-global-alert-banner"
+            className="px-6 py-3 bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-amber-500/15 border-b border-amber-500/35 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 text-xs text-amber-100 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="font-medium leading-snug">
+                24h 自动巡检发现 <strong className="text-white">{inspectorOpenCount}</strong> 项异常（
+                <strong className="text-emerald-300">{inspectorRepairable}</strong> 项可安全一键深度修复，
+                <strong className="text-amber-300">{inspectorCodeDefects}</strong> 项为代码级缺陷），是否立即执行深度修复？
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {inspectorRepairable > 0 && (
+                <button
+                  type="button"
+                  data-testid="inspector-banner-repair-btn"
+                  onClick={() => {
+                    setAutoOpenRepair(true);
+                    setTab('inspector');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  立即执行深度修复
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="inspector-banner-open-btn"
+                onClick={() => setTab('inspector')}
+                className="px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium cursor-pointer"
+              >
+                查看缺陷清单
+              </button>
+              <button
+                type="button"
+                title="暂时收起横幅"
+                onClick={() => setBannerDismissedCount(inspectorOpenCount)}
+                className="p-1.5 rounded-lg text-amber-200/70 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex-1 p-6 overflow-y-auto">
           {tab === 'dashboard' && (
             <DashboardPage
@@ -218,6 +301,19 @@ export default function App() {
               onJumpToUsersBatch={() => {
                 setAutoOpenBatch(true);
                 setTab('users');
+              }}
+            />
+          )}
+          {tab === 'inspector' && (
+            <InspectorPage
+              client={client}
+              autoOpenRepair={autoOpenRepair}
+              onConsumedAutoOpenRepair={() => setAutoOpenRepair(false)}
+              onSummaryChange={(next) => {
+                setInspectorSummary(next);
+                if (next && next.open_count === 0) {
+                  setBannerDismissedCount(null);
+                }
               }}
             />
           )}

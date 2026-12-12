@@ -34,6 +34,7 @@ import {
   AdminApiClient,
   AdminAuditLog,
   AdminUser,
+  AntiRecallMode,
   AppRelease,
   InviteCode,
   SmsLogItem,
@@ -44,6 +45,41 @@ import {
   SystemSettings,
   TranslateTestResponse,
 } from '../api';
+
+const ANTI_RECALL_MODE_OPTIONS: {
+  value: AntiRecallMode;
+  title: string;
+  badge?: string;
+  desc: string;
+}[] = [
+  {
+    value: 'hide_member_revoke',
+    title: '隐藏普通成员撤回按钮',
+    badge: '默认推荐',
+    desc: '私聊仅本地删（隐藏「同时为对方删除」），群聊隐藏普通成员撤回/删除按钮，管理员保留完整撤回权限。',
+  },
+  {
+    value: 'keep_with_notice',
+    title: '允许撤回但留痕防撤回',
+    desc: '成员可点击撤回，服务端保留原文并在客户端展示防撤回提示，便于合规留痕审计。',
+  },
+  {
+    value: 'allow_normal',
+    title: '允许正常撤回',
+    desc: '恢复标准双向删除与撤回体验，私聊与群聊成员均可正常撤回已发消息。',
+  },
+];
+
+function resolveAntiRecallMode(raw?: SystemSettings | null): AntiRecallMode {
+  const candidate = (raw?.anti_recall_mode || raw?.features?.anti_recall_mode || '').toLowerCase();
+  if (candidate === 'hide_member_revoke' || candidate === 'keep_with_notice' || candidate === 'allow_normal') {
+    return candidate;
+  }
+  if ((raw?.anti_recall_policy || '').toLowerCase() === 'disabled') {
+    return 'allow_normal';
+  }
+  return 'hide_member_revoke';
+}
 
 const GROUP_RETENTION_PRESETS = [
   { label: '1天', days: 1 },
@@ -89,8 +125,16 @@ function normalizeRetentionDays(val: unknown, fallback: number): number {
 function normalizeSettings(raw: SystemSettings): SystemSettings {
   const rawKey = (raw.translate_api_key || '').trim();
   const translateKeyConfigured = Boolean(raw.translate_api_key_configured || rawKey.length > 0);
+  const resolvedAntiRecallMode = resolveAntiRecallMode(raw);
   return {
     ...raw,
+    anti_recall_mode: resolvedAntiRecallMode,
+    features: raw.features
+      ? {
+          ...raw.features,
+          anti_recall_mode: resolvedAntiRecallMode,
+        }
+      : raw.features,
     translate_api_url: raw.translate_api_url || '',
     translate_api_key: '',
     translate_api_key_configured: translateKeyConfigured,
@@ -131,6 +175,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [settings, setSettings] = useState<SystemSettings>({
     registration_mode: 'invite_only',
     anti_recall_policy: 'all_users',
+    anti_recall_mode: 'hide_member_revoke',
     broadcast_policy: 'all_users',
     invite_greeting_template: DEFAULT_INVITE_GREETING,
     translate_api_url: '',
@@ -291,8 +336,16 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     setSavingSection(section);
     setSaveErr('');
     try {
+      const effectiveAntiRecallMode = resolveAntiRecallMode(settings);
       const payload: SystemSettings = {
         ...settings,
+        anti_recall_mode: effectiveAntiRecallMode,
+        features: settings.features
+          ? {
+              ...settings.features,
+              anti_recall_mode: effectiveAntiRecallMode,
+            }
+          : settings.features,
         translate_api_url: (settings.translate_api_url || '').trim(),
         translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
         group_message_retention_days: normalizeRetentionDays(settings.group_message_retention_days, 3),
@@ -501,7 +554,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           <Shield className="w-4 h-4 text-emerald-400" />
           权限与合规策略
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs text-slate-400 mb-1.5">用户注册模式</label>
             <select
@@ -517,17 +570,6 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             </select>
           </div>
           <div>
-            <label className="block text-xs text-slate-400 mb-1.5">防撤回原文可见策略</label>
-            <select
-              value={settings.anti_recall_policy}
-              onChange={(e) => setSettings({ ...settings, anti_recall_policy: e.target.value })}
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
-            >
-              <option value="all_users">全员可见撤回原文（强留存）</option>
-              <option value="admins_only">仅管理员与后台可见原文</option>
-            </select>
-          </div>
-          <div>
             <label className="block text-xs text-slate-400 mb-1.5">快捷群发台权限</label>
             <select
               value={settings.broadcast_policy}
@@ -538,6 +580,90 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               <option value="admins_only">仅管理员可用</option>
             </select>
           </div>
+        </div>
+
+        {/* 3-Mode Anti-Recall Radio Group (Round 10 / Problem 7) */}
+        <div className="rounded-xl bg-slate-950/75 border border-slate-800/90 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-white flex items-center gap-2">
+                <span>消息防撤回模式（anti_recall_mode）</span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  {ANTI_RECALL_MODE_OPTIONS.find((opt) => opt.value === resolveAntiRecallMode(settings))?.title}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                保存后通过 <code className="text-sky-400">config.updated</code> 与 MTProto 秒级热推送至 Web / Windows / Android / iOS 全四端。
+              </p>
+            </div>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="消息防撤回模式"
+            className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+          >
+            {ANTI_RECALL_MODE_OPTIONS.map((opt) => {
+              const currentMode = resolveAntiRecallMode(settings);
+              const checked = currentMode === opt.value;
+              return (
+                <label
+                  key={opt.value}
+                  data-anti-recall-mode={opt.value}
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border transition cursor-pointer ${
+                    checked
+                      ? 'bg-emerald-500/12 border-emerald-400/60 text-white shadow-sm shadow-emerald-950/40'
+                      : 'bg-slate-900/75 border-slate-800 text-slate-300 hover:border-slate-700'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="policies_anti_recall_mode"
+                    value={opt.value}
+                    checked={checked}
+                    onChange={() =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        anti_recall_mode: opt.value,
+                        features: prev.features
+                          ? { ...prev.features, anti_recall_mode: opt.value }
+                          : prev.features,
+                      }))
+                    }
+                    className="mt-0.5 accent-emerald-500 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-semibold text-white">{opt.title}</span>
+                      {opt.badge && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                          {opt.badge}
+                        </span>
+                      )}
+                    </div>
+                    <code className="text-[10px] text-slate-500 block mt-0.5">{opt.value}</code>
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+
+          {resolveAntiRecallMode(settings) === 'keep_with_notice' && (
+            <div className="pt-2 border-t border-slate-800/80 max-w-md">
+              <label className="block text-xs text-slate-400 mb-1.5">
+                留痕防撤回原文可见范围（anti_recall_policy）
+              </label>
+              <select
+                value={settings.anti_recall_policy}
+                onChange={(e) => setSettings({ ...settings, anti_recall_policy: e.target.value })}
+                className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white"
+              >
+                <option value="all_users">全员可见撤回原文（强留存）</option>
+                <option value="admins_only">仅管理员与后台可见原文</option>
+              </select>
+            </div>
+          )}
         </div>
         <div>
           <label className="block text-xs text-slate-400 mb-1.5">

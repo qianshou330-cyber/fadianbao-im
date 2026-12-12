@@ -630,6 +630,24 @@ func (g *Gateway) buildStickerDocument(item builtinStickerDef, dcID int) *tg.Doc
 	return doc
 }
 
+const builtinStickerPackRevision = 10 // Round 10: replaced 22+1 white/blank .tgs stickers
+
+func builtinPackContentHash(p builtinStickerPackDef) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(fmt.Sprintf("v%d:%d:%s:%d;", builtinStickerPackRevision, p.SetID, p.ShortName, len(p.Items))))
+	for _, it := range p.Items {
+		_, _ = h.Write([]byte(fmt.Sprintf("%d:%s:", it.DocID, it.FileName)))
+		if raw := builtinStickerBytes[it.DocID]; len(raw) > 0 {
+			_, _ = h.Write(raw)
+		}
+	}
+	v := int(h.Sum32() & 0x7fffffff)
+	if v == 0 {
+		v = int(p.SetID*1000 + int64(len(p.Items)) + builtinStickerPackRevision)
+	}
+	return v
+}
+
 func (g *Gateway) buildStickerSetMeta(p builtinStickerPackDef, dcID int) tg.StickerSet {
 	if dcID <= 0 {
 		dcID = g.dcID
@@ -642,7 +660,7 @@ func (g *Gateway) buildStickerSetMeta(p builtinStickerPackDef, dcID int) tg.Stic
 		Title:      p.Title,
 		ShortName:  p.ShortName,
 		Count:      len(p.Items),
-		Hash:       int(p.SetID*100 + int64(len(p.Items))),
+		Hash:       builtinPackContentHash(p),
 	}
 	s.SetInstalledDate(builtinStickerInstall)
 	s.SetThumbDCID(dcID)
@@ -948,7 +966,7 @@ func (g *Gateway) buildAllStickerSetsMerged(ctx context.Context, userUID string,
 	}
 	h := fnv.New64a()
 	for _, s := range sets {
-		_, _ = h.Write([]byte(fmt.Sprintf("%d:%s:%d;", s.ID, s.Title, s.Count)))
+		_, _ = h.Write([]byte(fmt.Sprintf("%d:%s:%d:%d;", s.ID, s.Title, s.Count, s.Hash)))
 	}
 	return sets, int64(h.Sum64() & 0x7fffffffffffffff)
 }
@@ -993,7 +1011,7 @@ func (g *Gateway) buildAnimatedEmojiStickerSet(dcID int) *tg.MessagesStickerSet 
 		Title:      "发电报动态大表情",
 		ShortName:  "fadianbao_animated_emoji",
 		Count:      len(allItems),
-		Hash:       909900 + len(allItems),
+		Hash:       909900 + len(allItems) + builtinStickerPackRevision*10000,
 	}
 	return &tg.MessagesStickerSet{
 		Set:       meta,

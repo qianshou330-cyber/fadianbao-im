@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,10 +52,30 @@ func defaultPhoneCallProtocol() tg.PhoneCallProtocol {
 		UDPReflector:    true,
 		MinLayer:        65,
 		MaxLayer:        93,
-		LibraryVersions: []string{"4.1.2", "4.0.0", "3.0.0"},
+		LibraryVersions: []string{"13.0.0"},
 	}
 	p.SetFlags()
 	return p
+}
+
+func parseCallLibVersion(v string) [3]int {
+	parts := strings.Split(strings.TrimSpace(v), ".")
+	var out [3]int
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, _ := strconv.Atoi(parts[i])
+		out[i] = n
+	}
+	return out
+}
+
+func compareCallLibVersionDesc(a, b string) bool {
+	va, vb := parseCallLibVersion(a), parseCallLibVersion(b)
+	for i := 0; i < 3; i++ {
+		if va[i] != vb[i] {
+			return va[i] > vb[i]
+		}
+	}
+	return a > b
 }
 
 func mergePhoneCallProtocol(a, b tg.PhoneCallProtocol) tg.PhoneCallProtocol {
@@ -78,25 +100,41 @@ func mergePhoneCallProtocol(a, b tg.PhoneCallProtocol) tg.PhoneCallProtocol {
 	}
 	if len(b.LibraryVersions) > 0 {
 		if len(out.LibraryVersions) == 0 {
-			out.LibraryVersions = append([]string(nil), b.LibraryVersions...)
+			sortedB := append([]string(nil), b.LibraryVersions...)
+			sort.Slice(sortedB, func(i, j int) bool { return compareCallLibVersionDesc(sortedB[i], sortedB[j]) })
+			out.LibraryVersions = sortedB[:1]
 		} else {
 			setB := make(map[string]struct{}, len(b.LibraryVersions))
 			for _, v := range b.LibraryVersions {
-				setB[v] = struct{}{}
+				setB[strings.TrimSpace(v)] = struct{}{}
 			}
 			var common []string
+			seen := make(map[string]struct{})
 			for _, v := range out.LibraryVersions {
-				if _, ok := setB[v]; ok {
-					common = append(common, v)
+				vt := strings.TrimSpace(v)
+				if _, ok := setB[vt]; ok {
+					if _, dup := seen[vt]; !dup {
+						seen[vt] = struct{}{}
+						common = append(common, vt)
+					}
 				}
 			}
 			if len(common) > 0 {
+				sort.Slice(common, func(i, j int) bool { return compareCallLibVersionDesc(common[i], common[j]) })
 				out.LibraryVersions = common[:1]
+			} else {
+				sortedA := append([]string(nil), out.LibraryVersions...)
+				sort.Slice(sortedA, func(i, j int) bool { return compareCallLibVersionDesc(sortedA[i], sortedA[j]) })
+				out.LibraryVersions = sortedA[:1]
 			}
 		}
+	} else if len(out.LibraryVersions) > 1 {
+		sortedA := append([]string(nil), out.LibraryVersions...)
+		sort.Slice(sortedA, func(i, j int) bool { return compareCallLibVersionDesc(sortedA[i], sortedA[j]) })
+		out.LibraryVersions = sortedA[:1]
 	}
 	if len(out.LibraryVersions) == 0 {
-		out.LibraryVersions = []string{"4.1.2"}
+		out.LibraryVersions = []string{"13.0.0"}
 	}
 	out.UDPP2P = a.UDPP2P || b.UDPP2P
 	out.UDPReflector = true
@@ -252,21 +290,32 @@ func (g *Gateway) buildCallConnectionDTOs(uid string) []api.CallConnectionDTO {
 		return g.apiSrv.BuildCallConnections(uid)
 	}
 	if tc := api.GenerateTURNCredentials(g.cfg.TURNHost, g.cfg.TURNPort, g.cfg.TURNSecret, uid, 3600); tc != nil {
-		return []api.CallConnectionDTO{{
-			ID:       1,
-			IP:       tc.Host,
-			Port:     tc.Port,
-			Username: tc.Username,
-			Password: tc.Password,
-			Turn:     tc.Password != "",
-			Stun:     true,
+		out := []api.CallConnectionDTO{{
+			ID:   1,
+			IP:   tc.Host,
+			Port: tc.Port,
+			Stun: true,
+			Turn: false,
 		}}
+		if tc.Password != "" {
+			out = append(out, api.CallConnectionDTO{
+				ID:       2,
+				IP:       tc.Host,
+				Port:     tc.Port,
+				Username: tc.Username,
+				Password: tc.Password,
+				Stun:     false,
+				Turn:     true,
+			})
+		}
+		return out
 	}
 	return []api.CallConnectionDTO{{
 		ID:   1,
 		IP:   "stun.miwifi.com",
 		Port: 3478,
 		Stun: true,
+		Turn: false,
 	}}
 }
 
@@ -279,7 +328,7 @@ func (g *Gateway) buildTGCallConnections(uid string) []tg.PhoneConnectionClass {
 			Stun:     d.Stun,
 			ID:       d.ID,
 			IP:       d.IP,
-			Ipv6:     "::",
+			Ipv6:     "",
 			Port:     d.Port,
 			Username: d.Username,
 			Password: d.Password,
@@ -463,8 +512,10 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err != nil {
 			return nil, true, mapCallErrToTG(err)
 		}
+		// Per Telegram MTProto spec, phone.acceptCall returns PhoneCallWaiting to the callee
+		// while the server delivers UpdatePhoneCall(PhoneCallAccepted{gB}) to the caller.
 		return &tg.PhonePhoneCall{
-			PhoneCall: call.toTGAccepted(),
+			PhoneCall: call.toTGWaiting(),
 			Users:     g.buildCallUsersForViewer(r.ctx, me.UID, call.AdminUID, call.ParticipantUID),
 		}, true, nil
 
@@ -788,6 +839,10 @@ func (g *Gateway) ReceivedCall(_ context.Context, calleeUID string, callID int64
 	if call.ParticipantUID != calleeUID {
 		g.callsMu.Unlock()
 		return api.ErrCallForbidden
+	}
+	if call.State != "waiting" {
+		g.callsMu.Unlock()
+		return nil
 	}
 	call.State = "ringing"
 	call.ReceiveDate = time.Now().UTC().Unix()

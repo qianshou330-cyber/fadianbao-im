@@ -745,7 +745,11 @@ func (m *MemoryStore) ListChannelMessagesKeyset(_ context.Context, channelID str
 		}
 		out := make([]models.AuditMessage, 0, end-start)
 		for i := start; i < end; i++ {
-			out = append(out, *bucket[i])
+			cp := *bucket[i]
+			if cp.TGMsgID == 0 {
+				cp.TGMsgID = m.mtprotoMsgGoToTG[cp.MessageID]
+			}
+			out = append(out, cp)
 		}
 		return out, nil
 	}
@@ -761,7 +765,11 @@ func (m *MemoryStore) ListChannelMessagesKeyset(_ context.Context, channelID str
 		}
 		out := make([]models.AuditMessage, 0, end-start)
 		for i := start; i < end; i++ {
-			out = append(out, *bucket[i])
+			cp := *bucket[i]
+			if cp.TGMsgID == 0 {
+				cp.TGMsgID = m.mtprotoMsgGoToTG[cp.MessageID]
+			}
+			out = append(out, cp)
 		}
 		return out, nil
 	}
@@ -772,7 +780,11 @@ func (m *MemoryStore) ListChannelMessagesKeyset(_ context.Context, channelID str
 	}
 	out := make([]models.AuditMessage, 0, n-start)
 	for i := start; i < n; i++ {
-		out = append(out, *bucket[i])
+		cp := *bucket[i]
+		if cp.TGMsgID == 0 {
+			cp.TGMsgID = m.mtprotoMsgGoToTG[cp.MessageID]
+		}
+		out = append(out, cp)
 	}
 	return out, nil
 }
@@ -1504,9 +1516,9 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 	)
 	if beforeTS != nil {
 		rows, err = s.pool.Query(ctx, `
-			SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
-			       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
-			       views_count, comment_count, link_preview_json, created_at
+			SELECT sub.message_id, sub.channel_id, sub.channel_type, sub.topic_id, sub.from_uid, sub.msg_type, sub.payload_json,
+			       sub.is_edited, sub.edit_history_json, sub.is_recalled, sub.recalled_by, sub.recalled_at, sub.expires_at,
+			       sub.views_count, sub.comment_count, sub.link_preview_json, sub.created_at, COALESCE(mi.tg_msg_id, 0)
 			FROM (
 				SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
 				       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
@@ -1516,23 +1528,25 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 				ORDER BY created_at DESC, message_id DESC
 				LIMIT $4
 			) sub
-			ORDER BY created_at ASC, message_id ASC
+			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = sub.message_id
+			ORDER BY sub.created_at ASC, sub.message_id ASC
 		`, channelID, channelType, *beforeTS, limit)
 	} else if afterTS != nil {
 		rows, err = s.pool.Query(ctx, `
-			SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
-			       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
-			       views_count, comment_count, link_preview_json, created_at
-			FROM message_audit_logs
-			WHERE channel_id = $1 AND channel_type = $2 AND created_at > $3
-			ORDER BY created_at ASC, message_id ASC
+			SELECT m.message_id, m.channel_id, m.channel_type, m.topic_id, m.from_uid, m.msg_type, m.payload_json,
+			       m.is_edited, m.edit_history_json, m.is_recalled, m.recalled_by, m.recalled_at, m.expires_at,
+			       m.views_count, m.comment_count, m.link_preview_json, m.created_at, COALESCE(mi.tg_msg_id, 0)
+			FROM message_audit_logs m
+			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = m.message_id
+			WHERE m.channel_id = $1 AND m.channel_type = $2 AND m.created_at > $3
+			ORDER BY m.created_at ASC, m.message_id ASC
 			LIMIT $4
 		`, channelID, channelType, *afterTS, limit)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
-			       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
-			       views_count, comment_count, link_preview_json, created_at
+			SELECT sub.message_id, sub.channel_id, sub.channel_type, sub.topic_id, sub.from_uid, sub.msg_type, sub.payload_json,
+			       sub.is_edited, sub.edit_history_json, sub.is_recalled, sub.recalled_by, sub.recalled_at, sub.expires_at,
+			       sub.views_count, sub.comment_count, sub.link_preview_json, sub.created_at, COALESCE(mi.tg_msg_id, 0)
 			FROM (
 				SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
 				       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
@@ -1542,7 +1556,8 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 				ORDER BY created_at DESC, message_id DESC
 				LIMIT $3
 			) sub
-			ORDER BY created_at ASC, message_id ASC
+			LEFT JOIN mtproto_msg_ids mi ON mi.go_msg_id = sub.message_id
+			ORDER BY sub.created_at ASC, sub.message_id ASC
 		`, channelID, channelType, limit)
 	}
 	if err != nil {
@@ -1555,7 +1570,7 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 		var m models.AuditMessage
 		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
 			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
-			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
+			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt, &m.TGMsgID); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

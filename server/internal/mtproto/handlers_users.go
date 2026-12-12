@@ -2,6 +2,9 @@ package mtproto
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -179,24 +182,23 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if wp := g.loadChatWallpaper(r.ctx, me.UID, target.UID, models.ChannelTypePerson); wp != nil {
 			full.SetWallpaper(wp)
 		}
-		if fid := extractMediaFileIDFromURL(target.AvatarURL); fid != "" {
+		if fid, _, _, videoFileID, videoStartTS, videoEmojiMarkup := g.resolveUserAvatarMeta(r.ctx, target); fid != "" {
 			w, h := g.getMediaDims(fid)
 			photo := g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
-			if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
-				vw, vh := w, h
-				if vw <= 0 || vh <= 0 {
-					vw, vh = 640, 640
-				}
-				photo.SetVideoSizes([]tg.VideoSizeClass{
-					&tg.VideoSize{
-						Type: "u",
-						W:    vw,
-						H:    vh,
-						Size: int(mf.SizeBytes),
-					},
-				})
+			if vs := g.buildAvatarVideoSizes(r.ctx, videoFileID, videoStartTS, videoEmojiMarkup); len(vs) > 0 {
+				photo.SetVideoSizes(vs)
 			}
 			full.SetProfilePhoto(photo)
+		}
+		if target.UID != me.UID {
+			if customPhotos, err := g.store.ListContactCustomPhotos(r.ctx, me.UID); err == nil {
+				if customURL := strings.TrimSpace(customPhotos[target.UID]); customURL != "" {
+					if cfid := extractMediaFileIDFromURL(customURL); cfid != "" {
+						cw, ch := g.getMediaDims(cfid)
+						full.SetPersonalPhoto(g.buildPhotoForDC(g.idMap.FileID(cfid), time.Now(), cw, ch, 0, g.dcFromCtx(r.ctx)))
+					}
+				}
+			}
 		}
 		dmKey := auditChannelKey(me.UID, target.UID, models.ChannelTypePerson)
 		if pins, err := g.store.ListChannelPins(r.ctx, dmKey, models.ChannelTypePerson); err == nil && len(pins) > 0 {
@@ -352,44 +354,60 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if videoObj, ok := req.GetVideo(); ok && videoObj != nil {
-			mf, w, h, err := g.commitInputFile(r.ctx, me.UID, videoObj, "video", "video/mp4")
+		startTS, _ := req.GetVideoStartTs()
+		var emojiMarkupJSON string
+		if em, ok := req.GetVideoEmojiMarkup(); ok && em != nil {
+			emojiMarkupJSON = encodeVideoEmojiMarkupJSON(em)
+		}
+
+		videoObj, hasVideoObj := req.GetVideo()
+		fileObj, hasFileObj := req.GetFile()
+
+		if hasVideoObj && videoObj != nil {
+			vmf, vw, vh, err := g.commitInputFile(r.ctx, me.UID, videoObj, "avatar", "video/mp4")
 			if err != nil {
 				return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
+			}
+			primaryMF := vmf
+			w, h := vw, vh
+			// If client also provided a static poster image, store it as primary static photo linked to videoFileID!
+			if hasFileObj && fileObj != nil {
+				if pmf, pw, ph, pErr := g.commitInputFile(r.ctx, me.UID, fileObj, "avatar", "image/jpeg"); pErr == nil && pmf != nil {
+					primaryMF = pmf
+					if pw > 0 && ph > 0 {
+						w, h = pw, ph
+					}
+				}
 			}
 			if w <= 0 || h <= 0 {
 				w, h = 640, 640
 			}
-			avatarURL := "/api/v1/media/" + mf.FileID
+			avatarURL := "/api/v1/media/" + primaryMF.FileID
 			_ = g.store.AddUserProfilePhoto(r.ctx, &models.UserProfilePhoto{
-				PhotoID:   mf.FileID,
-				UserUID:   me.UID,
-				URL:       avatarURL,
-				IsPrimary: true,
-				CreatedAt: mf.CreatedAt,
+				PhotoID:          primaryMF.FileID,
+				UserUID:          me.UID,
+				URL:              avatarURL,
+				VideoFileID:      vmf.FileID,
+				VideoStartTS:     startTS,
+				VideoEmojiMarkup: emojiMarkupJSON,
+				IsPrimary:        true,
+				CreatedAt:        primaryMF.CreatedAt,
 			})
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
 			if err == nil && updated != nil {
 				g.broadcastProfileUpdate(r.ctx, updated)
-				pid := g.idMap.FileID(mf.FileID)
-				photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
-				vs := &tg.VideoSize{
-					Type: "u",
-					W:    w,
-					H:    h,
-					Size: int(mf.SizeBytes),
+				pid := g.idMap.FileID(primaryMF.FileID)
+				photo := g.buildPhotoForDC(pid, primaryMF.CreatedAt, w, h, int(primaryMF.SizeBytes), g.sessionDC(r))
+				if vs := g.buildAvatarVideoSizes(r.ctx, vmf.FileID, startTS, emojiMarkupJSON); len(vs) > 0 {
+					photo.SetVideoSizes(vs)
 				}
-				if ts, hasTS := req.GetVideoStartTs(); hasTS && ts > 0 {
-					vs.SetVideoStartTs(ts)
-				}
-				photo.SetVideoSizes([]tg.VideoSizeClass{vs})
 				return &tg.PhotosPhoto{
 					Photo: photo,
 					Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
 				}, true, nil
 			}
 		}
-		if fileObj, ok := req.GetFile(); ok && fileObj != nil {
+		if hasFileObj && fileObj != nil {
 			mf, w, h, err := g.commitInputFile(r.ctx, me.UID, fileObj, "avatar", "image/jpeg")
 			if err != nil {
 				return nil, true, tgerr.New(400, "PHOTO_INVALID")
@@ -399,18 +417,24 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			}
 			avatarURL := "/api/v1/media/" + mf.FileID
 			_ = g.store.AddUserProfilePhoto(r.ctx, &models.UserProfilePhoto{
-				PhotoID:   mf.FileID,
-				UserUID:   me.UID,
-				URL:       avatarURL,
-				IsPrimary: true,
-				CreatedAt: mf.CreatedAt,
+				PhotoID:          mf.FileID,
+				UserUID:          me.UID,
+				URL:              avatarURL,
+				VideoStartTS:     startTS,
+				VideoEmojiMarkup: emojiMarkupJSON,
+				IsPrimary:        true,
+				CreatedAt:        mf.CreatedAt,
 			})
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
 			if err == nil && updated != nil {
 				g.broadcastProfileUpdate(r.ctx, updated)
 				pid := g.idMap.FileID(mf.FileID)
+				photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
+				if vs := g.buildAvatarVideoSizes(r.ctx, "", startTS, emojiMarkupJSON); len(vs) > 0 {
+					photo.SetVideoSizes(vs)
+				}
 				return &tg.PhotosPhoto{
-					Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r)),
+					Photo: photo,
 					Users: []tg.UserClass{g.mapUser(r.ctx, updated, me.UID, true)},
 				}, true, nil
 			}
@@ -419,6 +443,12 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			Photo: &tg.PhotoEmpty{ID: 0},
 			Users: []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
 		}, true, nil
+
+	case tg.PhotosUpdateProfilePhotoRequestTypeID:
+		return g.handlePhotosUpdateProfilePhoto(r)
+
+	case tg.PhotosUploadContactProfilePhotoRequestTypeID:
+		return g.handlePhotosUploadContactProfilePhoto(r)
 
 	case tg.PhotosDeletePhotosRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -494,6 +524,13 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
 			seenFID := map[string]struct{}{}
 			dcID := g.dcFromCtx(r.ctx)
+			history, _ := g.store.ListUserProfilePhotos(r.ctx, targetUID)
+			metaByFID := map[string]models.UserProfilePhoto{}
+			for _, pp := range history {
+				if pfid := extractMediaFileIDFromURL(pp.URL); pfid != "" {
+					metaByFID[pfid] = pp
+				}
+			}
 			appendAvatarByURL := func(rawURL string, createdAt time.Time) {
 				fid := extractMediaFileIDFromURL(rawURL)
 				if fid == "" {
@@ -511,8 +548,21 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					createdAt = u.CreatedAt
 				}
 				photo := g.buildPhotoForDC(g.idMap.FileID(fid), createdAt, w, h, 0, dcID)
-				if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
-					photo.SetVideoSizes([]tg.VideoSizeClass{&tg.VideoSize{Type: "u", W: w, H: h, Size: int(mf.SizeBytes)}})
+				videoFID := ""
+				var startTS float64
+				var emojiMarkup string
+				if pp, ok := metaByFID[fid]; ok {
+					videoFID = pp.VideoFileID
+					startTS = pp.VideoStartTS
+					emojiMarkup = pp.VideoEmojiMarkup
+				}
+				if videoFID == "" {
+					if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+						videoFID = mf.FileID
+					}
+				}
+				if vs := g.buildAvatarVideoSizes(r.ctx, videoFID, startTS, emojiMarkup); len(vs) > 0 {
+					photo.SetVideoSizes(vs)
 				}
 				photos = append(photos, photo)
 			}
@@ -520,10 +570,8 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			if u.AvatarURL != "" {
 				appendAvatarByURL(u.AvatarURL, u.CreatedAt)
 			}
-			if history, err := g.store.ListUserProfilePhotos(r.ctx, targetUID); err == nil {
-				for _, pp := range history {
-					appendAvatarByURL(pp.URL, pp.CreatedAt)
-				}
+			for _, pp := range history {
+				appendAvatarByURL(pp.URL, pp.CreatedAt)
 			}
 			if req.Offset > 0 {
 				if req.Offset >= len(photos) {
@@ -651,6 +699,91 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			}, true, nil
 		}
 		return nil, true, tgerr.New(400, "USERNAME_NOT_OCCUPIED")
+
+	case tg.ContactsExportContactTokenRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsExportContactTokenRequest
+		_ = req.Decode(r.buf)
+		exp := time.Now().UTC().Add(15 * time.Minute).Unix()
+		token := g.signContactToken(me.UID, exp)
+		return &tg.ExportedContactToken{
+			URL:     "https://t.me/contact/" + token,
+			Expires: int(exp),
+		}, true, nil
+
+	case tg.ContactsImportContactTokenRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsImportContactTokenRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		targetUID, ok := g.verifyContactToken(req.Token)
+		if !ok || targetUID == "" {
+			return nil, true, tgerr.New(400, "IMPORT_TOKEN_INVALID")
+		}
+		targetUser, err := g.store.GetUserByUID(r.ctx, targetUID)
+		if err != nil || targetUser == nil {
+			return nil, true, tgerr.New(400, "IMPORT_TOKEN_INVALID")
+		}
+		settings, _ := g.store.GetSettings(r.ctx)
+		allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
+		if targetUser.UID != me.UID && !allowStranger && !g.store.IsFriend(r.ctx, me.UID, targetUser.UID) {
+			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
+		}
+		return g.mapUser(r.ctx, targetUser, me.UID, targetUser.UID == me.UID), true, nil
+
+	case tg.ContactsResolvePhoneRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsResolvePhoneRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rawPhone := strings.TrimSpace(req.Phone)
+		cleanDigits := strings.Map(func(c rune) rune {
+			if c >= '0' && c <= '9' {
+				return c
+			}
+			return -1
+		}, rawPhone)
+		if cleanDigits == "" {
+			return nil, true, tgerr.New(400, "PHONE_NOT_OCCUPIED")
+		}
+		candidates := []string{rawPhone, "+" + cleanDigits, cleanDigits}
+		if strings.HasPrefix(cleanDigits, "86") && len(cleanDigits) > 10 {
+			candidates = append(candidates, strings.TrimPrefix(cleanDigits, "86"))
+		}
+		var found *models.User
+		for _, cand := range candidates {
+			if cand == "" {
+				continue
+			}
+			if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, cand); err == nil && u != nil && u.Phone != "" {
+				found = u
+				break
+			}
+		}
+		if found == nil {
+			return nil, true, tgerr.New(400, "PHONE_NOT_OCCUPIED")
+		}
+		settings, _ := g.store.GetSettings(r.ctx)
+		allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
+		if found.UID != me.UID && !allowStranger && !g.store.IsFriend(r.ctx, me.UID, found.UID) {
+			return nil, true, tgerr.New(403, "USERNAME_SEARCH_DISABLED")
+		}
+		tu := g.mapUser(r.ctx, found, me.UID, found.UID == me.UID)
+		return &tg.ContactsResolvedPeer{
+			Peer:  &tg.PeerUser{UserID: tu.ID},
+			Users: []tg.UserClass{tu},
+		}, true, nil
 
 	case tg.ContactsSearchRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -967,7 +1100,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 }
 
 func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
-	if g.hub == nil || u == nil {
+	if u == nil {
 		return
 	}
 	uCopy := *u
@@ -996,10 +1129,100 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 			}
 		}
 	}
-	g.hub.PushToUIDs(targets, wshub.Event{
-		Type:      "user.updated",
-		FromUID:   u.UID,
-		Payload:   payload,
-		Timestamp: time.Now().UnixMilli(),
+	if g.hub != nil {
+		g.hub.PushToUIDs(targets, wshub.Event{
+			Type:      "user.updated",
+			FromUID:   u.UID,
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+	// Always push tg.UpdateUser across all MTProto sessions (contacts, co-members, and other own devices)
+	// so iOS/Android/Desktop immediately refresh changed avatars & profile metadata.
+	tgUserID := g.idMap.UserID(ctx, g.store, u.UID)
+	now := int(time.Now().Unix())
+	g.pushUpdatesToUsers(targets, sessionKey{}, func(pctx context.Context, targetUID string) tg.UpdatesClass {
+		tu := g.mapUser(pctx, &uCopy, targetUID, targetUID == u.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateUser{UserID: tgUserID}},
+			Users:   []tg.UserClass{tu},
+			Date:    now,
+		}
 	})
 }
+
+func (g *Gateway) broadcastChannelUpdate(ctx context.Context, grp *models.Group) {
+	if grp == nil {
+		return
+	}
+	targets := g.groupMemberUIDs(ctx, grp.GroupID, grp.MemberUIDs)
+	if len(targets) == 0 {
+		return
+	}
+	tgChanID := g.idMap.GroupID(ctx, g.store, grp.GroupID)
+	now := int(time.Now().Unix())
+	g.pushUpdatesToUsers(targets, sessionKey{}, func(pctx context.Context, targetUID string) tg.UpdatesClass {
+		ch := g.mapChannel(pctx, grp, targetUID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: tgChanID}},
+			Chats:   []tg.ChatClass{ch},
+			Date:    now,
+		}
+	})
+}
+
+func (g *Gateway) contactTokenSecret() []byte {
+	sec := strings.TrimSpace(g.cfg.JWTSecret)
+	if sec == "" {
+		sec = "fdb-contact-token-fallback"
+	}
+	return []byte("fdb-contact-token:" + sec)
+}
+
+func (g *Gateway) signContactToken(uid string, exp int64) string {
+	body := fmt.Sprintf("%s|%d", uid, exp)
+	mac := hmac.New(sha256.New, g.contactTokenSecret())
+	_, _ = mac.Write([]byte(body))
+	sig := mac.Sum(nil)[:16]
+	raw := body + "|" + base64.RawURLEncoding.EncodeToString(sig)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func (g *Gateway) verifyContactToken(token string) (string, bool) {
+	t := strings.TrimSpace(token)
+	for _, pfx := range []string{
+		"https://t.me/contact/", "http://t.me/contact/",
+		"https://telegram.me/contact/", "tg://contact?token=",
+	} {
+		if strings.HasPrefix(t, pfx) {
+			t = strings.TrimPrefix(t, pfx)
+			break
+		}
+	}
+	rawBytes, err := base64.RawURLEncoding.DecodeString(t)
+	if err != nil {
+		return "", false
+	}
+	parts := strings.Split(string(rawBytes), "|")
+	if len(parts) != 3 {
+		return "", false
+	}
+	uid := strings.TrimSpace(parts[0])
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || uid == "" || time.Now().UTC().Unix() > exp {
+		return "", false
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(gotSig) != 16 {
+		return "", false
+	}
+	body := fmt.Sprintf("%s|%d", uid, exp)
+	mac := hmac.New(sha256.New, g.contactTokenSecret())
+	_, _ = mac.Write([]byte(body))
+	wantSig := mac.Sum(nil)[:16]
+	if !hmac.Equal(gotSig, wantSig) {
+		return "", false
+	}
+	return uid, true
+}
+

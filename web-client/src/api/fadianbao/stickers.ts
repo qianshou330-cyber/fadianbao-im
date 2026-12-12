@@ -105,7 +105,7 @@ export function isBundledBuiltinStickerId(id?: string | number): boolean {
 }
 
 export function getBundledBuiltinStickerUrl(docId: string | number): string {
-  return `./stickers/builtin/${String(docId).trim()}.tgs`;
+  return `./stickers/builtin/${String(docId).trim()}.tgs?v=460`;
 }
 
 const PACK_OFFICIAL: LocalStickerEntry[] = [

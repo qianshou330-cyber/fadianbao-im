@@ -399,12 +399,44 @@ type Store interface {
 	HardDeleteAuditMessage(ctx context.Context, messageID string) (*models.AuditMessage, error)
 	ListMediaFilesForBackfill(ctx context.Context, limit int) ([]models.MediaFile, error)
 	UpdateMediaFileMetadata(ctx context.Context, mf *models.MediaFile) error
+
+	// v4.6 (Round 10): Persistent PTS state/log, monotonic tg_msg_id cursor history, forum topic history/deletion,
+	// video avatar metadata, 24x7 Auto-Inspector findings & safe repair jobs.
+	GetMTProtoPtsState(ctx context.Context, scopeKey string) (int64, error)
+	AdvanceMTProtoPts(ctx context.Context, scopeKey string, delta int, baseline int64, entry *models.MTProtoPtsLogEntry) (int64, error)
+	ListMTProtoPtsLog(ctx context.Context, scopeKey string, afterPts int64, limit int) ([]models.MTProtoPtsLogEntry, error)
+	PruneMTProtoPtsLog(ctx context.Context, keepPerScope int, maxAge time.Duration) (int, error)
+
+	ListChannelMessagesByTGID(ctx context.Context, q models.TGHistoryQuery) ([]models.AuditMessage, int, error)
+	ListChannelMessagesByTopicKeyset(ctx context.Context, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error)
+	DeleteForumTopicHistory(ctx context.Context, groupID, topicID string, aliases []string) ([]models.AuditMessage, error)
+	CountMissingMTProtoMsgIDs(ctx context.Context) (int, error)
+	ReindexMissingMTProtoMsgIDs(ctx context.Context) (int, error)
+
+	UpdateGroupAvatarVideo(ctx context.Context, groupID, avatarURL, videoFileID string, videoStartTS float64, videoEmojiMarkup string) (*models.Group, error)
+
+	UpsertInspectorFinding(ctx context.Context, f *models.InspectorFinding) (*models.InspectorFinding, bool, error)
+	ListInspectorFindings(ctx context.Context, status, probeKey, severity string, limit int) ([]models.InspectorFinding, error)
+	GetInspectorFinding(ctx context.Context, id int64) (*models.InspectorFinding, error)
+	ResolveInspectorFindingsByProbe(ctx context.Context, probeKey string, keepFingerprints []string, newStatus string) (int, error)
+	UpdateInspectorFindingStatus(ctx context.Context, id int64, status string) (*models.InspectorFinding, error)
+
+	CreateRepairJob(ctx context.Context, job *models.RepairJob) (*models.RepairJob, error)
+	FinishRepairJob(ctx context.Context, id int64, status, previewJSON, resultJSON, errText string) (*models.RepairJob, error)
+	ListRepairJobs(ctx context.Context, limit int) ([]models.RepairJob, error)
+
+	GetSessionConsistencyStats(ctx context.Context, staleAge time.Duration) (models.SessionConsistencyStats, error)
+	PruneStaleUnconfirmedAndGhostSessions(ctx context.Context, staleAge time.Duration, dryRun bool) (staleUnconfirmed int, ghostMT int, err error)
+	GetDBHealthMetrics(ctx context.Context) (models.DBHealthMetrics, error)
+	RunSafeDBMaintenance(ctx context.Context, retentionDays int, dryRun bool) (prunedWatchdog int, prunedPtsLog int, analyzed bool, err error)
+	ListRecentMediaFiles(ctx context.Context, limit int) ([]models.MediaFile, error)
 }
 
 func DefaultSettings() models.SystemSettings {
 	return models.SystemSettings{
 		RegistrationMode:            models.RegModeInviteOnly,
 		AntiRecallPolicy:            models.PolicyAllUsers,
+		AntiRecallMode:              models.AntiRecallModeHideMemberRevoke,
 		BroadcastPolicy:             models.PolicyAllUsers,
 		AdminBypassFlags:            true,
 		InviteGreetingTemplate:      models.DefaultInviteGreetingTemplate,

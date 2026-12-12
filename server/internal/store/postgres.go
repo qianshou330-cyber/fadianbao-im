@@ -151,11 +151,15 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V45ServiceNotificationsSQL); err != nil {
 		return fmt.Errorf("init v4.5 service notifications schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V46PtsLogAndInspectorSQL); err != nil {
+		return fmt.Errorf("init v4.6 pts_log and inspector schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
 		"registration_mode":              defaults.RegistrationMode,
 		"anti_recall_policy":             defaults.AntiRecallPolicy,
+		"anti_recall_mode":               defaults.AntiRecallMode,
 		"broadcast_policy":               defaults.BroadcastPolicy,
 		"admin_bypass_flags":             strconv.FormatBool(defaults.AdminBypassFlags),
 		"invite_greeting_template":       defaults.InviteGreetingTemplate,
@@ -419,6 +423,10 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			out.RegistrationMode = v
 		case "anti_recall_policy":
 			out.AntiRecallPolicy = v
+		case "anti_recall_mode":
+			if strings.TrimSpace(v) != "" {
+				out.AntiRecallMode = models.NormalizeAntiRecallMode(v)
+			}
 		case "broadcast_policy":
 			out.BroadcastPolicy = v
 		case "admin_bypass_flags":
@@ -474,12 +482,16 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 	}
 	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
 	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
+	out.AntiRecallMode = models.EffectiveAntiRecallMode(out)
+	out.Features.AntiRecallMode = out.AntiRecallMode
 	return out, rows.Err()
 }
 
 func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSettings) error {
 	set.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(set)
 	set.Features.VoiceCallPolicy = set.VoiceCallPolicy
+	set.AntiRecallMode = models.EffectiveAntiRecallMode(set)
+	set.Features.AntiRecallMode = set.AntiRecallMode
 	featBytes, _ := json.Marshal(set.Features)
 	groupDays := set.GroupMessageRetentionDays
 	if groupDays < 0 {
@@ -492,6 +504,7 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 	pairs := map[string]string{
 		"registration_mode":              set.RegistrationMode,
 		"anti_recall_policy":             set.AntiRecallPolicy,
+		"anti_recall_mode":               set.AntiRecallMode,
 		"broadcast_policy":               set.BroadcastPolicy,
 		"admin_bypass_flags":             strconv.FormatBool(set.AdminBypassFlags),
 		"invite_greeting_template":       set.InviteGreetingTemplate,
@@ -659,7 +672,9 @@ func (s *PostgresStore) AddGroupMembers(ctx context.Context, groupID string, mem
 // ListGroupsForUser returns group summaries with member_count ONLY (zero 50k full-member query!).
 func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) ([]models.Group, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT g.group_id, g.name, g.kind, g.description, g.avatar_url, g.owner_uid,
+		SELECT g.group_id, g.name, g.kind, g.description, g.avatar_url,
+		       COALESCE(g.video_file_id,''), COALESCE(g.video_start_ts,0), COALESCE(g.video_emoji_markup::text,''),
+		       g.owner_uid,
 		       g.announcement, g.invite_slug, g.public_username, g.slow_mode_sec, g.is_muted_all, g.protect_content,
 		       g.participants_hidden, g.signatures_enabled, g.join_request_required,
 		       g.pre_history_hidden, g.enabled_reactions_json, g.linked_discussion_group_id,
@@ -677,7 +692,9 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 	groups := make([]models.Group, 0)
 	for rows.Next() {
 		var g models.Group
-		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID,
+		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
+			&g.VideoFileID, &g.VideoStartTS, &g.VideoEmojiMarkup,
+			&g.OwnerUID,
 			&g.Announcement, &g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
 			&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 			&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
@@ -693,13 +710,17 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.Group, error) {
 	var g models.Group
 	err := s.pool.QueryRow(ctx, `
-		SELECT group_id, name, kind, description, avatar_url, owner_uid, announcement,
+		SELECT group_id, name, kind, description, avatar_url,
+		       COALESCE(video_file_id,''), COALESCE(video_start_ts,0), COALESCE(video_emoji_markup::text,''),
+		       owner_uid, announcement,
 		       invite_slug, public_username, slow_mode_sec, is_muted_all, protect_content,
 		       participants_hidden, signatures_enabled, join_request_required,
 		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
 		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''), member_count, created_at
 		FROM groups WHERE group_id = $1
-	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL, &g.OwnerUID, &g.Announcement,
+	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
+		&g.VideoFileID, &g.VideoStartTS, &g.VideoEmojiMarkup,
+		&g.OwnerUID, &g.Announcement,
 		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
 		&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
@@ -725,36 +746,55 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 	return &g, nil
 }
 
+// SaveAuditMessage persists message_audit_logs and allocates a monotonic mtproto_msg_ids
+// row atomically in a single DB transaction so top_message and tg_msg_id never invert or go missing.
 func (s *PostgresStore) SaveAuditMessage(ctx context.Context, m *models.AuditMessage) error {
 	if m.EditHistoryJSON == "" {
 		m.EditHistoryJSON = "[]"
 	}
-	err := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	err = tx.QueryRow(ctx, `
 		INSERT INTO message_audit_logs (message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json, edit_history_json, expires_at, link_preview_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (message_id) DO NOTHING
 		RETURNING created_at
 	`, m.MessageID, m.ChannelID, m.ChannelType, m.TopicID, m.FromUID, m.MsgType, m.PayloadJSON, m.EditHistoryJSON, m.ExpiresAt, m.LinkPreviewJSON).Scan(&m.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
 	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		_ = tx.QueryRow(ctx, `SELECT created_at FROM message_audit_logs WHERE message_id = $1`, m.MessageID).Scan(&m.CreatedAt)
+	}
+	var tgID int
+	err = tx.QueryRow(ctx, `
+		INSERT INTO mtproto_msg_ids (message_id) VALUES ($1)
+		ON CONFLICT (message_id) DO UPDATE SET message_id = EXCLUDED.message_id
+		RETURNING tg_msg_id
+	`, m.MessageID).Scan(&tgID)
 	if err != nil {
 		return err
 	}
-	_, _ = s.pool.Exec(ctx, `INSERT INTO mtproto_msg_ids (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING`, m.MessageID)
-	return nil
+	m.TGMsgID = tgID
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) GetAuditMessage(ctx context.Context, messageID string) (*models.AuditMessage, error) {
 	var m models.AuditMessage
 	err := s.pool.QueryRow(ctx, `
-		SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
-		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
-		       views_count, comment_count, link_preview_json, created_at
-		FROM message_audit_logs WHERE message_id = $1
+		SELECT a.message_id, a.channel_id, a.channel_type, a.topic_id, a.from_uid, a.msg_type, a.payload_json,
+		       a.is_edited, a.edit_history_json, a.is_recalled, a.recalled_by, a.recalled_at, a.expires_at,
+		       a.views_count, a.comment_count, a.link_preview_json, COALESCE(m.tg_msg_id, 0), a.created_at
+		FROM message_audit_logs a
+		LEFT JOIN mtproto_msg_ids m ON m.message_id = a.message_id
+		WHERE a.message_id = $1
 	`, messageID).Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
 		&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
-		&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt)
+		&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.TGMsgID, &m.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -796,11 +836,12 @@ func (s *PostgresStore) ListChannelMessages(ctx context.Context, channelID strin
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT message_id, channel_id, channel_type, from_uid, msg_type, payload_json,
-		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, created_at
-		FROM message_audit_logs
-		WHERE channel_id = $1 AND channel_type = $2
-		ORDER BY created_at DESC LIMIT $3
+		SELECT a.message_id, a.channel_id, a.channel_type, a.topic_id, a.from_uid, a.msg_type, a.payload_json,
+		       a.is_edited, a.edit_history_json, a.is_recalled, a.recalled_by, a.recalled_at, COALESCE(m.tg_msg_id, 0), a.created_at
+		FROM message_audit_logs a
+		LEFT JOIN mtproto_msg_ids m ON m.message_id = a.message_id
+		WHERE a.channel_id = $1 AND a.channel_type = $2
+		ORDER BY COALESCE(m.tg_msg_id, 0) DESC, a.created_at DESC LIMIT $3
 	`, channelID, channelType, limit)
 	if err != nil {
 		return nil, err
@@ -809,8 +850,8 @@ func (s *PostgresStore) ListChannelMessages(ctx context.Context, channelID strin
 	out := make([]models.AuditMessage, 0)
 	for rows.Next() {
 		var m models.AuditMessage
-		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON,
-			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.TGMsgID, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -1352,7 +1393,7 @@ func (s *PostgresStore) ListChannelMessagesAfterTGID(ctx context.Context, channe
 	rows, err := s.pool.Query(ctx, `
 		SELECT a.message_id, a.channel_id, a.channel_type, a.topic_id, a.from_uid, a.msg_type, a.payload_json,
 		       a.is_edited, a.edit_history_json, a.is_recalled, a.recalled_by, a.recalled_at, a.expires_at,
-		       a.views_count, a.comment_count, a.link_preview_json, a.created_at
+		       a.views_count, a.comment_count, a.link_preview_json, m.tg_msg_id, a.created_at
 		FROM message_audit_logs a
 		JOIN mtproto_msg_ids m ON m.message_id = a.message_id
 		WHERE a.channel_id = $1 AND a.channel_type = $2 AND m.tg_msg_id > $3
@@ -1368,7 +1409,7 @@ func (s *PostgresStore) ListChannelMessagesAfterTGID(ctx context.Context, channe
 		var m models.AuditMessage
 		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
 			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
-			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
+			&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.TGMsgID, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

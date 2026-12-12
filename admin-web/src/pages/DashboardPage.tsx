@@ -104,7 +104,15 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
           icon={<ShieldAlert className="w-5 h-5 text-amber-400" />}
           label="防撤回留存"
           value={`${stats?.recalled_retained ?? 0}`}
-          sub={settings?.anti_recall_policy === 'all_users' ? '策略：全员可见原文' : '策略：仅管理员可见'}
+          sub={
+            (settings?.anti_recall_mode || 'hide_member_revoke') === 'hide_member_revoke'
+              ? '模式：隐藏普通成员撤回（默认）'
+              : settings?.anti_recall_mode === 'allow_normal'
+                ? '模式：允许正常撤回'
+                : settings?.anti_recall_policy === 'all_users'
+                  ? '模式：留痕防撤回（全员可见）'
+                  : '模式：留痕防撤回（仅管理员可见）'
+          }
           accent="amber"
         />
         <KpiCard
@@ -178,7 +186,15 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
             />
             <Row
               label="防撤回策略"
-              value={settings?.anti_recall_policy === 'all_users' ? '全员留存可见' : '仅管理员可见'}
+              value={
+                (settings?.anti_recall_mode || 'hide_member_revoke') === 'hide_member_revoke'
+                  ? '隐藏普通成员撤回（推荐）'
+                  : settings?.anti_recall_mode === 'allow_normal'
+                    ? '允许正常撤回'
+                    : settings?.anti_recall_policy === 'all_users'
+                      ? '留痕防撤回（全员可见）'
+                      : '留痕防撤回（仅管理员可见）'
+              }
               ok
             />
             <Row

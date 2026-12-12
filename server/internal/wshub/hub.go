@@ -123,20 +123,20 @@ func (c *ClientConn) CloseWithEvent(evtRaw []byte, code websocket.StatusCode, re
 //   - PushToUIDs reuses a single zero-copy JSON payload across 16 parallel fanout shards
 type Hub struct {
 	mu                 sync.RWMutex
-	byUID              map[string]map[string]*ClientConn // uid -> sessionID -> conn
-	channelSubs        map[string]map[string]struct{}    // legacy fallback "type:channelID" -> uids
-	onlineGroupMembers map[string]map[string]struct{}    // groupID -> online uids
-	userGroups         map[string]map[string]struct{}    // online uid -> groupIDs
-	presenceSubs       map[string]map[string]struct{}    // targetUID -> subscriberUIDs
-	subTargets         map[string]map[string]struct{}    // subscriberUID -> targetUIDs
-	external           wukong.Messenger                  // optional WuKongIM cluster bridge
+	byUID              map[string]map[string]map[*ClientConn]struct{} // uid -> sessionID -> concurrent tab conns
+	channelSubs        map[string]map[string]struct{}                 // legacy fallback "type:channelID" -> uids
+	onlineGroupMembers map[string]map[string]struct{}                 // groupID -> online uids
+	userGroups         map[string]map[string]struct{}                 // online uid -> groupIDs
+	presenceSubs       map[string]map[string]struct{}                 // targetUID -> subscriberUIDs
+	subTargets         map[string]map[string]struct{}                 // subscriberUID -> targetUIDs
+	external           wukong.Messenger                               // optional WuKongIM cluster bridge
 	onPresence         func(uid string, online bool)
 	eventListeners     []func(uids []string, evt Event)
 }
 
 func NewHub(external wukong.Messenger) *Hub {
 	return &Hub{
-		byUID:              make(map[string]map[string]*ClientConn),
+		byUID:              make(map[string]map[string]map[*ClientConn]struct{}),
 		channelSubs:        make(map[string]map[string]struct{}),
 		onlineGroupMembers: make(map[string]map[string]struct{}),
 		userGroups:         make(map[string]map[string]struct{}),
@@ -526,12 +526,14 @@ func (h *Hub) registerConn(cc *ClientConn, groupIDs []string) bool {
 	defer h.mu.Unlock()
 	wasEmpty := len(h.byUID[cc.UID]) == 0
 	if h.byUID[cc.UID] == nil {
-		h.byUID[cc.UID] = make(map[string]*ClientConn)
+		h.byUID[cc.UID] = make(map[string]map[*ClientConn]struct{})
 	}
-	if old, exists := h.byUID[cc.UID][cc.SessionID]; exists {
-		old.Close("replaced")
+	if h.byUID[cc.UID][cc.SessionID] == nil {
+		h.byUID[cc.UID][cc.SessionID] = make(map[*ClientConn]struct{})
 	}
-	h.byUID[cc.UID][cc.SessionID] = cc
+	// Round 10: Allow multiple concurrent browser tabs sharing the same SessionID
+	// without closing earlier tabs with "replaced".
+	h.byUID[cc.UID][cc.SessionID][cc] = struct{}{}
 
 	if len(groupIDs) > 0 {
 		ug := h.userGroups[cc.UID]
@@ -560,8 +562,11 @@ func (h *Hub) unregisterConn(cc *ClientConn) bool {
 	if m == nil {
 		return false
 	}
-	if cur, ok := m[cc.SessionID]; ok && cur == cc {
-		delete(m, cc.SessionID)
+	if tabSet, ok := m[cc.SessionID]; ok {
+		delete(tabSet, cc)
+		if len(tabSet) == 0 {
+			delete(m, cc.SessionID)
+		}
 	}
 	if len(m) == 0 {
 		delete(h.byUID, cc.UID)
@@ -648,8 +653,10 @@ func (h *Hub) PushToUIDs(uids []string, evt Event) {
 		}
 		seen[uid] = struct{}{}
 		dedupUIDs = append(dedupUIDs, uid)
-		for _, cc := range h.byUID[uid] {
-			conns = append(conns, cc)
+		for _, tabSet := range h.byUID[uid] {
+			for cc := range tabSet {
+				conns = append(conns, cc)
+			}
 		}
 	}
 	h.mu.RUnlock()
@@ -703,8 +710,10 @@ func (h *Hub) BroadcastAll(evt Event) {
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	conns := make([]*ClientConn, 0, len(h.byUID))
 	for _, sessions := range h.byUID {
-		for _, cc := range sessions {
-			conns = append(conns, cc)
+		for _, tabSet := range sessions {
+			for cc := range tabSet {
+				conns = append(conns, cc)
+			}
 		}
 	}
 	h.mu.RUnlock()
@@ -749,7 +758,9 @@ func (h *Hub) notifyEventListeners(uids []string, evt Event) {
 	}
 }
 
-// PushToOtherSessions sends evt to all live WebSocket sessions of uid EXCEPT excludeSessionID.
+// PushToOtherSessions sends evt to all live WebSocket sessions of uid EXCEPT excludeSessionID,
+// and bridges evt to cross-protocol eventListeners (e.g. MTProto native devices) so Web new logins
+// always trigger native confirmation banners.
 func (h *Hub) PushToOtherSessions(uid, excludeSessionID string, evt Event) {
 	if uid == "" {
 		return
@@ -759,16 +770,24 @@ func (h *Hub) PushToOtherSessions(uid, excludeSessionID string, evt Event) {
 		return
 	}
 	h.mu.RLock()
+	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	var conns []*ClientConn
-	for sid, cc := range h.byUID[uid] {
+	for sid, tabSet := range h.byUID[uid] {
 		if excludeSessionID != "" && sid == excludeSessionID {
 			continue
 		}
-		conns = append(conns, cc)
+		for cc := range tabSet {
+			conns = append(conns, cc)
+		}
 	}
 	h.mu.RUnlock()
 	for _, cc := range conns {
 		cc.trySend(raw)
+	}
+	if len(listeners) > 0 {
+		for _, fn := range listeners {
+			go fn([]string{uid}, evt)
+		}
 	}
 }
 
@@ -815,16 +834,20 @@ func (h *Hub) KickUser(uid, reason string) int {
 	delete(h.byUID, uid)
 	h.detachOnlineIndexesLocked(uid)
 	h.mu.Unlock()
-	for _, cc := range sessions {
-		cc.CloseWithEvent(evtRaw, code, reason)
+	kicked := 0
+	for _, tabSet := range sessions {
+		for cc := range tabSet {
+			cc.CloseWithEvent(evtRaw, code, reason)
+			kicked++
+		}
 	}
 	for _, fn := range listeners {
 		fn([]string{uid}, evt)
 	}
-	return len(sessions)
+	return kicked
 }
 
-// KickSession disconnects one specific device session.
+// KickSession disconnects all tabs of one specific device session.
 func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 	evt := Event{
 		Type:      "session.revoked",
@@ -837,10 +860,14 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 	h.mu.Lock()
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	m := h.byUID[uid]
-	var target *ClientConn
+	var targets []*ClientConn
 	if m != nil {
-		target = m[sessionID]
-		delete(m, sessionID)
+		if tabSet, ok := m[sessionID]; ok {
+			for cc := range tabSet {
+				targets = append(targets, cc)
+			}
+			delete(m, sessionID)
+		}
 		if len(m) == 0 {
 			delete(h.byUID, uid)
 			h.detachOnlineIndexesLocked(uid)
@@ -850,8 +877,10 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 	for _, fn := range listeners {
 		fn([]string{uid}, evt)
 	}
-	if target != nil {
-		target.CloseWithEvent(evtRaw, code, reason)
+	if len(targets) > 0 {
+		for _, cc := range targets {
+			cc.CloseWithEvent(evtRaw, code, reason)
+		}
 		return true
 	}
 	return false
@@ -871,11 +900,13 @@ func (h *Hub) KickOtherSessions(uid, keepSessionID, reason string) int {
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	var kicked []*ClientConn
 	if m := h.byUID[uid]; m != nil {
-		for sid, cc := range m {
+		for sid, tabSet := range m {
 			if keepSessionID != "" && sid == keepSessionID {
 				continue
 			}
-			kicked = append(kicked, cc)
+			for cc := range tabSet {
+				kicked = append(kicked, cc)
+			}
 			delete(m, sid)
 		}
 		if len(m) == 0 {
@@ -904,7 +935,9 @@ func (h *Hub) OnlineStats() (users int, sessions int) {
 	defer h.mu.RUnlock()
 	users = len(h.byUID)
 	for _, m := range h.byUID {
-		sessions += len(m)
+		for _, tabSet := range m {
+			sessions += len(tabSet)
+		}
 	}
 	return users, sessions
 }

@@ -51,56 +51,7 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		curPts := g.currentUserPts(me.UID)
-		now := int(time.Now().Unix())
-		// If client pts is wildly stale (e.g., pre-v4.0.1 restart) or far behind, instruct client to reload dialogs/history cleanly
-		if req.Pts > 0 && curPts-req.Pts > 100 {
-			return &tg.UpdatesDifferenceTooLong{Pts: curPts}, true, nil
-		}
-		if req.Pts < curPts {
-			// Gather any missed DM / Saved Messages across the user's active person dialogs.
-			sums, _, _ := g.store.ListDialogs(r.ctx, me.UID, false, "", 50)
-			var newMsgs []tg.MessageClass
-			userMap := map[int64]*tg.User{}
-			chatMap := map[int64]*tg.Channel{}
-			meTG := g.mapUser(r.ctx, me, me.UID, true)
-			userMap[meTG.ID] = meTG
-			if req.Pts > 0 {
-				for _, d := range sums {
-					if d.ChannelType != models.ChannelTypePerson {
-						continue
-					}
-					chKey := auditChannelKey(me.UID, d.ChannelID, models.ChannelTypePerson)
-					missed, err := g.store.ListChannelMessagesAfterTGID(r.ctx, chKey, models.ChannelTypePerson, req.Pts, 50)
-					if err != nil || len(missed) == 0 {
-						continue
-					}
-					for i := range missed {
-						m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
-						newMsgs = append(newMsgs, m)
-						collectUsersAndChats(userMap, chatMap, us, cs)
-						g.ensureMessagePeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
-					}
-				}
-			}
-			// ALWAYS return UpdatesDifference advancing State.Pts to curPts whenever req.Pts < curPts,
-			// even when len(newMsgs) == 0, so iOS never gets stuck in an infinite "正在刷新..." loop!
-			return &tg.UpdatesDifference{
-				NewMessages: newMsgs,
-				Chats:       mapValuesChats(chatMap),
-				Users:       mapValuesUsers(userMap),
-				State: tg.UpdatesState{
-					Pts:  curPts,
-					Qts:  int(g.qtsCounter.Load()),
-					Date: now,
-					Seq:  0,
-				},
-			}, true, nil
-		}
-		return &tg.UpdatesDifferenceEmpty{
-			Date: now,
-			Seq:  0,
-		}, true, nil
+		return g.handleGetDifferenceV46(r.ctx, me, &req), true, nil
 
 	case tg.UpdatesGetChannelDifferenceRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -111,7 +62,6 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		pts := int(g.ptsBaseline())
 		if ch, ok := req.Channel.(*tg.InputChannel); ok {
 			gid := g.idMap.ResolveGroupID(r.ctx, g.store, ch.ChannelID)
 			if gid == "" {
@@ -120,67 +70,11 @@ func (g *Gateway) handleUpdatesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, err
 			if !g.canAccessChannel(r.ctx, me.UID, gid, models.ChannelTypeGroup) {
 				return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 			}
-			pts = g.currentChannelPts(gid)
-			if req.Pts > 0 && pts-req.Pts > 100 {
-				var topMsgs []tg.MessageClass
-				userMap := map[int64]*tg.User{}
-				chatMap := map[int64]*tg.Channel{}
-				if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
-					tgCh := g.mapChannel(r.ctx, grp, me.UID)
-					chatMap[tgCh.ID] = tgCh
-				}
-				if recent, err := g.store.ListChannelMessagesKeyset(r.ctx, gid, models.ChannelTypeGroup, nil, nil, 30); err == nil {
-					for i := range recent {
-						m, us, cs := g.mapAuditMessage(r.ctx, &recent[i], me.UID)
-						topMsgs = append(topMsgs, m)
-						collectUsersAndChats(userMap, chatMap, us, cs)
-						g.ensureMessagePeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
-					}
-				}
-				notify := tg.PeerNotifySettings{}
-				notify.SetShowPreviews(true)
-				res := &tg.UpdatesChannelDifferenceTooLong{
-					Final:    true,
-					Dialog:   &tg.Dialog{Peer: &tg.PeerChannel{ChannelID: ch.ChannelID}, NotifySettings: notify},
-					Messages: topMsgs,
-					Chats:    mapValuesChats(chatMap),
-					Users:    mapValuesUsers(userMap),
-				}
-				return res, true, nil
-			}
-			if req.Pts > 0 && req.Pts < pts {
-				limit := req.Limit
-				if limit <= 0 || limit > 100 {
-					limit = 50
-				}
-				missed, err := g.store.ListChannelMessagesAfterTGID(r.ctx, gid, models.ChannelTypeGroup, req.Pts, limit)
-				if err == nil && len(missed) > 0 {
-					var newMsgs []tg.MessageClass
-					userMap := map[int64]*tg.User{}
-					chatMap := map[int64]*tg.Channel{}
-					if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
-						tgCh := g.mapChannel(r.ctx, grp, me.UID)
-						chatMap[tgCh.ID] = tgCh
-					}
-					for i := range missed {
-						m, us, cs := g.mapAuditMessage(r.ctx, &missed[i], me.UID)
-						newMsgs = append(newMsgs, m)
-						collectUsersAndChats(userMap, chatMap, us, cs)
-						g.ensureMessagePeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
-					}
-					return &tg.UpdatesChannelDifference{
-						Final:       len(missed) < limit,
-						Pts:         pts,
-						NewMessages: newMsgs,
-						Chats:       mapValuesChats(chatMap),
-						Users:       mapValuesUsers(userMap),
-					}, true, nil
-				}
-			}
+			return g.handleGetChannelDifferenceV46(r.ctx, me, ch, gid, &req), true, nil
 		}
 		return &tg.UpdatesChannelDifferenceEmpty{
 			Final: true,
-			Pts:   pts,
+			Pts:   int(g.ptsBaseline()),
 		}, true, nil
 	}
 	return nil, false, nil
@@ -221,53 +115,70 @@ func (g *Gateway) ensureMessagePeersPopulated(ctx context.Context, viewerUID str
 }
 
 // pushUpdatesToUsers pushes an MTProto Updates object to all active desktop/mobile sessions of targetUIDs.
-// If exclude is non-zero, that originating sessionKey is skipped (it already received the RPC result).
+// Round 10:
+//   - NEVER delivers business updates or allocates PTS for sessions marked withoutUpdates (invokeWithoutUpdates).
+//   - Groups sessions by uid and invokes buildForUser ONCE per user so every logged-in device of that
+//     user receives the EXACT same PTS for each logical event (1 PTS per logical event per user!).
+//   - If exclude is non-zero, that originating sessionKey is skipped (it already received the RPC result).
 func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, exclude sessionKey, buildForUser func(sessCtx context.Context, uid string) tg.UpdatesClass) {
-	type pushTarget struct {
-		sess *liveSession
-		uid  string
-	}
 	g.mu.RLock()
-	var targets []pushTarget
+	byUser := make(map[string][]*liveSession)
+	var uidOrder []string
+	addSess := func(sk sessionKey, sess *liveSession) {
+		if sess == nil || sess.withoutUpdates.Load() {
+			return
+		}
+		if exclude != (sessionKey{}) && sk == exclude {
+			return
+		}
+		uid := sess.getUserUID()
+		if uid == "" {
+			return
+		}
+		if _, exists := byUser[uid]; !exists {
+			uidOrder = append(uidOrder, uid)
+		}
+		byUser[uid] = append(byUser[uid], sess)
+	}
 	if targetUIDs == nil {
 		for sk, sess := range g.liveSessions {
-			uid := sess.getUserUID()
-			if uid != "" && (exclude == (sessionKey{}) || sk != exclude) {
-				targets = append(targets, pushTarget{sess: sess, uid: uid})
-			}
+			addSess(sk, sess)
 		}
 	} else {
 		seen := make(map[sessionKey]struct{}, len(targetUIDs))
 		for _, uid := range targetUIDs {
 			for sk, sess := range g.sessionsByUser[uid] {
-				if exclude != (sessionKey{}) && sk == exclude {
+				if _, dup := seen[sk]; dup {
 					continue
 				}
-				if _, dup := seen[sk]; !dup {
-					seen[sk] = struct{}{}
-					curUID := sess.getUserUID()
-					if curUID != "" {
-						targets = append(targets, pushTarget{sess: sess, uid: curUID})
-					}
-				}
+				seen[sk] = struct{}{}
+				addSess(sk, sess)
 			}
 		}
 	}
 	g.mu.RUnlock()
 
-	if len(targets) == 0 {
+	if len(uidOrder) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	for _, t := range targets {
-		sessCtx := withSessionDC(ctx, g.connDC(t.sess))
-		upd := buildForUser(sessCtx, t.uid)
+	for _, uid := range uidOrder {
+		sessions := byUser[uid]
+		if len(sessions) == 0 {
+			continue
+		}
+		// Build ONCE per logical user so PTS advances exactly once per event and all devices get identical PTS.
+		primaryDC := g.connDC(sessions[0])
+		sessCtx := withSessionDC(ctx, primaryDC)
+		upd := buildForUser(sessCtx, uid)
 		if upd == nil {
 			continue
 		}
-		_ = g.sendEncrypted(sessCtx, t.sess, proto.MessageFromServer, true, upd)
+		for _, sess := range sessions {
+			_ = g.sendEncrypted(withSessionDC(ctx, g.connDC(sess)), sess, proto.MessageFromServer, true, upd)
+		}
 	}
 }
 
@@ -344,9 +255,11 @@ func (g *Gateway) handleTodoUpdatePush(ctx context.Context, uids []string, paylo
 
 // onHubEvent bridges real-time events from wshub.Hub (Web Client / REST / Admin / Invite Auto-Greeting)
 // straight into live MTProto 2.0 sessions so FaDianBao Desktop/Mobile receives messages & updates with <10ms latency!
+// Round 10: chat/channel events are serialized per channelKey across 32 deterministic shards so
+// rapid-fire and album messages never reorder across MTProto pushes.
 func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
-	// Always handle full-user session revocations (Admin Ban / Force Kick) even if the user has no live MTProto TCP socket
-	// right now, so persisted DB auth keys are immediately unbound!
+	// Always handle full-user session revocations (Admin Ban / Force Kick) immediately even if the user
+	// has no live MTProto TCP socket right now, so persisted DB auth keys are immediately unbound!
 	if evt.Type == "session.revoked" {
 		var p struct {
 			SessionID     string `json:"session_id"`
@@ -382,11 +295,32 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		return
 	}
 
-	// Skip fast if no live MTProto sessions exist
+	// Copy uids slice before handing off to sharded worker
+	uidsCopy := append([]string(nil), uids...)
+	shardKey := evt.Type
+	if evt.ChannelType == models.ChannelTypeGroup && evt.ChannelID != "" {
+		shardKey = "g:" + evt.ChannelID
+	} else if evt.ChannelID != "" && evt.FromUID != "" {
+		shardKey = auditChannelKey(evt.FromUID, evt.ChannelID, models.ChannelTypePerson)
+	} else if evt.TargetUID != "" {
+		shardKey = "u:" + evt.TargetUID
+	} else if len(uidsCopy) > 0 {
+		shardKey = "u:" + uidsCopy[0]
+	}
+
+	g.enqueueBridgeTask(shardKey, func() {
+		g.processHubEventOrdered(uidsCopy, evt)
+	})
+}
+
+func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
+	// Skip fast if no live MTProto sessions exist (still log PTS for offline users on message.event/deleted below?
+	// Wait: offline users only need pts_log for DM/group events so getDifference replays cleanly on reconnect!)
+	isPtsCritical := evt.Type == "message.event" || evt.Type == "message.deleted"
 	g.mu.RLock()
 	hasLive := len(g.liveSessions) > 0
 	g.mu.RUnlock()
-	if !hasLive {
+	if !hasLive && !isPtsCritical {
 		return
 	}
 
@@ -399,6 +333,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 	switch evt.Type {
 	case "session.new_authorization":
 		var p struct {
+			Origin      string `json:"origin"`
 			SessionID   string `json:"session_id"`
 			Hash        int64  `json:"hash"`
 			DeviceName  string `json:"device_name"`
@@ -406,6 +341,10 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 			Unconfirmed bool   `json:"unconfirmed"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" {
+			// recordMTProtoUserSession already pushed UpdateNewAuthorization directly to other MTProto devices.
+			return
+		}
 		if p.Hash == 0 && p.SessionID != "" {
 			p.Hash = g.sessionHash(p.SessionID)
 		}
@@ -854,6 +793,10 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 			addID(tid)
 		}
 		// Use read-only LookupMsgID — NEVER allocate brand-new tg_msg_ids for already-deleted messages!
+		firstGoID := p.MessageID
+		if firstGoID == "" && len(p.MessageIDs) > 0 {
+			firstGoID = p.MessageIDs[0]
+		}
 		if p.MessageID != "" {
 			addID(g.idMap.LookupMsgID(p.MessageID))
 		}
@@ -863,11 +806,34 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 		if len(ids) == 0 {
 			return
 		}
+		orig := g.originForMsg("del:" + firstGoID)
+		ptsCount := maxInt(len(ids), 1)
 		chPts := 0
 		if evt.ChannelType == models.ChannelTypeGroup {
-			chPts = g.nextChannelPts(evt.ChannelID)
+			if orig.ChannelPts > 0 {
+				chPts = orig.ChannelPts
+			} else {
+				chPts = g.logChannelPtsDelete(ctx, evt.ChannelID, ids, ptsCount)
+			}
 		}
-		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+		// Ensure offline DM users also get delete_messages recorded in mtproto_pts_log
+		userPtsMap := make(map[string]int, len(uids))
+		if evt.ChannelType != models.ChannelTypeGroup {
+			for _, u := range uids {
+				if u == "" {
+					continue
+				}
+				if _, done := userPtsMap[u]; done {
+					continue
+				}
+				if orig.Key != (sessionKey{}) && u == evt.FromUID && orig.ChannelPts > 0 {
+					userPtsMap[u] = orig.ChannelPts
+				} else {
+					userPtsMap[u] = g.logUserPtsDelete(ctx, u, ids, ptsCount)
+				}
+			}
+		}
+		g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 			if evt.ChannelType == models.ChannelTypeGroup {
 				gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
 				return &tg.Updates{
@@ -876,19 +842,23 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 							ChannelID: gid,
 							Messages:  ids,
 							Pts:       chPts,
-							PtsCount:  1,
+							PtsCount:  ptsCount,
 						},
 					},
 					Date: int(time.Now().Unix()),
 					Seq:  0,
 				}
 			}
+			uPts := userPtsMap[viewerUID]
+			if uPts == 0 {
+				uPts = g.logUserPtsDelete(sessCtx, viewerUID, ids, ptsCount)
+			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateDeleteMessages{
 						Messages: ids,
-						Pts:      g.nextUserPts(viewerUID),
-						PtsCount: 1,
+						Pts:      uPts,
+						PtsCount: ptsCount,
 					},
 				},
 				Date: int(time.Now().Unix()),
@@ -918,7 +888,23 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 					if orig.ChannelPts > 0 {
 						chPts = orig.ChannelPts
 					} else {
-						chPts = g.nextChannelPts(audit.ChannelID)
+						chPts = g.logChannelPtsMessage(ctx, audit.ChannelID, "edit_message", audit)
+					}
+				}
+				userPtsMap := make(map[string]int, len(uids))
+				if audit.ChannelType != models.ChannelTypeGroup {
+					for _, u := range uids {
+						if u == "" {
+							continue
+						}
+						if _, done := userPtsMap[u]; done {
+							continue
+						}
+						if orig.Key != (sessionKey{}) && u == evt.FromUID {
+							userPtsMap[u] = g.currentUserPts(u)
+						} else {
+							userPtsMap[u] = g.logUserPtsMessage(ctx, u, "edit_message", audit)
+						}
 					}
 				}
 				g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -927,7 +913,11 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 					if audit.ChannelType == models.ChannelTypeGroup {
 						upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: chPts, PtsCount: 1}
 					} else {
-						upd = &tg.UpdateEditMessage{Message: msg, Pts: g.nextUserPts(viewerUID), PtsCount: 1}
+						uPts := userPtsMap[viewerUID]
+						if uPts == 0 {
+							uPts = g.logUserPtsMessage(sessCtx, viewerUID, "edit_message", audit)
+						}
+						upd = &tg.UpdateEditMessage{Message: msg, Pts: uPts, PtsCount: 1}
 					}
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{upd},
@@ -956,18 +946,23 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				chID = audit.ChannelID
 			}
 			settings, _ := g.store.GetSettings(ctx)
+			orig := g.originForMsg("del:" + targetID)
 			chPts := 0
 			if chType == models.ChannelTypeGroup && chID != "" {
-				chPts = g.nextChannelPts(chID)
+				if orig.ChannelPts > 0 {
+					chPts = orig.ChannelPts
+				} else {
+					chPts = g.logChannelPtsDelete(ctx, chID, []int{tgMsgID}, 1)
+				}
 			}
-			g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 				if audit != nil && g.shouldRetainRecalledForViewer(sessCtx, settings, viewerUID) {
 					msg, users, chats := g.mapAuditMessage(sessCtx, audit, viewerUID)
 					var upd tg.UpdateClass
 					if chType == models.ChannelTypeGroup {
 						upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: chPts, PtsCount: 1}
 					} else {
-						upd = &tg.UpdateEditMessage{Message: msg, Pts: g.nextUserPts(viewerUID), PtsCount: 1}
+						upd = &tg.UpdateEditMessage{Message: msg, Pts: g.logUserPtsMessage(sessCtx, viewerUID, "edit_message", audit), PtsCount: 1}
 					}
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{upd},
@@ -996,7 +991,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 					Updates: []tg.UpdateClass{
 						&tg.UpdateDeleteMessages{
 							Messages: []int{tgMsgID},
-							Pts:      g.nextUserPts(viewerUID),
+							Pts:      g.logUserPtsDelete(sessCtx, viewerUID, []int{tgMsgID}, 1),
 							PtsCount: 1,
 						},
 					},
@@ -1055,7 +1050,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 								Peer:             &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, peerUID)},
 								MaxID:            maxID,
 								StillUnreadCount: 0,
-								Pts:              g.nextUserPts(viewerUID),
+								Pts:              g.logUserPtsRead(sessCtx, viewerUID, "read_inbox", peerUID, maxID),
 								PtsCount:         1,
 							},
 						},
@@ -1081,7 +1076,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 						&tg.UpdateReadHistoryOutbox{
 							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, readerUID)},
 							MaxID:    maxID,
-							Pts:      g.nextUserPts(viewerUID),
+							Pts:      g.logUserPtsRead(sessCtx, viewerUID, "read_outbox", readerUID, maxID),
 							PtsCount: 1,
 						},
 					},
@@ -1137,7 +1132,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				if orig.ChannelPts > 0 {
 					chPts = orig.ChannelPts
 				} else {
-					chPts = g.nextChannelPts(evt.ChannelID)
+					chPts = g.logChannelPtsPin(ctx, evt.ChannelID, []int{tgMsgID}, !unpin)
 				}
 			}
 			g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -1167,7 +1162,7 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 							Pinned:   !unpin,
 							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, otherUID)},
 							Messages: []int{tgMsgID},
-							Pts:      g.nextUserPts(viewerUID),
+							Pts:      g.logUserPtsPin(sessCtx, viewerUID, otherUID, []int{tgMsgID}, !unpin),
 							PtsCount: 1,
 						},
 					},
@@ -1244,7 +1239,26 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				if orig.ChannelPts > 0 {
 					chPts = orig.ChannelPts
 				} else {
-					chPts = g.nextChannelPts(audit.ChannelID)
+					chPts = g.logChannelPtsMessage(ctx, audit.ChannelID, "new_message", audit)
+				}
+			}
+			// Pre-allocate and persist 1 PTS per DM participant (including offline recipients!) so
+			// offline clients replay exact missed messages via updates.getDifference on reconnect.
+			userPtsMap := make(map[string]int, len(uids))
+			if audit.ChannelType != models.ChannelTypeGroup {
+				for _, u := range uids {
+					if u == "" {
+						continue
+					}
+					if _, done := userPtsMap[u]; done {
+						continue
+					}
+					if orig.Key != (sessionKey{}) && u == evt.FromUID && orig.ChannelPts > 0 {
+						// Sender's originating MTProto RPC already allocated & logged this PTS
+						userPtsMap[u] = orig.ChannelPts
+					} else {
+						userPtsMap[u] = g.logUserPtsMessage(ctx, u, "new_message", audit)
+					}
 				}
 			}
 			g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -1253,7 +1267,11 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 				if audit.ChannelType == models.ChannelTypeGroup {
 					upd = &tg.UpdateNewChannelMessage{Message: msg, Pts: chPts, PtsCount: 1}
 				} else {
-					upd = &tg.UpdateNewMessage{Message: msg, Pts: g.nextUserPts(viewerUID), PtsCount: 1}
+					uPts := userPtsMap[viewerUID]
+					if uPts == 0 {
+						uPts = g.logUserPtsMessage(sessCtx, viewerUID, "new_message", audit)
+					}
+					upd = &tg.UpdateNewMessage{Message: msg, Pts: uPts, PtsCount: 1}
 				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{upd},

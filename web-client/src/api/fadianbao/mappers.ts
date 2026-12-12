@@ -66,17 +66,67 @@ export function buildVersionedAvatarId(
   return `${prefix}_${tgId}_${safeVer}`;
 }
 
-export function registerAvatarUrls(tgId: string, avatarPhotoId: string | undefined, avatarUrl?: string) {
-  if (!avatarPhotoId || !avatarUrl) return;
-  const resolved = resolveMediaUrl(avatarUrl);
-  registerMediaUrl(`avatar${tgId}?${avatarPhotoId}`, resolved, 'image/jpeg');
-  registerMediaUrl(`profile${tgId}?${avatarPhotoId}`, resolved, 'image/jpeg');
-  registerMediaUrl(`avatar${tgId}`, resolved, 'image/jpeg');
-  registerMediaUrl(`avatar${tgId}?size=big`, resolved, 'image/jpeg');
-  registerMediaUrl(`profile${tgId}`, resolved, 'image/jpeg');
-  registerMediaUrl(`photo${avatarPhotoId}`, resolved, 'image/jpeg');
-  registerMediaUrl(`photo${avatarPhotoId}?size=x`, resolved, 'image/jpeg');
-  registerMediaUrl(`photo${avatarPhotoId}?size=m`, resolved, 'image/jpeg');
+export function isVideoAvatarUrl(url?: string): boolean {
+  if (!url) return false;
+  const clean = url.split('?')[0].toLowerCase();
+  return clean.endsWith('.mp4') || clean.endsWith('.webm') || clean.endsWith('.mov');
+}
+
+export function registerAvatarUrls(
+  tgId: string,
+  avatarPhotoId: string | undefined,
+  avatarUrl?: string,
+  avatarVideoUrl?: string,
+) {
+  if (!avatarPhotoId || (!avatarUrl && !avatarVideoUrl)) return;
+  const rawVideoUrl = avatarVideoUrl || (isVideoAvatarUrl(avatarUrl) ? avatarUrl : undefined);
+  const resolvedImage = avatarUrl ? resolveMediaUrl(avatarUrl) : '';
+  const resolvedVideo = rawVideoUrl ? resolveMediaUrl(rawVideoUrl) : '';
+  const coverUrl = resolvedImage || resolvedVideo;
+
+  if (coverUrl) {
+    registerMediaUrl(`avatar${tgId}?${avatarPhotoId}`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`profile${tgId}?${avatarPhotoId}`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`avatar${tgId}`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`avatar${tgId}?size=big`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`profile${tgId}`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=c`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=x`, coverUrl, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=m`, coverUrl, 'image/jpeg');
+  }
+  if (resolvedVideo) {
+    const videoMime = resolvedVideo.split('?')[0].toLowerCase().endsWith('.webm')
+      ? 'video/webm'
+      : 'video/mp4';
+    registerMediaUrl(`photo${avatarPhotoId}?size=u`, resolvedVideo, videoMime);
+    registerMediaUrl(`avatar${tgId}?${avatarPhotoId}&size=u`, resolvedVideo, videoMime);
+  }
+}
+
+export function buildAvatarApiPhoto(
+  avatarPhotoId: string | undefined,
+  avatarVideoUrl?: string,
+  videoStartTs?: number,
+): ApiPhoto | undefined {
+  if (!avatarPhotoId) return undefined;
+  const isVideo = Boolean(avatarVideoUrl);
+  return {
+    mediaType: 'photo',
+    id: avatarPhotoId,
+    date: Math.floor(Date.now() / 1000),
+    sizes: [{ type: 'x', width: 640, height: 640 }],
+    ...(isVideo ? {
+      isVideo: true,
+      videoSizes: [{
+        type: 'u',
+        width: 640,
+        height: 640,
+        size: 0,
+        videoStartTs: Number(videoStartTs || 0),
+      }],
+    } : {}),
+  };
 }
 
 export function registerMediaUrl(key: string, url: string, mimeType?: string) {
@@ -278,10 +328,12 @@ export function mapGoUserToApiUser(
   const fullName = isServiceNotice
     ? (u.nickname || '发电报 服务通知').trim()
     : (rawRemark || (u.nickname || u.username || u.uid).trim());
-  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
-  if (avatarPhotoId && u.avatar_url) {
-    registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
+  const videoAvatarUrl = u.avatar_video_url || (isVideoAvatarUrl(u.avatar_url) ? u.avatar_url : undefined);
+  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl);
+  if (avatarPhotoId && (u.avatar_url || videoAvatarUrl)) {
+    registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url, videoAvatarUrl);
   }
+  const profilePhoto = buildAvatarApiPhoto(avatarPhotoId, videoAvatarUrl, u.avatar_video_start_ts);
 
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
   const isFriend = !isSelf && !isServiceNotice && (
@@ -301,6 +353,7 @@ export function mapGoUserToApiUser(
     isContact: isFriend ? true : undefined,
     isVerified: isServiceNotice || isAdmin ? true : undefined,
     isSupport: isServiceNotice ? true : undefined,
+    isPremium: isSelf || Boolean(videoAvatarUrl || u.has_video_avatar) ? true : undefined,
     isUsernameLocked: !isAdmin && Boolean((u as GoUser).username_locked) ? true : undefined,
     fdbRole: role || undefined,
     type: 'userTypeRegular',
@@ -355,6 +408,7 @@ export function mapGoUserToApiUser(
   const fullInfo: ApiUserFullInfo = {
     bio: isServiceNotice ? (u.bio || '发电报官方服务通知与安全提醒') : (u.bio || ''),
     hasPinnedStories: false,
+    ...(profilePhoto ? { profilePhoto } : {}),
     ...(birthday ? { birthday } : {}),
     ...(trimmedNote !== undefined
       ? { note: trimmedNote ? { text: trimmedNote, entities: [] } : undefined }
@@ -373,9 +427,10 @@ export function mapGoUserToPrivateChat(
   const isServiceNotice = isServiceNotificationsUid(u.uid);
   const tgId = goUserIdToTgId(u.uid);
   const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
-  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url);
-  if (avatarPhotoId && u.avatar_url) {
-    registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url);
+  const videoAvatarUrl = u.avatar_video_url || (isVideoAvatarUrl(u.avatar_url) ? u.avatar_url : undefined);
+  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl);
+  if (avatarPhotoId && (u.avatar_url || videoAvatarUrl)) {
+    registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url, videoAvatarUrl);
   }
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
   const remark = !isServiceNotice ? ((u as GoUser).contact_remark || (u as GoContact).remark || '') : '';
@@ -439,10 +494,12 @@ export function mapGoGroupToApiChat(
   const kind = g.kind || 'group';
   const isChannel = kind === 'channel';
   const isForum = kind === 'forum';
-  const avatarPhotoId = buildVersionedAvatarId('gav', tgId, g.avatar_url);
-  if (avatarPhotoId && g.avatar_url) {
-    registerAvatarUrls(tgId, avatarPhotoId, g.avatar_url);
+  const videoAvatarUrl = g.avatar_video_url || (isVideoAvatarUrl(g.avatar_url) ? g.avatar_url : undefined);
+  const avatarPhotoId = buildVersionedAvatarId('gav', tgId, g.avatar_url || videoAvatarUrl);
+  if (avatarPhotoId && (g.avatar_url || videoAvatarUrl)) {
+    registerAvatarUrls(tgId, avatarPhotoId, g.avatar_url, videoAvatarUrl);
   }
+  const profilePhoto = buildAvatarApiPhoto(avatarPhotoId, videoAvatarUrl, g.avatar_video_start_ts);
   const groupColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
 
   const membersCount = g.member_count ?? g.member_uids?.length ?? 1;
@@ -496,6 +553,7 @@ export function mapGoGroupToApiChat(
   const fullInfo: ApiChatFullInfo = {
     about: [g.description, g.announcement ? `公告：${g.announcement}` : ''].filter(Boolean).join('\n'),
     hasPinnedStories: false,
+    ...(profilePhoto ? { profilePhoto } : {}),
     members,
     canViewMembers: !g.participants_hidden || isAdmin,
     areParticipantsHidden: g.participants_hidden || undefined,
@@ -790,7 +848,9 @@ export function mapGoAuditMessageToApiMessage(
     payload = { text: msg.payload_json || '' };
   }
 
-  const tgMsgId = goMsgIdToTgNum(tgChatId, msg.message_id, msg.created_at || payload.sent_at);
+  const rawServerTgId = Number(msg.tg_msg_id || payload.tg_msg_id || 0);
+  const serverTgMsgId = Number.isSafeInteger(rawServerTgId) && rawServerTgId > 0 ? rawServerTgId : undefined;
+  const tgMsgId = goMsgIdToTgNum(tgChatId, msg.message_id, msg.created_at || payload.sent_at, serverTgMsgId);
   const senderTgId = msg.from_uid ? goUserIdToTgId(msg.from_uid) : undefined;
   const isOutgoing = Boolean(currentUid && msg.from_uid === currentUid);
   const date = isoToUnixSec(msg.created_at || payload.sent_at);
@@ -1001,10 +1061,12 @@ export function mapGoAuditMessageToApiMessage(
 
   let replyInfo: ApiMessage['replyInfo'];
   if (payload.reply_to_msg_id) {
+    const rawReplyTgId = Number(payload.reply_to_tg_msg_id || 0);
     const replyNum = goMsgIdToTgNum(
       tgChatId,
       String(payload.reply_to_msg_id),
       payload.reply_to_created_at || undefined,
+      Number.isSafeInteger(rawReplyTgId) && rawReplyTgId > 0 ? rawReplyTgId : undefined,
     );
     replyInfo = {
       type: 'message',

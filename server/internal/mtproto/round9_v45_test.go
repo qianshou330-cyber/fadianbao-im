@@ -346,7 +346,10 @@ func TestRound9MTProtoMediaPipelineGroupBanForwardRecalledAndStrangerDM(t *testi
 		t.Fatalf("expected kicked user blocked from rejoining with USER_BANNED_IN_CHANNEL, got %v", err)
 	}
 
-	// 4. Forwarding recalled messages is blocked & editing recalled message is blocked
+	// 4. Forwarding recalled messages is blocked & editing recalled message is blocked (under keep_with_notice mode)
+	sysR9, _ := st.GetSettings(ctx)
+	sysR9.AntiRecallMode = models.AntiRecallModeKeepWithNotice
+	_ = st.UpdateSettings(ctx, sysR9)
 	dmPeer := &tg.InputPeerUser{UserID: u2TGID, AccessHash: gw.idMap.AccessHash("user", u2TGID)}
 	sentRes, err := callRPC(t, gw, s1, &tg.MessagesSendMessageRequest{Peer: dmPeer, Message: "will recall", RandomID: 778899})
 	if err != nil {

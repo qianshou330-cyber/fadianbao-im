@@ -19627,13 +19627,97 @@
     "plural": false,
     "zh": "取消拉黑"
   },
+  "lng_unconfirmed_auth_confirm": {
+    "plural": false,
+    "zh": "是的，是我本人"
+  },
+  "lng_unconfirmed_auth_confirmed": {
+    "plural": false,
+    "zh": "登录已确认！"
+  },
+  "lng_unconfirmed_auth_confirmed_bot": {
+    "plural": false,
+    "zh": "连接已确认！"
+  },
+  "lng_unconfirmed_auth_confirmed_bot_message": {
+    "plural": false,
+    "zh": "您可以随时在 {link} 中管理已授权的设备。"
+  },
+  "lng_unconfirmed_auth_confirmed_message": {
+    "plural": false,
+    "zh": "您可以随时在 {link} 中管理所有活跃会话。"
+  },
+  "lng_unconfirmed_auth_connections": {
+    "plural": true,
+    "zh": "{count} 个连接"
+  },
+  "lng_unconfirmed_auth_connections_allowed": {
+    "plural": false,
+    "zh": "已允许"
+  },
+  "lng_unconfirmed_auth_connections_denied": {
+    "plural": false,
+    "zh": "已拒绝"
+  },
+  "lng_unconfirmed_auth_denied_multiple": {
+    "plural": false,
+    "zh": "已阻止来自 {country} 等地的多次登录尝试。"
+  },
+  "lng_unconfirmed_auth_denied_single": {
+    "plural": false,
+    "zh": "已阻止来自 {country} 的登录尝试。"
+  },
+  "lng_unconfirmed_auth_denied_single_bot": {
+    "plural": false,
+    "zh": "已阻止来自 {country} 的机器人连接尝试。"
+  },
+  "lng_unconfirmed_auth_denied_title": {
+    "plural": true,
+    "zh": "已终止 {count} 个可疑会话"
+  },
+  "lng_unconfirmed_auth_denied_title_bot": {
+    "plural": false,
+    "zh": "已终止可疑机器人连接"
+  },
+  "lng_unconfirmed_auth_denied_warning": {
+    "plural": false,
+    "zh": "为了保护您的发电报账号安全，建议立即修改密码并开启两步验证。"
+  },
+  "lng_unconfirmed_auth_denied_warning_bot": {
+    "plural": false,
+    "zh": "如非本人授权，建议立即前往发电报设置检查关联服务与密码安全。"
+  },
   "lng_unconfirmed_auth_deny": {
     "plural": false,
     "zh": "不是我本人！"
   },
+  "lng_unconfirmed_auth_multiple": {
+    "plural": true,
+    "zh": "检测到您的账号有 {count} 次新设备登录。是您本人操作吗？"
+  },
+  "lng_unconfirmed_auth_multiple_from": {
+    "plural": true,
+    "zh": "检测到您的账号有 {count} 次来自 {country} 的新设备登录。是您本人操作吗？"
+  },
+  "lng_unconfirmed_auth_review_failed": {
+    "plural": false,
+    "zh": "无法处理该登录验证请求，请稍后重试。"
+  },
+  "lng_unconfirmed_auth_single": {
+    "plural": false,
+    "zh": "检测到您的账号在新设备登录：{from}，{country}。是您本人操作吗？"
+  },
+  "lng_unconfirmed_auth_single_bot": {
+    "plural": false,
+    "zh": "检测到 {bot} 在新设备连接：{from}。是您本人操作吗？"
+  },
   "lng_unconfirmed_auth_title": {
     "plural": false,
     "zh": "有人刚刚登录了您的账号！"
+  },
+  "lng_unconfirmed_auth_title_bot": {
+    "plural": false,
+    "zh": "检测到新的机器人连接！"
   },
   "lng_unlock_tags": {
     "plural": false,

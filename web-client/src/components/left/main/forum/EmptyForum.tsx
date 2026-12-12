@@ -3,6 +3,7 @@ import { getActions, withGlobal } from '../../../../global';
 
 import type { ApiSticker } from '../../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../../api/fadianbao/featureFlags';
 import { getHasAdminRight } from '../../../../global/helpers';
 import { selectAnimatedEmoji, selectChat } from '../../../../global/selectors';
 import buildClassName from '../../../../util/buildClassName';
@@ -32,6 +33,8 @@ const EmptyForum = ({
   chatId, animatedEmoji, canManageTopics,
 }: OwnProps & StateProps) => {
   const { openCreateTopicPanel } = getActions();
+  const { isAllowed } = useFdbFeatureFlags();
+  const allowForumTopics = isAllowed('allow_forum_topics');
 
   const lang = useLang();
 
@@ -50,7 +53,7 @@ const EmptyForum = ({
       <p className={buildClassName(styles.description, styles.centered)} dir="auto">
         {lang('ChatListEmptyTopicsDescription')}
       </p>
-      {canManageTopics && (
+      {canManageTopics && allowForumTopics && (
         <Button
           ripple={!isMobile}
           fluid

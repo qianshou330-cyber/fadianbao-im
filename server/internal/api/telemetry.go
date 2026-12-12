@@ -239,7 +239,27 @@ func (s *Server) handleTelemetryReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Module 5: Keep telemetry alerts strictly in the Admin Console (telemetry_issues);
+	// Round 10: Mirror client telemetry into unified inspector_findings (zero 777000 noise!).
+	_, _, _ = s.store.UpsertInspectorFinding(r.Context(), &models.InspectorFinding{
+		Fingerprint:       "telemetry:" + fp,
+		ProbeKey:          "client_telemetry",
+		Severity:          severity,
+		Category:          category,
+		Title:             fmt.Sprintf("[%s] %s", strings.ToUpper(platform), truncateUTF8(scrubbedMsg, 120)),
+		Summary:           scrubbedMsg,
+		RootCause:         suggestedFix,
+		AffectedPlatforms: platform,
+		RepairAction:      "",
+		Status:            "open",
+		SampleJSON: mustMarshalSample(map[string]any{
+			"platform":      platform,
+			"app_version":   appVer,
+			"route_hint":    scrubbedRoute,
+			"hot_updatable": hotUpdatable,
+		}),
+	})
+
+	// Module 5: Keep telemetry alerts strictly in the Admin Console (telemetry_issues & inspector_findings);
 	// NEVER pollute 777000 official user chats with automated crash/spike noise.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,

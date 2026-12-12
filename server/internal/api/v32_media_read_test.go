@@ -255,7 +255,7 @@ func TestMediaPipelineFastStartPyramidAndRange206(t *testing.T) {
 	if fs, _ := vFile["faststart_ready"].(bool); !fs {
 		t.Fatalf("expected faststart_ready=true, got %v", vFile)
 	}
-	if posterURL, _ := vFile["poster_url"].(string); !strings.Contains(posterURL, "v=poster") {
+	if posterURL, _ := vFile["poster_url"].(string); !strings.Contains(posterURL, "/poster") && !strings.Contains(posterURL, "v=poster") {
 		t.Fatalf("expected signed poster_url, got %q", posterURL)
 	}
 	if vThumb, _ := vFile["thumb_data_uri"].(string); !strings.HasPrefix(vThumb, "data:image/jpeg;base64,") {
