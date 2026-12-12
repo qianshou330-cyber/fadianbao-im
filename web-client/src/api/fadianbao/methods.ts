@@ -1778,14 +1778,24 @@ export async function dispatchFdbMethod(
       };
 
       const limit = Math.min(Number(p?.limit || 40), 200);
+      const addOffsetVal = Number(p?.addOffset || 0);
       let cursorQuery = '';
+      let isAroundAnchor = false;
+      let aroundAnchorDate = 0;
       if (p?.offsetId) {
         const anchorMsg = fdbClient.messagesByChatTgId.get(chat.id)?.get(Number(p.offsetId));
         if (anchorMsg?.date) {
-          if (p?.addOffset && Number(p.addOffset) < 0) {
+          // Telegram Web-A addOffset conventions (see src/global/actions/api/messages.ts):
+          // - LoadMoreDirection.Backwards: addOffset = -1 (or 0) -> older messages including/before anchor
+          // - LoadMoreDirection.Around:    addOffset = -(round(slice/2) + 1) -> messages around anchor
+          // - LoadMoreDirection.Forwards:  addOffset = -(slice + 1) (<= -(limit - 2)) -> strictly newer messages
+          if (addOffsetVal <= -(limit - 2)) {
             cursorQuery = `&after_ts=${anchorMsg.date}`;
+          } else if (addOffsetVal < -2) {
+            isAroundAnchor = true;
+            aroundAnchorDate = anchorMsg.date;
           } else {
-            cursorQuery = `&before_ts=${anchorMsg.date}`;
+            cursorQuery = `&before_ts=${anchorMsg.date + (addOffsetVal === -1 ? 1 : 0)}`;
           }
         }
       }
@@ -1809,19 +1819,49 @@ export async function dispatchFdbMethod(
       }
 
       // Single-RTT /api/v1/channels/bootstrap for initial chat open (messages + pins + scheduled in 1 RTT!)
-      const endpoint = isInitialLoad
-        ? `/api/v1/channels/bootstrap?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}`
-        : `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}${cursorQuery}`;
-
+      const baseHistoryUrl = `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`;
       let networkFailed = false;
-      const res = await fdbClient.apiFetch<{
+      let res: {
         messages?: GoAuditMessage[];
         pins?: GoPinnedMessage[];
         anti_recall_policy?: string;
-      }>(endpoint).catch(() => {
-        networkFailed = true;
-        return { messages: [] as GoAuditMessage[] };
-      });
+      };
+      if (isAroundAnchor && aroundAnchorDate > 0) {
+        const halfLimit = Math.min(Math.max(Math.ceil(limit / 2) + 5, 20), 200);
+        const [olderRes, newerRes] = await Promise.all([
+          fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string }>(
+            `${baseHistoryUrl}&limit=${limit}&before_ts=${aroundAnchorDate + 1}`,
+          ).catch(() => {
+            networkFailed = true;
+            return { messages: [] as GoAuditMessage[] };
+          }),
+          fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string }>(
+            `${baseHistoryUrl}&limit=${halfLimit}&after_ts=${aroundAnchorDate}`,
+          ).catch(() => ({ messages: [] as GoAuditMessage[] })),
+        ]);
+        const mergedMap = new Map<string, GoAuditMessage>();
+        for (const m of (olderRes?.messages || [])) mergedMap.set(m.message_id, m);
+        for (const m of (newerRes?.messages || [])) mergedMap.set(m.message_id, m);
+        const merged = Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
+        );
+        res = {
+          messages: merged,
+          anti_recall_policy: olderRes?.anti_recall_policy || newerRes?.anti_recall_policy,
+        };
+      } else {
+        const endpoint = isInitialLoad
+          ? `/api/v1/channels/bootstrap?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}`
+          : `${baseHistoryUrl}&limit=${limit}${cursorQuery}`;
+        res = await fdbClient.apiFetch<{
+          messages?: GoAuditMessage[];
+          pins?: GoPinnedMessage[];
+          anti_recall_policy?: string;
+        }>(endpoint).catch(() => {
+          networkFailed = true;
+          return { messages: [] as GoAuditMessage[] };
+        });
+      }
 
       if (res?.anti_recall_policy) {
         fdbClient.antiRecallPolicy = res.anti_recall_policy;
