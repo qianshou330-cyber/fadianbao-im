@@ -238,6 +238,8 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
 	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
 	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
+	r.Get("/api/v1/media/{fileID}/{variant}", s.handleMediaDownload)
+	r.Head("/api/v1/media/{fileID}/{variant}", s.handleMediaDownload)
 	r.Get("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Head("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Get("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
@@ -2488,11 +2490,17 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	fileID := chi.URLParam(r, "fileID")
-	rawV := r.URL.Query().Get("v")
+	rawV := chi.URLParam(r, "variant")
+	if rawV == "" {
+		rawV = r.URL.Query().Get("v")
+	}
 	if rawV == "" {
 		rawV = r.URL.Query().Get("variant")
 	}
 	variant := strings.ToLower(strings.TrimSpace(rawV))
+	if variant == "orig" {
+		variant = ""
+	}
 	if variant != "" && variant != "m" && variant != "x" && variant != "poster" {
 		variant = ""
 	}

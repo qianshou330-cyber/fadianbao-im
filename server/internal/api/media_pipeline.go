@@ -122,10 +122,11 @@ func (s *Server) signMediaURL(fileID, variant string) string {
 	exp := ((time.Now().Unix() / mediaSigBucketSeconds) + 2) * mediaSigBucketSeconds
 	sig := computeMediaMAC(s.cfg.JWTSecret, fileID, variant, exp)
 	base := s.mediaBaseURL() + "/api/v1/media/" + fileID
-	if variant != "" {
-		return fmt.Sprintf("%s?v=%s&exp=%d&sig=%s", base, variant, exp, sig)
+	pathVariant := variant
+	if pathVariant == "" {
+		pathVariant = "orig"
 	}
-	return fmt.Sprintf("%s?exp=%d&sig=%s", base, exp, sig)
+	return fmt.Sprintf("%s/%s?exp=%d&sig=%s", base, pathVariant, exp, sig)
 }
 
 func (s *Server) verifyMediaSignature(fileID, variant, expStr, sig string) bool {

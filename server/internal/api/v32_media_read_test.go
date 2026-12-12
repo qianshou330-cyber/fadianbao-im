@@ -185,10 +185,10 @@ func TestMediaPipelineFastStartPyramidAndRange206(t *testing.T) {
 	if !strings.HasPrefix(thumbURI, "data:image/jpeg;base64,") || len(thumbURI) > 4096 {
 		t.Fatalf("unexpected thumb_data_uri len=%d", len(thumbURI))
 	}
-	if !strings.Contains(previewURL, "v=m") || !strings.Contains(previewURL, "sig=") {
+	if !strings.Contains(previewURL, "/m?") || !strings.Contains(previewURL, "sig=") {
 		t.Fatalf("expected signed m preview_url, got %q", previewURL)
 	}
-	if !strings.Contains(displayURL, "v=x") || !strings.Contains(displayURL, "sig=") {
+	if !strings.Contains(displayURL, "/x?") || !strings.Contains(displayURL, "sig=") {
 		t.Fatalf("expected signed x display_url, got %q", displayURL)
 	}
 	if int(fileObj["width"].(float64)) != 1920 || int(fileObj["height"].(float64)) != 1080 {

@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '3.4.1';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.5.0';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v3.4.1：语音播放防卡死、禁加好友与群防互加、头像昵称实时同步、一键热更新与贴纸秒开优化',
+          changelog: 'v4.5.0：原设备永久在线与777000站内验证码、拒绝新设备跨端秒踢、微信风全屏/浮窗小程序、管理后台官方通知群发、中国大陆图片/视频CDN加速与封面转码、签名路由抗攻击切线、管理员语音通话提醒上线',
         }, null, 2),
       });
     },
