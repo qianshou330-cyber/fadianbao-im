@@ -57,8 +57,8 @@ const CORE_COMPONENTS: { key: string; label: string; aliases: string[] }[] = [
   { key: 'api', label: 'API', aliases: ['api', 'http', 'http_api', 'rest', 'backend'] },
   { key: 'websocket', label: 'WebSocket', aliases: ['ws', 'websocket', 'wshub', 'realtime'] },
   { key: 'mtproto', label: 'MTProto', aliases: ['mtproto', 'tcp', 'mtproto_gateway'] },
-  { key: 'oss', label: 'OSS 小程序托管', aliases: ['oss', 'oss_miniapps', 'miniapp_oss', 'miniapps_oss', 'static_oss'] },
-  { key: 'esa', label: 'ESA 加速', aliases: ['esa', 'cdn', 'esa_edge', 'edge', 'edge_cdn'] },
+  { key: 'oss', label: 'OSS 小程序托管', aliases: ['oss', 'oss_hosting', 'oss_miniapps', 'miniapp_oss', 'miniapps_oss', 'static_oss'] },
+  { key: 'esa', label: 'ESA 加速', aliases: ['esa', 'cdn', 'cdn_base_url', 'media_cdn_base_url', 'esa_edge', 'edge', 'edge_cdn'] },
 ];
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -79,13 +79,24 @@ const ISSUE_STATUS_LABELS: Record<string, string> = {
 
 function normalizeStatus(status?: HealthStatusLevel, ok?: boolean): 'healthy' | 'degraded' | 'down' | 'unknown' {
   const s = String(status || '').toLowerCase().trim();
-  if (s === 'healthy' || s === 'ok' || s === 'up' || s === 'pass' || s === 'passed' || s === 'normal') {
+  if (
+    s === 'healthy' ||
+    s === 'ok' ||
+    s === 'up' ||
+    s === 'pass' ||
+    s === 'passed' ||
+    s === 'normal' ||
+    s === 'enabled' ||
+    s === 'configured' ||
+    s === 'active' ||
+    s.startsWith('https://')
+  ) {
     return 'healthy';
   }
   if (s === 'degraded' || s === 'warn' || s === 'warning' || s === 'slow' || s === 'partial') {
     return 'degraded';
   }
-  if (s === 'down' || s === 'fail' || s === 'failed' || s === 'error' || s === 'critical' || s === 'unhealthy') {
+  if (s === 'down' || s === 'fail' || s === 'failed' || s === 'error' || s === 'critical' || s === 'unhealthy' || s === 'disabled') {
     return 'down';
   }
   if (ok === true) return 'healthy';
