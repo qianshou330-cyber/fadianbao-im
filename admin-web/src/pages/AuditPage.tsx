@@ -1,13 +1,75 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldAlert, Search, Download, RefreshCw } from 'lucide-react';
+import { ShieldAlert, Search, Download, RefreshCw, AlertCircle } from 'lucide-react';
 import { AdminApiClient, AuditMessage } from '../api';
 
-function extractText(payloadJson: string): string {
+const MSG_TYPE_LABELS: Record<string, string> = {
+  '1': '[文本]',
+  text: '[文本]',
+  '2': '[图片]',
+  image: '[图片]',
+  photo: '[图片]',
+  '3': '[语音]',
+  voice: '[语音]',
+  audio: '[音频]',
+  '4': '[视频]',
+  video: '[视频]',
+  '5': '[文件]',
+  file: '[文件]',
+  document: '[文件]',
+  '6': '[位置]',
+  location: '[位置]',
+  '7': '[贴纸]',
+  sticker: '[贴纸]',
+  gif: '[动图 GIF]',
+  '8': '[通话记录]',
+  call: '[通话记录]',
+  '9': '[系统消息]',
+  system: '[系统消息]',
+  '10': '[投票]',
+  poll: '[投票]',
+  '11': '[待办清单]',
+  todo: '[待办清单]',
+  '12': '[名片]',
+  contact: '[名片]',
+};
+
+function extractText(payloadJson: string, fallbackType?: number): string {
   try {
-    const p = JSON.parse(payloadJson);
-    return p.text || p.file_name || `[消息类型 ${p.type ?? '?'}]`;
+    const p = JSON.parse(payloadJson || '{}');
+    const rawType = p.type ?? p.msg_type ?? fallbackType;
+    const typeKey = rawType !== undefined && rawType !== null ? String(rawType).toLowerCase() : '';
+    const typeLabel = MSG_TYPE_LABELS[typeKey] || '[媒体/消息]';
+
+    const snippet = String(
+      p.text
+      || p.content
+      || p.caption
+      || p.message
+      || p.summary
+      || p.question
+      || p.title
+      || p.notice
+      || '',
+    ).trim();
+    const fileName = String(p.file_name || p.fileName || p.filename || '').trim();
+    const emoji = String(p.emoji || '').trim();
+
+    if (snippet && typeKey && typeKey !== '1' && typeKey !== 'text') {
+      return `${typeLabel} ${snippet}`;
+    }
+    if (snippet) return snippet;
+    if (fileName) return `${typeLabel} ${fileName}`;
+    if (emoji && (typeKey === '7' || typeKey === 'sticker')) return `${typeLabel} ${emoji}`;
+    if (p.mime_type) {
+      const mt = String(p.mime_type).toLowerCase();
+      if (mt.startsWith('image/gif')) return '[动图 GIF]';
+      if (mt.startsWith('image/')) return '[图片]';
+      if (mt.startsWith('video/')) return '[视频]';
+      if (mt.startsWith('audio/')) return '[语音]';
+    }
+    return typeLabel;
   } catch {
-    return payloadJson;
+    return (payloadJson || '').trim() || '[消息内容]';
   }
 }
 
@@ -16,9 +78,11 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
   const [messages, setMessages] = useState<AuditMessage[]>([]);
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
 
   const load = async (activeTab = tab, query = q) => {
     setLoading(true);
+    setErrorMsg('');
     try {
       if (activeTab === 'recalled') {
         const res = await client.listRecalledAudit(200);
@@ -27,6 +91,8 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
         const res = await client.searchMessages(query);
         setMessages(res.messages || []);
       }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载消息审计记录失败，请稍后重试');
     } finally {
       setLoading(false);
     }
@@ -38,10 +104,12 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
 
   const exportJson = () => {
     const blob = new Blob([JSON.stringify(messages, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `fadianbao-audit-${tab}-${Date.now()}.json`;
     a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
   };
 
   return (
@@ -59,6 +127,13 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
           导出 JSON 审计包
         </button>
       </div>
+
+      {errorMsg && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-3">
         <div className="inline-flex p-1 rounded-xl bg-slate-900 border border-slate-800">
@@ -92,16 +167,18 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
               />
             </div>
             <button
+              disabled={loading}
               onClick={() => void load('all', q)}
-              className="px-3 py-2 rounded-xl bg-slate-800 text-slate-200 text-sm cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm cursor-pointer disabled:opacity-50"
             >
               查询
             </button>
           </div>
         )}
         <button
+          disabled={loading}
           onClick={() => void load(tab, q)}
-          className="px-3 py-2 rounded-xl bg-slate-800 text-slate-300 text-sm inline-flex items-center gap-1.5 cursor-pointer"
+          className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           刷新
@@ -109,48 +186,50 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
       </div>
 
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
-        <table className="w-full text-left text-sm">
-          <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
-            <tr>
-              <th className="px-4 py-3">发送人 UID</th>
-              <th className="px-4 py-3">会话频道</th>
-              <th className="px-4 py-3">原始消息内容</th>
-              <th className="px-4 py-3">状态</th>
-              <th className="px-4 py-3">发送时间</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {messages.map((m) => (
-              <tr key={m.message_id} className="hover:bg-slate-800/30">
-                <td className="px-4 py-3 font-mono text-xs text-sky-300">{m.from_uid}</td>
-                <td className="px-4 py-3 font-mono text-xs text-slate-400">{m.channel_id}</td>
-                <td className="px-4 py-3 text-slate-100 max-w-md break-words">
-                  {extractText(m.payload_json)}
-                </td>
-                <td className="px-4 py-3">
-                  {m.is_recalled ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 text-xs font-medium">
-                      <ShieldAlert className="w-3 h-3" />
-                      已撤回 · 原文已留存
-                    </span>
-                  ) : (
-                    <span className="text-xs text-slate-500">正常</span>
-                  )}
-                </td>
-                <td className="px-4 py-3 text-xs text-slate-400">
-                  {new Date(m.created_at).toLocaleString()}
-                </td>
-              </tr>
-            ))}
-            {messages.length === 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm min-w-[680px]">
+            <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
               <tr>
-                <td colSpan={5} className="px-4 py-10 text-center text-slate-500 text-sm">
-                  暂无符合条件的审计记录
-                </td>
+                <th className="px-4 py-3">发送人 UID</th>
+                <th className="px-4 py-3">会话频道</th>
+                <th className="px-4 py-3">原始消息内容</th>
+                <th className="px-4 py-3">状态</th>
+                <th className="px-4 py-3">发送时间</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {messages.map((m) => (
+                <tr key={m.message_id} className="hover:bg-slate-800/30">
+                  <td className="px-4 py-3 font-mono text-xs text-sky-300">{m.from_uid}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-400">{m.channel_id}</td>
+                  <td className="px-4 py-3 text-slate-100 max-w-md break-words">
+                    {extractText(m.payload_json, (m as unknown as { msg_type?: number }).msg_type)}
+                  </td>
+                  <td className="px-4 py-3">
+                    {m.is_recalled ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 text-xs font-medium">
+                        <ShieldAlert className="w-3 h-3" />
+                        已撤回 · 原文已留存
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-500">正常</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">
+                    {new Date(m.created_at).toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+              {messages.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-10 text-center text-slate-500 text-sm">
+                    暂无符合条件的审计记录
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

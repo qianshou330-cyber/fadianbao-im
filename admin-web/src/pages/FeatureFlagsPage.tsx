@@ -15,7 +15,7 @@ import {
   Sparkles,
   Radio,
   Languages,
-  Save,
+  AlertCircle,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -210,7 +210,13 @@ const CATEGORIES: {
   { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
-export default function FeatureFlagsPage({ client }: { client: AdminApiClient }) {
+export default function FeatureFlagsPage({
+  client,
+  onJumpToPolicies,
+}: {
+  client: AdminApiClient;
+  onJumpToPolicies?: () => void;
+}) {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [flags, setFlags] = useState<FeatureFlags>({ ...DEFAULT_FEATURE_FLAGS });
   const [voiceCallPolicy, setVoiceCallPolicy] = useState<VoiceCallPolicy>('admin_to_member');
@@ -222,6 +228,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
   const [query, setQuery] = useState('');
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const savingRef = useRef(false);
   const [toast, setToast] = useState('');
 
@@ -234,6 +241,7 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
 
   const load = async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const res = await client.getSettings();
       const resolvedPolicy = resolveVoiceCallPolicy(res.settings);
@@ -251,6 +259,8 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : '加载功能总控配置失败，请稍后重试');
     } finally {
       setLoading(false);
     }
@@ -294,8 +304,15 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         anti_recall_policy: 'all_users',
         broadcast_policy: 'all_users',
       };
+      // Normalize anti_recall_policy when anti-recall protection is active so backend does not ignore it
+      const normalizedAntiRecallPolicy =
+        (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
+        (!baseSettings.anti_recall_policy || baseSettings.anti_recall_policy === 'disabled')
+          ? 'all_users'
+          : baseSettings.anti_recall_policy;
       const res = await client.updateSettings({
         ...baseSettings,
+        anti_recall_policy: normalizedAntiRecallPolicy,
         voice_call_policy: effectiveVoicePolicy,
         anti_recall_mode: effectiveAntiRecallMode,
         admin_bypass_flags: nextBypass,
@@ -379,6 +396,9 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         next[item.key] = enable;
       }
     }
+    if (catId === 'security') {
+      next.allow_message_recall = enable;
+    }
     const nextVoicePolicy: VoiceCallPolicy | undefined =
       catId === 'calls' ? (enable ? 'all_users' : 'disabled') : undefined;
     const nextAntiRecall: AntiRecallMode | undefined =
@@ -393,15 +413,6 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
       nextVoicePolicy,
       nextAntiRecall,
     );
-  };
-
-  const saveTranslateConfig = (e: React.FormEvent) => {
-    e.preventDefault();
-    void persist(flags, adminBypass, 'translate_engine', '消息翻译引擎配置已更新', {
-      translate_api_url: translateUrl.trim(),
-      translate_api_key: translateKey.trim(),
-      translate_model: translateModel.trim(),
-    });
   };
 
   const applyPresetAllOn = () => {
@@ -489,6 +500,12 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
@@ -816,76 +833,47 @@ export default function FeatureFlagsPage({ client }: { client: AdminApiClient })
         )}
       </div>
 
-      {/* Translation Engine Configuration Card */}
-      <form
-        onSubmit={saveTranslateConfig}
-        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-          <div className="flex items-center gap-2.5">
-            <Languages className="w-4 h-4 text-sky-400" />
-            <div>
-              <h3 className="text-sm font-semibold text-white">消息翻译引擎配置</h3>
-              <p className="text-xs text-slate-500">
-                默认零密钥启用内置翻译引擎；如需大模型精准多语翻译，可填写兼容 OpenAI / DeepSeek / LibreTranslate 的上游接口（API Key 仅存服务端，绝不下发客户端）。
-              </p>
+      {/* Translation Engine Summary Card (full editor + live tester lives in 安全策略与邀请码) */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <Languages className="w-5 h-5 text-sky-400 mt-0.5 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-sm font-semibold text-white">消息翻译引擎状态</h3>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                  translateUrl.trim()
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                {translateUrl.trim() ? '自定义 AI 上游引擎' : '内置零密钥引擎'}
+              </span>
+              {(settings?.translate_api_key_configured || translateKey.trim()) && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                  API Key 已配置
+                </span>
+              )}
+              {translateModel.trim() && (
+                <code className="text-[11px] text-slate-400">{translateModel.trim()}</code>
+              )}
             </div>
-          </div>
-          <span
-            className={`px-2.5 py-1 rounded-full text-[11px] font-medium ${
-              translateUrl.trim()
-                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                : 'bg-slate-800 text-slate-300'
-            }`}
-          >
-            {translateUrl.trim() ? '自定义上游引擎' : '内置零密钥引擎'}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">上游接口 URL（留空使用内置引擎）</label>
-            <input
-              type="text"
-              value={translateUrl}
-              onChange={(e) => setTranslateUrl(e.target.value)}
-              placeholder="https://api.deepseek.com/v1/chat/completions"
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">API Key（服务端保密存储）</label>
-            <input
-              type="password"
-              value={translateKey}
-              onChange={(e) => setTranslateKey(e.target.value)}
-              placeholder="sk-..."
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">模型名称（可选）</label>
-            <input
-              type="text"
-              value={translateModel}
-              onChange={(e) => setTranslateModel(e.target.value)}
-              placeholder="deepseek-chat / gpt-4o-mini"
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
-            />
+            <p className="text-xs text-slate-400 mt-1">
+              翻译引擎密钥配置、模型选择与实时连通性测试已统一收口至「安全策略与邀请码」页面，避免重复配置冲突。
+            </p>
           </div>
         </div>
-
-        <div className="flex justify-end">
+        {onJumpToPolicies && (
           <button
-            type="submit"
-            disabled={isBusy}
-            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            type="button"
+            onClick={onJumpToPolicies}
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
           >
-            <Save className="w-3.5 h-3.5" />
-            保存翻译引擎配置
+            <Languages className="w-3.5 h-3.5" />
+            前往配置与实时测试
           </button>
-        </div>
-      </form>
+        )}
+      </div>
     </div>
   );
 }

@@ -233,20 +233,15 @@
       }
     }
 
-    // Keep the live Mini App iframe mounted and running smoothly offscreen while minimized
+    // Keep the live Mini App iframe mounted at full viewport dimensions offscreen while minimized
     .modal-content {
       pointer-events: none !important;
+      visibility: hidden !important;
 
       position: fixed !important;
       top: 0 !important;
-      left: -9999px !important;
-
-      overflow: hidden !important;
-
-      width: 1px !important;
-      height: 1px !important;
-      margin: 0 !important;
-      padding: 0 !important;
+      left: 0 !important;
+      transform: translate(-200vw, -200vh) !important;
 
       opacity: 0 !important;
     }

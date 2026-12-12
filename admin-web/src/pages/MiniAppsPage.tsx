@@ -115,7 +115,7 @@ const EMPTY_FORM: UpsertMiniAppPayload = {
   title: '',
   short_name: '',
   bot_username: '',
-  url: 'https://',
+  url: '',
   icon_emoji: '🧩',
   icon_svg: '',
   description: '',
@@ -147,6 +147,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<AdminMiniApp | null>(null);
   const [form, setForm] = useState<UpsertMiniAppPayload>(EMPTY_FORM);
+  const [shortNameTouched, setShortNameTouched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
 
@@ -197,6 +198,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
 
   const openCreateModal = () => {
     setEditingItem(null);
+    setShortNameTouched(false);
     setForm({
       ...EMPTY_FORM,
       sort_order: items.length > 0 ? Math.max(...items.map((it) => Number(it.sort_order || 0))) + 10 : 10,
@@ -210,12 +212,13 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
 
   const openEditModal = (item: AdminMiniApp, focusPackageSection = false) => {
     setEditingItem(item);
+    setShortNameTouched(Boolean(item.short_name && item.short_name !== item.title));
     setForm({
       slug: item.slug || '',
       title: item.title || '',
       short_name: item.short_name || item.title || '',
       bot_username: item.bot_username || '',
-      url: item.url || 'https://',
+      url: item.url || '',
       icon_emoji: item.icon_emoji || '🧩',
       icon_svg: item.icon_svg || '',
       description: item.description || '',
@@ -289,7 +292,8 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
         url = fallbackUrl;
       } else {
         const slugForPlaceholder = finalSlug || 'miniapp';
-        url = `https://app.aiwl2027.com/miniapps/${slugForPlaceholder}/index.html`;
+        const baseOrigin = (client.apiBase || (typeof window !== 'undefined' ? window.location.origin : '') || 'https://localhost').replace(/\/+$/, '');
+        url = `${baseOrigin}/miniapps/${slugForPlaceholder}/index.html`;
       }
     }
 
@@ -906,13 +910,14 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                       type="text"
                       required
                       value={form.title}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextTitle = e.target.value;
                         setForm((prev) => ({
                           ...prev,
-                          title: e.target.value,
-                          short_name: prev.short_name || e.target.value,
-                        }))
-                      }
+                          title: nextTitle,
+                          short_name: shortNameTouched ? prev.short_name : nextTitle,
+                        }));
+                      }}
                       placeholder="例如：应用中心"
                       className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-sky-500"
                     />
@@ -935,7 +940,11 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                     <input
                       type="text"
                       value={form.short_name}
-                      onChange={(e) => setForm((prev) => ({ ...prev, short_name: e.target.value }))}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setShortNameTouched(val.length > 0);
+                        setForm((prev) => ({ ...prev, short_name: val }));
+                      }}
                       placeholder="左侧/附件菜单展示名"
                       className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-sky-500"
                     />
@@ -1014,7 +1023,13 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
 
                   <button
                     type="button"
-                    onClick={() => setForm((prev) => ({ ...prev, hosting_mode: 'oss_static' }))}
+                    onClick={() =>
+                      setForm((prev) => ({
+                        ...prev,
+                        hosting_mode: 'oss_static',
+                        url: !editingItem && (!prev.url || prev.url === 'https://' || prev.url === 'http://') ? '' : prev.url,
+                      }))
+                    }
                     className={`p-3 rounded-xl border text-left transition cursor-pointer ${
                       normalizeHostingMode(form.hosting_mode) === 'oss_static'
                         ? 'bg-teal-500/15 border-teal-500/50 text-white'
@@ -1034,15 +1049,19 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">
                     {normalizeHostingMode(form.hosting_mode) === 'oss_static'
-                      ? '主入口页面 URL（上传静态包后可自动更新）'
+                      ? '主入口页面 URL（可留空，上传静态包后自动填充）'
                       : '企业主页面 URL *'}
                   </label>
                   <input
-                    type="url"
+                    type="text"
                     required={normalizeHostingMode(form.hosting_mode) === 'external_url'}
                     value={form.url}
                     onChange={(e) => setForm((prev) => ({ ...prev, url: e.target.value }))}
-                    placeholder="https://example.com"
+                    placeholder={
+                      normalizeHostingMode(form.hosting_mode) === 'oss_static'
+                        ? '可留空，保存并上传 ZIP 静态包后自动生成'
+                        : 'https://example.com'
+                    }
                     className="w-full px-3 py-2 bg-[#0B0D11] border border-slate-800 rounded-xl text-sm text-white font-mono focus:outline-none focus:border-sky-500"
                   />
                 </div>

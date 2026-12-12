@@ -819,6 +819,62 @@ function formatHttpError(status: number, data: Record<string, unknown>, fallback
   return `${fallbackPrefix}（HTTP ${status}）`;
 }
 
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to hidden textarea execCommand('copy') on HTTP origins or restricted contexts
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function isRawIpEndpoint(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+  } catch {
+    return /\b\d{1,3}(\.\d{1,3}){3}\b/.test(rawUrl);
+  }
+}
+
+export function formatClusterNodeLabel(rawUrl: string, fallback = '香港生产集群'): {
+  label: string;
+  masked: boolean;
+} {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return { label: fallback, masked: true };
+  if (isRawIpEndpoint(clean) || /^https?:\/\/(localhost|127\.0\.0\.1)/i.test(clean) || /^wss?:\/\/(localhost|127\.0\.0\.1)/i.test(clean)) {
+    return { label: fallback, masked: true };
+  }
+  try {
+    const u = new URL(clean);
+    return { label: `${fallback} (${u.host})`, masked: false };
+  } catch {
+    return { label: fallback, masked: true };
+  }
+}
+
 export class AdminApiClient {
   private unauthorizedTriggered = false;
 
@@ -901,6 +957,30 @@ export class AdminApiClient {
       throw new Error('服务端返回了非 JSON 响应，请检查反向代理或节点状态');
     }
     return data as T;
+  }
+
+  post<T = Record<string, unknown>>(path: string, body?: unknown, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<T> {
+    return this.req<T>('POST', path, body ?? {}, timeoutMs);
+  }
+
+  async logout(): Promise<void> {
+    if (!this.token) return;
+    try {
+      await this.fetchWithTimeout(
+        this.url('/api/v1/auth/logout'),
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        },
+        3000,
+      );
+    } catch {
+      // Best-effort server session revocation; never block local logout
+    }
   }
 
   static async login(apiBase: string, username: string, password: string): Promise<StoredAdminSession> {
@@ -989,7 +1069,16 @@ export class AdminApiClient {
     if (uids && uids.length) params.set('uids', uids.join(','));
     const headers: Record<string, string> = {};
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const res = await fetch(this.url(`/api/v1/admin/users/export?${params.toString()}`), { headers });
+    const res = await this.fetchWithTimeout(
+      this.url(`/api/v1/admin/users/export?${params.toString()}`),
+      { headers },
+      60_000,
+    );
+    this.handleRefreshHeader(res);
+    if (res.status === 401) {
+      this.triggerUnauthorized();
+      throw new Error('管理员会话已失效，请重新登录');
+    }
     if (!res.ok) {
       let msg = `导出失败（${res.status}）`;
       try {
@@ -1235,7 +1324,7 @@ export class AdminApiClient {
       is_public: raw.is_public !== undefined ? Boolean(raw.is_public) : true,
       is_builtin: inferredBuiltin,
       is_custom_emoji: Boolean(raw.is_custom_emoji || raw.is_emoji),
-      count: typeof raw.count === 'number' ? raw.count : items.length,
+      count: Math.max(typeof raw.count === 'number' ? raw.count : 0, items.length),
       items,
       created_at: raw.created_at,
     };
@@ -1263,19 +1352,17 @@ export class AdminApiClient {
       pushPack(p, false);
     }
 
-    // If /api/v1/admin/stickers only returned DB packs, merge official built-in packs from /api/v1/stickers/packs
-    if (!combined.some((p) => p.is_builtin)) {
-      try {
-        const pubRes = await this.req<{ packs?: StickerPack[] }>('GET', '/api/v1/stickers/packs');
-        for (const p of pubRes.packs || []) {
-          const normalized = this.normalizeStickerPack(p, false);
-          if (normalized.is_builtin) {
-            pushPack(p, true);
-          }
+    // Merge any official built-in packs exposed on /api/v1/stickers/packs (e.g. custom emoji or extra packs)
+    try {
+      const pubRes = await this.req<{ packs?: StickerPack[] }>('GET', '/api/v1/stickers/packs');
+      for (const p of pubRes.packs || []) {
+        const normalized = this.normalizeStickerPack(p, false);
+        if (normalized.is_builtin) {
+          pushPack(p, true);
         }
-      } catch {
-        // Silently ignore if public packs endpoint is unavailable
       }
+    } catch {
+      // Silently ignore if public packs endpoint is unavailable
     }
 
     return { packs: combined };
@@ -1367,6 +1454,7 @@ export class AdminApiClient {
     file: File,
     note?: string,
     onProgress?: (pct: number) => void,
+    timeoutMs = 180_000,
   ): Promise<UploadMiniAppPackageResponse> {
     const form = new FormData();
     form.append('file', file);
@@ -1375,17 +1463,49 @@ export class AdminApiClient {
     }
     const targetUrl = this.url(`/api/v1/admin/mini-apps/${encodeURIComponent(String(id))}/upload-package`);
     return new Promise((resolve, reject) => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
       const xhr = new XMLHttpRequest();
+      let stallTimer: number | undefined;
+      const clearTimer = () => {
+        if (stallTimer !== undefined) {
+          window.clearTimeout(stallTimer);
+          stallTimer = undefined;
+        }
+      };
+      const armTimer = () => {
+        clearTimer();
+        stallTimer = window.setTimeout(() => {
+          controller?.abort();
+          xhr.abort();
+        }, timeoutMs);
+      };
+      if (controller) {
+        controller.signal.addEventListener('abort', () => {
+          try {
+            xhr.abort();
+          } catch {
+            // ignore
+          }
+        });
+      }
       xhr.open('POST', targetUrl, true);
       if (this.token) {
         xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
       }
+      armTimer();
       xhr.upload.onprogress = (ev) => {
+        armTimer();
         if (ev.lengthComputable && onProgress) {
           onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
         }
       };
       xhr.onload = () => {
+        clearTimer();
+        if (xhr.status === 401) {
+          this.triggerUnauthorized();
+          reject(new Error('管理员会话已失效，请重新登录'));
+          return;
+        }
         if (onProgress) onProgress(100);
         let data: UploadMiniAppPackageResponse & { error?: string } = {};
         try {
@@ -1400,7 +1520,12 @@ export class AdminApiClient {
         resolve(data);
       };
       xhr.onerror = () => {
+        clearTimer();
         reject(new Error('静态包上传网络中断，请稍后重试'));
+      };
+      xhr.onabort = () => {
+        clearTimer();
+        reject(new Error(`静态包上传超时（${Math.round(timeoutMs / 1000)}s），请检查网络后重试`));
       };
       xhr.send(form);
     });

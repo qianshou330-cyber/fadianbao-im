@@ -174,20 +174,22 @@ const StickerView = ({
 
   return (
     <>
-      <img
-        ref={thumbRef}
-        src={thumbData}
-        className={buildClassName(
-          styles.thumb,
-          noCrossTransition && styles.noTransition,
-          isThumbOpaque && styles.thumbOpaque,
-          thumbClassName,
-          'sticker-media',
-        )}
-        style={filterStyle}
-        alt=""
-        draggable={false}
-      />
+      {Boolean(thumbData) && (
+        <img
+          ref={thumbRef}
+          src={thumbData}
+          className={buildClassName(
+            styles.thumb,
+            noCrossTransition && styles.noTransition,
+            isThumbOpaque && styles.thumbOpaque,
+            thumbClassName,
+            'sticker-media',
+          )}
+          style={filterStyle}
+          alt=""
+          draggable={false}
+        />
+      )}
       {shouldRenderFullMedia && (isLottie ? (
         <AnimatedSticker
           ref={fullMediaRef as ElementRef<HTMLDivElement>}
@@ -230,7 +232,7 @@ const StickerView = ({
           onEnded={onVideoEnded}
           style={filterStyle}
         />
-      ) : (
+      ) : Boolean(fullMediaData) ? (
         <img
           ref={fullMediaRef as ElementRef<HTMLImageElement>}
           className={buildClassName(styles.media, fullMediaClassName, 'sticker-media')}
@@ -239,7 +241,7 @@ const StickerView = ({
           style={filterStyle}
           draggable={false}
         />
-      ))}
+      ) : undefined)}
     </>
   );
 };

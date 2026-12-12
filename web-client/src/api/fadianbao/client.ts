@@ -54,6 +54,7 @@ import {
   mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
   serverEntitiesToApiEntities,
+  setOnWebPageMapped,
 } from './mappers';
 import { seedMemoryBlob } from '../../util/mediaLoader';
 import { fdbAppUpdater } from './appUpdater';
@@ -115,9 +116,16 @@ class FdbClient {
   private consecutive1006Count = 0;
   private needsMeRetry = false;
   private isSigningOut = false;
+  public voluntaryLogoutInFlight = false;
   private meRefreshTimer?: number;
   private closedManually = false;
   private hasConnectedOnce = false;
+  private pendingClientMsgs = new Map<string, {
+    chatId: string;
+    localId: number;
+    voiceBlob?: Blob;
+    consumedByWs?: boolean;
+  }>();
 
   // v3.1: 16ms RAF batch coalescing queue & viewport presence subscription
   private pendingUpdates: ApiUpdate[] = [];
@@ -140,6 +148,12 @@ class FdbClient {
 
   constructor() {
     this.restoreFromStorage();
+    setOnWebPageMapped((webPage) => {
+      this.enqueueEmit({
+        '@type': 'updateWebPage',
+        webPage,
+      });
+    });
     const fetchIce = async () => {
       const res = await this.apiFetch<{ ice_servers?: RTCIceServer[] }>('/api/v1/calls/ice-servers');
       return res?.ice_servers || [
@@ -170,6 +184,15 @@ class FdbClient {
     });
 
     if (typeof window !== 'undefined') {
+      window.addEventListener('storage', (ev) => {
+        if (ev.key === STORAGE_TOKEN_KEY || ev.key === STORAGE_USER_KEY || ev.key === STORAGE_SESSION_ID_KEY) {
+          this.restoreFromStorage();
+          if (this.currentUser) {
+            this.usersByUid.set(this.currentUser.uid, this.currentUser);
+            fdbFeatureFlags.setCurrentRole(this.currentUser.role);
+          }
+        }
+      });
       window.addEventListener('online', () => {
         if (!this.token) return;
         this.reconnectAttempts = 0;
@@ -195,6 +218,70 @@ class FdbClient {
     }
   }
 
+  public beginVoluntaryLogout() {
+    this.voluntaryLogoutInFlight = true;
+    try {
+      sessionStorage.removeItem(AUTH_NOTICE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  public registerPendingClientMsg(
+    clientMsgId: string,
+    info: { chatId: string; localId: number; voiceBlob?: Blob },
+  ) {
+    if (!clientMsgId) return;
+    this.pendingClientMsgs.set(clientMsgId, { ...info, consumedByWs: false });
+  }
+
+  public getPendingClientMsg(clientMsgId: string) {
+    return this.pendingClientMsgs.get(clientMsgId);
+  }
+
+  public clearPendingClientMsg(clientMsgId: string) {
+    this.pendingClientMsgs.delete(clientMsgId);
+  }
+
+  public syncFromStorageIfNeeded() {
+    try {
+      const storedToken = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
+      if (storedToken && storedToken !== this.token) {
+        this.restoreFromStorage();
+        if (this.currentUser) {
+          this.usersByUid.set(this.currentUser.uid, this.currentUser);
+          fdbFeatureFlags.setCurrentRole(this.currentUser.role);
+          mapGoUserToApiUser(this.currentUser, this.currentUser.uid);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public async hydrateReadOnlySession(onUpdate?: OnApiUpdate) {
+    if (onUpdate && !this.onUpdate) {
+      this.onUpdate = onUpdate;
+    }
+    this.voluntaryLogoutInFlight = false;
+    this.restoreFromStorage();
+    void fdbFeatureFlags.fetchPublicConfig();
+    if (!this.token) return;
+
+    if (this.currentUser) {
+      this.usersByUid.set(this.currentUser.uid, this.currentUser);
+      fdbFeatureFlags.setCurrentRole(this.currentUser.role);
+      mapGoUserToApiUser(this.currentUser, this.currentUser.uid);
+    }
+    // Hydrate HTTP state (idMap / contacts / stickers / feature flags) cleanly without opening a duplicate WS
+    void this.refreshContactsCache();
+    void loadRemoteStickerPacks({
+      force: false,
+      fetcher: () => this.apiFetch('/api/v1/stickers/packs'),
+      baseUrl: getServerBaseUrl(),
+    });
+  }
+
   private restoreFromStorage() {
     try {
       this.token = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
@@ -202,6 +289,8 @@ class FdbClient {
       const rawUser = localStorage.getItem(STORAGE_USER_KEY);
       if (rawUser) {
         this.currentUser = JSON.parse(rawUser) as GoUser;
+      } else if (!this.token) {
+        this.currentUser = undefined;
       }
     } catch {
       // ignore
@@ -434,11 +523,24 @@ class FdbClient {
     return copy;
   }
 
+  private getFormDataApproxBytes(fd: FormData): number {
+    let total = 0;
+    fd.forEach((value) => {
+      if (value instanceof Blob) total += value.size;
+      else total += String(value).length;
+    });
+    return total;
+  }
+
   public async apiFetch<T = any>(path: string, init: RequestInit = {}, overrideBase?: string): Promise<T> {
     const isFormData = init.body instanceof FormData;
-    const timeoutMs = isFormData ? 180000 : 10000;
+    const formDataBytes = isFormData ? this.getFormDataApproxBytes(init.body as FormData) : 0;
+    const isLargeUpload = isFormData && formDataBytes > 5 * 1024 * 1024;
+    const timeoutMs = isFormData
+      ? Math.max(180000, Math.min(1800000, Math.round(formDataBytes / 20000) * 1000))
+      : 10000;
     const method = (init.method || 'GET').toUpperCase();
-    const canAutoFailover = !path.startsWith('http') && (
+    const canAutoFailover = !path.startsWith('http') && !isLargeUpload && (
       isFormData
       || method === 'GET'
       || path.includes('/auth/login')
@@ -468,7 +570,7 @@ class FdbClient {
       if (!canAutoFailover) {
         throw firstErr;
       }
-      // Auto-race all compiled endpoints + beacons to self-heal stale/unreachable routes (including FormData uploads)!
+      // Auto-race all compiled endpoints + beacons to self-heal stale/unreachable routes (small requests only)!
       const best = await discoverHealthyEndpoint().catch(() => undefined);
       const retryBases: string[] = [];
       const addRetryBase = (candidate?: string) => {
@@ -538,7 +640,8 @@ class FdbClient {
     const isAuthRoute = path.includes('/auth/login')
       || path.includes('/auth/register')
       || path.includes('/auth/sms/send')
-      || path.includes('/auth/sms/login-or-register');
+      || path.includes('/auth/sms/login-or-register')
+      || path.includes('/auth/logout');
 
     const isExplicitAccountBanOrFreeze = rawResp.status === 403
       && (errCode === 'ACCOUNT_FROZEN' || errCode === 'ACCOUNT_BANNED');
@@ -547,6 +650,7 @@ class FdbClient {
       (rawResp.status === 401 || isExplicitAccountBanOrFreeze)
       && this.token
       && !isAuthRoute
+      && !this.voluntaryLogoutInFlight
     ) {
       const kickMsg = errCode === 'ACCOUNT_FROZEN'
         ? (data.error || '账号已冻结，请联系客服解冻')
@@ -576,34 +680,194 @@ class FdbClient {
     return data as T;
   }
 
+  private uploadViaXhr(
+    url: string,
+    fd: FormData,
+    fileBytes: number,
+    onProgress?: (fraction: number) => void,
+    abortSignal?: AbortSignal,
+  ): Promise<{ status: number; ok: boolean; text: string; refreshToken?: string; bytesSent: number }> {
+    return new Promise((resolve, reject) => {
+      if (abortSignal?.aborted) {
+        reject(new Error('上传已取消'));
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      // Dynamic stall/inactivity timeout: 90s base, up to 300s for very large >100MB files; resets whenever bytes flow!
+      const stallTimeoutMs = Math.min(300_000, Math.max(90_000, 90_000 + Math.round(fileBytes / (10 * 1024 * 1024)) * 10_000));
+      let stallTimer: number | undefined;
+      let bytesSent = 0;
+      let settled = false;
+
+      const cleanup = () => {
+        if (stallTimer !== undefined) {
+          window.clearTimeout(stallTimer);
+          stallTimer = undefined;
+        }
+        abortSignal?.removeEventListener('abort', handleAbort);
+      };
+
+      const resetStallTimer = () => {
+        if (stallTimer !== undefined) window.clearTimeout(stallTimer);
+        stallTimer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { xhr.abort(); } catch { /* ignore */ }
+          cleanup();
+          reject(new Error('上传连接超时，请检查网络后重试'));
+        }, stallTimeoutMs);
+      };
+
+      const handleAbort = () => {
+        if (settled) return;
+        settled = true;
+        try { xhr.abort(); } catch { /* ignore */ }
+        cleanup();
+        reject(new Error('上传已取消'));
+      };
+
+      abortSignal?.addEventListener('abort', handleAbort);
+
+      xhr.open('POST', url, true);
+      if (this.token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        resetStallTimer();
+        bytesSent = ev.loaded;
+        if (onProgress && ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(0.99, Math.max(0.01, ev.loaded / ev.total)));
+        }
+      };
+
+      xhr.onload = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const refreshToken = xhr.getResponseHeader('X-Fdb-Refresh-Token') || undefined;
+        resolve({
+          status: xhr.status,
+          ok: xhr.status >= 200 && xhr.status < 300,
+          text: xhr.responseText || '',
+          refreshToken,
+          bytesSent,
+        });
+      };
+
+      xhr.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('网络错误，上传失败'));
+      };
+
+      xhr.onabort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('上传已取消'));
+      };
+
+      resetStallTimer();
+      xhr.send(fd);
+    });
+  }
+
   public async uploadFile(
     file: Blob,
     fileName: string,
     kind = 'file',
     durationMs = 0,
     poster?: Blob,
+    onProgress?: (fraction: number) => void,
+    abortSignal?: AbortSignal,
   ): Promise<GoUploadedMedia> {
-    const fd = new FormData();
-    fd.append('file', file, fileName);
-    fd.append('kind', kind);
-    if (durationMs > 0) {
-      fd.append('duration_ms', String(Math.round(durationMs)));
+    this.syncFromStorageIfNeeded();
+    const buildFd = () => {
+      const fd = new FormData();
+      fd.append('file', file, fileName);
+      fd.append('kind', kind);
+      if (durationMs > 0) {
+        fd.append('duration_ms', String(Math.round(durationMs)));
+      }
+      if (poster) {
+        fd.append('poster', poster, 'poster.jpg');
+      }
+      return fd;
+    };
+
+    const isLargeFile = file.size > 5 * 1024 * 1024;
+    const base = getServerBaseUrl();
+    const uploadPath = '/api/v1/media/upload';
+
+    if (typeof XMLHttpRequest === 'undefined') {
+      const res = await this.apiFetch<{ file?: GoUploadedMedia }>(uploadPath, { method: 'POST', body: buildFd() });
+      if (!res?.file || (!res.file.file_id && !res.file.url)) {
+        throw new Error('媒体上传响应异常');
+      }
+      onProgress?.(1);
+      return res.file;
     }
-    if (poster) {
-      fd.append('poster', poster, 'poster.jpg');
+
+    let rawResp: { status: number; ok: boolean; text: string; refreshToken?: string; bytesSent: number };
+    try {
+      rawResp = await this.uploadViaXhr(`${base}${uploadPath}`, buildFd(), file.size, onProgress, abortSignal);
+    } catch (firstErr) {
+      // Never blindly retry large >5MB uploads in 3x loops; only allow a single failover retry for small files if aborted wasn't requested
+      if (isLargeFile || abortSignal?.aborted) {
+        throw firstErr;
+      }
+      const best = await discoverHealthyEndpoint().catch(() => undefined);
+      if (!best?.ok || best.url === base) {
+        throw firstErr;
+      }
+      rawResp = await this.uploadViaXhr(`${best.url}${uploadPath}`, buildFd(), file.size, onProgress, abortSignal);
+      setServerBaseUrl(best.url);
     }
-    const res = await this.apiFetch<{ file?: GoUploadedMedia }>(
-      '/api/v1/media/upload',
-      { method: 'POST', body: fd },
-    );
+
+    const nextToken = rawResp.refreshToken?.trim();
+    if (nextToken && this.token && nextToken !== this.token) {
+      this.token = nextToken;
+      try {
+        localStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
+      } catch {
+        // ignore
+      }
+    }
+
+    let data: any = {};
+    if (rawResp.text) {
+      try {
+        data = JSON.parse(rawResp.text);
+      } catch {
+        data = { raw: rawResp.text };
+      }
+    }
+
+    const errCode = String(data.code || '');
+    const isExplicitBan = rawResp.status === 403 && (errCode === 'ACCOUNT_FROZEN' || errCode === 'ACCOUNT_BANNED');
+    if ((rawResp.status === 401 || isExplicitBan) && this.token && !this.voluntaryLogoutInFlight) {
+      const kickMsg = data.error || '登录状态已失效，请重新登录';
+      this.forceLocalSignOut(kickMsg);
+      throw new FdbApiError(kickMsg, rawResp.status, errCode, data);
+    }
+
+    if (!rawResp.ok) {
+      throw new FdbApiError(data.error || data.message || `上传失败 (${rawResp.status})`, rawResp.status, errCode, data);
+    }
+
+    const res = data as { file?: GoUploadedMedia };
     if (!res?.file || (!res.file.file_id && !res.file.url)) {
       throw new Error('媒体上传响应异常');
     }
+    onProgress?.(1);
     return res.file;
   }
 
   public async bootstrapSession() {
     this.isSigningOut = false;
+    this.voluntaryLogoutInFlight = false;
     this.restoreFromStorage();
 
     this.emit({
@@ -676,6 +940,7 @@ class FdbClient {
 
   public async login(creds: AuthCredentials): Promise<GoUser> {
     this.isSigningOut = false;
+    this.voluntaryLogoutInFlight = false;
     // Never poison localStorage with an unreachable serverUrl before login succeeds!
     const res = await this.apiFetch<{
       token: string;
@@ -750,6 +1015,7 @@ class FdbClient {
     serverUrl?: string;
   }): Promise<GoUser> {
     this.isSigningOut = false;
+    this.voluntaryLogoutInFlight = false;
     const cleanPhone = params.phone.trim();
     const cleanCode = params.code.trim();
     const cleanInvite = (params.inviteCode || '').trim();
@@ -791,6 +1057,7 @@ class FdbClient {
 
   public async register(creds: AuthCredentials): Promise<GoUser> {
     this.isSigningOut = false;
+    this.voluntaryLogoutInFlight = false;
     const cleanUsername = (creds.username || '').trim();
     const cleanPhone = (creds.phone || '').trim();
     const cleanSmsCode = (creds.smsCode || '').trim();
@@ -904,6 +1171,12 @@ class FdbClient {
       avatar_video_url: patch.avatar_video_url !== undefined
         ? patch.avatar_video_url
         : (existing?.avatar_video_url || ''),
+      video_file_id: patch.video_file_id !== undefined
+        ? patch.video_file_id
+        : (patch.avatar_video_url === '' ? '' : (existing?.video_file_id || '')),
+      has_video_avatar: patch.has_video_avatar !== undefined
+        ? patch.has_video_avatar
+        : (patch.avatar_video_url === '' ? false : existing?.has_video_avatar),
       avatar_video_start_ts: patch.avatar_video_start_ts !== undefined
         ? patch.avatar_video_start_ts
         : existing?.avatar_video_start_ts,
@@ -1097,10 +1370,12 @@ class FdbClient {
 
         // Handle explicit server kick/revocation/ban close codes immediately
         if (ev.code === 4001) {
+          if (this.voluntaryLogoutInFlight || this.closedManually) return;
           this.forceLocalSignOut(ev.reason || '当前设备已被下线，请重新登录');
           return;
         }
         if (ev.code === 4003) {
+          if (this.voluntaryLogoutInFlight) return;
           this.forceLocalSignOut(ev.reason || '账号已冻结或封禁，请联系客服处理');
           return;
         }
@@ -1503,6 +1778,7 @@ class FdbClient {
       }
 
       case 'session.revoked': {
+        if (this.voluntaryLogoutInFlight) break;
         const targetSid = evt.payload?.session_id;
         const revokeReason = String(evt.payload?.reason || evt.payload?.code || '').toLowerCase();
         if (!targetSid || targetSid === this.sessionId) {
@@ -2148,9 +2424,36 @@ class FdbClient {
     };
     const apiMsg = mapGoAuditMessageToApiMessage(auditMsg, tgChatId, this.currentUser?.uid, groupId);
 
-    // Avoid duplicate echo of our own just-sent message if already stored
+    // Avoid duplicate echo of our own just-sent message if already stored OR in-flight optimistic send
+    const pendingClient = this.pendingClientMsgs.get(goMsgId);
     const existingMap = this.messagesByChatTgId.get(tgChatId);
     const alreadyHad = Boolean(existingMap?.has(apiMsg.id));
+
+    if (pendingClient && !pendingClient.consumedByWs) {
+      pendingClient.consumedByWs = true;
+      const confirmedMsg: ApiMessage = {
+        ...apiMsg,
+        sendingState: undefined,
+      };
+      if (pendingClient.voiceBlob && confirmedMsg.content.voice) {
+        seedMemoryBlob(`msg${tgChatId}-${confirmedMsg.id}`, pendingClient.voiceBlob);
+        seedMemoryBlob(`document${confirmedMsg.content.voice.id}`, pendingClient.voiceBlob);
+      }
+      this.rememberMessage(tgChatId, confirmedMsg, auditMsg);
+      this.emit({
+        '@type': 'updateMessageSendSucceeded',
+        chatId: pendingClient.chatId || tgChatId,
+        localId: pendingClient.localId,
+        message: confirmedMsg,
+      });
+      this.enqueueEmit({
+        '@type': 'updateChatLastMessage',
+        id: tgChatId,
+        lastMessage: confirmedMsg,
+      });
+      return;
+    }
+
     this.rememberMessage(tgChatId, apiMsg, auditMsg);
 
     if (!alreadyHad) {

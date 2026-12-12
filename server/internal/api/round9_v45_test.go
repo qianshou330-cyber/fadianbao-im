@@ -8,6 +8,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -331,7 +332,7 @@ func TestRound9Module2InApp777000OTPAndForceSMSFallback(t *testing.T) {
 }
 
 func TestRound9Module3SessionBannerMaskedIPAndAtomicWSKick4001And4003(t *testing.T) {
-	srv, st, adminTok, _, _ := newRound6APITestServer(t)
+	srv, st, adminTok, aliceTok, _ := newRound6APITestServer(t)
 	ctx := context.Background()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -427,8 +428,12 @@ func TestRound9Module3SessionBannerMaskedIPAndAtomicWSKick4001And4003(t *testing
 		t.Fatalf("expected Device-2 session %s to be unconfirmed=true", c2.SessionID)
 	}
 
-	// 4. Confirm Device-2 via PATCH /api/v1/account/sessions/{id}
-	confRec := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/account/sessions/"+c2.SessionID, lr1.Token, map[string]any{"confirmed": true})
+	// 4. P0-6: Unconfirmed device MUST NOT self-confirm; primary confirmed device (aliceTok) confirms Device-2!
+	selfConfRec := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/account/sessions/"+c2.SessionID, lr2.Token, map[string]any{"confirmed": true})
+	if selfConfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unconfirmed self-confirmation, got %d %s", selfConfRec.Code, selfConfRec.Body.String())
+	}
+	confRec := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/account/sessions/"+c2.SessionID, aliceTok, map[string]any{"confirmed": true})
 	if confRec.Code != http.StatusOK {
 		t.Fatalf("confirm session failed: %d %s", confRec.Code, confRec.Body.String())
 	}
@@ -437,7 +442,7 @@ func TestRound9Module3SessionBannerMaskedIPAndAtomicWSKick4001And4003(t *testing
 		t.Fatalf("expected Device-2 unconfirmed=false after confirm, got %+v", dbS2)
 	}
 
-	// 5. Connect ws2, wait for ws.ready, then revoke Device-2 from Device-1 -> ws2 MUST receive session.revoked + CloseCode 4001!
+	// 5. Connect ws2, wait for ws.ready, then revoke Device-2 from primary device -> ws2 MUST receive session.revoked + CloseCode 4001!
 	ws2, _, err := websocket.Dial(dialCtx, wsURL+"?token="+lr2.Token, nil)
 	if err != nil {
 		t.Fatalf("dial ws2: %v", err)
@@ -445,7 +450,7 @@ func TestRound9Module3SessionBannerMaskedIPAndAtomicWSKick4001And4003(t *testing
 	defer ws2.CloseNow()
 	waitWSReady(ws2, "ws2")
 
-	delRec := doReq(t, srv.Handler(), http.MethodDelete, "/api/v1/account/sessions/"+c2.SessionID, lr1.Token, nil)
+	delRec := doReq(t, srv.Handler(), http.MethodDelete, "/api/v1/account/sessions/"+c2.SessionID, aliceTok, nil)
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("revoke session failed: %d %s", delRec.Code, delRec.Body.String())
 	}
@@ -901,8 +906,10 @@ func TestRound9Module7CommercialFixesAndModule8AntiDDoSAndModule9CallsAPNs(t *te
 		t.Fatalf("expected 403 for member call request, got %d", mCall.Code)
 	}
 	// Admin requests call to bob -> succeeds!
+	testGA := make([]byte, 256)
+	testGAHash := sha256.Sum256(testGA)
 	reqRec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/calls/mtproto/request", adminTok, map[string]any{
-		"target_uid": "u_r6_bob", "g_a_hash_b64": base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		"target_uid": "u_r6_bob", "g_a_hash_b64": base64.StdEncoding.EncodeToString(testGAHash[:]),
 	})
 	if reqRec.Code != http.StatusOK {
 		t.Fatalf("admin call request failed: %d %s", reqRec.Code, reqRec.Body.String())
@@ -922,7 +929,7 @@ func TestRound9Module7CommercialFixesAndModule8AntiDDoSAndModule9CallsAPNs(t *te
 		t.Fatalf("call accept failed: %d", r.Code)
 	}
 	confRec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/calls/mtproto/"+cid+"/confirm", adminTok, map[string]any{
-		"g_a_b64": base64.StdEncoding.EncodeToString(make([]byte, 256)), "key_fingerprint": int64(998877),
+		"g_a_b64": base64.StdEncoding.EncodeToString(testGA), "key_fingerprint": int64(998877),
 	})
 	if confRec.Code != http.StatusOK || !strings.Contains(confRec.Body.String(), "turn.example.invalid") {
 		t.Fatalf("call confirm failed: %d %s", confRec.Code, confRec.Body.String())

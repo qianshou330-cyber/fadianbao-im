@@ -303,9 +303,9 @@ const StickerButton = <T extends number | ApiSticker | ApiBotInlineMediaResult |
           customColor={customColor}
           forceAlways={forcePlayback}
         />
-      ) : ((withInstantThumb || isIntersecting) && sticker.thumbnail?.dataUri && (
+      ) : ((withInstantThumb || isIntersecting) && Boolean(sticker.thumbnail?.dataUri?.trim()) && (
         <img
-          src={sticker.thumbnail.dataUri}
+          src={sticker.thumbnail!.dataUri}
           className="sticker-media"
           alt=""
           draggable={false}

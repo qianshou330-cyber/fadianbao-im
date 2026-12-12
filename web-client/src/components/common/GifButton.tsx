@@ -65,13 +65,19 @@ const GifButton = ({
   const videoHash = getVideoPreviewMediaHash(gif) || getVideoMediaHash(gif, 'full');
   const videoData = useMedia(videoHash, !loadAndPlay);
 
-  const isRawGifImage = (gif.mimeType || '').toLowerCase() === 'image/gif';
+  const isRawGifImage = /^image\//i.test(gif.mimeType || '') || /\.gif(\?|$)/i.test(gif.fileName || '');
   const [isRawGifLoaded, setIsRawGifLoaded] = useState(false);
-  const shouldRenderVideo = Boolean(loadAndPlay && videoData);
+  const [isRawGifBroken, setIsRawGifBroken] = useState(false);
+  const shouldRenderVideo = Boolean(loadAndPlay && videoData && (!isRawGifImage || !isRawGifBroken));
   const { isBuffered, bufferingHandlers } = useBuffering(true);
-  const isEffectiveBuffered = isRawGifImage ? isRawGifLoaded : isBuffered;
+  const isEffectiveBuffered = isRawGifImage ? (isRawGifLoaded || isRawGifBroken) : isBuffered;
   const shouldRenderSpinner = !noSpinner && loadAndPlay && !isEffectiveBuffered;
   const isVideoReady = loadAndPlay && isEffectiveBuffered;
+
+  useEffect(() => {
+    setIsRawGifLoaded(false);
+    setIsRawGifBroken(false);
+  }, [videoData]);
 
   const { ref: videoRef } = useMediaTransition<HTMLVideoElement>({ hasMediaData: isVideoReady });
 
@@ -169,7 +175,7 @@ const GifButton = ({
           className={styles.thumbnail}
         />
       )}
-      {previewBlobUrl && (
+      {Boolean(previewBlobUrl?.trim()) && (
         <img
           src={previewBlobUrl}
           alt=""
@@ -185,6 +191,7 @@ const GifButton = ({
             className={buildClassName(styles.video, isRawGifLoaded && 'shown')}
             draggable={false}
             onLoad={() => setIsRawGifLoaded(true)}
+            onError={() => setIsRawGifBroken(true)}
           />
         ) : (
           <OptimizedVideo

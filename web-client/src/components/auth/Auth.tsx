@@ -6,6 +6,7 @@ import { withGlobal } from '../../global';
 
 import type { GlobalState } from '../../global/types';
 
+import { FDB_CLIENT_VERSION } from '../../api/fadianbao/appUpdater';
 import { fdbClient } from '../../api/fadianbao/client';
 import {
   discoverHealthyEndpoint,
@@ -807,7 +808,7 @@ const Auth = (_props: StateProps) => {
             className="FdbAuth__versionBtn"
             onClick={handleVersionTap}
           >
-            发电报 v4.0.8
+            发电报 v{FDB_CLIENT_VERSION}
           </button>
         </div>
       </div>

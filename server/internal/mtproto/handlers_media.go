@@ -1592,11 +1592,12 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		photoThumbSize = strings.ToLower(strings.TrimSpace(loc.ThumbSize))
 		isPhotoOrPeerAvatar = true
 	case *tg.InputPeerPhotoFileLocation:
-		goFileID = g.idMap.ResolveGoFileID(loc.PhotoID)
-		if goFileID == "" {
-			// Round 10 iOS/mobile avatar fallback: if PhotoID misses in idMap, resolve peer's current avatar!
-			goFileID = g.resolveAvatarFileIDFromPeer(ctx, viewerUID, loc.Peer)
+		// P0-4: Strictly verify caller authorization to view loc.Peer AND verify loc.PhotoID belongs to loc.Peer!
+		resolvedFID, authErr := g.authorizePeerPhotoLocation(ctx, viewerUID, loc.Peer, loc.PhotoID)
+		if authErr != nil {
+			return nil, true, authErr
 		}
+		goFileID = resolvedFID
 		if !loc.Big {
 			photoThumbSize = "m"
 		}
@@ -1617,6 +1618,13 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 	if docThumbRequested {
 		thumbAbs, _, ok := g.mediaThumbPathAndSize(mf)
 		if !ok {
+			if fresh, fErr := g.store.GetMediaFile(ctx, goFileID); fErr == nil && fresh != nil {
+				g.mediaMetaCache.Put(fresh)
+				mf = fresh
+				thumbAbs, _, ok = g.mediaThumbPathAndSize(mf)
+			}
+		}
+		if !ok {
 			return nil, true, tgerr.New(404, "THUMB_NOT_FOUND")
 		}
 		tf, tErr := os.Open(thumbAbs)
@@ -1635,77 +1643,113 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		}, true, nil
 	}
 
-	// Round 10 dual-track avatar serving:
-	// - Explicit video avatar ThumbSize ("u", "v", "f") returns the MP4 video stream.
-	// - Static avatar / photo requests (empty, "a", "b", "c", "m", "s", "x", "y", InputPeerPhotoFileLocation)
-	//   ALWAYS return PosterKey/ThumbKey JPEG when mf is a video (never raw MP4 bytes to iOS UIImage!).
-	targetRelKey := mf.StorageKey
-	targetFileType := storageFileTypeForMime(mf.MimeType)
-	isVideoMF := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/")
-	isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f")
+	resolveTarget := func(cur *models.MediaFile) (relKey string, fType tg.StorageFileTypeClass, isVid bool, brandFallback bool) {
+		relKey = cur.StorageKey
+		fType = storageFileTypeForMime(cur.MimeType)
+		isVid = strings.HasPrefix(strings.ToLower(cur.MimeType), "video/")
+		isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f")
 
-	if isVideoAvatarStreamReq {
-		if isVideoMF {
-			targetRelKey = mf.StorageKey
-			targetFileType = &tg.StorageFileMp4{}
-		} else if vmf := g.resolveLinkedVideoAvatarFileID(ctx, goFileID); vmf != nil {
-			targetRelKey = vmf.StorageKey
-			targetFileType = &tg.StorageFileMp4{}
-		}
-	} else if isPhotoOrPeerAvatar && isVideoMF {
-		// Static avatar requested for a video avatar -> return PosterKey / ThumbKey JPEG!
-		if mf.PosterKey != "" {
-			if _, _, ok := g.mediaVariantAbsPath(mf.PosterKey); ok {
-				targetRelKey = mf.PosterKey
-				targetFileType = &tg.StorageFileJpeg{}
+		if isVideoAvatarStreamReq {
+			if isVid {
+				relKey = cur.StorageKey
+				fType = &tg.StorageFileMp4{}
+			} else if vmf := g.resolveLinkedVideoAvatarFileID(ctx, goFileID); vmf != nil {
+				relKey = vmf.StorageKey
+				fType = &tg.StorageFileMp4{}
 			}
-		} else if mf.ThumbKey != "" {
-			if _, _, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok {
-				targetRelKey = mf.ThumbKey
-				targetFileType = &tg.StorageFileJpeg{}
+		} else if isPhotoOrPeerAvatar && isVid {
+			if cur.PosterKey != "" {
+				if _, _, ok := g.mediaVariantAbsPath(cur.PosterKey); ok {
+					relKey = cur.PosterKey
+					fType = &tg.StorageFileJpeg{}
+				}
+			} else if cur.ThumbKey != "" {
+				if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok {
+					relKey = cur.ThumbKey
+					fType = &tg.StorageFileJpeg{}
+				}
 			}
-		}
-		if _, isJPEG := targetFileType.(*tg.StorageFileJpeg); !isJPEG {
-			// Fallback to in-memory brand JPEG if video had no extracted poster (e.g. headless test env without ffmpeg)
-			initBrandAvatars()
-			return &tg.UploadFile{
-				Type:  &tg.StorageFileJpeg{},
-				Mtime: int(mf.CreatedAt.Unix()),
-				Bytes: sliceUploadBytes(brandAvatar777000.JPEGBytes, req.Offset, req.Limit),
-			}, true, nil
-		}
-	} else {
-		// Honor InputPhotoFileLocation.ThumbSize ("m"/"s" -> _m.jpg, "x" -> _x.jpg for >1280px photos, else original).
-		switch photoThumbSize {
-		case "m", "s":
-			if _, _, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok {
-				targetRelKey = mf.ThumbKey
-				targetFileType = &tg.StorageFileJpeg{}
+			if _, isJPEG := fType.(*tg.StorageFileJpeg); !isJPEG {
+				brandFallback = true
 			}
-		case "x":
-			if (mf.Width > 1280 || mf.Height > 1280) && mf.PreviewKey != "" {
-				if _, _, ok := g.mediaVariantAbsPath(mf.PreviewKey); ok {
-					targetRelKey = mf.PreviewKey
-					targetFileType = &tg.StorageFileJpeg{}
+		} else {
+			switch photoThumbSize {
+			case "m", "s":
+				if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok {
+					relKey = cur.ThumbKey
+					fType = &tg.StorageFileJpeg{}
+				}
+			case "x":
+				if (cur.Width > 1280 || cur.Height > 1280) && cur.PreviewKey != "" {
+					if _, _, ok := g.mediaVariantAbsPath(cur.PreviewKey); ok {
+						relKey = cur.PreviewKey
+						fType = &tg.StorageFileJpeg{}
+					}
 				}
 			}
 		}
+		return
+	}
+
+	targetRelKey, targetFileType, isVideoMF, brandFallback := resolveTarget(mf)
+	if brandFallback {
+		initBrandAvatars()
+		return &tg.UploadFile{
+			Type:  &tg.StorageFileJpeg{},
+			Mtime: int(mf.CreatedAt.Unix()),
+			Bytes: sliceUploadBytes(brandAvatar777000.JPEGBytes, req.Offset, req.Limit),
+		}, true, nil
 	}
 
 	absBase, err := g.absMediaDirPath()
 	if err != nil {
 		return nil, true, tgerr.New(500, "FILE_READ_FAILED")
 	}
-	fullPath := filepath.Join(absBase, filepath.FromSlash(targetRelKey))
-	absFull, err := filepath.Abs(fullPath)
-	if err != nil {
-		return nil, true, tgerr.New(404, "FILE_PARTS_INVALID")
+	openRel := func(relKey string) (*os.File, error) {
+		fullPath := filepath.Join(absBase, filepath.FromSlash(relKey))
+		absFull, aErr := filepath.Abs(fullPath)
+		if aErr != nil {
+			return nil, tgerr.New(404, "FILE_PARTS_INVALID")
+		}
+		if rel, relErr := filepath.Rel(absBase, absFull); relErr != nil || strings.HasPrefix(rel, "..") {
+			return nil, tgerr.New(400, "FILE_ID_INVALID")
+		}
+		return os.Open(absFull)
 	}
-	if rel, relErr := filepath.Rel(absBase, absFull); relErr != nil || strings.HasPrefix(rel, "..") {
-		return nil, true, tgerr.New(400, "FILE_ID_INVALID")
+
+	f, err := openRel(targetRelKey)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		// P0-3: Cached StorageKey may be stale after async faststart/transcode; re-fetch DB once & update cache.
+		if g.store != nil {
+			if fresh, fErr := g.store.GetMediaFile(ctx, goFileID); fErr == nil && fresh != nil {
+				g.mediaMetaCache.Put(fresh)
+				mf = fresh
+				targetRelKey, targetFileType, isVideoMF, brandFallback = resolveTarget(mf)
+				if brandFallback {
+					initBrandAvatars()
+					return &tg.UploadFile{
+						Type:  &tg.StorageFileJpeg{},
+						Mtime: int(mf.CreatedAt.Unix()),
+						Bytes: sliceUploadBytes(brandAvatar777000.JPEGBytes, req.Offset, req.Limit),
+					}, true, nil
+				}
+				f, err = openRel(targetRelKey)
+			}
+		}
+		// P2-2: Fallback missing non-video thumb/preview variant to original StorageKey.
+		if err != nil && errors.Is(err, os.ErrNotExist) && !isVideoMF && targetRelKey != mf.StorageKey && mf.StorageKey != "" {
+			if f2, err2 := openRel(mf.StorageKey); err2 == nil {
+				f = f2
+				err = nil
+				targetFileType = storageFileTypeForMime(mf.MimeType)
+			}
+		}
 	}
-	f, err := os.Open(absFull)
 	if err != nil {
+		var tge *tgerr.Error
+		if errors.As(err, &tge) {
+			return nil, true, tge
+		}
 		return nil, true, tgerr.New(404, "FILE_PARTS_INVALID")
 	}
 	defer f.Close()
@@ -1720,6 +1764,111 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		Mtime: int(mf.CreatedAt.Unix()),
 		Bytes: chunk,
 	}, true, nil
+}
+
+// authorizePeerPhotoLocation enforces P0-4 IDOR protection for InputPeerPhotoFileLocation:
+// 1. Verifies the caller is authorized to view loc.Peer (active membership for private groups, valid AccessHash for peers).
+// 2. Verifies loc.PhotoID actually belongs to loc.Peer (current avatar, video avatar, or user_profile_photos history).
+func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID string, peer tg.InputPeerClass, photoID int64) (string, error) {
+	if g.store == nil || peer == nil {
+		return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
+	}
+	requestedFID := ""
+	if photoID > 0 {
+		requestedFID = g.idMap.ResolveGoFileID(photoID)
+	}
+
+	matchAllowed := func(allowed []string) (string, error) {
+		var valid []string
+		for _, a := range allowed {
+			if a != "" {
+				valid = append(valid, a)
+			}
+		}
+		if len(valid) == 0 {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		if photoID <= 0 {
+			return valid[0], nil
+		}
+		for _, a := range valid {
+			if (requestedFID != "" && a == requestedFID) || g.idMap.FileID(a) == photoID {
+				return a, nil
+			}
+		}
+		// Reject any PhotoID that does not belong to the requested peer (prevents arbitrary file IDOR!).
+		if requestedFID != "" {
+			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
+		}
+		// Mobile fallback only when PhotoID is unknown in idMap (stale client cache): serve peer's current avatar.
+		return valid[0], nil
+	}
+
+	switch p := peer.(type) {
+	case *tg.InputPeerSelf:
+		if viewerUID == "" {
+			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		u, err := g.store.GetUserByUID(ctx, viewerUID)
+		if err != nil || u == nil {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		allowed := []string{extractMediaFileIDFromURL(u.AvatarURL)}
+		if photos, pErr := g.store.ListUserProfilePhotos(ctx, u.UID); pErr == nil {
+			for _, pp := range photos {
+				allowed = append(allowed, pp.PhotoID, extractMediaFileIDFromURL(pp.URL), pp.VideoFileID)
+			}
+		}
+		return matchAllowed(allowed)
+
+	case *tg.InputPeerUser:
+		if viewerUID == "" {
+			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		if p.AccessHash != 0 && p.AccessHash != g.idMap.AccessHash("user", p.UserID) {
+			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
+		}
+		uid := g.idMap.ResolveUserUID(ctx, g.store, p.UserID)
+		if uid == "" {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		u, err := g.store.GetUserByUID(ctx, uid)
+		if err != nil || u == nil {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		allowed := []string{extractMediaFileIDFromURL(u.AvatarURL)}
+		if photos, pErr := g.store.ListUserProfilePhotos(ctx, u.UID); pErr == nil {
+			for _, pp := range photos {
+				allowed = append(allowed, pp.PhotoID, extractMediaFileIDFromURL(pp.URL), pp.VideoFileID)
+			}
+		}
+		return matchAllowed(allowed)
+
+	case *tg.InputPeerChannel:
+		if viewerUID == "" {
+			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		if p.AccessHash != 0 && p.AccessHash != g.idMap.AccessHash("channel", p.ChannelID) {
+			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
+		}
+		gid := g.idMap.ResolveGroupID(ctx, g.store, p.ChannelID)
+		if gid == "" {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(ctx, gid)
+		if err != nil || grp == nil {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		// Require active membership (or admin) to view private group avatars; public groups with PublicUsername are viewable.
+		if strings.TrimSpace(grp.PublicUsername) == "" && !g.canAccessChannel(ctx, viewerUID, gid, models.ChannelTypeGroup) {
+			return "", tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		allowed := []string{extractMediaFileIDFromURL(grp.AvatarURL), grp.VideoFileID}
+		return matchAllowed(allowed)
+
+	default:
+		return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
+	}
 }
 
 func storageFileTypeForMime(mt string) tg.StorageFileTypeClass {

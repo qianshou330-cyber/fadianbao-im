@@ -862,6 +862,10 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
 		_ = g.store.RemoveGroupMember(r.ctx, gid, me.UID)
+		if g.hub != nil {
+			g.hub.LeaveGroupOnline(me.UID, gid)
+			g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, me.UID)
+		}
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}},
 			Date:    int(time.Now().Unix()),
@@ -1097,6 +1101,12 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || inv == nil || inv.IsRevoked {
 			return nil, true, tgerr.New(400, "INVITE_HASH_EXPIRED")
 		}
+		if inv.ExpiresAt != nil && time.Now().After(*inv.ExpiresAt) {
+			return nil, true, tgerr.New(400, "INVITE_HASH_EXPIRED")
+		}
+		if inv.UsageLimit > 0 && inv.UsageCount >= inv.UsageLimit {
+			return nil, true, tgerr.New(400, "INVITE_HASH_EXPIRED")
+		}
 		grp, err := g.store.GetGroup(r.ctx, inv.GroupID)
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "INVITE_HASH_INVALID")
@@ -1160,11 +1170,14 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				})
 				return nil, true, tgerr.New(400, "INVITE_REQUEST_SENT")
 			}
+			// P1-15: Atomically consume invite usage BEFORE adding the member so concurrent joins cannot exceed UsageLimit.
+			if err := g.store.RecordGroupInviteUse(r.ctx, slug, inv.GroupID, me.UID); err != nil {
+				return nil, true, tgerr.New(400, "INVITE_HASH_EXPIRED")
+			}
 			_ = g.store.AddGroupMembers(r.ctx, inv.GroupID, []string{me.UID})
 			if g.hub != nil {
 				g.hub.JoinGroupOnline(me.UID, inv.GroupID)
 			}
-			_ = g.store.RecordGroupInviteUse(r.ctx, slug, inv.GroupID, me.UID)
 			if refreshed, err := g.store.GetGroup(r.ctx, inv.GroupID); err == nil && refreshed != nil {
 				grp = refreshed
 			}
@@ -1205,6 +1218,18 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			var chats []tg.ChatClass
 			if updated != nil {
 				chats = append(chats, g.mapChannel(r.ctx, updated, me.UID))
+				if g.hub != nil {
+					if gb, jErr := json.Marshal(map[string]any{"group": updated}); jErr == nil {
+						g.hub.PushToGroupOnline(updated.GroupID, "", wshub.Event{
+							Type:        "group.updated",
+							ChannelID:   updated.GroupID,
+							ChannelType: models.ChannelTypeGroup,
+							FromUID:     me.UID,
+							Payload:     gb,
+							Timestamp:   time.Now().UnixMilli(),
+						})
+					}
+				}
 			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, grp.GroupID)}},
@@ -1262,6 +1287,17 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
+		existingMsgs, _ := g.store.ListChannelMessagesForViewer(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType, 200)
+		delTGIDs := make([]int, 0, len(existingMsgs))
+		for _, em := range existingMsgs {
+			tid := em.TGMsgID
+			if tid <= 0 {
+				tid = g.idMap.LookupMsgID(em.MessageID)
+			}
+			if tid > 0 {
+				delTGIDs = append(delTGIDs, tid)
+			}
+		}
 		if rp.ChannelType == models.ChannelTypeGroup {
 			grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
 			if err != nil || grp == nil {
@@ -1270,10 +1306,43 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if !g.isGroupManager(r.ctx, grp, me) {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
+			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+			chPts := g.logChannelPtsDelete(r.ctx, rp.ChannelKey, delTGIDs, 1)
+			return &tg.MessagesAffectedHistory{
+				Pts:      chPts,
+				PtsCount: 1,
+				Offset:   0,
+			}, true, nil
 		}
-		_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+		// P1-5: In 1v1 DM, unless Revoke==true (clear for both), set a per-user clear watermark so peer's chat history is NEVER wiped!
+		if req.Revoke {
+			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+			peerUID := rp.TargetID
+			if peerUID != "" && peerUID != me.UID {
+				pPts := g.logUserPtsDelete(r.ctx, peerUID, delTGIDs, 1)
+				if len(delTGIDs) > 0 {
+					g.pushUpdatesToUsers([]string{peerUID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+						return &tg.Updates{
+							Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: pPts, PtsCount: 1}},
+							Date:    int(time.Now().Unix()),
+						}
+					})
+				}
+			}
+		} else {
+			_ = g.store.SetUserChannelClearWatermark(r.ctx, me.UID, rp.ChannelKey, time.Now())
+		}
+		myPts := g.logUserPtsDelete(r.ctx, me.UID, delTGIDs, 1)
+		if len(delTGIDs) > 0 {
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: myPts, PtsCount: 1}},
+					Date:    int(time.Now().Unix()),
+				}
+			})
+		}
 		return &tg.MessagesAffectedHistory{
-			Pts:      g.nextUserPts(me.UID),
+			Pts:      myPts,
 			PtsCount: 1,
 			Offset:   0,
 		}, true, nil
@@ -1305,9 +1374,30 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isGroupManager(r.ctx, grp, me) {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
+		existingMsgs, _ := g.store.ListChannelMessages(r.ctx, gid, models.ChannelTypeGroup, 200)
+		delTGIDs := make([]int, 0, len(existingMsgs))
+		for _, em := range existingMsgs {
+			tid := em.TGMsgID
+			if tid <= 0 {
+				tid = g.idMap.LookupMsgID(em.MessageID)
+			}
+			if tid > 0 {
+				delTGIDs = append(delTGIDs, tid)
+			}
+		}
 		_ = g.store.ClearChannelHistory(r.ctx, gid, models.ChannelTypeGroup)
+		chPts := g.logChannelPtsDelete(r.ctx, gid, delTGIDs, 1)
+		upds := []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}}
+		if len(delTGIDs) > 0 {
+			upds = append(upds, &tg.UpdateDeleteChannelMessages{
+				ChannelID: ic.ChannelID,
+				Messages:  delTGIDs,
+				Pts:       chPts,
+				PtsCount:  1,
+			})
+		}
 		return &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}},
+			Updates: upds,
 			Date:    int(time.Now().Unix()),
 			Seq:     0,
 		}, true, nil

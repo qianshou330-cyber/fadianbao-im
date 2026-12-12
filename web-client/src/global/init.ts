@@ -14,6 +14,7 @@ import { initializeChatMediaSearchResults } from './reducers/middleSearch';
 import { updateTabState } from './reducers/tabs';
 import { replaceTabThreadParam, replaceThreadLocalStateParam } from './reducers/threads';
 import { selectThreadLocalStateParam } from './selectors/threads';
+import { initReadOnlyApi } from '../api/gramjs';
 import { initSharedState } from './shared/sharedStateConnector';
 import { initCache } from './cache';
 import {
@@ -53,6 +54,9 @@ addActionHandler('init', (global, actions, payload): ActionReturnType => {
 
   if (isMasterTab) {
     initialTabState.isMasterTab = true;
+  } else {
+    // Non-master tabs hydrate token/currentUser/idMap/mediaUrlRegistry for HTTP/read calls without opening a duplicate WS
+    void initReadOnlyApi(actions.apiUpdate);
   }
 
   if (IS_MULTIACCOUNT_SUPPORTED && initialTabState.isMasterTab) {

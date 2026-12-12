@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"fadianbao/server/internal/api"
@@ -260,7 +261,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			if res.DeliveryChannel == "app" {
 				out.Type = &tg.AuthSentCodeTypeApp{Length: 6}
-				out.SetNextType(&tg.AuthCodeTypeSMS{})
+				if res.CanFallbackSMS {
+					out.SetNextType(&tg.AuthCodeTypeSMS{})
+				}
 			} else {
 				out.Type = &tg.AuthSentCodeTypeSMS{Length: 6}
 			}
@@ -540,8 +543,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		var req tg.AuthLogOutRequest
 		_ = req.Decode(r.buf)
 		permID := g.permKeyForAuthKey(r.session.AuthKeyID64)
-		if uid := r.session.getUserUID(); uid != "" {
-			_, _, _, _, _, _, dbSid := r.session.getClientMeta()
+		uid := r.session.getUserUID()
+		var dbSid string
+		if uid != "" {
+			_, _, _, _, _, _, dbSid = r.session.getClientMeta()
 			if dbSid == "" && permID != 0 {
 				dbSid = mtSessionIDForPermKey(permID)
 			}
@@ -551,6 +556,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		if permID != 0 {
 			_ = g.store.UnbindMTProtoKeysByPermID(r.ctx, permID)
+		}
+		if permID != 0 || dbSid != "" {
+			g.markRevoked(permID, dbSid)
+			g.unbindAndDisconnectPermKeySiblings(r.ctx, permID, r.session)
 		}
 		g.bindSessionUser(r.ctx, r.session, "")
 		return &tg.AuthLoggedOut{}, true, nil
@@ -565,6 +574,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		_, _, _, _, _, _, keepSid := r.session.getClientMeta()
 		if keepSid == "" {
 			keepSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+		}
+		// P0-6: Unconfirmed new sessions MUST NOT terminate older/confirmed devices!
+		if keepSid != "" {
+			if curSess, sErr := g.store.GetSessionByID(r.ctx, keepSid); sErr == nil && curSess != nil && curSess.Unconfirmed {
+				return nil, true, tgerr.New(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+			}
 		}
 		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, keepSid)
 		if g.hub != nil {
@@ -613,6 +628,15 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 					User: g.mapUser(r.ctx, u, u.UID, true),
 				},
 			}, true, nil
+		}
+		// P0-6: Enforce per-IP rate limit and 5000-entry memory cap on QR login tokens.
+		if !allowQRTokenForIP(g.remoteIP(r), now) {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+		}
+		if len(g.qrLoginTokens) >= maxQRLoginTokens {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_30")
 		}
 		tok := make([]byte, 32)
 		if _, err := rand.Read(tok); err != nil {
@@ -669,30 +693,25 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if waiter != nil {
 			apiID, devModel, sysVer, appVer, plat, _, _ = waiter.getClientMeta()
 		}
-		if devModel == "" {
-			devModel = "发电报扫码客户端"
-		}
 		if plat == "" {
 			plat = "Desktop"
 		}
 		if sysVer == "" {
 			sysVer = plat
 		}
-		if appVer == "" {
-			appVer = "4.5.0"
-		}
-		if apiID <= 0 {
-			apiID = 2040
+		outAPIID, appName, outAppVer, cleanDev := resolveAuthorizationBranding(apiID, plat, devModel, appVer)
+		if cleanDev == "发电报客户端" {
+			cleanDev = "发电报扫码客户端"
 		}
 		return &tg.Authorization{
 			OfficialApp:   true,
 			Hash:          g.sessionHash(tokKey),
-			DeviceModel:   devModel,
+			DeviceModel:   cleanDev,
 			Platform:      plat,
 			SystemVersion: sysVer,
-			APIID:         apiID,
-			AppName:       "发电报",
-			AppVersion:    appVer,
+			APIID:         outAPIID,
+			AppName:       appName,
+			AppVersion:    outAppVer,
 			DateCreated:   int(now.Unix()),
 			DateActive:    int(now.Unix()),
 			IP:            "安全加密连接",
@@ -759,21 +778,13 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if curDBSid == "" {
 			curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
 		}
-		if devModel == "" {
-			devModel = "发电报客户端"
-		}
 		if plat == "" {
 			plat = "FaDianBao"
 		}
 		if sysVer == "" {
 			sysVer = plat
 		}
-		if appVer == "" {
-			appVer = "4.5.0"
-		}
-		if apiID <= 0 {
-			apiID = 2040
-		}
+		curAPIID, curAppName, curAppVer, curCleanDev := resolveAuthorizationBranding(apiID, plat, devModel, appVer)
 		createdTS := now
 		if !createdAt.IsZero() {
 			createdTS = int(createdAt.Unix())
@@ -783,12 +794,12 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				Current:       true,
 				OfficialApp:   true,
 				Hash:          0,
-				DeviceModel:   devModel,
+				DeviceModel:   curCleanDev,
 				Platform:      plat,
 				SystemVersion: sysVer,
-				APIID:         apiID,
-				AppName:       "发电报",
-				AppVersion:    appVer,
+				APIID:         curAPIID,
+				AppName:       curAppName,
+				AppVersion:    curAppVer,
 				DateCreated:   createdTS,
 				DateActive:    now,
 				IP:            "安全加密连接",
@@ -803,19 +814,17 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			if sv == "" {
 				sv = s.Platform
 			}
-			av := s.AppVersion
-			if av == "" {
-				av = "4.5.0"
-			}
+			sAPIID, sAppName, sAppVer, sCleanDev := resolveAuthorizationBranding(0, s.Platform, s.DeviceName, s.AppVersion)
 			auths = append(auths, tg.Authorization{
 				Hash:          g.sessionHash(s.SessionID),
+				OfficialApp:   true,
 				Unconfirmed:   s.Unconfirmed,
-				DeviceModel:   s.DeviceName,
+				DeviceModel:   sCleanDev,
 				Platform:      s.Platform,
 				SystemVersion: sv,
-				APIID:         2040,
-				AppName:       "发电报",
-				AppVersion:    av,
+				APIID:         sAPIID,
+				AppName:       sAppName,
+				AppVersion:    sAppVer,
 				DateCreated:   int(s.CreatedAt.Unix()),
 				DateActive:    int(s.LastActiveAt.Unix()),
 				IP:            "安全加密连接",
@@ -836,12 +845,26 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
+		if curDBSid == "" {
+			curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+		}
+		var curSess *models.UserSession
+		if curDBSid != "" {
+			curSess, _ = g.store.GetSessionByID(r.ctx, curDBSid)
+		}
 		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
 		for _, s := range sessions {
 			if s.RevokedAt != nil {
 				continue
 			}
 			if g.sessionHash(s.SessionID) == req.Hash {
+				// P0-6: Unconfirmed sessions MUST NOT kick older or confirmed devices!
+				if curSess != nil && curSess.Unconfirmed && s.SessionID != curSess.SessionID {
+					if !s.Unconfirmed || s.ConfirmedAt != nil || s.CreatedAt.Before(curSess.CreatedAt) {
+						return nil, true, tgerr.New(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+					}
+				}
 				_ = g.store.RevokeSession(r.ctx, u.UID, s.SessionID)
 				if g.hub != nil {
 					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
@@ -862,12 +885,25 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, err
 		}
 		if req.Confirmed {
+			_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
+			if curDBSid == "" {
+				curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+			}
+			// P0-6: Reject confirmation from an unconfirmed session and reject self-confirmation!
+			if curDBSid != "" {
+				if curSess, sErr := g.store.GetSessionByID(r.ctx, curDBSid); sErr == nil && curSess != nil && curSess.Unconfirmed {
+					return nil, true, tgerr.New(406, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN")
+				}
+			}
 			sessions, _ := g.store.ListSessions(r.ctx, u.UID)
 			for _, s := range sessions {
 				if s.RevokedAt != nil {
 					continue
 				}
 				if g.sessionHash(s.SessionID) == req.Hash {
+					if s.SessionID == curDBSid && s.Unconfirmed {
+						return nil, true, tgerr.New(406, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN")
+					}
 					_ = g.store.ConfirmSession(r.ctx, u.UID, s.SessionID)
 					dismissUpd := &tg.UpdateNewAuthorization{
 						Unconfirmed: false,
@@ -914,16 +950,128 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 	return nil, false, nil
 }
 
+const maxQRLoginTokens = 5000
+
+var (
+	qrRateMu   sync.Mutex
+	qrRateByIP = map[string][]time.Time{}
+)
+
+func allowQRTokenForIP(ip string, now time.Time) bool {
+	if ip == "" {
+		ip = "local"
+	}
+	cutoff := now.Add(-time.Minute)
+	qrRateMu.Lock()
+	defer qrRateMu.Unlock()
+	if len(qrRateByIP) > 4096 {
+		for k, ts := range qrRateByIP {
+			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+				delete(qrRateByIP, k)
+			}
+		}
+	}
+	hist := qrRateByIP[ip]
+	kept := hist[:0]
+	for _, t := range hist {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= 30 {
+		qrRateByIP[ip] = kept
+		return false
+	}
+	qrRateByIP[ip] = append(kept, now)
+	return true
+}
+
+// sanitizeDeviceModel normalizes raw Android/mobile Build strings (e.g. "unknownAndroid SDK built for x86_64").
+func sanitizeDeviceModel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "unknown") {
+		return "发电报客户端"
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "unknownandroid") {
+		s = "Android " + strings.TrimSpace(s[len("unknownandroid"):])
+	} else if strings.HasPrefix(low, "unknown ") {
+		s = strings.TrimSpace(s[len("unknown "):])
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	low = strings.ToLower(s)
+	if strings.Contains(low, "android sdk built for") {
+		return "Android 设备"
+	}
+	return s
+}
+
+// resolveAuthorizationBranding maps platform/device metadata to distinct non-hardcoded APIIDs,
+// localized FaDianBao AppName, accurate AppVersion (never stale 4.5.0), and sanitized DeviceModel.
+func resolveAuthorizationBranding(apiID int, platform, deviceModel, appVersion string) (outAPIID int, appName, outAppVer, cleanDevice string) {
+	cleanDevice = sanitizeDeviceModel(deviceModel)
+	outAppVer = strings.TrimSpace(appVersion)
+	if outAppVer == "" || outAppVer == "4.5.0" {
+		outAppVer = "4.6.2"
+	}
+	pLow := strings.ToLower(strings.TrimSpace(platform))
+	dLow := strings.ToLower(cleanDevice)
+
+	switch {
+	case strings.Contains(pLow, "android") || strings.Contains(dLow, "android"):
+		appName = "发电报 Android"
+		outAPIID = 21724
+	case strings.Contains(pLow, "ios") || strings.Contains(dLow, "iphone") || strings.Contains(dLow, "ipad"):
+		appName = "发电报 iOS"
+		outAPIID = 10840
+	case strings.Contains(pLow, "web") || strings.Contains(dLow, "chrome") || strings.Contains(dLow, "safari") || strings.Contains(dLow, "browser") || strings.Contains(dLow, "firefox") || strings.Contains(dLow, "edge"):
+		appName = "发电报网页端"
+		outAPIID = 2496
+	default:
+		appName = "发电报桌面版"
+		outAPIID = 2834
+	}
+	// Preserve caller's explicit non-legacy APIID if provided.
+	if apiID > 0 && apiID != 2040 {
+		outAPIID = apiID
+	}
+	return outAPIID, appName, outAppVer, cleanDevice
+}
+
+func (g *Gateway) unbindAndDisconnectPermKeySiblings(ctx context.Context, permID int64, exclude *liveSession) {
+	if permID == 0 {
+		return
+	}
+	var toClose []*liveSession
+	g.mu.Lock()
+	for _, sess := range g.liveSessions {
+		if sess == nil || sess == exclude {
+			continue
+		}
+		if g.permKeyForAuthKeyLocked(sess.AuthKeyID64) == permID {
+			toClose = append(toClose, sess)
+		}
+	}
+	g.mu.Unlock()
+	for _, s := range toClose {
+		g.bindSessionUser(ctx, s, "")
+		if c := s.getConn(); c != nil && c.raw != nil {
+			_ = c.raw.Close()
+		}
+	}
+}
+
 func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	if r == nil || r.session == nil || uid == "" || g.store == nil {
 		return nil
 	}
 	_, devModel, sysVer, appVer, plat, _, _ := r.session.getClientMeta()
-	if devModel == "" {
-		devModel = "发电报客户端"
-	}
+	devModel = sanitizeDeviceModel(devModel)
 	if plat == "" {
 		plat = "mtproto"
+	}
+	if appVer == "" || appVer == "4.5.0" {
+		appVer = "4.6.2"
 	}
 	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 	if permKeyID == 0 {
@@ -931,6 +1079,9 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	}
 	sid := mtSessionIDForPermKey(permKeyID)
 	r.session.setDBSessionID(sid)
+
+	// P0-6: Clear any prior revocation entry for this permKeyID/sessionID upon fresh successful login!
+	g.clearRevoked(permKeyID, sid)
 
 	// Check if user already has >=1 older active session -> mark new login unconfirmed for banner!
 	hasOlderActive := false
@@ -944,6 +1095,11 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	}
 
 	now := time.Now()
+	var confirmedAt *time.Time
+	if !hasOlderActive {
+		c := now
+		confirmedAt = &c
+	}
 	sessRec := &models.UserSession{
 		SessionID:     sid,
 		UID:           uid,
@@ -954,6 +1110,7 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 		IPAddr:        g.remoteIP(r),
 		PermAuthKeyID: permKeyID,
 		Unconfirmed:   hasOlderActive,
+		ConfirmedAt:   confirmedAt,
 		CreatedAt:     now,
 		LastActiveAt:  now,
 	}

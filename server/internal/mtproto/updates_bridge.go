@@ -125,7 +125,7 @@ func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, exclude sessionKey, bu
 	byUser := make(map[string][]*liveSession)
 	var uidOrder []string
 	addSess := func(sk sessionKey, sess *liveSession) {
-		if sess == nil || sess.withoutUpdates.Load() {
+		if sess == nil {
 			return
 		}
 		if exclude != (sessionKey{}) && sk == exclude {
@@ -537,7 +537,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		now := int(time.Now().Unix())
 		if p.ChannelType == models.ChannelTypeGroup {
 			tgChID := g.idMap.GroupID(ctx, g.store, p.ChannelID)
-			chPts := g.addChannelPts(p.ChannelID, len(tgIDs))
+			chPts := g.logChannelPtsDelete(ctx, p.ChannelID, tgIDs, len(tgIDs))
 			g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
@@ -554,8 +554,22 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			})
 			return
 		}
+		// Pre-log 1 PTS per target user (including offline devices) before fanout.
+		userPtsMap := make(map[string]int, len(uids))
+		for _, u := range uids {
+			if u == "" {
+				continue
+			}
+			if _, done := userPtsMap[u]; done {
+				continue
+			}
+			userPtsMap[u] = g.logUserPtsDelete(ctx, u, tgIDs, len(tgIDs))
+		}
 		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, viewerUID string) tg.UpdatesClass {
-			pts := g.addUserPts(viewerUID, len(tgIDs))
+			pts := userPtsMap[viewerUID]
+			if pts == 0 {
+				pts = g.logUserPtsDelete(ctx, viewerUID, tgIDs, len(tgIDs))
+			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateDeleteMessages{
@@ -566,6 +580,38 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 				},
 				Date: now,
 				Seq:  0,
+			}
+		})
+		return
+
+	case "topic.updated":
+		groupID := evt.ChannelID
+		if groupID == "" {
+			var tp struct {
+				GroupID string `json:"group_id"`
+			}
+			_ = json.Unmarshal(evt.Payload, &tp)
+			groupID = tp.GroupID
+		}
+		if groupID == "" {
+			return
+		}
+		tgChID := g.idMap.GroupID(ctx, g.store, groupID)
+		if tgChID == 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		grp, _ := g.store.GetGroup(ctx, groupID)
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			var chats []tg.ChatClass
+			if grp != nil {
+				chats = []tg.ChatClass{g.mapChannel(sessCtx, grp, viewerUID)}
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: tgChID}},
+				Chats:   chats,
+				Date:    now,
+				Seq:     0,
 			}
 		})
 		return
@@ -745,7 +791,11 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		if p.ScheduledID == "" || evt.FromUID == "" {
 			return
 		}
-		schedMsgID := g.idMap.LookupMsgID("sch:" + p.ScheduledID)
+		// P1-4: mapScheduledMessage registers sm.ID directly (without "sch:" prefix); fall back to "sch:" for legacy compatibility.
+		schedMsgID := g.idMap.LookupMsgID(p.ScheduledID)
+		if schedMsgID <= 0 {
+			schedMsgID = g.idMap.LookupMsgID("sch:" + p.ScheduledID)
+		}
 		if schedMsgID <= 0 {
 			return
 		}
@@ -900,8 +950,8 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 						if _, done := userPtsMap[u]; done {
 							continue
 						}
-						if orig.Key != (sessionKey{}) && u == evt.FromUID {
-							userPtsMap[u] = g.currentUserPts(u)
+						if orig.Key != (sessionKey{}) && u == evt.FromUID && orig.ChannelPts > 0 {
+							userPtsMap[u] = orig.ChannelPts
 						} else {
 							userPtsMap[u] = g.logUserPtsMessage(ctx, u, "edit_message", audit)
 						}
@@ -951,8 +1001,29 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			if chType == models.ChannelTypeGroup && chID != "" {
 				if orig.ChannelPts > 0 {
 					chPts = orig.ChannelPts
+				} else if audit != nil && models.EffectiveAntiRecallMode(settings) == models.AntiRecallModeKeepWithNotice {
+					chPts = g.logChannelPtsMessage(ctx, chID, "edit_message", audit)
 				} else {
 					chPts = g.logChannelPtsDelete(ctx, chID, []int{tgMsgID}, 1)
+				}
+			}
+			// Pre-allocate & persist PTS per DM participant (including offline recipients!) without double-incrementing sender.
+			userPtsMap := make(map[string]int, len(uids))
+			if chType != models.ChannelTypeGroup {
+				for _, u := range uids {
+					if u == "" {
+						continue
+					}
+					if _, done := userPtsMap[u]; done {
+						continue
+					}
+					if orig.Key != (sessionKey{}) && u == evt.FromUID && orig.ChannelPts > 0 {
+						userPtsMap[u] = orig.ChannelPts
+					} else if audit != nil && g.shouldRetainRecalledForViewer(ctx, settings, u) {
+						userPtsMap[u] = g.logUserPtsMessage(ctx, u, "edit_message", audit)
+					} else {
+						userPtsMap[u] = g.logUserPtsDelete(ctx, u, []int{tgMsgID}, 1)
+					}
 				}
 			}
 			g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -962,7 +1033,11 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 					if chType == models.ChannelTypeGroup {
 						upd = &tg.UpdateEditChannelMessage{Message: msg, Pts: chPts, PtsCount: 1}
 					} else {
-						upd = &tg.UpdateEditMessage{Message: msg, Pts: g.logUserPtsMessage(sessCtx, viewerUID, "edit_message", audit), PtsCount: 1}
+						uPts := userPtsMap[viewerUID]
+						if uPts == 0 {
+							uPts = g.logUserPtsMessage(sessCtx, viewerUID, "edit_message", audit)
+						}
+						upd = &tg.UpdateEditMessage{Message: msg, Pts: uPts, PtsCount: 1}
 					}
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{upd},
@@ -987,11 +1062,15 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 						Seq:  0,
 					}
 				}
+				uPts := userPtsMap[viewerUID]
+				if uPts == 0 {
+					uPts = g.logUserPtsDelete(sessCtx, viewerUID, []int{tgMsgID}, 1)
+				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
 						&tg.UpdateDeleteMessages{
 							Messages: []int{tgMsgID},
-							Pts:      g.logUserPtsDelete(sessCtx, viewerUID, []int{tgMsgID}, 1),
+							Pts:      uPts,
 							PtsCount: 1,
 						},
 					},
@@ -1019,6 +1098,32 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			if !hasReader {
 				targets = append(append([]string(nil), targets...), readerUID)
 			}
+			readPtsMap := make(map[string]int, len(targets))
+			if evt.ChannelType != models.ChannelTypeGroup {
+				for _, u := range targets {
+					if u == "" {
+						continue
+					}
+					if _, done := readPtsMap[u]; done {
+						continue
+					}
+					if u == readerUID {
+						if readOrig.Key != (sessionKey{}) && readOrig.ChannelPts > 0 {
+							readPtsMap[u] = readOrig.ChannelPts
+						} else {
+							peerUID := evt.ChannelID
+							if peerUID == readerUID {
+								peerUID = evt.FromUID
+							}
+							if peerUID != "" {
+								readPtsMap[u] = g.logUserPtsRead(ctx, u, "read_inbox", peerUID, maxID)
+							}
+						}
+					} else {
+						readPtsMap[u] = g.logUserPtsRead(ctx, u, "read_outbox", readerUID, maxID)
+					}
+				}
+			}
 			g.pushUpdatesToUsers(targets, readOrig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 				if viewerUID == readerUID {
 					// Multi-device read sync: clear unread badge on reader's OTHER logged-in devices!
@@ -1044,13 +1149,17 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 					if peerUID == "" {
 						return nil
 					}
+					uPts := readPtsMap[viewerUID]
+					if uPts == 0 {
+						uPts = g.logUserPtsRead(sessCtx, viewerUID, "read_inbox", peerUID, maxID)
+					}
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{
 							&tg.UpdateReadHistoryInbox{
 								Peer:             &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, peerUID)},
 								MaxID:            maxID,
 								StillUnreadCount: 0,
-								Pts:              g.logUserPtsRead(sessCtx, viewerUID, "read_inbox", peerUID, maxID),
+								Pts:              uPts,
 								PtsCount:         1,
 							},
 						},
@@ -1071,12 +1180,16 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 						Seq:  0,
 					}
 				}
+				uPts := readPtsMap[viewerUID]
+				if uPts == 0 {
+					uPts = g.logUserPtsRead(sessCtx, viewerUID, "read_outbox", readerUID, maxID)
+				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
 						&tg.UpdateReadHistoryOutbox{
 							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, readerUID)},
 							MaxID:    maxID,
-							Pts:      g.logUserPtsRead(sessCtx, viewerUID, "read_outbox", readerUID, maxID),
+							Pts:      uPts,
 							PtsCount: 1,
 						},
 					},
@@ -1135,6 +1248,27 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 					chPts = g.logChannelPtsPin(ctx, evt.ChannelID, []int{tgMsgID}, !unpin)
 				}
 			}
+			// Pre-allocate & persist 1 PTS per DM participant (including offline peers!) without double-incrementing sender.
+			userPtsMap := make(map[string]int, len(uids))
+			if evt.ChannelType != models.ChannelTypeGroup {
+				for _, u := range uids {
+					if u == "" {
+						continue
+					}
+					if _, done := userPtsMap[u]; done {
+						continue
+					}
+					if orig.Key != (sessionKey{}) && u == evt.FromUID && orig.ChannelPts > 0 {
+						userPtsMap[u] = orig.ChannelPts
+					} else {
+						otherUID := evt.FromUID
+						if otherUID == u {
+							otherUID = evt.ChannelID
+						}
+						userPtsMap[u] = g.logUserPtsPin(ctx, u, otherUID, []int{tgMsgID}, !unpin)
+					}
+				}
+			}
 			g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 				if evt.ChannelType == models.ChannelTypeGroup {
 					gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
@@ -1156,13 +1290,17 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 				if otherUID == viewerUID {
 					otherUID = evt.ChannelID
 				}
+				uPts := userPtsMap[viewerUID]
+				if uPts == 0 {
+					uPts = g.logUserPtsPin(sessCtx, viewerUID, otherUID, []int{tgMsgID}, !unpin)
+				}
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
 						&tg.UpdatePinnedMessages{
 							Pinned:   !unpin,
 							Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, otherUID)},
 							Messages: []int{tgMsgID},
-							Pts:      g.logUserPtsPin(sessCtx, viewerUID, otherUID, []int{tgMsgID}, !unpin),
+							Pts:      uPts,
 							PtsCount: 1,
 						},
 					},

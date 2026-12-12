@@ -339,6 +339,10 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 	if sess.LastActiveAt.IsZero() {
 		sess.LastActiveAt = now
 	}
+	if !sess.Unconfirmed && sess.ConfirmedAt == nil {
+		t := now
+		sess.ConfirmedAt = &t
+	}
 	cp := *sess
 	if prev, ok := m.sessions[sess.SessionID]; ok && prev != nil {
 		if cp.DeviceName == "" {
@@ -369,11 +373,10 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 	cp.RevokedAt = nil
 	m.sessions[sess.SessionID] = &cp
 	if sess.UID != "" {
-		// Round 10: NEVER evict confirmed sessions (ConfirmedAt != nil)!
-		// Only cap old unconfirmed sessions so approved multi-device logins stay active permanently.
+		// Round 11 (P0-6): NEVER evict confirmed sessions! Strictly restrict eviction to unconfirmed=true AND ConfirmedAt==nil.
 		var unconfirmedActive []*models.UserSession
 		for _, s := range m.sessions {
-			if s.UID == sess.UID && s.RevokedAt == nil && s.ConfirmedAt == nil {
+			if s.UID == sess.UID && s.RevokedAt == nil && s.Unconfirmed && s.ConfirmedAt == nil {
 				unconfirmedActive = append(unconfirmedActive, s)
 			}
 		}
@@ -391,7 +394,7 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 				return unconfirmedActive[i].CreatedAt.After(unconfirmedActive[j].CreatedAt)
 			})
 			for _, old := range unconfirmedActive[50:] {
-				if old.SessionID == sess.SessionID || old.ConfirmedAt != nil {
+				if old.SessionID == sess.SessionID || !old.Unconfirmed || old.ConfirmedAt != nil {
 					continue
 				}
 				t := now
@@ -893,7 +896,49 @@ func (m *MemoryStore) DeleteUnreferencedMediaFiles(_ context.Context, fileIDs []
 		}
 		if !stillUsed {
 			for _, g := range m.groups {
-				if strings.Contains(g.AvatarURL, fid) {
+				if strings.Contains(g.AvatarURL, fid) || g.VideoFileID == fid {
+					stillUsed = true
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, photos := range m.userProfilePhotos {
+				for _, ph := range photos {
+					if strings.Contains(ph.URL, fid) || ph.VideoFileID == fid {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, gifs := range m.userSavedGIFs {
+				for _, g := range gifs {
+					if g.GifID == fid || strings.Contains(g.URL, fid) || strings.Contains(g.ThumbURL, fid) {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, st := range m.stories {
+				if st != nil && (strings.Contains(st.MediaURL, fid) || strings.Contains(st.ThumbURL, fid)) {
+					stillUsed = true
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, sm := range m.scheduled {
+				if sm != nil && sm.Status == "pending" && strings.Contains(sm.PayloadJSON, fid) {
 					stillUsed = true
 					break
 				}
@@ -911,6 +956,56 @@ func (m *MemoryStore) DeleteUnreferencedMediaFiles(_ context.Context, fileIDs []
 					break
 				}
 			}
+		}
+		if !stillUsed {
+			for _, usts := range m.userStickers {
+				for _, ust := range usts {
+					if ust.StickerID == fid {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, wps := range m.userWallpapers {
+				for _, wp := range wps {
+					if strings.Contains(wp.URL, fid) {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, cphotos := range m.contactPhotos {
+				for _, pURL := range cphotos {
+					if strings.Contains(pURL, fid) {
+						stillUsed = true
+						break
+					}
+				}
+				if stillUsed {
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, ma := range m.miniApps {
+				if ma != nil && (strings.Contains(ma.URL, fid) || strings.Contains(ma.FallbackURL, fid) || strings.Contains(ma.IconSVG, fid)) {
+					stillUsed = true
+					break
+				}
+			}
+		}
+		if !stillUsed && strings.Contains(m.settings.LoginLogoTgsURL, fid) {
+			stillUsed = true
 		}
 		if stillUsed {
 			continue

@@ -202,37 +202,68 @@ func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Confirmed bool `json:"confirmed"`
+		Confirmed          *bool `json:"confirmed"`
+		CallsEnabled       *bool `json:"calls_enabled"`
+		SecretChatsEnabled *bool `json:"secret_chats_enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if !req.Confirmed {
-		writeErr(w, http.StatusBadRequest, "confirmed must be true")
+	if req.Confirmed == nil && req.CallsEnabled == nil && req.SecretChatsEnabled == nil {
+		writeErr(w, http.StatusBadRequest, "confirmed, calls_enabled, or secret_chats_enabled required")
 		return
 	}
-	if err := s.store.ConfirmSession(r.Context(), claims.UID, sid); err != nil {
+	targetSess, err := s.store.GetSessionByID(r.Context(), sid)
+	if err != nil || targetSess == nil || targetSess.UID != claims.UID || targetSess.RevokedAt != nil {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
-	if s.hub != nil {
-		payload, _ := json.Marshal(map[string]any{
-			"session_id": sid,
-			"confirmed":  true,
-		})
-		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
-			Type:      "session.authorization_confirmed",
-			TargetUID: claims.UID,
-			Payload:   payload,
-			Timestamp: time.Now().UnixMilli(),
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":         true,
 		"session_id": sid,
-		"confirmed":  true,
-	})
+	}
+	if req.Confirmed != nil {
+		if !*req.Confirmed {
+			writeErr(w, http.StatusBadRequest, "confirmed must be true")
+			return
+		}
+		// P0-6: Reject self-confirmation (or confirmation from an unconfirmed session).
+		if claims.SessionID != "" {
+			if callerSess, err := s.store.GetSessionByID(r.Context(), claims.SessionID); err == nil && callerSess != nil && callerSess.Unconfirmed {
+				writeErr(w, http.StatusForbidden, "未确认的新设备无权确认登录会话，请在已确认的旧设备上操作")
+				return
+			}
+		}
+		if claims.SessionID == sid && targetSess.Unconfirmed {
+			writeErr(w, http.StatusForbidden, "新设备不能自行确认，请在已确认的旧设备上操作")
+			return
+		}
+		if err := s.store.ConfirmSession(r.Context(), claims.UID, sid); err != nil {
+			writeErr(w, http.StatusNotFound, "session not found")
+			return
+		}
+		if s.hub != nil {
+			payload, _ := json.Marshal(map[string]any{
+				"session_id": sid,
+				"confirmed":  true,
+			})
+			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+				Type:      "session.authorization_confirmed",
+				TargetUID: claims.UID,
+				Payload:   payload,
+				Timestamp: time.Now().UnixMilli(),
+			})
+		}
+		resp["confirmed"] = true
+	}
+	if req.CallsEnabled != nil {
+		resp["calls_enabled"] = *req.CallsEnabled
+	}
+	if req.SecretChatsEnabled != nil {
+		resp["secret_chats_enabled"] = *req.SecretChatsEnabled
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) notifyNewAuthorizationSession(uid string, sess *models.UserSession) {
@@ -465,6 +496,12 @@ func decodeAPIBannedRights(raw string, isMuted bool, until *time.Time) (apiBanne
 	var br apiBannedRights
 	if strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &br)
+	}
+	if br.UntilDate > 0 && !time.Unix(int64(br.UntilDate), 0).After(now) {
+		br = apiBannedRights{}
+		if until == nil {
+			isMuted = false
+		}
 	}
 	if isMuted {
 		br.SendMessages = true

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,17 +49,19 @@ type Claims struct {
 }
 
 type Server struct {
-	cfg                        config.Config
-	store                      store.Store
-	messenger                  wukong.Messenger
-	hub                        *wshub.Hub
-	mediaCache                 *mediaMetaCache
-	sms                        *SMSManager
-	router                     chi.Router
-	vapidOnce                  sync.Once
-	vapidPubKey                string
-	webPushMu                  sync.RWMutex
-	webPushHTTPClient          *http.Client
+	cfg                           config.Config
+	store                         store.Store
+	messenger                     wukong.Messenger
+	hub                           *wshub.Hub
+	mediaCache                    *mediaMetaCache
+	sms                           *SMSManager
+	router                        chi.Router
+	trustedProxyCIDRs             []*net.IPNet
+	strictProxyCIDRs              bool
+	vapidOnce                     sync.Once
+	vapidPubKey                   string
+	webPushMu                     sync.RWMutex
+	webPushHTTPClient             *http.Client
 	mtprotoOnlineFn               func() int
 	mtprotoUserOnlineFn           func(uid string) bool
 	mtprotoWSHandler              http.HandlerFunc
@@ -105,6 +108,7 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 			_ = st.UpdateUserLastSeen(context.Background(), uid, time.Now())
 		}
 	})
+	trustedCIDRs := parseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
 	s := &Server{
 		cfg:                 cfg,
 		store:               st,
@@ -112,6 +116,8 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		hub:                 hub,
 		mediaCache:          newMediaMetaCache(mediaMetaCacheCapacity),
 		sms:                 newSMSManager(),
+		trustedProxyCIDRs:   trustedCIDRs,
+		strictProxyCIDRs:    len(trustedCIDRs) > 0,
 		apnsSender:          NewAPNSSender(cfg),
 		sessionLastTouch:    make(map[string]time.Time),
 		slowModeLastSent:    make(map[string]time.Time),
@@ -120,8 +126,33 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		miniAppWSConns:      make(map[int64]*atomic.Int64),
 		miniAppQuotaAlerted: make(map[string]bool),
 	}
+	RegisterMediaUpdatedHook(func(updated *models.MediaFile) {
+		if updated == nil || updated.FileID == "" {
+			return
+		}
+		cp := *updated
+		s.populateMediaURLs(&cp)
+		s.mediaCache.Put(&cp)
+	})
 	s.router = s.routes()
 	return s
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	return extractClientIP(r, s.trustedProxyCIDRs, s.strictProxyCIDRs)
+}
+
+func (s *Server) isUserOnline(uid string) bool {
+	if strings.TrimSpace(uid) == "" {
+		return false
+	}
+	if s.hub != nil && s.hub.IsOnline(uid) {
+		return true
+	}
+	if s.mtprotoUserOnlineFn != nil && s.mtprotoUserOnlineFn(uid) {
+		return true
+	}
+	return false
 }
 
 func (s *Server) lockPhoneReg(phone string) func() {
@@ -566,6 +597,42 @@ func auditChannelKey(selfUID, targetChannelID string, channelType uint8) string 
 	return targetChannelID
 }
 
+func parsePersonChannelParticipants(channelKey string) (string, string, bool) {
+	if !strings.HasPrefix(channelKey, "p:") {
+		return "", "", false
+	}
+	parts := strings.Split(strings.TrimPrefix(channelKey, "p:"), ":")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func isPersonChannelParticipant(channelKey, uid string) bool {
+	if uid == "" {
+		return false
+	}
+	a, b, ok := parsePersonChannelParticipants(channelKey)
+	if !ok {
+		return false
+	}
+	return a == uid || b == uid
+}
+
+func personChannelPeerUID(channelKey, selfUID string) string {
+	a, b, ok := parsePersonChannelParticipants(channelKey)
+	if !ok {
+		return ""
+	}
+	if a == selfUID {
+		return b
+	}
+	if b == selfUID {
+		return a
+	}
+	return ""
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Anti-DDoS / origin stealth: unauthenticated probes only receive minimal {"status":"ok"};
 	// detailed brand/version/cluster/online stats require valid X-Watchdog-Token or Bearer JWT.
@@ -882,14 +949,20 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 	}
 	existingSessions, _ := s.store.ListSessions(r.Context(), u.UID)
 	isNewDevice := len(existingSessions) > 0
+	var confirmedAt *time.Time
+	if !isNewDevice {
+		now := time.Now().UTC()
+		confirmedAt = &now
+	}
 	newSess := &models.UserSession{
 		SessionID:   sid,
 		UID:         u.UID,
 		DeviceName:  deviceName,
 		Platform:    platform,
-		IPAddr:      clientIP(r),
+		IPAddr:      s.clientIP(r),
 		UserAgent:   r.UserAgent(),
 		Unconfirmed: isNewDevice,
+		ConfirmedAt: confirmedAt,
 	}
 	createErr := s.store.CreateSession(r.Context(), newSess)
 	if createErr != nil {
@@ -1635,16 +1708,29 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cmdPayload, _ := json.Marshal(map[string]any{
+	editedAtStr := time.Now().UTC().Format(time.RFC3339)
+	cmdMap := map[string]any{
 		"type":              models.MsgTypeEdit,
 		"target_msg_id":     req.MessageID,
 		"target_message_id": req.MessageID,
 		"new_text":          req.NewText,
-		"edited_at":         time.Now().UTC().Format(time.RFC3339),
+		"edited_at":         editedAtStr,
 		"operator_uid":      claims.UID,
-	})
-	if s.messenger != nil && req.ChannelID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+	}
+	if len(req.Entities) > 0 {
+		cmdMap["entities"] = req.Entities
+	} else {
+		cmdMap["entities"] = []any{}
+	}
+	cmdPayload, _ := json.Marshal(cmdMap)
+	if s.messenger != nil {
+		if orig.ChannelType == models.ChannelTypeGroup {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, orig.ChannelID, models.ChannelTypeGroup, cmdPayload)
+		} else if peer := personChannelPeerUID(orig.ChannelID, claims.UID); peer != "" {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, peer, models.ChannelTypePerson, cmdPayload)
+		} else if a, b, ok := parsePersonChannelParticipants(orig.ChannelID); ok {
+			_ = s.messenger.SendMessage(r.Context(), a, b, models.ChannelTypePerson, cmdPayload)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "edited", "message_id": req.MessageID})
 }
@@ -1689,15 +1775,23 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 
 	// DM local-only delete (!revoke): always permitted for a DM participant without revoking for peer.
 	if orig.ChannelType == models.ChannelTypePerson && !wantRevoke {
-		if !strings.Contains(orig.ChannelID, claims.UID) && !isSysAdmin {
+		if !isPersonChannelParticipant(orig.ChannelID, claims.UID) && !isSysAdmin {
 			writeErr(w, http.StatusForbidden, "无权删除此消息")
 			return
+		}
+		if err := s.store.HideMessageForUser(r.Context(), claims.UID, orig.ChannelID, orig.MessageID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		peerCh := personChannelPeerUID(orig.ChannelID, claims.UID)
+		if peerCh == "" {
+			peerCh = strings.TrimSpace(req.ChannelID)
 		}
 		if s.hub != nil {
 			payload, _ := json.Marshal(map[string]any{"message_ids": []string{req.MessageID}, "local_only": true})
 			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 				Type:        "message.deleted",
-				ChannelID:   req.ChannelID,
+				ChannelID:   peerCh,
 				ChannelType: models.ChannelTypePerson,
 				FromUID:     claims.UID,
 				Payload:     payload,
@@ -1741,8 +1835,14 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 			"anti_recall_mode":   mode,
 			"anti_recall_policy": settings.AntiRecallPolicy,
 		})
-		if s.messenger != nil && req.ChannelID != "" {
-			_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
+		if s.messenger != nil {
+			if orig.ChannelType == models.ChannelTypeGroup {
+				_ = s.messenger.SendMessage(r.Context(), claims.UID, orig.ChannelID, models.ChannelTypeGroup, cmdPayload)
+			} else if peer := personChannelPeerUID(orig.ChannelID, claims.UID); peer != "" {
+				_ = s.messenger.SendMessage(r.Context(), claims.UID, peer, models.ChannelTypePerson, cmdPayload)
+			} else if a, b, ok := parsePersonChannelParticipants(orig.ChannelID); ok {
+				_ = s.messenger.SendMessage(r.Context(), a, b, models.ChannelTypePerson, cmdPayload)
+			}
 		}
 	} else if s.hub != nil {
 		delPayload, _ := json.Marshal(map[string]any{
@@ -1760,13 +1860,23 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 				Timestamp:   time.Now().UnixMilli(),
 			})
 		} else {
-			targets := []string{claims.UID}
-			if req.ChannelID != "" && req.ChannelID != claims.UID {
-				targets = append(targets, req.ChannelID)
+			a, b, ok := parsePersonChannelParticipants(orig.ChannelID)
+			var targets []string
+			if ok {
+				targets = append(targets, a)
+				if b != a {
+					targets = append(targets, b)
+				}
+			} else {
+				targets = append(targets, claims.UID)
+			}
+			peerCh := personChannelPeerUID(orig.ChannelID, claims.UID)
+			if peerCh == "" {
+				peerCh = b
 			}
 			s.hub.PushToUIDs(targets, wshub.Event{
 				Type:        "message.deleted",
-				ChannelID:   req.ChannelID,
+				ChannelID:   peerCh,
 				ChannelType: models.ChannelTypePerson,
 				FromUID:     claims.UID,
 				Payload:     delPayload,
@@ -1933,18 +2043,22 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 		includeUntagged := isGeneralTopicIDREST(topicID)
 		msgs, err = s.store.ListChannelMessagesByTopicKeyset(r.Context(), auditKey, uint8(chTypeInt), topicID, aliases, includeUntagged, beforeTS, afterTS, limit)
 	} else {
-		msgs, err = s.store.ListChannelMessagesKeyset(r.Context(), auditKey, uint8(chTypeInt), beforeTS, afterTS, limit)
+		msgs, err = s.store.ListChannelMessagesKeysetForViewer(r.Context(), claims.UID, auditKey, uint8(chTypeInt), beforeTS, afterTS, limit)
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	rawCount := len(msgs)
+	var rawOldestTS int64
+	if rawCount > 0 {
+		rawOldestTS = msgs[0].CreatedAt.UnixMilli()
+	}
 	settings, _ := s.store.GetSettings(r.Context())
 	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
 	s.hydrateAuditMessagesMedia(r.Context(), msgs)
-	var oldestTS int64
-	if len(msgs) > 0 {
+	oldestTS := rawOldestTS
+	if len(msgs) > 0 && (oldestTS == 0 || msgs[0].CreatedAt.UnixMilli() < oldestTS) {
 		oldestTS = msgs[0].CreatedAt.UnixMilli()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1958,7 +2072,7 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 
 func isGeneralTopicIDREST(topicID string) bool {
 	low := strings.ToLower(strings.TrimSpace(topicID))
-	return low == "t_general" || low == "top_general" || low == "general" || low == "1"
+	return strings.HasPrefix(low, "t_general") || strings.HasPrefix(low, "top_general") || low == "general" || low == "1"
 }
 
 func normalizeTopicAliasesREST(topicID string) []string {
@@ -2249,9 +2363,22 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 		}
 		if task.MediaFileID != "" {
 			payload["file_id"] = task.MediaFileID
-			payload["url"] = strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + task.MediaFileID
+			if signed := s.signMediaURL(task.MediaFileID, ""); signed != "" {
+				payload["url"] = signed
+			} else {
+				payload["url"] = strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + task.MediaFileID
+			}
 		}
 		payloadBytes, _ := json.Marshal(payload)
+		// Save audit message BEFORE sending so live MTProto bridge / replies can resolve it immediately.
+		_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
+			MessageID:   msgID,
+			ChannelID:   auditChannelKey(task.OwnerUID, tg.ChannelID, tg.ChannelType),
+			ChannelType: tg.ChannelType,
+			FromUID:     task.OwnerUID,
+			MsgType:     task.MediaType,
+			PayloadJSON: string(payloadBytes),
+		})
 		var sendErr error
 		if s.messenger != nil {
 			sendErr = s.messenger.SendMessage(ctx, task.OwnerUID, tg.ChannelID, tg.ChannelType, payloadBytes)
@@ -2261,14 +2388,6 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", sendErr.Error())
 		} else {
 			sent++
-			_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
-				MessageID:   msgID,
-				ChannelID:   auditChannelKey(task.OwnerUID, tg.ChannelID, tg.ChannelType),
-				ChannelType: tg.ChannelType,
-				FromUID:     task.OwnerUID,
-				MsgType:     task.MediaType,
-				PayloadJSON: string(payloadBytes),
-			})
 			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "sent", "")
 		}
 		_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
@@ -2657,6 +2776,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			OnUpdated: func(updated *models.MediaFile) {
 				s.populateMediaURLs(updated)
 				s.mediaCache.Put(updated)
+				BroadcastMediaUpdated(updated)
 			},
 		})
 	}
@@ -2720,8 +2840,8 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Layer 3A: 50,000-entry O(1) in-memory LRU cache -> 0 DB hits under 10k concurrency!
-	mf, ok := s.mediaCache.Get(fileID)
-	if !ok {
+	mf, fromCache := s.mediaCache.Get(fileID)
+	if !fromCache {
 		var err error
 		mf, err = s.store.GetMediaFile(r.Context(), fileID)
 		if err != nil {
@@ -2731,63 +2851,111 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		s.mediaCache.Put(mf)
 	}
 
-	isVideoMedia := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") ||
-		strings.EqualFold(mf.Kind, "video") || strings.EqualFold(mf.Kind, "video_note")
-
-	relKey := mf.StorageKey
-	contentType := mf.MimeType
-	etagSuffix := "orig"
-	switch variant {
-	case "m":
-		if mf.ThumbKey != "" {
-			relKey = mf.ThumbKey
-			contentType = "image/jpeg"
-			etagSuffix = "m"
-		} else if isVideoMedia {
-			if mf.PosterKey != "" {
-				relKey = mf.PosterKey
+	resolveVariant := func(m *models.MediaFile) (relKey, contentType, etagSuffix string, isVideoMedia bool, statusCode int, errMsg string) {
+		isVideoMedia = strings.HasPrefix(strings.ToLower(m.MimeType), "video/") ||
+			strings.EqualFold(m.Kind, "video") || strings.EqualFold(m.Kind, "video_note")
+		relKey = m.StorageKey
+		contentType = m.MimeType
+		etagSuffix = "orig"
+		switch variant {
+		case "m":
+			if m.ThumbKey != "" {
+				relKey = m.ThumbKey
+				contentType = "image/jpeg"
+				etagSuffix = "m"
+			} else if isVideoMedia {
+				if m.PosterKey != "" {
+					relKey = m.PosterKey
+					contentType = "image/jpeg"
+					etagSuffix = "poster"
+				} else {
+					return "", "", "", true, http.StatusNotFound, "video thumbnail not available"
+				}
+			}
+		case "x":
+			if m.PreviewKey != "" {
+				relKey = m.PreviewKey
+				contentType = "image/jpeg"
+				etagSuffix = "x"
+			} else if isVideoMedia {
+				if m.PosterKey != "" {
+					relKey = m.PosterKey
+					contentType = "image/jpeg"
+					etagSuffix = "poster"
+				} else {
+					return "", "", "", true, http.StatusNotFound, "video preview not available"
+				}
+			}
+		case "poster":
+			if m.PosterKey != "" {
+				relKey = m.PosterKey
 				contentType = "image/jpeg"
 				etagSuffix = "poster"
-			} else {
-				writeErr(w, http.StatusNotFound, "video thumbnail not available")
-				return
-			}
-		}
-	case "x":
-		if mf.PreviewKey != "" {
-			relKey = mf.PreviewKey
-			contentType = "image/jpeg"
-			etagSuffix = "x"
-		} else if isVideoMedia {
-			if mf.PosterKey != "" {
-				relKey = mf.PosterKey
+			} else if m.ThumbKey != "" {
+				relKey = m.ThumbKey
 				contentType = "image/jpeg"
-				etagSuffix = "poster"
+				etagSuffix = "m"
 			} else {
-				writeErr(w, http.StatusNotFound, "video preview not available")
-				return
+				// NEVER fall through missing video poster to full MP4 bytes!
+				return "", "", "", isVideoMedia, http.StatusNotFound, "poster not found"
 			}
 		}
-	case "poster":
-		if mf.PosterKey != "" {
-			relKey = mf.PosterKey
-			contentType = "image/jpeg"
-			etagSuffix = "poster"
-		} else if mf.ThumbKey != "" {
-			relKey = mf.ThumbKey
-			contentType = "image/jpeg"
-			etagSuffix = "m"
-		} else {
-			// NEVER fall through missing video poster to full MP4 bytes!
-			writeErr(w, http.StatusNotFound, "poster not found")
-			return
+		relKey = filepath.ToSlash(filepath.Clean(relKey))
+		if strings.HasPrefix(relKey, "..") || strings.HasPrefix(relKey, "/") {
+			return "", "", "", isVideoMedia, http.StatusBadRequest, "invalid media key"
 		}
+		return relKey, contentType, etagSuffix, isVideoMedia, 0, ""
 	}
 
-	relKey = filepath.ToSlash(filepath.Clean(relKey))
-	if strings.HasPrefix(relKey, "..") || strings.HasPrefix(relKey, "/") {
-		writeErr(w, http.StatusBadRequest, "invalid media key")
+	relKey, contentType, etagSuffix, isVideoMedia, code, msg := resolveVariant(mf)
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
+	}
+
+	// Open disk file before committing response headers (unless X-Accel-Redirect is active),
+	// so stale cached StorageKey can be refreshed once from DB on os.ErrNotExist, and missing
+	// non-video image derivatives can cleanly fall back to mf.StorageKey.
+	var f *os.File
+	xAccelPrefix := strings.TrimRight(strings.TrimSpace(s.cfg.XAccelMediaPrefix), "/")
+	useXAccel := xAccelPrefix != "" && r.Header.Get("X-Bypass-Accel") == ""
+	if !useXAccel {
+		fullPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+		var openErr error
+		f, openErr = os.Open(fullPath)
+		if openErr != nil && os.IsNotExist(openErr) && fromCache {
+			if fresh, dbErr := s.store.GetMediaFile(r.Context(), fileID); dbErr == nil && fresh != nil {
+				s.populateMediaURLs(fresh)
+				s.mediaCache.Put(fresh)
+				mf = fresh
+				if rk2, ct2, es2, iv2, c2, m2 := resolveVariant(mf); c2 == 0 {
+					relKey, contentType, etagSuffix, isVideoMedia = rk2, ct2, es2, iv2
+					fullPath = filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+					f, openErr = os.Open(fullPath)
+				} else {
+					writeErr(w, c2, m2)
+					return
+				}
+			}
+		}
+		if openErr != nil && os.IsNotExist(openErr) && !isVideoMedia && (variant == "m" || variant == "x") && mf.StorageKey != "" {
+			origKey := filepath.ToSlash(filepath.Clean(mf.StorageKey))
+			if origKey != relKey && !strings.HasPrefix(origKey, "..") && !strings.HasPrefix(origKey, "/") {
+				origPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(origKey))
+				if fOrig, errOrig := os.Open(origPath); errOrig == nil {
+					f = fOrig
+					openErr = nil
+					relKey = origKey
+					contentType = mf.MimeType
+					etagSuffix = "orig"
+				}
+			}
+		}
+		if openErr != nil {
+			writeErr(w, http.StatusNotFound, "media object missing")
+			return
+		}
+		defer f.Close()
 	}
 
 	etagHash := mf.SHA256
@@ -2824,20 +2992,13 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Layer 3C: Optional Nginx X-Accel-Redirect kernel sendfile() zero-copy offloading
-	if prefix := strings.TrimRight(strings.TrimSpace(s.cfg.XAccelMediaPrefix), "/"); prefix != "" && r.Header.Get("X-Bypass-Accel") == "" {
-		w.Header().Set("X-Accel-Redirect", prefix+"/"+strings.TrimLeft(relKey, "/"))
+	if useXAccel {
+		w.Header().Set("X-Accel-Redirect", xAccelPrefix+"/"+strings.TrimLeft(relKey, "/"))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	// Layer 2: Direct HTTP 206 Partial Content Range streaming via http.ServeContent
-	fullPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
-	f, err := os.Open(fullPath)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "media object missing")
-		return
-	}
-	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -3290,6 +3451,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				if mergedFeat.AllowVoiceCall {
 					cur.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
 					mergedFeat.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
+				} else if cur.VoiceCallPolicy == models.VoiceCallPolicyAdminToMember {
+					// Preserve admin_to_member when unrelated feature toggles re-submit allow_voice_call=false with omitted voice_call_policy.
+					mergedFeat.VoiceCallPolicy = models.VoiceCallPolicyAdminToMember
 				} else {
 					cur.VoiceCallPolicy = models.VoiceCallPolicyDisabled
 					mergedFeat.VoiceCallPolicy = models.VoiceCallPolicyDisabled
@@ -3304,11 +3468,23 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				normMode := models.NormalizeAntiRecallMode(mergedFeat.AntiRecallMode)
 				cur.AntiRecallMode = normMode
 				mergedFeat.AntiRecallMode = normMode
+				if patch.AntiRecallPolicy == nil {
+					if normMode == models.AntiRecallModeAllowNormal {
+						cur.AntiRecallPolicy = models.PolicyDisabled
+					} else if cur.AntiRecallPolicy == "" || strings.EqualFold(cur.AntiRecallPolicy, models.PolicyDisabled) {
+						cur.AntiRecallPolicy = models.PolicyAllUsers
+					}
+				}
 			}
 		} else {
 			mergedFeat.AntiRecallMode = cur.AntiRecallMode
 		}
 		cur.Features = mergedFeat
+	}
+	// Ensure anti_recall_policy is never left "disabled" when anti_recall_mode != allow_normal.
+	if models.EffectiveAntiRecallMode(cur) != models.AntiRecallModeAllowNormal &&
+		(cur.AntiRecallPolicy == "" || strings.EqualFold(cur.AntiRecallPolicy, models.PolicyDisabled)) {
+		cur.AntiRecallPolicy = models.PolicyAllUsers
 	}
 	if err := s.store.UpdateSettings(r.Context(), cur); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

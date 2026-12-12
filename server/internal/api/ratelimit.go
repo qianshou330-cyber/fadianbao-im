@@ -43,7 +43,7 @@ type IPRateLimiter struct {
 	shards       [rateLimitShardCount]rateLimitShard
 }
 
-func NewIPRateLimiter(ratePerSec, burst float64, trustedCIDRsRaw string) *IPRateLimiter {
+func parseTrustedProxyCIDRs(trustedCIDRsRaw string) []*net.IPNet {
 	var cidrs []*net.IPNet
 	for _, raw := range strings.Split(trustedCIDRsRaw, ",") {
 		raw = strings.TrimSpace(raw)
@@ -61,25 +61,15 @@ func NewIPRateLimiter(ratePerSec, burst float64, trustedCIDRsRaw string) *IPRate
 			cidrs = append(cidrs, ipNet)
 		}
 	}
-	rl := &IPRateLimiter{
-		ratePerSec:   ratePerSec,
-		burst:        burst,
-		trustedCIDRs: cidrs,
-		strictCIDRs:  len(cidrs) > 0,
-	}
-	for i := range rl.shards {
-		rl.shards[i].buckets = make(map[string]*tokenBucket, 64)
-		rl.shards[i].lru = list.New()
-	}
-	return rl
+	return cidrs
 }
 
-func (rl *IPRateLimiter) isTrustedProxy(remoteIP net.IP) bool {
+func isTrustedProxyIP(remoteIP net.IP, trustedCIDRs []*net.IPNet, strictCIDRs bool) bool {
 	if remoteIP == nil {
 		return false
 	}
-	if rl.strictCIDRs {
-		for _, c := range rl.trustedCIDRs {
+	if strictCIDRs {
+		for _, c := range trustedCIDRs {
 			if c.Contains(remoteIP) {
 				return true
 			}
@@ -90,13 +80,16 @@ func (rl *IPRateLimiter) isTrustedProxy(remoteIP net.IP) bool {
 	return remoteIP.IsLoopback() || remoteIP.IsPrivate()
 }
 
-func (rl *IPRateLimiter) clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func extractClientIP(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs bool) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil {
-		host = r.RemoteAddr
+		host = strings.TrimSpace(r.RemoteAddr)
 	}
 	remoteIP := net.ParseIP(strings.TrimSpace(host))
-	if rl.isTrustedProxy(remoteIP) {
+	if isTrustedProxyIP(remoteIP, trustedCIDRs, strictCIDRs) {
 		if ali := strings.TrimSpace(r.Header.Get("Ali-CDN-Real-IP")); ali != "" {
 			if first := strings.TrimSpace(strings.Split(ali, ",")[0]); first != "" {
 				return first
@@ -119,6 +112,29 @@ func (rl *IPRateLimiter) clientIP(r *http.Request) string {
 		return remoteIP.String()
 	}
 	return host
+}
+
+func NewIPRateLimiter(ratePerSec, burst float64, trustedCIDRsRaw string) *IPRateLimiter {
+	cidrs := parseTrustedProxyCIDRs(trustedCIDRsRaw)
+	rl := &IPRateLimiter{
+		ratePerSec:   ratePerSec,
+		burst:        burst,
+		trustedCIDRs: cidrs,
+		strictCIDRs:  len(cidrs) > 0,
+	}
+	for i := range rl.shards {
+		rl.shards[i].buckets = make(map[string]*tokenBucket, 64)
+		rl.shards[i].lru = list.New()
+	}
+	return rl
+}
+
+func (rl *IPRateLimiter) isTrustedProxy(remoteIP net.IP) bool {
+	return isTrustedProxyIP(remoteIP, rl.trustedCIDRs, rl.strictCIDRs)
+}
+
+func (rl *IPRateLimiter) clientIP(r *http.Request) string {
+	return extractClientIP(r, rl.trustedCIDRs, rl.strictCIDRs)
 }
 
 func (rl *IPRateLimiter) shardFor(key string) *rateLimitShard {

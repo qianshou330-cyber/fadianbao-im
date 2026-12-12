@@ -853,6 +853,22 @@ func (g *Gateway) buildDBStickerSetMeta(pack models.StickerPack, setID int64, fi
 	if installed <= 0 {
 		installed = builtinStickerInstall
 	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(pack.PackID))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(pack.Title))
+	for _, it := range pack.Items {
+		_, _ = h.Write([]byte("|"))
+		_, _ = h.Write([]byte(it.ID))
+		_, _ = h.Write([]byte(":"))
+		_, _ = h.Write([]byte(it.Emoji))
+		_, _ = h.Write([]byte(":"))
+		_, _ = h.Write([]byte(it.MediaURL))
+	}
+	setHash := int(h.Sum32() & 0x7fffffff)
+	if setHash == 0 {
+		setHash = 1
+	}
 	s := tg.StickerSet{
 		Official:   pack.IsPublic,
 		Emojis:     pack.IsCustomEmoji,
@@ -861,7 +877,7 @@ func (g *Gateway) buildDBStickerSetMeta(pack models.StickerPack, setID int64, fi
 		Title:      pack.Title,
 		ShortName:  dbStickerShortName(pack),
 		Count:      len(pack.Items),
-		Hash:       int(setID%1000000)*100 + len(pack.Items),
+		Hash:       setHash,
 	}
 	s.SetInstalledDate(installed)
 	s.SetThumbDCID(dcID)

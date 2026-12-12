@@ -20,6 +20,11 @@ export function initApi(onUpdate: OnApiUpdate, _initialArgs: ApiInitialArgs) {
   return fdbClient.bootstrapSession();
 }
 
+export function initReadOnlyApi(onUpdate: OnApiUpdate) {
+  updateCallback = onUpdate;
+  return fdbClient.hydrateReadOnlySession(onUpdate);
+}
+
 export async function closeApi(shouldClearLocalDb: boolean) {
   fdbClient.disconnectWS();
   if (shouldClearLocalDb) {
@@ -41,6 +46,7 @@ export function callApi<T extends keyof Methods>(
   fnName: T,
   ...args: MethodArgs<T>
 ): EnsurePromise<MethodResponse<T>> {
+  fdbClient.syncFromStorageIfNeeded();
   let onProgress: ApiOnProgress | undefined;
   const callArgs: any[] = [...args];
   if (typeof callArgs[callArgs.length - 1] === 'function') {

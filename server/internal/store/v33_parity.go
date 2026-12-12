@@ -346,12 +346,21 @@ func (m *MemoryStore) RecordGroupInviteUse(_ context.Context, slug, groupID, use
 	defer m.mu.Unlock()
 	inv, ok := m.groupInvites[slug]
 	if !ok {
-		return nil
+		return ErrNotFound
 	}
 	for _, u := range m.groupInviteUses[slug] {
 		if u.UserUID == userUID {
 			return nil
 		}
+	}
+	if inv.IsRevoked {
+		return ErrNotFound
+	}
+	if inv.ExpiresAt != nil && time.Now().After(*inv.ExpiresAt) {
+		return ErrNotFound
+	}
+	if inv.UsageLimit > 0 && inv.UsageCount >= inv.UsageLimit {
+		return ErrConflict
 	}
 	inv.UsageCount++
 	m.groupInviteUses[slug] = append(m.groupInviteUses[slug], models.GroupInviteUse{
@@ -1146,18 +1155,40 @@ func (s *PostgresStore) DeleteRevokedGroupInvites(ctx context.Context, groupID s
 }
 
 func (s *PostgresStore) RecordGroupInviteUse(ctx context.Context, slug, groupID, userUID string) error {
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO group_invite_uses (slug, group_id, user_uid)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (slug, user_uid) DO NOTHING
-	`, slug, groupID, userUID)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() > 0 {
-		_, _ = s.pool.Exec(ctx, `UPDATE group_invites SET usage_count = usage_count + 1 WHERE slug = $1`, slug)
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Idempotent if this user already joined via this slug
+	var already bool
+	_ = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM group_invite_uses WHERE slug = $1 AND user_uid = $2)`, slug, userUID).Scan(&already)
+	if already {
+		return nil
 	}
-	return nil
+	tag, err := tx.Exec(ctx, `
+		UPDATE group_invites
+		SET usage_count = usage_count + 1
+		WHERE slug = $1
+		  AND is_revoked = FALSE
+		  AND (expires_at IS NULL OR expires_at > NOW())
+		  AND (usage_limit = 0 OR usage_count < usage_limit)
+	`, slug)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO group_invite_uses (slug, group_id, user_uid)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (slug, user_uid) DO NOTHING
+	`, slug, groupID, userUID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) ListGroupInviteUses(ctx context.Context, slug string, limit int) ([]models.GroupInviteUse, error) {

@@ -7,7 +7,7 @@ import type { DeepLinkMethod } from './deepLinkParser';
 import { LeftColumnContent } from '../types';
 
 import {
-  API_CHAT_TYPES, RE_TG_LINK, TON_CURRENCY_CODE, WALLET_BOT_USERNAME,
+  API_CHAT_TYPES, RE_FDB_LINK, RE_TG_LINK, TON_CURRENCY_CODE, WALLET_BOT_USERNAME,
 } from '../config';
 import { selectTabState } from '../global/selectors/tabs';
 import { IS_BAD_URL_PARSER } from './browser/globalEnvironment';
@@ -27,6 +27,39 @@ function openTonConnectLink(url: string) {
 
 export const processDeepLink = (url: string, linkContext?: LinkContext): boolean => {
   const actions = getActions();
+
+  // Branded FaDianBao invite & hash links: fdb://join/<slug>, fdb://+<slug>, or <origin>/#join/<slug>
+  if (RE_FDB_LINK.test(url)) {
+    try {
+      const parsed = new URL(url.replace(RE_FDB_LINK, 'https://fdb.local/'));
+      const segments = parsed.pathname.split('/').filter(Boolean).map((part) => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return part;
+        }
+      });
+      const first = segments[0] || '';
+      if (first.toLowerCase() === 'join') {
+        const hash = segments[1] || parsed.searchParams.get('invite') || '';
+        if (hash) {
+          actions.checkChatInvite({ hash });
+          return true;
+        }
+      } else if (first.startsWith('+') && first.length > 1) {
+        actions.checkChatInvite({ hash: first.slice(1) });
+        return true;
+      }
+    } catch {
+      // Fall through to generic deep-link parser
+    }
+  }
+
+  const originJoinMatch = url.match(/^https?:\/\/[^#]+#\/?join\/([^/\s?#]+)/i);
+  if (originJoinMatch?.[1]) {
+    actions.checkChatInvite({ hash: decodeURIComponent(originJoinMatch[1]) });
+    return true;
+  }
 
   // Claimed even without the wallet, or `ton://…` would go through the `https` parsing
   const isWalletAvailable = getGlobal().appConfig.isWalletAvailable;

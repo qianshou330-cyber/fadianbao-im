@@ -510,15 +510,31 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypeGroup {
-		if g, err := s.store.GetGroup(r.Context(), req.ChannelID); err == nil {
-			if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
-				writeErr(w, http.StatusForbidden, "仅群主或管理员可清空群历史消息")
-				return
-			}
-		}
+	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	if req.ChannelID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id required")
+		return
 	}
 	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	if req.ChannelType == models.ChannelTypePerson {
+		if err := s.store.SetUserChannelClearWatermark(r.Context(), claims.UID, key, time.Now().UTC()); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scope": "self"})
+		return
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		g, err := s.store.GetGroup(r.Context(), req.ChannelID)
+		if err != nil || g == nil {
+			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		if g.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), req.ChannelID, claims.UID) && !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "仅群主或管理员可清空群历史消息")
+			return
+		}
+	}
 	if err := s.store.ClearChannelHistory(r.Context(), key, req.ChannelType); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -536,7 +552,7 @@ func (s *Server) handleClearAllChannelPins(w http.ResponseWriter, r *http.Reques
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
 	}
-	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, chID) {
 		return
 	}
 	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))

@@ -816,6 +816,17 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
+		if !g.isGroupManager(r.ctx, grp, me) {
+			if grp.Kind != models.GroupKindForum {
+				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+			}
+			if me.IsMuted(time.Now()) {
+				return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+			if err := g.checkCanSend(r.ctx, me, rp); err != nil {
+				return nil, true, err
+			}
+		}
 		title := strings.TrimSpace(req.Title)
 		if title == "" {
 			return nil, true, tgerr.New(400, "TOPIC_TITLE_EMPTY")
@@ -859,7 +870,15 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Date:   int(topic.CreatedAt.Unix()),
 			Action: action,
 		}
-		pts := g.nextChannelPts(grp.GroupID)
+		topicPayloadRaw, _ := json.Marshal(map[string]any{"topic_id": topic.TopicID, "title": topic.Title})
+		pts := g.advanceChannelPtsLogged(r.ctx, grp.GroupID, 1, &models.MTProtoPtsLogEntry{
+			Kind:        "topic_create",
+			ChannelID:   grp.GroupID,
+			ChannelType: models.ChannelTypeGroup,
+			TGMsgID:     int64(topicIntID),
+			PtsCount:    1,
+			PayloadJSON: string(topicPayloadRaw),
+		})
 		var upds []tg.UpdateClass
 		if req.RandomID != 0 {
 			upds = append(upds, &tg.UpdateMessageID{ID: topicIntID, RandomID: req.RandomID})

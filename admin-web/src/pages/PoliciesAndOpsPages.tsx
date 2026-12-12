@@ -36,6 +36,7 @@ import {
   AdminUser,
   AntiRecallMode,
   AppRelease,
+  copyTextToClipboard,
   InviteCode,
   SmsLogItem,
   SmsOverageResponse,
@@ -301,27 +302,32 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   };
 
   const load = async () => {
-    const [s, inv, uRes, logsRes] = await Promise.all([
-      client.getSettings(),
-      client.listInvites(),
-      client.listUsers('', 200),
-      client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
-    ]);
-    const normalized = normalizeSettings(s.settings);
-    setSettings(normalized);
-    setSmsPasswordInput('');
-    setTranslateApiKeyInput('');
-    setUseCustomTranslateModel(
-      Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
-    );
-    setInvites(inv.invites || []);
-    setSmsLogs(logsRes.logs || []);
-    const adminList = (uRes.users || []).filter(
-      (u) => (u.role === 'admin' || u.role === 'super_admin') && u.status === 'active',
-    );
-    setAdmins(adminList);
-    if (!ownerUid && adminList.length > 0) {
-      setOwnerUid(adminList[0].uid);
+    setSaveErr('');
+    try {
+      const [s, inv, uRes, logsRes] = await Promise.all([
+        client.getSettings(),
+        client.listInvites(),
+        client.listUsers('', 200),
+        client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
+      ]);
+      const normalized = normalizeSettings(s.settings);
+      setSettings(normalized);
+      setSmsPasswordInput('');
+      setTranslateApiKeyInput('');
+      setUseCustomTranslateModel(
+        Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
+      );
+      setInvites(inv.invites || []);
+      setSmsLogs(logsRes.logs || []);
+      const adminList = (uRes.users || []).filter(
+        (u) => (u.role === 'admin' || u.role === 'super_admin') && u.status === 'active',
+      );
+      setAdmins(adminList);
+      if (!ownerUid && adminList.length > 0) {
+        setOwnerUid(adminList[0].uid);
+      }
+    } catch (err) {
+      setSaveErr(err instanceof Error ? err.message : '加载安全策略与邀请码配置失败，请稍后重试');
     }
   };
 
@@ -337,8 +343,14 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     setSaveErr('');
     try {
       const effectiveAntiRecallMode = resolveAntiRecallMode(settings);
+      const normalizedAntiRecallPolicy =
+        (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
+        (!settings.anti_recall_policy || settings.anti_recall_policy === 'disabled')
+          ? 'all_users'
+          : settings.anti_recall_policy;
       const payload: SystemSettings = {
         ...settings,
+        anti_recall_policy: normalizedAntiRecallPolicy,
         anti_recall_mode: effectiveAntiRecallMode,
         features: settings.features
           ? {
@@ -479,24 +491,27 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   };
 
   const genInvite = async () => {
-    await client.createInvite(maxUses, ownerUid || undefined, customCode.trim() || undefined);
-    setCustomCode('');
-    await load();
+    setSaveErr('');
+    try {
+      await client.createInvite(maxUses, ownerUid || undefined, customCode.trim() || undefined);
+      setCustomCode('');
+      await load();
+    } catch (err) {
+      setSaveErr(err instanceof Error ? err.message : '生成邀请码失败，请稍后重试');
+    }
   };
 
   const copyCode = async (code: string) => {
-    try {
-      await navigator.clipboard.writeText(code);
+    const ok = await copyTextToClipboard(code);
+    if (ok) {
       setCopiedCode(code);
       setTimeout(() => setCopiedCode(''), 1800);
-    } catch {
-      // ignore clipboard errors
     }
   };
 
   const greetingPreview = (settings.invite_greeting_template || DEFAULT_INVITE_GREETING)
-    .replaceAll('{nickname}', '华姐')
-    .replaceAll('{username}', 'huajie')
+    .replaceAll('{nickname}', '王经理')
+    .replaceAll('{username}', 'zhangsan')
     .replaceAll('{code}', invites[0]?.code || '457219');
 
   const rawSmsTemplate = (settings.sms_template || '').trim() || DEFAULT_SMS_TEMPLATE_EXAMPLE;
@@ -622,13 +637,21 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                     value={opt.value}
                     checked={checked}
                     onChange={() =>
-                      setSettings((prev) => ({
-                        ...prev,
-                        anti_recall_mode: opt.value,
-                        features: prev.features
-                          ? { ...prev.features, anti_recall_mode: opt.value }
-                          : prev.features,
-                      }))
+                      setSettings((prev) => {
+                        const nextPolicy =
+                          (opt.value === 'keep_with_notice' || opt.value === 'hide_member_revoke') &&
+                          (!prev.anti_recall_policy || prev.anti_recall_policy === 'disabled')
+                            ? 'all_users'
+                            : prev.anti_recall_policy;
+                        return {
+                          ...prev,
+                          anti_recall_mode: opt.value,
+                          anti_recall_policy: nextPolicy,
+                          features: prev.features
+                            ? { ...prev.features, anti_recall_mode: opt.value }
+                            : prev.features,
+                        };
+                      })
                     }
                     className="mt-0.5 accent-emerald-500 shrink-0"
                   />
@@ -655,7 +678,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 留痕防撤回原文可见范围（anti_recall_policy）
               </label>
               <select
-                value={settings.anti_recall_policy}
+                value={settings.anti_recall_policy === 'admins_only' ? 'admins_only' : 'all_users'}
                 onChange={(e) => setSettings({ ...settings, anti_recall_policy: e.target.value })}
                 className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white"
               >
@@ -1524,8 +1547,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               </div>
               <button
                 onClick={async () => {
-                  await client.toggleInvite(inv.code, !inv.enabled);
-                  await load();
+                  setSaveErr('');
+                  try {
+                    await client.toggleInvite(inv.code, !inv.enabled);
+                    await load();
+                  } catch (err) {
+                    setSaveErr(err instanceof Error ? err.message : '切换邀请码状态失败');
+                  }
                 }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer shrink-0 ${
                   inv.enabled
@@ -1983,11 +2011,11 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
   const builtinPacks = packs.filter((p) => Boolean(p.is_builtin));
   const customPacks = packs.filter((p) => !p.is_builtin);
   const builtinTotalCount = builtinPacks.reduce(
-    (acc, p) => acc + (p.items?.length ?? p.count ?? 0),
+    (acc, p) => acc + Math.max(p.items?.length || 0, p.count || 0),
     0,
   );
   const customTotalCount = customPacks.reduce(
-    (acc, p) => acc + (p.items?.length ?? p.count ?? 0),
+    (acc, p) => acc + Math.max(p.items?.length || 0, p.count || 0),
     0,
   );
 
@@ -2178,7 +2206,7 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
                     拖拽贴纸文件到此区域，或点击选择多个文件批量上传
                   </div>
                   <div className="text-xs text-slate-400 mt-1">
-                    支持格式：<span className="font-mono text-amber-300">.tgs</span>（Telegram Lottie 矢量动效）、
+                    支持格式：<span className="font-mono text-amber-300">.tgs</span>（Lottie 矢量动态贴纸）、
                     <span className="font-mono text-sky-300">.webm</span>（视频贴纸）、
                     <span className="font-mono text-emerald-300">.webp</span> /{' '}
                     <span className="font-mono text-emerald-300">.png</span> /{' '}
@@ -2452,10 +2480,13 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
 export function ReleasesPage({ client }: { client: AdminApiClient }) {
   const [releases, setReleases] = useState<AppRelease[]>([]);
   const [notice, setNotice] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [form, setForm] = useState({
     platform: 'windows',
-    version_name: '3.4.1',
-    version_code: 30401,
+    version_name: '',
+    version_code: 0,
     download_url: '',
     fallback_url: '',
     sha256: '',
@@ -2463,20 +2494,63 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
     force_update: false,
   });
 
+  const suggestNextVersion = (list: AppRelease[]) => {
+    const latest = list[0];
+    if (!latest?.version_name) return { versionName: '4.6.2', versionCode: 40602 };
+    const parts = latest.version_name.split('.').map((n) => Number.parseInt(n, 10));
+    if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
+      const nextPatch = parts[2] + 1;
+      const nextCode = Math.max((latest.version_code || 0) + 1, parts[0] * 10000 + parts[1] * 100 + nextPatch);
+      return { versionName: `${parts[0]}.${parts[1]}.${nextPatch}`, versionCode: nextCode };
+    }
+    return { versionName: latest.version_name, versionCode: (latest.version_code || 40601) + 1 };
+  };
+
   const load = async () => {
-    const res = await client.listReleases();
-    setReleases(res.releases || []);
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await client.listReleases();
+      const list = res.releases || [];
+      setReleases(list);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载版本发布记录失败，请稍后重试');
+    } finally {
+      setLoading(false);
+    }
   };
   useEffect(() => {
     void load();
   }, [client]);
 
+  const suggested = suggestNextVersion(releases);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await client.createRelease(form);
-    setNotice(`已发布 ${form.platform} v${form.version_name}，并向全网在线客户端实时推送底部「更新 发电报」提示条！`);
-    setForm({ ...form, download_url: '', fallback_url: '', sha256: '', changelog: '' });
-    await load();
+    if (submitting) return;
+    const versionName = form.version_name.trim();
+    if (!versionName) {
+      setErrorMsg('请输入要发布的版本号（例如 ' + suggested.versionName + '）');
+      return;
+    }
+    setSubmitting(true);
+    setErrorMsg('');
+    setNotice('');
+    try {
+      const payload = {
+        ...form,
+        version_name: versionName,
+        version_code: form.version_code > 0 ? form.version_code : suggested.versionCode,
+      };
+      await client.createRelease(payload);
+      setNotice(`已发布 ${payload.platform} v${payload.version_name}，并向全网在线客户端实时推送底部「更新 发电报」提示条！`);
+      setForm({ ...form, version_name: '', version_code: 0, download_url: '', fallback_url: '', sha256: '', changelog: '' });
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '发布新版本失败，请检查参数后重试');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -2486,10 +2560,27 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
           <Rocket className="w-5 h-5 text-emerald-400" />
           客户端 OTA 热更新发布台
         </h2>
-        <span className="text-xs text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full">
-          发布后自动通过 WebSocket 秒级推送到所有在线端左侧底部「更新 发电报」横条
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full">
+            发布后自动通过 WebSocket 秒级推送到所有在线端左侧底部「更新 发电报」横条
+          </span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+        </div>
       </div>
+      {errorMsg && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
       {notice && (
         <div className="px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-sm">
           {notice}
@@ -2509,23 +2600,24 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
           <option value="ios">iOS (.ipa)</option>
         </select>
         <input
+          required
           value={form.version_name}
           onChange={(e) => setForm({ ...form, version_name: e.target.value })}
-          placeholder="版本号 如 3.4.1"
+          placeholder={`版本号（建议 ${suggested.versionName}）`}
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
           type="number"
-          value={form.version_code}
-          onChange={(e) => setForm({ ...form, version_code: Number(e.target.value) })}
-          placeholder="version_code 如 30401"
+          value={form.version_code || ''}
+          onChange={(e) => setForm({ ...form, version_code: Number(e.target.value) || 0 })}
+          placeholder={`version_code（建议 ${suggested.versionCode}）`}
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
           required={form.platform !== 'web'}
           value={form.download_url}
           onChange={(e) => setForm({ ...form, download_url: e.target.value })}
-          placeholder="主下载地址（如 /downloads/FaDianBao-Setup-3.4.1.exe 或 /）"
+          placeholder={`主下载地址（如 /downloads/FaDianBao-Setup-${suggested.versionName}.exe 或 /）`}
           className="md:col-span-2 px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
@@ -2537,7 +2629,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
         <input
           value={form.fallback_url}
           onChange={(e) => setForm({ ...form, fallback_url: e.target.value })}
-          placeholder="备用镜像下载地址（如 GitHub Releases 直链，可选）"
+          placeholder="备用镜像下载地址（如 OSS / 加速直链，可选）"
           className="md:col-span-3 px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
@@ -2555,44 +2647,50 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
             />
             强制更新
           </label>
-          <button className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold cursor-pointer">
-            发布并推送更新
+          <button
+            type="submit"
+            disabled={submitting}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {submitting ? '发布中…' : '发布并推送更新'}
           </button>
         </div>
       </form>
 
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
-        <table className="w-full text-left text-sm">
-          <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
-            <tr>
-              <th className="px-4 py-3">平台</th>
-              <th className="px-4 py-3">版本</th>
-              <th className="px-4 py-3">下载地址</th>
-              <th className="px-4 py-3">强制</th>
-              <th className="px-4 py-3">发布时间</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {releases.map((r) => (
-              <tr key={r.id}>
-                <td className="px-4 py-3 uppercase text-xs font-semibold text-sky-400">{r.platform}</td>
-                <td className="px-4 py-3 text-white font-semibold">
-                  v{r.version_name} ({r.version_code})
-                </td>
-                <td className="px-4 py-3 font-mono text-xs text-slate-400 max-w-xs truncate">{r.download_url}</td>
-                <td className="px-4 py-3 text-xs">{r.force_update ? '是' : '否'}</td>
-                <td className="px-4 py-3 text-xs text-slate-400">{new Date(r.published_at).toLocaleString()}</td>
-              </tr>
-            ))}
-            {releases.length === 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm min-w-[680px]">
+            <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
-                  默认优先自动同步 GitHub 公开仓库 Releases 热更新清单；也可在此下发私有节点版本。
-                </td>
+                <th className="px-4 py-3">平台</th>
+                <th className="px-4 py-3">版本</th>
+                <th className="px-4 py-3">下载地址</th>
+                <th className="px-4 py-3">强制</th>
+                <th className="px-4 py-3">发布时间</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {releases.map((r) => (
+                <tr key={r.id}>
+                  <td className="px-4 py-3 uppercase text-xs font-semibold text-sky-400">{r.platform}</td>
+                  <td className="px-4 py-3 text-white font-semibold whitespace-nowrap">
+                    v{r.version_name} ({r.version_code})
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-400 max-w-xs truncate">{r.download_url}</td>
+                  <td className="px-4 py-3 text-xs">{r.force_update ? '是' : '否'}</td>
+                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(r.published_at).toLocaleString()}</td>
+                </tr>
+              ))}
+              {releases.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
+                    暂无私有节点版本记录，可在此直接发布客户端热更新清单。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );
@@ -2601,21 +2699,52 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
 export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
   const [routes, setRoutes] = useState<Record<string, unknown> | null>(null);
   const [logs, setLogs] = useState<AdminAuditLog[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  useEffect(() => {
-    void Promise.all([client.getClusterRoutes(), client.listAuditLogs(100)]).then(([r, l]) => {
+  const load = async () => {
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const [r, l] = await Promise.all([client.getClusterRoutes(), client.listAuditLogs(100)]);
       setRoutes(r);
       setLogs(l.logs || []);
-    });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载高可用线路与审计日志失败，请稍后重试');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
   }, [client]);
 
   return (
     <div className="space-y-6">
+      {errorMsg && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
-        <h2 className="text-base font-bold text-white flex items-center gap-2">
-          <Network className="w-4 h-4 text-emerald-400" />
-          抗 DDoS 边缘路由清单 (`/api/v1/cluster/routes`)
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-white flex items-center gap-2">
+            <Network className="w-4 h-4 text-emerald-400" />
+            抗 DDoS 边缘路由清单 (`/api/v1/cluster/routes`)
+          </h2>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+        </div>
         <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-emerald-300 overflow-x-auto">
           {JSON.stringify(routes, null, 2)}
         </pre>
@@ -2626,37 +2755,39 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
           <ScrollText className="w-4 h-4 text-sky-400" />
           管理员操作审计日志
         </div>
-        <table className="w-full text-left text-sm">
-          <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
-            <tr>
-              <th className="px-4 py-3">操作人</th>
-              <th className="px-4 py-3">动作</th>
-              <th className="px-4 py-3">目标对象</th>
-              <th className="px-4 py-3">来源 IP</th>
-              <th className="px-4 py-3">时间</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {logs.map((l) => (
-              <tr key={l.id}>
-                <td className="px-4 py-3 text-white font-medium">{l.admin_username}</td>
-                <td className="px-4 py-3 font-mono text-xs text-emerald-400">{l.action}</td>
-                <td className="px-4 py-3 font-mono text-xs text-slate-300">
-                  {l.target_type}:{l.target_id}
-                </td>
-                <td className="px-4 py-3 font-mono text-xs text-slate-400">{l.ip_addr}</td>
-                <td className="px-4 py-3 text-xs text-slate-400">{new Date(l.created_at).toLocaleString()}</td>
-              </tr>
-            ))}
-            {logs.length === 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm min-w-[680px]">
+            <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
-                  暂无管理员操作日志
-                </td>
+                <th className="px-4 py-3">操作人</th>
+                <th className="px-4 py-3">动作</th>
+                <th className="px-4 py-3">目标对象</th>
+                <th className="px-4 py-3">来源 IP</th>
+                <th className="px-4 py-3">时间</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {logs.map((l) => (
+                <tr key={l.id}>
+                  <td className="px-4 py-3 text-white font-medium">{l.admin_username}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-emerald-400">{l.action}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-300">
+                    {l.target_type}:{l.target_id}
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-400">{l.ip_addr}</td>
+                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(l.created_at).toLocaleString()}</td>
+                </tr>
+              ))}
+              {logs.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
+                    暂无管理员操作日志
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

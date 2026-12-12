@@ -5,6 +5,7 @@ import type { ChatListType } from '../../types';
 import type { GlobalState, TabArgs } from '../types';
 import { MAIN_THREAD_ID } from '../../api/types';
 
+import { fdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { isOfficialMiniAppBotId } from '../../api/fadianbao/miniApps';
 import {
   ALL_FOLDER_ID, ARCHIVED_FOLDER_ID, MEMBERS_LOAD_SLICE, SAVED_FOLDER_ID, SERVICE_NOTIFICATIONS_USER_ID,
@@ -292,6 +293,8 @@ export function selectCanShareFolder<T extends GlobalState>(global: T, folderId:
 export function selectShouldDetectChatLanguage<T extends GlobalState>(
   global: T, chatId: string,
 ) {
+  if (!fdbFeatureFlags.isAllowed('allow_message_translate')) return false;
+
   const chat = selectChat(global, chatId);
   if (!chat) return false;
 
@@ -308,6 +311,8 @@ export function selectShouldDetectChatLanguage<T extends GlobalState>(
 export function selectCanTranslateChat<T extends GlobalState>(
   global: T, chatId: string, ...[tabId = getCurrentTabId()]: TabArgs<T>
 ) {
+  if (!fdbFeatureFlags.isAllowed('allow_message_translate')) return false;
+
   const chat = selectChat(global, chatId);
   if (!chat) return false;
 

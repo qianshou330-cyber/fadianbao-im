@@ -30,7 +30,11 @@ import { copyTextToClipboard } from '../../../util/clipboard';
 import { getColorLuma } from '../../../util/colors';
 import { formatPercent } from '../../../util/text/textFormat';
 import windowSize from '../../../util/windowSize';
-import { getMiniAppOriginalUrl, type MiniAppRouteId } from '../../../api/fadianbao/miniApps';
+import {
+  getMiniAppOriginalUrl,
+  isOfficialMiniAppBotId,
+  type MiniAppRouteId,
+} from '../../../api/fadianbao/miniApps';
 
 import useInterval from '../../../hooks/schedulers/useInterval';
 import useAppLayout from '../../../hooks/useAppLayout';
@@ -488,7 +492,7 @@ const BrowserModal = ({
         {activeWebApp?.url && (
           <MenuItem icon="open-in-new-tab" onClick={handleOpenWebAppExternal}>新窗口打开</MenuItem>
         )}
-        {chat && bot && chat.id !== bot.id && (
+        {chat && bot && chat.id !== bot.id && !isOfficialMiniAppBotId(bot.id) && (
           <MenuItem icon="bots" onClick={openBotChat}>{lang('BotWebViewOpenBot')}</MenuItem>
         )}
         <MenuItem icon="reload" onClick={handleRefreshClick}>{lang('WebAppReloadPage')}</MenuItem>

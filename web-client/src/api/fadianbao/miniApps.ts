@@ -153,7 +153,7 @@ export function buildMiniAppWsRelayUrl(
       resolved = rawRelay.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
     }
   } else if (wsBase) {
-    resolved = `${wsBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/ws-relay`;
+    resolved = `${wsBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/ws`;
   }
 
   if (!resolved) return undefined;

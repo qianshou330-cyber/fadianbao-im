@@ -194,7 +194,6 @@ func TestMiniAppProxyHeadersHTMLCSSShimAndTLS(t *testing.T) {
 		}
 		for _, forbidden := range []string{
 			"X-Frame-Options",
-			"Content-Security-Policy",
 			"Content-Security-Policy-Report-Only",
 			"Cross-Origin-Embedder-Policy",
 			"Cross-Origin-Opener-Policy",
@@ -204,6 +203,9 @@ func TestMiniAppProxyHeadersHTMLCSSShimAndTLS(t *testing.T) {
 			if got := rec.Header().Get(forbidden); got != "" {
 				t.Fatalf("expected header %s stripped, got %q", forbidden, got)
 			}
+		}
+		if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != "frame-ancestors 'self'; base-uri 'self'; object-src 'none'" {
+			t.Fatalf("expected safe main-origin fallback CSP, got %q", gotCSP)
 		}
 		if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
 			t.Fatalf("expected CORP cross-origin, got %q", got)
@@ -350,7 +352,7 @@ func TestMiniAppProxyRedirectAndSetCookieRewriting(t *testing.T) {
 	_ = st.CreateMiniApp(context.Background(), app)
 	prefix := "/api/v1/mini-apps/" + strconv.FormatInt(app.ID, 10) + "/proxy"
 
-	// 1. Relative 302 Location + Set-Cookie rewrite (plain HTTP strips Secure, strips Domain, rewrites Path=/ & SameSite=Lax, drops spoofed _fdb_ma_auth)
+	// 1. Relative 302 Location + Set-Cookie rewrite (main origin scopes Path=<proxyPrefix> instead of bare Path=/, strips Domain, SameSite=Lax, drops spoofed _fdb_ma_auth)
 	rec1 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, prefix+"/rel-redirect", nil))
 	if rec1.Code != http.StatusFound {
@@ -368,7 +370,7 @@ func TestMiniAppProxyRedirectAndSetCookieRewriting(t *testing.T) {
 		strings.Contains(strings.ToLower(ck), "; secure") ||
 		!strings.Contains(ck, "i18n_redirected=zh") ||
 		!strings.Contains(ck, "HttpOnly") ||
-		!strings.Contains(ck, "Path=/") ||
+		!strings.Contains(ck, "Path="+prefix) ||
 		!strings.Contains(ck, "SameSite=Lax") {
 		t.Fatalf("unexpected rewritten Set-Cookie: %q", ck)
 	}
@@ -492,7 +494,7 @@ func TestMiniAppProxySSRFGuardAndAuthEnforcement(t *testing.T) {
 		t.Fatalf("expected 403 for member query token on admin_only app, got %d", memQRec.Code)
 	}
 
-	// Admin query token -> 302 redirect without token + sets HttpOnly _fdb_ma_auth cookie scoped to proxyPrefix
+	// Admin query token -> 302 redirect without token + sets HttpOnly _fdb_ma_auth cookie scoped to / (covers /proxy/, /hosted/, & referer assets)
 	admQRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(admQRec, httptest.NewRequest(http.MethodGet, adminPrefix+"/?foo=bar&fdb_proxy_token="+url.QueryEscape(adminTok), nil))
 	if admQRec.Code != http.StatusFound {
@@ -507,8 +509,8 @@ func TestMiniAppProxySSRFGuardAndAuthEnforcement(t *testing.T) {
 			authCookie = ck
 		}
 	}
-	if authCookie == nil || !authCookie.HttpOnly || authCookie.Path != adminPrefix || authCookie.SameSite != http.SameSiteLaxMode {
-		t.Fatalf("expected HttpOnly SameSite=Lax cookie scoped to %s, got %+v", adminPrefix, authCookie)
+	if authCookie == nil || !authCookie.HttpOnly || authCookie.Path != "/" || authCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax cookie scoped to /, got %+v", authCookie)
 	}
 
 	// Follow-up request with _fdb_ma_auth cookie succeeds AND does NOT leak cookie upstream

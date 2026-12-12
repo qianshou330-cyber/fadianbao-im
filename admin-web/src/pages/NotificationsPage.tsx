@@ -211,7 +211,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   const runPreview = async (): Promise<boolean> => {
     setErrorMsg('');
     if (targetMode === 'keyword' && !keyword.trim()) {
-      setErrorMsg('请输入要筛选的关键词（例如客服备注「教主」「小猪」、昵称、用户名或手机号）');
+      setErrorMsg('请输入要筛选的关键词（例如客服备注「VIP客户」「重点跟进」、昵称、用户名或手机号）');
       return false;
     }
     if (targetMode === 'uids' && manualSelectedUids.length === 0) {
@@ -436,7 +436,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                 <span>按关键词精准筛选</span>
               </div>
               <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                支持客服备注（如「教主」「小猪」）、昵称、手机号、用户名
+                支持客服备注（如「VIP客户」「重点跟进」）、昵称、手机号、用户名
               </p>
             </button>
 
@@ -478,7 +478,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                         void runPreview();
                       }
                     }}
-                    placeholder="输入筛选关键词（如：教主、小猪、南通、VIP、手机号、用户名，多词用空格分隔）"
+                    placeholder="输入筛选关键词（如：VIP客户、重点跟进、区域代理、手机号、用户名，多词用空格分隔）"
                     className="w-full pl-9 pr-3 py-2.5 bg-slate-900 border border-slate-700/90 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
                   />
                 </div>
@@ -524,7 +524,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
 
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
                   <span>常用标签示例：</span>
-                  {['教主', '小猪'].map((sample) => (
+                  {['VIP客户', '重点跟进'].map((sample) => (
                     <button
                       key={sample}
                       type="button"
@@ -710,8 +710,8 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                   未匹配到符合条件的客户，请尝试缩短关键词或取消勾选「仅匹配客服/管理员备注栏」
                 </div>
               ) : (
-                <div className="max-h-80 overflow-y-auto">
-                  <table className="w-full text-left text-xs">
+                <div className="max-h-80 overflow-auto">
+                  <table className="w-full text-left text-xs min-w-[520px]">
                     <thead className="bg-slate-900/90 text-slate-400 sticky top-0 z-10 border-b border-slate-800">
                       <tr>
                         <th className="py-2.5 px-3 w-10 text-center">发送</th>

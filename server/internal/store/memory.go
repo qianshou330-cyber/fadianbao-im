@@ -120,6 +120,10 @@ type MemoryStore struct {
 	nextInspectorFindingID    int64
 	repairJobs                []*models.RepairJob
 	nextRepairJobID           int64
+
+	// v4.6.2 (Round 11): Per-user DM local deletes & clear watermarks
+	userHiddenMessages         map[string]map[string]time.Time // "userUID|channelID" -> messageID -> hiddenAt
+	userChannelClearWatermarks map[string]time.Time            // "userUID|channelID" -> clearedBefore
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -208,8 +212,10 @@ func NewMemoryStore() *MemoryStore {
 		inspectorFindings:       make(map[int64]*models.InspectorFinding),
 		inspectorByFingerprint:  make(map[string]int64),
 		nextInspectorFindingID:  1,
-		repairJobs:              make([]*models.RepairJob, 0),
-		nextRepairJobID:         1,
+		repairJobs:                 make([]*models.RepairJob, 0),
+		nextRepairJobID:            1,
+		userHiddenMessages:         make(map[string]map[string]time.Time),
+		userChannelClearWatermarks: make(map[string]time.Time),
 	}
 	return m
 }

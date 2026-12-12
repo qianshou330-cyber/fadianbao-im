@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   Check,
@@ -22,18 +23,22 @@ import {
 } from 'lucide-react';
 import {
   AdminApiClient,
+  copyTextToClipboard,
   InspectorFinding,
   InspectorRepairJob,
   InspectorRepairResponse,
   InspectorSummary,
   InspectorTicketResponse,
 } from '../api';
+import HealthWatchdogPage from './HealthWatchdogPage';
 
 interface InspectorPageProps {
   client: AdminApiClient;
   autoOpenRepair?: boolean;
   onConsumedAutoOpenRepair?: () => void;
   onSummaryChange?: (summary: InspectorSummary | null) => void;
+  unreadHealthAlerts?: number;
+  onUnreadAlertsChange?: (count: number) => void;
 }
 
 const REPAIR_ACTION_LABELS: Record<string, { title: string; desc: string }> = {
@@ -150,7 +155,10 @@ export default function InspectorPage({
   autoOpenRepair,
   onConsumedAutoOpenRepair,
   onSummaryChange,
+  unreadHealthAlerts = 0,
+  onUnreadAlertsChange,
 }: InspectorPageProps) {
+  const [subTab, setSubTab] = useState<'inspector' | 'watchdog'>('inspector');
   const [summary, setSummary] = useState<InspectorSummary | null>(null);
   const [findings, setFindings] = useState<InspectorFinding[]>([]);
   const [jobs, setJobs] = useState<InspectorRepairJob[]>([]);
@@ -342,11 +350,11 @@ export default function InspectorPage({
   const handleCopyTicket = async () => {
     const md = ticketModal.ticket?.markdown || '';
     if (!md) return;
-    try {
-      await navigator.clipboard.writeText(md);
+    const ok = await copyTextToClipboard(md);
+    if (ok) {
       setTicketModal((prev) => ({ ...prev, copied: true }));
       window.setTimeout(() => setTicketModal((prev) => ({ ...prev, copied: false })), 2500);
-    } catch {
+    } else {
       showToast('err', '剪贴板写入受限，请直接点击「下载 .md 工单」');
     }
   };
@@ -406,13 +414,60 @@ export default function InspectorPage({
 
   return (
     <div className="space-y-6">
+      {/* Unified Sub-Tab Switcher (9-Probe Auto-Inspector + System Component Health & Timeline) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 pb-3">
+        <div className="inline-flex p-1 rounded-xl bg-slate-900 border border-slate-800">
+          <button
+            type="button"
+            onClick={() => setSubTab('inspector')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+              subTab === 'inspector'
+                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                : 'text-slate-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>9 大探针与深度修复工作台</span>
+            {openCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold leading-none">
+                {openCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('watchdog')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+              subTab === 'watchdog'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                : 'text-slate-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>系统组件健康与告警时间线</span>
+            {unreadHealthAlerts > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-none">
+                {unreadHealthAlerts}
+              </span>
+            )}
+          </button>
+        </div>
+        <span className="text-[11px] text-slate-500">
+          已合并智能探针巡检与节点看门狗 · 统一入口管理
+        </span>
+      </div>
+
+      {subTab === 'watchdog' ? (
+        <HealthWatchdogPage client={client} onUnreadAlertsChange={onUnreadAlertsChange} />
+      ) : (
+        <>
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex items-center gap-2.5 flex-wrap">
             <h2 className="text-xl font-bold text-white flex items-center gap-2">
               <ShieldCheck className="w-6 h-6 text-sky-400" />
-              24h 自动巡检与深度修复中心
+              7×24 智能巡检与深度修复中心
             </h2>
             {summary && (
               <span
@@ -1015,6 +1070,8 @@ export default function InspectorPage({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

@@ -185,10 +185,6 @@ type liveSession struct {
 	CreatedAt     time.Time
 	DBSessionID   string
 
-	// Round 10: media/helper connections using invokeWithoutUpdates NEVER receive
-	// business updates or allocate PTS.
-	withoutUpdates atomic.Bool
-
 	mu          sync.Mutex
 	sendMu      sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
 	seqNo       int32
@@ -550,6 +546,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		apiSrv.SetMTProtoOnlineChecker(g.IsUserOnline)
 		apiSrv.SetMTProtoCallBridge(g)
 	}
+	api.RegisterMediaUpdatedHook(g.InvalidateOrUpdateMediaCache)
 	return g, nil
 }
 
@@ -2034,9 +2031,6 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		r.withoutUpdates = true
-		if r.session != nil {
-			r.session.withoutUpdates.Store(true)
-		}
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeAfterMsgRequestTypeID:
@@ -2083,13 +2077,8 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		return g.dispatchEnvelope(r)
 	}
 
-	if r.session != nil {
-		if !r.withoutUpdates {
-			r.session.withoutUpdates.Store(false)
-		}
-		if r.msgID != 0 {
-			r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
-		}
+	if r.session != nil && r.msgID != 0 {
+		r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
 	}
 
 	// Acknowledge receipt of client RPC cleanly on originating socket

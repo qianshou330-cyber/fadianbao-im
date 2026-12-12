@@ -663,7 +663,7 @@ func (h *Hub) PushToUIDs(uids []string, evt Event) {
 
 	if len(listeners) > 0 && len(dedupUIDs) > 0 {
 		for _, fn := range listeners {
-			go fn(dedupUIDs, evt)
+			fn(dedupUIDs, evt)
 		}
 	}
 
@@ -720,7 +720,7 @@ func (h *Hub) BroadcastAll(evt Event) {
 
 	if len(listeners) > 0 {
 		for _, fn := range listeners {
-			go fn(nil, evt)
+			fn(nil, evt)
 		}
 	}
 
@@ -754,7 +754,7 @@ func (h *Hub) notifyEventListeners(uids []string, evt Event) {
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	h.mu.RUnlock()
 	for _, fn := range listeners {
-		go fn(uids, evt)
+		fn(uids, evt)
 	}
 }
 
@@ -786,7 +786,7 @@ func (h *Hub) PushToOtherSessions(uid, excludeSessionID string, evt Event) {
 	}
 	if len(listeners) > 0 {
 		for _, fn := range listeners {
-			go fn([]string{uid}, evt)
+			fn([]string{uid}, evt)
 		}
 	}
 }

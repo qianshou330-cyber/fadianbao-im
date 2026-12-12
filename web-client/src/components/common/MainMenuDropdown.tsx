@@ -5,6 +5,7 @@ import { getActions, getGlobal } from '../../global';
 import type { TabState } from '../../global/types';
 import { LeftColumnContent, SettingsScreens } from '../../types';
 
+import { FDB_CLIENT_VERSION } from '../../api/fadianbao/appUpdater';
 import {
   APP_NAME,
   DEBUG,
@@ -42,7 +43,9 @@ const LeftSideMenuDropdown = ({
   const [isSwitchingAccount, markSwitchingAccount, unmarkSwitchingAccount] = useFlag();
   const lang = useLang();
 
-  const versionString = IS_BETA ? `${APP_VERSION} Beta (${APP_REVISION})` : (DEBUG ? APP_REVISION : APP_VERSION);
+  const versionString = IS_BETA
+    ? `v${FDB_CLIENT_VERSION} Beta (${APP_REVISION})`
+    : (DEBUG ? `v${FDB_CLIENT_VERSION} (${APP_REVISION})` : `v${FDB_CLIENT_VERSION}`);
 
   // Disable dropdown menu RTL animation for resize
   const {
@@ -136,6 +139,7 @@ const LeftSideMenuDropdown = ({
       transformOriginX={90}
       transformOriginY={100}
       withPortal
+      onClose={unmarkBotMenuOpen}
       onHide={handleMenuHide}
       onTransitionEnd={lang.isRtl ? handleDropdownMenuTransitionEnd : undefined}
     >

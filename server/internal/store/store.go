@@ -430,6 +430,19 @@ type Store interface {
 	GetDBHealthMetrics(ctx context.Context) (models.DBHealthMetrics, error)
 	RunSafeDBMaintenance(ctx context.Context, retentionDays int, dryRun bool) (prunedWatchdog int, prunedPtsLog int, analyzed bool, err error)
 	ListRecentMediaFiles(ctx context.Context, limit int) ([]models.MediaFile, error)
+
+	// v4.6.2 (Round 11): Per-user hidden messages & clear watermarks, PTS floor, SQL search calendar/positions, media refcount & probe cleanup.
+	HideMessageForUser(ctx context.Context, userUID, channelID, messageID string) error
+	ListHiddenMessageIDs(ctx context.Context, userUID, channelID string) (map[string]struct{}, error)
+	SetUserChannelClearWatermark(ctx context.Context, userUID, channelID string, clearedBefore time.Time) error
+	GetUserChannelClearWatermark(ctx context.Context, userUID, channelID string) (*time.Time, error)
+	ListChannelMessagesKeysetForViewer(ctx context.Context, viewerUID, channelID string, channelType uint8, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error)
+	ListChannelMessagesForViewer(ctx context.Context, viewerUID, channelID string, channelType uint8, limit int) ([]models.AuditMessage, error)
+	ListChannelMessagesAfterTGIDForViewer(ctx context.Context, viewerUID, channelID string, channelType uint8, afterTGID int, limit int) ([]models.AuditMessage, error)
+	DeleteMTProtoMsgID(ctx context.Context, messageID string) error
+	CountMediaStorageKeyRefs(ctx context.Context, storageKey, excludeFileID string) (int, error)
+	GetMTProtoPtsLogFloor(ctx context.Context, scopeKey string) (minPts int64, count int, err error)
+	SearchChannelMessagesByFilter(ctx context.Context, q models.TGChannelSearchQuery) ([]models.AuditMessage, int, error)
 }
 
 func DefaultSettings() models.SystemSettings {

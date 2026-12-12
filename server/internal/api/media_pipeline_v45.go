@@ -32,7 +32,64 @@ var (
 
 	asyncVideoOnce  sync.Once
 	asyncVideoQueue chan VideoPostProcessJob
+
+	// Per-StorageKey serialization mutexes so duplicate concurrent uploads NEVER race on the same path.
+	videoKeyMuMapMu sync.Mutex
+	videoKeyMuMap   = make(map[string]*sync.Mutex)
+
+	// Shared cross-cache invalidation callback (wired to both api.Server and mtproto.Gateway).
+	mediaUpdatedHookMu sync.RWMutex
+	mediaUpdatedHooks  []func(*models.MediaFile)
 )
+
+// RegisterMediaUpdatedHook registers a process-wide cache invalidation/refresh hook
+// invoked whenever media metadata or StorageKey changes (async video post-processing, backfill, inspector).
+func RegisterMediaUpdatedHook(fn func(*models.MediaFile)) {
+	if fn == nil {
+		return
+	}
+	mediaUpdatedHookMu.Lock()
+	mediaUpdatedHooks = append(mediaUpdatedHooks, fn)
+	mediaUpdatedHookMu.Unlock()
+}
+
+// BroadcastMediaUpdated invokes all registered cache-invalidation callbacks (api.Server + mtproto.Gateway).
+func BroadcastMediaUpdated(mf *models.MediaFile) {
+	if mf == nil {
+		return
+	}
+	mediaUpdatedHookMu.RLock()
+	hooks := make([]func(*models.MediaFile), len(mediaUpdatedHooks))
+	copy(hooks, mediaUpdatedHooks)
+	mediaUpdatedHookMu.RUnlock()
+	for _, fn := range hooks {
+		fn(mf)
+	}
+}
+
+func lockVideoStorageKey(storageKey string) func() {
+	if storageKey == "" {
+		return func() {}
+	}
+	videoKeyMuMapMu.Lock()
+	if len(videoKeyMuMap) > 10000 {
+		// Reclaim map periodically when idle
+		for k, mu := range videoKeyMuMap {
+			if mu.TryLock() {
+				delete(videoKeyMuMap, k)
+				mu.Unlock()
+			}
+		}
+	}
+	mu, ok := videoKeyMuMap[storageKey]
+	if !ok {
+		mu = &sync.Mutex{}
+		videoKeyMuMap[storageKey] = mu
+	}
+	videoKeyMuMapMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // VideoPostProcessJob describes an asynchronous background FastStart / lossless remux / H.264 transcode task.
 type VideoPostProcessJob struct {
@@ -75,9 +132,28 @@ func EnqueueVideoPostProcess(job VideoPostProcessJob) bool {
 	}
 }
 
+func safeCleanupOldMediaPath(ctx context.Context, st store.Store, oldStorageKey, oldAbsPath, newStorageKey, newAbsPath, fileID string) {
+	if oldAbsPath == "" || oldAbsPath == newAbsPath || oldStorageKey == "" || oldStorageKey == newStorageKey {
+		return
+	}
+	if st != nil {
+		refs, err := st.CountMediaStorageKeyRefs(ctx, oldStorageKey, fileID)
+		if err != nil || refs > 0 {
+			return
+		}
+	}
+	_ = os.Remove(oldAbsPath)
+}
+
 func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
+	unlock := lockVideoStorageKey(job.StorageKey)
+	defer unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	oldStorageKey := job.StorageKey
+	oldAbsPath := job.AbsPath
+
 	vres := ProcessUploadedVideo(ctx, job.MediaDir, job.BlobBaseRel, job.StorageKey, job.AbsPath, job.OrigName, true)
 	if vres == nil {
 		return
@@ -114,9 +190,15 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 	if mf.DurationMS <= 0 && vres.DurationMS > 0 {
 		mf.DurationMS = vres.DurationMS
 	}
-	if err := job.Store.UpdateMediaFileMetadata(ctx, mf); err == nil && job.OnUpdated != nil {
+	// Update DB metadata FIRST before invalidating caches or removing old unreferenced file!
+	if err := job.Store.UpdateMediaFileMetadata(ctx, mf); err != nil {
+		return
+	}
+	if job.OnUpdated != nil {
 		job.OnUpdated(mf)
 	}
+	BroadcastMediaUpdated(mf)
+	safeCleanupOldMediaPath(ctx, job.Store, oldStorageKey, oldAbsPath, mf.StorageKey, vres.AbsPath, mf.FileID)
 }
 
 // GenerateImagePyramid is the exported unified REST + MTProto 3-tier image pyramid generator.
@@ -418,10 +500,19 @@ func ProcessUploadedVideoFast(ctx context.Context, mediaDir, blobBaseRel, curSto
 
 	if !needTranscodeOrRemux && fileSize > 0 && fileSize <= 4<<20 {
 		// Small H.264 MP4 (<=4MB): pure-Go moov relocation finishes in <5ms synchronously!
-		if changed, fsReady, err := relocateMP4MoovFastStart(absPath); err == nil && fsReady {
+		// Write to a new distinct _fs.mp4 path so we never mutate an existing file in-place.
+		fsRel := blobBaseRel + "_fs.mp4"
+		fsAbs := filepath.Join(mediaDir, filepath.FromSlash(fsRel))
+		if fsAbs == absPath {
+			fsRel = blobBaseRel + "_fs2.mp4"
+			fsAbs = filepath.Join(mediaDir, filepath.FromSlash(fsRel))
+		}
+		if changed, fsReady, err := relocateMP4MoovFastStartToPath(absPath, fsAbs); err == nil && fsReady {
 			res.FastStartReady = true
 			if changed {
-				if sha, sz, sErr := FileSHA256(absPath); sErr == nil {
+				res.StorageKey = filepath.ToSlash(fsRel)
+				res.AbsPath = fsAbs
+				if sha, sz, sErr := FileSHA256(fsAbs); sErr == nil {
 					res.SHA256 = sha
 					res.SizeBytes = sz
 				}
@@ -440,6 +531,9 @@ func ProcessUploadedVideoFast(ctx context.Context, mediaDir, blobBaseRel, curSto
 // 3. Bounded-semaphore (3 workers) ffmpeg H.264/AAC faststart transcode for HEVC/H.265/non-H.264
 // 4. Pure-Go MP4 moov FastStart fallback when ffmpeg is absent
 // 5. Server-side 0.5s JPEG poster extraction (fallback 0s) + 32px blur ThumbDataURI.
+//
+// Round 11 (P0-3): NEVER overwrites absPath in-place and NEVER removes absPath before callers
+// commit the new StorageKey to DB; outputs are always written to a new content-addressed path.
 func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorageKey, absPath, origName string, allowTranscode bool) *VideoProcessResult {
 	res := &VideoProcessResult{
 		StorageKey: curStorageKey,
@@ -465,6 +559,7 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 	needFullTranscode := allowTranscode && !needLosslessRemux &&
 		((probe.CodecName != "" && probe.CodecName != "h264") || isNonMP4Container)
 
+	cleanBase := strings.TrimSuffix(blobBaseRel, "_fs")
 	ffmpegBin, _ := exec.LookPath("ffmpeg")
 	if (needLosslessRemux || needFullTranscode) && ffmpegBin != "" {
 		select {
@@ -473,9 +568,7 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 				defer func() { <-videoTranscodeSem }()
 				tCtx, cancel := context.WithTimeout(ctx, 240*time.Second)
 				defer cancel()
-				outRel := blobBaseRel + ".mp4"
-				outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
-				tmpOut := outAbs + ".x264." + randomHex(4) + ".mp4"
+				tmpOut := filepath.Join(mediaDir, filepath.FromSlash(cleanBase)) + ".x264." + randomHex(4) + ".mp4"
 
 				var args []string
 				if needLosslessRemux {
@@ -507,15 +600,27 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 					return
 				}
 				if st, stErr := os.Stat(tmpOut); stErr == nil && st.Size() > 0 {
+					shaHex, sz, shaErr := FileSHA256(tmpOut)
+					outRel := cleanBase + "_fs.mp4"
+					if shaErr == nil && len(shaHex) >= 12 {
+						outRel = cleanBase + "_" + shaHex[:12] + "_fs.mp4"
+					}
+					outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
+					if outAbs == absPath {
+						outRel = cleanBase + "_" + randomHex(4) + "_fs.mp4"
+						outAbs = filepath.Join(mediaDir, filepath.FromSlash(outRel))
+					}
 					if os.Rename(tmpOut, outAbs) == nil {
-						if outAbs != absPath {
-							_ = os.Remove(absPath)
-						}
+						// NEVER remove absPath here; caller cleans up only after DB update succeeds & refcount==0!
 						res.StorageKey = filepath.ToSlash(outRel)
 						res.AbsPath = outAbs
 						res.MimeType = "video/mp4"
 						res.FastStartReady = true
 						res.Transcoded = true
+						if shaErr == nil {
+							res.SHA256 = shaHex
+							res.SizeBytes = sz
+						}
 						reprobe := probeVideoStreamDetails(tCtx, outAbs)
 						if reprobe.Width > 0 && reprobe.Height > 0 {
 							res.Width = reprobe.Width
@@ -534,15 +639,27 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 	}
 
 	if !res.Transcoded {
-		if _, fsReady, err := relocateMP4MoovFastStart(res.AbsPath); err == nil && fsReady {
+		fsRel := cleanBase + "_fs.mp4"
+		fsAbs := filepath.Join(mediaDir, filepath.FromSlash(fsRel))
+		if fsAbs == res.AbsPath {
+			fsRel = cleanBase + "_" + randomHex(4) + "_fs.mp4"
+			fsAbs = filepath.Join(mediaDir, filepath.FromSlash(fsRel))
+		}
+		if changed, fsReady, err := relocateMP4MoovFastStartToPath(res.AbsPath, fsAbs); err == nil && fsReady {
 			res.FastStartReady = true
+			if changed {
+				res.StorageKey = filepath.ToSlash(fsRel)
+				res.AbsPath = fsAbs
+			}
 		}
 	}
 
-	// Recompute SHA-256 and exact size after any faststart relocation or transcode!
-	if sha, sz, err := FileSHA256(res.AbsPath); err == nil {
-		res.SHA256 = sha
-		res.SizeBytes = sz
+	// Recompute SHA-256 and exact size if not already computed above!
+	if res.SHA256 == "" || res.SizeBytes <= 0 {
+		if sha, sz, err := FileSHA256(res.AbsPath); err == nil {
+			res.SHA256 = sha
+			res.SizeBytes = sz
+		}
 	}
 
 	// Extract 0.5s JPEG poster (fallback 0s) when ffmpeg is available.
@@ -668,9 +785,19 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 				}
 			}
 		} else if isVideo {
+			oldKey := mf.StorageKey
+			oldAbs := absPath
 			// Non-destructive backfill: faststart + ffprobe dims + poster (never overwrite codec destructively).
 			vres := ProcessUploadedVideo(r.Context(), s.cfg.MediaDir, blobBaseRel, mf.StorageKey, absPath, mf.FileName, false)
 			if vres != nil {
+				if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey {
+					mf.StorageKey = vres.StorageKey
+					changed = true
+				}
+				if vres.MimeType != "" && vres.MimeType != mf.MimeType {
+					mf.MimeType = vres.MimeType
+					changed = true
+				}
 				if vres.FastStartReady && !mf.FastStartReady {
 					mf.FastStartReady = true
 					changed = true
@@ -703,6 +830,18 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 					mf.DurationMS = vres.DurationMS
 					changed = true
 				}
+				if changed {
+					if err := s.store.UpdateMediaFileMetadata(r.Context(), &mf); err != nil {
+						failed++
+						continue
+					}
+					s.populateMediaURLs(&mf)
+					s.mediaCache.Put(&mf)
+					BroadcastMediaUpdated(&mf)
+					safeCleanupOldMediaPath(r.Context(), s.store, oldKey, oldAbs, mf.StorageKey, vres.AbsPath, mf.FileID)
+					updated++
+					continue
+				}
 			}
 		} else if kindLower == "voice" && mf.DurationMS <= 0 {
 			if dur := ProbeAudioDurationMS(absPath); dur > 0 {
@@ -721,6 +860,7 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 		}
 		s.populateMediaURLs(&mf)
 		s.mediaCache.Put(&mf)
+		BroadcastMediaUpdated(&mf)
 		updated++
 	}
 

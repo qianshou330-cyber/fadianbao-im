@@ -68,20 +68,43 @@ func TestRound3StoreSessionGovernanceAnd14DayTTL(t *testing.T) {
 		t.Fatalf("expected persisted SystemVersion/AppVersion, got %+v", active[0])
 	}
 
-	// Create 55 distinct devices: total active per user must cap at 50
+	// Create a primary confirmed device + 55 unconfirmed devices:
+	// primary confirmed device MUST never be evicted, while unconfirmed sessions cap at 50!
+	_ = st.CreateSession(ctx, &models.UserSession{
+		SessionID:    "sess_cap_primary",
+		UID:          "u_cap",
+		Platform:     "Desktop",
+		DeviceName:   "Primary-Device",
+		Unconfirmed:  false,
+		LastActiveAt: time.Now(),
+	})
 	for i := 1; i <= 55; i++ {
 		_ = st.CreateSession(ctx, &models.UserSession{
 			SessionID:    fmt.Sprintf("sess_cap_%d", i),
 			UID:          "u_cap",
 			Platform:     "Desktop",
 			DeviceName:   fmt.Sprintf("Device-%02d", i),
+			Unconfirmed:  true,
 			LastActiveAt: time.Now(),
 		})
 		time.Sleep(time.Millisecond)
 	}
 	capActive, _ := st.ListSessions(ctx, "u_cap")
-	if len(capActive) > 50 {
-		t.Fatalf("expected <=50 active sessions per user, got %d", len(capActive))
+	unconfirmedCount := 0
+	primaryAlive := false
+	for _, s := range capActive {
+		if s.SessionID == "sess_cap_primary" {
+			primaryAlive = true
+		}
+		if s.Unconfirmed {
+			unconfirmedCount++
+		}
+	}
+	if !primaryAlive {
+		t.Fatalf("expected primary confirmed session to survive unconfirmed session cap eviction")
+	}
+	if unconfirmedCount > 50 {
+		t.Fatalf("expected <=50 active unconfirmed sessions per user, got %d", unconfirmedCount)
 	}
 
 	// Inject a stale 366-day-old session: filtered by ListSessions and revoked by RevokeStaleSessions (365-day TTL)

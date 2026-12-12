@@ -968,7 +968,7 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 			t.Fatalf("expected mtproto_engine_rust_disabled=true in appConfig, got ok=%v val=%v", ok, v)
 		}
 
-		// LangPack: tdesktop gets full zh-hans keys (fdbLangPackVersion), while ios & android get empty delta (v1)!
+		// LangPack: all platforms share fdbLangPackVersion (v8) so mobile clients don't loop getDifference!
 		lpDesktop, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{
 			LangPack: "tdesktop",
 			LangCode: "zh-hans",
@@ -987,16 +987,16 @@ func TestRound2FlagsAntiRecallRateLimitAppConfigAndLangPack(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LangpackGetLangPack(%s) failed: %v", mobPack, err)
 			}
-			if lpMob.Version != 1 || len(lpMob.Strings) != 0 {
-				t.Fatalf("expected %s langpack empty delta v1, got v=%d len=%d", mobPack, lpMob.Version, len(lpMob.Strings))
+			if lpMob.Version != fdbLangPackVersion || len(lpMob.Strings) != 0 {
+				t.Fatalf("expected %s langpack empty delta v%d, got v=%d len=%d", mobPack, fdbLangPackVersion, lpMob.Version, len(lpMob.Strings))
 			}
 			lpDiff, err := api1.LangpackGetDifference(ctx, &tg.LangpackGetDifferenceRequest{
 				LangPack:    mobPack,
 				LangCode:    "zh-hans",
 				FromVersion: 0,
 			})
-			if err != nil || lpDiff.Version != 1 || len(lpDiff.Strings) != 0 {
-				t.Fatalf("expected %s langpack diff empty v1, got v=%d len=%d err=%v", mobPack, lpDiff.Version, len(lpDiff.Strings), err)
+			if err != nil || lpDiff.Version != fdbLangPackVersion || len(lpDiff.Strings) != 0 {
+				t.Fatalf("expected %s langpack diff empty v%d, got v=%d len=%d err=%v", mobPack, fdbLangPackVersion, lpDiff.Version, len(lpDiff.Strings), err)
 			}
 		}
 

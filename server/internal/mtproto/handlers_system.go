@@ -1220,9 +1220,15 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
 
 	case tg.MessagesGetWebPageRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetWebPageRequest
-		_ = req.Decode(r.buf)
-		return g.handleMessagesGetWebPage(r.ctx, &req), true, nil
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return g.handleMessagesGetWebPage(r.ctx, me, &req), true, nil
 
 	case tg.MessagesGetSponsoredMessagesRequestTypeID:
 		var req tg.MessagesGetSponsoredMessagesRequest
@@ -1594,6 +1600,47 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 	for _, h := range insecureHosts {
 		insecureHostValues = append(insecureHostValues, &tg.JSONString{Value: h})
 	}
+	miniAppRouteEntries := []tg.JSONObjectValue{}
+	if g.store != nil {
+		var viewerUser *models.User
+		if uid := r.session.getUserUID(); uid != "" {
+			viewerUser, _ = g.store.GetUserByUID(r.ctx, uid)
+		}
+		var apps []models.MiniApp
+		if viewerUser != nil {
+			apps = g.visibleMiniAppsForUser(r.ctx, viewerUser)
+		} else if allApps, aErr := g.store.ListMiniApps(r.ctx, true); aErr == nil {
+			for _, a := range allApps {
+				if a.Enabled && a.Visibility != "admin_only" {
+					apps = append(apps, a)
+				}
+			}
+		}
+		for _, a := range apps {
+			routeMode := strings.TrimSpace(a.RouteMode)
+			if routeMode == "" {
+				if a.UseCompatProxy {
+					routeMode = "proxy_only"
+				} else {
+					routeMode = "enterprise_first"
+				}
+			}
+			hostedURL := ""
+			if a.HostingMode == "oss_static" && a.CurrentPkgVersion > 0 {
+				hostedURL = g.resolveMiniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/hosted/", a.ID))
+			}
+			miniAppRouteEntries = append(miniAppRouteEntries, tg.JSONObjectValue{
+				Key: strconv.FormatInt(a.ID, 10),
+				Value: &tg.JSONObject{Value: []tg.JSONObjectValue{
+					{Key: "id", Value: &tg.JSONNumber{Value: float64(a.ID)}},
+					{Key: "url", Value: &tg.JSONString{Value: g.resolveMiniAppLaunchURL(&a)}},
+					{Key: "fallback_url", Value: &tg.JSONString{Value: g.resolveMiniAppSandboxURL(a.FallbackURL)}},
+					{Key: "route_mode", Value: &tg.JSONString{Value: routeMode}},
+					{Key: "hosted_url", Value: &tg.JSONString{Value: hostedURL}},
+				}},
+			})
+		}
+	}
 
 	maxUploadMB := g.cfg.MaxUploadMB
 	if maxUploadMB <= 0 {
@@ -1651,7 +1698,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.0"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.2"}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
@@ -1662,6 +1709,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_private_retention_days", Value: &tg.JSONNumber{Value: float64(settings.PrivateMessageRetentionDays)}},
 		{Key: "fdb_login_logo_tgs_url", Value: &tg.JSONString{Value: settings.LoginLogoTgsURL}},
 		{Key: "fdb_miniapp_insecure_hosts", Value: &tg.JSONArray{Value: insecureHostValues}},
+		{Key: "fdb_miniapp_routes", Value: &tg.JSONObject{Value: miniAppRouteEntries}},
 		{Key: "fdb_voice_call_policy", Value: &tg.JSONString{Value: voicePolicy}},
 		{Key: "fdb_allow_incoming_admin_call", Value: &tg.JSONBool{Value: canReceiveAdminCall}},
 		{Key: "fdb_anti_recall_mode", Value: &tg.JSONString{Value: antiRecallMode}},

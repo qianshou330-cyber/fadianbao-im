@@ -654,12 +654,14 @@ type AppRelease struct {
 }
 
 type PinnedMessage struct {
-	ChannelID   string    `json:"channel_id"`
-	ChannelType uint8     `json:"channel_type"`
-	MessageID   string    `json:"message_id"`
-	PreviewText string    `json:"preview_text"`
-	PinnedBy    string    `json:"pinned_by"`
-	PinnedAt    time.Time `json:"pinned_at"`
+	ChannelID   string        `json:"channel_id"`
+	ChannelType uint8         `json:"channel_type"`
+	MessageID   string        `json:"message_id"`
+	TGMsgID     int           `json:"tg_msg_id,omitempty"`
+	PreviewText string        `json:"preview_text"`
+	PinnedBy    string        `json:"pinned_by"`
+	PinnedAt    time.Time     `json:"pinned_at"`
+	Message     *AuditMessage `json:"message,omitempty"`
 }
 
 type PollOption struct {
@@ -1130,6 +1132,7 @@ type MiniApp struct {
 	PkgHistory        []MiniAppPkgVersion `json:"pkg_history"`
 	WSRelayEnabled    bool                `json:"ws_relay_enabled"`
 	WSUpstreamURL     string              `json:"ws_upstream_url"`
+	WSRelayURL        string              `json:"ws_relay_url,omitempty"`
 	WSMaxConns        int                 `json:"ws_max_conns"`
 	WSActiveConns     int                 `json:"ws_active_conns"`
 	MonthlyQuotaGB    int                 `json:"monthly_quota_gb"`

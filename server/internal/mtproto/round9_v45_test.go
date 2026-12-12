@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"image"
@@ -513,7 +514,9 @@ func TestRound9MTProtoProxyV2RoutesMergeMTProtoWSSVoiceCallsAndFullscreenMiniApp
 	}
 
 	// Web Admin starts call via MTProtoCallBridge -> Native Member accepts -> Admin confirms -> signaling -> discard(missed)!
-	callDTO, err := gw.RequestCall(ctx, admin.UID, admin.Role, u1.UID, make([]byte, 32), false)
+	testGA := make([]byte, 256)
+	testGAHash := sha256.Sum256(testGA)
+	callDTO, err := gw.RequestCall(ctx, admin.UID, admin.Role, u1.UID, testGAHash[:], false)
 	if err != nil || callDTO.CallID == 0 {
 		t.Fatalf("Web Bridge RequestCall failed: %v", err)
 	}
@@ -528,7 +531,7 @@ func TestRound9MTProtoProxyV2RoutesMergeMTProtoWSSVoiceCallsAndFullscreenMiniApp
 	}); err != nil {
 		t.Fatalf("PhoneAcceptCall: %v", err)
 	}
-	confDTO, err := gw.ConfirmCall(ctx, admin.UID, callDTO.CallID, make([]byte, 256), 123456789)
+	confDTO, err := gw.ConfirmCall(ctx, admin.UID, callDTO.CallID, testGA, 123456789)
 	if err != nil || confDTO.State != "active" || len(confDTO.Connections) == 0 {
 		t.Fatalf("ConfirmCall failed: err=%v dto=%+v", err, confDTO)
 	}

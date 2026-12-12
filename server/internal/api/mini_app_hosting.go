@@ -1012,6 +1012,30 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.EqualFold(app.Visibility, "admin_only") {
+		queryTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token"))
+		if queryTok != "" {
+			if c, ok := s.parseRawJWTClaims(r.Context(), queryTok); ok && models.IsAdminRole(c.Role) {
+				http.SetCookie(w, &http.Cookie{
+					Name:     miniAppAuthCookieName,
+					Value:    queryTok,
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   isRequestHTTPS(r),
+					SameSite: http.SameSiteLaxMode,
+					MaxAge:   12 * 3600,
+				})
+				cleanPath := r.URL.Path
+				if cleanQuery := stripProxyTokenQuery(r.URL.RawQuery); cleanQuery != "" {
+					cleanPath += "?" + cleanQuery
+				}
+				w.Header().Del("X-Frame-Options")
+				w.Header().Set("Referrer-Policy", "same-origin")
+				http.Redirect(w, r, cleanPath, http.StatusFound)
+				return
+			}
+			writeErr(w, http.StatusForbidden, "admin permission required")
+			return
+		}
 		claims, ok := s.parseMiniAppRequestClaims(r)
 		if !ok || claims == nil || !models.IsAdminRole(claims.Role) {
 			writeErr(w, http.StatusForbidden, "admin permission required")
@@ -1056,6 +1080,11 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 
 	w.Header().Del("X-Frame-Options")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	if !s.isMiniAppSandboxOrigin(r) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; base-uri 'self'; object-src 'none'")
+	} else {
+		w.Header().Del("Content-Security-Policy")
+	}
 	w.Header().Set("Content-Type", miniAppContentType(cleaned))
 	if strings.HasSuffix(strings.ToLower(cleaned), ".html") {
 		w.Header().Set("Cache-Control", "no-cache")
@@ -1085,7 +1114,19 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	proxyURL := fmt.Sprintf("/api/v1/mini-apps/%d/proxy/", app.ID)
+	proxyURL := s.miniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/proxy/", app.ID))
+	launchURL := app.URL
+	if strings.HasPrefix(strings.TrimSpace(launchURL), "/api/v1/mini-apps/") {
+		launchURL = s.miniAppSandboxURL(launchURL)
+	}
+	fallbackURL := app.FallbackURL
+	if strings.HasPrefix(strings.TrimSpace(fallbackURL), "/api/v1/mini-apps/") {
+		fallbackURL = s.miniAppSandboxURL(fallbackURL)
+	}
+	hostedURL := ""
+	if app.CurrentPkgVersion > 0 {
+		hostedURL = s.miniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/hosted/v%d/index.html", app.ID, app.CurrentPkgVersion))
+	}
 	wsRelayURL := ""
 	if app.WSRelayEnabled && strings.TrimSpace(app.WSUpstreamURL) != "" {
 		wsRelayURL = fmt.Sprintf("/api/v1/mini-apps/%d/ws/", app.ID)
@@ -1095,8 +1136,9 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 		"id":                  app.ID,
 		"slug":                app.Slug,
 		"title":               app.Title,
-		"url":                 app.URL,
-		"fallback_url":        app.FallbackURL,
+		"url":                 launchURL,
+		"fallback_url":        fallbackURL,
+		"hosted_url":          hostedURL,
 		"proxy_url":           proxyURL,
 		"route_mode":          app.RouteMode,
 		"hosting_mode":        app.HostingMode,

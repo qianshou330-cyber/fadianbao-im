@@ -275,6 +275,11 @@ addActionHandler('connectToActivePhoneCall', async (global, actions): Promise<vo
     const fallbackResult = await callApi('requestCall', { user, gAHash: [], isVideo: phoneCall.isVideo });
     if (!fallbackResult && 'hangUp' in actions) {
       actions.hangUp({ tabId: getCurrentTabId() });
+    } else if (fallbackResult && typeof fallbackResult === 'object' && (fallbackResult as any).handledByWebRtc) {
+      global = getGlobal();
+      if (global.phoneCall) {
+        setGlobal({ ...global, phoneCall: undefined });
+      }
     }
     return;
   }
@@ -290,6 +295,11 @@ addActionHandler('connectToActivePhoneCall', async (global, actions): Promise<vo
 
   if (!result) {
     if ('hangUp' in actions) actions.hangUp({ tabId: getCurrentTabId() });
+  } else if (typeof result === 'object' && (result as any).handledByWebRtc) {
+    global = getGlobal();
+    if (global.phoneCall) {
+      setGlobal({ ...global, phoneCall: undefined });
+    }
   }
 });
 

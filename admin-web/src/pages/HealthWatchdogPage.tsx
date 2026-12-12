@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   AdminApiClient,
+  copyTextToClipboard,
   HealthComponentStatus,
   HealthIssue,
   HealthIssueStatus,
@@ -456,9 +457,9 @@ export default function HealthWatchdogPage({
   };
 
   const copyText = (text: string, label: string) => {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      void navigator.clipboard.writeText(text).then(() => showToast(`已复制${label}`));
-    }
+    void copyTextToClipboard(text).then((ok) => {
+      showToast(ok ? `已复制${label}` : '剪贴板写入受限，请手动复制');
+    });
   };
 
   const overallLevel = normalizeStatus(overview?.status);

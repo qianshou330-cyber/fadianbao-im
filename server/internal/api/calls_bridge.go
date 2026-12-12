@@ -5,6 +5,8 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -128,6 +130,8 @@ var (
 	ErrCallPolicyDenied = errors.New("voice call forbidden by policy")
 	ErrCallNotFound     = errors.New("call not found")
 	ErrCallForbidden    = errors.New("not a participant in call")
+	ErrCallBusy         = errors.New("participant busy")
+	ErrCallInvalidState = errors.New("invalid call state or handshake")
 )
 
 // MTProtoCallBridge is implemented by *mtproto.Gateway so Web REST calls share the EXACT
@@ -309,6 +313,26 @@ func (b *apiFallbackCallBridge) RequestCall(ctx context.Context, callerUID, call
 	} else if !models.CanInitiateVoiceCall(settings, callerRole) {
 		return nil, ErrCallPolicyDenied
 	}
+	if b.s.store != nil {
+		target, err := b.s.store.GetUserByUID(ctx, calleeUID)
+		if err != nil || target == nil || (target.Status != "" && target.Status != "active") || models.IsSystemUser(target.UID, target.Role) {
+			return nil, ErrCallForbidden
+		}
+		if b.s.store.IsBlocked(ctx, calleeUID, callerUID) || b.s.store.IsBlocked(ctx, callerUID, calleeUID) {
+			return nil, ErrCallForbidden
+		}
+	}
+	b.mu.Lock()
+	for _, existing := range b.calls {
+		if existing == nil || existing.dto.State == "discarded" {
+			continue
+		}
+		if existing.dto.AdminUID == callerUID || existing.dto.ParticipantUID == callerUID ||
+			existing.dto.AdminUID == calleeUID || existing.dto.ParticipantUID == calleeUID {
+			b.mu.Unlock()
+			return nil, ErrCallBusy
+		}
+	}
 	callID := randomInt64Positive()
 	accessHash := randomInt64Positive()
 	now := time.Now().UTC().Unix()
@@ -324,10 +348,8 @@ func (b *apiFallbackCallBridge) RequestCall(ctx context.Context, callerUID, call
 	}
 	entry := &fallbackCallEntry{dto: dto}
 	entry.timer = time.AfterFunc(45*time.Second, func() {
-		_ = b.DiscardCall(context.Background(), callerUID, callID, 0, "missed")
+		_ = b.DiscardCall(context.Background(), "", callID, 0, "missed")
 	})
-
-	b.mu.Lock()
 	b.calls[callID] = entry
 	b.mu.Unlock()
 
@@ -396,6 +418,18 @@ func (b *apiFallbackCallBridge) ConfirmCall(_ context.Context, callerUID string,
 	}
 	if ent.dto.AdminUID != callerUID {
 		return nil, ErrCallForbidden
+	}
+	if ent.dto.State != "accepted" {
+		return nil, ErrCallInvalidState
+	}
+	if ent.dto.GAHashB64 != "" {
+		expectedHash, decErr := base64.StdEncoding.DecodeString(ent.dto.GAHashB64)
+		if decErr == nil && len(expectedHash) == sha256.Size {
+			actualHash := sha256.Sum256(gA)
+			if subtle.ConstantTimeCompare(actualHash[:], expectedHash) != 1 {
+				return nil, ErrCallInvalidState
+			}
+		}
 	}
 	if ent.timer != nil {
 		ent.timer.Stop()
@@ -509,8 +543,8 @@ func (s *Server) handleCallMTProtoRequest(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "target_uid required")
 		return
 	}
-	if !s.canInteractWithUser(r.Context(), claims, calleeUID) {
-		writeErr(w, http.StatusForbidden, "当前暂不支持向该用户发起通话")
+	if code, msg := s.validateCallPeerAccess(r.Context(), claims, calleeUID); code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 	var gAHash []byte
@@ -529,6 +563,17 @@ func (s *Server) handleCallMTProtoRequest(w http.ResponseWriter, r *http.Request
 				"error": "管理员已限制当前角色发起语音通话",
 				"code":  "VOICE_CALL_POLICY_DENIED",
 			})
+			return
+		}
+		if errors.Is(err, ErrCallBusy) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": "对方或您当前正在通话中",
+				"code":  "PARTICIPANT_BUSY",
+			})
+			return
+		}
+		if errors.Is(err, ErrCallForbidden) {
+			writeErr(w, http.StatusForbidden, "无法向该用户发起通话")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -630,6 +675,10 @@ func (s *Server) handleCallMTProtoConfirm(w http.ResponseWriter, r *http.Request
 		}
 		if errors.Is(err, ErrCallForbidden) {
 			writeErr(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if errors.Is(err, ErrCallInvalidState) {
+			writeErr(w, http.StatusBadRequest, "invalid call state or g_a hash mismatch")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())

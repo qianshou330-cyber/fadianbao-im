@@ -161,6 +161,73 @@ func (s *Server) requireMessageAccess(w http.ResponseWriter, r *http.Request, me
 	return msg, true
 }
 
+func (s *Server) requireGroupPinRights(w http.ResponseWriter, r *http.Request, groupID string) bool {
+	if !s.requireGroupMember(w, r, groupID) {
+		return false
+	}
+	claims := getClaims(r.Context())
+	if models.IsAdminRole(claims.Role) {
+		return true
+	}
+	g, err := s.store.GetGroup(r.Context(), groupID)
+	if err != nil || g == nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return false
+	}
+	if g.OwnerUID == claims.UID {
+		return true
+	}
+	isMgr := s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
+	memberInfo, _ := s.store.GetGroupMemberInfo(r.Context(), groupID, claims.UID)
+	if isMgr {
+		if memberInfo != nil && len(memberInfo.AdminRights) > 0 && !memberInfo.AdminRights["pin_messages"] {
+			writeErr(w, http.StatusForbidden, "您没有该群组的置顶消息权限")
+			return false
+		}
+		return true
+	}
+	if memberInfo != nil {
+		if memberInfo.IsMuted || g.IsMutedAll {
+			writeErr(w, http.StatusForbidden, "您已被禁言，无法管理置顶消息")
+			return false
+		}
+		if memberInfo.AdminRights["pin_messages"] {
+			return true
+		}
+	}
+	writeErr(w, http.StatusForbidden, "仅群主或拥有置顶权限的管理员可管理置顶消息")
+	return false
+}
+
+// validateCallPeerAccess enforces uniform account status, system user, blocklist, and interaction
+// checks before initiating or relaying a 1v1 call offer/invite.
+func (s *Server) validateCallPeerAccess(ctx context.Context, claims *Claims, targetUID string) (int, string) {
+	if claims == nil || claims.UID == "" {
+		return http.StatusUnauthorized, "unauthorized"
+	}
+	targetUID = strings.TrimSpace(targetUID)
+	if targetUID == "" || targetUID == claims.UID {
+		return http.StatusBadRequest, "invalid target_uid"
+	}
+	target, err := s.store.GetUserByUID(ctx, targetUID)
+	if err != nil || target == nil {
+		return http.StatusNotFound, "对方用户不存在"
+	}
+	if target.Status != "" && target.Status != "active" {
+		return http.StatusForbidden, "对方账号不可用"
+	}
+	if models.IsSystemUser(target.UID, target.Role) {
+		return http.StatusForbidden, "系统账号不支持语音或视频通话"
+	}
+	if s.store.IsBlocked(ctx, targetUID, claims.UID) || s.store.IsBlocked(ctx, claims.UID, targetUID) {
+		return http.StatusForbidden, "双方存在拉黑关系，无法发起通话"
+	}
+	if !s.canInteractWithUser(ctx, claims, targetUID) {
+		return http.StatusForbidden, "当前暂不支持向非好友发起通话"
+	}
+	return 0, ""
+}
+
 // isDangerousInlineFile returns true for active document formats (by MIME type or file extension)
 // that could execute scripts if rendered inline on the same origin as the Web Client or Admin Console.
 func isDangerousInlineFile(mimeType, fileName string) bool {

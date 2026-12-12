@@ -2,6 +2,8 @@ package mtproto
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -306,6 +308,10 @@ func retryDBOnce(opName string, fn func() error) {
 
 // loadSignedRoutesFile reloads SIGNED_ROUTES_FILE when mtime changes, returning true if updated.
 func (g *Gateway) loadSignedRoutesFile() bool {
+	return g.loadSignedRoutesFileForce(false)
+}
+
+func (g *Gateway) loadSignedRoutesFileForce(force bool) bool {
 	path := strings.TrimSpace(g.cfg.SignedRoutesFile)
 	if path == "" {
 		return false
@@ -315,7 +321,7 @@ func (g *Gateway) loadSignedRoutesFile() bool {
 		return false
 	}
 	g.routesMu.RLock()
-	same := !g.routesMtime.IsZero() && st.ModTime().Equal(g.routesMtime)
+	same := !force && !g.routesMtime.IsZero() && st.ModTime().Equal(g.routesMtime)
 	g.routesMu.RUnlock()
 	if same {
 		return false
@@ -330,13 +336,34 @@ func (g *Gateway) loadSignedRoutesFile() bool {
 	}
 	var endpoints []routesign.Endpoint
 	pubKey := strings.TrimSpace(g.cfg.RouteSignPublicKey)
-	if pubKey != "" && manifest.PayloadB64 != "" && manifest.SignatureB64 != "" {
-		if verified, err := routesign.Verify(&manifest, pubKey, time.Now().UTC()); err == nil && verified != nil {
-			endpoints = verified.Endpoints
+	requireEd25519 := false
+	if pubKey != "" {
+		if dec, dErr := base64.StdEncoding.DecodeString(pubKey); dErr == nil && len(dec) == ed25519.PublicKeySize {
+			requireEd25519 = true
 		}
 	}
-	if len(endpoints) == 0 && len(manifest.Payload.Endpoints) > 0 {
-		endpoints = manifest.Payload.Endpoints
+	if requireEd25519 {
+		// P0-7: Fail CLOSED whenever a valid 32-byte Ed25519 RouteSignPublicKey is configured.
+		// Never fall through to unverified manifest.Payload.Endpoints if signature is missing or invalid!
+		if strings.TrimSpace(manifest.PayloadB64) == "" || strings.TrimSpace(manifest.SignatureB64) == "" {
+			log.Printf("[mtproto] routesign fail-closed: missing payload_b64 or signature_b64 in %s", path)
+			return false
+		}
+		verified, vErr := routesign.Verify(&manifest, pubKey, time.Now().UTC())
+		if vErr != nil || verified == nil || len(verified.Endpoints) == 0 {
+			log.Printf("[mtproto] routesign fail-closed: signature verification failed for %s: %v", path, vErr)
+			return false
+		}
+		endpoints = verified.Endpoints
+	} else {
+		if pubKey != "" && manifest.PayloadB64 != "" && manifest.SignatureB64 != "" {
+			if verified, vErr := routesign.Verify(&manifest, pubKey, time.Now().UTC()); vErr == nil && verified != nil {
+				endpoints = verified.Endpoints
+			}
+		}
+		if len(endpoints) == 0 && len(manifest.Payload.Endpoints) > 0 {
+			endpoints = manifest.Payload.Endpoints
+		}
 	}
 	if len(endpoints) == 0 {
 		return false
@@ -346,7 +373,7 @@ func (g *Gateway) loadSignedRoutesFile() bool {
 	g.routesMtime = st.ModTime()
 	g.routesEndpoints = endpoints
 	g.routesMu.Unlock()
-	return hadPrev
+	return force || hadPrev
 }
 
 func (g *Gateway) currentRouteEndpoints() []routesign.Endpoint {

@@ -65,6 +65,7 @@ type MTProtoPtsLogEntry struct {
 type TGHistoryQuery struct {
 	ChannelID       string
 	ChannelType     uint8
+	ViewerUID       string   // optional viewer UID for per-user hidden messages & clear watermarks
 	TopicID         string   // optional canonical topic ID
 	TopicAliases    []string // optional aliases (e.g. t_xxx / top_xxx)
 	IncludeUntagged bool     // true for General topic (topic_id == "" included)
@@ -74,6 +75,19 @@ type TGHistoryQuery struct {
 	Limit           int
 	MaxID           int
 	MinID           int
+}
+
+// TGChannelSearchQuery describes a SQL-backed search query for messages.getSearchResultsCalendar
+// and messages.getSearchResultsPositions, including pinned_messages/channel_pins joins.
+type TGChannelSearchQuery struct {
+	ChannelID       string
+	ChannelType     uint8
+	ViewerUID       string
+	FilterKind      string // empty | photos | video | photo_video | document | url | gif | voice | round_voice | round_video | music | pinned
+	ExcludeRecalled bool
+	OffsetID        int
+	OffsetDate      int
+	Limit           int
 }
 
 // InspectorFinding stores a deduplicated defect discovered by the 24x7 Auto-Inspector

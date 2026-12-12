@@ -355,6 +355,14 @@ func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
 	return ""
 }
 
+// DeterministicFileID returns the canonical MTProto 64-bit file/document ID for a Go media file_id.
+func DeterministicFileID(goFileID string) int64 {
+	if goFileID == "" {
+		return 0
+	}
+	return fnvPositive64("file", goFileID, 2_000_000_000, 900_000_000_000)
+}
+
 func (m *IDMapper) FileID(goFileID string) int64 {
 	if goFileID == "" {
 		return 0
@@ -372,7 +380,7 @@ func (m *IDMapper) FileID(goFileID string) int64 {
 		m.mu.Unlock()
 		return id
 	}
-	id := fnvPositive64("file", goFileID, 2_000_000_000, 900_000_000_000)
+	id := DeterministicFileID(goFileID)
 	for {
 		if cur, taken := m.fileTGToGo[id]; !taken || cur == goFileID {
 			break

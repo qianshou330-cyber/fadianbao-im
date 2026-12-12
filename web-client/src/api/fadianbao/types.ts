@@ -9,6 +9,7 @@ export interface GoUser {
   nickname: string;
   avatar_url?: string;
   avatar_video_url?: string;
+  video_file_id?: string;
   avatar_video_start_ts?: number;
   has_video_avatar?: boolean;
   bio?: string;
@@ -41,6 +42,7 @@ export interface GoContact {
   nickname: string;
   avatar_url?: string;
   avatar_video_url?: string;
+  video_file_id?: string;
   avatar_video_start_ts?: number;
   has_video_avatar?: boolean;
   bio?: string;
@@ -62,6 +64,7 @@ export interface GoGroup {
   description?: string;
   avatar_url?: string;
   avatar_video_url?: string;
+  video_file_id?: string;
   avatar_video_start_ts?: number;
   has_video_avatar?: boolean;
   owner_uid: string;
@@ -227,6 +230,11 @@ export interface GoPinnedMessage {
   preview_text?: string;
   pinned_by?: string;
   pinned_at?: string;
+  from_uid?: string;
+  msg_type?: number;
+  payload_json?: string;
+  created_at?: string;
+  message?: GoAuditMessage;
 }
 
 export interface GoPollOption {

@@ -1,8 +1,10 @@
 package mtproto
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -494,6 +496,9 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if err := g.verifyCallAccessHash(req.Peer.ID, req.Peer.AccessHash); err != nil {
+			return nil, true, mapCallErrToTG(err)
+		}
 		if err := g.ReceivedCall(r.ctx, me.UID, req.Peer.ID); err != nil {
 			return nil, true, mapCallErrToTG(err)
 		}
@@ -507,6 +512,9 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var req tg.PhoneAcceptCallRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if err := g.verifyCallAccessHash(req.Peer.ID, req.Peer.AccessHash); err != nil {
+			return nil, true, mapCallErrToTG(err)
 		}
 		call, err := g.acceptCallCore(r.ctx, me.UID, req.Peer.ID, req.GB, req.Protocol)
 		if err != nil {
@@ -528,6 +536,9 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if err := g.verifyCallAccessHash(req.Peer.ID, req.Peer.AccessHash); err != nil {
+			return nil, true, mapCallErrToTG(err)
+		}
 		call, err := g.confirmCallCore(r.ctx, me.UID, req.Peer.ID, req.GA, req.KeyFingerprint, req.Protocol)
 		if err != nil {
 			return nil, true, mapCallErrToTG(err)
@@ -546,6 +557,9 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var req tg.PhoneDiscardCallRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if err := g.verifyCallAccessHash(req.Peer.ID, req.Peer.AccessHash); err != nil && !errors.Is(err, api.ErrCallNotFound) {
+			return nil, true, mapCallErrToTG(err)
 		}
 		reasonStr := discardReasonToString(req.Reason)
 		discarded, err := g.discardCallCore(r.ctx, me.UID, req.Peer.ID, req.Duration, reasonStr, req.Reason)
@@ -581,6 +595,9 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if err := g.verifyCallAccessHash(req.Peer.ID, req.Peer.AccessHash); err != nil {
+			return nil, true, mapCallErrToTG(err)
+		}
 		if err := g.SendSignalingData(r.ctx, me.UID, req.Peer.ID, req.Data); err != nil {
 			return nil, true, mapCallErrToTG(err)
 		}
@@ -589,10 +606,27 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 	return nil, false, nil
 }
 
+func (g *Gateway) verifyCallAccessHash(callID, accessHash int64) error {
+	g.callsMu.Lock()
+	defer g.callsMu.Unlock()
+	call, ok := g.activeCalls[callID]
+	if !ok || call == nil || call.Discarded {
+		return api.ErrCallNotFound
+	}
+	if accessHash != call.AccessHash {
+		return api.ErrCallForbidden
+	}
+	return nil
+}
+
 func mapCallErrToTG(err error) error {
 	switch {
 	case errors.Is(err, api.ErrCallPolicyDenied):
 		return tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+	case errors.Is(err, api.ErrCallBusy):
+		return tgerr.New(400, "PARTICIPANT_BUSY")
+	case errors.Is(err, api.ErrCallInvalidState):
+		return tgerr.New(400, "CALL_PROTOCOL_FLAGS_INVALID")
 	case errors.Is(err, api.ErrCallNotFound):
 		return tgerr.New(400, "CALL_ALREADY_DECLINED")
 	case errors.Is(err, api.ErrCallForbidden):
@@ -620,13 +654,19 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 	if calleeUID == "" || calleeUID == callerUID || models.IsSystemUser(calleeUID, "") {
 		return nil, tgerr.New(400, "USER_ID_INVALID")
 	}
+	caller, _ := g.store.GetUserByUID(ctx, callerUID)
 	callee, err := g.store.GetUserByUID(ctx, calleeUID)
-	if err != nil || callee == nil || callee.Status != "active" {
+	if err != nil || callee == nil || callee.Status != "active" || models.IsSystemUser(callee.UID, callee.Role) {
 		return nil, tgerr.New(400, "USER_ID_INVALID")
 	}
-	if g.store.IsBlocked(ctx, calleeUID, callerUID) {
+	if g.store.IsBlocked(ctx, calleeUID, callerUID) || g.store.IsBlocked(ctx, callerUID, calleeUID) {
 		return nil, api.ErrCallPolicyDenied
 	}
+	adminBypass := models.IsAdminRole(callerRole) && settings.AdminBypassFlags
+	if !adminBypass && !models.IsAdminRole(callerRole) && !models.IsAdminRole(callee.Role) && !settings.Features.AllowStrangerDM && !g.store.IsFriend(ctx, callerUID, calleeUID) {
+		return nil, api.ErrCallPolicyDenied
+	}
+	_ = caller
 	if proto.MaxLayer == 0 {
 		proto = defaultPhoneCallProtocol()
 	} else {
@@ -649,9 +689,6 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 		Protocol:        proto,
 		Date:            now,
 	}
-	call.Timer = time.AfterFunc(callRingTimeout, func() {
-		_, _ = g.discardCallCore(context.Background(), callerUID, callID, 0, "missed", &tg.PhoneCallDiscardReasonMissed{})
-	})
 
 	g.callsMu.Lock()
 	if g.activeCalls == nil {
@@ -660,6 +697,23 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 	if g.callByUser == nil {
 		g.callByUser = make(map[string]int64)
 	}
+	// P1-11: Reject concurrent calls if either caller or callee is already in an active call.
+	if existingID := g.callByUser[callerUID]; existingID != 0 {
+		if existing := g.activeCalls[existingID]; existing != nil && !existing.Discarded {
+			g.callsMu.Unlock()
+			return nil, api.ErrCallBusy
+		}
+	}
+	if existingID := g.callByUser[calleeUID]; existingID != 0 {
+		if existing := g.activeCalls[existingID]; existing != nil && !existing.Discarded {
+			g.callsMu.Unlock()
+			return nil, api.ErrCallBusy
+		}
+	}
+	call.Timer = time.AfterFunc(callRingTimeout, func() {
+		// P1-11: Pass actorUID="" so PhoneCallDiscarded{Missed} is pushed to BOTH caller AND callee!
+		_, _ = g.discardCallCore(context.Background(), "", callID, 0, "missed", &tg.PhoneCallDiscardReasonMissed{})
+	})
 	g.activeCalls[callID] = call
 	g.callByUser[callerUID] = callID
 	g.callByUser[calleeUID] = callID
@@ -672,7 +726,7 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 	// Fire iOS APNs VoIP/Alert wakeup when configured.
 	if g.apiSrv != nil {
 		callerName := callerUID
-		if caller, err := g.store.GetUserByUID(ctx, callerUID); err == nil && caller != nil {
+		if caller != nil {
 			if strings.TrimSpace(caller.Nickname) != "" {
 				callerName = caller.Nickname
 			} else if caller.Username != "" {
@@ -723,6 +777,18 @@ func (g *Gateway) confirmCallCore(ctx context.Context, callerUID string, callID 
 	if call.AdminUID != callerUID {
 		g.callsMu.Unlock()
 		return nil, api.ErrCallForbidden
+	}
+	// P1-12: Enforce state machine (must be accepted first) and SHA256(gA) == GAHash commitment!
+	if call.State != "accepted" {
+		g.callsMu.Unlock()
+		return nil, api.ErrCallInvalidState
+	}
+	if len(call.GAHash) == 32 {
+		sum := sha256.Sum256(gA)
+		if !bytes.Equal(sum[:], call.GAHash) {
+			g.callsMu.Unlock()
+			return nil, api.ErrCallInvalidState
+		}
 	}
 	if call.Timer != nil {
 		call.Timer.Stop()
@@ -792,12 +858,22 @@ func (g *Gateway) discardCallCore(ctx context.Context, actorUID string, callID i
 	}
 	discarded := cp.toTGDiscarded(tgReason, duration)
 
-	peerUID := cp.ParticipantUID
-	if actorUID == cp.ParticipantUID {
-		peerUID = cp.AdminUID
-	}
-	if peerUID != "" {
-		g.pushTGPhoneCallUpdate(peerUID, discarded, cp.AdminUID, cp.ParticipantUID)
+	if actorUID == "" {
+		// System timeout (missed): notify BOTH caller and callee over MTProto!
+		if cp.AdminUID != "" {
+			g.pushTGPhoneCallUpdate(cp.AdminUID, discarded, cp.AdminUID, cp.ParticipantUID)
+		}
+		if cp.ParticipantUID != "" && cp.ParticipantUID != cp.AdminUID {
+			g.pushTGPhoneCallUpdate(cp.ParticipantUID, discarded, cp.AdminUID, cp.ParticipantUID)
+		}
+	} else {
+		peerUID := cp.ParticipantUID
+		if actorUID == cp.ParticipantUID {
+			peerUID = cp.AdminUID
+		}
+		if peerUID != "" {
+			g.pushTGPhoneCallUpdate(peerUID, discarded, cp.AdminUID, cp.ParticipantUID)
+		}
 	}
 	g.pushWSPhoneCall([]string{cp.AdminUID, cp.ParticipantUID}, cp.toDTO("discarded", nil, reasonStr, duration))
 

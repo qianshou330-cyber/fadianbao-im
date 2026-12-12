@@ -9,8 +9,9 @@ import {
   RefreshCw,
   Sparkles,
   Server,
+  AlertCircle,
 } from 'lucide-react';
-import { AdminApiClient, DashboardStats, SystemSettings } from '../api';
+import { AdminApiClient, DashboardStats, formatClusterNodeLabel, SystemSettings } from '../api';
 
 interface Props {
   client: AdminApiClient;
@@ -29,14 +30,19 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [meta, setMeta] = useState({ clusterId: '', wsUrl: '' });
   const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [revealWsUrl, setRevealWsUrl] = useState(false);
 
   const load = async () => {
     setLoading(true);
+    setErrorMsg('');
     try {
       const res = await client.getDashboard();
       setStats(res.stats);
       setSettings(res.settings);
       setMeta({ clusterId: res.cluster_id, wsUrl: res.ws_url });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载仪表盘数据失败，请稍后重试');
     } finally {
       setLoading(false);
     }
@@ -47,6 +53,7 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
   }, [client]);
 
   const maxMsgs = Math.max(1, ...(stats?.daily_trend.map((d) => d.messages) || [1]));
+  const wsDisplay = formatClusterNodeLabel(meta.wsUrl, '香港生产集群 · 实时通道');
 
   return (
     <div className="space-y-6">
@@ -55,7 +62,14 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
           <h2 className="text-xl font-bold text-white">运行总览仪表盘</h2>
           <p className="text-sm text-slate-400 mt-0.5">
             集群标识 <code className="text-emerald-400">{meta.clusterId || '-'}</code> · 实时信令{' '}
-            <code className="text-sky-400">{meta.wsUrl || '-'}</code>
+            <button
+              type="button"
+              onClick={() => setRevealWsUrl((v) => !v)}
+              title={revealWsUrl ? '点击隐藏原始信令地址' : '点击查看原始信令地址'}
+              className="text-sky-400 hover:text-sky-300 cursor-pointer"
+            >
+              {revealWsUrl ? <code>{meta.wsUrl || '-'}</code> : <span>{wsDisplay.label}</span>}
+            </button>
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -67,15 +81,22 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
             批量创建成员账号
           </button>
           <button
-            onClick={load}
+            onClick={() => void load()}
             disabled={loading}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm inline-flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </button>
         </div>
       </div>
+
+      {errorMsg && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">

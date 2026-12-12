@@ -347,6 +347,16 @@ func (g *Gateway) resolveLinkedVideoAvatarFileID(ctx context.Context, staticFile
 			}
 		}
 	}
+	// Check group video avatars (groups.video_file_id) linked to this static avatar photo.
+	if groups, err := g.store.ListAllGroups(ctx, "", 500); err == nil {
+		for _, grp := range groups {
+			if grp.VideoFileID != "" && extractMediaFileIDFromURL(grp.AvatarURL) == staticFileID {
+				if vmf, err := g.getMediaFileCached(ctx, grp.VideoFileID); err == nil && vmf != nil {
+					return vmf
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -468,43 +478,84 @@ func isBlockedSSRFIP(ip net.IP) bool {
 	return false
 }
 
+var (
+	ssrfClientOnce   sync.Once
+	sharedSSRFClient *http.Client
+
+	webPageRateMu sync.Mutex
+	webPageRate   = map[string][]time.Time{}
+)
+
+func allowWebPageFetchForUser(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	webPageRateMu.Lock()
+	defer webPageRateMu.Unlock()
+	if len(webPageRate) > 4096 {
+		for k, ts := range webPageRate {
+			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+				delete(webPageRate, k)
+			}
+		}
+	}
+	hist := webPageRate[uid]
+	kept := hist[:0]
+	for _, t := range hist {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= 20 {
+		webPageRate[uid] = kept
+		return false
+	}
+	webPageRate[uid] = append(kept, now)
+	return true
+}
+
 func ssrfSafeHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil || len(ips) == 0 {
-				return nil, errors.New("dns lookup failed")
-			}
-			for _, ipa := range ips {
-				if isBlockedSSRFIP(ipa.IP) {
-					return nil, fmt.Errorf("ssrf blocked ip: %s", ipa.IP.String())
+	ssrfClientOnce.Do(func() {
+		dialer := &net.Dialer{Timeout: 3 * time.Second}
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
 				}
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-		},
-		MaxIdleConns:        16,
-		IdleConnTimeout:     15 * time.Second,
-		TLSHandshakeTimeout: 3 * time.Second,
-	}
-	return &http.Client{
-		Timeout:   4 * time.Second,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			scheme := strings.ToLower(req.URL.Scheme)
-			if scheme != "http" && scheme != "https" {
-				return errors.New("invalid redirect scheme")
-			}
-			return nil
-		},
-	}
+				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if err != nil || len(ips) == 0 {
+					return nil, errors.New("dns lookup failed")
+				}
+				for _, ipa := range ips {
+					if isBlockedSSRFIP(ipa.IP) {
+						return nil, fmt.Errorf("ssrf blocked ip: %s", ipa.IP.String())
+					}
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			},
+			MaxIdleConns:        16,
+			IdleConnTimeout:     15 * time.Second,
+			TLSHandshakeTimeout: 3 * time.Second,
+		}
+		sharedSSRFClient = &http.Client{
+			Timeout:   4 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("too many redirects")
+				}
+				scheme := strings.ToLower(req.URL.Scheme)
+				if scheme != "http" && scheme != "https" {
+					return errors.New("invalid redirect scheme")
+				}
+				return nil
+			},
+		}
+	})
+	return sharedSSRFClient
 }
 
 var (
@@ -549,7 +600,10 @@ func parseHTMLOpenGraph(rawHTML string) (title, desc, siteName, imageURL string)
 	return
 }
 
-func (g *Gateway) handleMessagesGetWebPage(ctx context.Context, req *tg.MessagesGetWebPageRequest) *tg.MessagesWebPage {
+func (g *Gateway) handleMessagesGetWebPage(ctx context.Context, me *models.User, req *tg.MessagesGetWebPageRequest) *tg.MessagesWebPage {
+	if me == nil || !g.isFeatureAllowed(ctx, me, "allow_link_preview") {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
 	rawURL := strings.TrimSpace(req.URL)
 	if rawURL == "" {
 		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
@@ -566,6 +620,9 @@ func (g *Gateway) handleMessagesGetWebPage(ctx context.Context, req *tg.Messages
 	}
 	lowHost := strings.ToLower(parsed.Hostname())
 	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
+		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
+	}
+	if !allowWebPageFetchForUser(me.UID) {
 		return &tg.MessagesWebPage{Webpage: &tg.WebPageEmpty{}}
 	}
 
@@ -598,12 +655,8 @@ func (g *Gateway) handleMessagesGetWebPage(ctx context.Context, req *tg.Messages
 	if siteName == "" {
 		siteName = parsed.Hostname()
 	}
-	if len(title) > 200 {
-		title = title[:200]
-	}
-	if len(desc) > 500 {
-		desc = desc[:500]
-	}
+	title = models.TruncateRunes(title, 200)
+	desc = models.TruncateRunes(desc, 500)
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(parsed.String() + "|" + title + "|" + desc))
 	wpID := int64(h.Sum64()&0x7fffffffffffffff) + 1
@@ -662,6 +715,10 @@ func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, 
 		}, true, nil
 
 	case *tg.InputPhoto:
+		// P0-4 & P1-8: Verify AccessHash and strict photo ownership!
+		if id.ID <= 0 || id.AccessHash != g.idMap.AccessHash("photo", id.ID) {
+			return nil, true, tgerr.New(400, "PHOTO_ID_INVALID")
+		}
 		goFID := g.idMap.ResolveGoFileID(id.ID)
 		photos, _ := g.store.ListUserProfilePhotos(r.ctx, me.UID)
 		var matched *models.UserProfilePhoto
@@ -681,6 +738,10 @@ func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, 
 				avatarURL = matched.URL
 			}
 		} else if goFID != "" {
+			mf, mErr := g.store.GetMediaFile(r.ctx, goFID)
+			if mErr != nil || mf == nil || mf.UploaderUID != me.UID {
+				return nil, true, tgerr.New(403, "PHOTO_ID_INVALID")
+			}
 			avatarURL = "/api/v1/media/" + goFID
 		} else {
 			return nil, true, tgerr.New(400, "PHOTO_ID_INVALID")
@@ -779,21 +840,32 @@ func (g *Gateway) handlePhotosUploadContactProfilePhoto(r *reqCtx) (bin.Encoder,
 }
 
 func (g *Gateway) handleMessagesGetPeerSettings(r *reqCtx) (bin.Encoder, bool, error) {
-	var req tg.MessagesGetPeerSettingsRequest
-	_ = req.Decode(r.buf)
-	uid := r.session.getUserUID()
-	if uid == "" || g.store == nil {
-		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
 	}
-	me, err := g.store.GetUserByUID(r.ctx, uid)
-	if err != nil || me == nil {
-		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+	var req tg.MessagesGetPeerSettingsRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	switch p := req.Peer.(type) {
+	case *tg.InputPeerUser:
+		if p.AccessHash != g.idMap.AccessHash("user", p.UserID) {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+	case *tg.InputPeerChannel:
+		if p.AccessHash != g.idMap.AccessHash("channel", p.ChannelID) {
+			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
 	}
 	rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 	if err != nil {
-		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
+		return nil, true, err
 	}
 	if rp.ChannelType == models.ChannelTypeGroup {
+		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, models.ChannelTypeGroup) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
 		var chats []tg.ChatClass
 		if grp, err := g.store.GetGroup(r.ctx, rp.TargetID); err == nil && grp != nil {
 			chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
@@ -838,39 +910,40 @@ func (g *Gateway) handleMessagesGetTopReactions(req *tg.MessagesGetTopReactionsR
 }
 
 func (g *Gateway) handleMessagesGetEmojiGroups(reqHash int) tg.MessagesEmojiGroupsClass {
-	const groupsHash = 46020
+	const groupsHash = 46021
 	if reqHash != 0 && reqHash == groupsHash {
 		return &tg.MessagesEmojiGroupsNotModified{}
 	}
+	// P2-3: Use valid embedded custom emoji DocIDs from builtinCustomEmojiPack (909001..909032).
 	groups := []tg.EmojiGroupClass{
 		&tg.EmojiGroup{
 			Title:       "表情",
-			IconEmojiID: 5368324170671202286,
+			IconEmojiID: 909001,
 			Emoticons:   []string{"😀", "😂", "🥰", "😎", "🤔", "😮", "😢", "😡"},
 		},
 		&tg.EmojiGroup{
 			Title:       "手势",
-			IconEmojiID: 5368324170671202287,
+			IconEmojiID: 909020,
 			Emoticons:   []string{"👍", "👎", "👌", "🙏", "👏", "🤝", "✌️", "💪"},
 		},
 		&tg.EmojiGroup{
 			Title:       "爱心",
-			IconEmojiID: 5368324170671202288,
+			IconEmojiID: 909013,
 			Emoticons:   []string{"❤️", "🧡", "💛", "💚", "💙", "💜", "💖", "💔"},
 		},
 		&tg.EmojiGroup{
 			Title:       "庆祝",
-			IconEmojiID: 5368324170671202289,
+			IconEmojiID: 909017,
 			Emoticons:   []string{"🎉", "🎊", "🔥", "⭐", "✨", "🏆", "💯", "🎁"},
 		},
 		&tg.EmojiGroup{
 			Title:       "工作",
-			IconEmojiID: 5368324170671202290,
+			IconEmojiID: 909026,
 			Emoticons:   []string{"💼", "📌", "✅", "❌", "📝", "📅", "📞", "💡"},
 		},
 		&tg.EmojiGroup{
 			Title:       "自然",
-			IconEmojiID: 5368324170671202291,
+			IconEmojiID: 909015,
 			Emoticons:   []string{"☀️", "🌙", "🌈", "🌸", "🍀", "🌊", "⚡", "❄️"},
 		},
 	}
@@ -881,12 +954,15 @@ func (g *Gateway) handleMessagesGetEmojiGroups(reqHash int) tg.MessagesEmojiGrou
 }
 
 func (g *Gateway) handleAccountGetNotifyExceptions(r *reqCtx) (bin.Encoder, bool, error) {
-	var req tg.AccountGetNotifyExceptionsRequest
-	_ = req.Decode(r.buf)
-	uid := r.session.getUserUID()
-	if uid == "" || g.store == nil {
-		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
 	}
+	var req tg.AccountGetNotifyExceptionsRequest
+	if err := req.Decode(r.buf); err != nil {
+		return nil, true, err
+	}
+	uid := me.UID
 	prefs, err := g.store.ListChannelPrefs(r.ctx, uid)
 	if err != nil {
 		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
@@ -936,6 +1012,40 @@ func (g *Gateway) handleAccountGetNotifyExceptions(r *reqCtx) (bin.Encoder, bool
 		Chats:   mapValuesChats(chatMap),
 		Date:    int(now.Unix()),
 	}, true, nil
+}
+
+func tgFilterToSearchKind(filter tg.MessagesFilterClass) string {
+	if filter == nil {
+		return ""
+	}
+	switch filter.(type) {
+	case *tg.InputMessagesFilterEmpty:
+		return ""
+	case *tg.InputMessagesFilterPhotos:
+		return "photos"
+	case *tg.InputMessagesFilterVideo:
+		return "video"
+	case *tg.InputMessagesFilterPhotoVideo:
+		return "photo_video"
+	case *tg.InputMessagesFilterDocument:
+		return "document"
+	case *tg.InputMessagesFilterURL:
+		return "url"
+	case *tg.InputMessagesFilterGif:
+		return "gif"
+	case *tg.InputMessagesFilterVoice:
+		return "voice"
+	case *tg.InputMessagesFilterRoundVoice:
+		return "round_voice"
+	case *tg.InputMessagesFilterRoundVideo:
+		return "round_video"
+	case *tg.InputMessagesFilterMusic:
+		return "music"
+	case *tg.InputMessagesFilterPinned:
+		return "pinned"
+	default:
+		return ""
+	}
 }
 
 // matchSearchFilter checks whether an AuditMessage matches a Telegram MessagesFilterClass.
@@ -991,37 +1101,20 @@ func (g *Gateway) handleMessagesGetSearchResultsCalendar(r *reqCtx) (bin.Encoder
 		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 	}
 
-	rawMsgs, _, err := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
-		ChannelID:   rp.ChannelKey,
-		ChannelType: rp.ChannelType,
-		Limit:       500,
+	settings, _ := g.store.GetSettings(r.ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
+	matched, totalCount, err := g.store.SearchChannelMessagesByFilter(r.ctx, models.TGChannelSearchQuery{
+		ChannelID:       rp.ChannelKey,
+		ChannelType:     rp.ChannelType,
+		ViewerUID:       me.UID,
+		FilterKind:      tgFilterToSearchKind(req.Filter),
+		OffsetID:        req.OffsetID,
+		OffsetDate:      req.OffsetDate,
+		Limit:           1000,
+		ExcludeRecalled: !retainRecalled,
 	})
 	if err != nil {
 		return nil, true, tgerr.New(500, "INTERNAL")
-	}
-	settings, _ := g.store.GetSettings(r.ctx)
-	// Filter messages (newest first)
-	var matched []models.AuditMessage
-	for _, m := range rawMsgs {
-		if m.IsRecalled && !g.shouldRetainRecalledForViewer(r.ctx, settings, me.Role) {
-			continue
-		}
-		if !matchSearchFilter(m, req.Filter) {
-			continue
-		}
-		if req.OffsetDate > 0 && int(m.CreatedAt.Unix()) > req.OffsetDate {
-			continue
-		}
-		if req.OffsetID > 0 {
-			tgID := int(m.TGMsgID)
-			if tgID <= 0 {
-				tgID = g.idMap.MsgID(m.MessageID)
-			}
-			if tgID >= req.OffsetID {
-				continue
-			}
-		}
-		matched = append(matched, m)
 	}
 
 	type dayBucket struct {
@@ -1101,7 +1194,7 @@ func (g *Gateway) handleMessagesGetSearchResultsCalendar(r *reqCtx) (bin.Encoder
 		}
 	}
 	return &tg.MessagesSearchResultsCalendar{
-		Count:    len(matched),
+		Count:    totalCount,
 		MinDate:  minDate,
 		MinMsgID: minMsgID,
 		Periods:  periods,
@@ -1128,50 +1221,38 @@ func (g *Gateway) handleMessagesGetSearchResultsPositions(r *reqCtx) (bin.Encode
 		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 	}
 
-	rawMsgs, _, err := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
-		ChannelID:   rp.ChannelKey,
-		ChannelType: rp.ChannelType,
-		Limit:       500,
-	})
-	if err != nil {
-		return nil, true, tgerr.New(500, "INTERNAL")
-	}
-
 	settings, _ := g.store.GetSettings(r.ctx)
-	var allMatched []models.AuditMessage
-	for _, m := range rawMsgs {
-		if m.IsRecalled && !g.shouldRetainRecalledForViewer(r.ctx, settings, me.Role) {
-			continue
-		}
-		if !matchSearchFilter(m, req.Filter) {
-			continue
-		}
-		allMatched = append(allMatched, m)
-	}
+	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
 	limit := req.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
-	positions := make([]tg.SearchResultPosition, 0, minInt(limit, len(allMatched)))
+	allMatched, totalCount, err := g.store.SearchChannelMessagesByFilter(r.ctx, models.TGChannelSearchQuery{
+		ChannelID:       rp.ChannelKey,
+		ChannelType:     rp.ChannelType,
+		ViewerUID:       me.UID,
+		FilterKind:      tgFilterToSearchKind(req.Filter),
+		OffsetID:        req.OffsetID,
+		Limit:           limit,
+		ExcludeRecalled: !retainRecalled,
+	})
+	if err != nil {
+		return nil, true, tgerr.New(500, "INTERNAL")
+	}
+	positions := make([]tg.SearchResultPosition, 0, len(allMatched))
 	for idx, m := range allMatched {
 		tgID := int(m.TGMsgID)
 		if tgID <= 0 {
 			tgID = g.idMap.MsgID(m.MessageID)
-		}
-		if req.OffsetID > 0 && tgID >= req.OffsetID {
-			continue
 		}
 		positions = append(positions, tg.SearchResultPosition{
 			MsgID:  tgID,
 			Date:   int(m.CreatedAt.Unix()),
 			Offset: idx,
 		})
-		if len(positions) >= limit {
-			break
-		}
 	}
 	return &tg.MessagesSearchResultsPositions{
-		Count:     len(allMatched),
+		Count:     totalCount,
 		Positions: positions,
 	}, true, nil
 }
@@ -1213,7 +1294,7 @@ func NormalizeTopicIDAliases(topicID string) []string {
 
 func IsGeneralForumTopicID(topicID string) bool {
 	low := strings.ToLower(strings.TrimSpace(topicID))
-	return low == "t_general" || low == "top_general" || low == "general" || low == "1"
+	return strings.HasPrefix(low, "t_general") || strings.HasPrefix(low, "top_general") || low == "general" || low == "1"
 }
 
 func (g *Gateway) resolveTopicByTopMsgID(ctx context.Context, groupID string, topMsgID int) (topicID string, aliases []string, includeUntagged bool, topic *models.ForumTopic) {
@@ -1310,12 +1391,14 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 		TopicID:         topicID,
 		TopicAliases:    aliases,
 		IncludeUntagged: includeUntagged,
+		ViewerUID:       me.UID,
 	})
 	if err != nil {
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
 
 	settings, _ := g.store.GetSettings(r.ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
 	tgMsgs := make([]tg.MessageClass, 0, len(msgs))
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
@@ -1323,7 +1406,7 @@ func (g *Gateway) handleMessagesGetReplies(r *reqCtx) (bin.Encoder, bool, error)
 	userMap[meTG.ID] = meTG
 
 	for i := range msgs {
-		if msgs[i].IsRecalled && !g.shouldRetainRecalledForViewer(r.ctx, settings, me.Role) {
+		if msgs[i].IsRecalled && !retainRecalled {
 			continue
 		}
 		tgM, us, cs := g.mapAuditMessage(r.ctx, &msgs[i], me.UID)
@@ -1412,13 +1495,8 @@ func (g *Gateway) handleMessagesDeleteTopicHistory(r *reqCtx) (bin.Encoder, bool
 	}
 
 	chID := g.idMap.GroupID(r.ctx, g.store, grp.GroupID)
-	payloadRaw, _ := json.Marshal(map[string]any{"msg_ids": deletedTGIDs, "topic_id": topicID})
-	pts := g.advanceChannelPtsLogged(r.ctx, grp.GroupID, 1, &models.MTProtoPtsLogEntry{
-		Kind:        "delete_channel_messages",
-		ChannelID:   grp.GroupID,
-		ChannelType: models.ChannelTypeGroup,
-		PayloadJSON: string(payloadRaw),
-	})
+	// P1-13: Emit canonical Kind="delete_messages" with "tg_ids" so getChannelDifference replays cleanly!
+	pts := g.logChannelPtsDelete(r.ctx, grp.GroupID, deletedTGIDs, 1)
 
 	if len(deletedTGIDs) > 0 {
 		members, _ := g.store.ListGroupMemberUIDs(r.ctx, grp.GroupID)
@@ -1454,23 +1532,19 @@ func (g *Gateway) ReloadIDMap(ctx context.Context) {
 	g.idMap.SeedFromStore(ctx, g.store)
 }
 
-// ReloadSignedRoutesNow forces re-reading SIGNED_ROUTES_FILE and broadcasts tg.UpdateConfig on success.
+// ReloadSignedRoutesNow forces re-reading SIGNED_ROUTES_FILE regardless of mtime and broadcasts tg.UpdateConfig on success.
 func (g *Gateway) ReloadSignedRoutesNow() bool {
 	if g == nil {
 		return false
 	}
-	g.routesMu.Lock()
-	g.routesMtime = time.Time{}
-	g.routesMu.Unlock()
-	ok := g.loadSignedRoutesFile()
-	if ok || len(g.currentRouteEndpoints()) > 0 {
+	if g.loadSignedRoutesFileForce(true) {
 		g.broadcastUpdateConfig()
 		return true
 	}
 	return false
 }
 
-// SweepStaleUploadsNow evicts idle in-flight upload buffers (>30 min old) and returns count removed.
+// SweepStaleUploadsNow evicts idle in-flight upload buffers (>30 min old), decrements byte counters, and returns count removed.
 func (g *Gateway) SweepStaleUploadsNow() int {
 	if g == nil {
 		return 0
@@ -1492,8 +1566,18 @@ func (g *Gateway) SweepStaleUploadsNow() int {
 			last = u.createdAt
 		}
 		stale := !last.IsZero() && last.Before(cutoff)
+		freed := u.totalBytes
 		u.mu.Unlock()
 		if stale {
+			if freed > 0 {
+				g.globalUploadBytes.Add(-freed)
+				if g.userUploadBytes != nil && fid.UploaderUID != "" {
+					g.userUploadBytes[fid.UploaderUID] -= freed
+					if g.userUploadBytes[fid.UploaderUID] <= 0 {
+						delete(g.userUploadBytes, fid.UploaderUID)
+					}
+				}
+			}
 			u.cleanup()
 			delete(g.uploads, fid)
 			removed++

@@ -50,7 +50,7 @@ func (s *Server) recordAdminAction(r *http.Request, action, targetType, targetID
 		TargetType:    targetType,
 		TargetID:      targetID,
 		Detail:        formatAuditDetail(detail),
-		IPAddr:        clientIP(r),
+		IPAddr:        s.clientIP(r),
 	})
 }
 
@@ -472,7 +472,12 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminKickUser(w http.ResponseWriter, r *http.Request) {
-	uid := chi.URLParam(r, "uid")
+	uid := strings.TrimSpace(chi.URLParam(r, "uid"))
+	target, _ := s.store.GetUserByUID(r.Context(), uid)
+	if models.IsSystemUser(uid, "") || (target != nil && (target.Role == models.RoleSuperAdmin || models.IsSystemUser(target.UID, target.Role))) {
+		writeErr(w, http.StatusForbidden, "不能强制踢出超级管理员或系统官方账号")
+		return
+	}
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
 	kicked := 0
 	if s.hub != nil {
@@ -513,21 +518,37 @@ func (s *Server) handleAdminListGroups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminUpdateGroup(w http.ResponseWriter, r *http.Request) {
 	gid := chi.URLParam(r, "groupID")
 	var req struct {
-		Name         *string `json:"name"`
-		Description  *string `json:"description"`
-		Announcement *string `json:"announcement"`
-		InviteSlug   *string `json:"invite_slug"`
-		SlowModeSec  *int    `json:"slow_mode_sec"`
-		IsMutedAll   *bool   `json:"is_muted_all"`
+		Name           *string `json:"name"`
+		Description    *string `json:"description"`
+		Announcement   *string `json:"announcement"`
+		InviteSlug     *string `json:"invite_slug"`
+		SlowModeSec    *int    `json:"slow_mode_sec"`
+		IsMutedAll     *bool   `json:"is_muted_all"`
+		Kind           *string `json:"kind"`
+		AvatarURL      *string `json:"avatar_url"`
+		ProtectContent *bool   `json:"protect_content"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if req.Kind != nil {
+		k := strings.ToLower(strings.TrimSpace(*req.Kind))
+		if k != models.GroupKindGroup && k != models.GroupKindForum && k != models.GroupKindChannel {
+			writeErr(w, http.StatusBadRequest, "invalid group kind")
+			return
+		}
+		req.Kind = &k
+	}
 	g, err := s.store.UpdateGroupSettings(r.Context(), gid, req.Name, req.Description, req.Announcement, req.InviteSlug, req.SlowModeSec, req.IsMutedAll)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
+	}
+	if req.Kind != nil || req.AvatarURL != nil || req.ProtectContent != nil {
+		if ex, exErr := s.store.UpdateGroupExtra(r.Context(), gid, req.AvatarURL, req.Kind, req.ProtectContent); exErr == nil && ex != nil {
+			g = ex
+		}
 	}
 	s.broadcastGroupUpdated(r.Context(), g)
 	s.recordAdminAction(r, "update_group", "group", gid, req)

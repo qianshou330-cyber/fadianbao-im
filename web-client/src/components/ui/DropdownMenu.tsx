@@ -1,6 +1,6 @@
 import type { FC } from '../../lib/teact/teact';
 import {
-  useCallback, useMemo, useRef, useState,
+  useCallback, useEffect, useMemo, useRef, useState,
 } from '../../lib/teact/teact';
 
 import type { MenuPositionOptions } from '../../hooks/useMenuPosition';
@@ -69,6 +69,13 @@ const DropdownMenu = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<any>) => {
+    if (isOpen && (e.key === 'Escape' || e.key === 'Esc')) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleClose();
+      return;
+    }
+
     const menu = menuRef.current;
 
     if (!isOpen || e.keyCode !== 40 || !menu) {
@@ -87,6 +94,23 @@ const DropdownMenu = ({
     setIsOpen(false);
     onClose?.();
   }, [onClose]);
+
+  const effectiveIsOpen = isOpen || Boolean(forceOpen);
+
+  useEffect(() => {
+    if (!effectiveIsOpen) return undefined;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || (e.key !== 'Escape' && e.key !== 'Esc')) return;
+      if (document.querySelector('.Modal.open, [role="dialog"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleClose();
+    };
+    window.addEventListener('keydown', handleWindowKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown, true);
+    };
+  }, [effectiveIsOpen, handleClose]);
 
   const triggerComponent: FC<{ onTrigger: () => void; isOpen?: boolean }> = useMemo(() => {
     if (trigger) return trigger;

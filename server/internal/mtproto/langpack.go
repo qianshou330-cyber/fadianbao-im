@@ -13,7 +13,7 @@ import (
 //go:embed langpack_zh_hans.json
 var embeddedZhHansLangJSON []byte
 
-const fdbLangPackVersion = 7
+const fdbLangPackVersion = 8
 
 type langEntryJSON struct {
 	ZH     string `json:"zh"`
@@ -212,7 +212,7 @@ func buildLangPackResponse(langPack, langCode string) *tg.LangPackDifference {
 		return &tg.LangPackDifference{
 			LangCode:    code,
 			FromVersion: 0,
-			Version:     1,
+			Version:     fdbLangPackVersion,
 			Strings:     nil,
 		}
 	}
@@ -233,7 +233,7 @@ func buildLangPackDifferenceResponse(langPack, langCode string, fromVersion int)
 		return &tg.LangPackDifference{
 			LangCode:    code,
 			FromVersion: fromVersion,
-			Version:     1,
+			Version:     fdbLangPackVersion,
 			Strings:     nil,
 		}
 	}

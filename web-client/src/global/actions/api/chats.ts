@@ -26,6 +26,7 @@ import {
   CHAT_LIST_LOAD_SLICE,
   DEBUG,
   GLOBAL_SUGGESTED_CHANNELS_ID,
+  RE_FDB_LINK,
   RE_TG_LINK,
   SAVED_FOLDER_ID,
   SERVICE_NOTIFICATIONS_USER_ID,
@@ -1804,7 +1805,7 @@ addActionHandler('openTelegramLink', async (global, actions, payload): Promise<v
 
   if (isDeepLink(url)) {
     const isProcessed = processDeepLink(url, linkContext);
-    if (isProcessed || url.match(RE_TG_LINK)) {
+    if (isProcessed || url.match(RE_TG_LINK) || url.match(RE_FDB_LINK)) {
       return;
     }
   }

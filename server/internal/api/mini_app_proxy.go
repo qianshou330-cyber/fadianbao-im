@@ -346,6 +346,40 @@ func (s *Server) handleMiniAppProxy(w http.ResponseWriter, r *http.Request) {
 	s.serveMiniAppProxyByID(w, r, id, "")
 }
 
+func (s *Server) isMiniAppSandboxOrigin(r *http.Request) bool {
+	sandbox := strings.TrimSpace(s.cfg.MiniAppSandboxBaseURL)
+	if sandbox == "" || r == nil {
+		return false
+	}
+	u, err := url.Parse(sandbox)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	sandboxHost := normalizeHostDefaultPort(u.Host)
+	if normalizeHostDefaultPort(r.Host) == sandboxHost {
+		return true
+	}
+	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+		if normalizeHostDefaultPort(first) == sandboxHost {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) miniAppSandboxURL(relOrAbs string) string {
+	raw := strings.TrimSpace(relOrAbs)
+	if raw == "" || !strings.HasPrefix(raw, "/") {
+		return raw
+	}
+	sandbox := strings.TrimRight(strings.TrimSpace(s.cfg.MiniAppSandboxBaseURL), "/")
+	if sandbox == "" {
+		return raw
+	}
+	return sandbox + raw
+}
+
 func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, id int64, upstreamPathOverride string) {
 	app, err := s.store.GetMiniAppByID(r.Context(), id)
 	if err != nil || app == nil || !app.Enabled {
@@ -354,6 +388,7 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 	}
 
 	proxyPrefix := fmt.Sprintf("/api/v1/mini-apps/%d/proxy", app.ID)
+	isSandbox := s.isMiniAppSandboxOrigin(r)
 
 	// Admin-only Mini App authorization:
 	// Accept Authorization: Bearer <jwt>, ?fdb_proxy_token=<jwt>, or HttpOnly cookie _fdb_ma_auth.
@@ -371,10 +406,12 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 		queryTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token"))
 		if queryTok != "" {
 			if c, ok := s.parseRawJWTClaims(r.Context(), queryTok); ok && models.IsAdminRole(c.Role) {
+				// Scope _fdb_ma_auth to "/" (HttpOnly, stripped by stripInternalCookie before upstream forwarding)
+				// so admin_only mini-apps can load /proxy/, /hosted/, and root-relative referer-forwarded sub-assets.
 				http.SetCookie(w, &http.Cookie{
 					Name:     miniAppAuthCookieName,
 					Value:    queryTok,
-					Path:     proxyPrefix,
+					Path:     "/",
 					HttpOnly: true,
 					Secure:   isRequestHTTPS(r),
 					SameSite: http.SameSiteLaxMode,
@@ -554,6 +591,10 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 		(mediaType == "text/html" || mediaType == "application/xhtml+xml" || mediaType == "text/css")
 
 	inHTTPS := isRequestHTTPS(r)
+	cookieScopePath := proxyPrefix
+	if isSandbox {
+		cookieScopePath = "/"
+	}
 
 	for k, vals := range resp.Header {
 		lk := strings.ToLower(k)
@@ -576,7 +617,7 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 			}
 		case "set-cookie":
 			for _, rawCK := range vals {
-				if rewritten := rewriteProxySetCookie(rawCK, inHTTPS); rewritten != "" {
+				if rewritten := rewriteProxySetCookie(rawCK, inHTTPS, cookieScopePath); rewritten != "" {
 					w.Header().Add("Set-Cookie", rewritten)
 				}
 			}
@@ -594,6 +635,10 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 
 	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	if !isSandbox {
+		// Safe fallback CSP when accessed on the main origin instead of the isolated sandbox origin.
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; base-uri 'self'; object-src 'none'")
+	}
 
 	if !willRewriteBody {
 		w.WriteHeader(resp.StatusCode)
@@ -726,7 +771,7 @@ func buildProxiedURLFromParsed(proxyPrefix string, u *url.URL) string {
 	return out
 }
 
-func rewriteProxySetCookie(raw string, incomingHTTPS bool) string {
+func rewriteProxySetCookie(raw string, incomingHTTPS bool, scopedPath string) string {
 	parts := strings.Split(raw, ";")
 	if len(parts) == 0 {
 		return ""
@@ -769,7 +814,10 @@ func rewriteProxySetCookie(raw string, incomingHTTPS bool) string {
 			out = append(out, t)
 		}
 	}
-	out = append(out, "Path=/", "SameSite=Lax")
+	if strings.TrimSpace(scopedPath) == "" {
+		scopedPath = "/"
+	}
+	out = append(out, "Path="+scopedPath, "SameSite=Lax")
 	return strings.Join(out, "; ")
 }
 

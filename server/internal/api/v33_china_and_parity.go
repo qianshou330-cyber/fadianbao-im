@@ -444,6 +444,11 @@ func (s *Server) handleListGroupInviteImporters(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusForbidden, "仅群管理员可查看入群记录")
 		return
 	}
+	inv, err := s.store.GetGroupInviteBySlug(r.Context(), slug)
+	if err != nil || inv == nil || inv.GroupID != gid {
+		writeErr(w, http.StatusNotFound, "邀请链接不存在或不属于该群组")
+		return
+	}
 	uses, err := s.store.ListGroupInviteUses(r.Context(), slug, 100)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -709,6 +714,16 @@ func (s *Server) handleSaveGIF(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.hub != nil {
+		payload, _ := json.Marshal(map[string]any{"action": "save", "gif_id": req.GifID})
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+			Type:      "saved_gifs.updated",
+			TargetUID: claims.UID,
+			FromUID:   claims.UID,
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"gif": req})
 }
 
@@ -716,6 +731,16 @@ func (s *Server) handleDeleteSavedGIF(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	gifID := chi.URLParam(r, "gifID")
 	_ = s.store.DeleteUserGIF(r.Context(), claims.UID, gifID)
+	if s.hub != nil {
+		payload, _ := json.Marshal(map[string]any{"action": "delete", "gif_id": gifID})
+		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+			Type:      "saved_gifs.updated",
+			TargetUID: claims.UID,
+			FromUID:   claims.UID,
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -907,11 +932,24 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URL              string  `json:"url"`
 		VideoFileID      string  `json:"video_file_id"`
+		AvatarVideoURL   string  `json:"avatar_video_url"`
 		VideoStartTS     float64 `json:"video_start_ts"`
 		VideoEmojiMarkup string  `json:"video_emoji_markup"`
 		IsPrimary        *bool   `json:"is_primary"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	videoFileID := strings.TrimSpace(req.VideoFileID)
+	if videoFileID == "" && strings.TrimSpace(req.AvatarVideoURL) != "" {
+		videoFileID = extractMediaFileIDFromURLAPI(strings.TrimSpace(req.AvatarVideoURL))
+	}
+	photoURL := strings.TrimSpace(req.URL)
+	if photoURL == "" && videoFileID != "" {
+		photoURL = "/api/v1/media/" + videoFileID
+	}
+	if photoURL == "" {
 		writeErr(w, http.StatusBadRequest, "url is required")
 		return
 	}
@@ -922,8 +960,8 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 	ph := &models.UserProfilePhoto{
 		PhotoID:          "av_" + randomHex(6),
 		UserUID:          uid,
-		URL:              strings.TrimSpace(req.URL),
-		VideoFileID:      strings.TrimSpace(req.VideoFileID),
+		URL:              photoURL,
+		VideoFileID:      videoFileID,
 		VideoStartTS:     req.VideoStartTS,
 		VideoEmojiMarkup: strings.TrimSpace(req.VideoEmojiMarkup),
 		IsPrimary:        isPrimary,

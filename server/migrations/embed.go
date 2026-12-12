@@ -50,4 +50,5 @@ var V45ServiceNotificationsSQL string
 //go:embed 016_v46_pts_log_and_inspector.sql
 var V46PtsLogAndInspectorSQL string
 
-
+//go:embed 017_v462_local_deletes_and_security.sql
+var V462LocalDeletesAndSecuritySQL string

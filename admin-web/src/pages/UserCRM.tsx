@@ -27,6 +27,7 @@ import {
   Copy,
   Check,
 } from 'lucide-react';
+import { copyTextToClipboard } from '../api';
 import type {
   AdminApiClient,
   AdminUserCRMRow,
@@ -686,12 +687,12 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
   const [copiedCodeUid, setCopiedCodeUid] = useState('');
 
   const copyInviteCode = async (uid: string, code: string) => {
-    try {
-      await navigator.clipboard.writeText(code);
+    const ok = await copyTextToClipboard(code);
+    if (ok) {
       setCopiedCodeUid(uid);
       showToast(`已复制 6 位邀请码：${code}`);
       window.setTimeout(() => setCopiedCodeUid(''), 1800);
-    } catch {
+    } else {
       showToast(`邀请码：${code}`);
     }
   };
@@ -1057,7 +1058,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && applySearch()}
-              placeholder="搜索 UID / 用户名 / 手机号 / 昵称 / 备注关键词，如：教主 小猪"
+              placeholder="搜索 UID / 用户名 / 手机号 / 昵称 / 备注关键词，如：VIP客户 重点跟进"
               className="w-full pl-10 pr-9 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-sky-500"
             />
             {queryInput && (

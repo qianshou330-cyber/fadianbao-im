@@ -97,7 +97,7 @@ const SettingsLanguage = ({
   )), [customLanguages, languages]);
 
   const handleCopyLink = useLastCallback((langCode: string) => {
-    if (copyTextToClipboard(`https://t.me/setlanguage/${encodeURIComponent(langCode)}`)) {
+    if (copyTextToClipboard(`fdb://setlanguage/${encodeURIComponent(langCode)}`)) {
       showNotification({ message: { key: 'LinkCopied' } });
     }
   });

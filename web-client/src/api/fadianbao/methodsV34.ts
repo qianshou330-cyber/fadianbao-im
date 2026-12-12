@@ -32,6 +32,7 @@ import {
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
+  mapGoLinkPreviewToWebPage,
   mapGoStoryToApiStory,
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
@@ -328,17 +329,7 @@ export async function dispatchFdbV34Method(
         `/api/v1/links/preview?url=${encodeURIComponent(url)}`,
       ).catch(() => undefined);
       if (!res?.preview) return { handled: true, value: undefined };
-      const wp: ApiWebPageFull = {
-        mediaType: 'webpage',
-        webpageType: 'full',
-        id: `wp_${Math.abs(url.split('').reduce((a, c) => ((a * 31) + c.charCodeAt(0)) | 0, 7))}`,
-        url: res.preview.url || url,
-        hash: 0,
-        displayUrl: res.preview.url || url,
-        siteName: res.preview.site_name || new URL(url).hostname,
-        title: res.preview.title || new URL(url).hostname,
-        description: res.preview.description || '',
-      };
+      const wp: ApiWebPageFull = mapGoLinkPreviewToWebPage(res.preview, url);
       return { handled: true, value: wp };
     }
 

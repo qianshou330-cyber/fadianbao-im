@@ -170,10 +170,27 @@ func (m *MemoryStore) ListChannelMessagesByTGID(_ context.Context, q models.TGHi
 	defer m.mu.RUnlock()
 
 	bucket := m.msgsByChannel[memChannelKey(q.ChannelID, q.ChannelType)]
+	var hiddenSet map[string]time.Time
+	var clearedBefore time.Time
+	if q.ViewerUID != "" {
+		hk := userChannelKey(q.ViewerUID, q.ChannelID)
+		hiddenSet = m.userHiddenMessages[hk]
+		clearedBefore = m.userChannelClearWatermarks[hk]
+	}
 	eligible := make([]models.AuditMessage, 0, len(bucket))
 	for _, msg := range bucket {
 		if hasTopicFilter && !matchesTopicFilter(msg.TopicID, filterSet, q.IncludeUntagged) {
 			continue
+		}
+		if q.ViewerUID != "" {
+			if !clearedBefore.IsZero() && !msg.CreatedAt.After(clearedBefore) {
+				continue
+			}
+			if len(hiddenSet) > 0 {
+				if _, hidden := hiddenSet[msg.MessageID]; hidden {
+					continue
+				}
+			}
 		}
 		cp := *msg
 		if cp.TGMsgID == 0 {
@@ -630,6 +647,9 @@ func (m *MemoryStore) GetSessionConsistencyStats(_ context.Context, staleAge tim
 		}
 	}
 	for _, s := range m.sessions {
+		if s.RevokedAt != nil {
+			continue
+		}
 		if s.ConfirmedAt != nil {
 			stats.ConfirmedSessions++
 			continue
@@ -684,6 +704,9 @@ func (m *MemoryStore) PruneStaleUnconfirmedAndGhostSessions(_ context.Context, s
 	ghostMT := 0
 	toDelete := make([]string, 0)
 	for sid, s := range m.sessions {
+		if s.RevokedAt != nil {
+			continue
+		}
 		// NEVER touch confirmed sessions!
 		if s.ConfirmedAt != nil {
 			continue
@@ -940,6 +963,14 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 		conds := []string{fmt.Sprintf("m.channel_id = $%d", startIdx), fmt.Sprintf("m.channel_type = $%d", startIdx+1)}
 		args := []any{q.ChannelID, int(q.ChannelType)}
 		idx := startIdx + 2
+		if q.ViewerUID != "" {
+			conds = append(conds,
+				fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $%d AND uh.channel_id = $%d AND uh.message_id = m.message_id)", idx, startIdx),
+				fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $%d AND cw.channel_id = $%d), to_timestamp(0))", idx, startIdx),
+			)
+			args = append(args, q.ViewerUID)
+			idx++
+		}
 		if hasTopicFilter {
 			if len(filterSet) > 0 && q.IncludeUntagged {
 				conds = append(conds, fmt.Sprintf("(m.topic_id = '' OR m.topic_id = ANY($%d))", idx))
@@ -1531,8 +1562,8 @@ func (s *PostgresStore) GetSessionConsistencyStats(ctx context.Context, staleAge
 	}
 	cutoff := time.Now().UTC().Add(-staleAge)
 	var stats models.SessionConsistencyStats
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_sessions WHERE confirmed_at IS NOT NULL`).Scan(&stats.ConfirmedSessions)
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_sessions WHERE confirmed_at IS NULL AND unconfirmed = TRUE AND last_active_at < $1`, cutoff).Scan(&stats.StaleUnconfirmedSessions)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_sessions WHERE revoked_at IS NULL AND confirmed_at IS NOT NULL`).Scan(&stats.ConfirmedSessions)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_sessions WHERE revoked_at IS NULL AND confirmed_at IS NULL AND unconfirmed = TRUE AND last_active_at < $1`, cutoff).Scan(&stats.StaleUnconfirmedSessions)
 	_ = s.pool.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM mtproto_auth_keys k
@@ -1540,8 +1571,8 @@ func (s *PostgresStore) GetSessionConsistencyStats(ctx context.Context, staleAge
 		WHERE k.user_uid <> '' AND u.uid IS NULL
 	`).Scan(&stats.OrphanAuthKeys)
 
-	// Detect ghost mt_ sessions whose backing auth key no longer exists (excluding confirmed sessions)
-	rows, err := s.pool.Query(ctx, `SELECT session_id FROM user_sessions WHERE confirmed_at IS NULL AND session_id LIKE 'mt_%'`)
+	// Detect ghost mt_ sessions whose backing auth key no longer exists (excluding revoked & confirmed sessions)
+	rows, err := s.pool.Query(ctx, `SELECT session_id FROM user_sessions WHERE revoked_at IS NULL AND confirmed_at IS NULL AND session_id LIKE 'mt_%'`)
 	if err == nil {
 		defer rows.Close()
 		validPerms := make(map[int64]struct{})
@@ -1582,14 +1613,14 @@ func (s *PostgresStore) PruneStaleUnconfirmedAndGhostSessions(ctx context.Contex
 	if dryRun {
 		if err := s.pool.QueryRow(ctx, `
 			SELECT COUNT(*) FROM user_sessions
-			WHERE confirmed_at IS NULL AND unconfirmed = TRUE AND last_active_at < $1
+			WHERE revoked_at IS NULL AND confirmed_at IS NULL AND unconfirmed = TRUE AND last_active_at < $1
 		`, cutoff).Scan(&staleCount); err != nil {
 			return 0, 0, err
 		}
 	} else {
 		tag, err := s.pool.Exec(ctx, `
 			DELETE FROM user_sessions
-			WHERE confirmed_at IS NULL AND unconfirmed = TRUE AND last_active_at < $1
+			WHERE revoked_at IS NULL AND confirmed_at IS NULL AND unconfirmed = TRUE AND last_active_at < $1
 		`, cutoff)
 		if err != nil {
 			return 0, 0, err
@@ -1597,7 +1628,7 @@ func (s *PostgresStore) PruneStaleUnconfirmedAndGhostSessions(ctx context.Contex
 		staleCount = int(tag.RowsAffected())
 	}
 
-	// Ghost mt_ sessions (strictly confirmed_at IS NULL)
+	// Ghost mt_ sessions (strictly active/unrevoked & confirmed_at IS NULL)
 	validPerms := make(map[int64]struct{})
 	kRows, err := s.pool.Query(ctx, `SELECT auth_key_id, perm_auth_key_id FROM mtproto_auth_keys`)
 	if err != nil {
@@ -1615,7 +1646,7 @@ func (s *PostgresStore) PruneStaleUnconfirmedAndGhostSessions(ctx context.Contex
 	}
 	kRows.Close()
 
-	sRows, err := s.pool.Query(ctx, `SELECT session_id FROM user_sessions WHERE confirmed_at IS NULL AND session_id LIKE 'mt_%'`)
+	sRows, err := s.pool.Query(ctx, `SELECT session_id FROM user_sessions WHERE revoked_at IS NULL AND confirmed_at IS NULL AND session_id LIKE 'mt_%'`)
 	if err != nil {
 		return staleCount, 0, err
 	}
@@ -1633,7 +1664,7 @@ func (s *PostgresStore) PruneStaleUnconfirmedAndGhostSessions(ctx context.Contex
 	sRows.Close()
 
 	if !dryRun && len(ghostIDs) > 0 {
-		_, err := s.pool.Exec(ctx, `DELETE FROM user_sessions WHERE confirmed_at IS NULL AND session_id = ANY($1)`, ghostIDs)
+		_, err := s.pool.Exec(ctx, `DELETE FROM user_sessions WHERE revoked_at IS NULL AND confirmed_at IS NULL AND session_id = ANY($1)`, ghostIDs)
 		if err != nil {
 			return staleCount, 0, err
 		}

@@ -497,28 +497,52 @@ func (s *Server) sendInApp777000OTP(ctx context.Context, clientIP, phone, uid st
 		}
 	}
 	code := generateNumericSMSCode()
-	s.sms.codes[phone] = &smsCodeEntry{
+	newEntry := &smsCodeEntry{
 		Code:      code,
 		Scene:     "auth",
 		Channel:   "app",
 		SentAt:    now,
 		ExpiresAt: now.Add(smsCodeTTL),
 		Attempts:  0,
-		InFlight:  false,
+		InFlight:  true,
 	}
+	s.sms.codes[phone] = newEntry
+	s.sms.mu.Unlock()
+
+	if _, notifyErr := s.SendServiceNotification(
+		ctx,
+		uid,
+		"登录验证码",
+		fmt.Sprintf("您的发电报登录验证码为：%s（5 分钟内有效）。\n连接方式：安全加密连接\n\n请勿将此验证码告知任何人，如非本人操作请忽略本通知。", code),
+		true,
+	); notifyErr != nil {
+		s.sms.mu.Lock()
+		if s.sms.codes[phone] == newEntry {
+			if hadPrev && prevEntry != nil {
+				s.sms.codes[phone] = prevEntry
+			} else {
+				delete(s.sms.codes, phone)
+			}
+		}
+		s.sms.mu.Unlock()
+		s.sms.appendLog(SMSLogEntry{
+			PhoneMasked: MaskPhone(phone),
+			Scene:       "auth_app_777000",
+			Status:      "failed",
+			Message:     notifyErr.Error(),
+		})
+		return nil, &SMSError{Status: http.StatusBadGateway, RPCCode: "SMS_SEND_FAILED", Message: "官方安全通知验证码发送失败，请稍后重试"}
+	}
+
+	s.sms.mu.Lock()
+	newEntry.InFlight = false
+	s.sms.codes[phone] = newEntry
 	s.sms.phoneDaily[phone] = append(s.sms.phoneDaily[phone], now)
 	if ip != "" {
 		s.sms.ipHourly[ip] = append(s.sms.ipHourly[ip], now)
 	}
 	s.sms.mu.Unlock()
 
-	_, _ = s.SendServiceNotification(
-		ctx,
-		uid,
-		"登录验证码",
-		fmt.Sprintf("您的发电报登录验证码为：%s（5 分钟内有效）。\n连接方式：安全加密连接\n\n请勿将此验证码告知任何人，如非本人操作请忽略本通知。", code),
-		true,
-	)
 	s.sms.appendLog(SMSLogEntry{
 		PhoneMasked: MaskPhone(phone),
 		Scene:       "auth_app_777000",
@@ -743,8 +767,9 @@ func (s *Server) SendRegisterSMSCode(ctx context.Context, clientIP, rawPhone str
 	return s.sendSMSCodeInternal(ctx, clientIP, phone, "register", "", smsCfg, false)
 }
 
-// VerifyRegisterSMSCode validates the 6-digit SMS code without consuming it yet (so username conflicts don't burn the code).
-func (s *Server) VerifyRegisterSMSCode(rawPhone, code string) *SMSError {
+// VerifySMSCodeForScene validates the 6-digit OTP against the expected scene ("register" or "auth")
+// without consuming it yet (so downstream conflicts don't burn a valid code).
+func (s *Server) VerifySMSCodeForScene(rawPhone, code, expectedScene string) *SMSError {
 	phone, ok := NormalizeChinaPhone(rawPhone)
 	if !ok {
 		return &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_NUMBER_INVALID", Message: "请输入正确的 11 位中国大陆手机号"}
@@ -763,6 +788,9 @@ func (s *Server) VerifyRegisterSMSCode(rawPhone, code string) *SMSError {
 		}
 		return &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_CODE_EXPIRED", Message: "短信验证码已过期或未发送，请重新获取"}
 	}
+	if expectedScene != "" && entry.Scene != "" && !strings.EqualFold(entry.Scene, expectedScene) {
+		return &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_CODE_INVALID", Message: "验证码用途不匹配，请重新获取"}
+	}
 	if entry.Attempts >= smsMaxVerifyTries {
 		delete(s.sms.codes, phone)
 		return &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_CODE_EXPIRED", Message: "验证码输错次数过多已失效，请重新获取"}
@@ -776,6 +804,11 @@ func (s *Server) VerifyRegisterSMSCode(rawPhone, code string) *SMSError {
 		return &SMSError{Status: http.StatusBadRequest, RPCCode: "PHONE_CODE_INVALID", Message: "短信验证码错误，请核对后重试"}
 	}
 	return nil
+}
+
+// VerifyRegisterSMSCode validates the 6-digit registration SMS code (scene="register") without consuming it yet.
+func (s *Server) VerifyRegisterSMSCode(rawPhone, code string) *SMSError {
+	return s.VerifySMSCodeForScene(rawPhone, code, "register")
 }
 
 // ConsumeRegisterSMSCode removes a verified SMS code after account creation succeeds so it can never be replayed.
@@ -797,7 +830,7 @@ func (s *Server) handleSendRegisterSMS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	scene := strings.ToLower(strings.TrimSpace(req.Scene))
 	if scene == "register" {
 		cooldown, smsErr := s.SendRegisterSMSCode(r.Context(), ip, req.Phone)

@@ -54,8 +54,8 @@ func TestRound10ChatPersistencePtsRestartDiffIdempotencyAndHistory(t *testing.T)
 	_ = st.AddFriend(ctx, u1.UID, u2.UID, "")
 	_ = st.AddFriend(ctx, u2.UID, u1.UID, "")
 
-	// 1. Mark s1Media as invokeWithoutUpdates -> must NEVER consume PTS or receive business updates
-	s1Media.withoutUpdates.Store(true)
+	// 1. P0-1: invokeWithoutUpdates is per-request only; pushUpdatesToUsers must NEVER allocate extra PTS
+	_ = s1Media
 	ptsBefore := gw.currentUserPts(u1.UID)
 	gw.pushUpdatesToUsers([]string{u1.UID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
 		return &tg.Updates{Date: int(time.Now().Unix())}
@@ -207,10 +207,12 @@ func TestRound10VoiceCalls5BlockersAndQRAddFriend(t *testing.T) {
 
 	// 2. phone.requestCall -> phone.acceptCall MUST return PhoneCallWaiting (NOT PhoneCallAccepted!)
 	u2TGID := gw.idMap.UserID(ctx, st, u2.UID)
+	testGA := bytes.Repeat([]byte{0xEF}, 256)
+	testGAHash := sha256.Sum256(testGA)
 	reqCallRes, err := callRPC(t, gw, sAdmin, &tg.PhoneRequestCallRequest{
 		UserID:   &tg.InputUser{UserID: u2TGID, AccessHash: gw.idMap.AccessHash("user", u2TGID)},
 		RandomID: 551122,
-		GAHash:   bytes.Repeat([]byte{0xAB}, 32),
+		GAHash:   testGAHash[:],
 		Protocol: proto,
 	})
 	if err != nil {
@@ -236,7 +238,7 @@ func TestRound10VoiceCalls5BlockersAndQRAddFriend(t *testing.T) {
 	// Confirm call -> active; late phone.receivedCall MUST NOT regress active to ringing!
 	if _, err := callRPC(t, gw, sAdmin, &tg.PhoneConfirmCallRequest{
 		Peer:           tg.InputPhoneCall{ID: pcWaiting.ID, AccessHash: pcWaiting.AccessHash},
-		GA:             bytes.Repeat([]byte{0xEF}, 256),
+		GA:             testGA,
 		KeyFingerprint: 99887766,
 		Protocol:       proto,
 	}); err != nil {

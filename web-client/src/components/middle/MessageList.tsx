@@ -11,6 +11,7 @@ import {
   LoadMoreDirection, type MessageListType, type ThemeKey, type ThreadId,
 } from '../../types';
 
+import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   ANIMATION_END_DELAY,
   ANONYMOUS_USER_ID,
@@ -322,6 +323,8 @@ const MessageList = ({
     loadMessageViews, loadPeerStoriesByIds, loadFactChecks, requestChatTranslation, trimViewportToLatest,
   } = getActions();
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const isMessageTranslateAllowed = fdbFlags.isAllowed('allow_message_translate');
 
   const restrictionReasons = useMemo(() => getBlockingRestrictionReasons(
     rawRestrictionReasons, ignoreRestrictionReasons,
@@ -547,9 +550,9 @@ const MessageList = ({
 
   // Enable auto translation for the chat if it's available
   useEffect(() => {
-    if (!shouldAutoTranslate || !canTranslate) return;
+    if (!shouldAutoTranslate || !canTranslate || !isMessageTranslateAllowed) return;
     requestChatTranslation({ chatId, toLanguageCode: translationLanguage });
-  }, [shouldAutoTranslate, canTranslate, translationLanguage, chatId]);
+  }, [shouldAutoTranslate, canTranslate, isMessageTranslateAllowed, translationLanguage, chatId]);
 
   useNativeCopySelectedMessages(isActive, chatId, threadId, type, copyMessagesByIds);
 
@@ -1597,8 +1600,11 @@ export default memo(withGlobal<OwnProps>(
     const isAppConfigLoaded = global.isAppConfigLoaded;
 
     const monoforumChannelId = selectMonoforumChannel(global, chatId)?.id;
-    const canTranslate = selectCanTranslateChat(global, chatId) && !chatFullInfo?.isTranslationDisabled;
-    const shouldAutoTranslate = chat?.hasAutoTranslation;
+    const allowMessageTranslate = fdbFeatureFlags.isAllowed('allow_message_translate');
+    const canTranslate = allowMessageTranslate
+      && selectCanTranslateChat(global, chatId)
+      && !chatFullInfo?.isTranslationDisabled;
+    const shouldAutoTranslate = allowMessageTranslate && Boolean(chat?.hasAutoTranslation);
     const translationLanguage = selectTranslationLanguage(global);
 
     const currentMessageList = selectCurrentMessageList(global);

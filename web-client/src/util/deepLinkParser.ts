@@ -1,7 +1,7 @@
 import type { ThreadId } from '../types';
 
 import {
-  RE_TG_LINK, RE_TME_LINK, TME_WEB_DOMAINS, WALLET_SEND_LINK_DOMAIN,
+  RE_FDB_LINK, RE_TG_LINK, RE_TME_LINK, TME_WEB_DOMAINS, WALLET_SEND_LINK_DOMAIN,
 } from '../config';
 import { MAX_COINS } from '../lib/ton/cell';
 import { IS_BAD_URL_PARSER } from './browser/globalEnvironment';
@@ -230,6 +230,7 @@ type OAuthLinkBuilderParams = Omit<BuilderParams<OAuthLink>, 'url'> & {
 const TME_HOSTNAMES = new Set([...TME_WEB_DOMAINS, 'www.t.me']);
 const RE_HTTP_PROTOCOL = /^https?:/i;
 const RE_TG_SLASHES_PROTOCOL = /^tg:\/\//i;
+const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:join|u)\/[^/\s?#]+/i;
 const TME_SUBDOMAIN_SUFFIX = '.t.me';
 const SUBDOMAIN_LINK_TYPES = new Set<DeepLinkType>(['publicUsernameOrBotLink', 'publicMessageLink', 'groupCallLink']);
 const MAX_BOT_START_PARAMETER_LENGTH = 64;
@@ -239,7 +240,13 @@ export const RE_TON_TRANSFER_LINK = /^ton:\/\/transfer(?:[/?#]|$)/i;
 
 // A `tc:` link is only followed as a platform deep link, never from message content
 export function isDeepLink(link: string): boolean {
-  return Boolean(link.match(RE_TME_LINK) || link.match(RE_TG_LINK) || link.match(RE_TON_TRANSFER_LINK));
+  return Boolean(
+    link.match(RE_TME_LINK)
+    || link.match(RE_TG_LINK)
+    || link.match(RE_FDB_LINK)
+    || link.match(RE_TON_TRANSFER_LINK)
+    || link.match(RE_FDB_HASH_LINK),
+  );
 }
 
 export function isWalletTransferLink(link: string) {
@@ -265,9 +272,85 @@ export function getUsernameFromDeepLink(url: string) {
   return undefined;
 }
 
+function parseFdbLink(rawUrl: string): DeepLink | undefined {
+  const normalized = rawUrl.replace(RE_FDB_LINK, 'https://fdb.local/');
+  const urlParsed = new URL(normalized);
+  const queryParams = getQueryParams(urlParsed);
+  const segments = urlParsed.pathname.split('/').filter(Boolean).map((part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      return part;
+    }
+  });
+  if (!segments.length) return undefined;
+
+  const [first, second, third, fourth] = segments;
+  const lowerFirst = first.toLowerCase();
+
+  if (lowerFirst === 'u' && second) {
+    if (third && /^\d+$/.test(third)) {
+      const hasTopic = Boolean(fourth && /^\d+$/.test(fourth));
+      return buildPublicMessageLink({
+        username: second,
+        threadId: hasTopic ? third : queryParams.thread,
+        messageId: hasTopic ? fourth : third,
+        single: queryParams.single,
+        commentId: queryParams.comment,
+        timestamp: queryParams.t,
+      });
+    }
+    return buildPublicUsernameOrBotLink({
+      username: second,
+      start: queryParams.start,
+      startGroup: queryParams.admin !== undefined ? undefined : queryParams.startgroup,
+      text: queryParams.text,
+      appName: third,
+      startApp: queryParams.startapp,
+      mode: queryParams.mode,
+      startAttach: queryParams.startattach,
+      attach: queryParams.attach,
+      choose: queryParams.choose,
+      ref: queryParams.ref,
+      direct: queryParams.direct,
+      noPaidMessagesToken: queryParams.free,
+    });
+  }
+
+  if (lowerFirst === 'setlanguage' && second) {
+    return buildLanguageLink({ langCode: second });
+  }
+
+  if (lowerFirst === 'join' || first.startsWith('+')) {
+    // Handled directly by processDeepLink via checkChatInvite
+    return undefined;
+  }
+
+  if (isUsernameValid(first)) {
+    return buildPublicUsernameOrBotLink({
+      username: first,
+      start: queryParams.start,
+      text: queryParams.text,
+      startApp: queryParams.startapp,
+    });
+  }
+
+  return undefined;
+}
+
 function parseDeepLink(url: string) {
   const correctUrl = ensureProtocol(url);
   if (!correctUrl) {
+    return undefined;
+  }
+  if (RE_FDB_LINK.test(correctUrl)) {
+    return parseFdbLink(correctUrl);
+  }
+  if (RE_FDB_HASH_LINK.test(correctUrl)) {
+    const hashMatch = correctUrl.match(/#\/?u\/([^/\s?#]+)/i);
+    if (hashMatch?.[1]) {
+      return buildPublicUsernameOrBotLink({ username: decodeURIComponent(hashMatch[1]) });
+    }
     return undefined;
   }
   if (RE_HTTP_PROTOCOL.test(correctUrl)) {

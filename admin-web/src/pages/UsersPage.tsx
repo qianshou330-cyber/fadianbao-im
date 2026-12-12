@@ -9,7 +9,7 @@ import {
   EyeOff,
   Dices,
 } from 'lucide-react';
-import { AdminApiClient, AdminGroup, AdminUser, BatchCreatedAccount } from '../api';
+import { AdminApiClient, AdminGroup, AdminUser, BatchCreatedAccount, copyTextToClipboard } from '../api';
 import UserCRMWorkbench from './UserCRM';
 
 interface Props {
@@ -165,9 +165,13 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       ),
       batchResult.shared_group ? `\n已自动互加好友并拉入测试群：「${batchResult.shared_group.name}」` : '',
     ];
-    await navigator.clipboard.writeText(lines.filter(Boolean).join('\n'));
-    setCopiedCard(true);
-    setTimeout(() => setCopiedCard(false), 2000);
+    const ok = await copyTextToClipboard(lines.filter(Boolean).join('\n'));
+    if (ok) {
+      setCopiedCard(true);
+      setTimeout(() => setCopiedCard(false), 2000);
+    } else {
+      showToast('剪贴板受限，请手动选中复制');
+    }
   };
 
   const copySingleCredentialCard = async () => {
@@ -189,9 +193,13 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       createdCard.boundAdminLabel ? `已自动绑定归属管理员：${createdCard.boundAdminLabel}` : '',
       createdCard.joinedGroupName ? `已自动拉入群组：${createdCard.joinedGroupName}` : '',
     ];
-    await navigator.clipboard.writeText(lines.filter(Boolean).join('\n'));
-    setCopiedSingleCard(true);
-    setTimeout(() => setCopiedSingleCard(false), 2000);
+    const ok = await copyTextToClipboard(lines.filter(Boolean).join('\n'));
+    if (ok) {
+      setCopiedSingleCard(true);
+      setTimeout(() => setCopiedSingleCard(false), 2000);
+    } else {
+      showToast('剪贴板受限，请手动选中复制');
+    }
   };
 
   const handleSingleCreate = async (e: React.FormEvent) => {

@@ -151,7 +151,7 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypeGroup && !s.requireGroupMember(w, r, req.ChannelID) {
+	if req.ChannelType == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, req.ChannelID) {
 		return
 	}
 	pin := &models.PinnedMessage{
@@ -190,7 +190,7 @@ func (s *Server) handleUnpinMessage(w http.ResponseWriter, r *http.Request) {
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
 	}
-	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupMember(w, r, chID) {
+	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, chID) {
 		return
 	}
 	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
@@ -253,10 +253,8 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "message_id and emoji required")
 		return
 	}
-	if req.ChannelType == 0 {
-		req.ChannelType = models.ChannelTypePerson
-	}
-	if req.ChannelType == models.ChannelTypeGroup && req.ChannelID != "" && !s.requireGroupMember(w, r, req.ChannelID) {
+	origMsg, ok := s.requireMessageAccess(w, r, req.MessageID)
+	if !ok {
 		return
 	}
 	emoji := strings.TrimSpace(req.Emoji)
@@ -273,8 +271,14 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 		"reactions":         reactions,
 		"operator_uid":      claims.UID,
 	})
-	if s.messenger != nil && req.ChannelID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmd)
+	if s.messenger != nil {
+		if origMsg.ChannelType == models.ChannelTypeGroup {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, origMsg.ChannelID, models.ChannelTypeGroup, cmd)
+		} else if peer := personChannelPeerUID(origMsg.ChannelID, claims.UID); peer != "" {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, peer, models.ChannelTypePerson, cmd)
+		} else if a, b, ok := parsePersonChannelParticipants(origMsg.ChannelID); ok {
+			_ = s.messenger.SendMessage(r.Context(), a, b, models.ChannelTypePerson, cmd)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reactions": reactions})
 }

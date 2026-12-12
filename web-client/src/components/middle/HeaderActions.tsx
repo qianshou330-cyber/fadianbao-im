@@ -274,7 +274,7 @@ const HeaderActions = ({
 
   return (
     <div className="HeaderActions">
-      {!isForForum && canTranslate && (
+      {!isForForum && canTranslate && fdbFlags.isAllowed('allow_message_translate') && (
         <DropdownMenu
           className="stickers-more-menu with-menu-transitions"
           trigger={MoreMenuButton}

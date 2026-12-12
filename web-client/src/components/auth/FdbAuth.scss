@@ -547,7 +547,98 @@
 }
 
 .FdbAuth__smallBtn--primary {
-  background: #3390ec;
-  border-color: #3390ec;
+  background: var(--color-primary, #3390ec);
+  border-color: var(--color-primary, #3390ec);
   color: #ffffff;
+}
+
+.theme-dark {
+  .FdbAuth {
+    background: var(--color-background, #18191d);
+    color: var(--color-text, #f3f4f6);
+  }
+
+  .FdbAuth__subtitle,
+  .FdbAuth__label,
+  .FdbAuth__otpHint,
+  .FdbAuth__appOtpDesc,
+  .FdbAuth__linkBtn,
+  .FdbAuth__versionBtn,
+  .FdbAuth__serverHeader,
+  .FdbAuth__modalClose {
+    color: var(--color-text-secondary, #9ca3af);
+  }
+
+  .FdbAuth__tabs,
+  .FdbAuth__phonePrefix,
+  .FdbAuth__phonePill {
+    background: var(--color-background-secondary, #23252b);
+  }
+
+  .FdbAuth__tab {
+    color: var(--color-text-secondary, #9ca3af);
+  }
+
+  .FdbAuth__tab--active {
+    background: var(--color-chat-hover, #2d3038);
+    color: var(--color-primary, #60a5fa);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  }
+
+  .FdbAuth__input,
+  .FdbAuth__phoneGroup,
+  .FdbAuth__serverInput,
+  .FdbAuth__smallBtn {
+    background: var(--color-background-secondary, #1f2127);
+    color: var(--color-text, #f3f4f6);
+    border-color: var(--color-borders-input, #353944);
+  }
+
+  .FdbAuth__phonePrefix {
+    color: var(--color-text, #f3f4f6);
+    border-right-color: var(--color-borders-input, #353944);
+  }
+
+  .FdbAuth__phoneInput,
+  .FdbAuth__phonePillNum {
+    color: var(--color-text, #f3f4f6);
+  }
+
+  .FdbAuth__input::placeholder,
+  .FdbAuth__phoneInput::placeholder,
+  .FdbAuth__serverInput::placeholder {
+    color: var(--color-placeholders, #6b7280);
+  }
+
+  .FdbAuth__notice {
+    background: rgba(16, 185, 129, 0.16);
+    color: #6ee7b7;
+  }
+
+  .FdbAuth__error {
+    background: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+  }
+
+  .FdbAuth__statusBadge--ok {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+  }
+
+  .FdbAuth__statusBadge--fail {
+    background: rgba(239, 68, 68, 0.2);
+    color: #fca5a5;
+  }
+
+  .FdbAuth__modal {
+    background: var(--color-background, #1f2127);
+    color: var(--color-text, #f3f4f6);
+    border-color: var(--color-borders, #323640);
+  }
+
+  .FdbAuth__smallBtn--primary {
+    background: var(--color-primary, #3390ec);
+    border-color: var(--color-primary, #3390ec);
+    color: #ffffff;
+  }
 }

@@ -3,6 +3,8 @@
 // - Supports multi-endpoint build-time injection (FDB_DEFAULT_SERVER_URLS) + signed route beacons
 // - Supports Tauri native Rust HTTP fallback bypassing broken Windows system proxies/PNA
 
+import { verifyEd25519PureJs } from './ed25519Verify';
+
 declare const __FDB_DEFAULT_SERVER_URL__: string | undefined;
 declare const __FDB_DEFAULT_SERVER_URLS__: string | undefined;
 
@@ -703,20 +705,30 @@ export async function verifySignedRouteManifest(
     if (sigBytes.byteLength !== 64) return undefined;
 
     const pubKey = await getEd25519PublicKey();
+    let verified = false;
     if (pubKey) {
       try {
-        const valid = await crypto.subtle.verify(
+        verified = await crypto.subtle.verify(
           { name: 'Ed25519' },
           pubKey,
           sigBytes,
           rawBytes,
         );
-        if (!valid) {
-          return undefined;
+      } catch {
+        verified = false;
+      }
+    } else {
+      try {
+        const rawPub = decodeBase64Bytes(FDB_ROUTE_PUBLIC_KEY_B64);
+        if (rawPub.byteLength === 32) {
+          verified = verifyEd25519PureJs(sigBytes, rawBytes, rawPub);
         }
       } catch {
-        return undefined;
+        verified = false;
       }
+    }
+    if (!verified) {
+      return undefined;
     }
 
     try {

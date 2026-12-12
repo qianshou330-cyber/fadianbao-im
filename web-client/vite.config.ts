@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.0';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.2';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.0：持久化tg_msg_id根治刷新漂移与双气泡、全9套内置动态贴纸零白框修复、弱网/断网1.5秒可靠退出登录与服务端会话吊销、语音通话receivedCall时序修复、隐藏普通成员撤回防撤回默认模式、动态视频头像上传与论坛话题模式全量打通',
+          changelog: 'v4.6.2：修复退出登录白屏与误弹下线提示、多标签切换不掉线、1v1视频通话与论坛话题修复、贴纸与GIF面板零破图修复、大文件(>100MB)真实进度上传与动态视频头像/链接预览全链路完善',
         }, null, 2),
       });
     },

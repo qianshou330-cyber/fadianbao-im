@@ -48,6 +48,7 @@ type Config struct {
 	SMSExtNo                 string
 	OSSSyncEnvFile           string
 	MiniAppCDNBaseURL        string
+	MiniAppSandboxBaseURL    string
 	WatchdogToken            string
 	TURNHost                 string
 	TURNPort                 int
@@ -122,6 +123,11 @@ func Load() Config {
 	apnsSandboxRaw := strings.ToLower(strings.TrimSpace(os.Getenv("APNS_SANDBOX")))
 	apnsSandbox := apnsSandboxRaw == "true" || apnsSandboxRaw == "1"
 
+	miniAppSandboxBase := strings.TrimRight(strings.TrimSpace(os.Getenv("MINIAPP_SANDBOX_BASE_URL")), "/")
+	if strings.EqualFold(miniAppSandboxBase, "true") || miniAppSandboxBase == "1" {
+		miniAppSandboxBase = "https://app.aiwl2027.com"
+	}
+
 	return Config{
 		Port:                     getEnv("PORT", "8080"),
 		ClusterID:                getEnv("CLUSTER_ID", "fdb-cluster-main"),
@@ -164,6 +170,7 @@ func Load() Config {
 		SMSExtNo:                 strings.TrimSpace(os.Getenv("SMS_EXTNO")),
 		OSSSyncEnvFile:           strings.TrimSpace(os.Getenv("OSS_SYNC_ENV_FILE")),
 		MiniAppCDNBaseURL:        strings.TrimRight(strings.TrimSpace(getEnv("MINIAPP_CDN_BASE_URL", "https://app.aiwl2027.com")), "/"),
+		MiniAppSandboxBaseURL:    miniAppSandboxBase,
 		WatchdogToken:            strings.TrimSpace(os.Getenv("WATCHDOG_TOKEN")),
 		TURNHost:                 strings.TrimSpace(os.Getenv("TURN_HOST")),
 		TURNPort:                 turnPort,

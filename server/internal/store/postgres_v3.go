@@ -93,6 +93,10 @@ func (s *PostgresStore) UpdateUserLastSeen(ctx context.Context, uid string, ts t
 }
 
 func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSession) error {
+	if !sess.Unconfirmed && sess.ConfirmedAt == nil {
+		now := time.Now().UTC()
+		sess.ConfirmedAt = &now
+	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO user_sessions (session_id, uid, device_name, platform, system_version, app_version, ip_addr, user_agent, perm_auth_key_id, unconfirmed, confirmed_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -112,13 +116,12 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSess
 		return err
 	}
 	if sess.UID != "" {
-		// Round 10: NEVER evict confirmed sessions (confirmed_at IS NOT NULL)!
-		// Only bound old unconfirmed sessions so approved devices are never silently kicked.
+		// Round 11 (P0-6): NEVER evict confirmed sessions! Strictly restrict eviction to unconfirmed=TRUE AND confirmed_at IS NULL.
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE user_sessions SET revoked_at = NOW()
-			WHERE confirmed_at IS NULL AND session_id <> $2 AND session_id IN (
+			WHERE unconfirmed = TRUE AND confirmed_at IS NULL AND session_id <> $2 AND session_id IN (
 				SELECT session_id FROM user_sessions
-				WHERE uid = $1 AND revoked_at IS NULL AND confirmed_at IS NULL
+				WHERE uid = $1 AND revoked_at IS NULL AND unconfirmed = TRUE AND confirmed_at IS NULL
 				ORDER BY (session_id = $2) DESC, last_active_at DESC, created_at DESC
 				OFFSET 50
 			)
@@ -530,15 +533,24 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 			continue
 		}
 		seen[fid] = struct{}{}
-		// Skip if still referenced by any remaining message, avatar, or sticker pack.
+		// Skip if still referenced by any remaining message, avatar, video avatar, GIF, story, scheduled message, sticker, wallpaper, contact photo, mini-app, or system setting.
 		like := "%" + fid + "%"
 		var stillUsed bool
 		_ = s.pool.QueryRow(ctx, `
 			SELECT EXISTS(SELECT 1 FROM message_audit_logs WHERE payload_json LIKE $1 LIMIT 1)
 			    OR EXISTS(SELECT 1 FROM users WHERE avatar_url LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM groups WHERE avatar_url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM groups WHERE avatar_url LIKE $1 OR video_file_id = $2 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM user_profile_photos WHERE url LIKE $1 OR video_file_id = $2 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM user_saved_gifs WHERE gif_id = $2 OR url LIKE $1 OR thumb_url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM user_stories WHERE media_url LIKE $1 OR thumb_url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM scheduled_messages WHERE status = 'pending' AND payload_json LIKE $1 LIMIT 1)
 			    OR EXISTS(SELECT 1 FROM sticker_packs WHERE items_json LIKE $1 LIMIT 1)
-		`, like).Scan(&stillUsed)
+			    OR EXISTS(SELECT 1 FROM user_stickers WHERE sticker_id = $2 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM user_wallpapers WHERE url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM user_contact_photos WHERE photo_url LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM mini_apps WHERE url LIKE $1 OR fallback_url LIKE $1 OR icon_svg LIKE $1 LIMIT 1)
+			    OR EXISTS(SELECT 1 FROM system_settings WHERE value LIKE $1 LIMIT 1)
+		`, like, fid).Scan(&stillUsed)
 		if stillUsed {
 			continue
 		}

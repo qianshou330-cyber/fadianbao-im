@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"log"
 	"net"
@@ -42,6 +43,7 @@ type InspectorHooks struct {
 	ReloadIDMap          func(ctx context.Context)
 	RefreshRoutes        func() bool
 	SweepUploadTemps     func() int
+	DeterministicFileID  func(goFileID string) int64
 }
 
 // InspectorProbeResult reports the outcome of one synthetic probe execution.
@@ -260,6 +262,7 @@ func (s *Server) probeChatPersistence(ctx context.Context) ([]models.InspectorFi
 	} else {
 		readBack, rErr := s.store.GetMessageByID(ctx, msgID)
 		_, _ = s.store.HardDeleteAuditMessage(ctx, msgID)
+		_ = s.store.DeleteMTProtoMsgID(ctx, msgID)
 		if rErr != nil || readBack == nil || readBack.TGMsgID <= 0 {
 			findings = append(findings, models.InspectorFinding{
 				Fingerprint:       "chat_persistence:canary_tg_msg_id_missing",
@@ -456,12 +459,17 @@ func (s *Server) probeAvatarIntegrity(ctx context.Context) ([]models.InspectorFi
 	missingFileIDMap := 0
 	sampleMissing := make([]string, 0, 5)
 	sampleDeriv := make([]string, 0, 5)
+	seenFIDs := make(map[string]struct{})
 
 	checkAvatarFile := func(avatarURL string) {
 		fid := extractMediaFileIDFromURLAPI(avatarURL)
 		if fid == "" {
 			return
 		}
+		if _, dup := seenFIDs[fid]; dup {
+			return
+		}
+		seenFIDs[fid] = struct{}{}
 		mf, err := s.store.GetMediaFile(ctx, fid)
 		if err != nil || mf == nil {
 			missingDisk++
@@ -478,17 +486,21 @@ func (s *Server) probeAvatarIntegrity(ctx context.Context) ([]models.InspectorFi
 			}
 			return
 		}
-		if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+		mimeLower := strings.ToLower(strings.TrimSpace(mf.MimeType))
+		extLower := strings.ToLower(filepath.Ext(mf.FileName))
+		if strings.HasPrefix(mimeLower, "video/") {
 			if mf.PosterKey == "" {
 				missingDeriv++
 				if len(sampleDeriv) < 5 {
 					sampleDeriv = append(sampleDeriv, fid)
 				}
 			}
-		} else if mf.ThumbKey == "" || mf.ThumbDataURI == "" {
-			missingDeriv++
-			if len(sampleDeriv) < 5 {
-				sampleDeriv = append(sampleDeriv, fid)
+		} else if mimeLower != "image/gif" && mimeLower != "image/svg+xml" && extLower != ".gif" && extLower != ".svg" {
+			if mf.ThumbKey == "" || mf.ThumbDataURI == "" {
+				missingDeriv++
+				if len(sampleDeriv) < 5 {
+					sampleDeriv = append(sampleDeriv, fid)
+				}
 			}
 		}
 		if len(fileMap) > 0 {
@@ -855,7 +867,39 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 					}
 				}
 			} else if isVideo {
-				if vres := ProcessUploadedVideo(ctx, s.cfg.MediaDir, blobBaseRel, mf.StorageKey, absPath, mf.FileName, false); vres != nil {
+				oldStorageKey := mf.StorageKey
+				unlockKey := lockVideoStorageKey(mf.StorageKey)
+				vres := ProcessUploadedVideo(ctx, s.cfg.MediaDir, blobBaseRel, mf.StorageKey, absPath, mf.FileName, false)
+				unlockKey()
+				if vres != nil {
+					if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey {
+						mf.StorageKey = vres.StorageKey
+						changed = true
+					}
+					if vres.MimeType != "" && vres.MimeType != mf.MimeType {
+						mf.MimeType = vres.MimeType
+						changed = true
+					}
+					if vres.SizeBytes > 0 && vres.SizeBytes != mf.SizeBytes {
+						mf.SizeBytes = vres.SizeBytes
+						changed = true
+					}
+					if vres.SHA256 != "" && vres.SHA256 != mf.SHA256 {
+						mf.SHA256 = vres.SHA256
+						changed = true
+					}
+					if vres.Width > 0 && mf.Width <= 0 {
+						mf.Width = vres.Width
+						changed = true
+					}
+					if vres.Height > 0 && mf.Height <= 0 {
+						mf.Height = vres.Height
+						changed = true
+					}
+					if vres.DurationMS > 0 && mf.DurationMS <= 0 {
+						mf.DurationMS = vres.DurationMS
+						changed = true
+					}
 					if vres.PosterKey != "" && mf.PosterKey == "" {
 						mf.PosterKey = vres.PosterKey
 						changed = true
@@ -868,6 +912,21 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 						mf.FastStartReady = true
 						changed = true
 					}
+				}
+				if changed {
+					if uErr := s.store.UpdateMediaFileMetadata(ctx, &mf); uErr != nil {
+						failed++
+						continue
+					}
+					s.populateMediaURLs(&mf)
+					s.mediaCache.Put(&mf)
+					BroadcastMediaUpdated(&mf)
+					if oldStorageKey != "" && oldStorageKey != mf.StorageKey {
+						newAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(mf.StorageKey))
+						safeCleanupOldMediaPath(ctx, s.store, oldStorageKey, absPath, mf.StorageKey, newAbs, mf.FileID)
+					}
+					updated++
+					continue
 				}
 			} else if kindLower == "voice" && mf.DurationMS <= 0 {
 				if dur := ProbeAudioDurationMS(absPath); dur > 0 {
@@ -885,6 +944,7 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 			}
 			s.populateMediaURLs(&mf)
 			s.mediaCache.Put(&mf)
+			BroadcastMediaUpdated(&mf)
 			updated++
 		}
 		return preview, map[string]any{"scanned": len(files), "updated": updated, "skipped": skipped, "failed": failed}, nil
@@ -909,17 +969,23 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 		if rErr != nil {
 			return preview, nil, rErr
 		}
+		hooks := s.getInspectorHooks()
 		reindexedFiles := 0
 		for _, mid := range mediaIDs {
 			if _, ok := fileMap[mid]; !ok {
-				tgFID := deterministicFileIDForInspector(mid)
+				var tgFID int64
+				if hooks.DeterministicFileID != nil {
+					tgFID = hooks.DeterministicFileID(mid)
+				} else {
+					tgFID = deterministicFileIDForInspector(mid)
+				}
 				if err := s.store.UpsertMTProtoFileID(ctx, tgFID, mid); err == nil {
 					reindexedFiles++
 				}
 			}
 		}
-		if h := s.getInspectorHooks(); h.ReloadIDMap != nil {
-			h.ReloadIDMap(ctx)
+		if hooks.ReloadIDMap != nil {
+			hooks.ReloadIDMap(ctx)
 		}
 		return preview, map[string]any{"reindexed_msgs": reindexedMsgs, "reindexed_files": reindexedFiles}, nil
 
@@ -1261,8 +1327,11 @@ func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Reque
 	jobs := make([]models.RepairJob, 0, len(orderedActions))
 	probesToReverify := map[string]struct{}{}
 
+	repairCtx, repairCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer repairCancel()
+
 	for _, action := range orderedActions {
-		created, cErr := s.store.CreateRepairJob(r.Context(), &models.RepairJob{
+		created, cErr := s.store.CreateRepairJob(repairCtx, &models.RepairJob{
 			ActionKey:   action,
 			DryRun:      req.DryRun,
 			TriggeredBy: actor,
@@ -1274,7 +1343,29 @@ func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Reque
 			return
 		}
 
-		preview, result, runErr := s.executeRepairAction(r.Context(), action, req.DryRun)
+		var (
+			preview map[string]any
+			result  map[string]any
+			runErr  error
+			done    bool
+		)
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					runErr = fmt.Errorf("repair panic: %v", rec)
+				}
+				if !done && created != nil && created.ID > 0 {
+					errMsg := "repair terminated unexpectedly"
+					if runErr != nil {
+						errMsg = runErr.Error()
+					}
+					_, _ = s.store.FinishRepairJob(context.Background(), created.ID, "failed", mustMarshalSample(preview), mustMarshalSample(result), errMsg)
+				}
+			}()
+			preview, result, runErr = s.executeRepairAction(repairCtx, action, req.DryRun)
+			done = true
+		}()
+
 		previewJSON := mustMarshalSample(preview)
 		resultJSON := mustMarshalSample(result)
 		status := "succeeded"
@@ -1283,7 +1374,7 @@ func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Reque
 			status = "failed"
 			errText = runErr.Error()
 		}
-		finished, fErr := s.store.FinishRepairJob(r.Context(), created.ID, status, previewJSON, resultJSON, errText)
+		finished, fErr := s.store.FinishRepairJob(repairCtx, created.ID, status, previewJSON, resultJSON, errText)
 		if fErr == nil && finished != nil {
 			jobs = append(jobs, *finished)
 		} else {
@@ -1319,7 +1410,7 @@ func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Reque
 		}
 		sort.Strings(keys)
 		for _, pk := range keys {
-			reverified = append(reverified, s.RunInspectorProbe(r.Context(), pk))
+			reverified = append(reverified, s.RunInspectorProbe(repairCtx, pk))
 		}
 	}
 
@@ -1328,7 +1419,7 @@ func (s *Server) handleAdminInspectorRepair(w http.ResponseWriter, r *http.Reque
 		"dry_run":           req.DryRun,
 		"jobs":              jobs,
 		"reverified_probes": reverified,
-		"summary":           s.buildInspectorSummary(r.Context()),
+		"summary":           s.buildInspectorSummary(repairCtx),
 	})
 }
 
@@ -1457,13 +1548,12 @@ func minIntAPI(a, b int) int {
 	return b
 }
 
+// deterministicFileIDForInspector matches mtproto.DeterministicFileID identically.
 func deterministicFileIDForInspector(goFileID string) int64 {
-	var h uint64 = 14695981039346656037
-	for i := 0; i < len(goFileID); i++ {
-		h ^= uint64(goFileID[i])
-		h *= 1099511628211
-	}
-	return int64(h&0x3fffffffffffffff) + 1_000_000
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("file:"))
+	_, _ = h.Write([]byte(goFileID))
+	return int64(2_000_000_000 + (h.Sum64() % 900_000_000_000))
 }
 
 func scanStaleUploadTempFiles(mediaDir string, olderThan time.Duration) (int, int64) {

@@ -55,11 +55,14 @@ import {
   buildAvatarApiPhoto,
   bytesToBase64,
   decodeBase64OrBytes,
+  getCachedLinkPreviewForUrl,
   isoToUnixSec,
   isVideoAvatarUrl,
+  knownContactUids,
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
+  mapGoLinkPreviewToWebPage,
   mapGoPollToApiPoll,
   mapGoSessionToApiSession,
   mapGoTodoToApiMediaTodo,
@@ -71,6 +74,7 @@ import {
   mediaUrlRegistry,
   registerDirectStreamUrl,
   registerMediaUrl,
+  resolveVideoAvatarUrl,
   serverEntitiesToApiEntities,
 } from './mappers';
 import {
@@ -136,6 +140,33 @@ const gifMetaRegistry = new Map<string, {
 let defaultQuickReaction = '👍';
 let defaultHistoryTtlSec = 0;
 let localMessageSeq = 0;
+let lastWebRtcCallStartAt = 0;
+
+function buildPeerSettingsForUid(uid: string | undefined) {
+  if (!uid) {
+    return {
+      canAddContact: false,
+      canBlockContact: false,
+      canReportSpam: false,
+    };
+  }
+  const myUid = fdbClient.currentUser?.uid;
+  const isSelf = Boolean(myUid && uid === myUid);
+  const isSystemOrMiniApp = uid === '777000'
+    || uid === 'sys_777000'
+    || uid.startsWith('miniapp_')
+    || uid.startsWith('bot_');
+  const cached = fdbClient.usersByUid.get(uid) as GoUser | undefined;
+  const isContact = cached?.is_contact !== undefined
+    ? Boolean(cached.is_contact)
+    : knownContactUids.has(uid);
+  const isStranger = !isContact && !isSelf && !isSystemOrMiniApp;
+  return {
+    canAddContact: isStranger && fdbFeatureFlags.isAllowed('allow_add_contact'),
+    canBlockContact: isStranger,
+    canReportSpam: isStranger && fdbFeatureFlags.isAllowed('allow_user_reports'),
+  };
+}
 
 function buildDefaultAppConfig() {
   const allowStories = fdbFeatureFlags.isAllowed('allow_stories');
@@ -460,6 +491,14 @@ export async function dispatchFdbMethod(
   switch (fnName) {
     // --- Lifecycle & Connection ---
     case 'destroy': {
+      const noLogOut = Boolean(args[0]);
+      // Multi-tab master role switch calls destroy(noLogOut=true, noClearLocalDb=true):
+      // ONLY detach WebSocket so we never revoke the shared session or clear auth storage.
+      if (noLogOut) {
+        fdbClient.disconnectWS();
+        return true;
+      }
+      fdbClient.beginVoluntaryLogout();
       const token = fdbClient.token || (() => {
         try {
           return localStorage.getItem('fdb_jwt_token') || '';
@@ -467,6 +506,7 @@ export async function dispatchFdbMethod(
           return '';
         }
       })();
+      fdbClient.disconnectWS();
       const baseUrl = getServerBaseUrl();
       if (token && baseUrl) {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
@@ -487,7 +527,6 @@ export async function dispatchFdbMethod(
           window.clearTimeout(timer);
         }
       }
-      fdbClient.disconnectWS();
       fdbClient.clearAuthStorage();
       return true;
     }
@@ -531,7 +570,7 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: 0,
-        version: 406,
+        version: 462,
         strings: langCode === 'en' ? {} : ZH_HANS_STRINGS,
         keysToRemove: [],
       };
@@ -542,8 +581,8 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: fromV,
-        version: 406,
-        strings: (langCode !== 'en' && fromV < 406) ? ZH_HANS_STRINGS : {},
+        version: 462,
+        strings: (langCode !== 'en' && fromV < 462) ? ZH_HANS_STRINGS : {},
         keysToRemove: [],
       };
     }
@@ -871,7 +910,9 @@ export async function dispatchFdbMethod(
       ).catch(() => ({ pins: [] }));
 
       const topPin = pinsRes?.pins?.[0];
-      const pinnedMessageId = topPin ? goMsgIdToTgNum(chat.id, topPin.message_id, topPin.pinned_at) : undefined;
+      const pinnedMessageId = topPin
+        ? goMsgIdToTgNum(chat.id, topPin.message_id, topPin.created_at || topPin.pinned_at, topPin.tg_msg_id)
+        : undefined;
 
       if (peer.channelType === 2) {
         const allowViewMembers = fdbFeatureFlags.isAllowed('allow_view_group_members');
@@ -935,12 +976,26 @@ export async function dispatchFdbMethod(
             fullInfo.members = [];
             (fullInfo as any).areParticipantsHidden = true;
           }
-          const totalCount = gMembersRes?.total || g.member_count || g.member_uids?.length || pageMembers.length || 1;
+          // Keep chat header membersCount consistent with actual Right Info member list count
+          const reportedTotal = Number(gMembersRes?.total || 0);
+          const actualCount = (allowViewMembers && pageMembers.length > 0 && pageMembers.length < 50)
+            ? pageMembers.length
+            : (Math.max(reportedTotal, pageMembers.length) || g.member_count || g.member_uids?.length || 1);
+          g.member_count = actualCount;
+          fdbClient.groupsById.set(peer.channelId, g);
+          fdbClient.emit({
+            '@type': 'updateChat',
+            id: chat.id,
+            chat: {
+              membersCount: actualCount,
+              isCallActive: Boolean(groupCall) || undefined,
+            },
+          });
           return {
             fullInfo,
-            chats: [{ ...chat, membersCount: totalCount, isCallActive: Boolean(groupCall) || undefined }],
+            chats: [{ ...chat, membersCount: actualCount, isCallActive: Boolean(groupCall) || undefined }],
             userStatusesById,
-            membersCount: totalCount,
+            membersCount: actualCount,
             ...(groupCall ? { groupCall } : {}),
           };
         }
@@ -951,9 +1006,42 @@ export async function dispatchFdbMethod(
           about: fdbClient.usersByUid.get(peer.channelId)?.bio || '',
           hasPinnedStories: false,
           enabledReactions: { type: 'all' },
+          ...(pinnedMessageId ? { pinnedMessageId } : {}),
         },
         chats: [chat],
         userStatusesById: {},
+      };
+    }
+
+    case 'fetchPeerSettings': {
+      const peerObj = p?.peer || p?.user || p?.chat || p;
+      const peerId = String(peerObj?.id || p?.peerId || '');
+      const uid = tgIdToGoUserId(peerId);
+      if (!uid) {
+        return {
+          settings: {
+            canAddContact: false,
+            canBlockContact: false,
+            canReportSpam: false,
+          },
+        };
+      }
+      if (!fdbClient.usersByUid.has(uid)) {
+        try {
+          const res = await fdbClient.apiFetch<any>(`/api/v1/users/${encodeURIComponent(uid)}`);
+          const remote = res?.user ? res.user : res;
+          if (remote?.uid) {
+            if (typeof remote.is_contact === 'boolean') {
+              markKnownContact(remote.uid, remote.is_contact);
+            }
+            fdbClient.usersByUid.set(remote.uid, remote);
+          }
+        } catch {
+          // Best-effort lookup; fall back to knownContactUids
+        }
+      }
+      return {
+        settings: buildPeerSettingsForUid(uid),
       };
     }
 
@@ -1068,6 +1156,7 @@ export async function dispatchFdbMethod(
       }
 
       const mapped = mapGoUserToApiUser(merged, fdbClient.currentUser?.uid);
+      mapped.fullInfo.settings = buildPeerSettingsForUid(uid);
       const chat = mapGoUserToPrivateChat(merged, fdbClient.currentUser?.uid);
       fdbClient.emit({
         '@type': 'updateUser',
@@ -1506,6 +1595,7 @@ export async function dispatchFdbMethod(
       if (groupId && (imageBlob || videoBlob)) {
         let avatarUrl = '';
         let avatarVideoUrl = '';
+        let avatarVideoFileId = '';
         if (videoBlob) {
           const isWebm = videoBlob.type.includes('webm')
             || (videoBlob instanceof File && /\.webm$/i.test(videoBlob.name));
@@ -1517,6 +1607,7 @@ export async function dispatchFdbMethod(
             imageBlob,
           );
           avatarVideoUrl = uploadedVid.url;
+          avatarVideoFileId = uploadedVid.file_id || '';
           avatarUrl = uploadedVid.poster_url || uploadedVid.thumb_url || '';
           if (!avatarUrl && imageBlob) {
             const uploadedImg = await fdbClient.uploadFile(imageBlob, 'group-avatar.jpg', 'avatar');
@@ -1531,19 +1622,19 @@ export async function dispatchFdbMethod(
           method: 'PATCH',
           body: JSON.stringify({
             avatar_url: avatarUrl,
-            ...(avatarVideoUrl ? {
-              avatar_video_url: avatarVideoUrl,
-              avatar_video_start_ts: Number(p?.photo?.videoStartTs || 0),
-            } : {}),
+            avatar_video_url: avatarVideoUrl,
+            video_file_id: avatarVideoFileId,
+            avatar_video_start_ts: avatarVideoUrl ? Number(p?.photo?.videoStartTs || 0) : 0,
+            has_video_avatar: Boolean(avatarVideoUrl),
           }),
         });
         if (res?.group) {
           const nextGroup: GoGroup = {
             ...res.group,
-            ...(avatarVideoUrl && !res.group.avatar_video_url ? {
-              avatar_video_url: avatarVideoUrl,
-              avatar_video_start_ts: Number(p?.photo?.videoStartTs || 0),
-            } : {}),
+            avatar_video_url: avatarVideoUrl || '',
+            video_file_id: avatarVideoFileId || '',
+            avatar_video_start_ts: avatarVideoUrl ? Number(p?.photo?.videoStartTs || 0) : 0,
+            has_video_avatar: Boolean(avatarVideoUrl),
           };
           fdbClient.groupsById.set(groupId, nextGroup);
           const { chat, fullInfo } = mapGoGroupToApiChat(nextGroup, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
@@ -1729,7 +1820,7 @@ export async function dispatchFdbMethod(
         method: 'POST',
       });
       const slug = res?.invite_slug || '';
-      const link = `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${slug}`;
+      const link = `fdb://join/${slug}`;
       return { link, isPermanent: true, date: Math.floor(Date.now() / 1000), adminId: fdbClient.currentUser?.uid || '' };
     }
 
@@ -1821,7 +1912,7 @@ export async function dispatchFdbMethod(
       ).catch(() => ({ topics: [] }));
       const targetGoTid = tgTopicIdToGoId(groupId, Number(p?.topicId || 0));
       const found = (res?.topics || []).find((t) => t.topic_id === targetGoTid);
-      return found ? { topic: mapGoTopicToApiTopicWithState(groupId, found).topic, messages: [], users: [], chats: [] } : undefined;
+      return found ? { topic: mapGoTopicToApiTopicWithState(groupId, found), messages: [], users: [], chats: [] } : undefined;
     }
 
     case 'createTopic': {
@@ -2231,6 +2322,27 @@ export async function dispatchFdbMethod(
           ...(replyToGoMsgId ? { reply_to_msg_id: replyToGoMsgId } : {}),
         };
 
+        if (!p?.noWebPage && fdbFeatureFlags.isAllowed('allow_link_preview')) {
+          const wpParam = p?.webPage;
+          if (wpParam && typeof wpParam === 'object' && wpParam.url) {
+            const cachedLp = getCachedLinkPreviewForUrl(String(wpParam.url));
+            payload.link_preview = cachedLp || {
+              url: String(wpParam.url),
+              title: String(wpParam.title || ''),
+              description: String(wpParam.description || ''),
+              site_name: String(wpParam.siteName || ''),
+            };
+          } else if (text) {
+            const urlMatch = text.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i);
+            if (urlMatch?.[0]) {
+              const cachedLp = getCachedLinkPreviewForUrl(urlMatch[0]);
+              if (cachedLp) {
+                payload.link_preview = cachedLp;
+              }
+            }
+          }
+        }
+
         let uploadedVoiceBlob: Blob | undefined;
         const directGif = p?.gif;
         if (sticker) {
@@ -2332,8 +2444,16 @@ export async function dispatchFdbMethod(
               videoMeta = await captureVideoPoster(blob);
             }
 
-            reportProgress(0.25);
-            const uploaded = await fdbClient.uploadFile(blob, fname, kind, durationMs, videoMeta.poster);
+            reportProgress(0.05);
+            const uploaded = await fdbClient.uploadFile(
+              blob,
+              fname,
+              kind,
+              durationMs,
+              videoMeta.poster,
+              (pct) => reportProgress(0.05 + pct * 0.88),
+              onProgress?.abortController?.signal,
+            );
             reportProgress(0.95);
 
             payload.file_id = uploaded.file_id;
@@ -2438,60 +2558,75 @@ export async function dispatchFdbMethod(
           payload.message_id = clientMessageId;
         }
 
-        const sendRes = await fdbClient.apiFetch<{ message?: GoAuditMessage; tg_msg_id?: number }>('/api/v1/messages/send', {
-          method: 'POST',
-          body: JSON.stringify({
-            message_id: clientMessageId,
-            channel_id: peer.channelId,
-            channel_type: peer.channelType,
-            topic_id: topicId || '',
-            ttl_sec: p?.chat?.ttlPeriod || 0,
-            payload,
-          }),
-        });
-
-        if (!sendRes?.message) {
-          throw new Error('服务端未确认消息发送');
-        }
-
-        const msgWithTgId: GoAuditMessage = sendRes.tg_msg_id && !sendRes.message.tg_msg_id
-          ? { ...sendRes.message, tg_msg_id: sendRes.tg_msg_id }
-          : sendRes.message;
-
-        const mappedMsg = mapGoAuditMessageToApiMessage(msgWithTgId, chat.id, fdbClient.currentUser?.uid, groupId);
-        // Explicitly clear sendingState so updateMessageSendSucceeded never inherits local pending state
-        const apiMsg: ApiMessage = {
-          ...mappedMsg,
-          sendingState: undefined,
-        };
-        if (uploadedVoiceBlob && apiMsg.content.voice) {
-          seedMemoryBlob(`msg${chat.id}-${apiMsg.id}`, uploadedVoiceBlob);
-          seedMemoryBlob(`document${apiMsg.content.voice.id}`, uploadedVoiceBlob);
-        }
-        fdbClient.rememberMessage(chat.id, apiMsg, sendRes.message);
-        reportProgress(1);
-
         if (localMessageArg?.id) {
-          fdbClient.emit({
-            '@type': 'updateMessageSendSucceeded',
+          fdbClient.registerPendingClientMsg(clientMessageId, {
             chatId: chat.id,
             localId: localMessageArg.id,
-            message: apiMsg,
-          });
-        } else {
-          fdbClient.emit({
-            '@type': 'newMessage',
-            chatId: chat.id,
-            id: apiMsg.id,
-            message: apiMsg,
+            voiceBlob: uploadedVoiceBlob,
           });
         }
-        fdbClient.emit({
-          '@type': 'updateChatLastMessage',
-          id: chat.id,
-          lastMessage: apiMsg,
-        });
-        return undefined;
+
+        try {
+          const sendRes = await fdbClient.apiFetch<{ message?: GoAuditMessage; tg_msg_id?: number }>('/api/v1/messages/send', {
+            method: 'POST',
+            body: JSON.stringify({
+              message_id: clientMessageId,
+              channel_id: peer.channelId,
+              channel_type: peer.channelType,
+              topic_id: topicId || '',
+              ttl_sec: p?.chat?.ttlPeriod || 0,
+              payload,
+            }),
+          });
+
+          if (!sendRes?.message) {
+            throw new Error('服务端未确认消息发送');
+          }
+
+          const msgWithTgId: GoAuditMessage = sendRes.tg_msg_id && !sendRes.message.tg_msg_id
+            ? { ...sendRes.message, tg_msg_id: sendRes.tg_msg_id }
+            : sendRes.message;
+
+          const mappedMsg = mapGoAuditMessageToApiMessage(msgWithTgId, chat.id, fdbClient.currentUser?.uid, groupId);
+          // Explicitly clear sendingState so updateMessageSendSucceeded never inherits local pending state
+          const apiMsg: ApiMessage = {
+            ...mappedMsg,
+            sendingState: undefined,
+          };
+          if (uploadedVoiceBlob && apiMsg.content.voice) {
+            seedMemoryBlob(`msg${chat.id}-${apiMsg.id}`, uploadedVoiceBlob);
+            seedMemoryBlob(`document${apiMsg.content.voice.id}`, uploadedVoiceBlob);
+          }
+          fdbClient.rememberMessage(chat.id, apiMsg, sendRes.message);
+          reportProgress(1);
+
+          const pendingState = fdbClient.getPendingClientMsg(clientMessageId);
+          if (localMessageArg?.id) {
+            if (!pendingState?.consumedByWs) {
+              fdbClient.emit({
+                '@type': 'updateMessageSendSucceeded',
+                chatId: chat.id,
+                localId: localMessageArg.id,
+                message: apiMsg,
+              });
+            }
+          } else if (!pendingState?.consumedByWs) {
+            fdbClient.emit({
+              '@type': 'newMessage',
+              chatId: chat.id,
+              id: apiMsg.id,
+              message: apiMsg,
+            });
+          }
+          fdbClient.emit({
+            '@type': 'updateChatLastMessage',
+            id: chat.id,
+            lastMessage: apiMsg,
+          });
+          return undefined;
+        } finally {
+          fdbClient.clearPendingClientMsg(clientMessageId);
+        }
       } catch (err: any) {
         // eslint-disable-next-line no-console
         console.warn('[FaDianBao] sendMessage failed:', err);
@@ -2705,6 +2840,8 @@ export async function dispatchFdbMethod(
       const chat: ApiChat = p?.chat;
       const msg: ApiMessage = p?.message;
       const newText = String(p?.text || '');
+      const nextEntities = Array.isArray(p?.entities) && p.entities.length > 0 ? p.entities : undefined;
+      const serverEntities = apiEntitiesToServerEntities(nextEntities);
       if (!chat?.id || !msg?.id) return undefined;
       const peer = resolveGoPeer(chat.id);
       const goMsgId = tgMsgNumToGoId(chat.id, msg.id);
@@ -2716,12 +2853,13 @@ export async function dispatchFdbMethod(
             channel_id: peer.channelId,
             channel_type: peer.channelType,
             new_text: newText,
+            entities: serverEntities,
           }),
         });
         const cached = fdbClient.messagesByChatTgId.get(chat.id)?.get(msg.id);
         const updatedContent = {
           ...(cached?.content || msg.content || {}),
-          text: { text: newText },
+          text: nextEntities ? { text: newText, entities: nextEntities } : { text: newText },
         };
         if (cached) {
           cached.content = updatedContent;
@@ -2954,10 +3092,32 @@ export async function dispatchFdbMethod(
         `/api/v1/channels/pins?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`,
       ).catch(() => ({ pins: [] }));
       const chatMap = fdbClient.messagesByChatTgId.get(chat.id);
+      const groupId = peer.channelType === 2 ? peer.channelId : undefined;
       const messages = (res?.pins || [])
         .map((pin) => {
-          const num = goMsgIdToTgNum(chat.id, pin.message_id, pin.pinned_at, pin.tg_msg_id);
-          return chatMap?.get(num);
+          const rawSrvTgId = Number(pin.tg_msg_id || pin.message?.tg_msg_id || 0);
+          const srvTgId = Number.isSafeInteger(rawSrvTgId) && rawSrvTgId > 0 ? rawSrvTgId : undefined;
+          const num = goMsgIdToTgNum(chat.id, pin.message_id, pin.created_at || pin.pinned_at, srvTgId);
+          const cached = chatMap?.get(num);
+          if (cached) {
+            cached.isPinned = true;
+            return cached;
+          }
+          // Hydrate uncached pinned message from pin payload so pinned header & list always work before scrolling history
+          const auditMsg: GoAuditMessage = pin.message || {
+            message_id: pin.message_id,
+            tg_msg_id: srvTgId,
+            channel_id: pin.channel_id || peer.channelId,
+            channel_type: pin.channel_type || peer.channelType,
+            from_uid: pin.from_uid || pin.pinned_by || '',
+            msg_type: pin.msg_type || 1,
+            payload_json: pin.payload_json || JSON.stringify({ type: 1, text: pin.preview_text || '[置顶消息]' }),
+            created_at: pin.created_at || pin.pinned_at,
+          };
+          const hydrated = mapGoAuditMessageToApiMessage(auditMsg, chat.id, fdbClient.currentUser?.uid, groupId);
+          hydrated.isPinned = true;
+          fdbClient.rememberMessage(chat.id, hydrated, auditMsg);
+          return hydrated;
         })
         .filter(Boolean) as ApiMessage[];
       return { messages, users: [], chats: [] };
@@ -3077,17 +3237,7 @@ export async function dispatchFdbMethod(
         `/api/v1/links/preview?url=${encodeURIComponent(url)}`,
       ).catch(() => undefined);
       if (!res?.preview) return undefined;
-      const wp: ApiWebPageFull = {
-        mediaType: 'webpage',
-        webpageType: 'full',
-        id: String(Date.now()),
-        url: res.preview.url || url,
-        hash: 0,
-        displayUrl: res.preview.url || url,
-        siteName: res.preview.site_name,
-        title: res.preview.title,
-        description: res.preview.description,
-      };
+      const wp: ApiWebPageFull = mapGoLinkPreviewToWebPage(res.preview, url);
       return wp;
     }
 
@@ -3337,15 +3487,15 @@ export async function dispatchFdbMethod(
       await loadRemoteStickerPacks({
         fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
       });
-      const all = getAllStickers();
+      const all = getAllStickers().filter((st) => Boolean(st?.id && resolveStickerAssetInfo('sticker', st.id)?.url));
+      const byId = new Map(all.map((st) => [st.id, st]));
       const res = await fdbClient.apiFetch<{ stickers?: { sticker_id: string }[] }>('/api/v1/stickers/user?kind=recent').catch(() => ({ stickers: [] }));
-      const ids = (res?.stickers || []).map((x) => x.sticker_id);
-      const matched = ids.length > 0
-        ? ids.map((id) => all.find((st) => st.id === id)).filter(Boolean)
-        : all.slice(0, 8);
+      const ids = Array.from(new Set((res?.stickers || []).map((x) => String(x?.sticker_id || '').trim()).filter(Boolean)));
+      const matched = ids.map((id) => byId.get(id)).filter(Boolean);
+      const finalStickers = matched.length > 0 ? matched : all.slice(0, 8);
       return {
-        hash: `fdb_recent_${matched.length}`,
-        stickers: matched,
+        hash: `fdb_recent_${finalStickers.length}`,
+        stickers: finalStickers,
       };
     }
     case 'clearRecentStickers': {
@@ -3363,15 +3513,20 @@ export async function dispatchFdbMethod(
       await loadRemoteStickerPacks({
         fetcher: () => fdbClient.apiFetch('/api/v1/stickers/packs'),
       });
-      const all = getAllStickers();
+      const all = getAllStickers().filter((st) => Boolean(st?.id && resolveStickerAssetInfo('sticker', st.id)?.url));
+      const validIds = new Set(all.map((st) => st.id));
       const res = await fdbClient.apiFetch<{ stickers?: { sticker_id: string }[] }>('/api/v1/stickers/user?kind=fave').catch(() => ({ stickers: [] }));
       if ((res?.stickers || []).length > 0) {
         faveStickerIds.clear();
-        res.stickers!.forEach((x) => faveStickerIds.add(x.sticker_id));
+        res.stickers!.forEach((x) => {
+          const sid = String(x?.sticker_id || '').trim();
+          if (sid && validIds.has(sid)) faveStickerIds.add(sid);
+        });
       }
+      const validFaves = all.filter((st) => faveStickerIds.has(st.id));
       return {
-        hash: `fdb_fav_${faveStickerIds.size}`,
-        stickers: all.filter((st) => faveStickerIds.has(st.id)),
+        hash: `fdb_fav_${validFaves.length}`,
+        stickers: validFaves,
       };
     }
     case 'faveSticker': {
@@ -3811,6 +3966,7 @@ export async function dispatchFdbMethod(
       if (imageBlob || videoBlob) {
         let avatarUrl = '';
         let avatarVideoUrl = '';
+        let avatarVideoFileId = '';
 
         if (videoBlob) {
           const isWebm = videoBlob.type.includes('webm')
@@ -3823,6 +3979,7 @@ export async function dispatchFdbMethod(
             imageBlob,
           );
           avatarVideoUrl = uploadedVid.url;
+          avatarVideoFileId = uploadedVid.file_id || '';
           avatarUrl = uploadedVid.poster_url || uploadedVid.thumb_url || '';
           if (!avatarUrl && imageBlob) {
             const uploadedImg = await fdbClient.uploadFile(imageBlob, 'avatar.jpg', 'avatar');
@@ -3841,11 +3998,15 @@ export async function dispatchFdbMethod(
             body: JSON.stringify({
               url: avatarUrl,
               is_primary: true,
+              video_file_id: avatarVideoFileId,
+              video_start_ts: avatarVideoUrl ? videoStartTs : 0,
               ...(avatarVideoUrl ? {
                 video_url: avatarVideoUrl,
                 is_video: true,
-                video_start_ts: videoStartTs,
-              } : {}),
+              } : {
+                video_url: '',
+                is_video: false,
+              }),
             }),
           }).catch(() => undefined);
         }
@@ -3853,21 +4014,19 @@ export async function dispatchFdbMethod(
           method: 'PATCH',
           body: JSON.stringify({
             avatar_url: avatarUrl,
-            ...(avatarVideoUrl ? {
-              avatar_video_url: avatarVideoUrl,
-              avatar_video_start_ts: videoStartTs,
-              has_video_avatar: true,
-            } : {}),
+            avatar_video_url: avatarVideoUrl,
+            video_file_id: avatarVideoFileId,
+            avatar_video_start_ts: avatarVideoUrl ? videoStartTs : 0,
+            has_video_avatar: Boolean(avatarVideoUrl),
           }),
         });
         if (res?.user) {
           const userWithVideo: GoUser = {
             ...res.user,
-            ...(avatarVideoUrl && !res.user.avatar_video_url ? {
-              avatar_video_url: avatarVideoUrl,
-              avatar_video_start_ts: videoStartTs,
-              has_video_avatar: true,
-            } : {}),
+            avatar_video_url: avatarVideoUrl || '',
+            video_file_id: avatarVideoFileId || '',
+            avatar_video_start_ts: avatarVideoUrl ? videoStartTs : 0,
+            has_video_avatar: Boolean(avatarVideoUrl),
           };
           const synced = fdbClient.syncUserProfile(userWithVideo, imageBlob, videoBlob);
           const photoId = synced.user.avatarPhotoId || `av_${synced.user.id}_${Date.now()}`;
@@ -3886,7 +4045,7 @@ export async function dispatchFdbMethod(
       const res = await fdbClient.apiFetch<{ photos?: any[] }>(`/api/v1/users/${encodeURIComponent(uid)}/photos`).catch(() => ({ photos: [] }));
       const photos = (res?.photos || []).map((ph: any) => {
         const rawUrl = String(ph.url || '');
-        const rawVideoUrl = String(ph.video_url || (ph.is_video || isVideoAvatarUrl(rawUrl) ? rawUrl : ''));
+        const rawVideoUrl = resolveVideoAvatarUrl(ph.video_url, ph.video_file_id, ph.is_video ? rawUrl : rawUrl) || '';
         const resolved = rawUrl ? resolveMediaUrl(rawUrl) : '';
         const resolvedVideo = rawVideoUrl ? resolveMediaUrl(rawVideoUrl) : '';
         const pid = String(ph.photo_id || `av_${uid}`);
@@ -3931,12 +4090,19 @@ export async function dispatchFdbMethod(
       const uid = fdbClient.currentUser?.uid;
       const photoId = String(p?.photo?.id || '');
       if (uid && photoId) {
-        const res = await fdbClient.apiFetch<{ avatar_url?: string }>(
+        const res = await fdbClient.apiFetch<{ avatar_url?: string; video_file_id?: string; avatar_video_url?: string }>(
           `/api/v1/users/${encodeURIComponent(uid)}/photos/${encodeURIComponent(photoId)}/primary`,
           { method: 'PUT' },
         ).catch(() => undefined);
-        if (res?.avatar_url && fdbClient.currentUser) {
-          fdbClient.syncUserProfile({ uid, avatar_url: res.avatar_url });
+        if (res?.avatar_url !== undefined && fdbClient.currentUser) {
+          const nextVid = resolveVideoAvatarUrl(res.avatar_video_url, res.video_file_id, res.avatar_url) || '';
+          fdbClient.syncUserProfile({
+            uid,
+            avatar_url: res.avatar_url,
+            avatar_video_url: nextVid,
+            video_file_id: res.video_file_id || '',
+            has_video_avatar: Boolean(nextVid),
+          });
         }
       }
       return true;
@@ -3947,17 +4113,29 @@ export async function dispatchFdbMethod(
       const photos: any[] = p?.photos || [];
       if (uid) {
         let lastAvatar: string | undefined;
+        let lastVideoFileId = '';
+        let lastAvatarVideoUrl = '';
         for (const ph of photos) {
           const pid = String(ph?.id || '');
           if (!pid) continue;
-          const res = await fdbClient.apiFetch<{ avatar_url?: string }>(
+          const res = await fdbClient.apiFetch<{ avatar_url?: string; video_file_id?: string; avatar_video_url?: string }>(
             `/api/v1/users/${encodeURIComponent(uid)}/photos/${encodeURIComponent(pid)}`,
             { method: 'DELETE' },
           ).catch(() => undefined);
-          if (res) lastAvatar = res.avatar_url || '';
+          if (res) {
+            lastAvatar = res.avatar_url || '';
+            lastVideoFileId = res.video_file_id || '';
+            lastAvatarVideoUrl = resolveVideoAvatarUrl(res.avatar_video_url, res.video_file_id, lastAvatar) || '';
+          }
         }
         if (lastAvatar !== undefined && fdbClient.currentUser) {
-          fdbClient.syncUserProfile({ uid, avatar_url: lastAvatar });
+          fdbClient.syncUserProfile({
+            uid,
+            avatar_url: lastAvatar,
+            avatar_video_url: lastAvatarVideoUrl,
+            video_file_id: lastVideoFileId,
+            has_video_avatar: Boolean(lastAvatarVideoUrl),
+          });
         }
       }
       return true;
@@ -4151,13 +4329,14 @@ export async function dispatchFdbMethod(
         }
       }
 
+      lastWebRtcCallStartAt = Date.now();
       void webrtcCallManager.startCall(
         targetUid,
         user.id,
         user.firstName || user.usernames?.[0]?.username || targetUid,
         isVideo,
       );
-      return undefined;
+      return { handledByWebRtc: true };
     }
 
     case 'acceptCall': {
@@ -4251,7 +4430,8 @@ export async function dispatchFdbMethod(
           }),
         }).catch(() => undefined);
       }
-      if (webrtcCallManager.getState()) {
+      // Never kill a WebRTC overlay that was just initiated by requestCall fallback/video handoff
+      if (webrtcCallManager.getState() && (Date.now() - lastWebRtcCallStartAt) > 2500) {
         webrtcCallManager.hangUp();
       }
       return true;
@@ -4508,65 +4688,89 @@ export async function dispatchFdbMethod(
     case 'fetchSavedGifs':
     case 'searchGifs': {
       const q = fnName === 'searchGifs' ? String(p?.query || '').trim() : '';
-      const path = fnName === 'searchGifs'
-        ? `/api/v1/gifs/search?q=${encodeURIComponent(q)}`
-        : '/api/v1/gifs/saved';
-      const res = await fdbClient.apiFetch<{ gifs?: any[]; items?: any[] }>(path)
-        .catch(() => ({} as { gifs?: any[]; items?: any[] }));
-      const rawList = Array.isArray(res?.gifs) ? res.gifs : (Array.isArray(res?.items) ? res.items : []);
-      const gifs = rawList.map((g: any) => {
-        const gid = String(g.gif_id || g.id || g.file_id || '');
-        const rawUrl = String(g.url || '');
-        const resolved = resolveMediaUrl(rawUrl);
-        const rawThumb = String(g.thumb_url || g.poster_url || '');
-        const resolvedThumb = rawThumb ? resolveMediaUrl(rawThumb) : '';
-        const lowerPath = resolved.split('?')[0].toLowerCase();
-        const rawMime = String(g.mime_type || '').toLowerCase();
-        const isVideoMime = rawMime.startsWith('video/')
-          || (!rawMime && (lowerPath.endsWith('.mp4') || lowerPath.endsWith('.webm')));
-        const finalMime = isVideoMime ? (rawMime || 'video/mp4') : (rawMime || 'image/gif');
-        const ext = finalMime.includes('mp4') ? 'mp4' : (finalMime.includes('webm') ? 'webm' : 'gif');
-        const fileName = String(g.file_name || g.title || `${gid}.${ext}`);
-        const width = Number(g.width || 240);
-        const height = Number(g.height || 180);
-        const sizeBytes = Number(g.size_bytes || 4096);
-
-        if (resolved) {
-          registerMediaUrl(`document${gid}`, resolved, finalMime);
-          if (isVideoMime) {
-            registerDirectStreamUrl(`document${gid}`, resolved);
-          }
-          const previewUrl = resolvedThumb || resolved;
-          const previewMime = resolvedThumb ? 'image/jpeg' : finalMime;
-          registerMediaUrl(`document${gid}?size=m`, previewUrl, previewMime);
-          registerMediaUrl(`document${gid}?size=x`, previewUrl, previewMime);
-        }
-        gifMetaRegistry.set(gid, {
-          file_id: g.file_id ? String(g.file_id) : undefined,
-          url: resolved,
-          raw_url: rawUrl,
-          thumb_url: rawThumb || undefined,
-          poster_url: (g.poster_url || rawThumb || undefined) as string | undefined,
-          mime_type: finalMime,
-          width,
-          height,
-          size_bytes: sizeBytes,
-          file_name: fileName,
-        });
-        return {
-          mediaType: 'video' as const,
-          id: gid,
-          mimeType: finalMime,
-          duration: Math.max(1, Math.round(Number(g.duration_ms || 2000) / 1000)),
-          fileName,
-          size: sizeBytes,
-          width,
-          height,
-          isGif: true,
-          noSound: true,
-          supportsStreaming: isVideoMime,
+      let rawList: any[] = [];
+      if (fnName === 'searchGifs') {
+        const res = await fdbClient.apiFetch<{ gifs?: any[]; items?: any[] }>(
+          `/api/v1/gifs/search?q=${encodeURIComponent(q)}`,
+        ).catch(() => ({} as { gifs?: any[]; items?: any[] }));
+        rawList = Array.isArray(res?.gifs) ? res.gifs : (Array.isArray(res?.items) ? res.items : []);
+      } else {
+        // Fetch both user's saved GIFs AND the full curated built-in catalog so the panel is always populated cleanly
+        const [savedRes, builtinRes] = await Promise.all([
+          fdbClient.apiFetch<{ gifs?: any[]; items?: any[] }>('/api/v1/gifs/saved')
+            .catch(() => ({} as { gifs?: any[]; items?: any[] })),
+          fdbClient.apiFetch<{ gifs?: any[]; items?: any[] }>('/api/v1/gifs/search?q=')
+            .catch(() => ({} as { gifs?: any[]; items?: any[] })),
+        ]);
+        const savedList = Array.isArray(savedRes?.gifs) ? savedRes.gifs : (Array.isArray(savedRes?.items) ? savedRes.items : []);
+        const builtinList = Array.isArray(builtinRes?.gifs) ? builtinRes.gifs : (Array.isArray(builtinRes?.items) ? builtinRes.items : []);
+        const seenIds = new Set<string>();
+        const pushUnique = (item: any) => {
+          const gid = String(item?.gif_id || item?.id || item?.file_id || '').trim();
+          const rawUrl = String(item?.url || '').trim();
+          if (!gid || !rawUrl || seenIds.has(gid)) return;
+          seenIds.add(gid);
+          rawList.push(item);
         };
-      });
+        savedList.forEach(pushUnique);
+        builtinList.forEach(pushUnique);
+      }
+
+      const gifs = rawList
+        .filter((g: any) => Boolean(String(g?.url || '').trim()))
+        .map((g: any) => {
+          const gid = String(g.gif_id || g.id || g.file_id || '');
+          const rawUrl = String(g.url || '').trim();
+          const resolved = resolveMediaUrl(rawUrl);
+          const rawThumb = String(g.thumb_url || g.poster_url || '').trim();
+          const resolvedThumb = rawThumb ? resolveMediaUrl(rawThumb) : '';
+          const lowerPath = resolved.split('?')[0].toLowerCase();
+          const rawMime = String(g.mime_type || '').toLowerCase();
+          const isVideoMime = rawMime.startsWith('video/')
+            || (!rawMime && (lowerPath.endsWith('.mp4') || lowerPath.endsWith('.webm')));
+          const finalMime = isVideoMime ? (rawMime || 'video/mp4') : (rawMime || 'image/gif');
+          const ext = finalMime.includes('mp4') ? 'mp4' : (finalMime.includes('webm') ? 'webm' : 'gif');
+          const fileName = String(g.file_name || g.title || `${gid}.${ext}`);
+          const width = Number(g.width || 240);
+          const height = Number(g.height || 180);
+          const sizeBytes = Number(g.size_bytes || 4096);
+
+          if (resolved) {
+            registerMediaUrl(`document${gid}`, resolved, finalMime);
+            if (isVideoMime) {
+              registerDirectStreamUrl(`document${gid}`, resolved);
+            }
+            const previewUrl = resolvedThumb || resolved;
+            const previewMime = resolvedThumb ? (isVideoMime ? 'image/jpeg' : finalMime) : finalMime;
+            registerMediaUrl(`document${gid}?size=m`, previewUrl, previewMime);
+            registerMediaUrl(`document${gid}?size=x`, previewUrl, previewMime);
+          }
+          gifMetaRegistry.set(gid, {
+            file_id: g.file_id ? String(g.file_id) : undefined,
+            url: resolved,
+            raw_url: rawUrl,
+            thumb_url: rawThumb || undefined,
+            poster_url: (g.poster_url || rawThumb || undefined) as string | undefined,
+            mime_type: finalMime,
+            width,
+            height,
+            size_bytes: sizeBytes,
+            file_name: fileName,
+          });
+          return {
+            mediaType: 'video' as const,
+            id: gid,
+            mimeType: finalMime,
+            duration: Math.max(1, Math.round(Number(g.duration_ms || 2000) / 1000)),
+            fileName,
+            size: sizeBytes,
+            width,
+            height,
+            isGif: true,
+            noSound: true,
+            supportsStreaming: isVideoMime,
+          };
+        });
       return fnName === 'searchGifs'
         ? { gifs, nextOffset: '' }
         : { hash: `fdb_gifs_${gifs.length}_${gifs[0]?.id || ''}`, gifs };
@@ -4785,6 +4989,20 @@ export async function dispatchFdbMethod(
     case 'translateText': {
       const toLang = String(p?.toLanguageCode || 'zh-CN');
       const isMessageTranslation = Boolean(p?.chat && Array.isArray(p?.messageIds));
+      if (!fdbFeatureFlags.isAllowed('allow_message_translate')) {
+        if (isMessageTranslation) {
+          fdbClient.emit({
+            '@type': 'failedMessageTranslations',
+            requestId: p.requestId,
+            chatId: p.chat.id,
+            messageIds: p.messageIds,
+            toLanguageCode: toLang,
+            tone: p.tone,
+          });
+          return undefined;
+        }
+        return undefined;
+      }
       let items: { text: string; entities: any[] }[] = [];
 
       if (isMessageTranslation) {
@@ -5007,7 +5225,7 @@ export async function dispatchFdbMethod(
       const resolvedUrl = routeConfig.initialRoute.url || targetUrl;
       const isSameOrigin = Boolean(routeConfig.initialRoute.isSameOrigin);
 
-      const isFs = app?.open_mode !== 'external_browser' || isMiniAppFullscreenMode(app?.open_mode);
+      const isFs = isMiniAppFullscreenMode(app?.open_mode);
       return {
         url: resolvedUrl,
         originalUrl: targetUrl,

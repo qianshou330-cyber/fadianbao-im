@@ -514,11 +514,12 @@ func patchMoovChunkOffsets(buf []byte, delta int64, oldMoovOffset int64) error {
 	return walk(buf)
 }
 
-// relocateMP4MoovFastStart inspects an MP4/MOV file and moves its moov index box before mdat
-// if needed so browsers can begin HTTP 206 streaming playback in <400ms on the very first chunk!
+// relocateMP4MoovFastStartToPath inspects srcPath and writes a FastStart-relocated MP4
+// to dstPath (NEVER mutating srcPath in-place when dstPath != srcPath) so active readers
+// never hit partial/corrupted files or ENOENT during concurrent async post-processing.
 // Returns (relocated, fastStartReady, err).
-func relocateMP4MoovFastStart(path string) (bool, bool, error) {
-	f, err := os.Open(path)
+func relocateMP4MoovFastStartToPath(srcPath, dstPath string) (bool, bool, error) {
+	f, err := os.Open(srcPath)
 	if err != nil {
 		return false, false, err
 	}
@@ -572,7 +573,10 @@ func relocateMP4MoovFastStart(path string) (bool, bool, error) {
 		return false, false, err
 	}
 
-	tmpPath := path + ".faststart." + randomHex(4)
+	if dstPath == "" {
+		dstPath = srcPath
+	}
+	tmpPath := dstPath + ".faststart." + randomHex(4)
 	out, err := os.Create(tmpPath)
 	if err != nil {
 		f.Close()
@@ -621,11 +625,18 @@ func relocateMP4MoovFastStart(path string) (bool, bool, error) {
 	}
 	f.Close()
 
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := os.Rename(tmpPath, dstPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return false, false, err
 	}
 	return true, true, nil
+}
+
+// relocateMP4MoovFastStart inspects an MP4/MOV file and moves its moov index box before mdat
+// if needed so browsers can begin HTTP 206 streaming playback in <400ms on the very first chunk!
+// Returns (relocated, fastStartReady, err).
+func relocateMP4MoovFastStart(path string) (bool, bool, error) {
+	return relocateMP4MoovFastStartToPath(path, path)
 }
 
 // RelocateMP4MoovFastStart is the exported wrapper around relocateMP4MoovFastStart

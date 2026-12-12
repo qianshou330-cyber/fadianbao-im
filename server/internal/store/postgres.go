@@ -154,6 +154,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V46PtsLogAndInspectorSQL); err != nil {
 		return fmt.Errorf("init v4.6 pts_log and inspector schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V462LocalDeletesAndSecuritySQL); err != nil {
+		return fmt.Errorf("init v4.6.2 local deletes and security schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{

@@ -361,11 +361,45 @@ func randomQueryID() int64 {
 	return v
 }
 
-func buildWebViewResult(app *models.MiniApp, withQueryID bool) *tg.WebViewResultURL {
+func (g *Gateway) resolveMiniAppSandboxURL(relOrAbs string) string {
+	u := strings.TrimSpace(relOrAbs)
+	if u == "" || !strings.HasPrefix(u, "/") {
+		return u
+	}
+	base := strings.TrimRight(strings.TrimSpace(g.cfg.MiniAppSandboxBaseURL), "/")
+	if base == "" {
+		base = strings.TrimRight(strings.TrimSpace(g.cfg.PublicAPIURL), "/")
+	}
+	if base != "" {
+		return base + u
+	}
+	return u
+}
+
+func (g *Gateway) resolveMiniAppLaunchURL(app *models.MiniApp) string {
+	if app == nil {
+		return ""
+	}
+	mode := strings.ToLower(strings.TrimSpace(app.RouteMode))
+	proxyPath := fmt.Sprintf("/api/v1/mini-apps/%d/proxy/", app.ID)
+	hostedPath := fmt.Sprintf("/api/v1/mini-apps/%d/hosted/", app.ID)
+	switch {
+	case app.HostingMode == "oss_static" && app.CurrentPkgVersion > 0:
+		return g.resolveMiniAppSandboxURL(hostedPath)
+	case mode == "proxy_only":
+		return g.resolveMiniAppSandboxURL(proxyPath)
+	case mode == "cdn_first" && strings.TrimSpace(app.FallbackURL) != "":
+		return g.resolveMiniAppSandboxURL(app.FallbackURL)
+	default:
+		return g.resolveMiniAppSandboxURL(app.URL)
+	}
+}
+
+func (g *Gateway) buildWebViewResult(app *models.MiniApp, withQueryID bool) *tg.WebViewResultURL {
 	res := &tg.WebViewResultURL{
 		Fullsize:   true,
 		Fullscreen: true,
-		URL:        app.URL,
+		URL:        g.resolveMiniAppLaunchURL(app),
 	}
 	if withQueryID {
 		res.SetQueryID(randomQueryID())
@@ -449,7 +483,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_INVALID")
 		}
-		return buildWebViewResult(app, false), true, nil
+		return g.buildWebViewResult(app, false), true, nil
 
 	case tg.MessagesRequestWebViewRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -464,7 +498,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_INVALID")
 		}
-		return buildWebViewResult(app, true), true, nil
+		return g.buildWebViewResult(app, true), true, nil
 
 	case tg.MessagesRequestMainWebViewRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -479,7 +513,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_INVALID")
 		}
-		return buildWebViewResult(app, false), true, nil
+		return g.buildWebViewResult(app, false), true, nil
 
 	case tg.MessagesRequestAppWebViewRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -494,7 +528,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !ok || app == nil {
 			return nil, true, tgerr.New(400, "BOT_APP_INVALID")
 		}
-		return buildWebViewResult(app, false), true, nil
+		return g.buildWebViewResult(app, false), true, nil
 
 	case tg.MessagesToggleBotInAttachMenuRequestTypeID:
 		if _, err := g.requireAuth(r); err != nil {

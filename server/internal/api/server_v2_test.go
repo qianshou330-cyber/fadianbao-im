@@ -50,6 +50,15 @@ func TestV2FeaturesEndToEnd(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &grpResp)
 	gid := grpResp.Group.GroupID
+	_ = st.SaveAuditMessage(context.Background(), &models.AuditMessage{
+		MessageID:   "msg-pin-1",
+		ChannelID:   gid,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     adm.User.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"重要群公告：周五升级 v2.0"}`,
+		CreatedAt:   time.Now(),
+	})
 
 	// 1. Pin & Get & Unpin message
 	rec = doReq(t, h, http.MethodPost, "/api/v1/messages/pin", adm.Token, map[string]any{

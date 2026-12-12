@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -218,6 +219,9 @@ func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		app.WSActiveConns = s.getMiniAppWSActiveConns(app.ID)
+		if app.WSRelayEnabled && strings.TrimSpace(app.WSUpstreamURL) != "" {
+			app.WSRelayURL = fmt.Sprintf("/api/v1/mini-apps/%d/ws/", app.ID)
+		}
 		visible = append(visible, app)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": visible})
@@ -232,6 +236,9 @@ func (s *Server) handleAdminListMiniApps(w http.ResponseWriter, r *http.Request)
 	}
 	for i := range apps {
 		apps[i].WSActiveConns = s.getMiniAppWSActiveConns(apps[i].ID)
+		if apps[i].WSRelayEnabled && strings.TrimSpace(apps[i].WSUpstreamURL) != "" {
+			apps[i].WSRelayURL = fmt.Sprintf("/api/v1/mini-apps/%d/ws/", apps[i].ID)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": apps})
 }

@@ -200,6 +200,12 @@ func (s *Server) RegisterUserWithInvite(ctx context.Context, in RegisterInput) (
 		}
 		return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
 	}
+	if matchedInv != nil {
+		if err := s.store.ConsumeInviteCode(ctx, matchedInv.Code); err != nil {
+			_ = s.store.DeleteUser(ctx, u.UID)
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "邀请码无效、已过期或已用完"}
+		}
+	}
 	if smsVerified {
 		s.ConsumeRegisterSMSCode(phone)
 	}
@@ -254,9 +260,6 @@ func generateRandomPassword(length int) string {
 func (s *Server) applyPostInviteRegistration(ctx context.Context, settings models.SystemSettings, u *models.User, matchedInv *models.InviteCode, inviterAdmin *models.User) *models.AuditMessage {
 	if matchedInv == nil || inviterAdmin == nil || u == nil {
 		return nil
-	}
-	if err := s.store.ConsumeInviteCode(ctx, matchedInv.Code); err != nil {
-		_ = err
 	}
 	_ = s.store.AddFriend(ctx, u.UID, inviterAdmin.UID, "")
 
@@ -333,7 +336,7 @@ func (s *Server) LoginOrRegisterWithSMS(ctx context.Context, in SMSAuthInput) (*
 		return nil, &RegisterError{Status: http.StatusServiceUnavailable, RPCCode: "SMS_DISABLED", Message: "短信验证服务暂未启用或未配置，请联系管理员"}
 	}
 
-	if smsErr := s.VerifyRegisterSMSCode(phone, smsCode); smsErr != nil {
+	if smsErr := s.VerifySMSCodeForScene(phone, smsCode, "auth"); smsErr != nil {
 		return nil, &RegisterError{Status: smsErr.Status, RPCCode: smsErr.RPCCode, Message: smsErr.Message}
 	}
 
@@ -423,6 +426,12 @@ func (s *Server) LoginOrRegisterWithSMS(ctx context.Context, in SMSAuthInput) (*
 			}
 		} else {
 			return nil, &RegisterError{Status: http.StatusInternalServerError, Message: err.Error()}
+		}
+	}
+	if matchedInv != nil {
+		if err := s.store.ConsumeInviteCode(ctx, matchedInv.Code); err != nil {
+			_ = s.store.DeleteUser(ctx, u.UID)
+			return nil, &RegisterError{Status: http.StatusForbidden, RPCCode: "INVITE_HASH_INVALID", Message: "邀请码无效、已过期或已用完"}
 		}
 	}
 	s.ConsumeRegisterSMSCode(phone)

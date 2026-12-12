@@ -908,7 +908,7 @@ const HeaderMenuContainer = ({
               {lang('ChannelEarnTitle')}
             </MenuItem>
           )}
-          {canTranslate && (
+          {canTranslate && fdbFlags.isAllowed('allow_message_translate') && (
             <MenuItem
               icon="language"
               onClick={handleEnableTranslations}

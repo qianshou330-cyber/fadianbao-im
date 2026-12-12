@@ -146,7 +146,11 @@ const UiLoader = ({
   const [isReady, markReady] = useFlag();
   // An account switch reveals the page through a view transition, which already cross-fades it
   const [isRevealedByTransition] = useState(() => Boolean(document.activeViewTransition));
-  const isReloading = isReady && uiReadyState === 0;
+  const isAuthPage = page === 'authPhoneNumber'
+    || page === 'authCode'
+    || page === 'authPassword'
+    || page === 'authQrCode';
+  const isReloading = isReady && uiReadyState === 0 && !isAuthPage;
   const {
     shouldRender: shouldRenderMask, transitionClassNames,
   } = useShowTransitionDeprecated(
@@ -197,6 +201,27 @@ const UiLoader = ({
       setIsUiReady({ uiReadyState: 0 });
     };
   });
+
+  // Recover immediately if global state reset (e.g., SPA logout) resets uiReadyState to 0 while UiLoader stays mounted
+  useEffect(() => {
+    if (!isReady || uiReadyState !== 0) return undefined;
+
+    if (isAuthPage) {
+      setIsUiReady({ uiReadyState: 1 });
+      const timer = window.setTimeout(() => {
+        setIsUiReady({ uiReadyState: 2 });
+      }, SECOND_STATE_DELAY);
+      return () => clearTimeout(timer);
+    }
+
+    const fallbackTimer = window.setTimeout(() => {
+      if (selectTabState(getGlobal()).uiReadyState === 0) {
+        setIsUiReady({ uiReadyState: 1 });
+      }
+    }, 450);
+
+    return () => clearTimeout(fallbackTimer);
+  }, [isReady, uiReadyState, isAuthPage, setIsUiReady]);
 
   // Remeasures the islands for the next page load whenever their layout, width or colors may change
   useEffect(() => {

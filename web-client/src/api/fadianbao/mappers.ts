@@ -17,6 +17,7 @@ import type {
   ApiUser,
   ApiUserFullInfo,
   ApiUserStatus,
+  ApiWebPageFull,
   MediaContent,
 } from '../types';
 import { ApiMessageEntityTypes } from '../types';
@@ -26,11 +27,13 @@ import type {
   GoContact,
   GoForumTopic,
   GoGroup,
+  GoLinkPreview,
   GoPoll,
   GoUser,
   GoUserSession,
 } from './types';
 
+import { FDB_CLIENT_VERSION } from './appUpdater';
 import { resolveMediaUrl } from './endpointRouter';
 import {
   goGroupIdToTgId,
@@ -43,6 +46,75 @@ import { BUILTIN_STICKER_BY_ID, isBundledBuiltinStickerId } from './stickers';
 export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
 export const directStreamUrlRegistry = new Map<string, string>();
 export const knownContactUids = new Set<string>();
+const webPagePreviewByUrl = new Map<string, { webPage: ApiWebPageFull; raw: GoLinkPreview }>();
+let onWebPageMappedCallback: ((webPage: ApiWebPageFull) => void) | undefined;
+
+export function setOnWebPageMapped(cb: (webPage: ApiWebPageFull) => void) {
+  onWebPageMappedCallback = cb;
+}
+
+export function getCachedLinkPreviewForUrl(url: string): GoLinkPreview | undefined {
+  if (!url) return undefined;
+  return webPagePreviewByUrl.get(url.trim())?.raw;
+}
+
+export function mapGoLinkPreviewToWebPage(
+  preview: GoLinkPreview,
+  fallbackUrl?: string,
+): ApiWebPageFull {
+  const finalUrl = String(preview.url || fallbackUrl || '').trim();
+  const hashNum = Math.abs(finalUrl.split('').reduce((a, c) => ((a * 31) + c.charCodeAt(0)) | 0, 7));
+  const id = `wp_${hashNum}`;
+  let hostFallback = finalUrl;
+  try {
+    hostFallback = new URL(finalUrl).hostname || finalUrl;
+  } catch {
+    // keep raw url
+  }
+
+  let photo: ApiPhoto | undefined;
+  const rawImg = String(preview.image_url || '').trim();
+  if (rawImg) {
+    const resolvedImg = /^https?:\/\//i.test(rawImg) ? rawImg : resolveMediaUrl(rawImg);
+    if (resolvedImg) {
+      const photoId = `fdbwp_${id}`;
+      registerMediaUrl(`photo${photoId}`, resolvedImg, 'image/jpeg');
+      registerMediaUrl(`photo${photoId}?size=x`, resolvedImg, 'image/jpeg');
+      registerMediaUrl(`photo${photoId}?size=m`, resolvedImg, 'image/jpeg');
+      registerMediaUrl(`photo${photoId}?size=s`, resolvedImg, 'image/jpeg');
+      photo = {
+        mediaType: 'photo',
+        id: photoId,
+        date: Math.floor(Date.now() / 1000),
+        sizes: [
+          { type: 'm', width: 320, height: 180 },
+          { type: 'x', width: 640, height: 360 },
+        ],
+      };
+    }
+  }
+
+  const wp: ApiWebPageFull = {
+    mediaType: 'webpage',
+    webpageType: 'full',
+    id,
+    url: finalUrl,
+    hash: 0,
+    displayUrl: finalUrl,
+    siteName: preview.site_name || hostFallback,
+    title: preview.title || hostFallback,
+    description: preview.description || '',
+    ...(photo ? { photo } : {}),
+  };
+
+  if (finalUrl) {
+    webPagePreviewByUrl.set(finalUrl, { webPage: wp, raw: { ...preview, url: finalUrl } });
+    if (fallbackUrl && fallbackUrl.trim() !== finalUrl) {
+      webPagePreviewByUrl.set(fallbackUrl.trim(), { webPage: wp, raw: { ...preview, url: finalUrl } });
+    }
+  }
+  return wp;
+}
 
 export function markKnownContact(uid: string, isContact = true) {
   if (!uid) return;
@@ -70,6 +142,21 @@ export function isVideoAvatarUrl(url?: string): boolean {
   if (!url) return false;
   const clean = url.split('?')[0].toLowerCase();
   return clean.endsWith('.mp4') || clean.endsWith('.webm') || clean.endsWith('.mov');
+}
+
+export function resolveVideoAvatarUrl(
+  avatarVideoUrl?: string,
+  videoFileId?: string,
+  avatarUrl?: string,
+): string | undefined {
+  const direct = String(avatarVideoUrl || '').trim();
+  if (direct) return direct;
+  const fid = String(videoFileId || '').trim();
+  if (fid) {
+    if (/^https?:\/\//i.test(fid) || fid.startsWith('/')) return fid;
+    return `/api/v1/media/${encodeURIComponent(fid)}`;
+  }
+  return isVideoAvatarUrl(avatarUrl) ? avatarUrl : undefined;
 }
 
 export function registerAvatarUrls(
@@ -328,7 +415,7 @@ export function mapGoUserToApiUser(
   const fullName = isServiceNotice
     ? (u.nickname || '发电报 服务通知').trim()
     : (rawRemark || (u.nickname || u.username || u.uid).trim());
-  const videoAvatarUrl = u.avatar_video_url || (isVideoAvatarUrl(u.avatar_url) ? u.avatar_url : undefined);
+  const videoAvatarUrl = resolveVideoAvatarUrl(u.avatar_video_url, u.video_file_id, u.avatar_url);
   const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl);
   if (avatarPhotoId && (u.avatar_url || videoAvatarUrl)) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url, videoAvatarUrl);
@@ -427,7 +514,7 @@ export function mapGoUserToPrivateChat(
   const isServiceNotice = isServiceNotificationsUid(u.uid);
   const tgId = goUserIdToTgId(u.uid);
   const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
-  const videoAvatarUrl = u.avatar_video_url || (isVideoAvatarUrl(u.avatar_url) ? u.avatar_url : undefined);
+  const videoAvatarUrl = resolveVideoAvatarUrl(u.avatar_video_url, u.video_file_id, u.avatar_url);
   const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl);
   if (avatarPhotoId && (u.avatar_url || videoAvatarUrl)) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url, videoAvatarUrl);
@@ -494,7 +581,7 @@ export function mapGoGroupToApiChat(
   const kind = g.kind || 'group';
   const isChannel = kind === 'channel';
   const isForum = kind === 'forum';
-  const videoAvatarUrl = g.avatar_video_url || (isVideoAvatarUrl(g.avatar_url) ? g.avatar_url : undefined);
+  const videoAvatarUrl = resolveVideoAvatarUrl(g.avatar_video_url, g.video_file_id, g.avatar_url);
   const avatarPhotoId = buildVersionedAvatarId('gav', tgId, g.avatar_url || videoAvatarUrl);
   if (avatarPhotoId && (g.avatar_url || videoAvatarUrl)) {
     registerAvatarUrls(tgId, avatarPhotoId, g.avatar_url, videoAvatarUrl);
@@ -502,7 +589,10 @@ export function mapGoGroupToApiChat(
   const profilePhoto = buildAvatarApiPhoto(avatarPhotoId, videoAvatarUrl, g.avatar_video_start_ts);
   const groupColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
 
-  const membersCount = g.member_count ?? g.member_uids?.length ?? 1;
+  const uidLen = Array.isArray(g.member_uids) ? g.member_uids.length : 0;
+  const membersCount = (typeof g.member_count === 'number' && g.member_count > 0)
+    ? g.member_count
+    : (uidLen > 0 ? uidLen : 1);
   const pubUser = (g.public_username || '').trim();
   const chat: ApiChat = {
     id: tgId,
@@ -562,7 +652,7 @@ export function mapGoGroupToApiChat(
     linkedChatId: g.linked_discussion_group_id ? goGroupIdToTgId(g.linked_discussion_group_id) : undefined,
     canViewStatistics: isAdmin ? true : undefined,
     statisticsDcId: 1,
-    inviteLink: g.invite_slug ? `${typeof window !== 'undefined' ? window.location.origin : ''}/#join/${g.invite_slug}` : undefined,
+    inviteLink: g.invite_slug ? `fdb://join/${g.invite_slug}` : undefined,
     slowMode: g.slow_mode_sec ? { seconds: g.slow_mode_sec } : undefined,
     enabledReactions: parseEnabledReactions(g.enabled_reactions_json),
   };
@@ -673,7 +763,7 @@ export function mapGoSessionToApiSession(
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',
     appName: '发电报',
-    appVersion: '4.5.0',
+    appVersion: FDB_CLIENT_VERSION,
     dateCreated: isoToUnixSec(s.created_at),
     dateActive: isoToUnixSec(s.last_active_at),
     ip: '安全加密连接',
@@ -1045,18 +1135,69 @@ export function mapGoAuditMessageToApiMessage(
     }
   }
   const parsedEntities = serverEntitiesToApiEntities(payload.entities);
+
+  // Parse rich link preview card from `msg.link_preview_json` or `payload.link_preview`
+  let rawLinkPreview: GoLinkPreview | undefined;
+  if (payload.link_preview && typeof payload.link_preview === 'object') {
+    rawLinkPreview = payload.link_preview as GoLinkPreview;
+  } else if (typeof msg.link_preview_json === 'string' && msg.link_preview_json.trim()) {
+    try {
+      const parsedLp = JSON.parse(msg.link_preview_json);
+      if (parsedLp && typeof parsedLp === 'object' && (parsedLp.url || parsedLp.title || parsedLp.description)) {
+        rawLinkPreview = parsedLp as GoLinkPreview;
+      }
+    } catch {
+      // ignore malformed link_preview_json
+    }
+  }
+  if (rawLinkPreview && (rawLinkPreview.url || rawLinkPreview.title || rawLinkPreview.description)) {
+    const wp = mapGoLinkPreviewToWebPage(rawLinkPreview, rawLinkPreview.url);
+    content.webPage = {
+      id: wp.id,
+      isSafe: true,
+    };
+    onWebPageMappedCallback?.(wp);
+  }
+
   const hasRichMedia = Boolean(
-    content.photo || content.document || content.voice || content.sticker || content.video || content.pollId || content.todo,
+    content.photo
+    || content.document
+    || content.voice
+    || content.sticker
+    || content.video
+    || content.pollId
+    || content.todo
+    || content.webPage,
   );
   if (content.text && parsedEntities && !msg.is_recalled) {
     content.text = { text: content.text.text, entities: parsedEntities };
   } else if (!hasRichMedia || (msgType === 1 && rawText)) {
-    const finalText = rawText || (payload.call_summary ? `📞 ${payload.call_summary}` : '');
-    if (finalText || !hasRichMedia) {
-      content.text = parsedEntities && !msg.is_recalled
-        ? { text: finalText, entities: parsedEntities }
-        : { text: finalText };
-    }
+    const fallbackTextCandidate = rawText
+      || (typeof payload.content === 'string' ? payload.content : '')
+      || (typeof payload.message === 'string' ? payload.message : '')
+      || (typeof payload.caption === 'string' ? payload.caption : '')
+      || (typeof payload.system_notice === 'string' ? payload.system_notice : '')
+      || (typeof payload.notice === 'string' ? payload.notice : '')
+      || (payload.call_summary ? `📞 ${payload.call_summary}` : '')
+      || (msgType === 8 ? (
+        payload.call_duration
+          ? `📞 通话时长 ${Math.max(1, Math.round(Number(payload.call_duration)))} 秒`
+          : (payload.is_video ? '📹 视频通话' : '📞 语音通话')
+      ) : '')
+      || (typeof payload.summary === 'string' ? payload.summary : '')
+      || (typeof payload.title === 'string' ? payload.title : '')
+      || (payload.redacted || payload.deleted || msg.is_recalled ? '[消息已撤回]' : '')
+      || (msgType === 2 ? '[图片]' : '')
+      || (msgType === 3 ? `[文件] ${fileName}` : '')
+      || (msgType === 4 ? '[语音消息]' : '')
+      || (msgType === 7 ? `[贴纸] ${payload.emoji || '✨'}` : '')
+      || (msgType === 9 ? (isGifMessage ? '[GIF 动图]' : '[视频]') : '')
+      || (fileName && fileName !== 'file' ? `[文件] ${fileName}` : '')
+      || '[消息]';
+    const finalText = String(fallbackTextCandidate).trim() || '[消息]';
+    content.text = parsedEntities && !msg.is_recalled
+      ? { text: finalText, entities: parsedEntities }
+      : { text: finalText };
   }
 
   let replyInfo: ApiMessage['replyInfo'];

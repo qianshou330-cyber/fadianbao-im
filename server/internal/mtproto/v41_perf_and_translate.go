@@ -90,11 +90,32 @@ func (c *mtMediaMetaCache) Put(mf *models.MediaFile) {
 	}
 }
 
+func (c *mtMediaMetaCache) Delete(fileID string) {
+	if c == nil || fileID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[fileID]; ok {
+		c.order.Remove(el)
+		delete(c.items, fileID)
+	}
+}
+
 func (c *mtMediaMetaCache) Stats() (hits, misses int64) {
 	if c == nil {
 		return 0, 0
 	}
 	return c.hits.Load(), c.misses.Load()
+}
+
+// InvalidateOrUpdateMediaCache keeps MTProto upload.getFile metadata cache in sync
+// when REST uploads or async video faststart/transcode workers update StorageKey/SizeBytes.
+func (g *Gateway) InvalidateOrUpdateMediaCache(mf *models.MediaFile) {
+	if g == nil || g.mediaMetaCache == nil || mf == nil || mf.FileID == "" {
+		return
+	}
+	g.mediaMetaCache.Put(mf)
 }
 
 func (g *Gateway) getMediaFileCached(ctx context.Context, goFileID string) (*models.MediaFile, error) {
@@ -314,7 +335,7 @@ func translateEntitiesToTG(entities []api.TranslateEntity) []tg.MessageEntityCla
 
 // build1v1NoForwardsUpdates constructs the Telegram Updates envelope (MessageActionNoForwardsToggle
 // + UpdateUser + UpdatePeerSettings) for a given viewer of a 1v1 protect_content toggle.
-func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, actorUID, peerUID string, svcMsgID int, prevValue, enabled bool) *tg.Updates {
+func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, actorUID, peerUID string, svcMsgID, pts int, prevValue, enabled bool) *tg.Updates {
 	now := int(time.Now().Unix())
 	actorU, _ := g.store.GetUserByUID(ctx, actorUID)
 	peerU, _ := g.store.GetUserByUID(ctx, peerUID)
@@ -348,7 +369,9 @@ func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, acto
 	}
 	svcMsg.SetFromID(&tg.PeerUser{UserID: actorID})
 
-	pts := g.nextUserPts(viewerUID)
+	if pts <= 0 {
+		pts = g.currentUserPts(viewerUID)
+	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
 			&tg.UpdateNewMessage{
@@ -370,12 +393,20 @@ func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, acto
 	}
 }
 
-// push1v1NoForwardsUpdates broadcasts 1v1 protect_content toggle updates to both sides.
+// push1v1NoForwardsUpdates broadcasts 1v1 protect_content toggle updates to both sides,
+// persisting 1 PTS log entry per participant (even if offline) without double-incrementing.
 func (g *Gateway) push1v1NoForwardsUpdates(ctx context.Context, exclude sessionKey, actorUID, peerUID string, prevValue, enabled bool) (*tg.Updates, int) {
 	svcMsgID := g.idMap.MsgID("nf_" + uuid.NewString())
-	callerUpdates := g.build1v1NoForwardsUpdates(ctx, actorUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+	ptsByUser := make(map[string]int, 2)
+	if actorUID != "" {
+		ptsByUser[actorUID] = g.logUserPtsNoForwards(ctx, actorUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+	}
+	if peerUID != "" && peerUID != actorUID {
+		ptsByUser[peerUID] = g.logUserPtsNoForwards(ctx, peerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+	}
+	callerUpdates := g.build1v1NoForwardsUpdates(ctx, actorUID, actorUID, peerUID, svcMsgID, ptsByUser[actorUID], prevValue, enabled)
 	g.pushUpdatesToUsers([]string{actorUID, peerUID}, exclude, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-		return g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+		return g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, ptsByUser[viewerUID], prevValue, enabled)
 	})
 	return callerUpdates, svcMsgID
 }

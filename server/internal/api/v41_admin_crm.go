@@ -70,7 +70,7 @@ func (s *Server) handleAdminListUsersCRM(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	for i := range rows {
-		rows[i].Online = s.hub.IsOnline(rows[i].UID)
+		rows[i].Online = s.isUserOnline(rows[i].UID)
 		if models.IsAdminRole(rows[i].Role) {
 			if inv, err := s.store.EnsureAdminInviteCode(r.Context(), rows[i].UID); err == nil && inv != nil {
 				rows[i].PersonalInviteCode = inv.Code
@@ -83,6 +83,17 @@ func (s *Server) handleAdminListUsersCRM(w http.ResponseWriter, r *http.Request)
 		"page":      page,
 		"page_size": pageSize,
 	})
+}
+
+func sanitizeCSVCell(cell string) string {
+	if cell == "" {
+		return ""
+	}
+	switch cell[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + cell
+	}
+	return cell
 }
 
 var adminExportHeaders = []string{
@@ -233,7 +244,11 @@ func (s *Server) handleAdminExportUsers(w http.ResponseWriter, r *http.Request) 
 	cw := csv.NewWriter(&buf)
 	_ = cw.Write(adminExportHeaders)
 	for _, tr := range tableRows {
-		_ = cw.Write(tr)
+		safeRow := make([]string, len(tr))
+		for j, cell := range tr {
+			safeRow[j] = sanitizeCSVCell(cell)
+		}
+		_ = cw.Write(safeRow)
 	}
 	cw.Flush()
 	if err := cw.Error(); err != nil {

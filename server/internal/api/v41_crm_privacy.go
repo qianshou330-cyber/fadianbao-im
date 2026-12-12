@@ -111,7 +111,7 @@ func (s *Server) sanitizeContactForViewer(ctx context.Context, viewer *models.Us
 	}
 	isAdminOrSelf := viewer != nil && (viewer.UID == c.UID || models.IsAdminRole(viewer.Role))
 	if isAdminOrSelf || (showPresenceFlag && s.canViewUserLastSeen(ctx, viewer, target)) {
-		c.Online = s.hub.IsOnline(c.UID)
+		c.Online = s.isUserOnline(c.UID)
 	} else {
 		c.Online = false
 		c.LastSeenAt = nil
@@ -133,7 +133,7 @@ func (s *Server) sanitizeGroupMemberForViewer(ctx context.Context, viewer *model
 	}
 	isAdminOrSelf := viewer != nil && (viewer.UID == m.UID || models.IsAdminRole(viewer.Role))
 	if isAdminOrSelf || (showPresenceFlag && s.canViewUserLastSeen(ctx, viewer, target)) {
-		m.Online = s.hub.IsOnline(m.UID)
+		m.Online = s.isUserOnline(m.UID)
 	} else {
 		m.Online = false
 		m.LastSeenAt = nil
@@ -262,7 +262,7 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 
 	showPresence := isAdmin || isSelf || (s.checkFeature(r.Context(), claims, "allow_online_presence") && s.canViewUserLastSeen(r.Context(), viewer, target))
 	if showPresence {
-		resp["online"] = s.hub.IsOnline(target.UID)
+		resp["online"] = s.isUserOnline(target.UID)
 		if target.LastSeenAt != nil && !target.LastSeenAt.IsZero() {
 			resp["last_seen_at"] = target.LastSeenAt.UTC().Format(time.RFC3339)
 		}

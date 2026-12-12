@@ -401,6 +401,32 @@ func (g *Gateway) logUserPtsPin(ctx context.Context, uid, peerUID string, tgIDs 
 	})
 }
 
+type ptsLogNoForwardsPayload struct {
+	ActorUID  string `json:"actor_uid,omitempty"`
+	PeerUID   string `json:"peer_uid,omitempty"`
+	SvcMsgID  int    `json:"svc_msg_id,omitempty"`
+	PrevValue bool   `json:"prev_value"`
+	Enabled   bool   `json:"enabled"`
+}
+
+func (g *Gateway) logUserPtsNoForwards(ctx context.Context, uid, actorUID, peerUID string, svcMsgID int, prevValue, enabled bool) int {
+	raw, _ := json.Marshal(ptsLogNoForwardsPayload{
+		ActorUID:  actorUID,
+		PeerUID:   peerUID,
+		SvcMsgID:  svcMsgID,
+		PrevValue: prevValue,
+		Enabled:   enabled,
+	})
+	return g.advanceUserPtsLogged(ctx, uid, 1, &models.MTProtoPtsLogEntry{
+		Kind:        "noforwards_toggle",
+		ChannelID:   peerUID,
+		ChannelType: models.ChannelTypePerson,
+		TGMsgID:     int64(svcMsgID),
+		PtsCount:    1,
+		PayloadJSON: string(raw),
+	})
+}
+
 func (g *Gateway) logChannelPtsPin(ctx context.Context, gid string, tgIDs []int, pinned bool) int {
 	raw, _ := json.Marshal(ptsLogPinPayload{Pinned: pinned, TGIDs: tgIDs})
 	return g.advanceChannelPtsLogged(ctx, gid, 1, &models.MTProtoPtsLogEntry{
@@ -423,19 +449,52 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 		return &tg.UpdatesDifferenceEmpty{Date: now, Seq: 0}
 	}
 
-	// Round 10 P0-A3: ONLY return UpdatesDifferenceTooLong when the client explicitly passed
-	// req.PtsTotalLimit > 0 AND the gap exceeds that limit! Never ambush clients with TooLong.
 	if req.PtsTotalLimit > 0 && req.Pts > 0 && (curPts-req.Pts) > req.PtsTotalLimit {
 		return &tg.UpdatesDifferenceTooLong{Pts: curPts}
 	}
 
 	const pageLimit = 100
-	entries, err := g.store.ListMTProtoPtsLog(ctx, userPtsScope(me.UID), int64(req.Pts), pageLimit+1)
+	scopeKey := userPtsScope(me.UID)
+	entries, err := g.store.ListMTProtoPtsLog(ctx, scopeKey, int64(req.Pts), pageLimit+1)
+	minPts, logCount, floorErr := g.store.GetMTProtoPtsLogFloor(ctx, scopeKey)
 	hasMore := false
 	if err == nil && len(entries) > pageLimit {
 		hasMore = true
 		entries = entries[:pageLimit]
 	}
+
+	// P0-2: NEVER pass req.Pts into ListChannelMessagesAfterTGID (PTS and tg_msg_id are distinct namespaces).
+	// If req.Pts is older than the pruned mtproto_pts_log floor, return UpdatesDifferenceTooLong so the client resyncs cleanly.
+	if len(entries) > 0 && floorErr == nil && logCount > 0 {
+		firstCount := int64(maxInt(entries[0].PtsCount, 1))
+		if minPts > g.ptsBaseline()+firstCount && int64(req.Pts) < minPts-firstCount {
+			return &tg.UpdatesDifferenceTooLong{Pts: curPts}
+		}
+	}
+	if len(entries) == 0 {
+		if req.Pts <= 0 || logCount > 0 || (curPts-req.Pts) > 2000 {
+			return &tg.UpdatesDifferenceTooLong{Pts: curPts}
+		}
+		// If no pts_log entries exist yet but DM history exists (pre-v4.6), force a clean resync instead of mixing namespaces.
+		if sums, _, sErr := g.store.ListDialogs(ctx, me.UID, false, "", 20); sErr == nil {
+			for _, d := range sums {
+				if d.ChannelType == models.ChannelTypePerson && d.LastMessage != nil {
+					return &tg.UpdatesDifferenceTooLong{Pts: curPts}
+				}
+			}
+		}
+		return &tg.UpdatesDifference{
+			State: tg.UpdatesState{
+				Pts:  curPts,
+				Qts:  qts,
+				Date: now,
+				Seq:  0,
+			},
+		}
+	}
+
+	settings, _ := g.store.GetSettings(ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
 
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
@@ -446,135 +505,150 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 	var otherUpds []tg.UpdateClass
 	lastReplayedPts := req.Pts
 
-	if len(entries) > 0 {
-		for _, e := range entries {
-			if int(e.Pts) > lastReplayedPts {
-				lastReplayedPts = int(e.Pts)
-			}
-			ptsCount := e.PtsCount
-			if ptsCount <= 0 {
-				ptsCount = 1
-			}
-			switch e.Kind {
-			case "new_message":
-				if e.MessageID != "" {
-					if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
-						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
-						newMsgs = append(newMsgs, m)
-						collectUsersAndChats(userMap, chatMap, us, cs)
-						g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
-					}
-				}
-			case "edit_message":
-				if e.MessageID != "" {
-					if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
-						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
-						otherUpds = append(otherUpds, &tg.UpdateEditMessage{
-							Message:  m,
-							Pts:      int(e.Pts),
-							PtsCount: ptsCount,
-						})
-						collectUsersAndChats(userMap, chatMap, us, cs)
-						g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
-					}
-				}
-			case "delete_messages":
-				var dp ptsLogDeletePayload
-				_ = json.Unmarshal([]byte(e.PayloadJSON), &dp)
-				if len(dp.TGIDs) > 0 {
-					otherUpds = append(otherUpds, &tg.UpdateDeleteMessages{
-						Messages: dp.TGIDs,
-						Pts:      int(e.Pts),
-						PtsCount: ptsCount,
-					})
-				}
-			case "read_inbox":
-				var rp ptsLogReadPayload
-				_ = json.Unmarshal([]byte(e.PayloadJSON), &rp)
-				peerUID := rp.PeerUID
-				if peerUID == "" {
-					peerUID = e.ChannelID
-				}
-				if peerUID != "" {
-					peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
-					otherUpds = append(otherUpds, &tg.UpdateReadHistoryInbox{
-						Peer:             &tg.PeerUser{UserID: peerTGID},
-						MaxID:            rp.MaxID,
-						StillUnreadCount: 0,
-						Pts:              int(e.Pts),
-						PtsCount:         ptsCount,
-					})
-					if u, err := g.store.GetUserByUID(ctx, peerUID); err == nil && u != nil {
-						tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
-						userMap[tu.ID] = tu
-					}
-				}
-			case "read_outbox":
-				var rp ptsLogReadPayload
-				_ = json.Unmarshal([]byte(e.PayloadJSON), &rp)
-				peerUID := rp.PeerUID
-				if peerUID == "" {
-					peerUID = e.ChannelID
-				}
-				if peerUID != "" {
-					peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
-					otherUpds = append(otherUpds, &tg.UpdateReadHistoryOutbox{
-						Peer:     &tg.PeerUser{UserID: peerTGID},
-						MaxID:    rp.MaxID,
-						Pts:      int(e.Pts),
-						PtsCount: ptsCount,
-					})
-					if u, err := g.store.GetUserByUID(ctx, peerUID); err == nil && u != nil {
-						tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
-						userMap[tu.ID] = tu
-					}
-				}
-			case "pinned_messages":
-				var pp ptsLogPinPayload
-				_ = json.Unmarshal([]byte(e.PayloadJSON), &pp)
-				peerUID := pp.PeerUID
-				if peerUID == "" {
-					peerUID = e.ChannelID
-				}
-				if peerUID != "" {
-					peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
-					otherUpds = append(otherUpds, &tg.UpdatePinnedMessages{
-						Pinned:   pp.Pinned,
-						Peer:     &tg.PeerUser{UserID: peerTGID},
-						Messages: pp.TGIDs,
-						Pts:      int(e.Pts),
-						PtsCount: ptsCount,
-					})
-				}
-			case "read_contents":
-				var dp ptsLogDeletePayload
-				_ = json.Unmarshal([]byte(e.PayloadJSON), &dp)
-				if len(dp.TGIDs) > 0 {
-					otherUpds = append(otherUpds, &tg.UpdateReadMessagesContents{
-						Messages: dp.TGIDs,
-						Pts:      int(e.Pts),
-						PtsCount: ptsCount,
-					})
-				}
-			}
+	for _, e := range entries {
+		if int(e.Pts) > lastReplayedPts {
+			lastReplayedPts = int(e.Pts)
 		}
-	} else if req.Pts > 0 {
-		// Pre-v4.6 fallback when mtproto_pts_log has no entries for an older pts gap
-		sums, _, _ := g.store.ListDialogs(ctx, me.UID, false, "", 50)
-		for _, d := range sums {
-			if d.ChannelType != models.ChannelTypePerson {
-				continue
+		ptsCount := e.PtsCount
+		if ptsCount <= 0 {
+			ptsCount = 1
+		}
+		switch e.Kind {
+		case "new_message":
+			if e.MessageID != "" {
+				if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
+					if audit.IsRecalled && !retainRecalled {
+						continue
+					}
+					m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+					newMsgs = append(newMsgs, m)
+					collectUsersAndChats(userMap, chatMap, us, cs)
+					g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+				}
 			}
-			chKey := auditChannelKey(me.UID, d.ChannelID, models.ChannelTypePerson)
-			missed, mErr := g.store.ListChannelMessagesAfterTGID(ctx, chKey, models.ChannelTypePerson, req.Pts, 50)
-			if mErr != nil || len(missed) == 0 {
-				continue
+		case "edit_message":
+			if e.MessageID != "" {
+				if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
+					if audit.IsRecalled && !retainRecalled {
+						tgID := audit.TGMsgID
+						if tgID <= 0 {
+							tgID = g.idMap.LookupMsgID(audit.MessageID)
+						}
+						if tgID > 0 {
+							otherUpds = append(otherUpds, &tg.UpdateDeleteMessages{
+								Messages: []int{tgID},
+								Pts:      int(e.Pts),
+								PtsCount: ptsCount,
+							})
+						}
+						continue
+					}
+					m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+					otherUpds = append(otherUpds, &tg.UpdateEditMessage{
+						Message:  m,
+						Pts:      int(e.Pts),
+						PtsCount: ptsCount,
+					})
+					collectUsersAndChats(userMap, chatMap, us, cs)
+					g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+				}
 			}
-			for i := range missed {
-				m, us, cs := g.mapAuditMessage(ctx, &missed[i], me.UID)
-				newMsgs = append(newMsgs, m)
-				collectUsersAndChats(userMap, chatMap, us, cs)
-				g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+		case "delete_messages":
+			var dp ptsLogDeletePayload
+			_ = json.Unmarshal([]byte(e.PayloadJSON), &dp)
+			if len(dp.TGIDs) > 0 {
+				otherUpds = append(otherUpds, &tg.UpdateDeleteMessages{
+					Messages: dp.TGIDs,
+					Pts:      int(e.Pts),
+					PtsCount: ptsCount,
+				})
+			}
+		case "read_inbox":
+			var rp ptsLogReadPayload
+			_ = json.Unmarshal([]byte(e.PayloadJSON), &rp)
+			peerUID := rp.PeerUID
+			if peerUID == "" {
+				peerUID = e.ChannelID
+			}
+			if peerUID != "" {
+				peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
+				otherUpds = append(otherUpds, &tg.UpdateReadHistoryInbox{
+					Peer:             &tg.PeerUser{UserID: peerTGID},
+					MaxID:            rp.MaxID,
+					StillUnreadCount: 0,
+					Pts:              int(e.Pts),
+					PtsCount:         ptsCount,
+				})
+				if u, err := g.store.GetUserByUID(ctx, peerUID); err == nil && u != nil {
+					tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+					userMap[tu.ID] = tu
+				}
+			}
+		case "read_outbox":
+			var rp ptsLogReadPayload
+			_ = json.Unmarshal([]byte(e.PayloadJSON), &rp)
+			peerUID := rp.PeerUID
+			if peerUID == "" {
+				peerUID = e.ChannelID
+			}
+			if peerUID != "" {
+				peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
+				otherUpds = append(otherUpds, &tg.UpdateReadHistoryOutbox{
+					Peer:     &tg.PeerUser{UserID: peerTGID},
+					MaxID:    rp.MaxID,
+					Pts:      int(e.Pts),
+					PtsCount: ptsCount,
+				})
+				if u, err := g.store.GetUserByUID(ctx, peerUID); err == nil && u != nil {
+					tu := g.mapUser(ctx, u, me.UID, u.UID == me.UID)
+					userMap[tu.ID] = tu
+				}
+			}
+		case "pinned_messages":
+			var pp ptsLogPinPayload
+			_ = json.Unmarshal([]byte(e.PayloadJSON), &pp)
+			peerUID := pp.PeerUID
+			if peerUID == "" {
+				peerUID = e.ChannelID
+			}
+			if peerUID != "" {
+				peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
+				otherUpds = append(otherUpds, &tg.UpdatePinnedMessages{
+					Pinned:   pp.Pinned,
+					Peer:     &tg.PeerUser{UserID: peerTGID},
+					Messages: pp.TGIDs,
+					Pts:      int(e.Pts),
+					PtsCount: ptsCount,
+				})
+			}
+		case "read_contents":
+			var dp ptsLogDeletePayload
+			_ = json.Unmarshal([]byte(e.PayloadJSON), &dp)
+			if len(dp.TGIDs) > 0 {
+				otherUpds = append(otherUpds, &tg.UpdateReadMessagesContents{
+					Messages: dp.TGIDs,
+					Pts:      int(e.Pts),
+					PtsCount: ptsCount,
+				})
+			}
+		case "noforwards_toggle":
+			var np ptsLogNoForwardsPayload
+			_ = json.Unmarshal([]byte(e.PayloadJSON), &np)
+			if np.ActorUID != "" && np.PeerUID != "" {
+				svcID := np.SvcMsgID
+				if svcID <= 0 {
+					svcID = int(e.TGMsgID)
+				}
+				if upds := g.build1v1NoForwardsUpdates(ctx, me.UID, np.ActorUID, np.PeerUID, svcID, int(e.Pts), np.PrevValue, np.Enabled); upds != nil {
+					for _, u := range upds.Updates {
+						if nm, ok := u.(*tg.UpdateNewMessage); ok && nm.Message != nil {
+							newMsgs = append(newMsgs, nm.Message)
+						} else {
+							otherUpds = append(otherUpds, u)
+						}
+					}
+					collectUsersAndChats(userMap, chatMap, upds.Users, upds.Chats)
+				}
 			}
 		}
 	}
@@ -646,9 +720,22 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 		chatMap[tgCh.ID] = tgCh
 	}
 
-	// Try exact pts_log replay first
-	entries, err := g.store.ListMTProtoPtsLog(ctx, channelPtsScope(gid), int64(req.Pts), limit+1)
-	if err == nil && len(entries) > 0 && req.Pts > 0 {
+	settings, _ := g.store.GetSettings(ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+
+	// Try exact pts_log replay first; check for pruned-floor gap!
+	scopeKey := channelPtsScope(gid)
+	entries, err := g.store.ListMTProtoPtsLog(ctx, scopeKey, int64(req.Pts), limit+1)
+	minPts, logCount, floorErr := g.store.GetMTProtoPtsLogFloor(ctx, scopeKey)
+	hasLogGap := false
+	if err == nil && len(entries) > 0 && floorErr == nil && logCount > 0 {
+		firstCount := int64(maxInt(entries[0].PtsCount, 1))
+		if minPts > g.ptsBaseline()+firstCount && int64(req.Pts) < minPts-firstCount {
+			hasLogGap = true
+		}
+	}
+
+	if err == nil && len(entries) > 0 && req.Pts > 0 && !hasLogGap && (pts-req.Pts) <= 2000 {
 		hasMore := false
 		if len(entries) > limit {
 			hasMore = true
@@ -669,6 +756,9 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 			case "new_message":
 				if e.MessageID != "" {
 					if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
+						if audit.IsRecalled && !retainRecalled {
+							continue
+						}
 						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
 						if msgInRanges(m.ID, ranges) {
 							newMsgs = append(newMsgs, m)
@@ -680,6 +770,21 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 			case "edit_message":
 				if e.MessageID != "" {
 					if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
+						if audit.IsRecalled && !retainRecalled {
+							tgID := audit.TGMsgID
+							if tgID <= 0 {
+								tgID = g.idMap.LookupMsgID(audit.MessageID)
+							}
+							if tgID > 0 && msgInRanges(tgID, ranges) {
+								otherUpds = append(otherUpds, &tg.UpdateDeleteChannelMessages{
+									ChannelID: ch.ChannelID,
+									Messages:  []int{tgID},
+									Pts:       int(e.Pts),
+									PtsCount:  ptsCount,
+								})
+							}
+							continue
+						}
 						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
 						if msgInRanges(m.ID, ranges) {
 							otherUpds = append(otherUpds, &tg.UpdateEditChannelMessage{
@@ -721,99 +826,77 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 				})
 			}
 		}
+		// P0-2: When paginated (Final: false), ALWAYS set Pts to the last emitted log entry's pts
+		// so the client's follow-up request advances cleanly instead of skipping remaining pages!
 		outPts := pts
-		if hasMore && lastPts < pts {
+		if hasMore {
 			outPts = lastPts
 		}
 		return &tg.UpdatesChannelDifference{
-			Final:       !hasMore,
-			Pts:         outPts,
-			NewMessages: newMsgs,
+			Final:        !hasMore,
+			Pts:          outPts,
+			NewMessages:  newMsgs,
 			OtherUpdates: otherUpds,
-			Chats:       mapValuesChats(chatMap),
-			Users:       mapValuesUsers(userMap),
+			Chats:        mapValuesChats(chatMap),
+			Users:        mapValuesUsers(userMap),
 		}
 	}
 
-	// If gap is huge (>2000) or initial sync (req.Pts == 0), return a SPEC-COMPLIANT
-	// UpdatesChannelDifferenceTooLong with valid Dialog.Pts, Dialog.TopMessage, and DESC messages!
-	if req.Pts == 0 || (pts-req.Pts) > 2000 {
-		recent, _, _ := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
-			ChannelID:   gid,
-			ChannelType: models.ChannelTypeGroup,
-			Limit:       min(limit, 50),
-		})
-		// recent is already sorted DESC by TGMsgID (newest first)
-		var topMsgs []tg.MessageClass
-		topMsgID := 0
-		for i := range recent {
-			m, us, cs := g.mapAuditMessage(ctx, &recent[i], me.UID)
-			if i == 0 && m.ID > topMsgID {
-				topMsgID = m.ID
-			}
-			if !msgInRanges(m.ID, ranges) {
-				continue
-			}
-			topMsgs = append(topMsgs, m)
-			collectUsersAndChats(userMap, chatMap, us, cs)
-			g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+	// P0-2: NEVER pass req.Pts into ListChannelMessagesAfterTGID!
+	// For initial sync (req.Pts == 0), huge gap (>2000), empty pts_log, or pruned floor gap,
+	// return a SPEC-COMPLIANT UpdatesChannelDifferenceTooLong with valid Dialog.Pts, TopMessage, and DESC messages!
+	recent, _, _ := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
+		ChannelID:   gid,
+		ChannelType: models.ChannelTypeGroup,
+		Limit:       min(limit, 50),
+		ViewerUID:   me.UID,
+	})
+	var topMsgs []tg.MessageClass
+	topMsgID := 0
+	for i := range recent {
+		if recent[i].IsRecalled && !retainRecalled {
+			continue
 		}
-		notify := tg.PeerNotifySettings{}
-		notify.SetShowPreviews(true)
-		dlg := &tg.Dialog{
-			Peer:           &tg.PeerChannel{ChannelID: ch.ChannelID},
-			TopMessage:     topMsgID,
-			NotifySettings: notify,
+		m, us, cs := g.mapAuditMessage(ctx, &recent[i], me.UID)
+		if topMsgID == 0 && m.ID > topMsgID {
+			topMsgID = m.ID
 		}
-		dlg.SetPts(pts)
-		if readStates, rErr := g.store.GetChannelReadStates(ctx, gid, models.ChannelTypeGroup); rErr == nil {
-			if rs, ok := readStates[me.UID]; ok && rs.LastReadMsgID != "" {
-				if rid := g.idMap.LookupMsgID(rs.LastReadMsgID); rid > 0 {
-					dlg.ReadInboxMaxID = rid
+		if !msgInRanges(m.ID, ranges) {
+			continue
+		}
+		topMsgs = append(topMsgs, m)
+		collectUsersAndChats(userMap, chatMap, us, cs)
+		g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+	}
+	notify := tg.PeerNotifySettings{}
+	notify.SetShowPreviews(true)
+	dlg := &tg.Dialog{
+		Peer:           &tg.PeerChannel{ChannelID: ch.ChannelID},
+		TopMessage:     topMsgID,
+		NotifySettings: notify,
+	}
+	dlg.SetPts(pts)
+	if readStates, rErr := g.store.GetChannelReadStates(ctx, gid, models.ChannelTypeGroup); rErr == nil {
+		if rs, ok := readStates[me.UID]; ok && rs.LastReadMsgID != "" {
+			if rid := g.idMap.LookupMsgID(rs.LastReadMsgID); rid > 0 {
+				dlg.ReadInboxMaxID = rid
+			}
+		}
+		for uid, rs := range readStates {
+			if uid != me.UID && rs.LastReadMsgID != "" {
+				if rid := g.idMap.LookupMsgID(rs.LastReadMsgID); rid > dlg.ReadOutboxMaxID {
+					dlg.ReadOutboxMaxID = rid
 				}
 			}
-			for uid, rs := range readStates {
-				if uid != me.UID && rs.LastReadMsgID != "" {
-					if rid := g.idMap.LookupMsgID(rs.LastReadMsgID); rid > dlg.ReadOutboxMaxID {
-						dlg.ReadOutboxMaxID = rid
-					}
-				}
-			}
-		}
-		dlg.SetFlags()
-		return &tg.UpdatesChannelDifferenceTooLong{
-			Final:    true,
-			Dialog:   dlg,
-			Messages: topMsgs,
-			Chats:    mapValuesChats(chatMap),
-			Users:    mapValuesUsers(userMap),
 		}
 	}
-
-	// Moderate gap without pts_log entries (pre-v4.6 messages): fetch incremental messages cleanly
-	missed, mErr := g.store.ListChannelMessagesAfterTGID(ctx, gid, models.ChannelTypeGroup, req.Pts, limit)
-	if mErr == nil && len(missed) > 0 {
-		var newMsgs []tg.MessageClass
-		for i := range missed {
-			m, us, cs := g.mapAuditMessage(ctx, &missed[i], me.UID)
-			if !msgInRanges(m.ID, ranges) {
-				continue
-			}
-			newMsgs = append(newMsgs, m)
-			collectUsersAndChats(userMap, chatMap, us, cs)
-			g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
-		}
-		return &tg.UpdatesChannelDifference{
-			Final:       len(missed) < limit,
-			Pts:         pts,
-			NewMessages: newMsgs,
-			Chats:       mapValuesChats(chatMap),
-			Users:       mapValuesUsers(userMap),
-		}
-	}
-	return &tg.UpdatesChannelDifferenceEmpty{
-		Final: true,
-		Pts:   pts,
+	dlg.SetFlags()
+	return &tg.UpdatesChannelDifferenceTooLong{
+		Final:    true,
+		Dialog:   dlg,
+		Messages: topMsgs,
+		Chats:    mapValuesChats(chatMap),
+		Users:    mapValuesUsers(userMap),
 	}
 }
 

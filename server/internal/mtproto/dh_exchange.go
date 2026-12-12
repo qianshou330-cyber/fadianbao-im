@@ -40,6 +40,21 @@ var dhOfficialPrime = func() *big.Int {
 	return new(big.Int).SetBytes(raw)
 }()
 
+// dhSafetyMin = 2^(2048-64) per MTProto 2.0 DH safety specification.
+var dhSafetyMin = new(big.Int).Lsh(big.NewInt(1), 2048-64)
+
+// isSafeDHPublicValue verifies 2^(2048-64) < val < p - 2^(2048-64).
+func isSafeDHPublicValue(val, p *big.Int) bool {
+	if val == nil || p == nil {
+		return false
+	}
+	if val.Cmp(dhSafetyMin) <= 0 {
+		return false
+	}
+	upper := new(big.Int).Sub(p, dhSafetyMin)
+	return val.Cmp(upper) < 0
+}
+
 // isUnencryptedMsgsAck detects unencrypted TL_msgs_ack (0x62d6b459) packets
 // sent by Android tgnet (Handshake::sendAckRequest) during and immediately after DH exchange.
 func isUnencryptedMsgsAck(raw []byte) bool {
@@ -322,6 +337,9 @@ SendResPQ:
 			ServerNonce: d.GetServerNonce(),
 			NewNonce:    d.GetNewNonce(),
 		}
+		if innerData.Nonce != req.Nonce || innerData.ServerNonce != serverNonce {
+			return dhExchangeResult{}, wrapKeyNotFound(errors.New("pq_inner_data nonce/server_nonce mismatch"))
+		}
 	}
 
 	dhG := 3
@@ -377,8 +395,14 @@ SendResPQ:
 	if err := clientInnerData.Decode(b); err != nil {
 		return dhExchangeResult{}, wrapKeyNotFound(err)
 	}
+	if clientInnerData.Nonce != req.Nonce || clientInnerData.ServerNonce != serverNonce {
+		return dhExchangeResult{}, wrapKeyNotFound(errors.New("client_dh_inner_data nonce/server_nonce mismatch"))
+	}
 
 	gB := new(big.Int).SetBytes(clientInnerData.GB)
+	if !isSafeDHPublicValue(gB, dhOfficialPrime) {
+		return dhExchangeResult{}, wrapKeyNotFound(errors.New("unsafe g_b outside MTProto DH security range"))
+	}
 	var authKey crypto.Key
 	if !crypto.FillBytes(new(big.Int).Exp(gB, a, dhOfficialPrime), authKey[:]) {
 		return dhExchangeResult{}, wrapKeyNotFound(errors.New("auth_key is too big"))

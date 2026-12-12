@@ -1743,17 +1743,7 @@ func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
 	sys.Features.AllowVoiceCall = false
 	_ = st.UpdateSettings(context.Background(), sys)
 
-	// Seed a web session for test01 so we can verify account.resetAuthorization actually revokes it
 	u1, _ := st.GetUserByUsernameOrPhone(context.Background(), "test01")
-	_ = st.CreateSession(context.Background(), &models.UserSession{
-		SessionID:    "web-sess-to-revoke",
-		UID:          u1.UID,
-		DeviceName:   "Chrome Browser",
-		Platform:     "Web",
-		IPAddr:       "10.0.0.5",
-		CreatedAt:    time.Now(),
-		LastActiveAt: time.Now(),
-	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -1769,6 +1759,16 @@ func TestMTProto20Wave3SecurityUploadLimitsAndPolish(t *testing.T) {
 		if _, err := api1.AuthSignIn(ctx, &tg.AuthSignInRequest{PhoneNumber: "test01", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!"}); err != nil {
 			t.Fatalf("signIn: %v", err)
 		}
+		// Seed a secondary web session after primary MTProto sign-in so primary confirmed device can revoke it under P0-6
+		_ = st.CreateSession(context.Background(), &models.UserSession{
+			SessionID:    "web-sess-to-revoke",
+			UID:          u1.UID,
+			DeviceName:   "Chrome Browser",
+			Platform:     "Web",
+			IPAddr:       "10.0.0.5",
+			CreatedAt:    time.Now(),
+			LastActiveAt: time.Now(),
+		})
 
 		// P2-5: LangPack fixed strings (version tracks fdbLangPackVersion)
 		lp, err := api1.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{LangPack: "tdesktop", LangCode: "zh-hans"})
