@@ -758,7 +758,7 @@ export function mapGoSessionToApiSession(
     isCurrent: isCurrent || undefined,
     isOfficialApp: true,
     isPasswordPending: false,
-    isUnconfirmed: (!isCurrent && Boolean(s.unconfirmed)) || undefined,
+    isUnconfirmed: Boolean(s.unconfirmed) || undefined,
     deviceModel: s.device_name || '发电报客户端',
     platform: s.platform || 'Web',
     systemVersion: s.platform || 'Desktop',

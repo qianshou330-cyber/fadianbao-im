@@ -174,7 +174,7 @@ const StickerView = ({
 
   return (
     <>
-      {Boolean(thumbData) && (
+      {Boolean(thumbData) ? (
         <img
           ref={thumbRef}
           src={thumbData}
@@ -189,7 +189,12 @@ const StickerView = ({
           alt=""
           draggable={false}
         />
-      )}
+      ) : (Boolean(sharedCanvasRef) && (
+        <span
+          className={buildClassName(styles.thumb, thumbClassName, 'sticker-media')}
+          aria-hidden="true"
+        />
+      ))}
       {shouldRenderFullMedia && (isLottie ? (
         <AnimatedSticker
           ref={fullMediaRef as ElementRef<HTMLDivElement>}

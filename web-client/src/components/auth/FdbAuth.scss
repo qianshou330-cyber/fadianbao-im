@@ -554,8 +554,16 @@
 
 .theme-dark {
   .FdbAuth {
-    background: var(--color-background, #18191d);
-    color: var(--color-text, #f3f4f6);
+    --color-background: #18191d;
+    --color-background-secondary: #23252b;
+    --color-chat-hover: #2d3038;
+    --color-text: #f3f4f6;
+    --color-text-secondary: #9ca3af;
+    --color-borders: #323640;
+    --color-borders-input: #353944;
+    --color-placeholders: #6b7280;
+    background: #18191d;
+    color: #f3f4f6;
   }
 
   .FdbAuth__subtitle,
