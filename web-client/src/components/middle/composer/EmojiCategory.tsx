@@ -36,7 +36,7 @@ const EmojiChunk = memo(({
   names, allEmojis, observeIntersection, forceRender, height, className, dir, onEmojiSelect,
 }: ChunkProps) => {
   const chunkRef = useRef<HTMLDivElement>();
-  const isChunkIntersecting = useIsIntersecting(chunkRef, observeIntersection);
+  const isChunkIntersecting = useIsIntersecting(chunkRef, forceRender ? undefined : observeIntersection);
   const visible = forceRender || isChunkIntersecting;
 
   return (
@@ -124,7 +124,7 @@ const EmojiCategory = ({
             names={chunkNames}
             allEmojis={allEmojis}
             observeIntersection={observeIntersection}
-            forceRender={isIntersecting && chunkIdx === 0}
+            forceRender={shouldRenderContent}
             height={chunkHeight}
             className={containerClassName}
             dir={dir}
