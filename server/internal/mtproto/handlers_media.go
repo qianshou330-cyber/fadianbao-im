@@ -781,6 +781,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				}
 				g.setMediaDims(existing.FileID, w, h)
 				g.putMediaFileCache(existing)
+				_ = g.idMap.FileID(existing.FileID)
 				committed = true
 				return existing, w, h, nil
 			}
@@ -915,6 +916,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		}
 		g.setMediaDims(mf.FileID, w, h)
 		g.putMediaFileCache(mf)
+		_ = g.idMap.FileID(mf.FileID)
 		if g.apiSrv != nil {
 			g.apiSrv.SyncMediaFileToOSS(ctx, mf)
 		}
