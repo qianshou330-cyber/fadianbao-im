@@ -5437,7 +5437,9 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, originSessionKey sessio
 func (g *Gateway) markReadAndNotify(ctx context.Context, originSessionKey sessionKey, me *models.User, rp *resolvedPeer, maxID int) (bool, int) {
 	// v4.6.4: Always clear manual "mark as unread" badge when user marks history read!
 	if rp != nil && rp.TargetID != "" {
-		_ = g.store.ClearChannelMarkedUnread(ctx, me.UID, rp.TargetID, rp.ChannelType)
+		if err := g.store.ClearChannelMarkedUnread(ctx, me.UID, rp.TargetID, rp.ChannelType); err != nil {
+			log.Printf("[mtproto] ClearChannelMarkedUnread uid=%s ch=%s type=%d err=%v", me.UID, rp.TargetID, rp.ChannelType, err)
+		}
 	}
 	goMsgID := g.idMap.ResolveGoMsgID(maxID)
 	if goMsgID == "" {

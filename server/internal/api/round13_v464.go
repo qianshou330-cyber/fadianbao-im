@@ -192,7 +192,7 @@ func ValidateEntityList(rawEntities []any, text string) (string, string) {
 		} else {
 			length = intFromAny(m["l"])
 		}
-		if offset < 0 || length <= 0 || (textLen16 > 0 && offset+length > textLen16) || (textLen16 == 0 && length > 0) {
+		if offset < 0 || length <= 0 || offset > textLen16 || length > textLen16-offset {
 			return "MESSAGE_TOO_LONG", "消息实体 offset/length 越界"
 		}
 		rawType := m["type"]

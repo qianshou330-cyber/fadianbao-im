@@ -2123,7 +2123,9 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	advancedPeerMax := false
 	if req.ChannelID != "" {
 		// Always clear manual "mark as unread" badge when user reads the chat!
-		_ = s.store.ClearChannelMarkedUnread(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
+		if err := s.store.ClearChannelMarkedUnread(r.Context(), claims.UID, req.ChannelID, req.ChannelType); err != nil {
+			log.Printf("[read] ClearChannelMarkedUnread uid=%s ch=%s type=%d err=%v", claims.UID, req.ChannelID, req.ChannelType, err)
+		}
 	}
 	if req.ChannelID != "" && lastMsgID != "" {
 		// Always update caller's own inbox read watermark so unread badges clear even when read receipts are disabled!

@@ -127,7 +127,7 @@ func (s *PostgresStore) ClearChannelMarkedUnread(ctx context.Context, userUID, c
 		return nil
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE channel_prefs
+		UPDATE user_channel_prefs
 		SET marked_unread = FALSE, updated_at = NOW()
 		WHERE user_uid = $1 AND channel_id = $2 AND channel_type = $3 AND marked_unread = TRUE
 	`, userUID, channelID, int(channelType))
