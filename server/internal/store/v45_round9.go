@@ -342,6 +342,9 @@ func (m *MemoryStore) UpdateMediaFileMetadata(_ context.Context, mf *models.Medi
 	if mf.StorageKey != "" {
 		existing.StorageKey = mf.StorageKey
 	}
+	if mf.TranscodedKey != "" {
+		existing.TranscodedKey = mf.TranscodedKey
+	}
 	if mf.ThumbKey != "" {
 		existing.ThumbKey = mf.ThumbKey
 	}
@@ -350,6 +353,9 @@ func (m *MemoryStore) UpdateMediaFileMetadata(_ context.Context, mf *models.Medi
 	}
 	if mf.PosterKey != "" {
 		existing.PosterKey = mf.PosterKey
+	}
+	if mf.OSSSynced {
+		existing.OSSSynced = true
 	}
 	if mf.ThumbDataURI != "" {
 		existing.ThumbDataURI = mf.ThumbDataURI
@@ -478,8 +484,13 @@ func (s *PostgresStore) AddGroupBan(ctx context.Context, groupID, uid string) er
 	if groupID == "" || uid == "" {
 		return nil
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var raw string
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(banned_uids_json, '[]') FROM groups WHERE group_id = $1`, groupID).Scan(&raw)
+	err = tx.QueryRow(ctx, `SELECT COALESCE(banned_uids_json, '[]') FROM groups WHERE group_id = $1 FOR UPDATE`, groupID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -492,16 +503,23 @@ func (s *PostgresStore) AddGroupBan(ctx context.Context, groupID, uid string) er
 	}
 	set[uid] = struct{}{}
 	encoded, _ := json.Marshal(sortedKeys(set))
-	_, err = s.pool.Exec(ctx, `UPDATE groups SET banned_uids_json = $2 WHERE group_id = $1`, groupID, string(encoded))
-	return err
+	if _, err = tx.Exec(ctx, `UPDATE groups SET banned_uids_json = $2 WHERE group_id = $1`, groupID, string(encoded)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) RemoveGroupBan(ctx context.Context, groupID, uid string) error {
 	if groupID == "" || uid == "" {
 		return nil
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var raw string
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(banned_uids_json, '[]') FROM groups WHERE group_id = $1`, groupID).Scan(&raw)
+	err = tx.QueryRow(ctx, `SELECT COALESCE(banned_uids_json, '[]') FROM groups WHERE group_id = $1 FOR UPDATE`, groupID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -519,8 +537,10 @@ func (s *PostgresStore) RemoveGroupBan(ctx context.Context, groupID, uid string)
 		list = []string{}
 	}
 	encoded, _ := json.Marshal(list)
-	_, err = s.pool.Exec(ctx, `UPDATE groups SET banned_uids_json = $2 WHERE group_id = $1`, groupID, string(encoded))
-	return err
+	if _, err = tx.Exec(ctx, `UPDATE groups SET banned_uids_json = $2 WHERE group_id = $1`, groupID, string(encoded)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) IsGroupBanned(ctx context.Context, groupID, uid string) bool {
@@ -697,17 +717,19 @@ func (s *PostgresStore) UpdateMediaFileMetadata(ctx context.Context, mf *models.
 		    size_bytes = CASE WHEN $3 > 0 THEN $3 ELSE size_bytes END,
 		    sha256 = CASE WHEN $4 <> '' THEN $4 ELSE sha256 END,
 		    storage_key = CASE WHEN $5 <> '' THEN $5 ELSE storage_key END,
-		    thumb_key = CASE WHEN $6 <> '' THEN $6 ELSE thumb_key END,
-		    preview_key = CASE WHEN $7 <> '' THEN $7 ELSE preview_key END,
-		    poster_key = CASE WHEN $8 <> '' THEN $8 ELSE poster_key END,
-		    thumb_data_uri = CASE WHEN $9 <> '' THEN $9 ELSE thumb_data_uri END,
-		    width = CASE WHEN $10 > 0 THEN $10 ELSE width END,
-		    height = CASE WHEN $11 > 0 THEN $11 ELSE height END,
-		    duration_ms = CASE WHEN $12 > 0 THEN $12 ELSE duration_ms END,
-		    faststart_ready = faststart_ready OR $13
+		    transcoded_key = CASE WHEN $6 <> '' THEN $6 ELSE transcoded_key END,
+		    thumb_key = CASE WHEN $7 <> '' THEN $7 ELSE thumb_key END,
+		    preview_key = CASE WHEN $8 <> '' THEN $8 ELSE preview_key END,
+		    poster_key = CASE WHEN $9 <> '' THEN $9 ELSE poster_key END,
+		    thumb_data_uri = CASE WHEN $10 <> '' THEN $10 ELSE thumb_data_uri END,
+		    width = CASE WHEN $11 > 0 THEN $11 ELSE width END,
+		    height = CASE WHEN $12 > 0 THEN $12 ELSE height END,
+		    duration_ms = CASE WHEN $13 > 0 THEN $13 ELSE duration_ms END,
+		    faststart_ready = faststart_ready OR $14,
+		    oss_synced = oss_synced OR $15
 		WHERE file_id = $1
-	`, mf.FileID, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey,
+	`, mf.FileID, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey, mf.TranscodedKey,
 		mf.ThumbKey, mf.PreviewKey, mf.PosterKey, mf.ThumbDataURI,
-		mf.Width, mf.Height, mf.DurationMS, mf.FastStartReady)
+		mf.Width, mf.Height, mf.DurationMS, mf.FastStartReady, mf.OSSSynced)
 	return err
 }

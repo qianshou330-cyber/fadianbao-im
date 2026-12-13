@@ -496,8 +496,8 @@ func TestRound3TierSFeaturesS1ToS9(t *testing.T) {
 	if !hasDiceCfg || !hasPinnedLimit {
 		t.Fatalf("missing emojies_send_dice (%v) or dialogs_pinned_limit_default (%v) in AppConfig", hasDiceCfg, hasPinnedLimit)
 	}
-	if !gw.mapUser(ctx, u1, u1.UID, true).Premium {
-		t.Fatalf("expected Premium=true for self user in mapUser")
+	if gw.mapUser(ctx, u1, u1.UID, true).Premium {
+		t.Fatalf("expected Premium=false (fake Premium removed in Round 12) for self user in mapUser")
 	}
 	ceDocsRes, err := callRPC(t, gw, sess1, &tg.MessagesGetCustomEmojiDocumentsRequest{DocumentID: []int64{909001}})
 	if err != nil || len(ceDocsRes.(*tg.DocumentClassVector).Elems) != 1 {

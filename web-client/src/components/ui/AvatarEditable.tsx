@@ -17,66 +17,11 @@ import useMedia from '../../hooks/useMedia';
 import Icon from '../common/icons/Icon';
 import AvatarEditor from './AvatarEditor';
 import OptimizedVideo from './OptimizedVideo';
+import VideoAvatarTrimModal from './VideoAvatarTrimModal';
 
 import './AvatarEditable.scss';
 
-const MAX_VIDEO_AVATAR_BYTES = 20 * 1024 * 1024;
-
-async function extractVideoAvatarCover(videoFile: File): Promise<File> {
-  const objectUrl = URL.createObjectURL(videoFile);
-  try {
-    const video = document.createElement('video');
-    video.muted = true;
-    video.playsInline = true;
-    video.preload = 'auto';
-    video.src = objectUrl;
-
-    await new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('timeout')), 5000);
-      video.onloadeddata = () => {
-        window.clearTimeout(timeout);
-        resolve();
-      };
-      video.onerror = () => {
-        window.clearTimeout(timeout);
-        reject(new Error('decode_error'));
-      };
-    });
-
-    const side = Math.min(640, Math.max(160, Math.min(video.videoWidth || 512, video.videoHeight || 512)));
-    const canvas = document.createElement('canvas');
-    canvas.width = side;
-    canvas.height = side;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      const vw = video.videoWidth || side;
-      const vh = video.videoHeight || side;
-      const crop = Math.min(vw, vh);
-      const sx = (vw - crop) / 2;
-      const sy = (vh - crop) / 2;
-      ctx.drawImage(video, sx, sy, crop, crop, 0, 0, side, side);
-    }
-
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
-    if (blob) {
-      return new File([blob], 'avatar-cover.jpg', { type: 'image/jpeg' });
-    }
-  } catch {
-    // Fallback to a clean dark placeholder JPEG if browser cannot decode the frame locally
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-  const fallbackCanvas = document.createElement('canvas');
-  fallbackCanvas.width = 256;
-  fallbackCanvas.height = 256;
-  const fctx = fallbackCanvas.getContext('2d');
-  if (fctx) {
-    fctx.fillStyle = '#3390ec';
-    fctx.fillRect(0, 0, 256, 256);
-  }
-  const fallbackBlob = await new Promise<Blob | null>((resolve) => fallbackCanvas.toBlob(resolve, 'image/jpeg', 0.85));
-  return new File([fallbackBlob || videoFile], 'avatar-cover.jpg', { type: 'image/jpeg' });
-}
+const MAX_VIDEO_AVATAR_BYTES = 100 * 1024 * 1024;
 
 interface OwnProps {
   title?: string;
@@ -107,6 +52,7 @@ const AvatarEditable = ({
   onChange,
 }: OwnProps) => {
   const [selectedFile, setSelectedFile] = useState<File | undefined>();
+  const [trimVideoFile, setTrimVideoFile] = useState<File | undefined>();
   const [selectedAvatar, setSelectedAvatar] = useState<SelectedAvatar | undefined>();
 
   const lang = useLang();
@@ -133,6 +79,7 @@ const AvatarEditable = ({
 
   const handleAvatarChange = useLastCallback((avatar: ApiAvatarUpload) => {
     setSelectedFile(undefined);
+    setTrimVideoFile(undefined);
     setSelectedAvatar({
       blobUrl: URL.createObjectURL(avatar.file),
       videoUrl: avatar.video && URL.createObjectURL(avatar.video),
@@ -156,14 +103,10 @@ const AvatarEditable = ({
     if (isVideoFile) {
       const canUseMediaEditor = SUPPORTED_VIDEO_CONTENT_TYPES.has(picked.type)
         && typeof VideoEncoder !== 'undefined';
-      if (!canUseMediaEditor && picked.size <= MAX_VIDEO_AVATAR_BYTES) {
-        void extractVideoAvatarCover(picked).then((coverFile) => {
-          handleAvatarChange({
-            file: coverFile,
-            video: picked,
-            videoStartTs: 0,
-          });
-        });
+      if (!canUseMediaEditor) {
+        if (picked.size <= MAX_VIDEO_AVATAR_BYTES) {
+          setTrimVideoFile(picked);
+        }
         return;
       }
     }
@@ -177,6 +120,10 @@ const AvatarEditable = ({
 
   const handleModalClose = useCallback(() => {
     setSelectedFile(undefined);
+  }, []);
+
+  const handleTrimModalClose = useCallback(() => {
+    setTrimVideoFile(undefined);
   }, []);
 
   const labelClassName = buildClassName(
@@ -222,6 +169,12 @@ const AvatarEditable = ({
         isOwn={isOwn}
         onChange={handleAvatarChange}
         onClose={handleModalClose}
+      />
+      <VideoAvatarTrimModal
+        file={trimVideoFile}
+        isForForum={isForForum}
+        onConfirm={handleAvatarChange}
+        onClose={handleTrimModalClose}
       />
     </div>
   );

@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,8 +19,30 @@ import (
 	"github.com/coder/websocket"
 )
 
+// realIPNetConn wraps websocket.NetConn so MTProto handlers see the true client IP
+// extracted via trusted proxy headers instead of 127.0.0.1 / proxy loopback.
+type realIPNetConn struct {
+	net.Conn
+	remoteAddr net.Addr
+}
+
+func (c *realIPNetConn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
+	return c.Conn.RemoteAddr()
+}
+
+type staticIPAddr string
+
+func (a staticIPAddr) Network() string { return "tcp" }
+func (a staticIPAddr) String() string  { return string(a) }
+
 func main() {
 	cfg := config.Load()
+	if strings.TrimSpace(cfg.JWTSecret) == "" || cfg.JWTSecret == "fadianbao-dev-secret-change-in-production" {
+		log.Println("WARNING: JWT_SECRET is using the built-in development default! Set a strong random JWT_SECRET in production.")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -74,14 +98,19 @@ func main() {
 			log.Fatalf("init MTProto 2.0 gateway failed: %v", err)
 		}
 		srv.SetMTProtoOnlineCounter(gw.OnlineUserCount)
+		srv.SetQRLoginBridge(gw)
 		srv.SetInspectorHooks(api.InspectorHooks{
-			CheckBuiltinStickers: gw.CheckBuiltinStickersIntegrity,
-			ReloadIDMap:          gw.ReloadIDMap,
-			RefreshRoutes:        gw.ReloadSignedRoutesNow,
-			SweepUploadTemps:     gw.SweepStaleUploadsNow,
-			DeterministicFileID:  mtproto.DeterministicFileID,
+			CheckBuiltinStickers:     gw.CheckBuiltinStickersIntegrity,
+			ReloadIDMap:              gw.ReloadIDMap,
+			RefreshRoutes:            gw.ReloadSignedRoutesNow,
+			SweepUploadTemps:         gw.SweepStaleUploadsNow,
+			DeterministicFileID:      mtproto.DeterministicFileID,
+			ProbeMTProtoFraming:      mtproto.ProbeMTProtoFramingLoopback,
+			ProbeTextParity:          gw.ProbeTextParity,
+			ProbeReconnectDeviceMeta: gw.ProbeReconnectDeviceMeta,
 		})
 		srv.SetMTProtoWSHandler(func(w http.ResponseWriter, r *http.Request) {
+			clientIP := srv.ClientIPFromRequest(r)
 			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 				InsecureSkipVerify: true,
 			})
@@ -89,7 +118,14 @@ func main() {
 				return
 			}
 			c.SetReadLimit(16 << 20)
-			netConn := websocket.NetConn(ctx, c, websocket.MessageBinary)
+			var netConn net.Conn = websocket.NetConn(ctx, c, websocket.MessageBinary)
+			if clientIP != "" {
+				addrStr := clientIP
+				if strings.Contains(clientIP, ":") && !strings.HasPrefix(clientIP, "[") {
+					addrStr = "[" + clientIP + "]"
+				}
+				netConn = &realIPNetConn{Conn: netConn, remoteAddr: staticIPAddr(addrStr + ":0")}
+			}
 			gw.HandleRawConn(ctx, netConn)
 		})
 		go gw.StartRouteReloader(ctx)
@@ -111,13 +147,14 @@ func main() {
 	go srv.StartScheduler(ctx)
 	go srv.StartExpirySweeper(ctx)
 	go srv.StartInspectorLoop(ctx)
+	go srv.StartLocalMediaCacheEvictionLoop(ctx)
 
 	go func() {
 		engine := "builtin-ws"
 		if cfg.WuKongAPIURL != "" {
 			engine = "wukongim:" + cfg.WuKongAPIURL
 		}
-		log.Printf("发电报 im-api v4.6.2 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws MTProtoWS=/mtproto-ws SeedTests=%v)",
+		log.Printf("发电报 im-api v4.6.3 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws MTProtoWS=/mtproto-ws SeedTests=%v)",
 			cfg.Port, cfg.ClusterID, engine, cfg.MTProtoListenAddr, cfg.SeedTestAccounts)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)

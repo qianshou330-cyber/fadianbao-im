@@ -8,28 +8,34 @@ const MSG_TYPE_LABELS: Record<string, string> = {
   '2': '[图片]',
   image: '[图片]',
   photo: '[图片]',
-  '3': '[语音]',
-  voice: '[语音]',
-  audio: '[音频]',
-  '4': '[视频]',
-  video: '[视频]',
-  '5': '[文件]',
+  '3': '[文件]',
   file: '[文件]',
   document: '[文件]',
-  '6': '[位置]',
-  location: '[位置]',
+  '4': '[语音]',
+  voice: '[语音]',
+  audio: '[音频]',
+  '5': '[投票]',
+  poll: '[投票]',
+  '6': '[合并转发]',
+  merged_forward: '[合并转发]',
+  forward: '[合并转发]',
   '7': '[贴纸]',
   sticker: '[贴纸]',
+  '8': '[相册]',
+  album: '[相册]',
+  '9': '[视频]',
+  video: '[视频]',
+  video_note: '[视频消息]',
   gif: '[动图 GIF]',
-  '8': '[通话记录]',
+  '10': '[通话记录]',
   call: '[通话记录]',
-  '9': '[系统消息]',
-  system: '[系统消息]',
-  '10': '[投票]',
-  poll: '[投票]',
   '11': '[待办清单]',
   todo: '[待办清单]',
-  '12': '[名片]',
+  checklist: '[待办清单]',
+  '12': '[骰子]',
+  dice: '[骰子]',
+  location: '[位置]',
+  system: '[系统消息]',
   contact: '[名片]',
 };
 
@@ -38,7 +44,14 @@ function extractText(payloadJson: string, fallbackType?: number): string {
     const p = JSON.parse(payloadJson || '{}');
     const rawType = p.type ?? p.msg_type ?? fallbackType;
     const typeKey = rawType !== undefined && rawType !== null ? String(rawType).toLowerCase() : '';
-    const typeLabel = MSG_TYPE_LABELS[typeKey] || '[媒体/消息]';
+    const mt = String(p.mime_type || p.mimeType || '').toLowerCase();
+    const isGif =
+      Boolean(p.is_gif || p.isGif) ||
+      String(p.kind || '').toLowerCase() === 'gif' ||
+      mt.startsWith('image/gif');
+    const typeLabel = isGif && (typeKey === '9' || typeKey === 'video' || typeKey === 'gif' || !typeKey)
+      ? '[动图 GIF]'
+      : (MSG_TYPE_LABELS[typeKey] || '[媒体/消息]');
 
     const snippet = String(
       p.text
@@ -52,16 +65,17 @@ function extractText(payloadJson: string, fallbackType?: number): string {
       || '',
     ).trim();
     const fileName = String(p.file_name || p.fileName || p.filename || '').trim();
-    const emoji = String(p.emoji || '').trim();
+    const emoji = String(p.emoji || p.emoticon || '').trim();
 
     if (snippet && typeKey && typeKey !== '1' && typeKey !== 'text') {
       return `${typeLabel} ${snippet}`;
     }
     if (snippet) return snippet;
     if (fileName) return `${typeLabel} ${fileName}`;
-    if (emoji && (typeKey === '7' || typeKey === 'sticker')) return `${typeLabel} ${emoji}`;
-    if (p.mime_type) {
-      const mt = String(p.mime_type).toLowerCase();
+    if (emoji && (typeKey === '7' || typeKey === 'sticker' || typeKey === '12' || typeKey === 'dice')) {
+      return `${typeLabel} ${emoji}`;
+    }
+    if (mt) {
       if (mt.startsWith('image/gif')) return '[动图 GIF]';
       if (mt.startsWith('image/')) return '[图片]';
       if (mt.startsWith('video/')) return '[视频]';
@@ -216,7 +230,7 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
                     )}
                   </td>
                   <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">
-                    {new Date(m.created_at).toLocaleString()}
+                    {new Date(m.created_at).toLocaleString('zh-CN')}
                   </td>
                 </tr>
               ))}

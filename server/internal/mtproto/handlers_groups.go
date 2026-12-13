@@ -160,9 +160,47 @@ func (g *Gateway) isGroupManager(ctx context.Context, grp *models.Group, me *mod
 	return g.store.IsGroupAdminOrOwner(ctx, grp.GroupID, me.UID)
 }
 
+// hasGroupAdminRight enforces granular Telegram ChatAdminRights for group admins while granting
+// full authority to the group owner and system admins (and preserving default rights for legacy
+// admins whose AdminRights map is empty).
+func (g *Gateway) hasGroupAdminRight(ctx context.Context, grp *models.Group, me *models.User, right string) bool {
+	if grp == nil || me == nil {
+		return false
+	}
+	if grp.OwnerUID == me.UID || models.IsAdminRole(me.Role) {
+		return true
+	}
+	if g.store == nil {
+		return false
+	}
+	info, err := g.store.GetGroupMemberInfo(ctx, grp.GroupID, me.UID)
+	if err != nil || info == nil {
+		return false
+	}
+	if info.Role == "owner" {
+		return true
+	}
+	if info.Role != "admin" {
+		return false
+	}
+	if len(info.AdminRights) == 0 {
+		return true
+	}
+	if right == "" {
+		return true
+	}
+	return info.AdminRights[right]
+}
+
 func extractInviteSlug(link string) string {
 	s := strings.TrimSpace(link)
-	for _, prefix := range []string{"https://fdb.im/+", "http://fdb.im/+", "https://t.me/+", "http://t.me/+", "https://fadianbao.local/+", "+"} {
+	for _, prefix := range []string{
+		"https://aiwl2027.com/join/", "http://aiwl2027.com/join/",
+		"https://aiwl2027.com/+", "http://aiwl2027.com/+",
+		"https://fdb.im/+", "http://fdb.im/+",
+		"https://t.me/+", "http://t.me/+",
+		"https://fadianbao.local/+", "+",
+	} {
 		if strings.HasPrefix(s, prefix) {
 			s = strings.TrimPrefix(s, prefix)
 			break
@@ -180,7 +218,7 @@ func (g *Gateway) mapGroupInvite(ctx context.Context, inv *models.GroupInvite) *
 		Revoked:       inv.IsRevoked,
 		Permanent:     inv.IsPermanent,
 		RequestNeeded: inv.RequestNeeded,
-		Link:          "https://fdb.im/+" + inv.Slug,
+		Link:          "https://aiwl2027.com/join/" + inv.Slug,
 		AdminID:       g.idMap.UserID(ctx, g.store, inv.CreatorUID),
 		Date:          int(inv.CreatedAt.Unix()),
 	}
@@ -613,7 +651,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		avatarURL := ""
@@ -627,11 +665,16 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				if err != nil {
 					return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
 				}
-				_ = g.idMap.FileID(vmf.FileID)
-				videoFileID = vmf.FileID
-				avatarURL = "/api/v1/media/" + vmf.FileID
 				if ts, ok := ph.GetVideoStartTs(); ok && ts > 0 {
 					videoStartTS = ts
+				}
+				g.ensureNormalizedVideoAvatar(r.ctx, vmf, videoStartTS)
+				_ = g.idMap.FileID(vmf.FileID)
+				videoFileID = vmf.FileID
+				if vmf.PosterKey != "" {
+					avatarURL = "/api/v1/media/" + vmf.FileID + "/poster"
+				} else {
+					avatarURL = "/api/v1/media/" + vmf.FileID
 				}
 			}
 			if fObj, ok := ph.GetFile(); ok && fObj != nil {
@@ -686,7 +729,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "ban_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		targetRP, err := g.resolveInputPeer(r.ctx, me, req.Participant)
@@ -695,6 +738,11 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		if targetRP.TargetID == grp.OwnerUID {
 			return nil, true, tgerr.New(403, "USER_CREATOR")
+		}
+		if grp.OwnerUID != me.UID && !models.IsAdminRole(me.Role) {
+			if targetInfo, _ := g.store.GetGroupMemberInfo(r.ctx, gid, targetRP.TargetID); targetInfo != nil && (targetInfo.Role == "admin" || targetInfo.Role == "owner") {
+				return nil, true, tgerr.New(403, "USER_ADMIN_INVALID")
+			}
 		}
 		if req.BannedRights.ViewMessages {
 			// Kick / ban from group: persist ban list and remove from live hub immediately
@@ -727,6 +775,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		grpAfter, _ := g.store.GetGroup(r.ctx, gid)
 		var chats []tg.ChatClass
 		if grpAfter != nil {
+			g.broadcastChannelUpdate(r.ctx, grpAfter)
 			chats = append(chats, g.mapChannel(r.ctx, grpAfter, me.UID))
 		}
 		return &tg.Updates{
@@ -754,7 +803,8 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if grp.OwnerUID != me.UID && !models.IsAdminRole(me.Role) {
+		isTopAuth := grp.OwnerUID == me.UID || models.IsAdminRole(me.Role)
+		if !isTopAuth && !g.hasGroupAdminRight(r.ctx, grp, me, "add_admins") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		var targetUID string
@@ -768,6 +818,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		if targetUID == "" {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		if targetUID == grp.OwnerUID && !isTopAuth {
+			return nil, true, tgerr.New(403, "USER_CREATOR")
 		}
 		ar := req.AdminRights
 		hasAny := ar.ChangeInfo || ar.PostMessages || ar.EditMessages || ar.DeleteMessages ||
@@ -793,9 +846,20 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			"other":           ar.Other,
 			"manage_topics":   ar.ManageTopics,
 		}
+		if !isTopAuth {
+			if targetInfo, _ := g.store.GetGroupMemberInfo(r.ctx, gid, targetUID); targetInfo != nil && targetInfo.Role == "admin" && targetInfo.PromotedBy != me.UID {
+				return nil, true, tgerr.New(403, "USER_ADMIN_INVALID")
+			}
+			for rk, granted := range rights {
+				if granted && !g.hasGroupAdminRight(r.ctx, grp, me, rk) {
+					return nil, true, tgerr.New(403, "RIGHT_FORBIDDEN")
+				}
+			}
+		}
 		if err := g.store.SetGroupAdmin(r.ctx, gid, targetUID, me.UID, role, rights, strings.TrimSpace(req.Rank)); err != nil {
 			return nil, true, tgerr.New(500, "ADMIN_EDIT_FAILED")
 		}
+		g.broadcastChannelUpdate(r.ctx, grp)
 		ch := g.mapChannel(r.ctx, grp, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
@@ -1303,19 +1367,50 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if err != nil || grp == nil {
 				return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 			}
-			if !g.isGroupManager(r.ctx, grp, me) {
+			if !g.hasGroupAdminRight(r.ctx, grp, me, "delete_messages") {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
 			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
 			chPts := g.logChannelPtsDelete(r.ctx, rp.ChannelKey, delTGIDs, 1)
+			chID := g.idMap.GroupID(r.ctx, g.store, grp.GroupID)
+			if len(delTGIDs) > 0 {
+				if memberUIDs, err := g.store.ListGroupMemberUIDs(r.ctx, grp.GroupID); err == nil && len(memberUIDs) > 0 {
+					g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+						return &tg.Updates{
+							Updates: []tg.UpdateClass{&tg.UpdateDeleteChannelMessages{ChannelID: chID, Messages: delTGIDs, Pts: chPts, PtsCount: 1}},
+							Date:    int(time.Now().Unix()),
+						}
+					})
+				}
+			}
+			if g.hub != nil {
+				evPayload, _ := json.Marshal(map[string]any{"channel_id": grp.GroupID, "channel_type": models.ChannelTypeGroup, "actor_uid": me.UID})
+				g.hub.PushToGroupOnline(grp.GroupID, "", wshub.Event{
+					Type:        "history.cleared",
+					ChannelID:   grp.GroupID,
+					ChannelType: models.ChannelTypeGroup,
+					FromUID:     me.UID,
+					Payload:     evPayload,
+					Timestamp:   time.Now().UnixMilli(),
+				})
+			}
 			return &tg.MessagesAffectedHistory{
 				Pts:      chPts,
 				PtsCount: 1,
 				Offset:   0,
 			}, true, nil
 		}
-		// P1-5: In 1v1 DM, unless Revoke==true (clear for both), set a per-user clear watermark so peer's chat history is NEVER wiped!
-		if req.Revoke {
+		// P1-5 + Round 12: In 1v1 DM, enforce anti-recall policy on Revoke==true (hide_member_revoke prevents non-admin from wiping peer's history!).
+		revokeAllowed := req.Revoke
+		if revokeAllowed {
+			settings, _ := g.store.GetSettings(r.ctx)
+			mode := models.EffectiveAntiRecallMode(settings)
+			isAdmin := models.IsAdminRole(me.Role)
+			if !isAdmin && mode != models.AntiRecallModeAllowNormal {
+				revokeAllowed = false
+			}
+		}
+		if revokeAllowed {
 			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
 			peerUID := rp.TargetID
 			if peerUID != "" && peerUID != me.UID {
@@ -1326,6 +1421,17 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 							Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: pPts, PtsCount: 1}},
 							Date:    int(time.Now().Unix()),
 						}
+					})
+				}
+				if g.hub != nil {
+					evPayload, _ := json.Marshal(map[string]any{"channel_id": rp.ChannelKey, "channel_type": models.ChannelTypePerson, "actor_uid": me.UID, "revoke": true})
+					g.hub.PushToUIDs([]string{peerUID, me.UID}, wshub.Event{
+						Type:        "history.cleared",
+						ChannelID:   rp.ChannelKey,
+						ChannelType: models.ChannelTypePerson,
+						FromUID:     me.UID,
+						Payload:     evPayload,
+						Timestamp:   time.Now().UnixMilli(),
 					})
 				}
 			}
@@ -1371,7 +1477,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, gid, models.ChannelTypeGroup) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "delete_messages") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		existingMsgs, _ := g.store.ListChannelMessages(r.ctx, gid, models.ChannelTypeGroup, 200)
@@ -1394,6 +1500,25 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				Messages:  delTGIDs,
 				Pts:       chPts,
 				PtsCount:  1,
+			})
+			if memberUIDs, err := g.store.ListGroupMemberUIDs(r.ctx, gid); err == nil && len(memberUIDs) > 0 {
+				g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: upds,
+						Date:    int(time.Now().Unix()),
+					}
+				})
+			}
+		}
+		if g.hub != nil {
+			evPayload, _ := json.Marshal(map[string]any{"channel_id": gid, "channel_type": models.ChannelTypeGroup, "actor_uid": me.UID})
+			g.hub.PushToGroupOnline(gid, "", wshub.Event{
+				Type:        "history.cleared",
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+				FromUID:     me.UID,
+				Payload:     evPayload,
+				Timestamp:   time.Now().UnixMilli(),
 			})
 		}
 		return &tg.Updates{

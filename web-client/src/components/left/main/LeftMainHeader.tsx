@@ -284,7 +284,6 @@ const LeftMainHeader = ({
             canShow={withStoryToggler}
           />
         </SearchInput>
-        {isCurrentUserPremium && <StatusButton />}
         {hasPasscode && (
           <Button
             round
@@ -293,7 +292,7 @@ const LeftMainHeader = ({
             color="translucent"
             ariaLabel={lockScreenLabel}
             onClick={handleLockScreen}
-            className={buildClassName(!isCurrentUserPremium && 'extra-spacing')}
+            className="extra-spacing"
             iconName="unlock"
           />
         )}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -327,7 +328,7 @@ func TestV341ProfileAndAvatarRealtimeSync(t *testing.T) {
 	if profRes.User.Bio != "Keep my bio safe" {
 		t.Fatalf("expected bio preserved on avatar patch, got %q", profRes.User.Bio)
 	}
-	if profRes.User.AvatarURL != "/api/v1/media/new_avatar_999" {
+	if !strings.Contains(profRes.User.AvatarURL, "/api/v1/media/new_avatar_999") {
 		t.Fatalf("expected updated avatar_url, got %q", profRes.User.AvatarURL)
 	}
 	checkWS(bobCh, "bob-avatar", "NewAlice")

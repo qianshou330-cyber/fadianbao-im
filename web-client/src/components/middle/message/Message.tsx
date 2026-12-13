@@ -1928,7 +1928,7 @@ const Message = ({
                   observeIntersectionForPlaying={observeIntersectionForPlaying}
                 />
               )}
-              {!asForwarded && !senderEmojiStatus && senderIsPremium && <StarIcon />}
+              {false && !asForwarded && !senderEmojiStatus && senderIsPremium && <StarIcon />}
               {senderPeer?.fakeType && <FakeIcon fakeType={senderPeer.fakeType} />}
             </span>
           </span>
@@ -2361,10 +2361,7 @@ export default memo(withGlobal<OwnProps>(
     const senderBoosts = sender && selectIsChatWithSelf(global, sender.id)
       ? (boostsApplied ?? message.senderBoosts) : message.senderBoosts;
 
-    const chatLevel = chat?.boostLevel || 0;
-    const transcribeMinLevel = global.appConfig.groupTranscribeLevelMin;
-    const canTranscribeVoice = !message.isEphemeral
-      && (isPremium || Boolean(transcribeMinLevel && chatLevel >= transcribeMinLevel));
+    const canTranscribeVoice = false;
 
     const viaBusinessBot = viaBusinessBotId ? selectUser(global, viaBusinessBotId) : undefined;
 

@@ -489,7 +489,7 @@ export default memo(withGlobal<OwnProps>(
       currentUserId: currentUserId!,
       hasCurrentUserFullInfo: Boolean(currentUserFullInfo),
       currentUserFallbackPhoto: currentUserFullInfo?.fallbackPhoto,
-      isPremiumRequired: screen === SettingsScreens.PrivacyVoiceMessages && !selectIsCurrentUserPremium(global),
+      isPremiumRequired: false,
       shouldDisplayGiftsButton,
       isCurrentUserPremium: selectIsCurrentUserPremium(global),
     };

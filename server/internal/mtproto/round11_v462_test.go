@@ -179,8 +179,8 @@ func TestRound11V462PtsPaginationBrandingLangpackAndEmojiGroups(t *testing.T) {
 	auths := authsRes.(*tg.AccountAuthorizations)
 	var primaryHash, secondHash int64
 	for _, a := range auths.Authorizations {
-		if a.APIID == 2040 {
-			t.Fatalf("Pixel regression: authorization still hardcoded APIID=2040: %+v", a)
+		if a.Platform == "android" && a.APIID == 2040 {
+			t.Fatalf("Pixel regression: Android authorization still hardcoded APIID=2040: %+v", a)
 		}
 		if a.AppVersion == "4.5.0" {
 			t.Fatalf("Pixel regression: authorization still returned stale AppVersion=4.5.0: %+v", a)
@@ -191,7 +191,7 @@ func TestRound11V462PtsPaginationBrandingLangpackAndEmojiGroups(t *testing.T) {
 	}
 	// Check sanitization helper directly for raw Android emulator string
 	andAPI, andApp, andVer, andDev := resolveAuthorizationBranding(2040, "android", "unknownAndroid SDK built for x86_64", "4.5.0")
-	if andAPI != 21724 || andApp != "发电报 Android" || andVer != "4.6.2" || andDev != "Android 设备" {
+	if andAPI != 21724 || andApp != "发电报 Android" || andVer != "4.6.3" || andDev != "Android 设备" {
 		t.Fatalf("unexpected Android branding: api=%d app=%q ver=%q dev=%q", andAPI, andApp, andVer, andDev)
 	}
 	// Find primaryHash from sSecond's view

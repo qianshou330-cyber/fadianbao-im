@@ -29,6 +29,7 @@ import {
   Film,
   Image as ImageIcon,
   X,
+  Search,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -205,6 +206,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [ownerUid, setOwnerUid] = useState('');
   const [customCode, setCustomCode] = useState('');
   const [maxUses, setMaxUses] = useState(999999);
+  const [creatingInvite, setCreatingInvite] = useState(false);
   const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | 'translate' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
   const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
@@ -307,7 +309,11 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       const [s, inv, uRes, logsRes] = await Promise.all([
         client.getSettings(),
         client.listInvites(),
-        client.listUsers('', 200),
+        client.searchUsersCRM(
+          { q: '', role: 'admin,super_admin', status: 'active', remark_only: false, include_member_remarks: false },
+          1,
+          200,
+        ),
         client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
       ]);
       const normalized = normalizeSettings(s.settings);
@@ -327,7 +333,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         setOwnerUid(adminList[0].uid);
       }
     } catch (err) {
-      setSaveErr(err instanceof Error ? err.message : '加载安全策略与邀请码配置失败，请稍后重试');
+      setSaveErr(`加载失败：${err instanceof Error ? err.message : '加载安全策略与邀请码配置失败，请稍后重试'}`);
     }
   };
 
@@ -410,7 +416,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         setTimeout(() => setSmsSavedMsg(''), 3000);
       }
     } catch (err) {
-      setSaveErr(err instanceof Error ? err.message : '保存失败，请重试');
+      setSaveErr(`保存失败：${err instanceof Error ? err.message : '请重试'}`);
     } finally {
       setSavingSection(null);
     }
@@ -491,13 +497,21 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   };
 
   const genInvite = async () => {
+    if (creatingInvite) return;
+    if (!Number.isFinite(maxUses) || maxUses < 1) {
+      setSaveErr('邀请码最大使用次数必须为大于等于 1 的整数');
+      return;
+    }
+    setCreatingInvite(true);
     setSaveErr('');
     try {
-      await client.createInvite(maxUses, ownerUid || undefined, customCode.trim() || undefined);
+      await client.createInvite(Math.floor(maxUses), ownerUid || undefined, customCode.trim() || undefined);
       setCustomCode('');
       await load();
     } catch (err) {
-      setSaveErr(err instanceof Error ? err.message : '生成邀请码失败，请稍后重试');
+      setSaveErr(`生成邀请码失败：${err instanceof Error ? err.message : '请稍后重试'}`);
+    } finally {
+      setCreatingInvite(false);
     }
   };
 
@@ -559,7 +573,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       {saveErr && (
         <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
           <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-          <span>保存失败：{saveErr}</span>
+          <span>{saveErr}</span>
         </div>
       )}
 
@@ -1150,7 +1164,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                   return (
                     <tr key={log.id}>
                       <td className="px-3.5 py-2.5 text-slate-400 whitespace-nowrap">
-                        {log.created_at ? new Date(log.created_at).toLocaleString() : '-'}
+                        {log.created_at ? new Date(log.created_at).toLocaleString('zh-CN') : '-'}
                       </td>
                       <td className="px-3.5 py-2.5 font-mono text-slate-200 whitespace-nowrap">
                         {log.phone_masked}
@@ -1507,11 +1521,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               className="w-24 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white"
             />
             <button
+              type="button"
+              disabled={creatingInvite}
               onClick={() => void genInvite()}
-              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
             >
               <Plus className="w-3.5 h-3.5" />
-              生成管理员邀请码
+              {creatingInvite ? '生成中…' : '生成管理员邀请码'}
             </button>
           </div>
         </div>
@@ -2479,6 +2495,7 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
 
 export function ReleasesPage({ client }: { client: AdminApiClient }) {
   const [releases, setReleases] = useState<AppRelease[]>([]);
+  const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [notice, setNotice] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(true);
@@ -2494,16 +2511,48 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
     force_update: false,
   });
 
-  const suggestNextVersion = (list: AppRelease[]) => {
-    const latest = list[0];
-    if (!latest?.version_name) return { versionName: '4.6.2', versionCode: 40602 };
-    const parts = latest.version_name.split('.').map((n) => Number.parseInt(n, 10));
-    if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
-      const nextPatch = parts[2] + 1;
-      const nextCode = Math.max((latest.version_code || 0) + 1, parts[0] * 10000 + parts[1] * 100 + nextPatch);
-      return { versionName: `${parts[0]}.${parts[1]}.${nextPatch}`, versionCode: nextCode };
+  const parseSemverCode = (rawVersion?: string): number | null => {
+    const clean = (rawVersion || '').trim().replace(/^v/i, '');
+    const parts = clean.split('.').map((n) => Number.parseInt(n, 10));
+    if (parts.length === 3 && parts.every((n) => Number.isFinite(n) && n >= 0)) {
+      return parts[0] * 10000 + parts[1] * 100 + parts[2];
     }
-    return { versionName: latest.version_name, versionCode: (latest.version_code || 40601) + 1 };
+    return null;
+  };
+
+  const suggestNextVersion = (list: AppRelease[], platform: string, typedVersionName?: string) => {
+    const targetPlatform = platform.toLowerCase();
+    const samePlatform = list
+      .filter((r) => (r.platform || '').toLowerCase() === targetPlatform)
+      .sort((a, b) => (b.version_code || 0) - (a.version_code || 0));
+    const latest = samePlatform[0];
+    const latestCode = latest?.version_code || 0;
+
+    let defaultName = targetPlatform === 'web' ? '4.6.3' : '4.0.1';
+    let defaultCode = targetPlatform === 'web' ? 40603 : 40001;
+
+    if (latest?.version_name) {
+      const clean = latest.version_name.trim().replace(/^v/i, '');
+      const parts = clean.split('.').map((n) => Number.parseInt(n, 10));
+      if (parts.length === 3 && parts.every((n) => Number.isFinite(n) && n >= 0)) {
+        const nextPatch = parts[2] + 1;
+        defaultName = `${parts[0]}.${parts[1]}.${nextPatch}`;
+        defaultCode = Math.max(latestCode + 1, parts[0] * 10000 + parts[1] * 100 + nextPatch);
+      } else {
+        defaultName = latest.version_name;
+        defaultCode = latestCode > 0 ? latestCode + 1 : defaultCode;
+      }
+    }
+
+    const typedCode = parseSemverCode(typedVersionName);
+    if (typedCode !== null) {
+      return {
+        versionName: (typedVersionName || '').trim() || defaultName,
+        versionCode: latestCode > 0 && typedCode <= latestCode ? latestCode + 1 : typedCode,
+      };
+    }
+
+    return { versionName: defaultName, versionCode: defaultCode };
   };
 
   const load = async () => {
@@ -2523,7 +2572,21 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
     void load();
   }, [client]);
 
-  const suggested = suggestNextVersion(releases);
+  const suggested = suggestNextVersion(releases, form.platform, form.version_name);
+  const filteredReleases =
+    platformFilter === 'all'
+      ? releases
+      : releases.filter((r) => (r.platform || '').toLowerCase() === platformFilter);
+
+  const platformFilterOptions = [
+    { key: 'all', label: '全部平台' },
+    { key: 'windows', label: 'Windows' },
+    { key: 'web', label: 'Web' },
+    { key: 'android', label: 'Android' },
+    { key: 'ios', label: 'iOS' },
+    { key: 'macos', label: 'macOS' },
+    { key: 'linux', label: 'Linux' },
+  ];
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2537,13 +2600,14 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
     setErrorMsg('');
     setNotice('');
     try {
+      const resolvedSuggestion = suggestNextVersion(releases, form.platform, versionName);
       const payload = {
         ...form,
         version_name: versionName,
-        version_code: form.version_code > 0 ? form.version_code : suggested.versionCode,
+        version_code: form.version_code > 0 ? form.version_code : resolvedSuggestion.versionCode,
       };
       await client.createRelease(payload);
-      setNotice(`已发布 ${payload.platform} v${payload.version_name}，并向全网在线客户端实时推送底部「更新 发电报」提示条！`);
+      setNotice(`已发布 ${payload.platform} v${payload.version_name} (${payload.version_code})，并向全网在线客户端实时推送底部「更新 发电报」提示条！`);
       setForm({ ...form, version_name: '', version_code: 0, download_url: '', fallback_url: '', sha256: '', changelog: '' });
       await load();
     } catch (err) {
@@ -2589,7 +2653,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
       <form onSubmit={submit} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 grid grid-cols-1 md:grid-cols-3 gap-3.5">
         <select
           value={form.platform}
-          onChange={(e) => setForm({ ...form, platform: e.target.value })}
+          onChange={(e) => setForm({ ...form, platform: e.target.value, version_code: 0 })}
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         >
           <option value="windows">Windows x64 (.exe)</option>
@@ -2610,7 +2674,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
           type="number"
           value={form.version_code || ''}
           onChange={(e) => setForm({ ...form, version_code: Number(e.target.value) || 0 })}
-          placeholder={`version_code（建议 ${suggested.versionCode}）`}
+          placeholder={`version_code（按当前平台建议 ${suggested.versionCode}）`}
           className="px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
         />
         <input
@@ -2657,6 +2721,29 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
         </div>
       </form>
 
+      <div className="flex flex-wrap items-center gap-1.5">
+        {platformFilterOptions.map((opt) => {
+          const count =
+            opt.key === 'all'
+              ? releases.length
+              : releases.filter((r) => (r.platform || '').toLowerCase() === opt.key).length;
+          return (
+            <button
+              key={opt.key}
+              type="button"
+              onClick={() => setPlatformFilter(opt.key)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition cursor-pointer ${
+                platformFilter === opt.key
+                  ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                  : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {opt.label} ({count})
+            </button>
+          );
+        })}
+      </div>
+
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm min-w-[680px]">
@@ -2670,7 +2757,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {releases.map((r) => (
+              {filteredReleases.map((r) => (
                 <tr key={r.id}>
                   <td className="px-4 py-3 uppercase text-xs font-semibold text-sky-400">{r.platform}</td>
                   <td className="px-4 py-3 text-white font-semibold whitespace-nowrap">
@@ -2678,13 +2765,15 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
                   </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-400 max-w-xs truncate">{r.download_url}</td>
                   <td className="px-4 py-3 text-xs">{r.force_update ? '是' : '否'}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(r.published_at).toLocaleString()}</td>
+                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(r.published_at).toLocaleString('zh-CN')}</td>
                 </tr>
               ))}
-              {releases.length === 0 && (
+              {filteredReleases.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
-                    暂无私有节点版本记录，可在此直接发布客户端热更新清单。
+                    {releases.length === 0
+                      ? '暂无私有节点版本记录，可在此直接发布客户端热更新清单。'
+                      : '当前筛选平台下暂无历史版本记录。'}
                   </td>
                 </tr>
               )}
@@ -2699,6 +2788,7 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
 export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
   const [routes, setRoutes] = useState<Record<string, unknown> | null>(null);
   const [logs, setLogs] = useState<AdminAuditLog[]>([]);
+  const [logQuery, setLogQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -2707,7 +2797,7 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
     setErrorMsg('');
     try {
       const [r, l] = await Promise.all([client.getClusterRoutes(), client.listAuditLogs(100)]);
-      setRoutes(r);
+      setRoutes(r && typeof r === 'object' ? r : null);
       setLogs(l.logs || []);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '加载高可用线路与审计日志失败，请稍后重试');
@@ -2719,6 +2809,19 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
   useEffect(() => {
     void load();
   }, [client]);
+
+  const filteredLogs = logQuery.trim()
+    ? logs.filter((l) => {
+        const q = logQuery.trim().toLowerCase();
+        return (
+          (l.admin_username || '').toLowerCase().includes(q) ||
+          (l.action || '').toLowerCase().includes(q) ||
+          (l.target_type || '').toLowerCase().includes(q) ||
+          (l.target_id || '').toLowerCase().includes(q) ||
+          (l.ip_addr || '').toLowerCase().includes(q)
+        );
+      })
+    : logs;
 
   return (
     <div className="space-y-6">
@@ -2745,15 +2848,49 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
             刷新
           </button>
         </div>
-        <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-emerald-300 overflow-x-auto">
-          {JSON.stringify(routes, null, 2)}
-        </pre>
+        {loading && !routes ? (
+          <div className="p-6 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 text-center">
+            正在加载集群边缘路由清单…
+          </div>
+        ) : !routes || Object.keys(routes).length === 0 ? (
+          <div className="p-6 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-500 text-center">
+            暂无可展示的边缘路由清单，请点击右上角刷新重试。
+          </div>
+        ) : (
+          <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-emerald-300 overflow-x-auto">
+            {JSON.stringify(routes, null, 2)}
+          </pre>
+        )}
       </div>
 
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-2 text-base font-bold text-white">
-          <ScrollText className="w-4 h-4 text-sky-400" />
-          管理员操作审计日志
+        <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-base font-bold text-white">
+            <ScrollText className="w-4 h-4 text-sky-400" />
+            管理员操作审计日志
+            <span className="text-xs font-normal text-slate-500">
+              （{filteredLogs.length} / {logs.length} 条）
+            </span>
+          </div>
+          <div className="relative w-full sm:w-72">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={logQuery}
+              onChange={(e) => setLogQuery(e.target.value)}
+              placeholder="筛选操作人 / 动作 / 目标 / IP..."
+              className="w-full pl-8 pr-7 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-sky-500"
+            />
+            {logQuery && (
+              <button
+                type="button"
+                aria-label="清空日志搜索"
+                onClick={() => setLogQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-500 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm min-w-[680px]">
@@ -2767,7 +2904,7 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {logs.map((l) => (
+              {filteredLogs.map((l) => (
                 <tr key={l.id}>
                   <td className="px-4 py-3 text-white font-medium">{l.admin_username}</td>
                   <td className="px-4 py-3 font-mono text-xs text-emerald-400">{l.action}</td>
@@ -2775,13 +2912,13 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
                     {l.target_type}:{l.target_id}
                   </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-400">{l.ip_addr}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(l.created_at).toLocaleString()}</td>
+                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(l.created_at).toLocaleString('zh-CN')}</td>
                 </tr>
               ))}
-              {logs.length === 0 && (
+              {filteredLogs.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
-                    暂无管理员操作日志
+                    {logs.length === 0 ? '暂无管理员操作日志' : '没有符合当前筛选条件的操作日志'}
                   </td>
                 </tr>
               )}

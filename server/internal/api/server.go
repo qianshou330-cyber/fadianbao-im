@@ -94,6 +94,18 @@ type Server struct {
 	inspectorLastPassing          int
 	inspectorRepairMu             sync.Mutex
 	inspectorRepairBusy           atomic.Bool
+	mediaOSSMu                    sync.RWMutex
+	mediaOSS                      *MediaObjectStore
+	translateRateMu               sync.Mutex
+	translateRateMap              map[string][]time.Time
+	transcribeRateMu              sync.Mutex
+	transcribeRateMap             map[string][]time.Time
+	viewsDedupMu                  sync.Mutex
+	viewsDedupMap                 map[string]time.Time
+	qrBridgeMu                    sync.RWMutex
+	qrBridge                      QRLoginBridge
+	qrLocalMu                     sync.Mutex
+	qrLocalTokens                 map[string]*localQRTokenEntry
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -125,7 +137,32 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		watchdogLastAlert:   make(map[string]time.Time),
 		miniAppWSConns:      make(map[int64]*atomic.Int64),
 		miniAppQuotaAlerted: make(map[string]bool),
+		mediaOSS:            NewMediaObjectStoreFromEnvFile(cfg.OSSSyncEnvFile),
+		translateRateMap:    make(map[string][]time.Time),
+		transcribeRateMap:   make(map[string][]time.Time),
+		viewsDedupMap:       make(map[string]time.Time),
 	}
+	hub.SetPresenceFilter(func(viewerUID, targetUID string) bool {
+		if viewerUID == "" || targetUID == "" {
+			return false
+		}
+		if viewerUID == targetUID {
+			return true
+		}
+		ctx := context.Background()
+		if s.store.IsBlocked(ctx, targetUID, viewerUID) {
+			return false
+		}
+		viewer, _ := s.store.GetUserByUID(ctx, viewerUID)
+		if viewer != nil && models.IsAdminRole(viewer.Role) {
+			return true
+		}
+		target, _ := s.store.GetUserByUID(ctx, targetUID)
+		if target == nil {
+			return true
+		}
+		return s.canViewUserLastSeen(ctx, viewer, target)
+	})
 	RegisterMediaUpdatedHook(func(updated *models.MediaFile) {
 		if updated == nil || updated.FileID == "" {
 			return
@@ -140,6 +177,11 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 
 func (s *Server) clientIP(r *http.Request) string {
 	return extractClientIP(r, s.trustedProxyCIDRs, s.strictProxyCIDRs)
+}
+
+// ClientIPFromRequest returns the trusted-proxy-aware client IP for HTTP/WebSocket handlers (e.g. /mtproto-ws).
+func (s *Server) ClientIPFromRequest(r *http.Request) string {
+	return s.clientIP(r)
 }
 
 func (s *Server) isUserOnline(uid string) bool {
@@ -282,6 +324,11 @@ func (s *Server) routes() chi.Router {
 	s.mountShowcaseStatic(r)
 	// Fast client installer mirror downloads at /downloads/*
 	s.mountDownloadsStatic(r)
+	// Unified branded deep-link redirects (https://aiwl2027.com/u/..., /join/..., /contact/..., /+86...)
+	r.Get("/u/{username}", s.handleDeepLinkRedirect)
+	r.Get("/join/{slug}", s.handleDeepLinkRedirect)
+	r.Get("/contact/{token}", s.handleDeepLinkRedirect)
+	r.Get("/{plusPhone:\\+[0-9]{6,20}}", s.handleDeepLinkRedirect)
 
 	// Built-in full-duplex WebSocket endpoint (works on single-port free cloud hosts!)
 	r.Get("/ws", s.handleWebSocket)
@@ -308,6 +355,8 @@ func (s *Server) routes() chi.Router {
 	r.Head("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Get("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
 	r.Head("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
+	r.Get("/api/v1/auth/qr/status", s.handleQRLoginStatus)
+	r.Get("/api/v1/auth/qr/{token}", s.handleQRLoginStatus)
 	r.Post("/api/v1/webhooks/sms/report", s.handleSMSReportWebhook)
 	r.Post("/api/v1/webhooks/sms/mo", s.handleSMSMOWebhook)
 	r.Group(func(tr chi.Router) {
@@ -335,6 +384,8 @@ func (s *Server) routes() chi.Router {
 		authR.Post("/api/v1/auth/sms/login-or-register", s.handleSMSLoginOrRegister)
 		authR.Post("/api/v1/auth/register", s.handleRegister)
 		authR.Post("/api/v1/auth/login", s.handleLogin)
+		authR.Post("/api/v1/auth/qr/create", s.handleQRLoginCreate)
+		authR.Post("/api/v1/auth/qr", s.handleQRLoginCreate)
 	})
 
 	r.Group(func(pr chi.Router) {
@@ -342,6 +393,7 @@ func (s *Server) routes() chi.Router {
 		pr.Get("/api/v1/auth/me", s.handleMe)
 		pr.Post("/api/v1/auth/refresh", s.handleRefreshToken)
 		pr.Post("/api/v1/auth/logout", s.handleLogout)
+		pr.Post("/api/v1/auth/qr/accept", s.handleQRLoginAccept)
 		pr.Get("/api/v1/auth/my-invite-code", s.handleMyInviteCode)
 		pr.Get("/api/v1/features", s.handleGetFeatures)
 		pr.Get("/api/v1/users/search", s.handleSearchUsers)
@@ -425,6 +477,7 @@ func (s *Server) routes() chi.Router {
 			ar.Post("/api/v1/admin/mini-apps/{id}/upload-package", s.handleAdminUploadMiniAppPackage)
 			ar.Post("/api/v1/admin/mini-apps/{id}/rollback", s.handleAdminRollbackMiniAppPackage)
 			ar.Patch("/api/v1/admin/health/issues/{id}", s.handleAdminUpdateTelemetryIssue)
+			ar.Post("/api/v1/admin/health/mark-read", s.handleAdminHealthMarkRead)
 			ar.Post("/api/v1/admin/health/purge-legacy-777000", s.handleAdminPurgeLegacy777000)
 			ar.Get("/api/v1/admin/inspector/summary", s.handleAdminInspectorSummary)
 			ar.Get("/api/v1/admin/inspector/findings", s.handleAdminInspectorFindings)
@@ -664,7 +717,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "4.5.0",
+		"version":         "4.6.3",
 		"mtproto_enabled": s.cfg.MTProtoListenAddr != "",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
@@ -703,7 +756,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                          "发电报",
-		"version":                        "4.6.0",
+		"version":                        "4.6.3",
 		"cluster_id":                     s.clusterID(),
 		"ws_url":                         s.cfg.PublicWSURL,
 		"api_url":                        s.cfg.PublicAPIURL,
@@ -944,8 +997,11 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 			platform = "mobile"
 		}
 	}
+	cleanDevice, cleanPlatform := SanitizeDeviceDisplay(deviceName, "", platform)
 	if strings.TrimSpace(deviceName) == "" {
-		deviceName = "发电报客户端 (" + platform + ")"
+		deviceName = cleanDevice
+	} else {
+		deviceName = cleanDevice
 	}
 	existingSessions, _ := s.store.ListSessions(r.Context(), u.UID)
 	isNewDevice := len(existingSessions) > 0
@@ -958,7 +1014,7 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		SessionID:   sid,
 		UID:         u.UID,
 		DeviceName:  deviceName,
-		Platform:    platform,
+		Platform:    cleanPlatform,
 		IPAddr:      s.clientIP(r),
 		UserAgent:   r.UserAgent(),
 		Unconfirmed: isNewDevice,
@@ -991,9 +1047,11 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 	}
 	settings, _ := s.store.GetSettings(r.Context())
 	if u != nil && !models.IsSystemUser(u.UID, u.Role) {
-		alertTitle, alertBody := FormatLoginAlert(deviceName, platform, time.Now())
+		alertTitle, alertBody := FormatLoginAlert(deviceName, cleanPlatform, time.Now())
 		_, _ = s.SendServiceNotification(r.Context(), u.UID, alertTitle, alertBody, false)
 	}
+	userOut := *u
+	s.hydrateUserMedia(r.Context(), &userOut)
 	resp := map[string]any{
 		"token":       jwtToken,
 		"session_id":  sid,
@@ -1001,7 +1059,7 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		"im_token":    imToken,
 		"cluster_id":  s.clusterID(),
 		"ws_url":      s.resolvedWSURL(r),
-		"user":        u,
+		"user":        &userOut,
 		"settings":    redactedSettings(settings),
 	}
 	for k, v := range extra {
@@ -1017,6 +1075,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	s.hydrateUserMedia(r.Context(), u)
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":       u,
@@ -1180,6 +1239,9 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range groups {
+		s.hydrateGroupMedia(&groups[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
 }
 
@@ -1258,6 +1320,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	for _, uid := range unique {
 		s.hub.JoinGroupOnline(uid, g.GroupID)
 	}
+	s.hydrateGroupMedia(g)
 	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
 }
 
@@ -1291,6 +1354,7 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
+	s.hydrateGroupMedia(g)
 	writeJSON(w, http.StatusOK, map[string]any{"group": g})
 }
 
@@ -1315,6 +1379,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
 		return
 	}
+	// P0-2: Always normalize legacy "content"/"caption" into canonical "text" so Windows/Android/iOS MTProto never see blank bubbles.
+	normalizeMessageTextPayload(req.Payload)
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
@@ -2558,25 +2624,58 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		kind = "gif"
 		kindLower = "gif"
 	}
+	isVideoAvatarUpload := kindLower == "avatar" && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm" || ext == ".m4v")
+	hasCustomAvatarCrop := r.FormValue("start_sec") != "" || r.FormValue("end_sec") != "" || r.FormValue("cover_sec") != "" ||
+		r.FormValue("crop_x") != "" || r.FormValue("crop_y") != "" || r.FormValue("crop_w") != "" || r.FormValue("crop_h") != ""
 
-	// Layer 1A: SHA-256 Content-Addressed Deduplication (strictly skipped for voice so every voice
-	// message gets its own fresh file_id, storage file, and unique MTProto doc_id).
-	if !strings.EqualFold(kind, "voice") {
+	// Layer 1A: SHA-256 Content-Addressed Deduplication (strictly skipped for voice and custom-cropped video avatars).
+	// For cross-user uploads of identical bytes, create a per-uploader media_files row referencing the shared blob
+	// so UploaderUID ownership and access control never leak across tenants.
+	if !strings.EqualFold(kind, "voice") && !(isVideoAvatarUpload && hasCustomAvatarCrop) {
 		if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil && strings.EqualFold(existing.Kind, kind) {
 			existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
-			if _, statErr := os.Stat(existingPath); statErr == nil {
+			_, statErr := os.Stat(existingPath)
+			if statErr == nil || existing.OSSSynced {
 				_ = os.Remove(tmpPath)
-				s.populateMediaURLs(existing)
-				s.mediaCache.Put(existing)
-				writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
-				return
+				if existing.UploaderUID == claims.UID {
+					s.populateMediaURLs(existing)
+					s.mediaCache.Put(existing)
+					writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
+					return
+				}
+				cloned := &models.MediaFile{
+					FileID:         "f_" + randomHex(8),
+					UploaderUID:    claims.UID,
+					Kind:           existing.Kind,
+					FileName:       header.Filename,
+					MimeType:       existing.MimeType,
+					SizeBytes:      existing.SizeBytes,
+					SHA256:         existing.SHA256,
+					StorageKey:     existing.StorageKey,
+					TranscodedKey:  existing.TranscodedKey,
+					ThumbKey:       existing.ThumbKey,
+					PreviewKey:     existing.PreviewKey,
+					PosterKey:      existing.PosterKey,
+					ThumbDataURI:   existing.ThumbDataURI,
+					Width:          existing.Width,
+					Height:         existing.Height,
+					FastStartReady: existing.FastStartReady,
+					DurationMS:     existing.DurationMS,
+					OSSSynced:      existing.OSSSynced,
+				}
+				if err := s.store.SaveMediaFile(r.Context(), cloned); err == nil {
+					s.populateMediaURLs(cloned)
+					s.mediaCache.Put(cloned)
+					writeJSON(w, http.StatusCreated, map[string]any{"file": cloned, "deduplicated": true})
+					return
+				}
 			}
 		}
 	}
 
 	fileID := "f_" + randomHex(8)
 	blobBaseRel := filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex))
-	if strings.EqualFold(kind, "voice") {
+	if strings.EqualFold(kind, "voice") || (isVideoAvatarUpload && hasCustomAvatarCrop) {
 		blobBaseRel = filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex+"_"+fileID))
 	}
 	storageKey := blobBaseRel + ext
@@ -2652,6 +2751,66 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 				}
 				if durationMS <= 0 && res.DurationSec > 0 {
 					durationMS = int(res.DurationSec * 1000)
+				}
+			}
+		}
+	} else if isVideoAvatarUpload {
+		// Dynamic Video Avatar Pipeline: normalize <=10s silent 1:1 <=640x640 30fps H.264 Baseline MP4 + static JPEG poster + _m thumb.
+		parseFloat := func(k string) float64 {
+			v, _ := strconv.ParseFloat(strings.TrimSpace(r.FormValue(k)), 64)
+			return v
+		}
+		avOpts := VideoAvatarOptions{
+			StartSec: parseFloat("start_sec"),
+			EndSec:   parseFloat("end_sec"),
+			CoverSec: parseFloat("cover_sec"),
+			CropX:    parseFloat("crop_x"),
+			CropY:    parseFloat("crop_y"),
+			CropW:    parseFloat("crop_w"),
+			CropH:    parseFloat("crop_h"),
+		}
+		if nav, navErr := NormalizeVideoAvatar(r.Context(), s.cfg.MediaDir, blobBaseRel, dstPath, avOpts); navErr == nil && nav != nil {
+			if nav.AbsPath != "" && nav.AbsPath != dstPath {
+				_ = os.Remove(dstPath)
+			}
+			storageKey = nav.StorageKey
+			dstPath = nav.AbsPath
+			mimeType = nav.MimeType
+			mimeLower = "video/mp4"
+			written = nav.SizeBytes
+			if nav.SHA256 != "" {
+				shaHex = nav.SHA256
+			}
+			posterKey = nav.PosterKey
+			thumbKey = nav.ThumbKey
+			thumbDataURI = nav.ThumbDataURI
+			width = nav.Width
+			height = nav.Height
+			durationMS = nav.DurationMS
+			fastStartReady = true
+		} else {
+			// Graceful fallback if ffmpeg unavailable or synthetic unit test payload
+			vres, _ := ProcessUploadedVideoFast(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, header.Filename, false)
+			if vres != nil {
+				storageKey = vres.StorageKey
+				dstPath = vres.AbsPath
+				if vres.MimeType != "" {
+					mimeType = vres.MimeType
+				}
+				if vres.SizeBytes > 0 {
+					written = vres.SizeBytes
+				}
+				if vres.SHA256 != "" {
+					shaHex = vres.SHA256
+				}
+				fastStartReady = vres.FastStartReady
+				posterKey = vres.PosterKey
+				thumbDataURI = vres.ThumbDataURI
+				if vres.Width > 0 && vres.Height > 0 {
+					width, height = vres.Width, vres.Height
+				}
+				if durationMS <= 0 && vres.DurationMS > 0 {
+					durationMS = vres.DurationMS
 				}
 			}
 		}
@@ -2764,6 +2923,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.SyncMediaFileToOSS(r.Context(), mf)
 	if needAsyncVideo {
 		EnqueueVideoPostProcess(VideoPostProcessJob{
 			FileID:      mf.FileID,
@@ -2777,6 +2937,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 				s.populateMediaURLs(updated)
 				s.mediaCache.Put(updated)
 				BroadcastMediaUpdated(updated)
+				s.SyncMediaFileToOSS(context.Background(), updated)
 			},
 		})
 	}
@@ -2851,12 +3012,37 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		s.mediaCache.Put(mf)
 	}
 
+	// Per-file IDOR protection for JWT-only requests (without valid HMAC signature).
+	if !hasValidSig && hasValidJWT && claims != nil {
+		authorized := models.IsAdminRole(claims.Role) ||
+			isPublicMediaKind(mf.Kind) ||
+			(mf.UploaderUID != "" && mf.UploaderUID == claims.UID)
+		if !authorized {
+			authorized, _ = s.store.CanUserAccessMediaFile(r.Context(), claims.UID, fileID)
+		}
+		if !authorized {
+			writeErr(w, http.StatusForbidden, "无权访问该媒体文件")
+			return
+		}
+	}
+
 	resolveVariant := func(m *models.MediaFile) (relKey, contentType, etagSuffix string, isVideoMedia bool, statusCode int, errMsg string) {
 		isVideoMedia = strings.HasPrefix(strings.ToLower(m.MimeType), "video/") ||
 			strings.EqualFold(m.Kind, "video") || strings.EqualFold(m.Kind, "video_note")
 		relKey = m.StorageKey
 		contentType = m.MimeType
 		etagSuffix = "orig"
+		if variant == "" && isVideoMedia && strings.TrimSpace(m.TranscodedKey) != "" {
+			tKey := filepath.ToSlash(filepath.Clean(strings.TrimSpace(m.TranscodedKey)))
+			if !strings.HasPrefix(tKey, "..") && !strings.HasPrefix(tKey, "/") {
+				tAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(tKey))
+				if _, stErr := os.Stat(tAbs); stErr == nil || m.OSSSynced {
+					relKey = tKey
+					contentType = "video/mp4"
+					etagSuffix = "faststart"
+				}
+			}
+		}
 		switch variant {
 		case "m":
 			if m.ThumbKey != "" {
@@ -2913,14 +3099,40 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Open disk file before committing response headers (unless X-Accel-Redirect is active),
-	// so stale cached StorageKey can be refreshed once from DB on os.ErrNotExist, and missing
-	// non-video image derivatives can cleanly fall back to mf.StorageKey.
 	var f *os.File
+	var ossResp *http.Response
 	xAccelPrefix := strings.TrimRight(strings.TrimSpace(s.cfg.XAccelMediaPrefix), "/")
-	useXAccel := xAccelPrefix != "" && r.Header.Get("X-Bypass-Accel") == ""
+	bypassAccel := r.Header.Get("X-Bypass-Accel") != "" && s.isTrustedProxyRequest(r)
+	useXAccel := xAccelPrefix != "" && !bypassAccel
+
+	// Always verify local disk existence before emitting X-Accel-Redirect so LRU-evicted
+	// files cleanly fall back to OSS instead of making Nginx return 404.
+	fullPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+	if useXAccel {
+		if _, stErr := os.Stat(fullPath); stErr != nil {
+			if os.IsNotExist(stErr) && fromCache {
+				if fresh, dbErr := s.store.GetMediaFile(r.Context(), fileID); dbErr == nil && fresh != nil {
+					s.populateMediaURLs(fresh)
+					s.mediaCache.Put(fresh)
+					mf = fresh
+					if rk2, ct2, es2, iv2, c2, m2 := resolveVariant(mf); c2 == 0 {
+						relKey, contentType, etagSuffix, isVideoMedia = rk2, ct2, es2, iv2
+						fullPath = filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+						_, stErr = os.Stat(fullPath)
+					} else {
+						writeErr(w, c2, m2)
+						return
+					}
+				}
+			}
+			if stErr != nil {
+				// Local file missing (e.g., LRU evicted to OSS); fall back to Go direct/OSS streaming.
+				useXAccel = false
+			}
+		}
+	}
+
 	if !useXAccel {
-		fullPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
 		var openErr error
 		f, openErr = os.Open(fullPath)
 		if openErr != nil && os.IsNotExist(openErr) && fromCache {
@@ -2951,11 +3163,52 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if openErr != nil && os.IsNotExist(openErr) {
+			if ossStore := s.getMediaOSS(); ossStore != nil {
+				rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
+				if resp, gErr := ossStore.GetObject(r.Context(), relKey, rangeHdr); gErr == nil && resp != nil {
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						ossResp = resp
+						openErr = nil
+						// Opportunistically warm local SSD hot cache in background for <=20MB objects.
+						if mf.SizeBytes <= 20<<20 {
+							keyCopy := relKey
+							absCopy := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+							go func() {
+								bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+								defer cancel()
+								_ = ossStore.DownloadToLocalCache(bgCtx, keyCopy, absCopy)
+							}()
+						}
+					} else {
+						resp.Body.Close()
+					}
+				}
+				if ossResp == nil && etagSuffix == "faststart" && mf.StorageKey != "" && mf.StorageKey != relKey {
+					if resp2, gErr2 := ossStore.GetObject(r.Context(), mf.StorageKey, rangeHdr); gErr2 == nil && resp2 != nil {
+						if resp2.StatusCode >= 200 && resp2.StatusCode < 300 {
+							ossResp = resp2
+							openErr = nil
+							relKey = mf.StorageKey
+							contentType = mf.MimeType
+							etagSuffix = "orig"
+						} else {
+							resp2.Body.Close()
+						}
+					}
+				}
+			}
+		}
 		if openErr != nil {
 			writeErr(w, http.StatusNotFound, "media object missing")
 			return
 		}
-		defer f.Close()
+		if f != nil {
+			defer f.Close()
+		}
+		if ossResp != nil {
+			defer ossResp.Body.Close()
+		}
 	}
 
 	etagHash := mf.SHA256
@@ -2995,6 +3248,21 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	if useXAccel {
 		w.Header().Set("X-Accel-Redirect", xAccelPrefix+"/"+strings.TrimLeft(relKey, "/"))
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Layer 3D: Stream directly from OSS when local hot cache was evicted
+	if ossResp != nil {
+		if cr := ossResp.Header.Get("Content-Range"); cr != "" {
+			w.Header().Set("Content-Range", cr)
+		}
+		if cl := ossResp.Header.Get("Content-Length"); cl != "" {
+			w.Header().Set("Content-Length", cl)
+		}
+		w.WriteHeader(ossResp.StatusCode)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, ossResp.Body)
+		}
 		return
 	}
 

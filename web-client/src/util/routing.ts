@@ -44,8 +44,22 @@ function captureInitialLocation() {
   url.hash = navigation;
   if (hasAuth || parameters.size) window.history.replaceState(window.history.state, '', url);
 
-  messageHash = navigation;
-  parsedInitialLocationHash = parameters.size ? Object.fromEntries(parameters) : undefined;
+  const brandedHashMatch = navigation.match(/^\/?(u|join|contact)\/([^/?#]+)$/i);
+  if (brandedHashMatch) {
+    const kind = brandedHashMatch[1].toLowerCase();
+    const val = brandedHashMatch[2];
+    const baseParams = parameters.size ? Object.fromEntries(parameters) : {};
+    parsedInitialLocationHash = {
+      ...baseParams,
+      tgaddr: `https://aiwl2027.com/${kind}/${val}`,
+    };
+    messageHash = undefined;
+    url.hash = '';
+    window.history.replaceState(window.history.state, '', url);
+  } else {
+    messageHash = navigation;
+    parsedInitialLocationHash = parameters.size ? Object.fromEntries(parameters) : undefined;
+  }
   if (!hasAuth) return;
 
   const { tgWebAuthToken: token, tgWebAuthUserId: userId, tgWebAuthDcId: dc, tgWebAuthTest: test } = auth;

@@ -528,8 +528,8 @@ func TestRound10AutoInspector9ProbesSafeRepairAndTickets(t *testing.T) {
 	if err := json.Unmarshal(wScan.Body.Bytes(), &scanResp); err != nil {
 		t.Fatalf("decode scan resp: %v", err)
 	}
-	if len(scanResp.Results) != 9 {
-		t.Fatalf("expected 9 probes, got %d", len(scanResp.Results))
+	if len(scanResp.Results) != len(inspectorAllProbeKeys) {
+		t.Fatalf("expected %d probes, got %d", len(inspectorAllProbeKeys), len(scanResp.Results))
 	}
 	for _, r := range scanResp.Results {
 		if r.ProbeKey == "stun_udp_probe" && !r.Passed {

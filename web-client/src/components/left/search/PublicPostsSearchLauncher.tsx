@@ -244,9 +244,6 @@ const PublicPostsSearchLauncher = ({
   };
 
   const getActiveKey = () => {
-    if (!isCurrentUserPremium) {
-      return 3;
-    }
     if (isLoading) {
       return 2;
     }
@@ -257,9 +254,6 @@ const PublicPostsSearchLauncher = ({
   };
 
   const renderContent = () => {
-    if (!isCurrentUserPremium) {
-      return renderPremiumRequired();
-    }
     if (isLoading) {
       return renderLoading();
     }

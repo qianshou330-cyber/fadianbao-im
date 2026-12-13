@@ -523,7 +523,7 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(fileIDs))
-	var deleted []models.MediaFile
+	uniqueIDs := make([]string, 0, len(fileIDs))
 	for _, fid := range fileIDs {
 		fid = strings.TrimSpace(fid)
 		if fid == "" {
@@ -533,38 +533,75 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 			continue
 		}
 		seen[fid] = struct{}{}
-		// Skip if still referenced by any remaining message, avatar, video avatar, GIF, story, scheduled message, sticker, wallpaper, contact photo, mini-app, or system setting.
-		like := "%" + fid + "%"
-		var stillUsed bool
-		_ = s.pool.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM message_audit_logs WHERE payload_json LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM users WHERE avatar_url LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM groups WHERE avatar_url LIKE $1 OR video_file_id = $2 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM user_profile_photos WHERE url LIKE $1 OR video_file_id = $2 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM user_saved_gifs WHERE gif_id = $2 OR url LIKE $1 OR thumb_url LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM user_stories WHERE media_url LIKE $1 OR thumb_url LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM scheduled_messages WHERE status = 'pending' AND payload_json LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM sticker_packs WHERE items_json LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM user_stickers WHERE sticker_id = $2 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM user_wallpapers WHERE url LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM user_contact_photos WHERE photo_url LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM mini_apps WHERE url LIKE $1 OR fallback_url LIKE $1 OR icon_svg LIKE $1 LIMIT 1)
-			    OR EXISTS(SELECT 1 FROM system_settings WHERE value LIKE $1 LIMIT 1)
-		`, like, fid).Scan(&stillUsed)
-		if stillUsed {
-			continue
+		uniqueIDs = append(uniqueIDs, fid)
+	}
+	if len(uniqueIDs) == 0 {
+		return nil, nil
+	}
+
+	// Batched check across all candidate file IDs in one round-trip (avoids 13*N sequential scans!).
+	refRows, err := s.pool.Query(ctx, `
+		WITH cand(fid) AS (SELECT unnest($1::text[]))
+		SELECT c.fid
+		FROM cand c
+		WHERE EXISTS(SELECT 1 FROM message_audit_logs WHERE payload_json LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM users WHERE avatar_url LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM groups WHERE avatar_url LIKE '%' || c.fid || '%' OR video_file_id = c.fid LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_profile_photos WHERE url LIKE '%' || c.fid || '%' OR video_file_id = c.fid LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_saved_gifs WHERE gif_id = c.fid OR url LIKE '%' || c.fid || '%' OR thumb_url LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_stories WHERE media_url LIKE '%' || c.fid || '%' OR thumb_url LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM scheduled_messages WHERE status IN ('pending', 'sending') AND payload_json LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM sticker_packs WHERE items_json LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_stickers WHERE sticker_id = c.fid LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_wallpapers WHERE url LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_contact_photos WHERE photo_url LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM mini_apps WHERE url LIKE '%' || c.fid || '%' OR fallback_url LIKE '%' || c.fid || '%' OR icon_svg LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM system_settings WHERE value LIKE '%' || c.fid || '%' LIMIT 1)
+	`, uniqueIDs)
+	if err != nil {
+		return nil, err
+	}
+	stillUsed := make(map[string]struct{}, len(uniqueIDs))
+	for refRows.Next() {
+		var fid string
+		if scanErr := refRows.Scan(&fid); scanErr == nil {
+			stillUsed[fid] = struct{}{}
 		}
+	}
+	refRows.Close()
+
+	toDelete := make([]string, 0, len(uniqueIDs))
+	for _, fid := range uniqueIDs {
+		if _, used := stillUsed[fid]; !used {
+			toDelete = append(toDelete, fid)
+		}
+	}
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+
+	delRows, err := s.pool.Query(ctx, `
+		DELETE FROM media_files WHERE file_id = ANY($1)
+		RETURNING file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256, ''), storage_key,
+		          COALESCE(transcoded_key, ''), COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''),
+		          COALESCE(oss_synced, FALSE), duration_ms, created_at
+	`, toDelete)
+	if err != nil {
+		return nil, err
+	}
+	defer delRows.Close()
+	var deleted []models.MediaFile
+	deletedIDs := make([]string, 0, len(toDelete))
+	for delRows.Next() {
 		var mf models.MediaFile
-		err := s.pool.QueryRow(ctx, `
-			DELETE FROM media_files WHERE file_id = $1
-			RETURNING file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256, ''), storage_key,
-			          COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''), duration_ms, created_at
-		`, fid).Scan(&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
-			&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.DurationMS, &mf.CreatedAt)
-		if err == nil {
-			_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_file_ids WHERE file_id = $1`, fid)
+		if scanErr := delRows.Scan(&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
+			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.OSSSynced, &mf.DurationMS, &mf.CreatedAt); scanErr == nil {
 			deleted = append(deleted, mf)
+			deletedIDs = append(deletedIDs, mf.FileID)
 		}
+	}
+	if len(deletedIDs) > 0 {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_file_ids WHERE file_id = ANY($1)`, deletedIDs)
 	}
 	return deleted, nil
 }

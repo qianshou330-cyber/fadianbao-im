@@ -229,9 +229,19 @@ func extractMediaFileIDsFromPayload(payloadJSON string) []string {
 	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payloadJSON), &obj) == nil {
-		for _, k := range []string{"file_id", "media_file_id", "thumb_file_id"} {
-			if v, ok := obj[k].(string); ok {
-				add(v)
+		extractObj := func(m map[string]any) {
+			for _, k := range []string{"file_id", "media_file_id", "thumb_file_id"} {
+				if v, ok := m[k].(string); ok {
+					add(v)
+				}
+			}
+		}
+		extractObj(obj)
+		if rawItems, ok := obj["items"].([]any); ok {
+			for _, it := range rawItems {
+				if itMap, ok := it.(map[string]any); ok {
+					extractObj(itMap)
+				}
 			}
 		}
 	}
@@ -260,22 +270,30 @@ func (s *Server) cleanupUnreferencedMediaForMessages(ctx context.Context, expire
 	}
 	mediaDir := strings.TrimSpace(s.cfg.MediaDir)
 	absMediaDir, absErr := filepath.Abs(mediaDir)
-	if mediaDir == "" || absErr != nil {
-		return
+	absPrefix := ""
+	if mediaDir != "" && absErr == nil {
+		absPrefix = absMediaDir + string(os.PathSeparator)
 	}
-	absPrefix := absMediaDir + string(os.PathSeparator)
-	for _, mf := range deletedFiles {
-		for _, rel := range []string{mf.StorageKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey} {
+	for i := range deletedFiles {
+		mf := deletedFiles[i]
+		// Only remove physical blobs if no remaining media_files row still references the shared key.
+		for _, rel := range []string{mf.StorageKey, mf.TranscodedKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey} {
 			rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
 			if rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") {
 				continue
 			}
-			full := filepath.Join(absMediaDir, filepath.FromSlash(rel))
-			absFull, err := filepath.Abs(full)
-			if err != nil || !strings.HasPrefix(absFull, absPrefix) {
+			if refs, rErr := s.store.CountMediaStorageKeyRefs(ctx, rel, mf.FileID); rErr == nil && refs > 0 {
 				continue
 			}
-			_ = os.Remove(absFull)
+			if absPrefix != "" {
+				full := filepath.Join(absMediaDir, filepath.FromSlash(rel))
+				if absFull, err := filepath.Abs(full); err == nil && strings.HasPrefix(absFull, absPrefix) {
+					_ = os.Remove(absFull)
+				}
+			}
+			if ossStore := s.getMediaOSS(); ossStore != nil {
+				_ = ossStore.DeleteObject(ctx, rel)
+			}
 		}
 	}
 }
@@ -455,9 +473,31 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 		if !s.checkFeature(ctx, wsClaims, "allow_online_presence") {
 			return
 		}
-		status := s.hub.SubscribePresence(uid, frame.UIDs)
+		viewer := s.viewerUser(ctx, wsClaims)
+		isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+		allowedTargets := make([]string, 0, len(frame.UIDs))
+		for _, targetUID := range frame.UIDs {
+			targetUID = strings.TrimSpace(targetUID)
+			if targetUID == "" {
+				continue
+			}
+			if isAdmin || targetUID == uid {
+				allowedTargets = append(allowedTargets, targetUID)
+				continue
+			}
+			if s.store.IsBlocked(ctx, targetUID, uid) {
+				continue
+			}
+			if targetUser, err := s.store.GetUserByUID(ctx, targetUID); err == nil && targetUser != nil {
+				if !s.canViewUserLastSeen(ctx, viewer, targetUser) {
+					continue
+				}
+			}
+			allowedTargets = append(allowedTargets, targetUID)
+		}
+		status := s.hub.SubscribePresence(uid, allowedTargets)
 		if s.mtprotoUserOnlineFn != nil {
-			for _, target := range frame.UIDs {
+			for _, target := range allowedTargets {
 				if target != "" && s.mtprotoUserOnlineFn(target) {
 					status[target] = true
 				}
@@ -473,6 +513,9 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 	case "typing":
 		wsClaims := s.claimsForUID(ctx, uid)
 		if !s.checkFeature(ctx, wsClaims, "allow_typing_indicator") {
+			return
+		}
+		if u, err := s.store.GetUserByUID(ctx, uid); err == nil && u != nil && u.IsMuted(time.Now()) {
 			return
 		}
 		s.broadcastTyping(uid, frame.ChannelID, frame.ChannelType, frame.Action)
@@ -520,6 +563,16 @@ func (s *Server) broadcastTyping(fromUID, channelID string, channelType uint8, a
 	if channelID == "" {
 		return
 	}
+	ctx := context.Background()
+	if channelType == models.ChannelTypePerson {
+		if s.store.IsBlocked(ctx, channelID, fromUID) {
+			return
+		}
+	} else if channelType == models.ChannelTypeGroup {
+		if !s.store.IsGroupMember(ctx, channelID, fromUID) || s.store.IsGroupBanned(ctx, channelID, fromUID) {
+			return
+		}
+	}
 	if action == "" {
 		action = "typing"
 	}
@@ -566,26 +619,35 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 	if u == nil || s.hub == nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"user": map[string]any{
-			"uid":             u.UID,
-			"username":        u.Username,
-			"nickname":        u.Nickname,
-			"avatar_url":      u.AvatarURL,
-			"bio":             u.Bio,
-			"role":            u.Role,
-			"online_privacy":  u.OnlinePrivacy,
-			"username_locked": u.UsernameLocked,
-		},
-	})
+	uCopy := *u
+	s.hydrateUserMedia(ctx, &uCopy)
+	userPayload := map[string]any{
+		"uid":             uCopy.UID,
+		"username":        uCopy.Username,
+		"nickname":        uCopy.Nickname,
+		"avatar_url":      uCopy.AvatarURL,
+		"bio":             uCopy.Bio,
+		"role":            uCopy.Role,
+		"online_privacy":  uCopy.OnlinePrivacy,
+		"username_locked": uCopy.UsernameLocked,
+	}
+	if uCopy.HasVideoAvatar {
+		userPayload["has_video_avatar"] = true
+		userPayload["avatar_video_url"] = uCopy.AvatarVideoURL
+		userPayload["video_file_id"] = uCopy.VideoFileID
+		if uCopy.VideoStartTS > 0 {
+			userPayload["video_start_ts"] = uCopy.VideoStartTS
+		}
+	}
+	payload, _ := json.Marshal(map[string]any{"user": userPayload})
 	evt := wshub.Event{
 		Type:      "user.updated",
-		FromUID:   u.UID,
+		FromUID:   uCopy.UID,
 		Payload:   payload,
 		Timestamp: time.Now().UnixMilli(),
 	}
-	directTargets := []string{u.UID}
-	if contacts, err := s.store.ListContacts(ctx, u.UID); err == nil {
+	directTargets := []string{uCopy.UID}
+	if contacts, err := s.store.ListContacts(ctx, uCopy.UID); err == nil {
 		for _, c := range contacts {
 			if c.UID != "" {
 				directTargets = append(directTargets, c.UID)
@@ -593,9 +655,9 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 		}
 	}
 	s.hub.PushToUIDs(dedupStrings(directTargets), evt)
-	if groupIDs, err := s.store.ListGroupIDsForUser(ctx, u.UID); err == nil {
+	if groupIDs, err := s.store.ListGroupIDsForUser(ctx, uCopy.UID); err == nil {
 		for _, gid := range groupIDs {
-			s.hub.PushToGroupOnline(gid, u.UID, evt)
+			s.hub.PushToGroupOnline(gid, uCopy.UID, evt)
 		}
 	}
 }
@@ -604,12 +666,14 @@ func (s *Server) broadcastGroupUpdated(_ context.Context, g *models.Group) {
 	if g == nil || s.hub == nil {
 		return
 	}
+	gCopy := *g
+	s.hydrateGroupMedia(&gCopy)
 	payload, _ := json.Marshal(map[string]any{
-		"group": g,
+		"group": &gCopy,
 	})
-	s.hub.PushToGroupOnline(g.GroupID, "", wshub.Event{
+	s.hub.PushToGroupOnline(gCopy.GroupID, "", wshub.Event{
 		Type:        "group.updated",
-		ChannelID:   g.GroupID,
+		ChannelID:   gCopy.GroupID,
 		ChannelType: models.ChannelTypeGroup,
 		Payload:     payload,
 		Timestamp:   time.Now().UnixMilli(),
@@ -619,14 +683,15 @@ func (s *Server) broadcastGroupUpdated(_ context.Context, g *models.Group) {
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
-		Nickname         *string  `json:"nickname"`
-		Bio              *string  `json:"bio"`
-		AvatarURL        *string  `json:"avatar_url"`
-		VideoFileID      *string  `json:"video_file_id"`
-		AvatarVideoURL   *string  `json:"avatar_video_url"`
-		VideoStartTS     *float64 `json:"video_start_ts"`
-		VideoEmojiMarkup *string  `json:"video_emoji_markup"`
-		OnlinePrivacy    *string  `json:"online_privacy"`
+		Nickname           *string  `json:"nickname"`
+		Bio                *string  `json:"bio"`
+		AvatarURL          *string  `json:"avatar_url"`
+		VideoFileID        *string  `json:"video_file_id"`
+		AvatarVideoURL     *string  `json:"avatar_video_url"`
+		VideoStartTS       *float64 `json:"video_start_ts"`
+		AvatarVideoStartTS *float64 `json:"avatar_video_start_ts"`
+		VideoEmojiMarkup   *string  `json:"video_emoji_markup"`
+		OnlinePrivacy      *string  `json:"online_privacy"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -655,6 +720,8 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		var videoStartTS float64
 		if req.VideoStartTS != nil {
 			videoStartTS = *req.VideoStartTS
+		} else if req.AvatarVideoStartTS != nil {
+			videoStartTS = *req.AvatarVideoStartTS
 		}
 		var videoEmojiMarkup string
 		if req.VideoEmojiMarkup != nil {
@@ -662,8 +729,13 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		avatarURL := strings.TrimSpace(u.AvatarURL)
 		if avatarURL != "" || videoFileID != "" {
-			if avatarURL == "" && videoFileID != "" {
-				avatarURL = "/api/v1/media/" + videoFileID
+			if (avatarURL == "" || strings.HasSuffix(avatarURL, "/api/v1/media/"+videoFileID)) && videoFileID != "" {
+				if mf, mfErr := s.store.GetMediaFile(r.Context(), videoFileID); mfErr == nil && mf != nil && mf.PosterKey != "" {
+					avatarURL = "/api/v1/media/" + videoFileID + "/poster"
+					_, _ = s.store.UpdateUserProfile(r.Context(), claims.UID, nil, nil, &avatarURL, nil)
+				} else if avatarURL == "" {
+					avatarURL = "/api/v1/media/" + videoFileID
+				}
 			}
 			_ = s.store.AddUserProfilePhoto(r.Context(), &models.UserProfilePhoto{
 				PhotoID:          "av_" + randomHex(6),
@@ -679,6 +751,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.hydrateUserMedia(r.Context(), u)
 	s.broadcastUserUpdated(r.Context(), u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
@@ -862,6 +935,9 @@ func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_pin_messages") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string `json:"channel_id"`
@@ -876,8 +952,19 @@ func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, req.ChannelID) {
-		return
+	if req.ChannelType == models.ChannelTypeGroup {
+		if !s.requireGroupPinRights(w, r, req.ChannelID) {
+			return
+		}
+	} else if req.ChannelID != "" && req.ChannelID != claims.UID {
+		if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "对方已屏蔽您的操作")
+			return
+		}
+		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "无权操作该私聊置顶")
+			return
+		}
 	}
 	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	pin := &models.PinnedMessage{
@@ -1010,22 +1097,55 @@ var (
 
 func isPrivateOrBlockedHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".home.arpa") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+		return isBlockedIP(ip)
 	}
 	ips, err := net.LookupIP(h)
 	if err != nil {
 		return true
 	}
 	for _, ip := range ips {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isBlockedIP(ip) {
 			return true
 		}
 	}
 	return false
+}
+
+// validateWebPushEndpoint validates a WebPush subscription endpoint against SSRF (P0-6).
+func validateWebPushEndpoint(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil {
+		return errors.New("webpush endpoint must be a valid https:// URL")
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".home.arpa") {
+		return errors.New("webpush endpoint host is blocked")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if isBlockedIP(ip) {
+			return errors.New("webpush endpoint private IP is blocked")
+		}
+		return nil
+	}
+	if !strings.Contains(h, ".") {
+		return errors.New("webpush endpoint must use a public FQDN")
+	}
+	if ips, lookupErr := net.LookupIP(h); lookupErr == nil {
+		for _, ip := range ips {
+			if isBlockedIP(ip) {
+				return errors.New("webpush endpoint resolves to a private IP")
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
@@ -1071,7 +1191,10 @@ func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
 		preview.Description = strings.TrimSpace(m[1])
 	}
 	if m := rxOgImage.FindStringSubmatch(htmlStr); len(m) > 1 {
-		preview.ImageURL = strings.TrimSpace(m[1])
+		imgCand := strings.TrimSpace(m[1])
+		if iu, iErr := url.Parse(imgCand); iErr == nil && (iu.Scheme == "http" || iu.Scheme == "https") && iu.Hostname() != "" && !isPrivateOrBlockedHost(iu.Hostname()) {
+			preview.ImageURL = iu.String()
+		}
 	}
 	if m := rxOgSite.FindStringSubmatch(htmlStr); len(m) > 1 {
 		preview.SiteName = strings.TrimSpace(m[1])
@@ -1104,6 +1227,7 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		VideoFileID         *string  `json:"video_file_id"`
 		AvatarVideoURL      *string  `json:"avatar_video_url"`
 		VideoStartTS        *float64 `json:"video_start_ts"`
+		AvatarVideoStartTS  *float64 `json:"avatar_video_start_ts"`
 		VideoEmojiMarkup    *string  `json:"video_emoji_markup"`
 		Kind                *string  `json:"kind"`
 		ProtectContent      *bool    `json:"protect_content"`
@@ -1114,6 +1238,9 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if req.VideoStartTS == nil && req.AvatarVideoStartTS != nil {
+		req.VideoStartTS = req.AvatarVideoStartTS
 	}
 	if req.Kind != nil && strings.EqualFold(strings.TrimSpace(*req.Kind), models.GroupKindForum) {
 		if !s.requireFeature(w, r, "allow_forum_topics") {
@@ -1159,6 +1286,7 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 			updated = ex
 		}
 	}
+	s.hydrateGroupMedia(updated)
 	s.broadcastGroupUpdated(r.Context(), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
@@ -1235,6 +1363,7 @@ func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request)
 	s.hub.JoinGroupOnline(claims.UID, g.GroupID)
 	_ = s.hub.AddSubscribers(r.Context(), g.GroupID, models.ChannelTypeGroup, []string{claims.UID})
 	updated, _ := s.store.GetGroup(r.Context(), g.GroupID)
+	s.hydrateGroupMedia(updated)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 
@@ -1242,14 +1371,34 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	targetUID := chi.URLParam(r, "uid")
-	_, err := s.store.GetGroup(r.Context(), gid)
+	grp, err := s.store.GetGroup(r.Context(), gid)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && claims.UID != targetUID && !models.IsAdminRole(claims.Role) {
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	isOwner := grp.OwnerUID == claims.UID
+	isGroupMgr := s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID)
+	if !isGroupMgr && claims.UID != targetUID && !isSysAdmin {
 		writeErr(w, http.StatusForbidden, "permission denied")
 		return
+	}
+	// Round 12 (P1-S6): Prevent kicking group owner or equal/higher group admin unless sys admin or owner!
+	if claims.UID != targetUID && !isSysAdmin {
+		if targetUID == grp.OwnerUID {
+			writeErr(w, http.StatusForbidden, "无法移出群主")
+			return
+		}
+		if !isOwner {
+			if targetInfo, _ := s.store.GetGroupMemberInfo(r.Context(), gid, targetUID); targetInfo != nil && (targetInfo.Role == "owner" || targetInfo.Role == "admin") {
+				writeErr(w, http.StatusForbidden, "普通管理员无法移出其他管理员或群主")
+				return
+			}
+			if actorInfo, _ := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); actorInfo != nil && len(actorInfo.AdminRights) > 0 && !actorInfo.AdminRights["ban_users"] {
+				writeErr(w, http.StatusForbidden, "您没有移出成员的管理员权限")
+				return
+			}
+		}
 	}
 	_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)
 	if claims.UID != targetUID {
@@ -1394,6 +1543,7 @@ func (s *Server) handleUpdateForumTopic(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleIncrementViews(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	var req struct {
 		MessageIDs []string `json:"message_ids"`
 	}
@@ -1401,8 +1551,21 @@ func (s *Server) handleIncrementViews(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if len(req.MessageIDs) > 100 {
+		req.MessageIDs = req.MessageIDs[:100]
+	}
 	counts := make(map[string]int, len(req.MessageIDs))
 	for _, id := range req.MessageIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if claims != nil && !s.allowViewIncrement(claims.UID, id) {
+			if m, err := s.store.GetMessageByID(r.Context(), id); err == nil && m != nil {
+				counts[id] = m.ViewsCount
+			}
+			continue
+		}
 		if v, err := s.store.IncrementMessageViews(r.Context(), id); err == nil {
 			counts[id] = v
 		}
@@ -1515,6 +1678,10 @@ func (s *Server) handleCallSignal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "target_uid and signal_type required")
 		return
 	}
+	if code, msg := s.validateCallPeerAccess(r.Context(), claims, req.TargetUID); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
 	isCallInit := strings.EqualFold(req.SignalType, "offer") || strings.EqualFold(req.SignalType, "invite")
 	if isCallInit {
 		if req.ScreenShare {
@@ -1529,15 +1696,6 @@ func (s *Server) handleCallSignal(w http.ResponseWriter, r *http.Request) {
 			if !s.requireFeature(w, r, "allow_voice_call") {
 				return
 			}
-		}
-		if code, msg := s.validateCallPeerAccess(r.Context(), claims, req.TargetUID); code != 0 {
-			writeErr(w, code, msg)
-			return
-		}
-	} else {
-		if code, msg := s.validateCallPeerAccess(r.Context(), claims, req.TargetUID); code != 0 && code != http.StatusForbidden {
-			writeErr(w, code, msg)
-			return
 		}
 	}
 	if req.CallID == "" {

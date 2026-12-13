@@ -16,6 +16,7 @@ import (
 
 	"fadianbao/server/internal/routesign"
 
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
 
@@ -286,7 +287,7 @@ func (g *Gateway) pushUpdatesTooLong(sess *liveSession) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	_ = g.sendEncrypted(ctx, sess, 0, true, &tg.UpdatesTooLong{})
+	_ = g.sendEncrypted(ctx, sess, proto.MessageFromServer, true, &tg.UpdatesTooLong{})
 }
 
 func (g *Gateway) effectiveKickFlushDelay() time.Duration {
@@ -408,7 +409,7 @@ func (g *Gateway) broadcastUpdateConfig() {
 	g.mu.RLock()
 	targets := make([]*liveSession, 0, len(g.liveSessions))
 	for _, ls := range g.liveSessions {
-		if ls != nil && ls.getUserUID() != "" && ls.getConn() != nil {
+		if ls != nil && ls.getUserUID() != "" && ls.getConn() != nil && !ls.withoutUpdates.Load() {
 			targets = append(targets, ls)
 		}
 	}
@@ -421,7 +422,7 @@ func (g *Gateway) broadcastUpdateConfig() {
 		go func(s *liveSession) {
 			pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			_ = g.sendEncrypted(pctx, s, 0, true, upd)
+			_ = g.sendEncrypted(pctx, s, proto.MessageFromServer, true, upd)
 		}(ls)
 	}
 }

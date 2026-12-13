@@ -1,0 +1,374 @@
+package store
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"time"
+
+	"fadianbao/server/internal/models"
+)
+
+// ==================== MemoryStore Round 12 (v4.6.3) Implementations ====================
+
+func (m *MemoryStore) MarkMediaOSSSynced(_ context.Context, fileID string, synced bool) error {
+	if fileID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mf, ok := m.mediaFiles[fileID]; ok && mf != nil {
+		mf.OSSSynced = synced
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListOSSSyncedMediaFilesOlderThan(_ context.Context, cutoff time.Time, limit int) ([]models.MediaFile, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]models.MediaFile, 0)
+	for _, mf := range m.mediaFiles {
+		if mf == nil || !mf.OSSSynced {
+			continue
+		}
+		if !cutoff.IsZero() && !mf.CreatedAt.Before(cutoff) {
+			continue
+		}
+		out = append(out, *mf)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID string) (bool, error) {
+	if uid == "" || fileID == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if mf, ok := m.mediaFiles[fileID]; ok && mf != nil && mf.UploaderUID == uid {
+		return true, nil
+	}
+	// Check messages in channels user participates in
+	for _, msg := range m.messages {
+		if msg == nil || !strings.Contains(msg.PayloadJSON, fileID) {
+			continue
+		}
+		if msg.ChannelType == models.ChannelTypeGroup {
+			if mems := m.groupMemberSet[msg.ChannelID]; mems != nil {
+				if _, ok := mems[uid]; ok {
+					return true, nil
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(msg.ChannelID, "p:") {
+			parts := strings.Split(msg.ChannelID, ":")
+			if len(parts) == 3 && (parts[1] == uid || parts[2] == uid) {
+				return true, nil
+			}
+		} else if msg.FromUID == uid || msg.ChannelID == uid {
+			return true, nil
+		}
+	}
+	// Check active stories (public or contacts)
+	now := time.Now()
+	for _, st := range m.stories {
+		if st == nil || st.ExpiresAt.Before(now) {
+			continue
+		}
+		if strings.Contains(st.MediaURL, fileID) || strings.Contains(st.ThumbURL, fileID) {
+			if st.UserUID == uid || st.Privacy == "" || st.Privacy == "everybody" {
+				return true, nil
+			}
+			if m.friends[st.UserUID] != nil {
+				if _, ok := m.friends[st.UserUID][uid]; ok {
+					return true, nil
+				}
+			}
+		}
+	}
+	// Check contact custom photos for this user
+	if cp := m.contactPhotos[uid]; cp != nil {
+		for _, u := range cp {
+			if strings.Contains(u, fileID) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (m *MemoryStore) HasMTProtoFileID(_ context.Context, fileID string) (bool, error) {
+	if fileID == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.mtprotoFileGoToTG[fileID]
+	return ok, nil
+}
+
+func (m *MemoryStore) ListWebPushSubscriptionsByUsers(_ context.Context, uids []string) (map[string][]models.WebPushSubscription, error) {
+	out := make(map[string][]models.WebPushSubscription)
+	if len(uids) == 0 {
+		return out, nil
+	}
+	want := make(map[string]struct{}, len(uids))
+	for _, u := range uids {
+		if u != "" {
+			want[u] = struct{}{}
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, sub := range m.webPushSubs {
+		if sub == nil {
+			continue
+		}
+		if _, ok := want[sub.UserUID]; ok {
+			out[sub.UserUID] = append(out[sub.UserUID], *sub)
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ClaimDueScheduledMessages(_ context.Context, limit int) ([]models.ScheduledMessage, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	var due []*models.ScheduledMessage
+	for _, sm := range m.scheduled {
+		if sm != nil && sm.Status == "pending" && !sm.SendAt.After(now) {
+			due = append(due, sm)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool { return due[i].SendAt.Before(due[j].SendAt) })
+	if len(due) > limit {
+		due = due[:limit]
+	}
+	out := make([]models.ScheduledMessage, 0, len(due))
+	for _, sm := range due {
+		sm.Status = "sending"
+		out = append(out, *sm)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) PersistMTProtoPollID(_ context.Context, pollID string, tgPollID int64) error {
+	if pollID == "" || tgPollID == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mtprotoPollGoToTG == nil {
+		m.mtprotoPollGoToTG = make(map[string]int64)
+	}
+	m.mtprotoPollGoToTG[pollID] = tgPollID
+	return nil
+}
+
+func (m *MemoryStore) ListMTProtoPollIDMappings(_ context.Context) (map[string]int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]int64, len(m.mtprotoPollGoToTG))
+	for k, v := range m.mtprotoPollGoToTG {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// ==================== PostgresStore Round 12 (v4.6.3) Implementations ====================
+
+func (s *PostgresStore) MarkMediaOSSSynced(ctx context.Context, fileID string, synced bool) error {
+	if fileID == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE media_files SET oss_synced = $2 WHERE file_id = $1`, fileID, synced)
+	return err
+}
+
+func (s *PostgresStore) ListOSSSyncedMediaFilesOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]models.MediaFile, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256,''), storage_key,
+		       COALESCE(transcoded_key,''), COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(oss_synced,FALSE), COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0),
+		       COALESCE(faststart_ready,FALSE), duration_ms, created_at
+		FROM media_files
+		WHERE oss_synced = TRUE AND ($1::timestamptz = to_timestamp(0) OR created_at < $1)
+		ORDER BY created_at ASC
+		LIMIT $2
+	`, cutoffOrEpoch(cutoff), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.MediaFile, 0, limit)
+	for rows.Next() {
+		var mf models.MediaFile
+		if err := rows.Scan(
+			&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
+			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+			&mf.OSSSynced, &mf.ThumbDataURI, &mf.Width, &mf.Height,
+			&mf.FastStartReady, &mf.DurationMS, &mf.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, mf)
+	}
+	return out, rows.Err()
+}
+
+func cutoffOrEpoch(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Unix(0, 0).UTC()
+	}
+	return t.UTC()
+}
+
+func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID string) (bool, error) {
+	if uid == "" || fileID == "" {
+		return false, nil
+	}
+	like := "%" + fileID + "%"
+	dmPrefix := "p:" + uid + ":%"
+	dmSuffix := "%:" + uid
+	var allowed bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM media_files WHERE file_id = $1 AND uploader_uid = $2
+		) OR EXISTS(
+			SELECT 1 FROM message_audit_logs m
+			WHERE m.payload_json LIKE $3
+			  AND (
+				(m.channel_type = 1 AND (m.channel_id LIKE $4 OR m.channel_id LIKE $5 OR m.from_uid = $2))
+				OR (m.channel_type = 2 AND EXISTS (
+					SELECT 1 FROM group_members gm WHERE gm.group_id = m.channel_id AND gm.user_uid = $2
+				))
+			  )
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM user_stories st
+			WHERE st.expires_at > NOW()
+			  AND (st.media_url LIKE $3 OR st.thumb_url LIKE $3)
+			  AND (st.user_uid = $2 OR st.privacy IN ('', 'everybody')
+			       OR EXISTS (SELECT 1 FROM friendships f WHERE f.user_uid = st.user_uid AND f.peer_uid = $2))
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM user_contact_photos cp
+			WHERE cp.user_uid = $2 AND cp.photo_url LIKE $3
+			LIMIT 1
+		)
+	`, fileID, uid, like, dmPrefix, dmSuffix).Scan(&allowed)
+	return allowed, err
+}
+
+func (s *PostgresStore) HasMTProtoFileID(ctx context.Context, fileID string) (bool, error) {
+	if fileID == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mtproto_file_ids WHERE file_id = $1)`, fileID).Scan(&exists)
+	return exists, err
+}
+
+func (s *PostgresStore) ListWebPushSubscriptionsByUsers(ctx context.Context, uids []string) (map[string][]models.WebPushSubscription, error) {
+	out := make(map[string][]models.WebPushSubscription)
+	if len(uids) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT endpoint, user_uid, p256dh, auth_secret, COALESCE(user_agent,''), created_at
+		FROM web_push_subscriptions
+		WHERE user_uid = ANY($1)
+	`, uids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sub models.WebPushSubscription
+		if err := rows.Scan(&sub.Endpoint, &sub.UserUID, &sub.P256DH, &sub.AuthSecret, &sub.UserAgent, &sub.CreatedAt); err != nil {
+			return nil, err
+		}
+		out[sub.UserUID] = append(out[sub.UserUID], sub)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ClaimDueScheduledMessages(ctx context.Context, limit int) ([]models.ScheduledMessage, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM scheduled_messages
+			WHERE status = 'pending' AND send_at <= NOW()
+			ORDER BY send_at ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE scheduled_messages s
+		SET status = 'sending'
+		FROM due
+		WHERE s.id = due.id
+		RETURNING s.id, s.owner_uid, s.channel_id, s.channel_type, s.payload_json, s.send_at, s.status, s.error_message, s.created_at, s.sent_at
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.ScheduledMessage, 0)
+	for rows.Next() {
+		var sm models.ScheduledMessage
+		if err := rows.Scan(&sm.ID, &sm.OwnerUID, &sm.ChannelID, &sm.ChannelType, &sm.PayloadJSON, &sm.SendAt, &sm.Status, &sm.ErrorMessage, &sm.CreatedAt, &sm.SentAt); err != nil {
+			return nil, err
+		}
+		out = append(out, sm)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) PersistMTProtoPollID(ctx context.Context, pollID string, tgPollID int64) error {
+	if pollID == "" || tgPollID == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO mtproto_poll_ids (tg_poll_id, poll_id)
+		VALUES ($1, $2)
+		ON CONFLICT (poll_id) DO NOTHING
+	`, tgPollID, pollID)
+	return err
+}
+
+func (s *PostgresStore) ListMTProtoPollIDMappings(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.pool.Query(ctx, `SELECT poll_id, tg_poll_id FROM mtproto_poll_ids`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var pid string
+		var tgid int64
+		if err := rows.Scan(&pid, &tgid); err != nil {
+			return nil, err
+		}
+		out[pid] = tgid
+	}
+	return out, rows.Err()
+}

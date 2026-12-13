@@ -61,6 +61,51 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 		return m.drafts[draftMapKey(userUID, chID, chType)]
 	}
 
+	// Determine whether recalled messages remain visible to viewerUID under active AntiRecall settings.
+	retainRecalled := false
+	if models.EffectiveAntiRecallMode(m.settings) == models.AntiRecallModeKeepWithNotice {
+		switch m.settings.AntiRecallPolicy {
+		case models.PolicyAllUsers:
+			retainRecalled = true
+		case models.PolicyAdminsOnly:
+			if vu := m.users[userUID]; vu != nil && models.IsAdminRole(vu.Role) {
+				retainRecalled = true
+			}
+		}
+	}
+	latestVisible := func(auditChID string, bucket []*models.AuditMessage) (*models.AuditMessage, []*models.AuditMessage) {
+		if len(bucket) == 0 {
+			return nil, nil
+		}
+		var visible []*models.AuditMessage
+		var last *models.AuditMessage
+		for i := len(bucket) - 1; i >= 0; i-- {
+			msg := bucket[i]
+			if msg == nil {
+				continue
+			}
+			if !retainRecalled && msg.IsRecalled {
+				continue
+			}
+			if m.isHiddenForViewerLocked(userUID, auditChID, msg) {
+				continue
+			}
+			if last == nil {
+				cp := *msg
+				last = &cp
+			}
+			visible = append(visible, msg)
+			if len(visible) >= 100 {
+				break
+			}
+		}
+		// Reverse visible slice to chronological order for unread scan
+		for l, r := 0, len(visible)-1; l < r; l, r = l+1, r-1 {
+			visible[l], visible[r] = visible[r], visible[l]
+		}
+		return last, visible
+	}
+
 	// Collect active dialogs (groups + friends with messages/pins/drafts) first
 	active := make([]models.DialogSummary, 0, 64)
 	seenPeer := make(map[string]struct{}, 64)
@@ -79,13 +124,11 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			cp := *g
 			cp.MemberCount = len(g.MemberUIDs)
 			cp.MemberUIDs = nil // Never embed 50k UIDs in dialog list
-			var lastMsg *models.AuditMessage
 			lastAt := g.CreatedAt
 			bucket := m.msgsByChannel[memChannelKey(gid, models.ChannelTypeGroup)]
-			if len(bucket) > 0 {
-				lm := *bucket[len(bucket)-1]
-				lastMsg = &lm
-				lastAt = lm.CreatedAt
+			lastMsg, visBucket := latestVisible(gid, bucket)
+			if lastMsg != nil {
+				lastAt = lastMsg.CreatedAt
 			}
 			d := getDraft(gid, models.ChannelTypeGroup)
 			if !d.UpdatedAt.IsZero() && d.UpdatedAt.After(lastAt) && d.Text != "" {
@@ -105,7 +148,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				DraftText:      d.Text,
 				DraftReplyTo:   d.ReplyToMsgID,
 			}
-			m.enrichMemoryDialogReadStateLocked(&ds, gid, userUID, bucket)
+			m.enrichMemoryDialogReadStateLocked(&ds, gid, userUID, visBucket)
 			active = append(active, ds)
 		}
 	}
@@ -125,15 +168,13 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 		}
 		auditKey := canonicalPersonAuditKey(userUID, peerUID)
 		bucket := m.msgsByChannel[memChannelKey(auditKey, models.ChannelTypePerson)]
+		lastMsg, visBucket := latestVisible(auditKey, bucket)
 		d := getDraft(peerUID, models.ChannelTypePerson)
-		if len(bucket) > 0 || pref.IsPinned || pref.MarkedUnread || d.Text != "" {
+		if lastMsg != nil || pref.IsPinned || pref.MarkedUnread || d.Text != "" {
 			seenPeer[peerUID] = struct{}{}
-			var lastMsg *models.AuditMessage
 			lastAt := u.CreatedAt
-			if len(bucket) > 0 {
-				lm := *bucket[len(bucket)-1]
-				lastMsg = &lm
-				lastAt = lm.CreatedAt
+			if lastMsg != nil {
+				lastAt = lastMsg.CreatedAt
 			}
 			if !d.UpdatedAt.IsZero() && d.UpdatedAt.After(lastAt) && d.Text != "" {
 				lastAt = d.UpdatedAt
@@ -164,7 +205,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				DraftText:      d.Text,
 				DraftReplyTo:   d.ReplyToMsgID,
 			}
-			m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, bucket)
+			m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, visBucket)
 			active = append(active, ds)
 		} else {
 			silentPeerUIDs = append(silentPeerUIDs, peerUID)
@@ -203,10 +244,16 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 		if pref.IsArchived != archived {
 			continue
 		}
-		seenPeer[peerUID] = struct{}{}
-		lm := *bucket[len(bucket)-1]
-		lastAt := lm.CreatedAt
+		lastMsg, visBucket := latestVisible(auditKey, bucket)
 		d := getDraft(peerUID, models.ChannelTypePerson)
+		if lastMsg == nil && !pref.IsPinned && !pref.MarkedUnread && d.Text == "" {
+			continue
+		}
+		seenPeer[peerUID] = struct{}{}
+		lastAt := u.CreatedAt
+		if lastMsg != nil {
+			lastAt = lastMsg.CreatedAt
+		}
 		if !d.UpdatedAt.IsZero() && d.UpdatedAt.After(lastAt) && d.Text != "" {
 			lastAt = d.UpdatedAt
 		}
@@ -226,7 +273,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			ChannelID:      peerUID,
 			ChannelType:    models.ChannelTypePerson,
 			PeerUser:       &contact,
-			LastMessage:    &lm,
+			LastMessage:    lastMsg,
 			LastMessageAt:  lastAt,
 			IsPinned:       pref.IsPinned,
 			IsArchived:     pref.IsArchived,
@@ -236,7 +283,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			DraftText:      d.Text,
 			DraftReplyTo:   d.ReplyToMsgID,
 		}
-		m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, bucket)
+		m.enrichMemoryDialogReadStateLocked(&ds, auditKey, userUID, visBucket)
 		active = append(active, ds)
 	}
 
@@ -996,6 +1043,18 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 	}
 	offset := parseOffsetCursor(cursor)
 
+	retainRecalled := false
+	if sys, err := s.GetSettings(ctx); err == nil && models.EffectiveAntiRecallMode(sys) == models.AntiRecallModeKeepWithNotice {
+		switch sys.AntiRecallPolicy {
+		case models.PolicyAllUsers:
+			retainRecalled = true
+		case models.PolicyAdminsOnly:
+			if vu, uErr := s.GetUserByUID(ctx, userUID); uErr == nil && vu != nil && models.IsAdminRole(vu.Role) {
+				retainRecalled = true
+			}
+		}
+	}
+
 	// Single indexed query combining user's groups + contacts with LATERAL last message, prefs & drafts (Zero N+1!)
 	rows, err := s.pool.Query(ctx, `
 		WITH raw_candidates AS (
@@ -1072,10 +1131,19 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				ON p.user_uid = $1 AND p.channel_id = c.channel_id AND p.channel_type = c.channel_type
 			LEFT JOIN user_drafts d
 				ON d.user_uid = $1 AND d.channel_id = c.channel_id AND d.channel_type = c.channel_type
+			LEFT JOIN user_channel_clear_watermarks cw
+				ON cw.user_uid = $1 AND cw.channel_id = c.audit_channel_id
 			LEFT JOIN LATERAL (
 				SELECT message_id, from_uid, msg_type, payload_json, is_edited, is_recalled, created_at
 				FROM message_audit_logs m
-				WHERE m.channel_id = c.audit_channel_id AND m.channel_type = c.channel_type
+				WHERE m.channel_id = c.audit_channel_id
+				  AND m.channel_type = c.channel_type
+				  AND ($5 OR m.is_recalled = FALSE)
+				  AND (cw.cleared_before IS NULL OR m.created_at > cw.cleared_before)
+				  AND NOT EXISTS (
+					SELECT 1 FROM user_hidden_messages uh
+					WHERE uh.user_uid = $1 AND uh.channel_id = c.audit_channel_id AND uh.message_id = m.message_id
+				  )
 				ORDER BY m.created_at DESC, m.message_id DESC
 				LIMIT 1
 			) lm ON TRUE
@@ -1104,6 +1172,8 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		FROM paged e
 		LEFT JOIN channel_read_states my_rs
 			ON my_rs.channel_key = e.audit_channel_id AND my_rs.user_uid = $1
+		LEFT JOIN user_channel_clear_watermarks cw2
+			ON cw2.user_uid = $1 AND cw2.channel_id = e.audit_channel_id
 		LEFT JOIN LATERAL (
 			SELECT last_read_msg_id, last_read_msg_ts
 			FROM channel_read_states
@@ -1117,6 +1187,12 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				WHERE m.channel_id = e.audit_channel_id
 				  AND m.channel_type = e.channel_type
 				  AND m.from_uid <> $1
+				  AND ($5 OR m.is_recalled = FALSE)
+				  AND (cw2.cleared_before IS NULL OR m.created_at > cw2.cleared_before)
+				  AND NOT EXISTS (
+					SELECT 1 FROM user_hidden_messages uh
+					WHERE uh.user_uid = $1 AND uh.channel_id = e.audit_channel_id AND uh.message_id = m.message_id
+				  )
 				  AND (my_rs.last_read_msg_ts IS NULL OR m.created_at > my_rs.last_read_msg_ts)
 				ORDER BY m.created_at DESC
 				LIMIT 100
@@ -1126,7 +1202,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		LEFT JOIN friendships f ON e.channel_type = 1 AND f.user_uid = $1 AND f.peer_uid = e.channel_id
 		LEFT JOIN groups g ON e.channel_type = 2 AND g.group_id = e.channel_id
 		ORDER BY e.is_pinned DESC, e.sort_ts DESC, e.channel_id ASC
-	`, userUID, archived, limit+1, offset)
+	`, userUID, archived, limit+1, offset, retainRecalled)
 	if err != nil {
 		return nil, "", err
 	}

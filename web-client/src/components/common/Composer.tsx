@@ -3251,8 +3251,7 @@ const Composer = ({
     && !isComposerBlocked && !isEditingMedia;
   const canCloseRichInput = Boolean(isRichInputExpansionActive && !isComposerBlocked);
   const canToggleRichInput = canOpenRichInput || canCloseRichInput;
-  const shouldShowAiButton = (isRichInputExpansionActive || (shouldShowRichInputButton && hasInputContent))
-    && !isInStoryViewer && !hasAttachments && !isComposerBlocked && !activeRecording && !hasRichMediaBlocking;
+  const shouldShowAiButton = false;
   const {
     ref: voiceRecordBarRef, shouldRender: shouldRenderVoiceRecordBar,
   } = useShowTransition<HTMLDivElement>({
@@ -3544,20 +3543,6 @@ const Composer = ({
             tabIndex={canToggleRichInput ? 0 : -1}
             disabled={isRichInputExpansionActive && hasRichMediaBlocking}
             onClick={isRichInputExpansionActive ? collapseRichInput : handleOpenRichInput}
-          />
-          <Button
-            round
-            faded
-            size="smaller"
-            className={buildClassName(
-              'ai-composer-button',
-              (!shouldShowAiButton || isRichInputExpansionActive) && 'ai-composer-button-hidden',
-            )}
-            color="translucent"
-            ariaLabel={lang('AiMessageEditor')}
-            iconName="ai"
-            tabIndex={shouldShowAiButton && !isRichInputExpansionActive ? 0 : -1}
-            onClick={handleOpenAiEditor}
           />
           <MessageInput
             ref={inputRef}

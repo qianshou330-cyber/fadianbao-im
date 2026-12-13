@@ -10,6 +10,7 @@ export interface GoUser {
   avatar_url?: string;
   avatar_video_url?: string;
   video_file_id?: string;
+  video_start_ts?: number;
   avatar_video_start_ts?: number;
   has_video_avatar?: boolean;
   bio?: string;
@@ -43,6 +44,7 @@ export interface GoContact {
   avatar_url?: string;
   avatar_video_url?: string;
   video_file_id?: string;
+  video_start_ts?: number;
   avatar_video_start_ts?: number;
   has_video_avatar?: boolean;
   bio?: string;
@@ -65,6 +67,7 @@ export interface GoGroup {
   avatar_url?: string;
   avatar_video_url?: string;
   video_file_id?: string;
+  video_start_ts?: number;
   avatar_video_start_ts?: number;
   has_video_avatar?: boolean;
   owner_uid: string;

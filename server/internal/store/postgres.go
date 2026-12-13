@@ -26,6 +26,14 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	if err != nil {
 		return nil, err
 	}
+	if cfg.MaxConns < 50 {
+		cfg.MaxConns = 50
+	}
+	if cfg.MinConns < 5 {
+		cfg.MinConns = 5
+	}
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -156,6 +164,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	}
 	if _, err := s.pool.Exec(ctx, migrations.V462LocalDeletesAndSecuritySQL); err != nil {
 		return fmt.Errorf("init v4.6.2 local deletes and security schema: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, migrations.V463MediaOSSAndAvatarVideoSQL); err != nil {
+		return fmt.Errorf("init v4.6.3 media oss and avatar video schema: %w", err)
 	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
@@ -1141,25 +1152,27 @@ func (s *PostgresStore) SaveMediaFile(ctx context.Context, mf *models.MediaFile)
 	return s.pool.QueryRow(ctx, `
 		INSERT INTO media_files (
 			file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
-			thumb_key, preview_key, poster_key, thumb_data_uri, width, height, faststart_ready, duration_ms
+			transcoded_key, thumb_key, preview_key, poster_key, oss_synced, thumb_data_uri, width, height, faststart_ready, duration_ms
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING created_at
 	`, mf.FileID, mf.UploaderUID, mf.Kind, mf.FileName, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey,
-		mf.ThumbKey, mf.PreviewKey, mf.PosterKey, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
+		mf.TranscodedKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey, mf.OSSSynced, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
 }
 
 func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*models.MediaFile, error) {
 	var mf models.MediaFile
 	err := s.pool.QueryRow(ctx, `
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
-		       COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(transcoded_key,''), COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(oss_synced,FALSE),
 		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
 		       duration_ms, created_at
 		FROM media_files WHERE file_id = $1
 	`, fileID).Scan(
 		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
-		&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+		&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+		&mf.OSSSynced,
 		&mf.ThumbDataURI, &mf.Width, &mf.Height, &mf.FastStartReady,
 		&mf.DurationMS, &mf.CreatedAt,
 	)

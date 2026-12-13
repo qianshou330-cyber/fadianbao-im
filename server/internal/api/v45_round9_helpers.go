@@ -587,22 +587,49 @@ func (s *Server) checkGroupSendRestrictions(ctx context.Context, claims *Claims,
 		}
 	}
 	if g.SlowModeSec > 0 && recordSlowMode {
-		key := g.GroupID + ":" + claims.UID
-		now := time.Now()
-		s.slowModeMu.Lock()
-		if s.slowModeLastSent == nil {
-			s.slowModeLastSent = make(map[string]time.Time)
+		if ok, remain := s.CheckAndRecordSlowMode(g.GroupID, claims.UID, g.SlowModeSec); !ok {
+			return http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", remain)
 		}
-		if last, ok := s.slowModeLastSent[key]; ok {
-			wait := time.Duration(g.SlowModeSec)*time.Second - now.Sub(last)
-			if wait > 0 {
-				s.slowModeMu.Unlock()
-				sec := int(wait.Seconds()) + 1
-				return http.StatusTooManyRequests, fmt.Sprintf("群组慢速模式开启中，请 %d 秒后再发送", sec)
-			}
-		}
-		s.slowModeLastSent[key] = now
-		s.slowModeMu.Unlock()
 	}
 	return 0, ""
+}
+
+// CheckAndRecordSlowMode atomically verifies and reserves a slow-mode slot shared by REST and MTProto.
+func (s *Server) CheckAndRecordSlowMode(groupID, uid string, slowModeSec int) (bool, int) {
+	if s == nil || slowModeSec <= 0 || groupID == "" || uid == "" {
+		return true, 0
+	}
+	key := groupID + ":" + uid
+	now := time.Now()
+	limit := time.Duration(slowModeSec) * time.Second
+	s.slowModeMu.Lock()
+	defer s.slowModeMu.Unlock()
+	if s.slowModeLastSent == nil {
+		s.slowModeLastSent = make(map[string]time.Time)
+	}
+	if last, ok := s.slowModeLastSent[key]; ok {
+		elapsed := now.Sub(last)
+		if elapsed < limit {
+			remain := int((limit - elapsed + time.Second - 1) / time.Second)
+			if remain < 1 {
+				remain = 1
+			}
+			return false, remain
+		}
+	}
+	s.slowModeLastSent[key] = now
+	return true, 0
+}
+
+// RecordSlowModeSend updates the shared slow-mode timestamp for (groupID, uid).
+func (s *Server) RecordSlowModeSend(groupID, uid string) {
+	if s == nil || groupID == "" || uid == "" {
+		return
+	}
+	s.slowModeMu.Lock()
+	if s.slowModeLastSent == nil {
+		s.slowModeLastSent = make(map[string]time.Time)
+	}
+	s.slowModeLastSent[groupID+":"+uid] = time.Now()
+	s.slowModeMu.Unlock()
 }

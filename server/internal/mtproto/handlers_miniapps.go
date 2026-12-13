@@ -175,7 +175,7 @@ func (g *Gateway) resolveMiniAppFromInputBotApp(ctx context.Context, me *models.
 	return nil, false
 }
 
-func (g *Gateway) buildMiniAppBotUser(app models.MiniApp) *tg.User {
+func (g *Gateway) buildMiniAppBotUser(ctx context.Context, app models.MiniApp) *tg.User {
 	botID := miniAppBotID(app.ID)
 	u := &tg.User{
 		ID:                botID,
@@ -193,13 +193,13 @@ func (g *Gateway) buildMiniAppBotUser(app models.MiniApp) *tg.User {
 	u.SetFirstName(app.Title)
 	u.SetUsername(app.BotUsername)
 	u.SetBotInfoVersion(1)
-	u.SetPhoto(g.brandUserProfilePhoto(context.Background(), brandPhotoIDMiniAppBase+app.ID))
+	u.SetPhoto(g.brandUserProfilePhoto(ctx, brandPhotoIDMiniAppBase+app.ID))
 	u.SetStatus(&tg.UserStatusEmpty{})
 	return u
 }
 
-func (g *Gateway) buildMiniAppFullUser(app models.MiniApp) *tg.UsersUserFull {
-	botUser := g.buildMiniAppBotUser(app)
+func (g *Gateway) buildMiniAppFullUser(ctx context.Context, app models.MiniApp) *tg.UsersUserFull {
+	botUser := g.buildMiniAppBotUser(ctx, app)
 	desc := strings.TrimSpace(app.Description)
 	if desc == "" {
 		desc = app.Title + " · 发电报官方小程序"
@@ -431,7 +431,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				continue
 			}
 			bots = append(bots, g.buildAttachMenuBot(app, dcID))
-			users = append(users, g.buildMiniAppBotUser(app))
+			users = append(users, g.buildMiniAppBotUser(r.ctx, app))
 		}
 		return &tg.AttachMenuBots{
 			Hash:  hash,
@@ -455,7 +455,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		dcID := g.sessionDC(r)
 		return &tg.AttachMenuBotsBot{
 			Bot:   g.buildAttachMenuBot(*app, dcID),
-			Users: []tg.UserClass{g.buildMiniAppBotUser(*app)},
+			Users: []tg.UserClass{g.buildMiniAppBotUser(r.ctx, *app)},
 		}, true, nil
 
 	case tg.MessagesRequestSimpleWebViewRequestTypeID:
@@ -579,7 +579,7 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		apps := g.visibleMiniAppsForUser(r.ctx, me)
 		users := make([]tg.UserClass, 0, len(apps))
 		for _, app := range apps {
-			users = append(users, g.buildMiniAppBotUser(app))
+			users = append(users, g.buildMiniAppBotUser(r.ctx, app))
 		}
 		return &tg.BotsPopularAppBots{Users: users}, true, nil
 	}

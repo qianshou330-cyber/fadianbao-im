@@ -130,7 +130,12 @@ func (g *Gateway) buildDialogFilterClass(ctx context.Context, f models.Folder, f
 
 func extractChatlistSlug(raw string) string {
 	s := strings.TrimSpace(raw)
-	for _, p := range []string{"https://fdb.im/addlist/", "http://fdb.im/addlist/", "https://t.me/addlist/", "http://t.me/addlist/", "https://fadianbao.local/addlist/"} {
+	for _, p := range []string{
+		"https://aiwl2027.com/addlist/", "http://aiwl2027.com/addlist/",
+		"https://fdb.im/addlist/", "http://fdb.im/addlist/",
+		"https://t.me/addlist/", "http://t.me/addlist/",
+		"https://fadianbao.local/addlist/",
+	} {
 		if strings.HasPrefix(s, p) {
 			s = strings.TrimPrefix(s, p)
 			break
@@ -286,7 +291,7 @@ func (g *Gateway) buildWallPaperFromUserModel(ctx context.Context, uw models.Use
 			doc := &tg.Document{
 				ID:            did,
 				AccessHash:    g.idMap.AccessHash("doc", did),
-				FileReference: []byte("fdb"),
+				FileReference: g.buildCDNFileReference(mf.FileID, ""),
 				Date:          int(mf.CreatedAt.Unix()),
 				MimeType:      mf.MimeType,
 				Size:          mf.SizeBytes,
@@ -330,19 +335,19 @@ func (g *Gateway) mapForumTopic(ctx context.Context, t models.ForumTopic, grp *m
 	notify := tg.PeerNotifySettings{}
 	notify.SetShowPreviews(true)
 	ft := &tg.ForumTopic{
-		My:             me != nil && t.CreatorUID == me.UID,
-		Closed:         t.IsClosed,
-		Pinned:         t.IsPinned,
-		ID:             topicIntID,
-		Date:           int(t.CreatedAt.Unix()),
-		Peer:           &tg.PeerChannel{ChannelID: chID},
-		Title:          t.Title,
-		IconColor:      parseTopicIconColor(t.IconColor),
-		TopMessage:     topMsgID,
-		ReadInboxMaxID: topMsgID,
+		My:              me != nil && t.CreatorUID == me.UID,
+		Closed:          t.IsClosed,
+		Pinned:          t.IsPinned,
+		ID:              topicIntID,
+		Date:            int(t.CreatedAt.Unix()),
+		Peer:            &tg.PeerChannel{ChannelID: chID},
+		Title:           t.Title,
+		IconColor:       parseTopicIconColor(t.IconColor),
+		TopMessage:      topMsgID,
+		ReadInboxMaxID:  topMsgID,
 		ReadOutboxMaxID: topMsgID,
-		FromID:         &tg.PeerUser{UserID: creatorTGID},
-		NotifySettings: notify,
+		FromID:          &tg.PeerUser{UserID: creatorTGID},
+		NotifySettings:  notify,
 	}
 	if eid, err := strconv.ParseInt(strings.TrimSpace(t.IconEmoji), 10, 64); err == nil && eid > 0 {
 		ft.SetIconEmojiID(eid)
@@ -366,7 +371,7 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 					Document: &tg.Document{
 						ID:            did,
 						AccessHash:    g.idMap.AccessHash("doc", did),
-						FileReference: []byte("fdb"),
+						FileReference: g.buildCDNFileReference(mf.FileID, ""),
 						Date:          int(mf.CreatedAt.Unix()),
 						MimeType:      mf.MimeType,
 						Size:          mf.SizeBytes,
@@ -471,23 +476,39 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		groupIDs := make([]string, 0)
 		seen := map[string]struct{}{}
 		tgPeers := make([]tg.PeerClass, 0)
-		addGroup := func(gid string) {
-			if gid == "" {
-				return
-			}
-			if _, dup := seen[gid]; dup {
-				return
+		canExportGroup := func(gid string) bool {
+			grp, err := g.store.GetGroup(r.ctx, gid)
+			if err != nil || grp == nil {
+				return false
 			}
 			if !g.store.IsGroupMember(r.ctx, gid, me.UID) {
-				return
+				return false
+			}
+			if strings.TrimSpace(grp.PublicUsername) != "" {
+				return true
+			}
+			return g.hasGroupAdminRight(r.ctx, grp, me, "invite_users")
+		}
+		addGroup := func(gid string) bool {
+			if gid == "" {
+				return false
+			}
+			if _, dup := seen[gid]; dup {
+				return true
+			}
+			if !canExportGroup(gid) {
+				return false
 			}
 			seen[gid] = struct{}{}
 			groupIDs = append(groupIDs, gid)
 			tgPeers = append(tgPeers, &tg.PeerChannel{ChannelID: g.idMap.GroupID(r.ctx, g.store, gid)})
+			return true
 		}
 		for _, ip := range req.Peers {
 			if rp, err := g.resolveInputPeer(r.ctx, me, ip); err == nil && rp.ChannelType == models.ChannelTypeGroup {
-				addGroup(rp.TargetID)
+				if !addGroup(rp.TargetID) {
+					return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+				}
 			}
 		}
 		if len(groupIDs) == 0 {
@@ -496,6 +517,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					addGroup(it.ChannelID)
 				}
 			}
+		}
+		if len(groupIDs) == 0 {
+			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		title := strings.TrimSpace(req.Title)
 		if title == "" {
@@ -528,7 +552,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Filter: g.buildDialogFilterClass(r.ctx, *folder, filterID, true),
 			Invite: tg.ExportedChatlistInvite{
 				Title: title,
-				URL:   "https://fdb.im/addlist/" + slug,
+				URL:   "https://aiwl2027.com/addlist/" + slug,
 				Peers: tgPeers,
 			},
 		}, true, nil
@@ -623,13 +647,46 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var chats []tg.ChatClass
 		items := make([]models.FolderItem, 0, len(targetGIDs))
+		bannedCount := 0
+		pendingReqCount := 0
 		for _, gid := range targetGIDs {
-			if !g.store.IsGroupMember(r.ctx, gid, me.UID) {
-				_ = g.store.AddGroupMembers(r.ctx, gid, []string{me.UID})
+			grp, err := g.store.GetGroup(r.ctx, gid)
+			if err != nil || grp == nil {
+				continue
 			}
-			if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
-				chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
-				items = append(items, models.FolderItem{ChannelID: gid, ChannelType: models.ChannelTypeGroup})
+			if !g.store.IsGroupMember(r.ctx, gid, me.UID) {
+				if !models.IsAdminRole(me.Role) && g.store.IsGroupBanned(r.ctx, gid, me.UID) {
+					bannedCount++
+					continue
+				}
+				if grp.JoinRequestRequired && !g.isGroupManager(r.ctx, grp, me) {
+					_ = g.store.CreateGroupJoinRequest(r.ctx, &models.GroupJoinRequest{
+						GroupID:    gid,
+						UserUID:    me.UID,
+						InviteSlug: slug,
+						Status:     "pending",
+						CreatedAt:  time.Now(),
+					})
+					pendingReqCount++
+					continue
+				}
+				_ = g.store.AddGroupMembers(r.ctx, gid, []string{me.UID})
+				if g.hub != nil {
+					g.hub.JoinGroupOnline(me.UID, gid)
+				}
+				if refreshed, rErr := g.store.GetGroup(r.ctx, gid); rErr == nil && refreshed != nil {
+					grp = refreshed
+				}
+			}
+			chats = append(chats, g.mapChannel(r.ctx, grp, me.UID))
+			items = append(items, models.FolderItem{ChannelID: gid, ChannelType: models.ChannelTypeGroup})
+		}
+		if len(items) == 0 && len(targetGIDs) > 0 {
+			if bannedCount > 0 && pendingReqCount == 0 {
+				return nil, true, tgerr.New(403, "USER_BANNED_IN_CHANNEL")
+			}
+			if pendingReqCount > 0 {
+				return nil, true, tgerr.New(400, "INVITE_REQUEST_SENT")
 			}
 		}
 		// Pick next free folder ID >= 2
@@ -698,7 +755,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 			out = append(out, tg.ExportedChatlistInvite{
 				Title: inv.Title,
-				URL:   "https://fdb.im/addlist/" + inv.Slug,
+				URL:   "https://aiwl2027.com/addlist/" + inv.Slug,
 				Peers: peers,
 			})
 		}
@@ -1188,18 +1245,34 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			_ = g.idMap.FileID(mf.FileID)
 			mediaURL = "/api/v1/media/" + mf.FileID
 		case *tg.InputMediaPhoto:
-			if ip, ok := m.ID.(*tg.InputPhoto); ok {
-				if goFID := g.idMap.ResolveGoFileID(ip.ID); goFID != "" {
-					mediaURL = "/api/v1/media/" + goFID
-				}
+			ip, ok := m.ID.(*tg.InputPhoto)
+			if !ok || ip.ID == 0 || ip.AccessHash != g.idMap.AccessHash("photo", ip.ID) {
+				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
 			}
+			goFID := g.idMap.ResolveGoFileID(ip.ID)
+			if goFID == "" {
+				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
+			}
+			mf, err := g.store.GetMediaFile(r.ctx, goFID)
+			if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
+				return nil, true, tgerr.New(403, "STORY_MEDIA_INVALID")
+			}
+			mediaURL = "/api/v1/media/" + goFID
 		case *tg.InputMediaDocument:
-			if idoc, ok := m.ID.(*tg.InputDocument); ok {
-				if goFID := g.idMap.ResolveGoFileID(idoc.ID); goFID != "" {
-					mediaURL = "/api/v1/media/" + goFID
-					mediaType = "video"
-				}
+			idoc, ok := m.ID.(*tg.InputDocument)
+			if !ok || idoc.ID == 0 || idoc.AccessHash != g.idMap.AccessHash("doc", idoc.ID) {
+				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
 			}
+			goFID := g.idMap.ResolveGoFileID(idoc.ID)
+			if goFID == "" {
+				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
+			}
+			mf, err := g.store.GetMediaFile(r.ctx, goFID)
+			if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
+				return nil, true, tgerr.New(403, "STORY_MEDIA_INVALID")
+			}
+			mediaURL = "/api/v1/media/" + goFID
+			mediaType = "video"
 		}
 		privacy := "everybody"
 		for _, pr := range req.PrivacyRules {
@@ -1913,6 +1986,207 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Chats:  []tg.ChatClass{ch},
 			Users:  mapValuesUsers(userMap),
 		}, true, nil
+
+	// --- Round 12 P1-S3: Sticker Management RPCs (iOS/Android/Windows sticker picker parity) ---
+	case tg.MessagesGetMyStickersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesGetMyStickersRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		dcID := g.sessionDC(r)
+		dbPacks := g.refreshDBStickerCache(r.ctx, me.UID)
+		var covered []tg.StickerSetCoveredClass
+		for _, pack := range dbPacks {
+			if pack.OwnerUID != me.UID || len(pack.Items) == 0 {
+				continue
+			}
+			setID := dbStickerSetID(pack.PackID)
+			firstDocID := dbStickerDocID(pack.PackID, pack.Items[0].ID)
+			meta := g.buildDBStickerSetMeta(pack, setID, firstDocID, dcID)
+			coverDoc := g.buildDBStickerDocument(r.ctx, dbStickerRef{
+				DocID:         firstDocID,
+				SetID:         setID,
+				PackID:        pack.PackID,
+				Item:          pack.Items[0],
+				IsCustomEmoji: pack.IsCustomEmoji,
+			}, dcID)
+			covered = append(covered, &tg.StickerSetCovered{Set: meta, Cover: coverDoc})
+		}
+		return &tg.MessagesMyStickers{Count: len(covered), Sets: covered}, true, nil
+
+	case tg.MessagesInstallStickerSetRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesInstallStickerSetRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return &tg.MessagesStickerSetInstallResultSuccess{}, true, nil
+
+	case tg.MessagesUninstallStickerSetRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesUninstallStickerSetRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesReorderStickerSetsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesReorderStickerSetsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesToggleStickerSetsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesToggleStickerSetsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.MessagesSearchStickersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesSearchStickersRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		dcID := g.sessionDC(r)
+		q := strings.ToLower(strings.TrimSpace(req.Q))
+		emo := strings.TrimSpace(req.Emoticon)
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 40
+		}
+		var found []tg.DocumentClass
+		var acc uint64
+		for _, p := range builtinStickerPacks {
+			if req.Emojis {
+				continue
+			}
+			titleMatch := q != "" && (strings.Contains(strings.ToLower(p.Title), q) || strings.Contains(strings.ToLower(p.ShortName), q))
+			for _, item := range p.Items {
+				if !titleMatch && q != "" && !strings.Contains(strings.ToLower(item.Emoji), q) && !strings.Contains(strings.ToLower(item.FileName), q) {
+					continue
+				}
+				if emo != "" && !strings.Contains(emo, item.Emoji) {
+					continue
+				}
+				found = append(found, g.buildStickerDocument(item, dcID))
+				acc = combineInt64Hash(acc, uint64(item.DocID))
+				if len(found) >= limit {
+					break
+				}
+			}
+			if len(found) >= limit {
+				break
+			}
+		}
+		if len(found) < limit {
+			for _, pack := range g.refreshDBStickerCache(r.ctx, me.UID) {
+				if pack.IsCustomEmoji != req.Emojis {
+					continue
+				}
+				setID := dbStickerSetID(pack.PackID)
+				titleMatch := q != "" && strings.Contains(strings.ToLower(pack.Title), q)
+				for _, it := range pack.Items {
+					if !titleMatch && q != "" && !strings.Contains(strings.ToLower(it.Emoji), q) {
+						continue
+					}
+					if emo != "" && !strings.Contains(emo, it.Emoji) {
+						continue
+					}
+					docID := dbStickerDocID(pack.PackID, it.ID)
+					found = append(found, g.buildDBStickerDocument(r.ctx, dbStickerRef{
+						DocID:         docID,
+						SetID:         setID,
+						PackID:        pack.PackID,
+						Item:          it,
+						IsCustomEmoji: pack.IsCustomEmoji,
+					}, dcID))
+					acc = combineInt64Hash(acc, uint64(docID))
+					if len(found) >= limit {
+						break
+					}
+				}
+				if len(found) >= limit {
+					break
+				}
+			}
+		}
+		return &tg.MessagesFoundStickers{
+			Hash:     int64(acc),
+			Stickers: found,
+		}, true, nil
+
+	// --- Round 12 P1-S3: Benign iOS Layer-236 Startup RPCs (eliminates unhandled RPC log storm) ---
+	case tg.AccountGetConnectedBotsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		return &tg.AccountConnectedBots{}, true, nil
+
+	case tg.AccountGetSavedMusicIDsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountGetSavedMusicIDsRequest
+		_ = req.Decode(r.buf)
+		return &tg.AccountSavedMusicIDs{}, true, nil
+
+	case tg.PaymentsGetStarGiftsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.PaymentsGetStarGiftsRequest
+		_ = req.Decode(r.buf)
+		return &tg.PaymentsStarGifts{}, true, nil
+
+	case tg.PaymentsGetStarGiftCollectionsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.PaymentsGetStarGiftCollectionsRequest
+		_ = req.Decode(r.buf)
+		return &tg.PaymentsStarGiftCollections{}, true, nil
+
+	case tg.UsersGetSavedMusicRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.UsersGetSavedMusicRequest
+		_ = req.Decode(r.buf)
+		return &tg.UsersSavedMusic{}, true, nil
+
+	case tg.UsersGetSavedMusicByIDRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.UsersGetSavedMusicByIDRequest
+		_ = req.Decode(r.buf)
+		return &tg.UsersSavedMusic{}, true, nil
+
+	case tg.CommunitiesGetJoinedCommunitiesRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		return &tg.MessagesChats{}, true, nil
 	}
 
 	return nil, false, nil

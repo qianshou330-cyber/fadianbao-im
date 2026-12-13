@@ -408,7 +408,7 @@ func IsSMSRegisterRequired(settings models.SystemSettings, cfg config.Config) bo
 }
 
 // hasActiveLoggedInDevice reports whether uid has at least one active WebSocket, MTProto,
-// unexpired session row, or bound MTProto auth key capable of receiving 777000 login codes.
+// recently active (<=30 days) session row, or bound MTProto auth key capable of receiving 777000 login codes.
 func (s *Server) hasActiveLoggedInDevice(ctx context.Context, uid string) bool {
 	if uid == "" {
 		return false
@@ -420,11 +420,23 @@ func (s *Server) hasActiveLoggedInDevice(ctx context.Context, uid string) bool {
 		return true
 	}
 	if s.store != nil {
+		recencyCutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
 		if sessions, err := s.store.ListSessions(ctx, uid); err == nil {
 			for _, sess := range sessions {
-				if sess.RevokedAt == nil {
+				if sess.RevokedAt != nil {
+					continue
+				}
+				lastAct := sess.LastActiveAt
+				if lastAct.IsZero() {
+					lastAct = sess.CreatedAt
+				}
+				if lastAct.IsZero() || lastAct.After(recencyCutoff) {
 					return true
 				}
+			}
+			// If sessions exist in DB and ALL of them are older than 30 days (or revoked), do not hijack SMS!
+			if len(sessions) > 0 {
+				return false
 			}
 		}
 		if hasKey, err := s.store.HasBoundMTProtoAuthKey(ctx, uid); err == nil && hasKey {

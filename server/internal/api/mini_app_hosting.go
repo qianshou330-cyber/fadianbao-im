@@ -1036,7 +1036,7 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
 		}
-		claims, ok := s.parseMiniAppRequestClaims(r)
+		claims, ok, _ := s.parseMiniAppRequestClaims(r)
 		if !ok || claims == nil || !models.IsAdminRole(claims.Role) {
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
@@ -1107,7 +1107,7 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.EqualFold(app.Visibility, "admin_only") {
-		claims, ok := s.parseMiniAppRequestClaims(r)
+		claims, ok, _ := s.parseMiniAppRequestClaims(r)
 		if !ok || claims == nil || !models.IsAdminRole(claims.Role) {
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
@@ -1243,28 +1243,61 @@ func (s *Server) notifyMiniAppQuotaExceededOnce(ctx context.Context, app *models
 	})
 }
 
-func (s *Server) parseMiniAppRequestClaims(r *http.Request) (*Claims, bool) {
+func (s *Server) parseMiniAppRequestClaims(r *http.Request) (*Claims, bool, bool) {
 	if hdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(hdr, "Bearer ") {
 		if c, ok := s.parseRawJWTClaims(r.Context(), strings.TrimPrefix(hdr, "Bearer ")); ok {
-			return c, true
+			return c, true, false
 		}
 	}
 	if qTok := strings.TrimSpace(r.URL.Query().Get("token")); qTok != "" {
 		if c, ok := s.parseRawJWTClaims(r.Context(), qTok); ok {
-			return c, true
+			return c, true, false
 		}
 	}
 	if qProxyTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token")); qProxyTok != "" {
 		if c, ok := s.parseRawJWTClaims(r.Context(), qProxyTok); ok {
-			return c, true
+			return c, true, false
 		}
 	}
 	if ck, err := r.Cookie(miniAppAuthCookieName); err == nil && ck != nil {
 		if c, ok := s.parseRawJWTClaims(r.Context(), ck.Value); ok {
-			return c, true
+			return c, true, true
 		}
 	}
-	return nil, false
+	return nil, false, false
+}
+
+func (s *Server) isAllowedMiniAppWSOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	ou, err := url.Parse(origin)
+	if err != nil || ou.Host == "" {
+		return false
+	}
+	oh := normalizeHostDefaultPort(ou.Host)
+	if oh == normalizeHostDefaultPort(r.Host) {
+		return true
+	}
+	if s.isTrustedProxyRequest(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			if oh == normalizeHostDefaultPort(strings.TrimSpace(strings.Split(xfh, ",")[0])) {
+				return true
+			}
+		}
+	}
+	for _, base := range []string{s.cfg.PublicAPIURL, s.cfg.MiniAppSandboxBaseURL, s.cfg.MiniAppCDNBaseURL} {
+		if bu, bErr := url.Parse(strings.TrimSpace(base)); bErr == nil && bu.Host != "" && oh == normalizeHostDefaultPort(bu.Host) {
+			return true
+		}
+	}
+	for _, allowed := range strings.Split(s.cfg.CORSAllowedOrigins, ",") {
+		if au, aErr := url.Parse(strings.TrimSpace(allowed)); aErr == nil && au.Host != "" && oh == normalizeHostDefaultPort(au.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateMiniAppWSURL validates an upstream WebSocket relay URL (ws:// or wss://).
@@ -1354,9 +1387,13 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, ok := s.parseMiniAppRequestClaims(r)
+	claims, ok, authedByCookie := s.parseMiniAppRequestClaims(r)
 	if !ok || claims == nil {
 		writeErr(w, http.StatusUnauthorized, "missing or invalid token")
+		return
+	}
+	if authedByCookie && !s.isAllowedMiniAppWSOrigin(r) {
+		writeErr(w, http.StatusForbidden, "cross-origin cookie websocket rejected")
 		return
 	}
 
@@ -1471,7 +1508,7 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 
 	// Periodic traffic flusher & live quota enforcer.
 	go func() {
@@ -1493,10 +1530,34 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// 25s ping/pong keepalive on both legs to reclaim zombie/half-open relay connections.
+	go func() {
+		defer wg.Done()
+		pingTicker := time.NewTicker(25 * time.Second)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case <-relayCtx.Done():
+				return
+			case <-pingTicker.C:
+				pctx, pcancel := context.WithTimeout(relayCtx, 10*time.Second)
+				cErr := clientConn.Ping(pctx)
+				uErr := upConn.Ping(pctx)
+				pcancel()
+				if cErr != nil || uErr != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	pump := func(src, dst *websocket.Conn) {
 		defer wg.Done()
 		for {
-			msgType, data, err := src.Read(relayCtx)
+			rctx, rcancel := context.WithTimeout(relayCtx, 90*time.Second)
+			msgType, data, err := src.Read(rctx)
+			rcancel()
 			if err != nil {
 				cancel()
 				return

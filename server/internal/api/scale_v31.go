@@ -147,6 +147,9 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	allowOriginal, hideRecalled := antiRecallVisibility(settings, claims.Role)
 
 	for i := range dialogs {
+		if dialogs[i].Group != nil {
+			s.hydrateGroupMedia(dialogs[i].Group)
+		}
 		if dialogs[i].PeerUser != nil {
 			s.sanitizeContactForViewer(r.Context(), viewer, dialogs[i].PeerUser, showPresence)
 			if dialogs[i].ChannelType == models.ChannelTypePerson && dialogs[i].ChannelID != claims.UID {

@@ -305,8 +305,9 @@ const MessageContextMenu = ({
   );
   const hasPollRestrictionMessage = Boolean(pollSubscriberRestrictionMessage) || Boolean(pollCountryRestrictionMessage);
   const autoDeleteAt = message.ttlPeriod ? message.date + message.ttlPeriod : undefined;
+  const shouldRenderReadTime = Boolean(message.readDate || shouldRenderShowWhen);
   const shouldRenderInfoSection = Boolean(
-    canLoadReadDate || shouldRenderShowWhen || isEdited || noForwardsNotice || hasPollRestrictionMessage,
+    shouldRenderReadTime || isEdited || noForwardsNotice || hasPollRestrictionMessage,
   );
 
   const [isReady, markIsReady, unmarkIsReady] = useFlag();
@@ -714,7 +715,7 @@ const MessageContextMenu = ({
         {shouldRenderInfoSection && (
           <MenuSeparator size={hasCustomEmoji ? 'thin' : 'thick'} />
         )}
-        {(canLoadReadDate || shouldRenderShowWhen) && (
+        {shouldRenderReadTime && (
           <ReadTimeMenuItem
             canLoadReadDate={canLoadReadDate}
             shouldRenderShowWhen={shouldRenderShowWhen}

@@ -927,16 +927,6 @@ const AttachmentModal = ({
             styles.captionWrapper,
           )}
         >
-          <Button
-            round
-            size="tiny"
-            color="translucent"
-            tabIndex={shouldShowAiButton ? 0 : -1}
-            className={buildClassName(styles.aiButton, !shouldShowAiButton && styles.aiButtonHidden)}
-            onClick={handleOpenAiEditor}
-            ariaLabel={lang('AiMessageEditor')}
-            iconName="ai"
-          />
           <div className={styles.caption}>
             <SymbolMenuButton
               chatId={chatId}

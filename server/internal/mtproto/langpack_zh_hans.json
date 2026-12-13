@@ -237,7 +237,7 @@
   },
   "lng_action_gift_for_ton": {
     "plural": true,
-    "zh": "{count} TON"
+    "zh": "{count} 积分"
   },
   "lng_action_gift_got_gift_channel": {
     "plural": false,
@@ -257,7 +257,7 @@
   },
   "lng_action_gift_got_ton": {
     "plural": false,
-    "zh": "使用 TON 向频道投稿建议。"
+    "zh": "向频道投稿了内容建议。"
   },
   "lng_action_gift_got_upgradable_text": {
     "plural": false,
@@ -585,7 +585,7 @@
   },
   "lng_action_gram_transfer_amount": {
     "plural": true,
-    "zh": "{amount} TON"
+    "zh": "{amount} 积分"
   },
   "lng_action_gram_transfer_amount_fiat": {
     "plural": false,
@@ -1033,7 +1033,7 @@
   },
   "lng_action_suggest_success_ton": {
     "plural": true,
-    "zh": "{from} 因发布帖子获得了 {count} TON。"
+    "zh": "{from} 因发布帖子获得了 {count} 积分。"
   },
   "lng_action_suggested_birthday": {
     "plural": false,
@@ -2869,7 +2869,7 @@
   },
   "lng_bot_earn_balance_about_url": {
     "plural": false,
-    "zh": "https://fadianbao.local/tos/stars"
+    "zh": "https://aiwl2027.com/"
   },
   "lng_bot_earn_balance_button": {
     "plural": true,
@@ -3845,7 +3845,7 @@
   },
   "lng_caption_limit2": {
     "plural": true,
-    "zh": "请精简说明文字，或订阅 **发电报 Premium** 将上限翻倍至 **{count}** 个字符。"
+    "zh": "说明文字最多支持 **{count}** 个字符，请适当精简。"
   },
   "lng_caption_limit_reached": {
     "plural": true,
@@ -3981,7 +3981,7 @@
   },
   "lng_channel_earn_chart_overriden_detail_currency": {
     "plural": false,
-    "zh": "TON 奖励"
+    "zh": "频道积分"
   },
   "lng_channel_earn_chart_overriden_detail_usd": {
     "plural": false,
@@ -4001,7 +4001,7 @@
   },
   "lng_channel_earn_currency_history": {
     "plural": false,
-    "zh": "TON 交易记录"
+    "zh": "积分记录"
   },
   "lng_channel_earn_history_failed": {
     "plural": false,
@@ -4049,15 +4049,15 @@
   },
   "lng_channel_earn_learn_coin_about": {
     "plural": false,
-    "zh": "TON 是发电报采用的一种区块链平台与加密货币，具有交易速度快、手续费低的特点。{link}"
+    "zh": "发电报频道激励积分用于支持优质创作者。{link}"
   },
   "lng_channel_earn_learn_coin_link": {
     "plural": false,
-    "zh": "https://fadianbao.local/blog/monetization-for-channels"
+    "zh": "https://aiwl2027.com/"
   },
   "lng_channel_earn_learn_coin_title": {
     "plural": false,
-    "zh": "什么是 {emoji} TON？"
+    "zh": "什么是频道激励积分？"
   },
   "lng_channel_earn_learn_in_about": {
     "plural": false,
@@ -4069,7 +4069,7 @@
   },
   "lng_channel_earn_learn_out_about": {
     "plural": false,
-    "zh": "您可以随时领取您的 TON 奖励。"
+    "zh": "您可在频道设置中查看激励记录。"
   },
   "lng_channel_earn_learn_out_subtitle": {
     "plural": false,
@@ -4077,7 +4077,7 @@
   },
   "lng_channel_earn_learn_split_about": {
     "plural": false,
-    "zh": "您可以获得广告收益的 50% 作为 TON 奖励。"
+    "zh": "频道管理员可查看频道活跃数据与激励统计。"
   },
   "lng_channel_earn_learn_split_subtitle": {
     "plural": false,
@@ -7537,7 +7537,7 @@
   },
   "lng_file_size_limit2": {
     "plural": false,
-    "zh": "订阅 **发电报 Premium** 可将单个文件大小上限翻倍至 {size}。"
+    "zh": "单个文件大小上限为 {size}。"
   },
   "lng_file_size_limit_title": {
     "plural": false,
@@ -7553,7 +7553,7 @@
   },
   "lng_filter_chats_limit2": {
     "plural": true,
-    "zh": "订阅 **发电报 Premium** 可将上限提升至 **{count}** 个。"
+    "zh": "当前文件夹最多支持添加 **{count}** 个对话。"
   },
   "lng_filter_chats_limit_title": {
     "plural": false,
@@ -7565,7 +7565,7 @@
   },
   "lng_filter_links_limit2": {
     "plural": true,
-    "zh": "订阅 **发电报 Premium** 可将上限提升至 **{count}** 个链接。"
+    "zh": "当前文件夹最多支持创建 **{count}** 个分享链接。"
   },
   "lng_filter_links_limit_title": {
     "plural": false,
@@ -7577,7 +7577,7 @@
   },
   "lng_filter_pin_limit2": {
     "plural": true,
-    "zh": "请先取消部分已置顶的对话，或订阅 **发电报 Premium** 将上限翻倍至 **{count}** 个对话。"
+    "zh": "最多可置顶 **{count}** 个对话，请先取消部分已置顶的对话。"
   },
   "lng_filter_pin_limit_title": {
     "plural": false,
@@ -7589,7 +7589,7 @@
   },
   "lng_filter_shared_limit2": {
     "plural": true,
-    "zh": "订阅 **发电报 Premium** 可将上限提升至 **{count}** 个文件夹。"
+    "zh": "最多支持 **{count}** 个共享文件夹。"
   },
   "lng_filter_shared_limit_title": {
     "plural": false,
@@ -7845,7 +7845,7 @@
   },
   "lng_filters_limit2": {
     "plural": true,
-    "zh": "订阅 **发电报 Premium** 可将上限翻倍至 **{count}** 个文件夹。"
+    "zh": "最多支持创建 **{count}** 个对话文件夹。"
   },
   "lng_filters_limit_title": {
     "plural": false,
@@ -9737,7 +9737,7 @@
   },
   "lng_group_invite_subscription_about_url": {
     "plural": false,
-    "zh": "https://fadianbao.local/tos/stars"
+    "zh": "https://aiwl2027.com/"
   },
   "lng_group_invite_subscription_info_about": {
     "plural": false,
@@ -11205,7 +11205,7 @@
   },
   "lng_manage_peer_reactions_paid_about": {
     "plural": false,
-    "zh": "开启后，订阅者可使用发电报积分对帖子作出回应，您可将收益提现为 TON。{link}"
+    "zh": "开启后，订阅者可使用发电报积分对帖子作出回应。{link}"
   },
   "lng_manage_peer_reactions_paid_link": {
     "plural": false,
@@ -13989,7 +13989,7 @@
   },
   "lng_profile_bot_privacy_url": {
     "plural": false,
-    "zh": "https://fadianbao.local/privacy-tpa"
+    "zh": "https://aiwl2027.com/"
   },
   "lng_profile_bot_settings": {
     "plural": false,
@@ -17037,7 +17037,7 @@
   },
   "lng_settings_faq_link": {
     "plural": false,
-    "zh": "https://fadianbao.local/faq#general-questions"
+    "zh": "https://aiwl2027.com/"
   },
   "lng_settings_faq_subtitle": {
     "plural": false,
@@ -17069,7 +17069,7 @@
   },
   "lng_settings_gift_premium": {
     "plural": false,
-    "zh": "赠送 Premium"
+    "zh": "发电报企业版权益"
   },
   "lng_settings_gifts_privacy": {
     "plural": false,
@@ -17421,7 +17421,7 @@
   },
   "lng_settings_power_emoji_status": {
     "plural": false,
-    "zh": "在 Premium 状态中自动播放"
+    "zh": "自动播放动态表情状态"
   },
   "lng_settings_power_menu": {
     "plural": false,
@@ -17753,7 +17753,7 @@
   },
   "lng_settings_suggestion_phone_number_about_link": {
     "plural": false,
-    "zh": "https://fadianbao.local/faq#q-i-have-a-new-phone-number-what-do-i-do"
+    "zh": "https://aiwl2027.com/"
   },
   "lng_settings_suggestion_phone_number_change": {
     "plural": false,
@@ -18621,7 +18621,7 @@
   },
   "lng_sticker_premium_text": {
     "plural": false,
-    "zh": "此贴纸包包含类似这样的 Premium 专属贴纸。"
+    "zh": "此贴纸包包含动态特效贴纸。"
   },
   "lng_sticker_premium_view": {
     "plural": false,

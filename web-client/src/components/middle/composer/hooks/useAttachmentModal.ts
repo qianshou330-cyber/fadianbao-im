@@ -139,8 +139,8 @@ export default function useAttachmentModal({
         showAllowedMessageTypesNotification({ chatId });
       } else if (newAttachments.some(({ size }) => size > fileSizeLimit)) {
         newAttachments.forEach((attachment) => revokeAttachmentUrls(attachment, attachments));
-        openLimitReachedModal({
-          limit: 'uploadMaxFileparts',
+        showNotification({
+          message: '单个文件最大支持 500 MB',
         });
       } else {
         const pendingAttachments = newAttachments.filter(({ isPreparing, uniqueId }) => (

@@ -99,6 +99,13 @@ func (c *mediaMetaCache) Put(mf *models.MediaFile) {
 
 // --- HMAC-SHA256 Stable Signed Media URLs (CDN-friendly & <video> Range-ready) ---
 
+const MediaSigBucketSeconds = mediaSigBucketSeconds
+
+// ComputeMediaMAC computes the stable 16-byte hex HMAC-SHA256 signature for /api/v1/media/{fileID}/{variant}.
+func ComputeMediaMAC(secret, fileID, variant string, exp int64) string {
+	return computeMediaMAC(secret, fileID, variant, exp)
+}
+
 func computeMediaMAC(secret, fileID, variant string, exp int64) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte("fdb-media:"))
@@ -116,6 +123,47 @@ func (s *Server) mediaBaseURL() string {
 		return b
 	}
 	return strings.TrimRight(strings.TrimSpace(s.cfg.PublicAPIURL), "/")
+}
+
+// SignMediaURL generates a 7-day quantized HMAC-signed CDN media URL for fileID and variant ("", "m", "x", "poster").
+func (s *Server) SignMediaURL(fileID, variant string) string {
+	if s == nil || strings.TrimSpace(fileID) == "" {
+		return ""
+	}
+	return s.signMediaURL(strings.TrimSpace(fileID), variant)
+}
+
+// SignMediaURLIfLocal rewrites any local /api/v1/media/{fileID}[/{variant}] URL (signed or unsigned)
+// into a freshly signed CDN URL so avatars, posters, and bridged attachments always hit ESA CDN.
+func (s *Server) SignMediaURLIfLocal(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if s == nil || u == "" {
+		return u
+	}
+	idx := strings.Index(u, "/api/v1/media/")
+	if idx < 0 {
+		return u
+	}
+	rest := u[idx+len("/api/v1/media/"):]
+	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+		rest = rest[:qIdx]
+	}
+	if hIdx := strings.IndexByte(rest, '#'); hIdx >= 0 {
+		rest = rest[:hIdx]
+	}
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+		return u
+	}
+	fid := strings.TrimSpace(parts[0])
+	variant := ""
+	if len(parts) >= 2 {
+		v := strings.ToLower(strings.TrimSpace(parts[1]))
+		if v == "m" || v == "x" || v == "poster" {
+			variant = v
+		}
+	}
+	return s.signMediaURL(fid, variant)
 }
 
 func (s *Server) signMediaURL(fileID, variant string) string {

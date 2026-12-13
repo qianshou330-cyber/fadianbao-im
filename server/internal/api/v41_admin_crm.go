@@ -86,14 +86,7 @@ func (s *Server) handleAdminListUsersCRM(w http.ResponseWriter, r *http.Request)
 }
 
 func sanitizeCSVCell(cell string) string {
-	if cell == "" {
-		return ""
-	}
-	switch cell[0] {
-	case '=', '+', '-', '@', '\t', '\r':
-		return "'" + cell
-	}
-	return cell
+	return sanitizeSpreadsheetFormula(cell)
 }
 
 var adminExportHeaders = []string{
@@ -344,6 +337,10 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		if u.Role == models.RoleSuperAdmin {
 			skipped = append(skipped, skippedItem{UID: u.UID, Reason: "不能对超级管理员执行批量操作"})
+			continue
+		}
+		if u.Role == models.RoleAdmin && (claims == nil || claims.Role != models.RoleSuperAdmin) {
+			skipped = append(skipped, skippedItem{UID: u.UID, Reason: "普通管理员无权对其他管理员执行批量操作"})
 			continue
 		}
 		if claims != nil && u.UID == claims.UID {

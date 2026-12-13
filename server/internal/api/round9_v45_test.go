@@ -979,10 +979,10 @@ func TestRound9Module7CommercialFixesAndModule8AntiDDoSAndModule9CallsAPNs(t *te
 		t.Fatalf("NewAPNSSenderFromPEM: %v", err)
 	}
 	sender.endpointBase = apnsMock.URL
-	if err := sender.SendVoIPPush(ctx, "deadbeefvoip", "超级管理员", 42, true, false); err != nil {
+	if err := sender.SendVoIPPush(ctx, strings.Repeat("deadbeef", 8), "超级管理员", 42, true, false); err != nil {
 		t.Fatalf("SendVoIPPush: %v", err)
 	}
-	if err := sender.SendCallAlertPush(ctx, "deadbeefalert", "超级管理员", 42, true, false); err != nil {
+	if err := sender.SendCallAlertPush(ctx, strings.Repeat("cafebabe", 8), "超级管理员", 42, true, false); err != nil {
 		t.Fatalf("SendCallAlertPush: %v", err)
 	}
 	apnsMu.Lock()

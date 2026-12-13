@@ -125,7 +125,7 @@ func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, exclude sessionKey, bu
 	byUser := make(map[string][]*liveSession)
 	var uidOrder []string
 	addSess := func(sk sessionKey, sess *liveSession) {
-		if sess == nil {
+		if sess == nil || sess.withoutUpdates.Load() {
 			return
 		}
 		if exclude != (sessionKey{}) && sk == exclude {
@@ -687,9 +687,34 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		} else {
 			st = &tg.UserStatusOffline{WasOnline: int(time.Now().Unix())}
 		}
+		targetUser, _ := g.store.GetUserByUID(ctx, p.UID)
+		var lastSeenRule *models.PrivacyRule
+		if targetUser != nil && g.store != nil {
+			if rules := g.getUserPrivacyCached(ctx, p.UID); rules != nil {
+				if r, ok := rules[models.PrivacyKeyLastSeen]; ok {
+					cp := r
+					lastSeenRule = &cp
+				}
+			}
+		}
 		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-			if viewerUID != p.UID && !g.isOnlinePresenceAllowedForViewer(sessCtx, viewerUID) {
-				return nil
+			if viewerUID != p.UID {
+				if g.store != nil && g.store.IsBlocked(sessCtx, p.UID, viewerUID) {
+					return nil
+				}
+				viewer, _ := g.store.GetUserByUID(sessCtx, viewerUID)
+				isAdminViewer := viewer != nil && models.IsAdminRole(viewer.Role)
+				if !isAdminViewer {
+					if !g.isOnlinePresenceAllowedForViewer(sessCtx, viewerUID) {
+						return nil
+					}
+					if targetUser != nil {
+						isContact := g.store != nil && (g.store.IsFriend(sessCtx, p.UID, viewerUID) || g.store.IsFriend(sessCtx, viewerUID, p.UID))
+						if !models.CanViewUserLastSeen(viewer, targetUser, isContact, lastSeenRule) {
+							return nil
+						}
+					}
+				}
 			}
 			return &tg.UpdateShort{
 				Update: &tg.UpdateUserStatus{UserID: tgID, Status: st},
@@ -1357,7 +1382,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			}
 			if audit == nil {
 				chKey := evt.ChannelID
-				if evt.ChannelType != models.ChannelTypeGroup && evt.FromUID != "" && evt.ChannelID != "" && len(evt.ChannelID) > 0 && evt.ChannelID[0] != 'p' {
+				if evt.ChannelType != models.ChannelTypeGroup && evt.FromUID != "" && evt.ChannelID != "" && !strings.HasPrefix(evt.ChannelID, "p:") {
 					chKey = auditChannelKey(evt.FromUID, evt.ChannelID, models.ChannelTypePerson)
 				}
 				audit = &models.AuditMessage{

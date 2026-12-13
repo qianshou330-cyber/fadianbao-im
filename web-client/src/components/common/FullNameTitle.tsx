@@ -184,7 +184,7 @@ const FullNameTitle = ({
               </GiftEffectWrapper>
             </Transition>
           )}
-          {canShowEmojiStatus && !emojiStatus && isPremium && <StarIcon testId="premium-star" />}
+          {false && canShowEmojiStatus && !emojiStatus && isPremium && <StarIcon testId="premium-star" />}
           {isMonoforum && (
             <div className={buildClassName(styles.monoforumBadge, monoforumBadgeClassName)}>
               {lang('MonoforumBadge')}

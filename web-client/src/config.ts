@@ -395,9 +395,9 @@ export const RE_LINK_TEMPLATE = '((ftp|https?):\\/\\/)?((www\\.)?[-a-zA-Z0-9@:%.
 export const RE_MENTION_TEMPLATE = '(@[\\w\\d_-]+)';
 export const RE_TG_LINK = /^tg:(\/\/)?/i;
 export const RE_FDB_LINK = /^fdb:\/\//i;
-export const RE_TME_LINK = /^(https?:\/\/)?(?:([-a-zA-Z0-9@:%_+~#=]{1,32}\.)?t\.me|telegram\.(?:me|dog))(?=[:/?#]|$)/i;
+export const RE_TME_LINK = /^(https?:\/\/)?(?:(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)|([-a-zA-Z0-9@:%_+~#=]{1,32}\.)?t\.me|telegram\.(?:me|dog))(?=[:/?#]|$)/i;
 export const RE_TELEGRAM_LINK = /^(https?:\/\/)?telegram\.org\//i;
-export const TME_LINK_PREFIX = 'fdb://u/';
+export const TME_LINK_PREFIX = 'https://aiwl2027.com/u/';
 export const BOT_FATHER_USERNAME = 'botfather';
 // Gram Wallet
 export const WALLET_BOT_USERNAME = 'walt';
@@ -439,6 +439,7 @@ export const MESSAGE_ID_REQUIRED_ERROR = 'MESSAGE_ID_REQUIRED';
 export const PURCHASE_USERNAME = 'auction';
 export const ACCEPTABLE_USERNAME_ERRORS = new Set([USERNAME_PURCHASE_ERROR, 'USERNAME_INVALID']);
 export const TME_WEB_DOMAINS = new Set([
+  'aiwl2027.com', 'www.aiwl2027.com', 'fdb.im', 'www.fdb.im', 'fadianbao.im', 'www.fadianbao.im',
   't.me', 'telegram.me', 'telegram.dog', 'web.t.me', 'a.t.me', 'k.t.me', 'z.t.me',
 ]);
 export const WEB_APP_PLATFORM = 'weba';
@@ -474,10 +475,10 @@ export const DELETED_COMMENTS_CHANNEL_ID = (-CHANNEL_ID_BASE - 777n).toString();
 export const MAX_MEDIA_FILES_FOR_ALBUM = 10;
 export const MAX_ACTIVE_PINNED_CHATS = 5;
 export const SCHEDULED_WHEN_ONLINE = 0x7FFFFFFE;
-export const FEEDBACK_URL = 'https://bugs.telegram.org/?tag_ids=41&sort=time';
-export const FAQ_URL = 'https://telegram.org/faq';
-export const PRIVACY_URL = 'https://telegram.org/privacy';
-export const MINI_APP_TOS_URL = 'https://telegram.org/tos/mini-apps';
+export const FEEDBACK_URL = 'https://aiwl2027.com/';
+export const FAQ_URL = 'https://aiwl2027.com/';
+export const PRIVACY_URL = 'https://aiwl2027.com/privacy';
+export const MINI_APP_TOS_URL = 'https://aiwl2027.com/tos';
 export const GENERAL_TOPIC_ID = 1;
 export const FRESH_AUTH_PERIOD = 0; // Immediate new-device confirmation banner
 export const GIVEAWAY_BOOST_PER_PREMIUM = 4;

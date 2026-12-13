@@ -82,6 +82,7 @@ func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User,
 	if target == nil {
 		return
 	}
+	s.hydrateUserMedia(ctx, target)
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		target.Phone = ""
 	}
@@ -100,6 +101,7 @@ func (s *Server) sanitizeContactForViewer(ctx context.Context, viewer *models.Us
 	if c == nil {
 		return
 	}
+	s.hydrateContactMedia(ctx, c)
 	target, err := s.store.GetUserByUID(ctx, c.UID)
 	if err != nil || target == nil {
 		target = &models.User{UID: c.UID, Phone: c.Phone, Role: c.Role, LastSeenAt: c.LastSeenAt}
@@ -121,6 +123,9 @@ func (s *Server) sanitizeContactForViewer(ctx context.Context, viewer *models.Us
 func (s *Server) sanitizeGroupMemberForViewer(ctx context.Context, viewer *models.User, m *models.GroupMemberInfo, showPresenceFlag bool) {
 	if m == nil {
 		return
+	}
+	if m.AvatarURL != "" {
+		m.AvatarURL = s.SignMediaURLIfLocal(m.AvatarURL)
 	}
 	target, err := s.store.GetUserByUID(ctx, m.UID)
 	if err != nil || target == nil {
@@ -223,6 +228,7 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "用户不存在")
 		return
 	}
+	s.hydrateUserMedia(r.Context(), target)
 	viewer := s.viewerUser(r.Context(), claims)
 	isSelf := viewer != nil && viewer.UID == target.UID
 	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
@@ -255,6 +261,14 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 		"contact_note":             note,
 		"no_forwards_my_enabled":   noForwardsMy,
 		"no_forwards_peer_enabled": noForwardsPeer,
+	}
+	if target.HasVideoAvatar {
+		resp["has_video_avatar"] = true
+		resp["avatar_video_url"] = target.AvatarVideoURL
+		resp["video_file_id"] = target.VideoFileID
+		if target.VideoStartTS > 0 {
+			resp["video_start_ts"] = target.VideoStartTS
+		}
 	}
 	if phone != "" {
 		resp["phone"] = phone

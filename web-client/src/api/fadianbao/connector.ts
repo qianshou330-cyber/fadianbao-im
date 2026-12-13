@@ -5,10 +5,21 @@ import type { ApiInitialArgs, ApiOnProgress, OnApiUpdate } from '../types';
 import type { LocalDb } from '../gramjs/localDb';
 import type { MethodArgs, MethodResponse, Methods } from '../gramjs/methods/types';
 
-import { fdbClient } from './client';
+import { FdbApiError, fdbClient } from './client';
 import { dispatchFdbMethod } from './methods';
 
 type EnsurePromise<T> = Promise<Awaited<T>>;
+
+const AUTH_METHOD_NAMES = new Set([
+  'provideAuthPhoneNumber',
+  'provideAuthCode',
+  'provideAuthPassword',
+  'provideAuthRegistration',
+  'provideAuthQrCode',
+  'resendAuthCode',
+  'restartAuth',
+  'restartAuthWithQr',
+]);
 
 let isInited = false;
 let updateCallback: OnApiUpdate | undefined;
@@ -53,7 +64,26 @@ export function callApi<T extends keyof Methods>(
     onProgress = callArgs.pop() as ApiOnProgress;
   }
 
-  return dispatchFdbMethod(String(fnName), callArgs, onProgress) as EnsurePromise<MethodResponse<T>>;
+  const name = String(fnName);
+  const promise = dispatchFdbMethod(name, callArgs, onProgress);
+  if (AUTH_METHOD_NAMES.has(name)) {
+    return promise as EnsurePromise<MethodResponse<T>>;
+  }
+  return promise.catch((err: unknown) => {
+    if (
+      err instanceof FdbApiError
+      && (err.status === 401 || err.code === 'ACCOUNT_FROZEN' || err.code === 'ACCOUNT_BANNED')
+    ) {
+      // Session expiry / ban has already invoked forceLocalSignOut and displayed auth notice.
+      // Return undefined gracefully to avoid uncaught Promise rejections / pageerror storms.
+      return undefined;
+    }
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (msg.includes('登录已过期') || msg.includes('登录状态已失效')) {
+      return undefined;
+    }
+    throw err;
+  }) as EnsurePromise<MethodResponse<T>>;
 }
 
 export function callApiLocal<T extends keyof Methods>(

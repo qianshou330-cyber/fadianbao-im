@@ -202,7 +202,21 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				continue
 			}
 			topMsgID := 0
-			if latest, err := g.store.GetChannelLatestMessage(r.ctx, rp.ChannelKey, rp.ChannelType); err == nil && latest != nil {
+			var latest *models.AuditMessage
+			if visMsgs, err := g.store.ListChannelMessagesForViewer(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType, 25); err == nil && len(visMsgs) > 0 {
+				settings, _ := g.store.GetSettings(r.ctx)
+				retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
+				for idx := len(visMsgs) - 1; idx >= 0; idx-- {
+					cand := visMsgs[idx]
+					if cand.IsRecalled && !retainRecalled {
+						continue
+					}
+					cp := cand
+					latest = &cp
+					break
+				}
+			}
+			if latest != nil {
 				m, us, cs := g.mapAuditMessage(r.ctx, latest, me.UID)
 				topMsgID = m.ID
 				msgs = append(msgs, m)
@@ -765,6 +779,20 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			return &tg.BoolTrue{}, true, nil
 		}
 		if rp, err := g.resolveInputPeer(r.ctx, me, req.Peer); err == nil && g.hub != nil && g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+			if me.IsMuted(time.Now()) {
+				return &tg.BoolTrue{}, true, nil
+			}
+			if rp.ChannelType == models.ChannelTypeGroup {
+				if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil && !g.isGroupManager(r.ctx, grp, me) {
+					if grp.Kind == models.GroupKindChannel || grp.IsMutedAll || g.store.IsGroupMemberMuted(r.ctx, rp.TargetID, me.UID) {
+						return &tg.BoolTrue{}, true, nil
+					}
+				}
+			} else if rp.TargetID != me.UID {
+				if g.store.IsBlocked(r.ctx, rp.TargetID, me.UID) || g.store.IsBlocked(r.ctx, me.UID, rp.TargetID) {
+					return &tg.BoolTrue{}, true, nil
+				}
+			}
 			act := "typing"
 			if _, isCancel := req.Action.(*tg.SendMessageCancelAction); isCancel {
 				act = "cancel"
@@ -801,12 +829,24 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				return nil, true, tgerr.New(403, "REACTIONS_DISABLED")
 			}
 		}
+		if me.IsMuted(time.Now()) {
+			return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
 		}
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		if rp.ChannelType == models.ChannelTypeGroup {
+			if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil && !g.isGroupManager(r.ctx, grp, me) {
+				if grp.IsMutedAll || g.store.IsGroupMemberMuted(r.ctx, rp.TargetID, me.UID) {
+					return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+				}
+			}
+		} else if rp.TargetID != me.UID && g.store.IsBlocked(r.ctx, rp.TargetID, me.UID) {
+			return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
 		}
 		goMsgID := g.idMap.ResolveGoMsgID(req.MsgID)
 		if goMsgID == "" {
@@ -1006,8 +1046,15 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if err != nil || grp == nil {
 				return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 			}
-			if !g.isGroupManager(r.ctx, grp, me) {
+			if !g.hasGroupAdminRight(r.ctx, grp, me, "pin_messages") {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+			}
+		} else if rp.TargetID != me.UID {
+			if me.IsMuted(time.Now()) {
+				return nil, true, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+			if g.store.IsBlocked(r.ctx, rp.TargetID, me.UID) {
+				return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
 			}
 		}
 		goMsgID := g.idMap.ResolveGoMsgID(req.ID)
@@ -2061,7 +2108,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			QueryID:   time.Now().UnixNano(),
 			Results:   results,
 			CacheTime: 300,
-			Users:     []tg.UserClass{g.virtualGifBotUser()},
+			Users:     []tg.UserClass{g.virtualGifBotUser(r.ctx)},
 		}, true, nil
 
 	case tg.MessagesSendInlineBotResultRequestTypeID:
@@ -2140,7 +2187,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					"from_username": me.Username,
 					"text":          "",
 					"file_id":       mf.FileID,
-					"url":           "/api/v1/media/" + mf.FileID,
+					"url":           g.signBridgedMediaURL(mf.FileID, ""),
 					"file_name":     mf.FileName,
 					"mime_type":     mf.MimeType,
 					"width":         w,
@@ -2152,7 +2199,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 				if mf.ThumbKey != "" {
 					payload["thumb_path"] = mf.ThumbKey
-					payload["thumb_url"] = "/api/v1/media/" + mf.FileID + "/m"
+					payload["thumb_url"] = g.signBridgedMediaURL(mf.FileID, "m")
 				}
 			}
 		}
@@ -2486,8 +2533,17 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					audit.ChannelID == rp.ChannelKey && audit.ChannelType == rp.ChannelType {
 					cnt := audit.ViewsCount
 					if req.Increment {
-						if inc, err := g.store.IncrementMessageViews(r.ctx, goID); err == nil && inc > cnt {
-							cnt = inc
+						canInc := true
+						if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID && g.store.IsBlocked(r.ctx, rp.TargetID, me.UID) {
+							canInc = false
+						}
+						if canInc && g.apiSrv != nil && !g.apiSrv.AllowViewIncrement(me.UID, goID) {
+							canInc = false
+						}
+						if canInc {
+							if inc, err := g.store.IncrementMessageViews(r.ctx, goID); err == nil && inc > cnt {
+								cnt = inc
+							}
 						}
 					}
 					if cnt <= 0 {
@@ -3203,6 +3259,11 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 			return tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 		isMgr := grp.OwnerUID == me.UID || adminBypass || g.store.IsGroupAdminOrOwner(ctx, rp.TargetID, me.UID)
+		if grp.Kind == models.GroupKindChannel {
+			if !isMgr || !g.hasGroupAdminRight(ctx, grp, me, "post_messages") {
+				return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+			}
+		}
 		if !isMgr {
 			if grp.IsMutedAll {
 				return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
@@ -3218,22 +3279,30 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 					return tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
 				}
 			}
-			// A1: Per-user Slow Mode cooldown enforcement
+			// A1 + Round 12: Shared atomic per-user Slow Mode cooldown enforcement (REST + MTProto)
 			if grp.SlowModeSec > 0 {
-				key := grp.GroupID + ":" + me.UID
-				g.slowModeMu.Lock()
-				lastSent, hasLast := g.slowModeLastSent[key]
-				g.slowModeMu.Unlock()
-				if hasLast {
-					elapsed := time.Since(lastSent)
-					limit := time.Duration(grp.SlowModeSec) * time.Second
-					if elapsed < limit {
-						remain := int((limit - elapsed + time.Second - 1) / time.Second)
-						if remain < 1 {
-							remain = 1
-						}
+				if g.apiSrv != nil {
+					if ok, remain := g.apiSrv.CheckAndRecordSlowMode(grp.GroupID, me.UID, grp.SlowModeSec); !ok {
 						return tgerr.New(420, fmt.Sprintf("SLOWMODE_WAIT_%d", remain))
 					}
+				} else {
+					key := grp.GroupID + ":" + me.UID
+					now := time.Now()
+					limit := time.Duration(grp.SlowModeSec) * time.Second
+					g.slowModeMu.Lock()
+					if lastSent, hasLast := g.slowModeLastSent[key]; hasLast {
+						elapsed := now.Sub(lastSent)
+						if elapsed < limit {
+							g.slowModeMu.Unlock()
+							remain := int((limit - elapsed + time.Second - 1) / time.Second)
+							if remain < 1 {
+								remain = 1
+							}
+							return tgerr.New(420, fmt.Sprintf("SLOWMODE_WAIT_%d", remain))
+						}
+					}
+					g.slowModeLastSent[key] = now
+					g.slowModeMu.Unlock()
 				}
 			}
 		}
@@ -3262,6 +3331,10 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 
 func (g *Gateway) recordSlowModeSend(rp *resolvedPeer, uid string) {
 	if rp == nil || rp.ChannelType != models.ChannelTypeGroup || rp.TargetID == "" || uid == "" {
+		return
+	}
+	if g.apiSrv != nil {
+		g.apiSrv.RecordSlowModeSend(rp.TargetID, uid)
 		return
 	}
 	g.slowModeMu.Lock()
@@ -3624,7 +3697,10 @@ func hashCoveredSets(sets []tg.StickerSetCoveredClass) int64 {
 
 const virtualGifBotID int64 = 999001
 
-func (g *Gateway) virtualGifBotUser() *tg.User {
+func (g *Gateway) virtualGifBotUser(ctx context.Context) *tg.User {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u := &tg.User{
 		Bot:        true,
 		Verified:   true,
@@ -3632,7 +3708,7 @@ func (g *Gateway) virtualGifBotUser() *tg.User {
 		AccessHash: g.idMap.AccessHash("user", virtualGifBotID),
 		FirstName:  "发电报 GIF 动图",
 		Username:   "gif",
-		Photo:      g.brandUserProfilePhoto(context.Background(), brandPhotoIDGifBot),
+		Photo:      g.brandUserProfilePhoto(ctx, brandPhotoIDGifBot),
 	}
 	u.SetPhoto(u.Photo)
 	u.SetBotInlinePlaceholder("搜索动图...")
@@ -4077,7 +4153,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"from_username": me.Username,
 			"text":          caption,
 			"file_id":       mf.FileID,
-			"url":           "/api/v1/media/" + mf.FileID,
+			"url":           g.signBridgedMediaURL(mf.FileID, ""),
 			"file_name":     mf.FileName,
 			"mime_type":     mf.MimeType,
 			"size_bytes":    mf.SizeBytes,
@@ -4120,7 +4196,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"from_username": me.Username,
 			"text":          caption,
 			"file_id":       mf.FileID,
-			"url":           "/api/v1/media/" + mf.FileID,
+			"url":           g.signBridgedMediaURL(mf.FileID, ""),
 			"file_name":     mf.FileName,
 			"mime_type":     mf.MimeType,
 			"size_bytes":    mf.SizeBytes,
@@ -4249,7 +4325,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"from_username": me.Username,
 			"text":          caption,
 			"file_id":       mf.FileID,
-			"url":           "/api/v1/media/" + mf.FileID,
+			"url":           g.signBridgedMediaURL(mf.FileID, ""),
 			"file_name":     fileName,
 			"mime_type":     mimeType,
 			"size_bytes":    mf.SizeBytes,
@@ -4261,7 +4337,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		}
 		if mf.ThumbKey != "" {
 			payload["thumb_path"] = mf.ThumbKey
-			payload["thumb_url"] = "/api/v1/media/" + mf.FileID + "/m"
+			payload["thumb_url"] = g.signBridgedMediaURL(mf.FileID, "m")
 		}
 		if msgType == models.MsgTypeVoice {
 			payload["voice"] = true
@@ -4465,7 +4541,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			"from_username": me.Username,
 			"text":          caption,
 			"file_id":       mf.FileID,
-			"url":           "/api/v1/media/" + mf.FileID,
+			"url":           g.signBridgedMediaURL(mf.FileID, ""),
 			"file_name":     mf.FileName,
 			"mime_type":     mimeStr,
 			"size_bytes":    mf.SizeBytes,
@@ -4476,7 +4552,7 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		}
 		if mf.ThumbKey != "" {
 			payload["thumb_path"] = mf.ThumbKey
-			payload["thumb_url"] = "/api/v1/media/" + mf.FileID + "/m"
+			payload["thumb_url"] = g.signBridgedMediaURL(mf.FileID, "m")
 		}
 		if isAnimatedGIF {
 			payload["is_animated"] = true
@@ -5855,7 +5931,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 	// P1-6: Honor AntiRecallPolicy (all_users / admins_only / disabled) per viewer role!
 	settings, _ := g.store.GetSettings(ctx)
 	recalledHidden := false
-	text, _ := payload["text"].(string)
+	text := firstNonEmptyString(payload["text"], payload["content"], payload["caption"])
 	if audit.IsRecalled {
 		if g.shouldRetainRecalledForViewer(ctx, settings, viewerUID) {
 			marker := "🛡️ [对方已尝试撤回 · 发电报防撤回已保留]"
@@ -6261,7 +6337,7 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 			doc := &tg.Document{
 				ID:            did,
 				AccessHash:    g.idMap.AccessHash("doc", did),
-				FileReference: []byte("fdb"),
+				FileReference: g.buildCDNFileReference(fileIDStr, ""),
 				Date:          int(audit.CreatedAt.Unix()),
 				MimeType:      mimeType,
 				Size:          sizeBytes,
@@ -6702,4 +6778,52 @@ func (g *Gateway) handleMessagesGetHistory(ctx context.Context, me *models.User,
 		Users:    mapValuesUsers(userMap),
 	}, nil
 }
+
+// firstNonEmptyString returns the first non-empty string value among vals (preserving original text without trimming internal whitespace).
+func firstNonEmptyString(vals ...any) string {
+	for _, v := range vals {
+		if s, ok := v.(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// signBridgedMediaURL signs a media file URL onto the configured CDN for MTProto -> WebSocket bridged payloads.
+func (g *Gateway) signBridgedMediaURL(fileID, variant string) string {
+	if g != nil && g.apiSrv != nil {
+		return g.apiSrv.SignMediaURL(fileID, variant)
+	}
+	if variant != "" {
+		return "/api/v1/media/" + fileID + "/" + variant
+	}
+	return "/api/v1/media/" + fileID
+}
+
+// ProbeTextParity verifies P0-2: REST-format audit messages storing text under payload["content"]
+// map cleanly to non-empty tg.Message.Message for native MTProto clients.
+func (g *Gateway) ProbeTextParity(ctx context.Context) (bool, string) {
+	if g == nil || g.store == nil || g.idMap == nil {
+		return false, "mtproto gateway unavailable"
+	}
+	sample := &models.AuditMessage{
+		MessageID:   "probe-text-parity-" + uuid.NewString(),
+		FromUID:     "u-probe-a",
+		ChannelID:   "p:u-probe-a:u-probe-b",
+		ChannelType: models.ChannelTypePerson,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"content":"Round12跨端文字对齐探针"}`,
+		CreatedAt:   time.Now().UTC(),
+	}
+	mapped, _, _ := g.mapAuditMessage(ctx, sample, "u-probe-b")
+	if mapped == nil || mapped.Message != "Round12跨端文字对齐探针" {
+		got := ""
+		if mapped != nil {
+			got = mapped.Message
+		}
+		return false, fmt.Sprintf("mapAuditMessage dropped REST content field (got=%q)", got)
+	}
+	return true, "REST content -> MTProto Message.Message parity verified"
+}
+
 

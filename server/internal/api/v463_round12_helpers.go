@@ -1,0 +1,542 @@
+package api
+
+import (
+	"context"
+	"crypto/hmac"
+	crand "crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"html"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"fadianbao/server/internal/models"
+
+	"github.com/go-chi/chi/v5"
+)
+
+// verifyHS256Signature verifies an HS256 JWT signature segment using the server's JWTSecret
+// without checking exp or session revocation (used to identify & strip even expired/revoked FDB JWTs
+// before proxying to untrusted Mini-App upstreams).
+func (s *Server) verifyHS256Signature(signingInput, sigB64 string) bool {
+	if s == nil || signingInput == "" || sigB64 == "" {
+		return false
+	}
+	got, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil || len(got) == 0 {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(s.cfg.JWTSecret))
+	_, _ = mac.Write([]byte(signingInput))
+	expected := mac.Sum(nil)
+	return hmac.Equal(got, expected)
+}
+
+// normalizeMessageTextPayload ensures payload["text"] is always populated when legacy REST callers
+// submit payload["content"] or payload["caption"], preventing blank bubbles on Windows/Android/iOS.
+func normalizeMessageTextPayload(payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	curText, _ := payload["text"].(string)
+	if strings.TrimSpace(curText) != "" {
+		return
+	}
+	for _, k := range []string{"content", "caption"} {
+		if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
+			payload["text"] = v
+			return
+		}
+	}
+}
+
+// isPublicMediaKind returns true for media kinds intentionally accessible to any authenticated
+// user (avatars, stickers, wallpapers, GIFs, miniapp assets, branding).
+func isPublicMediaKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "avatar", "sticker", "wallpaper", "gif", "miniapp", "brand", "branding":
+		return true
+	default:
+		return false
+	}
+}
+
+// hydrateUserMedia signs local avatar URLs onto the configured CDN and hydrates primary
+// dynamic video avatar metadata (avatar_video_url, video_file_id, video_start_ts, has_video_avatar).
+func (s *Server) hydrateUserMedia(ctx context.Context, u *models.User) {
+	if s == nil || u == nil {
+		return
+	}
+	if u.AvatarURL != "" {
+		u.AvatarURL = s.SignMediaURLIfLocal(u.AvatarURL)
+	}
+	if s.store == nil || u.UID == "" {
+		return
+	}
+	photos, err := s.store.ListUserProfilePhotos(ctx, u.UID)
+	if err != nil || len(photos) == 0 {
+		return
+	}
+	var primary *models.UserProfilePhoto
+	for i := range photos {
+		if photos[i].IsPrimary {
+			primary = &photos[i]
+			break
+		}
+	}
+	if primary == nil {
+		primary = &photos[0]
+	}
+	if primary.VideoFileID != "" {
+		u.VideoFileID = primary.VideoFileID
+		u.VideoStartTS = primary.VideoStartTS
+		u.AvatarVideoURL = s.SignMediaURL(primary.VideoFileID, "")
+		u.HasVideoAvatar = true
+		if u.AvatarURL == "" {
+			u.AvatarURL = s.SignMediaURL(primary.VideoFileID, "poster")
+		}
+	}
+}
+
+// hydrateContactMedia signs a Contact's AvatarURL onto the configured CDN and hydrates dynamic video avatar fields.
+func (s *Server) hydrateContactMedia(ctx context.Context, c *models.Contact) {
+	if s == nil || c == nil {
+		return
+	}
+	if c.AvatarURL != "" {
+		c.AvatarURL = s.SignMediaURLIfLocal(c.AvatarURL)
+	}
+	if s.store == nil || c.UID == "" {
+		return
+	}
+	photos, err := s.store.ListUserProfilePhotos(ctx, c.UID)
+	if err != nil || len(photos) == 0 {
+		return
+	}
+	var primary *models.UserProfilePhoto
+	for i := range photos {
+		if photos[i].IsPrimary {
+			primary = &photos[i]
+			break
+		}
+	}
+	if primary == nil {
+		primary = &photos[0]
+	}
+	if primary.VideoFileID != "" {
+		c.VideoFileID = primary.VideoFileID
+		c.VideoStartTS = primary.VideoStartTS
+		c.AvatarVideoURL = s.SignMediaURL(primary.VideoFileID, "")
+		c.HasVideoAvatar = true
+		if c.AvatarURL == "" {
+			c.AvatarURL = s.SignMediaURL(primary.VideoFileID, "poster")
+		}
+	}
+}
+
+// hydrateGroupMedia signs a Group's AvatarURL onto the configured CDN and populates AvatarVideoURL/HasVideoAvatar.
+func (s *Server) hydrateGroupMedia(g *models.Group) {
+	if s == nil || g == nil {
+		return
+	}
+	if g.AvatarURL != "" {
+		g.AvatarURL = s.SignMediaURLIfLocal(g.AvatarURL)
+	}
+	if g.VideoFileID != "" {
+		g.AvatarVideoURL = s.SignMediaURL(g.VideoFileID, "")
+		g.HasVideoAvatar = true
+		if g.AvatarURL == "" {
+			g.AvatarURL = s.SignMediaURL(g.VideoFileID, "poster")
+		}
+	}
+}
+
+// allowSlidingWindowRate checks a per-key sliding-window rate limit (maxCount events within window).
+func allowSlidingWindowRate(mu *sync.Mutex, table *map[string][]time.Time, key string, maxCount int, window time.Duration) bool {
+	if key == "" || maxCount <= 0 || window <= 0 {
+		return true
+	}
+	now := time.Now()
+	cutoff := now.Add(-window)
+	mu.Lock()
+	defer mu.Unlock()
+	if *table == nil {
+		*table = make(map[string][]time.Time)
+	}
+	if len(*table) > 10000 {
+		for k, ts := range *table {
+			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+				delete(*table, k)
+			}
+		}
+	}
+	prev := (*table)[key]
+	kept := prev[:0]
+	for _, t := range prev {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= maxCount {
+		(*table)[key] = kept
+		return false
+	}
+	kept = append(kept, now)
+	(*table)[key] = kept
+	return true
+}
+
+// allowViewIncrement deduplicates view increments per (uid, messageID) for 10 minutes.
+func (s *Server) allowViewIncrement(uid, msgID string) bool {
+	if uid == "" || msgID == "" {
+		return false
+	}
+	key := uid + "|" + msgID
+	now := time.Now()
+	s.viewsDedupMu.Lock()
+	defer s.viewsDedupMu.Unlock()
+	if s.viewsDedupMap == nil {
+		s.viewsDedupMap = make(map[string]time.Time)
+	}
+	if len(s.viewsDedupMap) > 50000 {
+		cutoff := now.Add(-10 * time.Minute)
+		for k, ts := range s.viewsDedupMap {
+			if ts.Before(cutoff) {
+				delete(s.viewsDedupMap, k)
+			}
+		}
+	}
+	if last, ok := s.viewsDedupMap[key]; ok && now.Sub(last) < 10*time.Minute {
+		return false
+	}
+	s.viewsDedupMap[key] = now
+	return true
+}
+
+// AllowViewIncrement exposes per-(uid, msgID) view increment dedup for MTProto handlers.
+func (s *Server) AllowViewIncrement(uid, msgID string) bool {
+	return s.allowViewIncrement(uid, msgID)
+}
+
+// handleDeepLinkRedirect serves unified branded deep-link landing/redirect pages for:
+//   - GET /u/{username}
+//   - GET /join/{slug}
+//   - GET /contact/{token}
+//   - GET /+{phone}
+// Attempts to open native client via fdb:// URI scheme and provides a direct fallback to Download center (and Web when hosted on Web origin).
+func (s *Server) handleDeepLinkRedirect(w http.ResponseWriter, r *http.Request) {
+	var schemeURI, webHash, title, subtitle string
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/u/"):
+		u := strings.TrimPrefix(strings.TrimSpace(chi.URLParam(r, "username")), "@")
+		if u == "" {
+			http.Redirect(w, r, "https://dl.aiwl2027.com/", http.StatusFound)
+			return
+		}
+		schemeURI = "fdb://resolve?domain=" + url.QueryEscape(u)
+		webHash = "/#/u/" + url.PathEscape(u)
+		title = "@" + u + " · 发电报"
+		subtitle = "点击下方按钮在发电报客户端中打开 @" + u
+	case strings.HasPrefix(r.URL.Path, "/join/"):
+		slug := strings.TrimSpace(chi.URLParam(r, "slug"))
+		if slug == "" {
+			http.Redirect(w, r, "https://dl.aiwl2027.com/", http.StatusFound)
+			return
+		}
+		schemeURI = "fdb://join?invite=" + url.QueryEscape(slug)
+		webHash = "/#/join/" + url.PathEscape(slug)
+		title = "受邀加入发电报群聊"
+		subtitle = "点击下方按钮在发电报客户端中查看或加入群组"
+	case strings.HasPrefix(r.URL.Path, "/contact/"):
+		tok := strings.TrimSpace(chi.URLParam(r, "token"))
+		if tok == "" {
+			http.Redirect(w, r, "https://dl.aiwl2027.com/", http.StatusFound)
+			return
+		}
+		schemeURI = "fdb://contact?token=" + url.QueryEscape(tok)
+		webHash = "/#/contact/" + url.PathEscape(tok)
+		title = "添加发电报好友"
+		subtitle = "点击下方按钮在发电报客户端中查看名片并添加好友"
+	case strings.HasPrefix(r.URL.Path, "/+"):
+		rawPhone := strings.TrimPrefix(strings.TrimSpace(r.URL.Path), "/+")
+		digits := strings.Map(func(ch rune) rune {
+			if ch >= '0' && ch <= '9' {
+				return ch
+			}
+			return -1
+		}, rawPhone)
+		if len(digits) < 6 {
+			http.Redirect(w, r, "https://dl.aiwl2027.com/", http.StatusFound)
+			return
+		}
+		schemeURI = "fdb://resolve?phone=" + url.QueryEscape(digits)
+		webHash = "/#/+" + url.PathEscape(digits)
+		title = "+" + digits + " · 发电报"
+		subtitle = "点击下方按钮在发电报客户端中通过手机号联系对方"
+	default:
+		http.Redirect(w, r, "https://dl.aiwl2027.com/", http.StatusFound)
+		return
+	}
+
+	escTitle := html.EscapeString(title)
+	escSub := html.EscapeString(subtitle)
+	escScheme := html.EscapeString(schemeURI)
+	escWeb := html.EscapeString(webHash)
+
+	hostOnly := strings.ToLower(strings.TrimSpace(r.Host))
+	if idx := strings.IndexByte(hostOnly, ':'); idx >= 0 {
+		hostOnly = hostOnly[:idx]
+	}
+	isPublicLandingDomain := hostOnly == "aiwl2027.com" || hostOnly == "www.aiwl2027.com" || hostOnly == "dl.aiwl2027.com"
+
+	secondaryActions := `<a class="btn btn-secondary" href="` + escWeb + `">在网页版中继续</a>
+  <a class="dl" href="https://dl.aiwl2027.com/">还没有客户端？前往官方下载中心</a>`
+	if isPublicLandingDomain {
+		secondaryActions = `<a class="btn btn-secondary" href="https://dl.aiwl2027.com/">前往官方下载中心</a>`
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' https: data:; frame-ancestors 'none'")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>` + escTitle + `</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#0f172a,#1e293b);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f8fafc;padding:24px;box-sizing:border-box}
+.card{max-width:420px;width:100%;background:rgba(30,41,59,.92);border:1px solid rgba(148,163,184,.22);border-radius:20px;padding:32px 24px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+.logo{width:64px;height:64px;margin:0 auto 16px;border-radius:18px;background:linear-gradient(135deg,#2563eb,#06b6d4);display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:700}
+h1{margin:0 0 10px;font-size:22px;font-weight:700}
+p{margin:0 0 24px;font-size:14px;line-height:1.6;color:#cbd5e1}
+.btn{display:block;width:100%;padding:13px 16px;border-radius:12px;text-decoration:none;font-weight:600;font-size:15px;box-sizing:border-box;margin-bottom:12px}
+.btn-primary{background:#2563eb;color:#fff}
+.btn-secondary{background:rgba(148,163,184,.16);color:#e2e8f0}
+.dl{font-size:13px;color:#93c5fd;text-decoration:none;display:inline-block;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">电</div>
+  <h1>` + escTitle + `</h1>
+  <p>` + escSub + `</p>
+  <a class="btn btn-primary" href="` + escScheme + `">在发电报客户端中打开</a>
+  ` + secondaryActions + `
+</div>
+<script>setTimeout(function(){window.location.href=` + `"` + escScheme + `"` + `;},150);</script>
+</body>
+</html>`))
+}
+
+// QRLoginBridge connects REST Web QR Login (/api/v1/auth/qr/*) with MTProto auth.acceptLoginToken.
+type QRLoginBridge interface {
+	RegisterWebQRLoginToken(rawTok []byte, ttl time.Duration) error
+	ConsumeWebQRLoginToken(rawTok []byte) (uid string, status string)
+	AcceptWebQRLoginToken(rawTok []byte, uid string) error
+}
+
+type localQRTokenEntry struct {
+	AcceptedUID string
+	DeviceName  string
+	Platform    string
+	ExpiresAt   time.Time
+}
+
+func (s *Server) SetQRLoginBridge(bridge QRLoginBridge) {
+	s.qrBridgeMu.Lock()
+	s.qrBridge = bridge
+	s.qrBridgeMu.Unlock()
+}
+
+func (s *Server) getQRLoginBridge() QRLoginBridge {
+	s.qrBridgeMu.RLock()
+	b := s.qrBridge
+	s.qrBridgeMu.RUnlock()
+	return b
+}
+
+func (s *Server) handleQRLoginCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DeviceName string `json:"device_name"`
+		Platform   string `json:"platform"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	rawTok := make([]byte, 32)
+	if _, err := crand.Read(rawTok); err != nil {
+		writeErr(w, http.StatusInternalServerError, "二维码生成失败")
+		return
+	}
+	ttl := 60 * time.Second
+	expiresAt := time.Now().Add(ttl)
+	tokB64 := base64.RawURLEncoding.EncodeToString(rawTok)
+
+	if bridge := s.getQRLoginBridge(); bridge != nil {
+		if err := bridge.RegisterWebQRLoginToken(rawTok, ttl); err != nil {
+			writeErr(w, http.StatusTooManyRequests, "当前扫码登录请求过多，请稍后再试")
+			return
+		}
+	}
+	s.qrLocalMu.Lock()
+	if s.qrLocalTokens == nil {
+		s.qrLocalTokens = make(map[string]*localQRTokenEntry)
+	}
+	now := time.Now()
+	for k, v := range s.qrLocalTokens {
+		if v == nil || now.After(v.ExpiresAt) {
+			delete(s.qrLocalTokens, k)
+		}
+	}
+	s.qrLocalTokens[tokB64] = &localQRTokenEntry{
+		DeviceName: strings.TrimSpace(req.DeviceName),
+		Platform:   strings.TrimSpace(req.Platform),
+		ExpiresAt:  expiresAt,
+	}
+	s.qrLocalMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":      tokB64,
+		"qr_url":     "tg://login?token=" + tokB64,
+		"expires_at": expiresAt.Unix(),
+		"expires_in": int(ttl.Seconds()),
+	})
+}
+
+func (s *Server) handleQRLoginStatus(w http.ResponseWriter, r *http.Request) {
+	tokB64 := strings.TrimSpace(r.URL.Query().Get("token"))
+	if tokB64 == "" {
+		tokB64 = strings.TrimSpace(chi.URLParam(r, "token"))
+	}
+	rawTok, err := base64.RawURLEncoding.DecodeString(tokB64)
+	if err != nil || len(rawTok) < 16 || len(rawTok) > 64 {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "expired"})
+		return
+	}
+
+	var acceptedUID, status, devName, platform string
+	s.qrLocalMu.Lock()
+	meta := s.qrLocalTokens[tokB64]
+	if meta != nil {
+		devName = meta.DeviceName
+		platform = meta.Platform
+	}
+	s.qrLocalMu.Unlock()
+
+	if bridge := s.getQRLoginBridge(); bridge != nil {
+		acceptedUID, status = bridge.ConsumeWebQRLoginToken(rawTok)
+	} else {
+		now := time.Now()
+		s.qrLocalMu.Lock()
+		if meta == nil || now.After(meta.ExpiresAt) {
+			delete(s.qrLocalTokens, tokB64)
+			status = "expired"
+		} else if meta.AcceptedUID == "" {
+			status = "pending"
+		} else {
+			acceptedUID = meta.AcceptedUID
+			delete(s.qrLocalTokens, tokB64)
+			status = "authorized"
+		}
+		s.qrLocalMu.Unlock()
+	}
+
+	if status != "authorized" || acceptedUID == "" {
+		if status == "expired" {
+			s.qrLocalMu.Lock()
+			delete(s.qrLocalTokens, tokB64)
+			s.qrLocalMu.Unlock()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": status})
+		return
+	}
+
+	s.qrLocalMu.Lock()
+	delete(s.qrLocalTokens, tokB64)
+	s.qrLocalMu.Unlock()
+
+	u, err := s.store.GetUserByUID(r.Context(), acceptedUID)
+	if err != nil || u == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "expired"})
+		return
+	}
+	if u.IsFrozen() {
+		writeFrozenAccountError(w)
+		return
+	}
+	if u.Status != "active" {
+		writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
+		return
+	}
+	if devName == "" {
+		devName = "发电报网页端"
+	}
+	if platform == "" {
+		platform = "web"
+	}
+	s.finishAuthResponseWithExtra(w, r, u, 0, devName, platform, map[string]any{
+		"status": "authorized",
+	})
+}
+
+func (s *Server) handleQRLoginAccept(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	if claims == nil || claims.UID == "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if claims.SessionID != "" {
+		if curSess, err := s.store.GetSessionByID(r.Context(), claims.SessionID); err == nil && curSess != nil && curSess.Unconfirmed {
+			writeErr(w, http.StatusForbidden, "新设备未确认前无法批准扫码登录")
+			return
+		}
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	tokB64 := strings.TrimSpace(req.Token)
+	if idx := strings.Index(tokB64, "token="); idx >= 0 {
+		tokB64 = strings.TrimSpace(tokB64[idx+len("token="):])
+		if amp := strings.IndexByte(tokB64, '&'); amp >= 0 {
+			tokB64 = tokB64[:amp]
+		}
+	}
+	rawTok, err := base64.RawURLEncoding.DecodeString(tokB64)
+	if err != nil || len(rawTok) < 16 || len(rawTok) > 64 {
+		writeErr(w, http.StatusBadRequest, "登录二维码已过期或无效")
+		return
+	}
+	if bridge := s.getQRLoginBridge(); bridge != nil {
+		if err := bridge.AcceptWebQRLoginToken(rawTok, claims.UID); err != nil {
+			writeErr(w, http.StatusBadRequest, "登录二维码已过期或已被使用")
+			return
+		}
+	} else {
+		now := time.Now()
+		s.qrLocalMu.Lock()
+		entry, ok := s.qrLocalTokens[tokB64]
+		if !ok || entry == nil || now.After(entry.ExpiresAt) {
+			delete(s.qrLocalTokens, tokB64)
+			s.qrLocalMu.Unlock()
+			writeErr(w, http.StatusBadRequest, "登录二维码已过期或无效")
+			return
+		}
+		if entry.AcceptedUID != "" && entry.AcceptedUID != claims.UID {
+			s.qrLocalMu.Unlock()
+			writeErr(w, http.StatusBadRequest, "登录二维码已被其他账号使用")
+			return
+		}
+		entry.AcceptedUID = claims.UID
+		s.qrLocalMu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+

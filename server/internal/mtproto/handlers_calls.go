@@ -23,7 +23,10 @@ import (
 	"github.com/gotd/td/tgerr"
 )
 
-const callRingTimeout = 45 * time.Second
+const (
+	callRingTimeout       = 45 * time.Second
+	callActiveMaxDuration = 4 * time.Hour
+)
 
 // mtPhoneCall holds the unified in-memory state for a 1-on-1 E2E encrypted call
 // shared seamlessly between MTProto native clients (Android/iOS/Windows/macOS) and Web vibecalls.
@@ -387,11 +390,15 @@ func (g *Gateway) pushWSPhoneSignaling(uids []string, fromUID string, callID int
 }
 
 func (g *Gateway) pushTGPhoneCallUpdate(targetUID string, phoneCall tg.PhoneCallClass, uidA, uidB string) {
+	g.pushTGPhoneCallUpdateExclude(targetUID, sessionKey{}, phoneCall, uidA, uidB)
+}
+
+func (g *Gateway) pushTGPhoneCallUpdateExclude(targetUID string, exclude sessionKey, phoneCall tg.PhoneCallClass, uidA, uidB string) {
 	if targetUID == "" {
 		return
 	}
 	now := int(time.Now().Unix())
-	g.pushUpdatesToUsers([]string{targetUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+	g.pushUpdatesToUsers([]string{targetUID}, exclude, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdatePhoneCall{PhoneCall: phoneCall}},
 			Users:   g.buildCallUsersForViewer(sessCtx, viewerUID, uidA, uidB),
@@ -562,7 +569,11 @@ func (g *Gateway) handleCallsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, mapCallErrToTG(err)
 		}
 		reasonStr := discardReasonToString(req.Reason)
-		discarded, err := g.discardCallCore(r.ctx, me.UID, req.Peer.ID, req.Duration, reasonStr, req.Reason)
+		var excludeKey sessionKey
+		if r.session != nil {
+			excludeKey = r.session.key()
+		}
+		discarded, err := g.discardCallCoreWithExclude(r.ctx, me.UID, excludeKey, req.Peer.ID, req.Duration, reasonStr, req.Reason)
 		if err != nil {
 			if errors.Is(err, api.ErrCallNotFound) {
 				d := &tg.PhoneCallDiscarded{Video: req.Video, ID: req.Peer.ID}
@@ -663,6 +674,11 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 		return nil, api.ErrCallPolicyDenied
 	}
 	adminBypass := models.IsAdminRole(callerRole) && settings.AdminBypassFlags
+	if !adminBypass && !models.IsAdminRole(callerRole) {
+		if !g.canUserCallTarget(ctx, callerUID, calleeUID) {
+			return nil, api.ErrCallPolicyDenied
+		}
+	}
 	if !adminBypass && !models.IsAdminRole(callerRole) && !models.IsAdminRole(callee.Role) && !settings.Features.AllowStrangerDM && !g.store.IsFriend(ctx, callerUID, calleeUID) {
 		return nil, api.ErrCallPolicyDenied
 	}
@@ -738,6 +754,39 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 	return call, nil
 }
 
+// canUserCallTarget enforces the callee's "phoneCall" privacy rule (everybody / contacts / nobody + allow/disallow lists).
+func (g *Gateway) canUserCallTarget(ctx context.Context, callerUID, calleeUID string) bool {
+	if callerUID == "" || calleeUID == "" || callerUID == calleeUID || g.store == nil {
+		return true
+	}
+	rulesMap := g.getUserPrivacyCached(ctx, calleeUID)
+	if rulesMap == nil {
+		return true
+	}
+	rule, ok := rulesMap["phoneCall"]
+	if !ok {
+		return true
+	}
+	for _, id := range rule.BlockUserIDs {
+		if id == callerUID {
+			return false
+		}
+	}
+	for _, id := range rule.AllowUserIDs {
+		if id == callerUID {
+			return true
+		}
+	}
+	switch rule.Visibility {
+	case "nobody":
+		return false
+	case "contacts":
+		return g.store.IsFriend(ctx, calleeUID, callerUID)
+	default:
+		return true
+	}
+}
+
 func (g *Gateway) acceptCallCore(ctx context.Context, calleeUID string, callID int64, gB []byte, proto tg.PhoneCallProtocol) (*mtPhoneCall, error) {
 	g.callsMu.Lock()
 	call, ok := g.activeCalls[callID]
@@ -749,6 +798,10 @@ func (g *Gateway) acceptCallCore(ctx context.Context, calleeUID string, callID i
 		g.callsMu.Unlock()
 		return nil, api.ErrCallForbidden
 	}
+	if call.State != "waiting" && call.State != "ringing" {
+		g.callsMu.Unlock()
+		return nil, api.ErrCallInvalidState
+	}
 	if call.Timer != nil {
 		call.Timer.Stop()
 		call.Timer = nil
@@ -758,6 +811,10 @@ func (g *Gateway) acceptCallCore(ctx context.Context, calleeUID string, callID i
 	if proto.MaxLayer > 0 {
 		call.Protocol = mergePhoneCallProtocol(call.Protocol, proto)
 	}
+	// Guard against abandoned accepted calls waiting for confirm forever
+	call.Timer = time.AfterFunc(callRingTimeout, func() {
+		_, _ = g.discardCallCore(context.Background(), "", callID, 0, "disconnect", &tg.PhoneCallDiscardReasonDisconnect{})
+	})
 	cp := *call
 	cp.GB = append([]byte(nil), call.GB...)
 	g.callsMu.Unlock()
@@ -801,6 +858,11 @@ func (g *Gateway) confirmCallCore(ctx context.Context, callerUID string, callID 
 	if proto.MaxLayer > 0 {
 		call.Protocol = mergePhoneCallProtocol(call.Protocol, proto)
 	}
+	// Round 12: Active call 4-hour watchdog prevents permanent PARTICIPANT_BUSY deadlock if both clients crash/disconnect!
+	activeLimit := g.activeCallMaxDuration()
+	call.Timer = time.AfterFunc(activeLimit, func() {
+		_, _ = g.discardCallCore(context.Background(), "", callID, 0, "disconnect", &tg.PhoneCallDiscardReasonDisconnect{})
+	})
 	cp := *call
 	cp.GA = append([]byte(nil), call.GA...)
 	cp.GB = append([]byte(nil), call.GB...)
@@ -814,7 +876,21 @@ func (g *Gateway) confirmCallCore(ctx context.Context, callerUID string, callID 
 	return &cp, nil
 }
 
+// activeCallMaxDurationHook allows tests to shorten the active-call watchdog duration cleanly.
+var activeCallMaxDurationOverride time.Duration
+
+func (g *Gateway) activeCallMaxDuration() time.Duration {
+	if activeCallMaxDurationOverride > 0 {
+		return activeCallMaxDurationOverride
+	}
+	return callActiveMaxDuration
+}
+
 func (g *Gateway) discardCallCore(ctx context.Context, actorUID string, callID int64, duration int, reasonStr string, tgReason tg.PhoneCallDiscardReasonClass) (*tg.PhoneCallDiscarded, error) {
+	return g.discardCallCoreWithExclude(ctx, actorUID, sessionKey{}, callID, duration, reasonStr, tgReason)
+}
+
+func (g *Gateway) discardCallCoreWithExclude(ctx context.Context, actorUID string, exclude sessionKey, callID int64, duration int, reasonStr string, tgReason tg.PhoneCallDiscardReasonClass) (*tg.PhoneCallDiscarded, error) {
 	g.callsMu.Lock()
 	call, ok := g.activeCalls[callID]
 	if !ok || call == nil {
@@ -859,7 +935,7 @@ func (g *Gateway) discardCallCore(ctx context.Context, actorUID string, callID i
 	discarded := cp.toTGDiscarded(tgReason, duration)
 
 	if actorUID == "" {
-		// System timeout (missed): notify BOTH caller and callee over MTProto!
+		// System timeout (missed / watchdog): notify BOTH caller and callee over MTProto!
 		if cp.AdminUID != "" {
 			g.pushTGPhoneCallUpdate(cp.AdminUID, discarded, cp.AdminUID, cp.ParticipantUID)
 		}
@@ -874,6 +950,8 @@ func (g *Gateway) discardCallCore(ctx context.Context, actorUID string, callID i
 		if peerUID != "" {
 			g.pushTGPhoneCallUpdate(peerUID, discarded, cp.AdminUID, cp.ParticipantUID)
 		}
+		// Sync PhoneCallDiscarded to actor's OTHER logged-in devices (exclude initiating session).
+		g.pushTGPhoneCallUpdateExclude(actorUID, exclude, discarded, cp.AdminUID, cp.ParticipantUID)
 	}
 	g.pushWSPhoneCall([]string{cp.AdminUID, cp.ParticipantUID}, cp.toDTO("discarded", nil, reasonStr, duration))
 

@@ -158,14 +158,16 @@ func (s *PostgresStore) GetMediaFileBySHA256(ctx context.Context, sha256 string)
 	var mf models.MediaFile
 	err := s.pool.QueryRow(ctx, `
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
-		       COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(transcoded_key,''), COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(oss_synced,FALSE),
 		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
 		       duration_ms, created_at
 		FROM media_files WHERE sha256 = $1
 		ORDER BY created_at DESC LIMIT 1
 	`, sha256).Scan(
 		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
-		&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+		&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+		&mf.OSSSynced,
 		&mf.ThumbDataURI, &mf.Width, &mf.Height, &mf.FastStartReady,
 		&mf.DurationMS, &mf.CreatedAt,
 	)

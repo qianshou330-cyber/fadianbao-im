@@ -103,6 +103,20 @@ func extractClientIP(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs boo
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
+			// Right-to-left walk: skip trusted proxies to select the rightmost untrusted client hop.
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand == "" {
+					continue
+				}
+				if ip := net.ParseIP(cand); ip != nil {
+					if isTrustedProxyIP(ip, trustedCIDRs, strictCIDRs) {
+						continue
+					}
+					return ip.String()
+				}
+				return cand
+			}
 			if first := strings.TrimSpace(parts[0]); first != "" {
 				return first
 			}

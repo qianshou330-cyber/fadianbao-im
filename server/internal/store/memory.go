@@ -124,6 +124,9 @@ type MemoryStore struct {
 	// v4.6.2 (Round 11): Per-user DM local deletes & clear watermarks
 	userHiddenMessages         map[string]map[string]time.Time // "userUID|channelID" -> messageID -> hiddenAt
 	userChannelClearWatermarks map[string]time.Time            // "userUID|channelID" -> clearedBefore
+
+	// v4.6.3 (Round 12): Persistent MTProto poll ID mappings
+	mtprotoPollGoToTG map[string]int64
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -937,7 +940,9 @@ func (m *MemoryStore) UpdateBroadcastTaskStats(_ context.Context, taskID, status
 func (m *MemoryStore) SaveMediaFile(_ context.Context, mf *models.MediaFile) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	mf.CreatedAt = time.Now()
+	if mf.CreatedAt.IsZero() {
+		mf.CreatedAt = time.Now()
+	}
 	cp := *mf
 	m.mediaFiles[mf.FileID] = &cp
 	if mf.SHA256 != "" {

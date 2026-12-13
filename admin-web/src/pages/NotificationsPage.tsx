@@ -106,6 +106,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   const [previewTotal, setPreviewTotal] = useState(0);
   const [previewRecipients, setPreviewRecipients] = useState<NotificationRecipient[]>([]);
   const [excludedUids, setExcludedUids] = useState<Set<string>>(() => new Set());
+  const [excludeAll, setExcludeAll] = useState(false);
 
   // Compose state
   const [title, setTitle] = useState('');
@@ -195,6 +196,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
       return next;
     });
     setHasPreviewed(false);
+    setExcludeAll(false);
   };
 
   const manualSelectedUids = useMemo(() => Object.keys(manualSelectedMap), [manualSelectedMap]);
@@ -205,18 +207,19 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     setPreviewRecipients([]);
     setPreviewTotal(0);
     setExcludedUids(new Set());
+    setExcludeAll(false);
     setErrorMsg('');
   };
 
-  const runPreview = async (): Promise<boolean> => {
+  const runPreview = async (): Promise<number> => {
     setErrorMsg('');
     if (targetMode === 'keyword' && !keyword.trim()) {
       setErrorMsg('请输入要筛选的关键词（例如客服备注「VIP客户」「重点跟进」、昵称、用户名或手机号）');
-      return false;
+      return -1;
     }
     if (targetMode === 'uids' && manualSelectedUids.length === 0) {
       setErrorMsg('请先在下方客户列表中勾选至少一位目标客户');
-      return false;
+      return -1;
     }
 
     setPreviewLoading(true);
@@ -229,20 +232,24 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
         uids: targetMode === 'uids' ? manualSelectedUids : undefined,
         limit: 200,
       });
-      setPreviewRecipients(res.recipients || []);
-      setPreviewTotal(res.matched_count || res.total || (res.recipients || []).length);
+      const list = res.recipients || [];
+      const matchedCount = res.matched_count ?? res.total ?? list.length;
+      setPreviewRecipients(list);
+      setPreviewTotal(matchedCount);
       setExcludedUids(new Set());
+      setExcludeAll(false);
       setHasPreviewed(true);
-      return true;
+      return matchedCount;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '预览受众名单失败');
-      return false;
+      return -1;
     } finally {
       setPreviewLoading(false);
     }
   };
 
   const toggleExcludeUid = (uid: string) => {
+    setExcludeAll(false);
     setExcludedUids((prev) => {
       const next = new Set(prev);
       if (next.has(uid)) next.delete(uid);
@@ -252,20 +259,33 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   };
 
   const toggleAllPreviewRows = () => {
-    if (excludedUids.size === 0) {
-      setExcludedUids(new Set(previewRecipients.map((r) => r.uid)));
-    } else {
+    if (excludeAll || excludedUids.size >= previewRecipients.length) {
+      setExcludeAll(false);
       setExcludedUids(new Set());
+    } else {
+      setExcludeAll(false);
+      setExcludedUids(new Set(previewRecipients.map((r) => r.uid)));
+    }
+  };
+
+  const toggleExcludeAllMatched = () => {
+    if (excludeAll) {
+      setExcludeAll(false);
+      setExcludedUids(new Set());
+    } else {
+      setExcludeAll(true);
+      setExcludedUids(new Set(previewRecipients.map((r) => r.uid)));
     }
   };
 
   const effectiveSendCount = useMemo(() => {
+    if (excludeAll) return 0;
     if (targetMode === 'uids' && !hasPreviewed) {
       return manualSelectedUids.length;
     }
     if (!hasPreviewed) return 0;
     return Math.max(0, previewTotal - excludedUids.size);
-  }, [targetMode, hasPreviewed, manualSelectedUids.length, previewTotal, excludedUids.size]);
+  }, [excludeAll, targetMode, hasPreviewed, manualSelectedUids.length, previewTotal, excludedUids.size]);
 
   const highlightKeywords = useMemo(
     () => (targetMode === 'keyword' ? splitKeywords(keyword) : splitKeywords(manualSearch)),
@@ -283,8 +303,15 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
       return;
     }
     if (!hasPreviewed) {
-      const ok = await runPreview();
-      if (!ok) return;
+      const matchedCount = await runPreview();
+      if (matchedCount < 0) return;
+      if (matchedCount === 0) {
+        setErrorMsg('未匹配到符合条件的客户（0 人），请调整筛选条件后再发送');
+        return;
+      }
+    } else if (effectiveSendCount <= 0) {
+      setErrorMsg('当前实际可发送受众为 0 人，请调整筛选条件或取消排除项');
+      return;
     }
     setConfirmOpen(true);
   };
@@ -313,6 +340,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
         include_member_remarks: targetMode === 'keyword' ? includeMemberRemarks : undefined,
         uids: effectiveUids,
         exclude_uids: targetMode !== 'uids' && excludedArr.length > 0 ? excludedArr : undefined,
+        exclude_all: targetMode !== 'uids' && excludeAll ? true : undefined,
         title: title.trim(),
         body: body.trim(),
         show_banner: showBanner,
@@ -348,7 +376,48 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     setShowBanner(task.show_banner !== false);
     setHasPreviewed(false);
     setPreviewRecipients([]);
+    setPreviewTotal(0);
     setExcludedUids(new Set());
+    setExcludeAll(false);
+
+    if (mode === 'uids') {
+      const restored: Record<string, NotificationRecipient> = {};
+      const explicitUids = task.uids || task.target_uids || task.recipient_uids || [];
+      for (const uid of explicitUids) {
+        if (uid) {
+          restored[uid] = { uid, username: uid, nickname: uid };
+        }
+      }
+      if (task.recipient_preview_json) {
+        try {
+          const parsed = JSON.parse(task.recipient_preview_json);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (typeof item === 'string' && item) {
+                restored[item] = restored[item] || { uid: item, username: item, nickname: item };
+              } else if (item && typeof item === 'object' && typeof item.uid === 'string' && item.uid) {
+                restored[item.uid] = {
+                  uid: item.uid,
+                  username: item.username || item.uid,
+                  nickname: item.nickname || item.username || item.uid,
+                  phone: item.phone,
+                  role: item.role,
+                  status: item.status,
+                  admin_remark: item.admin_remark,
+                  staff_remarks: item.staff_remarks,
+                };
+              }
+            }
+          }
+        } catch {
+          // ignore malformed preview json
+        }
+      }
+      if (Object.keys(restored).length > 0) {
+        setManualSelectedMap(restored);
+      }
+    }
+
     showToast('已一键复用历史模板，请点击「预览受众名单」确认后发送');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -678,7 +747,11 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                 {hasPreviewed && (
                   <span className="text-slate-400 font-normal">
                     共命中 <strong className="text-sky-300">{previewTotal}</strong> 位客户
-                    {excludedUids.size > 0 && (
+                    {excludeAll ? (
+                      <>
+                        {' '}· <strong className="text-amber-300">已全部排除（0 人待发）</strong>
+                      </>
+                    ) : excludedUids.size > 0 && (
                       <>
                         {' '}· 已手工排除 <strong className="text-amber-300">{excludedUids.size}</strong> 位
                       </>
@@ -690,13 +763,30 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                 )}
               </div>
               {hasPreviewed && previewRecipients.length > 0 && (
-                <button
-                  type="button"
-                  onClick={toggleAllPreviewRows}
-                  className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
-                >
-                  {excludedUids.size === 0 ? '全部取消勾选' : '恢复全选'}
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={toggleAllPreviewRows}
+                    className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    {excludeAll || excludedUids.size >= previewRecipients.length
+                      ? previewTotal > previewRecipients.length
+                        ? `恢复本页 ${previewRecipients.length} 人`
+                        : '恢复全选'
+                      : previewTotal > previewRecipients.length
+                        ? `取消本页 ${previewRecipients.length} 人`
+                        : '全部取消勾选'}
+                  </button>
+                  {previewTotal > previewRecipients.length && (
+                    <button
+                      type="button"
+                      onClick={toggleExcludeAllMatched}
+                      className="text-xs text-amber-400 hover:text-amber-300 cursor-pointer"
+                    >
+                      {excludeAll ? '恢复全部受众' : `取消全部 ${previewTotal} 人`}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 

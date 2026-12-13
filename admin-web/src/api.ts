@@ -481,6 +481,7 @@ export interface NotificationSendPayload {
   include_member_remarks?: boolean;
   uids?: string[];
   exclude_uids?: string[];
+  exclude_all?: boolean;
   title: string;
   body: string;
   show_banner?: boolean;
@@ -495,6 +496,9 @@ export interface NotificationTaskItem {
   keyword?: string;
   remark_only?: boolean;
   delivery_mode?: string;
+  uids?: string[];
+  target_uids?: string[];
+  recipient_uids?: string[];
   title: string;
   body: string;
   show_banner?: boolean;
@@ -1213,7 +1217,7 @@ export class AdminApiClient {
     return this.req<{ settings: SystemSettings }>('GET', '/api/v1/admin/settings');
   }
 
-  updateSettings(settings: SystemSettings) {
+  updateSettings(settings: Partial<SystemSettings>) {
     return this.req<{ settings: SystemSettings }>('PATCH', '/api/v1/admin/settings', settings);
   }
 
@@ -1541,6 +1545,14 @@ export class AdminApiClient {
 
   getHealthOverview() {
     return this.req<HealthOverview>('GET', '/api/v1/admin/health/overview');
+  }
+
+  markHealthAlertsRead() {
+    return this.req<{ ok?: boolean; marked?: number; unread_alerts_count?: number }>(
+      'POST',
+      '/api/v1/admin/health/mark-read',
+      {},
+    );
   }
 
   async listHealthIssues(params?: {

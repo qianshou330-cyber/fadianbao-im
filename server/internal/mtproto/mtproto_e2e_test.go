@@ -2254,7 +2254,7 @@ func TestMTProto20Wave5GroupManagementPoliciesAndPolish(t *testing.T) {
 					t.Fatalf("exportChatInvite: %v", err)
 				}
 				invLink := invRes.(*tg.ChatInviteExported).Link
-				hash := strings.TrimPrefix(invLink, "https://fdb.im/+")
+				hash := strings.TrimPrefix(invLink, "https://aiwl2027.com/join/")
 				chkRes, err := api2.MessagesCheckChatInvite(ctx, hash)
 				if err != nil || chkRes.(*tg.ChatInvite).Title != "Wave5 新群名" {
 					t.Fatalf("checkChatInvite failed: res=%#v err=%v", chkRes, err)

@@ -77,6 +77,10 @@ type User struct {
 	Phone                string     `json:"phone"`
 	Nickname             string     `json:"nickname"`
 	AvatarURL            string     `json:"avatar_url"`
+	AvatarVideoURL       string     `json:"avatar_video_url,omitempty"`
+	VideoFileID          string     `json:"video_file_id,omitempty"`
+	VideoStartTS         float64    `json:"video_start_ts,omitempty"`
+	HasVideoAvatar       bool       `json:"has_video_avatar,omitempty"`
 	Bio                  string     `json:"bio"`
 	Birthday             string     `json:"birthday,omitempty"`
 	PasswordHash         string     `json:"-"`
@@ -405,17 +409,21 @@ type SystemSettings struct {
 }
 
 type Contact struct {
-	UID        string     `json:"uid"`
-	Username   string     `json:"username"`
-	Phone      string     `json:"phone,omitempty"`
-	Nickname   string     `json:"nickname"`
-	AvatarURL  string     `json:"avatar_url"`
-	Bio        string     `json:"bio"`
-	Role       string     `json:"role"`
-	Remark     string     `json:"remark"`
-	Note       string     `json:"note,omitempty"`
-	Online     bool       `json:"online"`
-	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	UID            string     `json:"uid"`
+	Username       string     `json:"username"`
+	Phone          string     `json:"phone,omitempty"`
+	Nickname       string     `json:"nickname"`
+	AvatarURL      string     `json:"avatar_url"`
+	AvatarVideoURL string     `json:"avatar_video_url,omitempty"`
+	VideoFileID    string     `json:"video_file_id,omitempty"`
+	VideoStartTS   float64    `json:"video_start_ts,omitempty"`
+	HasVideoAvatar bool       `json:"has_video_avatar,omitempty"`
+	Bio            string     `json:"bio"`
+	Role           string     `json:"role"`
+	Remark         string     `json:"remark"`
+	Note           string     `json:"note,omitempty"`
+	Online         bool       `json:"online"`
+	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
 }
 
 type Group struct {
@@ -424,8 +432,10 @@ type Group struct {
 	Kind                    string            `json:"kind"` // group | channel | forum
 	Description             string            `json:"description"`
 	AvatarURL               string            `json:"avatar_url"`
+	AvatarVideoURL          string            `json:"avatar_video_url,omitempty"`
 	VideoFileID             string            `json:"video_file_id,omitempty"`
 	VideoStartTS            float64           `json:"video_start_ts,omitempty"`
+	HasVideoAvatar          bool              `json:"has_video_avatar,omitempty"`
 	VideoEmojiMarkup        string            `json:"video_emoji_markup,omitempty"`
 	OwnerUID                string            `json:"owner_uid"`
 	Announcement            string            `json:"announcement"`
@@ -625,9 +635,11 @@ type MediaFile struct {
 	SizeBytes      int64     `json:"size_bytes"`
 	SHA256         string    `json:"sha256"`
 	StorageKey     string    `json:"-"`
+	TranscodedKey  string    `json:"-"`
 	ThumbKey       string    `json:"-"`
 	PreviewKey     string    `json:"-"`
 	PosterKey      string    `json:"-"`
+	OSSSynced      bool      `json:"oss_synced,omitempty"`
 	ThumbDataURI   string    `json:"thumb_data_uri,omitempty"`
 	Width          int       `json:"width,omitempty"`
 	Height         int       `json:"height,omitempty"`

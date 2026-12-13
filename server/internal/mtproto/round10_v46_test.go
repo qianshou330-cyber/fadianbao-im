@@ -285,14 +285,14 @@ func TestRound10VoiceCalls5BlockersAndQRAddFriend(t *testing.T) {
 		t.Fatalf("expected both split STUN and TURN connections, got stun=%v turn=%v", hasStun, hasTurn)
 	}
 
-	// 4. help.getConfig: MeURLPrefix MUST be "https://t.me/" + hide_member_revoke RevokeTimeLimit=0 for member!
+	// 4. help.getConfig: MeURLPrefix MUST be "https://aiwl2027.com/u/" + hide_member_revoke RevokeTimeLimit=0 for member!
 	cfgMemberObj, err := callRPC(t, gw, s2, &tg.HelpGetConfigRequest{})
 	if err != nil {
 		t.Fatalf("help.getConfig member: %v", err)
 	}
 	cfgMember := cfgMemberObj.(*tg.Config)
-	if cfgMember.MeURLPrefix != "https://t.me/" {
-		t.Fatalf("expected MeURLPrefix=https://t.me/, got %q", cfgMember.MeURLPrefix)
+	if cfgMember.MeURLPrefix != "https://aiwl2027.com/u/" {
+		t.Fatalf("expected MeURLPrefix=https://aiwl2027.com/u/, got %q", cfgMember.MeURLPrefix)
 	}
 	if cfgMember.RevokeTimeLimit != 0 || cfgMember.RevokePmTimeLimit != 0 || cfgMember.RevokePmInbox {
 		t.Fatalf("expected member revoke limits 0/0/false in hide_member_revoke default, got %d/%d/%v",
@@ -310,10 +310,10 @@ func TestRound10VoiceCalls5BlockersAndQRAddFriend(t *testing.T) {
 		t.Fatalf("exportContactToken: %v", err)
 	}
 	expTok := tokObj.(*tg.ExportedContactToken)
-	if !strings.HasPrefix(expTok.URL, "https://t.me/contact/") {
-		t.Fatalf("expected https://t.me/contact/... URL, got %q", expTok.URL)
+	if !strings.HasPrefix(expTok.URL, "https://aiwl2027.com/contact/") {
+		t.Fatalf("expected https://aiwl2027.com/contact/... URL, got %q", expTok.URL)
 	}
-	rawToken := strings.TrimPrefix(expTok.URL, "https://t.me/contact/")
+	rawToken := strings.TrimPrefix(expTok.URL, "https://aiwl2027.com/contact/")
 	impObj, err := callRPC(t, gw, s2, &tg.ContactsImportContactTokenRequest{Token: rawToken})
 	if err != nil {
 		t.Fatalf("importContactToken: %v", err)
@@ -461,8 +461,9 @@ func TestRound10ForceFileAvatarsParityForumAndLogoutLangPackV7(t *testing.T) {
 	vidPhoto := vidPhotoRes.(*tg.PhotosPhoto).Photo.(*tg.Photo)
 	u1Fresh2, _ := st.GetUserByUID(ctx, u1.UID)
 	u1TGForOther := gw.mapUser(ctx, u1Fresh2, u2.UID, false)
-	if !u1TGForOther.Premium || !u1TGForOther.Photo.(*tg.UserProfilePhoto).HasVideo {
-		t.Fatalf("expected video avatar user to have Premium=true and HasVideo=true for other viewers")
+	if u1TGForOther.Premium || !u1TGForOther.Photo.(*tg.UserProfilePhoto).HasVideo {
+		t.Fatalf("expected video avatar user to have Premium=false and HasVideo=true for other viewers, got premium=%v hasVideo=%v",
+			u1TGForOther.Premium, u1TGForOther.Photo.(*tg.UserProfilePhoto).HasVideo)
 	}
 	staticDL, err := callRPC(t, gw, s2, &tg.UploadGetFileRequest{
 		Location: &tg.InputPhotoFileLocation{ID: vidPhoto.ID, AccessHash: vidPhoto.AccessHash, ThumbSize: "m"},

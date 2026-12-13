@@ -98,6 +98,9 @@ func writeXLSX(w io.Writer, sheetName string, headers []string, rows [][]string)
 		for colIdx, val := range cells {
 			ref := fmt.Sprintf("%s%d", xlsxColName(colIdx), rowNum)
 			clean := sanitizeXMLText(val)
+			if styleIdx == 0 {
+				clean = sanitizeSpreadsheetFormula(clean)
+			}
 			if styleIdx > 0 {
 				fmt.Fprintf(&sb, `<c r="%s" s="%d" t="inlineStr"><is><t xml:space="preserve">`, ref, styleIdx)
 			} else {
@@ -160,4 +163,22 @@ func sanitizeXMLText(s string) string {
 		}
 		return -1
 	}, s)
+}
+
+func sanitizeSpreadsheetFormula(cell string) string {
+	if cell == "" {
+		return ""
+	}
+	trimmed := strings.TrimLeft(cell, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + cell
+		}
+	}
+	switch cell[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + cell
+	}
+	return cell
 }

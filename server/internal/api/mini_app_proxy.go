@@ -289,7 +289,23 @@ func normalizeHostDefaultPort(h string) string {
 	return h
 }
 
-func sameOriginRefererHost(refHost string, r *http.Request) bool {
+func (s *Server) isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return false
+	}
+	cidrs := parseTrustedProxyCIDRs(s.cfg.TrustedProxyCIDRs)
+	return isTrustedProxyIP(ip, cidrs, len(cidrs) > 0)
+}
+
+func (s *Server) sameOriginRefererHost(refHost string, r *http.Request) bool {
 	rh := normalizeHostDefaultPort(refHost)
 	if rh == "" {
 		return false
@@ -297,11 +313,31 @@ func sameOriginRefererHost(refHost string, r *http.Request) bool {
 	if rh == normalizeHostDefaultPort(r.Host) {
 		return true
 	}
-	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-		if rh == normalizeHostDefaultPort(first) {
-			return true
+	if s.isTrustedProxyRequest(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+			if rh == normalizeHostDefaultPort(first) {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+// isFdbIssuedJWT returns true if raw is a JWT signed with our JWTSecret (even if expired or revoked)
+// so we NEVER leak FDB session tokens to third-party Mini-App upstreams.
+func (s *Server) isFdbIssuedJWT(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	if _, err := s.parseHS256Claims(raw); err == nil {
+		return true
+	}
+	// Check HS256 signature directly even if expired!
+	if s.verifyHS256Signature(parts[0]+"."+parts[1], parts[2]) {
+		return true
 	}
 	return false
 }
@@ -318,7 +354,7 @@ func (s *Server) miniAppProxyRefererMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		refURL, err := url.Parse(ref)
-		if err != nil || !sameOriginRefererHost(refURL.Host, r) {
+		if err != nil || !s.sameOriginRefererHost(refURL.Host, r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -359,10 +395,12 @@ func (s *Server) isMiniAppSandboxOrigin(r *http.Request) bool {
 	if normalizeHostDefaultPort(r.Host) == sandboxHost {
 		return true
 	}
-	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-		if normalizeHostDefaultPort(first) == sandboxHost {
-			return true
+	if s.isTrustedProxyRequest(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+			if normalizeHostDefaultPort(first) == sandboxHost {
+				return true
+			}
 		}
 	}
 	return false
@@ -396,8 +434,12 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 	bearerIsFdbJWT := false
 	var bearerClaims *Claims
 	if strings.HasPrefix(authHdr, "Bearer ") {
-		if c, ok := s.parseRawJWTClaims(r.Context(), strings.TrimPrefix(authHdr, "Bearer ")); ok {
+		rawTok := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		if c, ok := s.parseRawJWTClaims(r.Context(), rawTok); ok {
 			bearerClaims = c
+			bearerIsFdbJWT = true
+		} else if s.isFdbIssuedJWT(rawTok) {
+			// Strip even revoked/expired FDB JWTs so they NEVER leak to third-party upstreams!
 			bearerIsFdbJWT = true
 		}
 	}

@@ -471,7 +471,7 @@ const SettingsFoldersEdit = ({
           <div className={buildClassName(
             'color-picker-title',
             'color-picker-selected-color',
-            isCurrentUserPremium && state.folder.color !== undefined && state.folder.color !== -1
+            state.folder.color !== undefined && state.folder.color !== -1
               ? getPeerColorClass(state.folder.color)
               : 'color-picker-item-disabled',
           )}
@@ -490,43 +490,28 @@ const SettingsFoldersEdit = ({
                 key={color}
                 type="button"
                 onClick={() => {
-                  if (!isCurrentUserPremium) {
-                    openPremiumModal();
-                    return;
-                  }
-
                   dispatch({ type: 'setColor', payload: color });
                 }}
                 className={buildClassName(
                   'color-picker-item',
                   getPeerColorClass(color),
-                  !isCurrentUserPremium && 'color-picker-item-hover-disabled',
-                  color === state.folder.color && isCurrentUserPremium && 'color-picker-item-active',
+                  color === state.folder.color && 'color-picker-item-active',
                 )}
               />
             ))}
             <button
               type="button"
               onClick={() => {
-                if (!isCurrentUserPremium) {
-                  openPremiumModal();
-                  return;
-                }
-
                 dispatch({ type: 'setColor', payload: undefined });
               }}
               className={buildClassName(
                 'color-picker-item',
                 'color-picker-item-none',
-                (state.folder.color === undefined || state.folder.color === -1 || !isCurrentUserPremium)
+                (state.folder.color === undefined || state.folder.color === -1)
                 && 'color-picker-item-active',
               )}
             >
-              {isCurrentUserPremium ? (
-                <Icon name="close" className="color-picker-item-none-icon" />
-              ) : (
-                <Icon name="lock-filled" className="color-picker-item-none-icon" />
-              )}
+              <Icon name="close" className="color-picker-item-none-icon" />
             </button>
           </div>
         </Island>

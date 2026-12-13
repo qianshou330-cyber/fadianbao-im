@@ -20,6 +20,97 @@ var cstLocation = func() *time.Location {
 	return time.FixedZone("CST", 8*3600)
 }()
 
+// SanitizeDeviceDisplay scrubs raw technical runtime/SDK strings (go1.*, linux, Go-http-client,
+// curl, python, okhttp, n/a, mtproto, unknown, unknownAndroid, SDK built for, Virtual Machine)
+// into clean, user-facing device and system labels for 777000 alerts and Devices lists.
+func SanitizeDeviceDisplay(device, system, platform string) (cleanDevice, cleanSystem string) {
+	scrubToken := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return ""
+		}
+		low := strings.ToLower(s)
+		if low == "unknown" || low == "n/a" || low == "na" || low == "none" || low == "mtproto" {
+			return ""
+		}
+		if strings.HasPrefix(low, "unknownandroid") {
+			s = "Android " + strings.TrimSpace(s[len("unknownandroid"):])
+			low = strings.ToLower(s)
+		} else if strings.HasPrefix(low, "unknown ") {
+			s = strings.TrimSpace(s[len("unknown "):])
+			low = strings.ToLower(s)
+		}
+		s = strings.Join(strings.Fields(s), " ")
+		low = strings.ToLower(s)
+		if strings.Contains(low, "android sdk built for") || strings.Contains(low, "sdk built for") {
+			return "Android 设备"
+		}
+		if strings.Contains(low, "virtual machine") || strings.Contains(low, "vmware") || strings.Contains(low, "qemu") {
+			return "桌面设备"
+		}
+		for _, bad := range []string{"go-http-client", "curl/", "python-requests", "python-urllib", "okhttp", "postmanruntime", "headlesschrome"} {
+			if strings.Contains(low, bad) {
+				return ""
+			}
+		}
+		if strings.HasPrefix(low, "go1.") || strings.HasPrefix(low, "go2.") || low == "curl" || low == "python" {
+			return ""
+		}
+		// Strip embedded "(go1.xx)" or "go1.xx" runtime suffixes
+		if idx := strings.Index(low, "go1."); idx >= 0 {
+			s = strings.TrimSpace(strings.TrimRight(s[:idx], "(-/ "))
+			low = strings.ToLower(s)
+		}
+		if low == "linux" || low == "darwin" || low == "amd64" || low == "arm64" {
+			return ""
+		}
+		return s
+	}
+
+	pLow := strings.ToLower(strings.TrimSpace(platform))
+	cleanDevice = scrubToken(device)
+	cleanSystem = scrubToken(system)
+
+	// Map bare platform hints if device/system were scrubbed out
+	platformLabel := func() string {
+		switch {
+		case strings.Contains(pLow, "ios") || strings.Contains(strings.ToLower(system), "ios") || strings.Contains(strings.ToLower(device), "iphone") || strings.Contains(strings.ToLower(device), "ipad"):
+			return "iOS"
+		case strings.Contains(pLow, "android") || strings.Contains(strings.ToLower(system), "android") || strings.Contains(strings.ToLower(system), "sdk") || strings.Contains(strings.ToLower(device), "android"):
+			return "Android"
+		case strings.Contains(pLow, "win") || strings.Contains(strings.ToLower(system), "win"):
+			return "Windows"
+		case strings.Contains(pLow, "mac") || strings.Contains(strings.ToLower(system), "mac") || strings.Contains(strings.ToLower(system), "darwin"):
+			return "macOS"
+		case strings.Contains(pLow, "web"):
+			return "网页端"
+		default:
+			return ""
+		}
+	}()
+
+	if cleanDevice == "" {
+		switch platformLabel {
+		case "iOS":
+			cleanDevice = "iOS 设备"
+		case "Android":
+			cleanDevice = "Android 设备"
+		case "Windows":
+			cleanDevice = "Windows 电脑"
+		case "macOS":
+			cleanDevice = "Mac 电脑"
+		case "网页端":
+			cleanDevice = "发电报网页端"
+		default:
+			cleanDevice = "发电报客户端"
+		}
+	}
+	if cleanSystem == "" && platformLabel != "" && !strings.Contains(strings.ToLower(cleanDevice), strings.ToLower(platformLabel)) {
+		cleanSystem = platformLabel
+	}
+	return cleanDevice, cleanSystem
+}
+
 // FormatLoginAlert builds the official Simplified Chinese new-device login notification
 // for UID 777000 ("发电报 服务通知"). By security policy, client IP addresses are NEVER exposed;
 // the connection field always displays "安全加密连接".
@@ -28,8 +119,7 @@ func FormatLoginAlert(deviceModel, systemVersion string, at time.Time) (string, 
 		at = time.Now()
 	}
 	ts := at.In(cstLocation).Format("2006年01月02日 15:04:05 (北京时间)")
-	dev := strings.TrimSpace(deviceModel)
-	sys := strings.TrimSpace(systemVersion)
+	dev, sys := SanitizeDeviceDisplay(deviceModel, systemVersion, "")
 	var deviceLine string
 	switch {
 	case dev != "" && sys != "" && !strings.Contains(strings.ToLower(dev), strings.ToLower(sys)):

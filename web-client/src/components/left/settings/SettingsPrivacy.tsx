@@ -403,19 +403,6 @@ const SettingsPrivacy = ({
           onCheck={handleChatInTitleChange}
         />
       </Island>
-
-      <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>
-        {lang('DeleteMyAccount')}
-      </IslandTitle>
-      <Island>
-        <Row
-          title={lang('DeleteAccountIfAwayFor')}
-          after={lang('Months', { count: dayOption }, { pluralValue: 1 })}
-          afterClassName="settings-item__current-value"
-          dividerInset={RowDividerInset.WideCompact}
-          onClick={handleOpenDeleteAccountModal}
-        />
-      </Island>
     </div>
   );
 };

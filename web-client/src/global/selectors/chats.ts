@@ -301,11 +301,9 @@ export function selectShouldDetectChatLanguage<T extends GlobalState>(
   if (chat.hasAutoTranslation) return true;
 
   const { canTranslateChats } = global.settings.byKey;
-
-  const isPremium = selectIsCurrentUserPremium(global);
   const isSavedMessages = selectIsChatWithSelf(global, chatId);
 
-  return IS_TRANSLATION_SUPPORTED && canTranslateChats && isPremium && !isSavedMessages;
+  return IS_TRANSLATION_SUPPORTED && canTranslateChats && !isSavedMessages;
 }
 
 export function selectCanTranslateChat<T extends GlobalState>(

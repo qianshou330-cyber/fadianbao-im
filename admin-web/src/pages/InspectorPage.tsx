@@ -285,7 +285,15 @@ export default function InspectorPage({
 
   // Auto-open Dry-Run modal when triggered from global top alert banner
   useEffect(() => {
-    if (!autoOpenRepair || loading) return;
+    if (!autoOpenRepair) return;
+    if (subTab !== 'inspector') {
+      setSubTab('inspector');
+    }
+    if (statusFilter !== 'open') {
+      setStatusFilter('open');
+      return;
+    }
+    if (loading) return;
     onConsumedAutoOpenRepair?.();
     if (summary && summary.auto_repairable_count > 0) {
       const repairableFindings = findings.filter(
@@ -293,7 +301,7 @@ export default function InspectorPage({
       );
       const ids = repairableFindings.map((f) => f.id);
       const actionKeys = Array.from(
-        new Set(repairableFindings.map((f) => f.repair_action.trim()).filter(Boolean)),
+        new Set(repairableFindings.map((f) => (f.repair_action || '').trim()).filter(Boolean)),
       );
       void openDryRunRepair({
         title: `一键深度修复全部可自愈异常（${summary.auto_repairable_count} 项）`,
@@ -301,7 +309,7 @@ export default function InspectorPage({
         actionKeys: actionKeys.length ? actionKeys : undefined,
       });
     }
-  }, [autoOpenRepair, loading, summary, findings, onConsumedAutoOpenRepair, openDryRunRepair]);
+  }, [autoOpenRepair, subTab, statusFilter, loading, summary, findings, onConsumedAutoOpenRepair, openDryRunRepair]);
 
   const handleConfirmLiveRepair = async () => {
     if (repairModal.executing) return;
@@ -377,15 +385,15 @@ export default function InspectorPage({
   const filteredFindings = useMemo(() => {
     const q = query.trim().toLowerCase();
     return findings.filter((f) => {
-      if (severityFilter !== 'all' && f.severity.toUpperCase() !== severityFilter) return false;
+      if (severityFilter !== 'all' && (f.severity || '').toUpperCase() !== severityFilter) return false;
       if (!q) return true;
       return (
-        f.title.toLowerCase().includes(q) ||
-        f.summary.toLowerCase().includes(q) ||
-        f.root_cause.toLowerCase().includes(q) ||
-        f.probe_key.toLowerCase().includes(q) ||
-        f.category.toLowerCase().includes(q) ||
-        f.affected_platforms.toLowerCase().includes(q)
+        (f.title || '').toLowerCase().includes(q) ||
+        (f.summary || '').toLowerCase().includes(q) ||
+        (f.root_cause || '').toLowerCase().includes(q) ||
+        (f.probe_key || '').toLowerCase().includes(q) ||
+        (f.category || '').toLowerCase().includes(q) ||
+        (f.affected_platforms || '').toLowerCase().includes(q)
       );
     });
   }, [findings, severityFilter, query]);

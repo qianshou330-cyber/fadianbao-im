@@ -129,16 +129,26 @@ type Gateway struct {
 	randIDCache  map[string]randIDCacheEntry
 	ptsWrites    atomic.Int64
 
+	// v4.6.3 (Round 12): short-TTL per-user privacy map cache avoiding 14x redundant SQL queries on startup
+	privacyCacheMu sync.RWMutex
+	privacyCache   map[string]cachedPrivacyEntry
+
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
 }
 
+type cachedPrivacyEntry struct {
+	rules     map[string]models.PrivacyRule
+	expiresAt time.Time
+}
+
 type qrLoginEntry struct {
-	Token         []byte
-	WaiterSession *liveSession
-	AcceptedUID   string
-	ExpiresAt     time.Time
+	Token               []byte
+	WaiterSession       *liveSession
+	WaiterPermAuthKeyID int64
+	AcceptedUID         string
+	ExpiresAt           time.Time
 }
 
 type sessionKey struct {
@@ -166,6 +176,12 @@ type authKeyEntry struct {
 	UserUID       string
 	Layer         int
 	Salt          int64
+	APIID         int
+	DeviceModel   string
+	SystemVersion string
+	AppVersion    string
+	LangPack      string
+	Platform      string
 }
 
 type liveSession struct {
@@ -185,11 +201,12 @@ type liveSession struct {
 	CreatedAt     time.Time
 	DBSessionID   string
 
-	mu          sync.Mutex
-	sendMu      sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
-	seqNo       int32
-	sentCreated bool
-	msgStates   map[int64]byte // msgID -> mt.MsgsStateInfo status byte (3=received, 4=answered)
+	withoutUpdates atomic.Bool
+	mu             sync.Mutex
+	sendMu         sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
+	seqNo          int32
+	sentCreated    bool
+	msgStates      map[int64]byte // msgID -> mt.MsgsStateInfo status byte (3=received, 4=answered)
 }
 
 func (s *liveSession) setClientMeta(apiID int, deviceModel, systemVersion, appVersion, langPack string) {
@@ -1227,32 +1244,31 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 	if entry, ok := g.authKeys[sess.AuthKeyID64]; ok {
 		entry.UserUID = uid
 		permKeyID = entry.PermAuthKeyID
-		if permKeyID != 0 {
-			if permEntry, ok := g.authKeys[permKeyID]; ok {
-				permEntry.UserUID = uid
-			}
-			// Propagate login/logout across sibling temporary keys bound to the same permanent key
-			for kid, ke := range g.authKeys {
-				if ke.PermAuthKeyID == permKeyID && kid != sess.AuthKeyID64 {
-					ke.UserUID = uid
-					siblingTempIDs = append(siblingTempIDs, kid)
-				}
+	}
+	effectivePermLocked := permKeyID
+	if effectivePermLocked == 0 {
+		effectivePermLocked = sess.AuthKeyID64
+	}
+	if effectivePermLocked != 0 {
+		if permEntry, ok := g.authKeys[effectivePermLocked]; ok && effectivePermLocked != sess.AuthKeyID64 {
+			permEntry.UserUID = uid
+		}
+		// Propagate login/logout across ALL sibling temporary keys bound to the same permanent key
+		for kid, ke := range g.authKeys {
+			if ke.PermAuthKeyID == effectivePermLocked && kid != sess.AuthKeyID64 {
+				ke.UserUID = uid
+				siblingTempIDs = append(siblingTempIDs, kid)
 			}
 		}
 	}
-	// On logout (uid == ""), also detach sibling live sessions sharing the same permanent/auth key!
 	if uid == "" {
-		effectivePerm := permKeyID
-		if effectivePerm == 0 {
-			effectivePerm = sess.AuthKeyID64
-		}
 		for lsKey, ls := range g.liveSessions {
 			prev := ls.getUserUID()
 			if ls == sess || prev == "" {
 				continue
 			}
 			ke := g.authKeys[ls.AuthKeyID64]
-			if ls.AuthKeyID64 == effectivePerm || (ke != nil && ke.PermAuthKeyID == effectivePerm) {
+			if ls.AuthKeyID64 == effectivePermLocked || (ke != nil && ke.PermAuthKeyID == effectivePermLocked) {
 				ls.setUserUID("")
 				if m := g.sessionsByUser[prev]; m != nil {
 					delete(m, lsKey)
@@ -1267,6 +1283,25 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 			g.sessionsByUser[uid] = make(map[sessionKey]*liveSession)
 		}
 		g.sessionsByUser[uid][sessKey] = sess
+		for lsKey, ls := range g.liveSessions {
+			if ls == nil || ls == sess {
+				continue
+			}
+			ke := g.authKeys[ls.AuthKeyID64]
+			if ls.AuthKeyID64 == effectivePermLocked || (ke != nil && ke.PermAuthKeyID == effectivePermLocked) {
+				prev := ls.getUserUID()
+				if prev != "" && prev != uid {
+					if m := g.sessionsByUser[prev]; m != nil {
+						delete(m, lsKey)
+						if len(m) == 0 {
+							delete(g.sessionsByUser, prev)
+						}
+					}
+				}
+				ls.setUserUID(uid)
+				g.sessionsByUser[uid][lsKey] = ls
+			}
+		}
 	}
 	g.mu.Unlock()
 
@@ -1720,18 +1755,92 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 	}
 	canonicalSID := mtSessionIDForPermKey(effectivePerm)
 
-	// Restore persisted DBSessionID if the session row exists in DB (avoids false positives for legacy/test sessions).
+	// Restore persisted DBSessionID and device metadata on reconnect so AccountsGetAuthorizations
+	// never loses device model/platform/app version after socket reconnection!
+	var restoredDBSess *models.UserSession
 	restoredSID := ""
 	if entry.UserUID != "" && canonicalSID != "" && g.store != nil {
 		qctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if dbSess, err := g.store.GetSessionByID(qctx, canonicalSID); err == nil && dbSess != nil {
 			restoredSID = canonicalSID
+			restoredDBSess = dbSess
 		}
 		cancel()
 	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	// Merge cached metadata across temp entry, perm entry, and DB row.
+	permEntry := g.authKeys[effectivePerm]
+	mergedAPIID := entry.APIID
+	mergedDev := entry.DeviceModel
+	mergedSys := entry.SystemVersion
+	mergedApp := entry.AppVersion
+	mergedLang := entry.LangPack
+	mergedPlat := entry.Platform
+	if permEntry != nil {
+		if mergedAPIID == 0 {
+			mergedAPIID = permEntry.APIID
+		}
+		if mergedDev == "" {
+			mergedDev = permEntry.DeviceModel
+		}
+		if mergedSys == "" {
+			mergedSys = permEntry.SystemVersion
+		}
+		if mergedApp == "" {
+			mergedApp = permEntry.AppVersion
+		}
+		if mergedLang == "" {
+			mergedLang = permEntry.LangPack
+		}
+		if mergedPlat == "" {
+			mergedPlat = permEntry.Platform
+		}
+	}
+	if restoredDBSess != nil {
+		if mergedDev == "" && strings.TrimSpace(restoredDBSess.DeviceName) != "" {
+			mergedDev = restoredDBSess.DeviceName
+		}
+		if mergedPlat == "" && strings.TrimSpace(restoredDBSess.Platform) != "" {
+			mergedPlat = restoredDBSess.Platform
+		}
+		if mergedSys == "" && strings.TrimSpace(restoredDBSess.SystemVersion) != "" {
+			mergedSys = restoredDBSess.SystemVersion
+		}
+		if mergedApp == "" && strings.TrimSpace(restoredDBSess.AppVersion) != "" {
+			mergedApp = restoredDBSess.AppVersion
+		}
+		// Persist hydrated values back into authKeyEntry & permEntry for sibling reconnects
+		if entry.DeviceModel == "" {
+			entry.DeviceModel = mergedDev
+		}
+		if entry.Platform == "" {
+			entry.Platform = mergedPlat
+		}
+		if entry.SystemVersion == "" {
+			entry.SystemVersion = mergedSys
+		}
+		if entry.AppVersion == "" {
+			entry.AppVersion = mergedApp
+		}
+		if permEntry != nil {
+			if permEntry.DeviceModel == "" {
+				permEntry.DeviceModel = mergedDev
+			}
+			if permEntry.Platform == "" {
+				permEntry.Platform = mergedPlat
+			}
+			if permEntry.SystemVersion == "" {
+				permEntry.SystemVersion = mergedSys
+			}
+			if permEntry.AppVersion == "" {
+				permEntry.AppVersion = mergedApp
+			}
+		}
+	}
+
 	if existing, ok := g.liveSessions[sk]; ok {
 		existing.setConn(conn)
 		if existing.getUserUID() == "" && entry.UserUID != "" {
@@ -1741,23 +1850,33 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 			}
 			g.sessionsByUser[entry.UserUID][sk] = existing
 		}
-		if restoredSID != "" {
-			_, _, _, _, _, _, curSID := existing.getClientMeta()
-			if curSID == "" {
-				existing.setDBSessionID(restoredSID)
-			}
+		curAPI, curDev, curSys, curApp, curPlat, _, curSID := existing.getClientMeta()
+		if curSID == "" && restoredSID != "" {
+			existing.setDBSessionID(restoredSID)
+		}
+		if curDev == "" || curPlat == "" || curSys == "" || curApp == "" || curAPI == 0 {
+			existing.hydrateMissingMeta(mergedAPIID, mergedDev, mergedSys, mergedApp, mergedLang, mergedPlat)
 		}
 		return existing, false
 	}
 	sess := &liveSession{
-		SessionID:   sessionID,
-		AuthKeyID64: entry.KeyID64,
-		AuthKey:     entry.Key,
-		Salt:        entry.Salt,
-		UserUID:     entry.UserUID,
-		Layer:       entry.Layer,
-		Conn:        conn,
-		DBSessionID: restoredSID,
+		SessionID:     sessionID,
+		AuthKeyID64:   entry.KeyID64,
+		AuthKey:       entry.Key,
+		Salt:          entry.Salt,
+		UserUID:       entry.UserUID,
+		Layer:         entry.Layer,
+		Conn:          conn,
+		APIID:         mergedAPIID,
+		DeviceModel:   mergedDev,
+		SystemVersion: mergedSys,
+		AppVersion:    mergedApp,
+		LangPack:      mergedLang,
+		Platform:      mergedPlat,
+		DBSessionID:   restoredSID,
+	}
+	if restoredDBSess != nil && !restoredDBSess.CreatedAt.IsZero() {
+		sess.CreatedAt = restoredDBSess.CreatedAt
 	}
 	g.liveSessions[sk] = sess
 	if entry.UserUID != "" {
@@ -1767,6 +1886,106 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 		g.sessionsByUser[entry.UserUID][sk] = sess
 	}
 	return sess, true
+}
+
+func (s *liveSession) hydrateMissingMeta(apiID int, deviceModel, systemVersion, appVersion, langPack, platform string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.APIID == 0 && apiID > 0 {
+		s.APIID = apiID
+	}
+	if s.DeviceModel == "" && deviceModel != "" {
+		s.DeviceModel = deviceModel
+	}
+	if s.SystemVersion == "" && systemVersion != "" {
+		s.SystemVersion = systemVersion
+	}
+	if s.AppVersion == "" && appVersion != "" {
+		s.AppVersion = appVersion
+	}
+	if s.LangPack == "" && langPack != "" {
+		s.LangPack = langPack
+	}
+	if s.Platform == "" && platform != "" {
+		s.Platform = platform
+	}
+	s.mu.Unlock()
+}
+
+func (g *Gateway) cacheAuthKeyClientMeta(authKeyID int64, apiID int, deviceModel, systemVersion, appVersion, langPack, platform string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	apply := func(e *authKeyEntry) {
+		if e == nil {
+			return
+		}
+		if apiID > 0 {
+			e.APIID = apiID
+		}
+		if deviceModel != "" {
+			e.DeviceModel = deviceModel
+		}
+		if systemVersion != "" {
+			e.SystemVersion = systemVersion
+		}
+		if appVersion != "" {
+			e.AppVersion = appVersion
+		}
+		if langPack != "" {
+			e.LangPack = langPack
+		}
+		if platform != "" {
+			e.Platform = platform
+		}
+	}
+	if e := g.authKeys[authKeyID]; e != nil {
+		apply(e)
+		if e.PermAuthKeyID != 0 {
+			apply(g.authKeys[e.PermAuthKeyID])
+		}
+	}
+}
+
+func (g *Gateway) getUserPrivacyCached(ctx context.Context, uid string) map[string]models.PrivacyRule {
+	if g == nil || g.store == nil || uid == "" {
+		return nil
+	}
+	now := time.Now()
+	g.privacyCacheMu.RLock()
+	if ce, ok := g.privacyCache[uid]; ok && now.Before(ce.expiresAt) {
+		g.privacyCacheMu.RUnlock()
+		return ce.rules
+	}
+	g.privacyCacheMu.RUnlock()
+
+	rules, err := g.store.GetUserPrivacySettings(ctx, uid)
+	if err != nil {
+		return nil
+	}
+	g.privacyCacheMu.Lock()
+	if g.privacyCache == nil {
+		g.privacyCache = make(map[string]cachedPrivacyEntry)
+	}
+	if len(g.privacyCache) > 10000 {
+		g.privacyCache = make(map[string]cachedPrivacyEntry)
+	}
+	g.privacyCache[uid] = cachedPrivacyEntry{
+		rules:     rules,
+		expiresAt: now.Add(3 * time.Second),
+	}
+	g.privacyCacheMu.Unlock()
+	return rules
+}
+
+func (g *Gateway) invalidateUserPrivacyCache(uid string) {
+	if g == nil || uid == "" {
+		return
+	}
+	g.privacyCacheMu.Lock()
+	delete(g.privacyCache, uid)
+	g.privacyCacheMu.Unlock()
 }
 
 func (g *Gateway) unregisterLiveSession(sk sessionKey, conn *mtConn) {
@@ -2023,6 +2242,8 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		}
 		if r.session != nil {
 			r.session.setClientMeta(rawInit.apiID, rawInit.deviceModel, rawInit.systemVersion, rawInit.appVersion, rawInit.langPack)
+			apiID, devModel, sysVer, appVer, plat, _, _ := r.session.getClientMeta()
+			g.cacheAuthKeyClientMeta(r.session.AuthKeyID64, apiID, devModel, sysVer, appVer, rawInit.langPack, plat)
 		}
 		return g.dispatchEnvelope(r)
 
@@ -2031,6 +2252,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			return err
 		}
 		r.withoutUpdates = true
+		if r.session != nil {
+			r.session.withoutUpdates.Store(true)
+		}
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeAfterMsgRequestTypeID:

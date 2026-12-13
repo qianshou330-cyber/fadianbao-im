@@ -443,6 +443,17 @@ type Store interface {
 	CountMediaStorageKeyRefs(ctx context.Context, storageKey, excludeFileID string) (int, error)
 	GetMTProtoPtsLogFloor(ctx context.Context, scopeKey string) (minPts int64, count int, err error)
 	SearchChannelMessagesByFilter(ctx context.Context, q models.TGChannelSearchQuery) ([]models.AuditMessage, int, error)
+
+	// v4.6.3 (Round 12): OSS media sync tracking, per-user media access check, atomic scheduled message claiming,
+	// batched WebPush lookup, targeted MTProto file ID existence check, and persistent poll_id mappings.
+	MarkMediaOSSSynced(ctx context.Context, fileID string, synced bool) error
+	ListOSSSyncedMediaFilesOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]models.MediaFile, error)
+	CanUserAccessMediaFile(ctx context.Context, uid, fileID string) (bool, error)
+	HasMTProtoFileID(ctx context.Context, fileID string) (bool, error)
+	ListWebPushSubscriptionsByUsers(ctx context.Context, uids []string) (map[string][]models.WebPushSubscription, error)
+	ClaimDueScheduledMessages(ctx context.Context, limit int) ([]models.ScheduledMessage, error)
+	PersistMTProtoPollID(ctx context.Context, pollID string, tgPollID int64) error
+	ListMTProtoPollIDMappings(ctx context.Context) (map[string]int64, error)
 }
 
 func DefaultSettings() models.SystemSettings {

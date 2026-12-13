@@ -162,7 +162,7 @@ export default function App() {
   const inspectorOpenCount = inspectorSummary?.open_count ?? 0;
   const inspectorRepairable = inspectorSummary?.auto_repairable_count ?? 0;
   const inspectorCodeDefects = inspectorSummary?.code_defect_count ?? 0;
-  const unifiedInspectorBadge = inspectorOpenCount > 0 ? inspectorOpenCount : unreadHealthAlerts;
+  const unifiedInspectorBadge = inspectorOpenCount + unreadHealthAlerts;
   const showGlobalInspectorBanner =
     inspectorOpenCount > 0 && bannerDismissedCount !== inspectorOpenCount;
   const nodeDisplay = formatClusterNodeLabel(session.apiBase, '香港生产集群');
@@ -230,6 +230,7 @@ export default function App() {
                 {showInspectorBadge && (
                   <span
                     data-testid="inspector-open-badge"
+                    title={`智能巡检待修复 ${inspectorOpenCount} 项 · 运维告警未读 ${unreadHealthAlerts} 条`}
                     className={`ml-auto inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold leading-none shadow-sm ${
                       inspectorOpenCount > 0
                         ? 'bg-amber-500 text-slate-950'

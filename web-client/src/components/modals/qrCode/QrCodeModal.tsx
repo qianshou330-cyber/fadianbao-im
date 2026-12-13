@@ -128,8 +128,54 @@ const QrCodeModal = ({
     loadGlobalPrivacySettings,
   } = getActions();
 
-  const url = username ? formatUsername(username, true) : undefined;
-  const isOpen = Boolean(modal) && Boolean(peer) && Boolean(url);
+  const [contactTokenUrl, setContactTokenUrl] = useState<string | undefined>();
+  const [isLoadingContactToken, setIsLoadingContactToken] = useState(false);
+
+  const peerPhone = peer && 'phoneNumber' in peer ? String(peer.phoneNumber || '').replace(/[^\d]/g, '') : '';
+  const normalizedPhoneForLink = /^1[3-9]\d{9}$/.test(peerPhone) ? `86${peerPhone}` : peerPhone;
+  const fallbackPhoneUrl = !username && normalizedPhoneForLink
+    ? `https://aiwl2027.com/+${normalizedPhoneForLink}`
+    : undefined;
+
+  useEffect(() => {
+    if (!modal || !peer || username || !isSelf) {
+      setContactTokenUrl(undefined);
+      setIsLoadingContactToken(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setIsLoadingContactToken(true);
+    void (async () => {
+      try {
+        const { fdbClient } = await import('../../../api/fadianbao/client');
+        const res = await fdbClient.apiFetch<{ token?: string; url?: string }>('/api/v1/contacts/token', {
+          method: 'POST',
+        }).catch(() => (
+          fdbClient.apiFetch<{ token?: string; url?: string }>('/api/v1/contacts/export-token', {
+            method: 'POST',
+          }).catch(() => undefined)
+        ));
+        if (cancelled) return;
+        const rawUrl = String(res?.url || '').trim();
+        const rawTok = String(res?.token || '').trim();
+        if (rawUrl) {
+          setContactTokenUrl(rawUrl);
+        } else if (rawTok) {
+          setContactTokenUrl(`https://aiwl2027.com/contact/${encodeURIComponent(rawTok)}`);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingContactToken(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [modal, peer, username, isSelf]);
+
+  const url = username ? formatUsername(username, true) : (contactTokenUrl || fallbackPhoneUrl);
+  const isOpen = Boolean(modal) && Boolean(peer) && Boolean(url || isLoadingContactToken);
   const {
     mode: freeMode, timerEndsAt, link, isLinkPending, getIsCodeExpiring, removeFee, toggleTimer, resetCode, restoreFee,
   } = useFreeMessagesCode({
@@ -199,9 +245,12 @@ const QrCodeModal = ({
     }
   }, [backgroundKey, emojiKey]);
 
+  const fallbackLabel = peer && 'firstName' in peer
+    ? [peer.firstName, peer.lastName].filter(Boolean).join(' ').trim()
+    : (peer && 'title' in peer ? peer.title : '');
   const usernameText = username
     ? formatUsername(username).toUpperCase()
-    : undefined;
+    : (fallbackLabel ? fallbackLabel.toUpperCase() : (normalizedPhoneForLink ? `+${normalizedPhoneForLink}` : undefined));
 
   const peerId = peer?.id;
   useEffect(() => {

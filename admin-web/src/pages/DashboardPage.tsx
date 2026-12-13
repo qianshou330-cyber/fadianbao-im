@@ -29,6 +29,11 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [meta, setMeta] = useState({ clusterId: '', wsUrl: '' });
+  const [stickerCounts, setStickerCounts] = useState<{ total: number; builtin: number; custom: number }>({
+    total: 0,
+    builtin: 0,
+    custom: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [revealWsUrl, setRevealWsUrl] = useState(false);
@@ -37,10 +42,18 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await client.getDashboard();
+      const [res, stickerRes] = await Promise.all([
+        client.getDashboard(),
+        client.listStickers().catch(() => ({ packs: [] })),
+      ]);
       setStats(res.stats);
       setSettings(res.settings);
       setMeta({ clusterId: res.cluster_id, wsUrl: res.ws_url });
+      const packs = stickerRes.packs || [];
+      const builtin = packs.filter((p) => Boolean(p.is_builtin)).length;
+      const custom = packs.length - builtin;
+      const total = Math.max(res.stats?.sticker_packs ?? 0, packs.length);
+      setStickerCounts({ total, builtin, custom });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '加载仪表盘数据失败，请稍后重试');
     } finally {
@@ -54,6 +67,11 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
 
   const maxMsgs = Math.max(1, ...(stats?.daily_trend.map((d) => d.messages) || [1]));
   const wsDisplay = formatClusterNodeLabel(meta.wsUrl, '香港生产集群 · 实时通道');
+  const totalStickerPacks = Math.max(stats?.sticker_packs ?? 0, stickerCounts.total);
+  const stickerSubText =
+    stickerCounts.builtin > 0
+      ? `贴纸包 ${totalStickerPacks} 套（内置 ${stickerCounts.builtin} · 自定义 ${stickerCounts.custom}）`
+      : `贴纸包 ${totalStickerPacks} 套`;
 
   return (
     <div className="space-y-6">
@@ -140,7 +158,7 @@ export default function DashboardPage({ client, onJumpToUsersBatch }: Props) {
           icon={<Layers className="w-5 h-5 text-purple-400" />}
           label="群组 / 频道"
           value={`${stats?.total_groups ?? 0} / ${stats?.total_channels ?? 0}`}
-          sub={`贴纸包 ${stats?.sticker_packs ?? 0} 套`}
+          sub={stickerSubText}
           accent="purple"
         />
         <KpiCard

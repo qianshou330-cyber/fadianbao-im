@@ -289,15 +289,29 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var alertsReadAt time.Time
+	if rawReadAt, err := s.store.GetSystemKV(ctx, "admin_health_read_at"); err == nil && strings.TrimSpace(rawReadAt) != "" {
+		if parsed, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawReadAt)); pErr == nil {
+			alertsReadAt = parsed
+		}
+	}
+
 	var openP0, openP1, openP2 int
+	var unreadIssues int
 	recentAlerts := make([]map[string]any, 0, 20)
 	for _, it := range openIssues {
 		sev := strings.ToUpper(it.Severity)
 		switch sev {
 		case "P0":
 			openP0++
+			if alertsReadAt.IsZero() || it.LastSeenAt.After(alertsReadAt) {
+				unreadIssues++
+			}
 		case "P1":
 			openP1++
+			if alertsReadAt.IsZero() || it.LastSeenAt.After(alertsReadAt) {
+				unreadIssues++
+			}
 		default:
 			openP2++
 		}
@@ -317,7 +331,7 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 	}
 
 	cutoff24h := time.Now().UTC().Add(-24 * time.Hour)
-	var runs24h, okRuns24h, alertRuns24h int
+	var runs24h, okRuns24h, alertRuns24h, unreadWatchdogRuns int
 	var latestProtocol *models.WatchdogRun
 	var latestPlaywright *models.WatchdogRun
 
@@ -329,6 +343,9 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 				okRuns24h++
 			} else {
 				alertRuns24h++
+				if alertsReadAt.IsZero() || run.CreatedAt.After(alertsReadAt) {
+					unreadWatchdogRuns++
+				}
 				if len(recentAlerts) < 30 {
 					sev := "P1"
 					if strings.EqualFold(run.Status, "fail") {
@@ -394,18 +411,19 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 		mtprotoState = "enabled"
 	}
 	ossState := "local_fallback"
-	if strings.TrimSpace(s.cfg.OSSSyncEnvFile) != "" || s.ossUploader != nil {
+	if strings.TrimSpace(s.cfg.OSSSyncEnvFile) != "" || s.ossUploader != nil || s.getMediaOSS() != nil {
 		ossState = "configured"
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"status":                status,
 		"uptime_24h_pct":        uptime24hPct,
 		"open_p0":               openP0,
 		"open_p1":               openP1,
 		"open_p2":               openP2,
 		"total_open_issues":     len(openIssues),
-		"unread_alerts_count":   openP0 + openP1 + alertRuns24h,
+		"unread_alerts_count":   unreadIssues + unreadWatchdogRuns,
+		"alert_runs_24h":        alertRuns24h,
 		"recent_alerts":         recentAlerts,
 		"latest_protocol_run":   latestProtocol,
 		"latest_playwright_run": latestPlaywright,
@@ -417,6 +435,25 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 			"oss_hosting":  ossState,
 			"cdn_base_url": s.cfg.MiniAppCDNBaseURL,
 		},
+	}
+	if !alertsReadAt.IsZero() {
+		resp["alerts_read_at"] = alertsReadAt.UTC().Format(time.RFC3339Nano)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleAdminHealthMarkRead serves POST /api/v1/admin/health/mark-read.
+// Persists the read watermark so Admin Console alert badges clear immediately until new alerts arrive.
+func (s *Server) handleAdminHealthMarkRead(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := s.store.SetSystemKV(r.Context(), "admin_health_read_at", now); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"read_at":             now,
+		"unread_alerts_count": 0,
 	})
 }
 

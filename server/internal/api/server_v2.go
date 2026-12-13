@@ -65,25 +65,63 @@ func (s *Server) StartScheduler(ctx context.Context) {
 	}
 }
 
-// DispatchDueScheduled delivers all scheduled messages whose send_at <= now.
+// DispatchDueScheduled atomically claims and delivers due scheduled messages whose send_at <= now.
 func (s *Server) DispatchDueScheduled(ctx context.Context) int {
-	due, err := s.store.ListDueScheduledMessages(ctx, 50)
+	due, err := s.store.ClaimDueScheduledMessages(ctx, 50)
 	if err != nil {
-		log.Printf("scheduler query error: %v", err)
+		log.Printf("scheduler claim error: %v", err)
 		return 0
 	}
 	dispatched := 0
 	for _, sm := range due {
+		// Re-verify sender account status, mute, blocklist, and group membership/ban before dispatch!
+		sender, uErr := s.store.GetUserByUID(ctx, sm.OwnerUID)
+		if uErr != nil || sender == nil || sender.Status != "active" || sender.IsFrozen() {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "sender account inactive")
+			continue
+		}
+		if sender.IsMuted(time.Now().UTC()) && !models.IsAdminRole(sender.Role) {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "sender muted")
+			continue
+		}
+		if sm.ChannelType == models.ChannelTypePerson {
+			if s.store.IsBlocked(ctx, sm.ChannelID, sm.OwnerUID) {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "blocked by recipient")
+				continue
+			}
+		} else if sm.ChannelType == models.ChannelTypeGroup {
+			if !models.IsAdminRole(sender.Role) {
+				if !s.store.IsGroupMember(ctx, sm.ChannelID, sm.OwnerUID) || s.store.IsGroupBanned(ctx, sm.ChannelID, sm.OwnerUID) {
+					_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "not a member of group")
+					continue
+				}
+				if grp, gErr := s.store.GetGroup(ctx, sm.ChannelID); gErr == nil && grp != nil {
+					if code, msg := s.checkGroupSendRestrictions(ctx, &Claims{UID: sender.UID, Role: sender.Role}, grp, models.MsgTypeText, false, false); code != 0 {
+						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+						continue
+					}
+				}
+			}
+		}
+
 		var payload map[string]any
 		_ = json.Unmarshal([]byte(sm.PayloadJSON), &payload)
 		if payload == nil {
 			payload = map[string]any{"type": models.MsgTypeText, "text": ""}
 		}
+		normalizeMessageTextPayload(payload)
 		msgID := uuid.NewString()
 		payload["message_id"] = msgID
 		payload["from_uid"] = sm.OwnerUID
 		payload["scheduled_id"] = sm.ID
 		payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+
+		var expiresAt *time.Time
+		if effTTL := s.resolveEffectiveAutoDeleteTTL(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, 0); effTTL > 0 {
+			exp := time.Now().Add(time.Duration(effTTL) * time.Second)
+			expiresAt = &exp
+			payload["expires_at"] = exp.UTC().Format(time.RFC3339)
+		}
 
 		rawBytes, _ := json.Marshal(payload)
 		msgType := models.MsgTypeText
@@ -97,13 +135,20 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			FromUID:     sm.OwnerUID,
 			MsgType:     msgType,
 			PayloadJSON: string(rawBytes),
+			ExpiresAt:   expiresAt,
 		}
-		_ = s.store.SaveAuditMessage(ctx, audit)
+		if saveErr := s.store.SaveAuditMessage(ctx, audit); saveErr != nil {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", saveErr.Error())
+			continue
+		}
 		var sendErr error
 		if s.messenger != nil {
 			sendErr = s.messenger.SendMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, rawBytes)
 		}
 		if sendErr != nil {
+			// Roll back saved audit message so ghost messages don't remain after transport failure!
+			_, _ = s.store.HardDeleteAuditMessage(ctx, msgID)
+			_ = s.store.DeleteMTProtoMsgID(ctx, msgID)
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", sendErr.Error())
 			continue
 		}
@@ -124,6 +169,8 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 				Timestamp:   time.Now().UnixMilli(),
 			})
 		}
+		pushPreview, _ := payload["text"].(string)
+		s.NotifyWebPushMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sender.Nickname, pushPreview)
 		dispatched++
 	}
 	return dispatched
@@ -238,6 +285,9 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_reactions") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		MessageID   string `json:"message_id"`
@@ -256,6 +306,17 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 	origMsg, ok := s.requireMessageAccess(w, r, req.MessageID)
 	if !ok {
 		return
+	}
+	if origMsg.ChannelType == models.ChannelTypePerson {
+		if peer := personChannelPeerUID(origMsg.ChannelID, claims.UID); peer != "" && s.store.IsBlocked(r.Context(), peer, claims.UID) {
+			writeErr(w, http.StatusForbidden, "对方已屏蔽您的互动")
+			return
+		}
+	} else if origMsg.ChannelType == models.ChannelTypeGroup {
+		if s.store.IsGroupBanned(r.Context(), origMsg.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
+			return
+		}
 	}
 	emoji := strings.TrimSpace(req.Emoji)
 	reactions, err := s.store.ToggleReaction(r.Context(), req.MessageID, claims.UID, emoji)

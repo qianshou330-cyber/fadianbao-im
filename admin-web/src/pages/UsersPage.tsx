@@ -49,7 +49,8 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [groups, setGroups] = useState<AdminGroup[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
-  const [toast, setToast] = useState('');
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const toastTimerRef = React.useRef<number | null>(null);
 
   // Batch test user modal state
   const [showBatch, setShowBatch] = useState(false);
@@ -84,10 +85,22 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
   const [createdCard, setCreatedCard] = useState<CreatedCredentialCard | null>(null);
   const [copiedSingleCard, setCopiedSingleCard] = useState(false);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast(''), 3400);
+  const showToast = (text: string, type: 'ok' | 'err' = 'ok') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ type, text });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, type === 'err' ? 5000 : 3400);
   };
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+  }, []);
 
   const loadMeta = async () => {
     try {
@@ -146,9 +159,9 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       });
       setBatchResult(res);
       setReloadKey((k) => k + 1);
-      showToast(`已成功生成 ${res.accounts.length} 个普通测试账号！`);
+      showToast(`已成功生成 ${res.accounts.length} 个普通测试账号！`, 'ok');
     } catch (e) {
-      showToast(`生成失败：${e instanceof Error ? e.message : String(e)}`);
+      showToast(`生成失败：${e instanceof Error ? e.message : String(e)}`, 'err');
     } finally {
       setBatchBusy(false);
     }
@@ -170,7 +183,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       setCopiedCard(true);
       setTimeout(() => setCopiedCard(false), 2000);
     } else {
-      showToast('剪贴板受限，请手动选中复制');
+      showToast('剪贴板受限，请手动选中复制', 'err');
     }
   };
 
@@ -198,7 +211,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       setCopiedSingleCard(true);
       setTimeout(() => setCopiedSingleCard(false), 2000);
     } else {
-      showToast('剪贴板受限，请手动选中复制');
+      showToast('剪贴板受限，请手动选中复制', 'err');
     }
   };
 
@@ -248,9 +261,10 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         res.user.role === 'admin' || res.user.role === 'super_admin'
           ? `已创建管理员 @${res.user.username}（已自动签发 6 位专属邀请码）`
           : `已创建普通账号 @${res.user.username}`,
+        'ok',
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '创建失败');
+      showToast(err instanceof Error ? err.message : '创建失败', 'err');
     } finally {
       setSingleBusy(false);
     }
@@ -259,8 +273,12 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
   return (
     <div className="space-y-5">
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-medium shadow-xl">
-          {toast}
+        <div
+          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl text-white text-sm font-medium shadow-xl ${
+            toast.type === 'err' ? 'bg-rose-600' : 'bg-emerald-600'
+          }`}
+        >
+          {toast.text}
         </div>
       )}
 

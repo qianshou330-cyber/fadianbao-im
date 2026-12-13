@@ -980,11 +980,25 @@ func (g *Gateway) buildAllStickerSetsMerged(ctx context.Context, userUID string,
 		firstDocID := dbStickerDocID(pack.PackID, pack.Items[0].ID)
 		sets = append(sets, g.buildDBStickerSetMeta(pack, setID, firstDocID, dcID))
 	}
-	h := fnv.New64a()
+	return sets, computeStickerSetsHash(sets)
+}
+
+// combineInt64Hash implements Telegram's official 64-bit xorshift rolling hash used by
+// messages.getAllStickers / Telegram-iOS SynchronizeInstalledStickerPacksOperation.
+func combineInt64Hash(acc uint64, val uint64) uint64 {
+	acc ^= acc >> 21
+	acc ^= acc << 35
+	acc ^= acc >> 4
+	acc += val
+	return acc
+}
+
+func computeStickerSetsHash(sets []tg.StickerSet) int64 {
+	var acc uint64
 	for _, s := range sets {
-		_, _ = h.Write([]byte(fmt.Sprintf("%d:%s:%d:%d;", s.ID, s.Title, s.Count, s.Hash)))
+		acc = combineInt64Hash(acc, uint64(uint32(s.Hash)))
 	}
-	return sets, int64(h.Sum64() & 0x7fffffffffffffff)
+	return int64(acc)
 }
 
 func (g *Gateway) buildMessagesStickerSet(p builtinStickerPackDef, dcID int) *tg.MessagesStickerSet {

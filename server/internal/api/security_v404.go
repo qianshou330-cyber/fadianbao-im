@@ -287,10 +287,30 @@ func (s *Server) parseOptionalMediaClaims(r *http.Request) (*Claims, bool) {
 	return claims, true
 }
 
-// isBlockedIP returns true if ip is private, loopback, link-local, multicast, or unspecified.
+// isBlockedIP returns true if ip is private, loopback, link-local, multicast, unspecified,
+// CGNAT (100.64.0.0/10), "this network" (0.0.0.0/8), IETF protocol (192.0.0.0/24),
+// benchmark (198.18.0.0/15), or reserved (240.0.0.0/4).
 func isBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		if ip[0] == 0 { // 0.0.0.0/8
+			return true
+		}
+		if ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 { // 100.64.0.0/10 CGNAT
+			return true
+		}
+		if ip[0] == 192 && ip[1] == 0 && ip[2] == 0 { // 192.0.0.0/24
+			return true
+		}
+		if ip[0] == 198 && (ip[1] == 18 || ip[1] == 19) { // 198.18.0.0/15
+			return true
+		}
+		if ip[0] >= 240 { // 240.0.0.0/4 reserved / broadcast
+			return true
+		}
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
 }
@@ -339,6 +359,16 @@ func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 			return nil
 		},
 	}
+}
+
+// newSSRFSafeHTTPClientNoRedirect creates an SSRF-safe HTTP client that strictly disables redirects
+// (used by WebPush delivery to prevent redirect-based SSRF).
+func newSSRFSafeHTTPClientNoRedirect(timeout time.Duration) *http.Client {
+	c := newSSRFSafeHTTPClient(timeout)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return c
 }
 
 // handleJoinPublicGroup allows an authenticated user to join a public group/channel by groupID

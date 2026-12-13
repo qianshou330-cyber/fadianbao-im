@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Megaphone,
   Trash2,
@@ -10,13 +10,21 @@ import {
   MessagesSquare,
   Layers,
   AlertCircle,
+  AlertTriangle,
+  Search,
+  X,
 } from 'lucide-react';
 import { AdminApiClient, AdminGroup, AnnouncementChannel } from '../api';
+
+type GroupKindFilter = 'all' | 'group' | 'forum' | 'channel';
 
 export default function GroupsPage({ client }: { client: AdminApiClient }) {
   const [groups, setGroups] = useState<AdminGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [kindFilter, setKindFilter] = useState<GroupKindFilter>('all');
+  const [dissolveTarget, setDissolveTarget] = useState<AdminGroup | null>(null);
   const [announceText, setAnnounceText] = useState('');
   const [targetGroup, setTargetGroup] = useState('');
   const [deliveryChannel, setDeliveryChannel] = useState<AnnouncementChannel>('service_777000');
@@ -25,11 +33,11 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
   const [msg, setMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
 
-  const load = async () => {
+  const load = async (qStr?: string) => {
     setLoading(true);
     setErrMsg('');
     try {
-      const res = await client.listGroups();
+      const res = await client.listGroups(qStr);
       setGroups(res.groups || []);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '加载群组列表失败，请稍后重试');
@@ -41,6 +49,20 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
   useEffect(() => {
     void load();
   }, [client]);
+
+  const filteredGroups = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return groups.filter((g) => {
+      const normalizedKind = g.kind === 'channel' ? 'channel' : g.kind === 'forum' ? 'forum' : 'group';
+      if (kindFilter !== 'all' && normalizedKind !== kindFilter) return false;
+      if (!q) return true;
+      return (
+        (g.name || '').toLowerCase().includes(q) ||
+        (g.group_id || '').toLowerCase().includes(q) ||
+        (g.invite_slug || '').toLowerCase().includes(q)
+      );
+    });
+  }, [groups, searchQuery, kindFilter]);
 
   const toggleMuteAll = async (g: AdminGroup) => {
     if (busyGroupId) return;
@@ -75,17 +97,19 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     }
   };
 
-  const dissolveGroup = async (g: AdminGroup) => {
-    if (busyGroupId) return;
-    if (!window.confirm(`确认解散「${g.name}」？此操作不可恢复！`)) return;
+  const confirmDissolveGroup = async () => {
+    if (!dissolveTarget || busyGroupId) return;
+    const g = dissolveTarget;
     setBusyGroupId(g.group_id);
     setErrMsg('');
     try {
       await client.deleteGroup(g.group_id);
+      setDissolveTarget(null);
       setMsg(`已解散「${g.name}」`);
       setTimeout(() => setMsg(''), 3500);
       await load();
     } catch (err) {
+      setDissolveTarget(null);
       setErrMsg(err instanceof Error ? err.message : '解散群组失败');
     } finally {
       setBusyGroupId(null);
@@ -126,6 +150,13 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       setSendingAnnounce(false);
     }
   };
+
+  const kindTabs: { key: GroupKindFilter; label: string }[] = [
+    { key: 'all', label: `全部 (${groups.length})` },
+    { key: 'group', label: `普通群组 (${groups.filter((g) => g.kind !== 'forum' && g.kind !== 'channel').length})` },
+    { key: 'forum', label: `话题论坛 (${groups.filter((g) => g.kind === 'forum').length})` },
+    { key: 'channel', label: `广播频道 (${groups.filter((g) => g.kind === 'channel').length})` },
+  ];
 
   return (
     <div className="space-y-6">
@@ -256,6 +287,45 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
         </div>
       </form>
 
+      {/* Search & Type Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {kindTabs.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setKindFilter(t.key)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition cursor-pointer ${
+                kindFilter === t.key
+                  ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                  : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <div className="relative w-full sm:w-72">
+          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索群名称 / group_id / 邀请短码..."
+            className="w-full pl-9 pr-8 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-sky-500"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-500 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Group Table */}
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
@@ -272,7 +342,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {groups.map((g) => {
+              {filteredGroups.map((g) => {
                 const isRowBusy = busyGroupId === g.group_id;
                 const isForum = g.kind === 'forum';
                 const isChannel = g.kind === 'channel';
@@ -334,7 +404,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
                       </button>
                       <button
                         disabled={Boolean(busyGroupId)}
-                        onClick={() => void dissolveGroup(g)}
+                        onClick={() => setDissolveTarget(g)}
                         className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-400 cursor-pointer disabled:opacity-50"
                         title="解散群组"
                       >
@@ -344,10 +414,10 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
                   </tr>
                 );
               })}
-              {groups.length === 0 && (
+              {filteredGroups.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-500 text-sm">
-                    暂无群组或频道
+                    {groups.length === 0 ? '暂无群组或频道' : '没有符合当前筛选条件的群组或频道'}
                   </td>
                 </tr>
               )}
@@ -355,6 +425,40 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
           </table>
         </div>
       </div>
+
+      {/* Dissolve Confirmation Modal */}
+      {dissolveTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#111318] border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2 text-rose-400 font-semibold text-sm">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              确认解散{dissolveTarget.kind === 'channel' ? '广播频道' : '群组'}
+            </div>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              确定要永久解散「<span className="text-white font-semibold">{dissolveTarget.name}</span>」（
+              <code className="text-xs text-slate-400">{dissolveTarget.group_id}</code>）吗？解散后全部成员将被移出且无法恢复！
+            </p>
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={busyGroupId === dissolveTarget.group_id}
+                onClick={() => setDissolveTarget(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={busyGroupId === dissolveTarget.group_id}
+                onClick={() => void confirmDissolveGroup()}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {busyGroupId === dissolveTarget.group_id ? '解散中…' : '确认解散'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

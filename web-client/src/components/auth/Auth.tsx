@@ -7,7 +7,7 @@ import { withGlobal } from '../../global';
 import type { GlobalState } from '../../global/types';
 
 import { FDB_CLIENT_VERSION } from '../../api/fadianbao/appUpdater';
-import { fdbClient } from '../../api/fadianbao/client';
+import { FdbApiError, fdbClient } from '../../api/fadianbao/client';
 import {
   discoverHealthyEndpoint,
   getServerBaseUrl,
@@ -19,6 +19,7 @@ import {
 import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { IS_TAURI } from '../../util/browser/globalEnvironment';
 import { IS_MAC_OS } from '../../util/browser/windowEnvironment';
+import { createStyledQrCode } from '../../util/qrCode/buildStyledQrCode';
 
 import AnimatedIcon from '../common/AnimatedIcon';
 
@@ -108,9 +109,16 @@ const Auth = (_props: StateProps) => {
   }, [isUsingCustomLogo, isLogoLottieLoaded]);
 
   // Default consumer flow: minimalist +86 SMS login-or-auto-register
-  const [authMode, setAuthMode] = useState<'sms' | 'password'>('sms');
+  const [authMode, setAuthMode] = useState<'sms' | 'password' | 'qr'>('sms');
   const [smsStep, setSmsStep] = useState<'phone' | 'code'>('phone');
   const [passwordSubMode, setPasswordSubMode] = useState<'login' | 'register'>('login');
+
+  // QR code login flow state
+  const [qrToken, setQrToken] = useState('');
+  const [qrUrl, setQrUrl] = useState('');
+  const [qrStatus, setQrStatus] = useState<'idle' | 'loading' | 'ready' | 'expired' | 'unavailable' | 'error'>('idle');
+  const [qrError, setQrError] = useState('');
+  const qrCanvasRef = useRef<HTMLDivElement>();
 
   // SMS / In-App 777000 OTP flow state
   const [phone, setPhone] = useState('');
@@ -398,6 +406,85 @@ const Auth = (_props: StateProps) => {
     }
   };
 
+  const loadQrLoginToken = async () => {
+    setQrStatus('loading');
+    setQrError('');
+    setQrToken('');
+    setQrUrl('');
+    try {
+      const res = await fdbClient.createQrLoginToken(getServerBaseUrl());
+      const tok = String(res?.token || '').trim();
+      if (!tok) {
+        setQrStatus('error');
+        setQrError('二维码生成失败，请稍后重试');
+        return;
+      }
+      setQrToken(tok);
+      setQrUrl(String(res?.qr_url || '').trim() || `tg://login?token=${encodeURIComponent(tok)}`);
+      setQrStatus('ready');
+    } catch (err: any) {
+      if (err instanceof FdbApiError && err.status === 404) {
+        setQrStatus('unavailable');
+        setQrError('当前服务器暂未开启网页扫码登录，请改用手机号或账号密码登录');
+        return;
+      }
+      setQrStatus('error');
+      setQrError(formatFriendlyError(err) || '获取登录二维码失败，请重试');
+    }
+  };
+
+  useEffect(() => {
+    if (authMode !== 'qr') return undefined;
+    void loadQrLoginToken();
+    return undefined;
+  }, [authMode]);
+
+  useEffect(() => {
+    if (authMode !== 'qr' || qrStatus !== 'ready' || !qrUrl) return undefined;
+    let cancelled = false;
+    void createStyledQrCode({ size: 208, margin: 0, color: '#111827' })
+      .then((qr) => {
+        if (cancelled || !qrCanvasRef.current) return;
+        qr.update({ data: qrUrl });
+        qrCanvasRef.current.innerHTML = '';
+        qr.append(qrCanvasRef.current);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setQrStatus('error');
+          setQrError('二维码渲染失败，请点击刷新重试');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authMode, qrStatus, qrUrl]);
+
+  useEffect(() => {
+    if (authMode !== 'qr' || qrStatus !== 'ready' || !qrToken) return undefined;
+    let stopped = false;
+    const timer = window.setInterval(() => {
+      if (stopped) return;
+      void fdbClient.pollQrLoginStatus(qrToken, getServerBaseUrl())
+        .then((res) => {
+          if (stopped) return;
+          if (res.status === 'expired' || res.status === 'invalid' || res.status === 'consumed') {
+            setQrStatus('expired');
+          }
+        })
+        .catch((err: any) => {
+          if (stopped) return;
+          if (err instanceof FdbApiError && (err.status === 404 || err.status === 410)) {
+            setQrStatus('expired');
+          }
+        });
+    }, 2000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [authMode, qrStatus, qrToken]);
+
   const switchToPasswordMode = () => {
     setAuthMode('password');
     setPasswordSubMode('login');
@@ -408,6 +495,12 @@ const Auth = (_props: StateProps) => {
   const switchToSmsMode = () => {
     setAuthMode('sms');
     setSmsStep('phone');
+    setErrorMsg('');
+    setIsNetError(false);
+  };
+
+  const switchToQrMode = () => {
+    setAuthMode('qr');
     setErrorMsg('');
     setIsNetError(false);
   };
@@ -442,18 +535,22 @@ const Auth = (_props: StateProps) => {
         </div>
 
         <h1 className="FdbAuth__title">
-          {authMode === 'sms' && smsStep === 'code' ? '输入验证码' : '发电报'}
+          {authMode === 'sms' && smsStep === 'code'
+            ? '输入验证码'
+            : (authMode === 'qr' ? '扫码登录发电报' : '发电报')}
         </h1>
         <p className="FdbAuth__subtitle">
-          {authMode === 'sms'
-            ? (smsStep === 'phone'
-              ? '输入手机号快捷登录，未注册将自动创建账号'
-              : (deliveryChannel === 'app'
-                ? '验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看'
-                : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`))
-            : (passwordSubMode === 'register' && canPasswordRegister
-              ? '创建您的发电报专属账号'
-              : '管理员与老用户账号密码登录')}
+          {authMode === 'qr'
+            ? '使用手机端「发电报」扫描下方二维码快捷安全登录'
+            : (authMode === 'sms'
+              ? (smsStep === 'phone'
+                ? '输入手机号快捷登录，未注册将自动创建账号'
+                : (deliveryChannel === 'app'
+                  ? '验证码已发送至您已登录设备的「发电报」服务通知，请打开原设备查看'
+                  : `已发送 6 位短信验证码至 +86 ${maskCnPhone(cleanPhonePreview)}`))
+              : (passwordSubMode === 'register' && canPasswordRegister
+                ? '创建您的发电报专属账号'
+                : '管理员与老用户账号密码登录'))}
         </p>
 
         {authMode === 'sms' && smsStep === 'phone' && (
@@ -539,6 +636,15 @@ const Auth = (_props: StateProps) => {
                 disabled={isSendingSms || isSubmitting}
               >
                 使用账号密码登录
+              </button>
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToQrMode}
+                disabled={isSendingSms || isSubmitting}
+                data-testid="auth-switch-qr"
+              >
+                扫码登录
               </button>
             </div>
           </form>
@@ -798,8 +904,80 @@ const Auth = (_props: StateProps) => {
               >
                 使用手机号验证码登录
               </button>
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToQrMode}
+                disabled={isSubmitting}
+                data-testid="auth-switch-qr"
+              >
+                扫码登录
+              </button>
             </div>
           </form>
+        )}
+
+        {authMode === 'qr' && (
+          <div className="FdbAuth__qrPanel" data-testid="auth-qr-panel">
+            <div className="FdbAuth__qrBox">
+              <div ref={qrCanvasRef} className="FdbAuth__qrCanvas" />
+              {qrStatus === 'loading' && (
+                <div className="FdbAuth__qrOverlay">
+                  <span>正在生成安全二维码…</span>
+                </div>
+              )}
+              {(qrStatus === 'expired' || qrStatus === 'error') && (
+                <div className="FdbAuth__qrOverlay">
+                  <span>{qrStatus === 'expired' ? '二维码已过期' : (qrError || '二维码加载失败')}</span>
+                  <button
+                    type="button"
+                    className="FdbAuth__smallBtn FdbAuth__smallBtn--primary"
+                    onClick={() => void loadQrLoginToken()}
+                  >
+                    刷新二维码
+                  </button>
+                </div>
+              )}
+              {qrStatus === 'unavailable' && (
+                <div className="FdbAuth__qrOverlay">
+                  <span>{qrError || '当前服务器暂未开启网页扫码登录'}</span>
+                </div>
+              )}
+            </div>
+
+            <ol className="FdbAuth__qrSteps">
+              <li>打开手机端「发电报」客户端</li>
+              <li>进入「设置 → 设备 → 关联桌面设备」</li>
+              <li>扫描上方二维码并点击确认即可登录</li>
+            </ol>
+
+            {qrStatus === 'ready' && (
+              <button
+                type="button"
+                className="FdbAuth__smallBtn"
+                onClick={() => void loadQrLoginToken()}
+              >
+                刷新二维码
+              </button>
+            )}
+
+            <div className="FdbAuth__switchRow">
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToSmsMode}
+              >
+                使用手机号验证码登录
+              </button>
+              <button
+                type="button"
+                className="FdbAuth__linkBtn"
+                onClick={switchToPasswordMode}
+              >
+                使用账号密码登录
+              </button>
+            </div>
+          </div>
         )}
 
         <div className="FdbAuth__footer">

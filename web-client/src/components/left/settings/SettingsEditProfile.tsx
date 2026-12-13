@@ -372,16 +372,6 @@ const SettingsEditProfile = ({
     );
   }, [handlePersonalChannelRemove, lang, personalChannelId]);
 
-  function renderPurchaseLink() {
-    return (
-      <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
-        {lang('UsernamePurchaseAvailable', {
-          link: <SafeLink url={formatUsername(PURCHASE_USERNAME, true)} text={formatUsername(PURCHASE_USERNAME)} />,
-        }, { withNodes: true, withMarkdown: true })}
-      </IslandDescription>
-    );
-  }
-
   return (
     <div className="settings-fab-wrapper">
       <Surface scrollable className="settings-content no-border">
@@ -464,7 +454,6 @@ const SettingsEditProfile = ({
             />
           </div>
         </Island>
-        {editUsernameError === USERNAME_PURCHASE_ERROR && renderPurchaseLink()}
         {isUsernameLocked ? (
           <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
             <span data-testid="username-locked-hint" style="color: var(--color-error, #e53935); font-weight: 500;">
@@ -478,9 +467,11 @@ const SettingsEditProfile = ({
             </span>
           </IslandDescription>
         ) : undefined}
-        <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
-          {renderText(lang('UsernameHelp'), ['br', 'simple_markdown'])}
-        </IslandDescription>
+        {!isUsernameLocked && (
+          <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
+            {renderText(lang('UsernameHelp'), ['br', 'simple_markdown'])}
+          </IslandDescription>
+        )}
         {editableUsername && (
           <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
             {lang('UsernameLink')}

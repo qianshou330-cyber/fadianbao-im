@@ -331,6 +331,7 @@ export default function HealthWatchdogPage({
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [purgingLegacy777000, setPurgingLegacy777000] = useState(false);
   const [backfillingMedia, setBackfillingMedia] = useState(false);
+  const [markingAlertsRead, setMarkingAlertsRead] = useState(false);
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('open');
@@ -365,6 +366,32 @@ export default function HealthWatchdogPage({
       setErrorMsg(err instanceof Error ? err.message : '加载巡检总览失败');
     } finally {
       setLoadingOverview(false);
+    }
+  };
+
+  const handleMarkHealthAlertsRead = async () => {
+    if (markingAlertsRead) return;
+    setMarkingAlertsRead(true);
+    setErrorMsg('');
+    try {
+      await client.markHealthAlertsRead();
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              unread_alerts_count: 0,
+              recent_alerts: Array.isArray(prev.recent_alerts)
+                ? prev.recent_alerts.map((a) => ({ ...a, read: true }))
+                : prev.recent_alerts,
+            }
+          : prev,
+      );
+      onUnreadAlertsChange?.(0);
+      showToast('已将全部巡检与配额告警标记为已读');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '标记全部已读失败');
+    } finally {
+      setMarkingAlertsRead(false);
     }
   };
 
@@ -615,7 +642,21 @@ export default function HealthWatchdogPage({
                 </span>
               )}
             </div>
-            <span className="text-[11px] text-rose-200/80">共 {overview.recent_alerts.length} 条近期告警</span>
+            <div className="flex items-center gap-2.5">
+              {(overview.unread_alerts_count ?? 0) > 0 && (
+                <button
+                  type="button"
+                  data-testid="health-mark-all-read-btn"
+                  disabled={markingAlertsRead}
+                  onClick={() => void handleMarkHealthAlertsRead()}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  {markingAlertsRead ? '标记中...' : '全部已读'}
+                </button>
+              )}
+              <span className="text-[11px] text-rose-200/80">共 {overview.recent_alerts.length} 条近期告警</span>
+            </div>
           </div>
           <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
             {overview.recent_alerts.map((alert, idx) => (

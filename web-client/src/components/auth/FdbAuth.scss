@@ -649,4 +649,82 @@
     border-color: var(--color-primary, #3390ec);
     color: #ffffff;
   }
+
+  .FdbAuth__qrSteps {
+    background: var(--color-background-secondary, #1f2127);
+    color: var(--color-text-secondary, #9ca3af);
+  }
 }
+
+.FdbAuth__switchRow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+}
+
+.FdbAuth__qrPanel {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+}
+
+.FdbAuth__qrBox {
+  position: relative;
+  width: 14.5rem;
+  height: 14.5rem;
+  border-radius: 1.25rem;
+  background: #ffffff;
+  padding: 0.75rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.1);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
+.FdbAuth__qrCanvas {
+  width: 13rem;
+  height: 13rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  svg,
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+}
+
+.FdbAuth__qrOverlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 255, 255, 0.92);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  padding: 1rem;
+  text-align: center;
+  color: #1f2937;
+  font-size: 0.875rem;
+}
+
+.FdbAuth__qrSteps {
+  width: 100%;
+  margin: 0;
+  padding: 0.85rem 1rem 0.85rem 1.85rem;
+  border-radius: 0.75rem;
+  background: var(--color-chat-hover, #f4f4f5);
+  color: var(--color-text-secondary, #5f6368);
+  font-size: 0.8125rem;
+  line-height: 1.65;
+}
+

@@ -116,6 +116,9 @@ export interface ApiAvatarUpload {
   file: File;
   video?: File;
   videoStartTs?: number;
+  videoTrimStartSec?: number;
+  videoTrimEndSec?: number;
+  videoCoverSec?: number;
 }
 
 export interface ApiWallpaperSettings {

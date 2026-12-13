@@ -33,6 +33,10 @@ function ReadTimeMenuItem({
     openPrivacySettingsNoticeModal({ chatId: message.chatId, isReadDate: true });
   };
 
+  if (!readDate && !shouldRenderShowWhen) {
+    return undefined;
+  }
+
   return (
     <MenuItem icon="message-read" className={styles.item}>
       <Transition name="fade" activeKey={shouldRenderSkeleton ? 1 : 2} className={styles.transition}>

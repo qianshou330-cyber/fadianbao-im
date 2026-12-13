@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
@@ -595,6 +596,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, err
 		}
 		now := time.Now()
+		waiterPerm := g.permKeyForAuthKey(r.session.AuthKeyID64)
+		if waiterPerm == 0 {
+			waiterPerm = r.session.AuthKeyID64
+		}
 		g.qrLoginMu.Lock()
 		var existing *qrLoginEntry
 		for k, entry := range g.qrLoginTokens {
@@ -602,7 +607,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				delete(g.qrLoginTokens, k)
 				continue
 			}
-			if entry.WaiterSession == r.session {
+			if entry.WaiterSession == r.session || (waiterPerm != 0 && entry.WaiterPermAuthKeyID == waiterPerm) {
 				existing = entry
 			}
 		}
@@ -645,9 +650,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		exp := now.Add(60 * time.Second)
 		g.qrLoginTokens[hex.EncodeToString(tok)] = &qrLoginEntry{
-			Token:         tok,
-			WaiterSession: r.session,
-			ExpiresAt:     exp,
+			Token:               tok,
+			WaiterSession:       r.session,
+			WaiterPermAuthKeyID: waiterPerm,
+			ExpiresAt:           exp,
 		}
 		g.qrLoginMu.Unlock()
 		return &tg.AuthLoginToken{
@@ -659,6 +665,16 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		// Security: an unconfirmed session MUST NOT authorize another device via QR login!
+		_, _, _, _, _, _, callerSID := r.session.getClientMeta()
+		if callerSID == "" {
+			callerSID = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
+		}
+		if callerSID != "" && g.store != nil {
+			if curSess, sErr := g.store.GetSessionByID(r.ctx, callerSID); sErr == nil && curSess != nil && curSess.Unconfirmed {
+				return nil, true, tgerr.New(406, "FRESH_ACCEPT_AUTHORISATION_FORBIDDEN")
+			}
 		}
 		var req tg.AuthAcceptLoginTokenRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -679,9 +695,20 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		entry.AcceptedUID = me.UID
 		waiter := entry.WaiterSession
+		waiterPerm := entry.WaiterPermAuthKeyID
 		g.qrLoginMu.Unlock()
 
-		// Notify waiting Desktop session immediately via UpdateLoginToken so it calls exportLoginToken again!
+		// Notify waiting Desktop session (including reconnected socket on same perm key) via UpdateLoginToken!
+		if (waiter == nil || waiter.getConn() == nil) && waiterPerm != 0 {
+			g.mu.RLock()
+			for _, ls := range g.liveSessions {
+				if ls != nil && ls.getConn() != nil && g.permKeyForAuthKeyLocked(ls.AuthKeyID64) == waiterPerm {
+					waiter = ls
+					break
+				}
+			}
+			g.mu.RUnlock()
+		}
 		if waiter != nil && waiter.getConn() != nil {
 			_ = g.sendEncrypted(r.ctx, waiter, proto.MessageFromServer, true, &tg.UpdateShort{
 				Update: &tg.UpdateLoginToken{},
@@ -725,11 +752,19 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		tokKey := hex.EncodeToString(req.Token)
 		now := time.Now()
+		callerPerm := g.permKeyForAuthKey(r.session.AuthKeyID64)
+		if callerPerm == 0 {
+			callerPerm = r.session.AuthKeyID64
+		}
 		g.qrLoginMu.Lock()
 		entry, ok := g.qrLoginTokens[tokKey]
 		if !ok || entry == nil || now.After(entry.ExpiresAt) || entry.AcceptedUID == "" {
 			g.qrLoginMu.Unlock()
 			return nil, true, tgerr.New(400, "AUTH_TOKEN_EXPIRED")
+		}
+		if entry.WaiterPermAuthKeyID != 0 && callerPerm != 0 && entry.WaiterPermAuthKeyID != callerPerm {
+			g.qrLoginMu.Unlock()
+			return nil, true, tgerr.New(400, "AUTH_TOKEN_INVALID")
 		}
 		acceptedUID := entry.AcceptedUID
 		delete(g.qrLoginTokens, tokKey)
@@ -773,18 +808,42 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		var req tg.AccountGetAuthorizationsRequest
 		_ = req.Decode(r.buf)
 		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
-		now := int(time.Now().Unix())
+		nowTime := time.Now()
+		now := int(nowTime.Unix())
 		apiID, devModel, sysVer, appVer, plat, createdAt, curDBSid := r.session.getClientMeta()
 		if curDBSid == "" {
 			curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
 		}
-		if plat == "" {
-			plat = "FaDianBao"
+		// P0-3: Fall back to matching DB user_sessions row when liveSession meta is empty after reconnect!
+		if curDBSid != "" {
+			for i := range sessions {
+				if sessions[i].SessionID == curDBSid {
+					if devModel == "" && strings.TrimSpace(sessions[i].DeviceName) != "" {
+						devModel = sessions[i].DeviceName
+					}
+					if plat == "" && strings.TrimSpace(sessions[i].Platform) != "" {
+						plat = sessions[i].Platform
+					}
+					if sysVer == "" && strings.TrimSpace(sessions[i].SystemVersion) != "" {
+						sysVer = sessions[i].SystemVersion
+					}
+					if appVer == "" && strings.TrimSpace(sessions[i].AppVersion) != "" {
+						appVer = sessions[i].AppVersion
+					}
+					if createdAt.IsZero() && !sessions[i].CreatedAt.IsZero() {
+						createdAt = sessions[i].CreatedAt
+					}
+					r.session.hydrateMissingMeta(apiID, devModel, sysVer, appVer, "", plat)
+					break
+				}
+			}
 		}
-		if sysVer == "" {
-			sysVer = plat
+		cleanCurDev, cleanCurPlat := api.SanitizeDeviceDisplay(devModel, sysVer, plat)
+		curAPIID, curAppName, curAppVer, curBrandedDev := resolveAuthorizationBranding(apiID, cleanCurPlat, cleanCurDev, appVer)
+		curSysVer := strings.TrimSpace(sysVer)
+		if curSysVer == "" || strings.EqualFold(curSysVer, "linux") || strings.EqualFold(curSysVer, "mtproto") {
+			curSysVer = cleanCurPlat
 		}
-		curAPIID, curAppName, curAppVer, curCleanDev := resolveAuthorizationBranding(apiID, plat, devModel, appVer)
 		createdTS := now
 		if !createdAt.IsZero() {
 			createdTS = int(createdAt.Unix())
@@ -794,9 +853,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				Current:       true,
 				OfficialApp:   true,
 				Hash:          0,
-				DeviceModel:   curCleanDev,
-				Platform:      plat,
-				SystemVersion: sysVer,
+				DeviceModel:   curBrandedDev,
+				Platform:      cleanCurPlat,
+				SystemVersion: curSysVer,
 				APIID:         curAPIID,
 				AppName:       curAppName,
 				AppVersion:    curAppVer,
@@ -806,27 +865,53 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				Country:       "安全加密连接",
 			},
 		}
+		staleCutoff := nowTime.Add(-30 * 24 * time.Hour)
+		unconfCutoff := nowTime.Add(-24 * time.Hour)
+		seenSID := map[string]struct{}{}
+		if curDBSid != "" {
+			seenSID[curDBSid] = struct{}{}
+		}
 		for _, s := range sessions {
-			if s.RevokedAt != nil || (curDBSid != "" && s.SessionID == curDBSid) {
+			if s.RevokedAt != nil {
 				continue
 			}
-			sv := s.SystemVersion
-			if sv == "" {
-				sv = s.Platform
+			if _, dup := seenSID[s.SessionID]; dup {
+				continue
 			}
-			sAPIID, sAppName, sAppVer, sCleanDev := resolveAuthorizationBranding(0, s.Platform, s.DeviceName, s.AppVersion)
+			seenSID[s.SessionID] = struct{}{}
+			// Prune ghost/expired sessions (>30d inactive or unconfirmed >24h) so active device list stays clean.
+			lastAct := s.LastActiveAt
+			if lastAct.IsZero() {
+				lastAct = s.CreatedAt
+			}
+			if (!lastAct.IsZero() && lastAct.Before(staleCutoff)) || (s.Unconfirmed && !s.CreatedAt.IsZero() && s.CreatedAt.Before(unconfCutoff)) {
+				sidCopy := s.SessionID
+				uidCopy := u.UID
+				go func() {
+					pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					_ = g.store.RevokeSession(pctx, uidCopy, sidCopy)
+				}()
+				continue
+			}
+			cleanDev, cleanPlat := api.SanitizeDeviceDisplay(s.DeviceName, s.SystemVersion, s.Platform)
+			sv := strings.TrimSpace(s.SystemVersion)
+			if sv == "" || strings.EqualFold(sv, "linux") || strings.EqualFold(sv, "mtproto") {
+				sv = cleanPlat
+			}
+			sAPIID, sAppName, sAppVer, sBrandedDev := resolveAuthorizationBranding(0, cleanPlat, cleanDev, s.AppVersion)
 			auths = append(auths, tg.Authorization{
 				Hash:          g.sessionHash(s.SessionID),
 				OfficialApp:   true,
 				Unconfirmed:   s.Unconfirmed,
-				DeviceModel:   sCleanDev,
-				Platform:      s.Platform,
+				DeviceModel:   sBrandedDev,
+				Platform:      cleanPlat,
 				SystemVersion: sv,
 				APIID:         sAPIID,
 				AppName:       sAppName,
 				AppVersion:    sAppVer,
 				DateCreated:   int(s.CreatedAt.Unix()),
-				DateActive:    int(s.LastActiveAt.Unix()),
+				DateActive:    int(lastAct.Unix()),
 				IP:            "安全加密连接",
 				Country:       "安全加密连接",
 			})
@@ -986,35 +1071,22 @@ func allowQRTokenForIP(ip string, now time.Time) bool {
 	return true
 }
 
-// sanitizeDeviceModel normalizes raw Android/mobile Build strings (e.g. "unknownAndroid SDK built for x86_64").
+// sanitizeDeviceModel normalizes raw Android/mobile/technical Build strings into clean user-facing labels.
 func sanitizeDeviceModel(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.EqualFold(s, "unknown") {
-		return "发电报客户端"
-	}
-	low := strings.ToLower(s)
-	if strings.HasPrefix(low, "unknownandroid") {
-		s = "Android " + strings.TrimSpace(s[len("unknownandroid"):])
-	} else if strings.HasPrefix(low, "unknown ") {
-		s = strings.TrimSpace(s[len("unknown "):])
-	}
-	s = strings.Join(strings.Fields(s), " ")
-	low = strings.ToLower(s)
-	if strings.Contains(low, "android sdk built for") {
-		return "Android 设备"
-	}
-	return s
+	dev, _ := api.SanitizeDeviceDisplay(raw, "", "")
+	return dev
 }
 
-// resolveAuthorizationBranding maps platform/device metadata to distinct non-hardcoded APIIDs,
-// localized FaDianBao AppName, accurate AppVersion (never stale 4.5.0), and sanitized DeviceModel.
+// resolveAuthorizationBranding maps platform/device metadata to distinct accurate APIIDs
+// (preserving Windows 2040, macOS 2834, Android 21724, iOS 10840, Web 2496),
+// localized FaDianBao AppName, accurate AppVersion (4.6.3), and sanitized DeviceModel.
 func resolveAuthorizationBranding(apiID int, platform, deviceModel, appVersion string) (outAPIID int, appName, outAppVer, cleanDevice string) {
-	cleanDevice = sanitizeDeviceModel(deviceModel)
+	cleanDevice, cleanPlat := api.SanitizeDeviceDisplay(deviceModel, "", platform)
 	outAppVer = strings.TrimSpace(appVersion)
-	if outAppVer == "" || outAppVer == "4.5.0" {
-		outAppVer = "4.6.2"
+	if outAppVer == "" || outAppVer == "4.5.0" || outAppVer == "4.6.2" {
+		outAppVer = "4.6.3"
 	}
-	pLow := strings.ToLower(strings.TrimSpace(platform))
+	pLow := strings.ToLower(strings.TrimSpace(cleanPlat + " " + platform))
 	dLow := strings.ToLower(cleanDevice)
 
 	switch {
@@ -1024,18 +1096,41 @@ func resolveAuthorizationBranding(apiID int, platform, deviceModel, appVersion s
 	case strings.Contains(pLow, "ios") || strings.Contains(dLow, "iphone") || strings.Contains(dLow, "ipad"):
 		appName = "发电报 iOS"
 		outAPIID = 10840
-	case strings.Contains(pLow, "web") || strings.Contains(dLow, "chrome") || strings.Contains(dLow, "safari") || strings.Contains(dLow, "browser") || strings.Contains(dLow, "firefox") || strings.Contains(dLow, "edge"):
+	case strings.Contains(pLow, "web") || strings.Contains(pLow, "网页") || strings.Contains(dLow, "chrome") || strings.Contains(dLow, "safari") || strings.Contains(dLow, "browser") || strings.Contains(dLow, "firefox") || strings.Contains(dLow, "edge"):
 		appName = "发电报网页端"
 		outAPIID = 2496
-	default:
+	case strings.Contains(pLow, "mac") || strings.Contains(pLow, "darwin") || strings.Contains(dLow, "macbook") || strings.Contains(dLow, "imac"):
 		appName = "发电报桌面版"
 		outAPIID = 2834
+	default:
+		appName = "发电报桌面版"
+		outAPIID = 2040
 	}
-	// Preserve caller's explicit non-legacy APIID if provided.
-	if apiID > 0 && apiID != 2040 {
+	// Preserve caller's explicit APIID (keeping Windows Desktop 2040, while correcting mobile/web/macOS that sent legacy 2040).
+	if apiID > 0 && (apiID != 2040 || outAPIID == 2040) {
 		outAPIID = apiID
 	}
 	return outAPIID, appName, outAppVer, cleanDevice
+}
+
+// ProbeReconnectDeviceMeta verifies reconnect metadata branding and Windows apiID preservation (Inspector Probe 12).
+func (g *Gateway) ProbeReconnectDeviceMeta(_ context.Context) (bool, string) {
+	winAPI, _, winVer, winDev := resolveAuthorizationBranding(2040, "Windows", "Windows PC", "")
+	if winAPI != 2040 {
+		return false, fmt.Sprintf("Windows apiID=2040 was overwritten to %d", winAPI)
+	}
+	if winVer != "4.6.3" {
+		return false, fmt.Sprintf("expected default AppVersion 4.6.3, got %q", winVer)
+	}
+	andAPI, _, _, andDev := resolveAuthorizationBranding(0, "android", "unknownAndroid SDK built for x86_64", "")
+	if andAPI != 21724 || strings.Contains(strings.ToLower(andDev), "unknown") || strings.Contains(strings.ToLower(andDev), "sdk built") {
+		return false, fmt.Sprintf("Android branding/sanitization failed: apiID=%d dev=%q", andAPI, andDev)
+	}
+	iosAPI, _, _, _ := resolveAuthorizationBranding(0, "iOS", "iPhone 15 Pro", "")
+	if iosAPI != 10840 {
+		return false, fmt.Sprintf("iOS apiID mismatch: got %d", iosAPI)
+	}
+	return true, fmt.Sprintf("win=%d(%s) android=%d(%s) ios=%d ver=%s", winAPI, winDev, andAPI, andDev, iosAPI, winVer)
 }
 
 func (g *Gateway) unbindAndDisconnectPermKeySiblings(ctx context.Context, permID int64, exclude *liveSession) {
@@ -1065,13 +1160,10 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	if r == nil || r.session == nil || uid == "" || g.store == nil {
 		return nil
 	}
-	_, devModel, sysVer, appVer, plat, _, _ := r.session.getClientMeta()
-	devModel = sanitizeDeviceModel(devModel)
-	if plat == "" {
-		plat = "mtproto"
-	}
-	if appVer == "" || appVer == "4.5.0" {
-		appVer = "4.6.2"
+	_, rawDevModel, sysVer, appVer, rawPlat, _, _ := r.session.getClientMeta()
+	devModel, plat := api.SanitizeDeviceDisplay(rawDevModel, sysVer, rawPlat)
+	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" {
+		appVer = "4.6.3"
 	}
 	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 	if permKeyID == 0 {
@@ -1245,20 +1337,39 @@ func (g *Gateway) notifyNewDeviceLogin(r *reqCtx, u *models.User) {
 		return
 	}
 	devModel, sysVer := r.session.getDeviceInfo()
-	if devModel == "" && r.session != nil {
-		var dm, sv, plat string
+	var plat string
+	if r.session != nil {
+		var dm, sv string
 		_, dm, sv, _, plat, _, _ = r.session.getClientMeta()
-		if dm != "" {
+		if devModel == "" {
 			devModel = dm
-		} else {
-			devModel = plat
 		}
 		if sysVer == "" {
 			sysVer = sv
 		}
 	}
-	title, body := api.FormatLoginAlert(devModel, sysVer, time.Now())
+	cleanDev, cleanPlat := api.SanitizeDeviceDisplay(devModel, sysVer, plat)
+	title, body := api.FormatLoginAlert(cleanDev, cleanPlat, time.Now())
 	g.sendServiceNotification(r.ctx, u.UID, title, body, false)
+}
+
+func normalizeTGPhone(raw string) string {
+	p := strings.TrimSpace(raw)
+	p = strings.TrimPrefix(p, "+")
+	var digits strings.Builder
+	for _, r := range p {
+		if r >= '0' && r <= '9' {
+			digits.WriteRune(r)
+		}
+	}
+	d := digits.String()
+	if len(d) == 11 && d[0] == '1' && d[1] >= '3' && d[1] <= '9' {
+		return "86" + d
+	}
+	if d != "" {
+		return d
+	}
+	return strings.TrimSpace(raw)
 }
 
 func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string, isSelfOrFriend bool) *tg.User {
@@ -1311,7 +1422,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		if !canContactCheck && viewerUID != "" {
 			canContactCheck = g.store.IsFriend(ctx, u.UID, viewerUID)
 		}
-		if rules, err := g.store.GetUserPrivacySettings(ctx, u.UID); err == nil {
+		if rules, err := g.store.GetUserPrivacySettings(ctx, u.UID); err == nil && rules != nil {
 			if r, ok := rules[models.PrivacyKeyPhoneNumber]; ok {
 				cp := r
 				phoneRule = &cp
@@ -1352,7 +1463,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		Self:          isSelf,
 		Contact:       isContact && !isSelf,
 		MutualContact: isContact && !isSelf,
-		Premium:       isSelf || hasVideo,
+		Premium:       false, // Round 12: remove fake Premium badge; native clients play video avatars directly from HasVideo/VideoSizes.
 		FirstName:     firstName,
 		Status:        status,
 		Verified:      models.IsAdminRole(u.Role),
@@ -1362,7 +1473,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	}
 	// Phone visibility: only set Phone flag when visible AND non-empty (NEVER send "" when hidden).
 	if models.CanViewUserPhone(viewer, u, canContactCheck, phoneRule) && strings.TrimSpace(u.Phone) != "" {
-		res.SetPhone(strings.TrimSpace(u.Phone))
+		res.SetPhone(normalizeTGPhone(u.Phone))
 	}
 	if fileID != "" {
 		pid := g.idMap.FileID(fileID)
@@ -1396,3 +1507,99 @@ func extractMediaFileIDFromURL(rawURL string) string {
 	}
 	return ""
 }
+
+// RegisterWebQRLoginToken registers a REST-created QR login token in the shared MTProto QR table
+// so native Android/iOS/Desktop clients scanning tg://login?token=... via auth.acceptLoginToken
+// can authorize the waiting Web session seamlessly.
+func (g *Gateway) RegisterWebQRLoginToken(rawTok []byte, ttl time.Duration) error {
+	if g == nil || len(rawTok) < 16 {
+		return fmt.Errorf("invalid qr token")
+	}
+	if ttl <= 0 {
+		ttl = 60 * time.Second
+	}
+	now := time.Now()
+	tokCopy := append([]byte(nil), rawTok...)
+	tokKey := hex.EncodeToString(tokCopy)
+	g.qrLoginMu.Lock()
+	defer g.qrLoginMu.Unlock()
+	for k, e := range g.qrLoginTokens {
+		if e == nil || now.After(e.ExpiresAt) {
+			delete(g.qrLoginTokens, k)
+		}
+	}
+	if len(g.qrLoginTokens) >= maxQRLoginTokens {
+		return fmt.Errorf("too many active qr login tokens")
+	}
+	g.qrLoginTokens[tokKey] = &qrLoginEntry{
+		Token:     tokCopy,
+		ExpiresAt: now.Add(ttl),
+	}
+	return nil
+}
+
+// ConsumeWebQRLoginToken checks the status of a shared QR login token ("pending", "expired", or "authorized").
+// When authorized, it atomically consumes the token and returns the approving user's UID.
+func (g *Gateway) ConsumeWebQRLoginToken(rawTok []byte) (uid string, status string) {
+	if g == nil || len(rawTok) < 16 {
+		return "", "expired"
+	}
+	tokKey := hex.EncodeToString(rawTok)
+	now := time.Now()
+	g.qrLoginMu.Lock()
+	defer g.qrLoginMu.Unlock()
+	entry, ok := g.qrLoginTokens[tokKey]
+	if !ok || entry == nil || now.After(entry.ExpiresAt) {
+		delete(g.qrLoginTokens, tokKey)
+		return "", "expired"
+	}
+	if entry.AcceptedUID == "" {
+		return "", "pending"
+	}
+	acceptedUID := entry.AcceptedUID
+	delete(g.qrLoginTokens, tokKey)
+	return acceptedUID, "authorized"
+}
+
+// AcceptWebQRLoginToken allows an authenticated REST client to approve a QR login token.
+func (g *Gateway) AcceptWebQRLoginToken(rawTok []byte, uid string) error {
+	if g == nil || len(rawTok) < 16 || strings.TrimSpace(uid) == "" {
+		return fmt.Errorf("AUTH_TOKEN_EXPIRED")
+	}
+	tokKey := hex.EncodeToString(rawTok)
+	now := time.Now()
+	g.qrLoginMu.Lock()
+	entry, ok := g.qrLoginTokens[tokKey]
+	if !ok || entry == nil || now.After(entry.ExpiresAt) {
+		delete(g.qrLoginTokens, tokKey)
+		g.qrLoginMu.Unlock()
+		return fmt.Errorf("AUTH_TOKEN_EXPIRED")
+	}
+	if entry.AcceptedUID != "" && entry.AcceptedUID != uid {
+		g.qrLoginMu.Unlock()
+		return fmt.Errorf("AUTH_TOKEN_ALREADY_ACCEPTED")
+	}
+	entry.AcceptedUID = uid
+	waiter := entry.WaiterSession
+	waiterPerm := entry.WaiterPermAuthKeyID
+	g.qrLoginMu.Unlock()
+
+	if (waiter == nil || waiter.getConn() == nil) && waiterPerm != 0 {
+		g.mu.RLock()
+		for _, ls := range g.liveSessions {
+			if ls != nil && ls.getConn() != nil && g.permKeyForAuthKeyLocked(ls.AuthKeyID64) == waiterPerm {
+				waiter = ls
+				break
+			}
+		}
+		g.mu.RUnlock()
+	}
+	if waiter != nil && waiter.getConn() != nil {
+		_ = g.sendEncrypted(context.Background(), waiter, proto.MessageFromServer, true, &tg.UpdateShort{
+			Update: &tg.UpdateLoginToken{},
+			Date:   int(now.Unix()),
+		})
+	}
+	return nil
+}
+

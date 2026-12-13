@@ -915,6 +915,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		}
 		g.setMediaDims(mf.FileID, w, h)
 		g.putMediaFileCache(mf)
+		if g.apiSrv != nil {
+			g.apiSrv.SyncMediaFileToOSS(ctx, mf)
+		}
 		if needsAsyncVideo {
 			api.EnqueueVideoPostProcess(api.VideoPostProcessJob{
 				FileID:      mf.FileID,
@@ -928,6 +931,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 					if updated != nil {
 						g.setMediaDims(updated.FileID, updated.Width, updated.Height)
 						g.putMediaFileCache(updated)
+						if g.apiSrv != nil {
+							g.apiSrv.SyncMediaFileToOSS(context.Background(), updated)
+						}
 					}
 				},
 			})
@@ -1088,6 +1094,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	}
 	g.setMediaDims(mf.FileID, w, h)
 	g.putMediaFileCache(mf)
+	if g.apiSrv != nil {
+		g.apiSrv.SyncMediaFileToOSS(ctx, mf)
+	}
 	if needsAsyncVideo {
 		api.EnqueueVideoPostProcess(api.VideoPostProcessJob{
 			FileID:      mf.FileID,
@@ -1101,6 +1110,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				if updated != nil {
 					g.setMediaDims(updated.FileID, updated.Width, updated.Height)
 					g.putMediaFileCache(updated)
+					if g.apiSrv != nil {
+						g.apiSrv.SyncMediaFileToOSS(context.Background(), updated)
+					}
 				}
 			},
 		})
@@ -1386,7 +1398,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		doc := &tg.Document{
 			ID:            did,
 			AccessHash:    g.idMap.AccessHash("doc", did),
-			FileReference: []byte("fdb"),
+			FileReference: g.buildCDNFileReference(mf.FileID, ""),
 			Date:          int(mf.CreatedAt.Unix()),
 			MimeType:      mf.MimeType,
 			Size:          mf.SizeBytes,
@@ -1429,7 +1441,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 					doc := &tg.Document{
 						ID:            idoc.ID,
 						AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
-						FileReference: []byte("fdb"),
+						FileReference: g.buildCDNFileReference(mf.FileID, ""),
 						Date:          int(mf.CreatedAt.Unix()),
 						MimeType:      mf.MimeType,
 						Size:          mf.SizeBytes,
@@ -1625,6 +1637,22 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 			}
 		}
 		if !ok {
+			// OSS fallback for evicted thumbnail/poster variants
+			if g.apiSrv != nil {
+				thumbKey := mf.ThumbKey
+				if thumbKey == "" {
+					thumbKey = mf.PosterKey
+				}
+				if thumbKey != "" {
+					if ossChunk, oErr := g.apiSrv.ReadMediaRangeFromOSS(ctx, thumbKey, req.Offset, req.Limit); oErr == nil {
+						return &tg.UploadFile{
+							Type:  &tg.StorageFileJpeg{},
+							Mtime: int(mf.CreatedAt.Unix()),
+							Bytes: ossChunk,
+						}, true, nil
+					}
+				}
+			}
 			return nil, true, tgerr.New(404, "THUMB_NOT_FOUND")
 		}
 		tf, tErr := os.Open(thumbAbs)
@@ -1647,7 +1675,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		relKey = cur.StorageKey
 		fType = storageFileTypeForMime(cur.MimeType)
 		isVid = strings.HasPrefix(strings.ToLower(cur.MimeType), "video/")
-		isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f")
+		isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f" || photoThumbSize == "p")
 
 		if isVideoAvatarStreamReq {
 			if isVid {
@@ -1659,12 +1687,12 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 			}
 		} else if isPhotoOrPeerAvatar && isVid {
 			if cur.PosterKey != "" {
-				if _, _, ok := g.mediaVariantAbsPath(cur.PosterKey); ok {
+				if _, _, ok := g.mediaVariantAbsPath(cur.PosterKey); ok || cur.OSSSynced {
 					relKey = cur.PosterKey
 					fType = &tg.StorageFileJpeg{}
 				}
 			} else if cur.ThumbKey != "" {
-				if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok {
+				if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok || cur.OSSSynced {
 					relKey = cur.ThumbKey
 					fType = &tg.StorageFileJpeg{}
 				}
@@ -1675,13 +1703,15 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		} else {
 			switch photoThumbSize {
 			case "m", "s":
-				if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok {
-					relKey = cur.ThumbKey
-					fType = &tg.StorageFileJpeg{}
+				if cur.ThumbKey != "" {
+					if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok || cur.OSSSynced {
+						relKey = cur.ThumbKey
+						fType = &tg.StorageFileJpeg{}
+					}
 				}
 			case "x":
 				if (cur.Width > 1280 || cur.Height > 1280) && cur.PreviewKey != "" {
-					if _, _, ok := g.mediaVariantAbsPath(cur.PreviewKey); ok {
+					if _, _, ok := g.mediaVariantAbsPath(cur.PreviewKey); ok || cur.OSSSynced {
 						relKey = cur.PreviewKey
 						fType = &tg.StorageFileJpeg{}
 					}
@@ -1744,6 +1774,16 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 				targetFileType = storageFileTypeForMime(mf.MimeType)
 			}
 		}
+		// Round 12: OSS cold-tier fallback when local SSD hot cache was LRU-evicted.
+		if err != nil && errors.Is(err, os.ErrNotExist) && g.apiSrv != nil {
+			if ossChunk, oErr := g.apiSrv.ReadMediaRangeFromOSS(ctx, targetRelKey, req.Offset, req.Limit); oErr == nil {
+				return &tg.UploadFile{
+					Type:  targetFileType,
+					Mtime: int(mf.CreatedAt.Unix()),
+					Bytes: ossChunk,
+				}, true, nil
+			}
+		}
 	}
 	if err != nil {
 		var tge *tgerr.Error
@@ -1804,6 +1844,41 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		return valid[0], nil
 	}
 
+	authorizeUserByTGID := func(userID int64) (string, error) {
+		uid := g.idMap.ResolveUserUID(ctx, g.store, userID)
+		if uid == "" {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		u, err := g.store.GetUserByUID(ctx, uid)
+		if err != nil || u == nil {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		allowed := []string{extractMediaFileIDFromURL(u.AvatarURL)}
+		if photos, pErr := g.store.ListUserProfilePhotos(ctx, u.UID); pErr == nil {
+			for _, pp := range photos {
+				allowed = append(allowed, pp.PhotoID, extractMediaFileIDFromURL(pp.URL), pp.VideoFileID)
+			}
+		}
+		return matchAllowed(allowed)
+	}
+
+	authorizeGroupByTGID := func(groupTGID int64) (string, error) {
+		gid := g.idMap.ResolveGroupID(ctx, g.store, groupTGID)
+		if gid == "" {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		grp, err := g.store.GetGroup(ctx, gid)
+		if err != nil || grp == nil {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		// Require active membership (or admin) to view private group avatars; public groups with PublicUsername are viewable.
+		if strings.TrimSpace(grp.PublicUsername) == "" && !g.canAccessChannel(ctx, viewerUID, gid, models.ChannelTypeGroup) {
+			return "", tgerr.New(403, "CHANNEL_PRIVATE")
+		}
+		allowed := []string{extractMediaFileIDFromURL(grp.AvatarURL), grp.VideoFileID}
+		return matchAllowed(allowed)
+	}
+
 	switch p := peer.(type) {
 	case *tg.InputPeerSelf:
 		if viewerUID == "" {
@@ -1828,21 +1903,23 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		if p.AccessHash != 0 && p.AccessHash != g.idMap.AccessHash("user", p.UserID) {
 			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
 		}
-		uid := g.idMap.ResolveUserUID(ctx, g.store, p.UserID)
-		if uid == "" {
-			return "", tgerr.New(404, "FILE_ID_INVALID")
+		return authorizeUserByTGID(p.UserID)
+
+	case *tg.InputPeerUserFromMessage:
+		if viewerUID == "" {
+			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
-		u, err := g.store.GetUserByUID(ctx, uid)
-		if err != nil || u == nil {
-			return "", tgerr.New(404, "FILE_ID_INVALID")
-		}
-		allowed := []string{extractMediaFileIDFromURL(u.AvatarURL)}
-		if photos, pErr := g.store.ListUserProfilePhotos(ctx, u.UID); pErr == nil {
-			for _, pp := range photos {
-				allowed = append(allowed, pp.PhotoID, extractMediaFileIDFromURL(pp.URL), pp.VideoFileID)
+		// Verify caller can access the referenced source chat before resolving sender's avatar.
+		if p.Peer != nil {
+			if viewerUser, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && viewerUser != nil {
+				if rp, rErr := g.resolveInputPeer(ctx, viewerUser, p.Peer); rErr == nil && rp != nil && rp.ChannelType == models.ChannelTypeGroup {
+					if !g.canAccessChannel(ctx, viewerUID, rp.ChannelKey, models.ChannelTypeGroup) {
+						return "", tgerr.New(403, "CHANNEL_PRIVATE")
+					}
+				}
 			}
 		}
-		return matchAllowed(allowed)
+		return authorizeUserByTGID(p.UserID)
 
 	case *tg.InputPeerChannel:
 		if viewerUID == "" {
@@ -1851,20 +1928,19 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		if p.AccessHash != 0 && p.AccessHash != g.idMap.AccessHash("channel", p.ChannelID) {
 			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
 		}
-		gid := g.idMap.ResolveGroupID(ctx, g.store, p.ChannelID)
-		if gid == "" {
-			return "", tgerr.New(404, "FILE_ID_INVALID")
+		return authorizeGroupByTGID(p.ChannelID)
+
+	case *tg.InputPeerChannelFromMessage:
+		if viewerUID == "" {
+			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
-		grp, err := g.store.GetGroup(ctx, gid)
-		if err != nil || grp == nil {
-			return "", tgerr.New(404, "FILE_ID_INVALID")
+		return authorizeGroupByTGID(p.ChannelID)
+
+	case *tg.InputPeerChat:
+		if viewerUID == "" {
+			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
-		// Require active membership (or admin) to view private group avatars; public groups with PublicUsername are viewable.
-		if strings.TrimSpace(grp.PublicUsername) == "" && !g.canAccessChannel(ctx, viewerUID, gid, models.ChannelTypeGroup) {
-			return "", tgerr.New(403, "CHANNEL_PRIVATE")
-		}
-		allowed := []string{extractMediaFileIDFromURL(grp.AvatarURL), grp.VideoFileID}
-		return matchAllowed(allowed)
+		return authorizeGroupByTGID(p.ChatID)
 
 	default:
 		return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
@@ -1984,14 +2060,42 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 		sizes = append(sizes, &tg.PhotoSize{Type: "x", W: w, H: h, Size: size})
 	}
 
+	refFileID := ""
+	if mf != nil {
+		refFileID = mf.FileID
+	} else {
+		refFileID = g.idMap.ResolveGoFileID(photoID)
+	}
 	return &tg.Photo{
 		ID:            photoID,
 		AccessHash:    g.idMap.AccessHash("photo", photoID),
-		FileReference: []byte("fdb"),
+		FileReference: g.buildCDNFileReference(refFileID, ""),
 		Date:          int(createdAt.Unix()),
 		DCID:          dcID,
 		Sizes:         sizes,
 	}
+}
+
+// buildCDNFileReference encodes an optional 7-day quantized HMAC CDN offload hint inside MTProto
+// FileReference ("fdb1|<fileID>|<pathVariant>|<exp>|<sig>") so native clients can fetch static/video
+// media directly from ESA CDN (using help.getAppConfig fdb_media_cdn_base_url) with automatic
+// fallback to MTProto upload.getFile. Returns []byte("fdb") when MediaCDNBaseURL or fileID is empty.
+func (g *Gateway) buildCDNFileReference(fileID, variant string) []byte {
+	fid := strings.TrimSpace(fileID)
+	if g == nil || fid == "" || strings.TrimSpace(g.cfg.MediaCDNBaseURL) == "" {
+		return []byte("fdb")
+	}
+	v := strings.ToLower(strings.TrimSpace(variant))
+	if v == "orig" {
+		v = ""
+	}
+	pathVariant := v
+	if pathVariant == "" {
+		pathVariant = "orig"
+	}
+	exp := ((time.Now().Unix() / api.MediaSigBucketSeconds) + 2) * api.MediaSigBucketSeconds
+	sig := api.ComputeMediaMAC(g.cfg.JWTSecret, fid, v, exp)
+	return []byte(fmt.Sprintf("fdb1|%s|%s|%d|%s", fid, pathVariant, exp, sig))
 }
 
 func minInt(a, b int) int {

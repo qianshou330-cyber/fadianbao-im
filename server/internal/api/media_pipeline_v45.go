@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
@@ -151,8 +153,6 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	oldStorageKey := job.StorageKey
-	oldAbsPath := job.AbsPath
 
 	vres := ProcessUploadedVideo(ctx, job.MediaDir, job.BlobBaseRel, job.StorageKey, job.AbsPath, job.OrigName, true)
 	if vres == nil {
@@ -162,17 +162,11 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 	if err != nil || mf == nil {
 		return
 	}
-	if vres.StorageKey != "" {
-		mf.StorageKey = vres.StorageKey
-	}
-	if vres.MimeType != "" {
-		mf.MimeType = vres.MimeType
-	}
-	if vres.SizeBytes > 0 {
-		mf.SizeBytes = vres.SizeBytes
-	}
-	if vres.SHA256 != "" {
-		mf.SHA256 = vres.SHA256
+	// Round 12 (P0-5): NEVER overwrite or delete the active mf.StorageKey / mf.SizeBytes!
+	// MTProto upload.getFile relies on immutable StorageKey matching tg.Document.Size already broadcast to clients.
+	// Store the transcoded / faststart MP4 separately in mf.TranscodedKey for HTTP streaming.
+	if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey {
+		mf.TranscodedKey = vres.StorageKey
 	}
 	if vres.FastStartReady {
 		mf.FastStartReady = true
@@ -190,7 +184,6 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 	if mf.DurationMS <= 0 && vres.DurationMS > 0 {
 		mf.DurationMS = vres.DurationMS
 	}
-	// Update DB metadata FIRST before invalidating caches or removing old unreferenced file!
 	if err := job.Store.UpdateMediaFileMetadata(ctx, mf); err != nil {
 		return
 	}
@@ -198,7 +191,6 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 		job.OnUpdated(mf)
 	}
 	BroadcastMediaUpdated(mf)
-	safeCleanupOldMediaPath(ctx, job.Store, oldStorageKey, oldAbsPath, mf.StorageKey, vres.AbsPath, mf.FileID)
 }
 
 // GenerateImagePyramid is the exported unified REST + MTProto 3-tier image pyramid generator.
@@ -878,3 +870,247 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 		"failed":  failed,
 	})
 }
+
+// ProbeVideoHasAudio reports whether path contains an audio stream via ffprobe.
+func ProbeVideoHasAudio(ctx context.Context, path string) bool {
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil || ffprobeBin == "" {
+		return false
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(pCtx, ffprobeBin,
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=codec_type",
+		"-of", "csv=p=0",
+		path,
+	).Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(out)), "audio")
+}
+
+// VideoAvatarOptions configures server-side dynamic video avatar normalization (trim, 1:1 crop, cover frame).
+type VideoAvatarOptions struct {
+	StartSec float64
+	EndSec   float64
+	CoverSec float64
+	CropX    float64 // normalized 0..1 left offset (optional)
+	CropY    float64 // normalized 0..1 top offset (optional)
+	CropW    float64 // normalized 0..1 width (optional)
+	CropH    float64 // normalized 0..1 height (optional)
+}
+
+// VideoAvatarResult holds the normalized 640x640 silent faststart H.264 MP4 and extracted static JPEG poster/thumb.
+type VideoAvatarResult struct {
+	StorageKey   string
+	AbsPath      string
+	MimeType     string
+	SizeBytes    int64
+	SHA256       string
+	PosterKey    string
+	PosterAbs    string
+	ThumbKey     string
+	ThumbDataURI string
+	Width        int
+	Height       int
+	DurationMS   int
+}
+
+// NormalizeVideoAvatar normalizes any uploaded avatar video (.mp4/.mov/.webm/.m4v) via ffmpeg:
+//   - enforces duration <= 10.0s (starting at StartSec)
+//   - crops 1:1 square (honoring normalized CropX/Y/W/H or centered square) and scales <= 640x640, 30fps
+//   - strips audio (-an) completely
+//   - encodes Baseline H.264 level 3.1 yuv420p CRF 24 +faststart
+//   - extracts a static JPEG poster at CoverSec (default 0.0) + _m.jpg thumb & 32px ThumbDataURI.
+func NormalizeVideoAvatar(ctx context.Context, mediaDir, blobBaseRel, srcAbsPath string, opts VideoAvatarOptions) (*VideoAvatarResult, error) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil || ffmpegBin == "" {
+		return nil, errors.New("ffmpeg unavailable")
+	}
+	probe := probeVideoStreamDetails(ctx, srcAbsPath)
+
+	startSec := opts.StartSec
+	if startSec < 0 || math.IsNaN(startSec) || math.IsInf(startSec, 0) {
+		startSec = 0
+	}
+	totalSec := float64(probe.DurationMS) / 1000.0
+	if totalSec > 0 && startSec >= totalSec {
+		startSec = 0
+	}
+	durSec := 0.0
+	if opts.EndSec > startSec && !math.IsNaN(opts.EndSec) && !math.IsInf(opts.EndSec, 0) {
+		durSec = opts.EndSec - startSec
+	} else if totalSec > startSec {
+		durSec = totalSec - startSec
+	} else {
+		durSec = 10.0
+	}
+	if durSec <= 0 {
+		durSec = 10.0
+	}
+	if durSec > 10.0 {
+		durSec = 10.0
+	}
+
+	// Build 1:1 crop + <=640x640 scale + 30fps video filter
+	var cropExpr string
+	if opts.CropW > 0 && opts.CropH > 0 && probe.Width > 0 && probe.Height > 0 {
+		cx := math.Max(0, math.Min(1, opts.CropX))
+		cy := math.Max(0, math.Min(1, opts.CropY))
+		cw := math.Max(0.05, math.Min(1-cx, opts.CropW))
+		ch := math.Max(0.05, math.Min(1-cy, opts.CropH))
+		pxW := int(math.Round(cw * float64(probe.Width)))
+		pxH := int(math.Round(ch * float64(probe.Height)))
+		side := pxW
+		if pxH < side {
+			side = pxH
+		}
+		if side < 16 {
+			side = min(probe.Width, probe.Height)
+		}
+		side = side &^ 1
+		pxX := int(math.Round(cx * float64(probe.Width)))
+		pxY := int(math.Round(cy * float64(probe.Height)))
+		if pxX+side > probe.Width {
+			pxX = max(0, probe.Width-side)
+		}
+		if pxY+side > probe.Height {
+			pxY = max(0, probe.Height-side)
+		}
+		cropExpr = fmt.Sprintf("crop=%d:%d:%d:%d", side, side, pxX, pxY)
+	} else {
+		cropExpr = "crop='min(iw,ih)':'min(iw,ih)'"
+	}
+	vf := cropExpr + ",scale='min(640,iw)':'min(640,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30"
+
+	outRel := filepath.ToSlash(blobBaseRel + "_avatar.mp4")
+	outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
+	if err := os.MkdirAll(filepath.Dir(outAbs), 0o755); err != nil {
+		return nil, err
+	}
+	tmpOut := outAbs + ".tmp." + randomHex(4) + ".mp4"
+
+	args := []string{"-y"}
+	if startSec > 0.01 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", startSec))
+	}
+	args = append(args,
+		"-i", srcAbsPath,
+		"-t", fmt.Sprintf("%.3f", durSec),
+		"-vf", vf,
+		"-an",
+		"-c:v", "libx264",
+		"-profile:v", "baseline",
+		"-level", "3.1",
+		"-pix_fmt", "yuv420p",
+		"-crf", "24",
+		"-movflags", "+faststart",
+		tmpOut,
+	)
+
+	select {
+	case videoTranscodeSem <- struct{}{}:
+		defer func() { <-videoTranscodeSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	tCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if outLog, runErr := exec.CommandContext(tCtx, ffmpegBin, args...).CombinedOutput(); runErr != nil {
+		_ = os.Remove(tmpOut)
+		return nil, fmt.Errorf("ffmpeg normalize video avatar failed: %w (%s)", runErr, strings.TrimSpace(string(outLog)))
+	}
+	if err := os.Rename(tmpOut, outAbs); err != nil {
+		_ = os.Remove(tmpOut)
+		return nil, err
+	}
+
+	shaHex, sz, err := FileSHA256(outAbs)
+	if err != nil || sz <= 0 {
+		return nil, fmt.Errorf("stat normalized video avatar failed: %w", err)
+	}
+	reprobe := probeVideoStreamDetails(tCtx, outAbs)
+	w, h := reprobe.Width, reprobe.Height
+	if w <= 0 || h <= 0 {
+		w, h = 640, 640
+	}
+	durMS := reprobe.DurationMS
+	if durMS <= 0 {
+		durMS = int(math.Round(durSec * 1000))
+	}
+
+	// Extract static JPEG poster at coverSec (relative to normalized clip) + _m.jpg thumb & ThumbDataURI.
+	coverSec := opts.CoverSec
+	if coverSec < 0 || math.IsNaN(coverSec) || math.IsInf(coverSec, 0) {
+		coverSec = 0
+	}
+	if startSec > 0 && coverSec >= startSec && coverSec <= startSec+durSec {
+		coverSec = coverSec - startSec
+	}
+	if coverSec >= durSec {
+		coverSec = 0
+	}
+
+	posterRel := filepath.ToSlash(blobBaseRel + "_poster.jpg")
+	posterAbs := filepath.Join(mediaDir, filepath.FromSlash(posterRel))
+	extractCover := func(ts float64) bool {
+		pCtx, pCancel := context.WithTimeout(tCtx, 10*time.Second)
+		defer pCancel()
+		tmpP := posterAbs + ".tmp." + randomHex(4) + ".jpg"
+		c := exec.CommandContext(pCtx, ffmpegBin,
+			"-y",
+			"-ss", fmt.Sprintf("%.3f", ts),
+			"-i", outAbs,
+			"-vframes", "1",
+			"-q:v", "3",
+			tmpP,
+		)
+		if c.Run() == nil {
+			if data, rErr := os.ReadFile(tmpP); rErr == nil && len(data) > 0 {
+				_ = os.Remove(tmpP)
+				if atomicWriteFile(posterAbs, data) == nil {
+					return true
+				}
+			}
+		}
+		_ = os.Remove(tmpP)
+		return false
+	}
+	hasPoster := extractCover(coverSec)
+	if !hasPoster && coverSec > 0 {
+		hasPoster = extractCover(0)
+	}
+
+	var thumbKey, thumbDataURI string
+	if hasPoster {
+		if tk, _, uri, _, _, ok := GenerateImagePyramid(posterAbs, mediaDir, blobBaseRel); ok {
+			thumbKey = tk
+			thumbDataURI = uri
+		} else if rawP, rErr := os.ReadFile(posterAbs); rErr == nil {
+			thumbDataURI, _, _ = generateMicroThumbFromBytes(rawP)
+		}
+	}
+
+	res := &VideoAvatarResult{
+		StorageKey:   outRel,
+		AbsPath:      outAbs,
+		MimeType:     "video/mp4",
+		SizeBytes:    sz,
+		SHA256:       shaHex,
+		ThumbKey:     thumbKey,
+		ThumbDataURI: thumbDataURI,
+		Width:        w,
+		Height:       h,
+		DurationMS:   durMS,
+	}
+	if hasPoster {
+		res.PosterKey = posterRel
+		res.PosterAbs = posterAbs
+	}
+	return res, nil
+}
+

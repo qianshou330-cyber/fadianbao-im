@@ -155,15 +155,15 @@ func TestAdminPhoneUsernameBypassPrivacy(t *testing.T) {
 	}
 
 	tgForAdmin := gw.mapUser(ctx, u1Fresh, adminU.UID, false)
-	if phone, hasPhone := tgForAdmin.GetPhone(); !hasPhone || phone != "13800000001" {
-		t.Fatalf("MTProto admin bypass failed: got phone=(%q, has=%v), want (13800000001, true)", phone, hasPhone)
+	if phone, hasPhone := tgForAdmin.GetPhone(); !hasPhone || phone != "8613800000001" {
+		t.Fatalf("MTProto admin bypass failed: got phone=(%q, has=%v), want (8613800000001, true)", phone, hasPhone)
 	}
 	if uname, hasUname := tgForAdmin.GetUsername(); !hasUname || uname != "test01" {
 		t.Fatalf("MTProto admin username bypass failed: got (%q, %v)", uname, hasUname)
 	}
 
 	tgForSelf := gw.mapUser(ctx, u1Fresh, u1.UID, true)
-	if phone, hasPhone := tgForSelf.GetPhone(); !hasPhone || phone != "13800000001" {
+	if phone, hasPhone := tgForSelf.GetPhone(); !hasPhone || phone != "8613800000001" {
 		t.Fatalf("MTProto self phone missing: got (%q, %v)", phone, hasPhone)
 	}
 
@@ -246,7 +246,7 @@ func TestAdminPhoneUsernameBypassPrivacy(t *testing.T) {
 		Visibility: "contacts",
 	})
 	tgContactOK := gw.mapUser(ctx, u1Fresh, u2.UID, false)
-	if phone, hasPhone := tgContactOK.GetPhone(); !hasPhone || phone != "13800000001" {
+	if phone, hasPhone := tgContactOK.GetPhone(); !hasPhone || phone != "8613800000001" {
 		t.Fatalf("contacts rule should allow contact u2 to see phone, got (%q, %v)", phone, hasPhone)
 	}
 	_ = st.SetUserPrivacyRule(ctx, u1.UID, models.PrivacyKeyPhoneNumber, models.PrivacyRule{

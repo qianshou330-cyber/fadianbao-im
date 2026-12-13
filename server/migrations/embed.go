@@ -52,3 +52,6 @@ var V46PtsLogAndInspectorSQL string
 
 //go:embed 017_v462_local_deletes_and_security.sql
 var V462LocalDeletesAndSecuritySQL string
+
+//go:embed 018_v463_media_oss_and_avatar_video.sql
+var V463MediaOSSAndAvatarVideoSQL string

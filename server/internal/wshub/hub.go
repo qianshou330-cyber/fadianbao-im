@@ -131,6 +131,7 @@ type Hub struct {
 	subTargets         map[string]map[string]struct{}                 // subscriberUID -> targetUIDs
 	external           wukong.Messenger                               // optional WuKongIM cluster bridge
 	onPresence         func(uid string, online bool)
+	presenceFilter     func(viewerUID, targetUID string) bool
 	eventListeners     []func(uids []string, evt Event)
 }
 
@@ -150,6 +151,14 @@ func (h *Hub) SetPresenceHook(fn func(uid string, online bool)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onPresence = fn
+}
+
+// SetPresenceFilter registers an optional privacy/blocklist filter deciding whether viewerUID
+// may receive presence.update notifications for targetUID.
+func (h *Hub) SetPresenceFilter(fn func(viewerUID, targetUID string) bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.presenceFilter = fn
 }
 
 // AddEventListener registers a non-blocking cross-protocol listener (e.g., MTProto 2.0 gateway).
@@ -605,6 +614,7 @@ func (h *Hub) detachOnlineIndexesLocked(uid string) {
 func (h *Hub) broadcastPresence(uid string, online bool) {
 	h.mu.RLock()
 	hook := h.onPresence
+	filter := h.presenceFilter
 	subs := h.presenceSubs[uid]
 	targets := make([]string, 0, len(subs))
 	for subUID := range subs {
@@ -614,6 +624,18 @@ func (h *Hub) broadcastPresence(uid string, online bool) {
 
 	if hook != nil {
 		go hook(uid, online)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	if filter != nil {
+		filtered := targets[:0]
+		for _, subUID := range targets {
+			if filter(subUID, uid) {
+				filtered = append(filtered, subUID)
+			}
+		}
+		targets = filtered
 	}
 	if len(targets) == 0 {
 		return

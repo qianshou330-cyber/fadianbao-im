@@ -221,7 +221,7 @@ func (m *MemoryStore) CountMediaStorageKeyRefs(_ context.Context, storageKey, ex
 		if mf == nil || fid == excludeFileID {
 			continue
 		}
-		if mf.StorageKey == storageKey || mf.ThumbKey == storageKey || mf.PreviewKey == storageKey || mf.PosterKey == storageKey {
+		if mf.StorageKey == storageKey || mf.TranscodedKey == storageKey || mf.ThumbKey == storageKey || mf.PreviewKey == storageKey || mf.PosterKey == storageKey {
 			cnt++
 		}
 	}
@@ -533,7 +533,7 @@ func (s *PostgresStore) CountMediaStorageKeyRefs(ctx context.Context, storageKey
 	err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM media_files
 		WHERE file_id <> $2
-		  AND (storage_key = $1 OR thumb_key = $1 OR preview_key = $1 OR poster_key = $1)
+		  AND (storage_key = $1 OR transcoded_key = $1 OR thumb_key = $1 OR preview_key = $1 OR poster_key = $1)
 	`, storageKey, excludeFileID).Scan(&cnt)
 	return cnt, err
 }

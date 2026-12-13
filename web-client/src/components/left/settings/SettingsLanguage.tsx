@@ -65,7 +65,7 @@ const SettingsLanguage = ({
   const [isLoading, markIsLoading, unmarkIsLoading] = useFlag();
   const languageRequestRef = useRef(0);
 
-  const canTranslateChatsEnabled = isCurrentUserPremium && canTranslateChats;
+  const canTranslateChatsEnabled = canTranslateChats;
 
   useEffect(() => {
     if (!languages?.length) {
@@ -97,7 +97,7 @@ const SettingsLanguage = ({
   )), [customLanguages, languages]);
 
   const handleCopyLink = useLastCallback((langCode: string) => {
-    if (copyTextToClipboard(`fdb://setlanguage/${encodeURIComponent(langCode)}`)) {
+    if (copyTextToClipboard(`https://aiwl2027.com/setlanguage/${encodeURIComponent(langCode)}`)) {
       showNotification({ message: { key: 'LinkCopied' } });
     }
   });
@@ -124,14 +124,6 @@ const SettingsLanguage = ({
 
   const handleShouldTranslateChatsChange = useLastCallback((newValue: boolean) => {
     setSettingOption({ canTranslateChats: newValue });
-  });
-
-  const handleShouldTranslateChatsClick = useLastCallback(() => {
-    if (!isCurrentUserPremium) {
-      openPremiumModal({
-        initialSection: 'translations',
-      });
-    }
   });
 
   const doNotTranslateText = useMemo(() => {

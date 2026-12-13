@@ -39,11 +39,14 @@ const (
 // InspectorHooks connects optional MTProto gateway operations to the Auto-Inspector & Repair Engine
 // without introducing an import cycle between api and mtproto.
 type InspectorHooks struct {
-	CheckBuiltinStickers func() (checked int, missing []string)
-	ReloadIDMap          func(ctx context.Context)
-	RefreshRoutes        func() bool
-	SweepUploadTemps     func() int
-	DeterministicFileID  func(goFileID string) int64
+	CheckBuiltinStickers     func() (checked int, missing []string)
+	ReloadIDMap              func(ctx context.Context)
+	RefreshRoutes            func() bool
+	SweepUploadTemps         func() int
+	DeterministicFileID      func(goFileID string) int64
+	ProbeMTProtoFraming      func(ctx context.Context) (ok bool, detail string)
+	ProbeTextParity          func(ctx context.Context) (ok bool, detail string)
+	ProbeReconnectDeviceMeta func(ctx context.Context) (ok bool, detail string)
 }
 
 // InspectorProbeResult reports the outcome of one synthetic probe execution.
@@ -77,14 +80,18 @@ var inspectorAllProbeKeys = []string{
 	"session_authkey_consistency",
 	"cdn_variant_isolation",
 	"db_health_and_bloat",
+	"mtproto_framing_loopback",
+	"rest_mtproto_text_parity",
+	"reconnect_device_metadata",
+	"media_oss_cdn_and_assets",
 }
 
 var repairActionToProbes = map[string][]string{
 	"repair_media_derivatives":         {"avatar_integrity"},
 	"reindex_mtproto_msg_ids":          {"chat_persistence", "avatar_integrity"},
-	"prune_stale_unconfirmed_sessions": {"session_authkey_consistency"},
-	"refresh_routes_and_oss_sync":      {"route_and_qr_signing"},
-	"warm_cdn_media_cache":             {"cdn_variant_isolation"},
+	"prune_stale_unconfirmed_sessions": {"session_authkey_consistency", "reconnect_device_metadata"},
+	"refresh_routes_and_oss_sync":      {"route_and_qr_signing", "media_oss_cdn_and_assets"},
+	"warm_cdn_media_cache":             {"cdn_variant_isolation", "media_oss_cdn_and_assets"},
 	"cleanup_stuck_upload_temps":       {"large_upload_readiness"},
 	"db_maintenance_safe":              {"db_health_and_bloat"},
 }
@@ -135,7 +142,7 @@ func (s *Server) StartInspectorLoop(ctx context.Context) {
 	}
 }
 
-// RunAllInspectorProbes runs all 9 synthetic probes (or selected subset if probeKeys non-empty).
+// RunAllInspectorProbes runs all 13 synthetic probes (or selected subset if probeKeys non-empty).
 func (s *Server) RunAllInspectorProbes(ctx context.Context, probeKeys ...string) ([]InspectorProbeResult, error) {
 	targets := probeKeys
 	if len(targets) == 0 {
@@ -185,6 +192,14 @@ func (s *Server) RunInspectorProbe(ctx context.Context, probeKey string) Inspect
 		drafts, detail = s.probeCDNVariantIsolation(ctx)
 	case "db_health_and_bloat":
 		drafts, detail = s.probeDBHealthAndBloat(ctx)
+	case "mtproto_framing_loopback":
+		drafts, detail = s.probeMTProtoFramingLoopback(ctx)
+	case "rest_mtproto_text_parity":
+		drafts, detail = s.probeRestMTProtoTextParity(ctx)
+	case "reconnect_device_metadata":
+		drafts, detail = s.probeReconnectDeviceMetadata(ctx)
+	case "media_oss_cdn_and_assets":
+		drafts, detail = s.probeMediaOSSCDNAndAssets(ctx)
 	default:
 		return InspectorProbeResult{
 			ProbeKey:   probeKey,
@@ -448,11 +463,10 @@ func (s *Server) probeStickersIntegrity(ctx context.Context) ([]models.Inspector
 	return findings, "builtin + DB sticker assets checked"
 }
 
-// Probe 4: avatar_integrity — check avatar files on disk, derivatives (_m/poster/thumb), and mtproto_file_ids.
+// Probe 4: avatar_integrity — check avatar files on disk/OSS, derivatives (_m/poster/thumb), and mtproto_file_ids.
 func (s *Server) probeAvatarIntegrity(ctx context.Context) ([]models.InspectorFinding, string) {
 	var findings []models.InspectorFinding
 	users, _ := s.store.ListAllUsersForSync(ctx, 200)
-	_, fileMap, _, _ := s.store.ListMTProtoIDMappings(ctx)
 
 	missingDisk := 0
 	missingDeriv := 0
@@ -479,7 +493,7 @@ func (s *Server) probeAvatarIntegrity(ctx context.Context) ([]models.InspectorFi
 			return
 		}
 		absPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(mf.StorageKey))
-		if _, statErr := os.Stat(absPath); statErr != nil {
+		if _, statErr := os.Stat(absPath); statErr != nil && !mf.OSSSynced {
 			missingDisk++
 			if len(sampleMissing) < 5 {
 				sampleMissing = append(sampleMissing, fid)
@@ -503,8 +517,9 @@ func (s *Server) probeAvatarIntegrity(ctx context.Context) ([]models.InspectorFi
 				}
 			}
 		}
-		if len(fileMap) > 0 {
-			if _, ok := fileMap[fid]; !ok {
+		if has, _ := s.store.HasMTProtoFileID(ctx, fid); !has {
+			// Only flag missing mapping when MTProto gateway hooks are active.
+			if h := s.getInspectorHooks(); h.DeterministicFileID != nil {
 				missingFileIDMap++
 			}
 		}
@@ -807,6 +822,164 @@ func (s *Server) probeDBHealthAndBloat(ctx context.Context) ([]models.InspectorF
 	return findings, fmt.Sprintf("pool=%d/%d slow=%d dead_ratio=%.3f", m.OpenConns, m.MaxConns, m.SlowQueryCount, m.MaxDeadTupleRatio)
 }
 
+// Probe 10: mtproto_framing_loopback — verifies server-side Abridged QuickAck (0x80) and PaddedIntermediate (0..15B) framing.
+func (s *Server) probeMTProtoFramingLoopback(ctx context.Context) ([]models.InspectorFinding, string) {
+	h := s.getInspectorHooks()
+	if h.ProbeMTProtoFraming == nil {
+		return nil, "mtproto framing hook not wired (standalone API mode)"
+	}
+	ok, detail := h.ProbeMTProtoFraming(ctx)
+	if !ok {
+		return []models.InspectorFinding{{
+			Fingerprint:       "mtproto:framing_loopback_failed",
+			Severity:          "P0",
+			Category:          "mtproto",
+			Title:             "MTProto 帧编解码回环自检失败（QuickAck / PaddedIntermediate）",
+			Summary:           detail,
+			RootCause:         "服务端 Abridged QuickAck (0x80) 或 PaddedIntermediate (0..15B) 帧处理异常，可能导致 iOS/Android 连接卡死或断流。",
+			AffectedPlatforms: "ios,android,windows",
+			RepairAction:      "",
+			SampleJSON:        mustMarshalSample(map[string]any{"detail": detail}),
+		}}, detail
+	}
+	return nil, detail
+}
+
+// Probe 11: rest_mtproto_text_parity — verifies REST {"content":"..."} payloads normalize to non-empty text for MTProto clients.
+func (s *Server) probeRestMTProtoTextParity(ctx context.Context) ([]models.InspectorFinding, string) {
+	p := map[string]any{"type": models.MsgTypeText, "content": "round12_probe_text"}
+	normalizeMessageTextPayload(p)
+	if got, _ := p["text"].(string); got != "round12_probe_text" {
+		return []models.InspectorFinding{{
+			Fingerprint:       "parity:rest_content_norm_failed",
+			Severity:          "P0",
+			Category:          "parity",
+			Title:             "REST content -> text 标准化失败",
+			Summary:           "Web/REST 发送的 content 字段未能规范化为 text 字段，原生端可能渲染为空白气泡。",
+			RootCause:         "normalizeMessageTextPayload 未正确回填 text。",
+			AffectedPlatforms: "web,windows,android,ios",
+			RepairAction:      "",
+			SampleJSON:        mustMarshalSample(map[string]any{"got": got}),
+		}}, "rest normalize failed"
+	}
+	if h := s.getInspectorHooks(); h.ProbeTextParity != nil {
+		if ok, detail := h.ProbeTextParity(ctx); !ok {
+			return []models.InspectorFinding{{
+				Fingerprint:       "parity:mtproto_map_audit_text_failed",
+				Severity:          "P0",
+				Category:          "parity",
+				Title:             "MTProto mapAuditMessage 跨端文本回退失败",
+				Summary:           detail,
+				RootCause:         "MTProto mapAuditMessage 未读取历史消息的 content/caption 字段。",
+				AffectedPlatforms: "windows,android,ios",
+				RepairAction:      "",
+				SampleJSON:        mustMarshalSample(map[string]any{"detail": detail}),
+			}}, detail
+		}
+	}
+	return nil, "rest content->text and mtproto mapAuditMessage parity verified"
+}
+
+// Probe 12: reconnect_device_metadata — verifies device display sanitization & reconnect session metadata preservation.
+func (s *Server) probeReconnectDeviceMetadata(ctx context.Context) ([]models.InspectorFinding, string) {
+	dev, plat := SanitizeDeviceDisplay("go1.26.0", "linux", "unknownAndroid")
+	low := strings.ToLower(dev + " " + plat)
+	if strings.Contains(low, "go1.") || strings.Contains(low, "linux") || strings.Contains(low, "unknownandroid") {
+		return []models.InspectorFinding{{
+			Fingerprint:       "auth:device_sanitize_leak",
+			Severity:          "P1",
+			Category:          "auth",
+			Title:             "设备名技术词汇脱敏未生效",
+			Summary:           fmt.Sprintf("SanitizeDeviceDisplay 仍返回技术词汇: device=%q platform=%q", dev, plat),
+			RootCause:         "SanitizeDeviceDisplay 规则不完整。",
+			AffectedPlatforms: "ios,android,windows,web",
+			RepairAction:      "",
+			SampleJSON:        mustMarshalSample(map[string]any{"device": dev, "platform": plat}),
+		}}, "sanitize check failed"
+	}
+	if h := s.getInspectorHooks(); h.ProbeReconnectDeviceMeta != nil {
+		if ok, detail := h.ProbeReconnectDeviceMeta(ctx); !ok {
+			return []models.InspectorFinding{{
+				Fingerprint:       "auth:reconnect_device_meta_loss",
+				Severity:          "P1",
+				Category:          "auth",
+				Title:             "断线重连后设备元数据或平台 API ID 识别异常",
+				Summary:           detail,
+				RootCause:         "重连会话未从 DB/authKeyEntry 回填设备名或 Windows apiID 被误覆盖。",
+				AffectedPlatforms: "windows,android,ios",
+				RepairAction:      "prune_stale_unconfirmed_sessions",
+				SampleJSON:        mustMarshalSample(map[string]any{"detail": detail}),
+			}}, detail
+		}
+	}
+	return nil, "device display sanitization and reconnect metadata retention verified"
+}
+
+// Probe 13: media_oss_cdn_and_assets — checks OSS store connectivity (if configured), CDN signed URLs, and emoji assets.
+func (s *Server) probeMediaOSSCDNAndAssets(ctx context.Context) ([]models.InspectorFinding, string) {
+	var findings []models.InspectorFinding
+	signed := s.SignMediaURL("probe_file_id", "orig")
+	if !strings.Contains(signed, "sig=") || !strings.Contains(signed, "exp=") {
+		findings = append(findings, models.InspectorFinding{
+			Fingerprint:       "media:cdn_signing_broken",
+			Severity:          "P1",
+			Category:          "media",
+			Title:             "媒体 CDN 签名 URL 生成异常",
+			Summary:           "SignMediaURL 未产出有效的 exp/sig 签名参数。",
+			RootCause:         "JWTSecret 或媒体签名配置异常。",
+			AffectedPlatforms: "web,ios,android,windows",
+			RepairAction:      "warm_cdn_media_cache",
+			SampleJSON:        mustMarshalSample(map[string]any{"sample_url": signed}),
+		})
+	}
+	ossStatus := "disabled"
+	if ossStore := s.getMediaOSS(); ossStore != nil {
+		ossStatus = "configured"
+		checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_, _, _, hErr := ossStore.HeadObject(checkCtx, "_health_probe_nonexistent")
+		cancel()
+		if hErr != nil {
+			ossStatus = "error"
+			findings = append(findings, models.InspectorFinding{
+				Fingerprint:       "media:oss_unreachable",
+				Severity:          "P1",
+				Category:          "media",
+				Title:             "媒体 OSS 对象存储连通性检查失败",
+				Summary:           fmt.Sprintf("OSS HEAD 探针失败: %v", hErr),
+				RootCause:         "OSS 凭证、Endpoint 或网络连通性异常。",
+				AffectedPlatforms: "web,ios,android,windows",
+				RepairAction:      "refresh_routes_and_oss_sync",
+				SampleJSON:        mustMarshalSample(map[string]any{"error": hErr.Error()}),
+			})
+		}
+	}
+	emojiStatus := "not_applicable"
+	if wd := strings.TrimSpace(s.cfg.WebDistDir); wd != "" {
+		emojiDir := filepath.Join(wd, "img-apple-64")
+		if info, err := os.Stat(emojiDir); err == nil && info.IsDir() {
+			if entries, rErr := os.ReadDir(emojiDir); rErr == nil && len(entries) > 0 {
+				emojiStatus = fmt.Sprintf("ok(%d)", len(entries))
+			} else {
+				emojiStatus = "empty"
+				findings = append(findings, models.InspectorFinding{
+					Fingerprint:       "assets:emoji_apple64_empty",
+					Severity:          "P2",
+					Category:          "assets",
+					Title:             "Web 端苹果高清表情包目录 (img-apple-64) 为空",
+					Summary:           "WEB_DIST_DIR/img-apple-64 中无表情资源文件，可能导致表情面板退回系统字体。",
+					RootCause:         "前端构建产物未打包 img-apple-64 资源。",
+					AffectedPlatforms: "web",
+					RepairAction:      "",
+					SampleJSON:        mustMarshalSample(map[string]any{"dir": emojiDir}),
+				})
+			}
+		} else {
+			emojiStatus = "missing"
+		}
+	}
+	return findings, fmt.Sprintf("cdn_sign=ok oss=%s emoji=%s", ossStatus, emojiStatus)
+}
+
 // ==================== 7 Strictly Whitelisted Safe Repair Actions ====================
 
 func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun bool) (preview map[string]any, result map[string]any, err error) {
@@ -867,25 +1040,13 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 					}
 				}
 			} else if isVideo {
-				oldStorageKey := mf.StorageKey
+				// P0-5: Keep original mf.StorageKey and mf.SizeBytes immutable for MTProto upload.getFile!
 				unlockKey := lockVideoStorageKey(mf.StorageKey)
-				vres := ProcessUploadedVideo(ctx, s.cfg.MediaDir, blobBaseRel, mf.StorageKey, absPath, mf.FileName, false)
+				vres := ProcessUploadedVideo(ctx, s.cfg.MediaDir, blobBaseRel+"_faststart", mf.StorageKey, absPath, mf.FileName, mf.PosterKey != "")
 				unlockKey()
 				if vres != nil {
-					if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey {
-						mf.StorageKey = vres.StorageKey
-						changed = true
-					}
-					if vres.MimeType != "" && vres.MimeType != mf.MimeType {
-						mf.MimeType = vres.MimeType
-						changed = true
-					}
-					if vres.SizeBytes > 0 && vres.SizeBytes != mf.SizeBytes {
-						mf.SizeBytes = vres.SizeBytes
-						changed = true
-					}
-					if vres.SHA256 != "" && vres.SHA256 != mf.SHA256 {
-						mf.SHA256 = vres.SHA256
+					if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey && vres.StorageKey != mf.TranscodedKey {
+						mf.TranscodedKey = vres.StorageKey
 						changed = true
 					}
 					if vres.Width > 0 && mf.Width <= 0 {
@@ -921,10 +1082,7 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 					s.populateMediaURLs(&mf)
 					s.mediaCache.Put(&mf)
 					BroadcastMediaUpdated(&mf)
-					if oldStorageKey != "" && oldStorageKey != mf.StorageKey {
-						newAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(mf.StorageKey))
-						safeCleanupOldMediaPath(ctx, s.store, oldStorageKey, absPath, mf.StorageKey, newAbs, mf.FileID)
-					}
+					s.SyncMediaFileToOSS(ctx, &mf)
 					updated++
 					continue
 				}
@@ -945,6 +1103,7 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 			s.populateMediaURLs(&mf)
 			s.mediaCache.Put(&mf)
 			BroadcastMediaUpdated(&mf)
+			s.SyncMediaFileToOSS(ctx, &mf)
 			updated++
 		}
 		return preview, map[string]any{"scanned": len(files), "updated": updated, "skipped": skipped, "failed": failed}, nil

@@ -1822,11 +1822,15 @@ addActionHandler('openTelegramLink', async (global, actions, payload): Promise<v
 
   const adaptedPathname = uri.pathname.replace(/^\/?s\//, '');
   const pathname = hostParts.length === 3 ? `${hostParts[0]}/${adaptedPathname}` : adaptedPathname;
-  const [part1, part2, part3] = pathname.split('/').filter(Boolean).map((part) => decodeURI(part));
+  const rawParts = pathname.split('/').filter(Boolean).map((part) => decodeURI(part));
+  const normalizedParts = rawParts[0]?.toLowerCase() === 'u' && rawParts.length >= 2
+    ? rawParts.slice(1)
+    : rawParts;
+  const [part1, part2, part3] = normalizedParts;
   const params = Object.fromEntries(uri.searchParams);
 
   let hash: string | undefined;
-  if (part1 === 'joinchat') {
+  if (part1 === 'joinchat' || part1 === 'join') {
     hash = part2;
   }
 

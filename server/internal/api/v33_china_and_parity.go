@@ -906,6 +906,9 @@ func (s *Server) handleListCommonChats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range groups {
+		s.hydrateGroupMedia(&groups[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
 }
 
@@ -915,6 +918,11 @@ func (s *Server) handleListProfilePhotos(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range photos {
+		if photos[i].URL != "" {
+			photos[i].URL = s.SignMediaURLIfLocal(photos[i].URL)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"photos": photos})
 }
@@ -930,12 +938,13 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		URL              string  `json:"url"`
-		VideoFileID      string  `json:"video_file_id"`
-		AvatarVideoURL   string  `json:"avatar_video_url"`
-		VideoStartTS     float64 `json:"video_start_ts"`
-		VideoEmojiMarkup string  `json:"video_emoji_markup"`
-		IsPrimary        *bool   `json:"is_primary"`
+		URL                string  `json:"url"`
+		VideoFileID        string  `json:"video_file_id"`
+		AvatarVideoURL     string  `json:"avatar_video_url"`
+		VideoStartTS       float64 `json:"video_start_ts"`
+		AvatarVideoStartTS float64 `json:"avatar_video_start_ts"`
+		VideoEmojiMarkup   string  `json:"video_emoji_markup"`
+		IsPrimary          *bool   `json:"is_primary"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -947,11 +956,19 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	photoURL := strings.TrimSpace(req.URL)
 	if photoURL == "" && videoFileID != "" {
-		photoURL = "/api/v1/media/" + videoFileID
+		if mf, err := s.store.GetMediaFile(r.Context(), videoFileID); err == nil && mf != nil && mf.PosterKey != "" {
+			photoURL = "/api/v1/media/" + videoFileID + "/poster"
+		} else {
+			photoURL = "/api/v1/media/" + videoFileID
+		}
 	}
 	if photoURL == "" {
 		writeErr(w, http.StatusBadRequest, "url is required")
 		return
+	}
+	startTS := req.VideoStartTS
+	if startTS == 0 && req.AvatarVideoStartTS > 0 {
+		startTS = req.AvatarVideoStartTS
 	}
 	isPrimary := true
 	if req.IsPrimary != nil {
@@ -962,7 +979,7 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		UserUID:          uid,
 		URL:              photoURL,
 		VideoFileID:      videoFileID,
-		VideoStartTS:     req.VideoStartTS,
+		VideoStartTS:     startTS,
 		VideoEmojiMarkup: strings.TrimSpace(req.VideoEmojiMarkup),
 		IsPrimary:        isPrimary,
 	}
@@ -972,10 +989,13 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	if isPrimary {
 		if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
+			s.hydrateUserMedia(r.Context(), freshUser)
 			s.broadcastUserUpdated(r.Context(), freshUser)
 		}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"photo": ph})
+	phOut := *ph
+	phOut.URL = s.SignMediaURLIfLocal(phOut.URL)
+	writeJSON(w, http.StatusCreated, map[string]any{"photo": &phOut})
 }
 
 func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Request) {
@@ -994,10 +1014,22 @@ func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusNotFound, "头像不存在")
 		return
 	}
-	if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
+	var freshUser *models.User
+	if u, err := s.store.GetUserByUID(r.Context(), uid); err == nil && u != nil {
+		s.hydrateUserMedia(r.Context(), u)
+		freshUser = u
 		s.broadcastUserUpdated(r.Context(), freshUser)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "avatar_url": url})
+	resp := map[string]any{"ok": true, "avatar_url": s.SignMediaURLIfLocal(url)}
+	if freshUser != nil {
+		resp["user"] = freshUser
+		if freshUser.HasVideoAvatar {
+			resp["avatar_video_url"] = freshUser.AvatarVideoURL
+			resp["video_file_id"] = freshUser.VideoFileID
+			resp["has_video_avatar"] = true
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request) {
@@ -1016,10 +1048,17 @@ func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if freshUser, err := s.store.GetUserByUID(r.Context(), uid); err == nil && freshUser != nil {
+	var freshUser *models.User
+	if u, err := s.store.GetUserByUID(r.Context(), uid); err == nil && u != nil {
+		s.hydrateUserMedia(r.Context(), u)
+		freshUser = u
 		s.broadcastUserUpdated(r.Context(), freshUser)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "avatar_url": nextAvatar})
+	resp := map[string]any{"ok": true, "avatar_url": s.SignMediaURLIfLocal(nextAvatar)}
+	if freshUser != nil {
+		resp["user"] = freshUser
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
@@ -1850,6 +1889,10 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 	if err != nil || mf == nil {
 		return "", false, fmt.Errorf("audio file metadata not found")
 	}
+	const maxTranscribeAudioBytes = 20 << 20
+	if mf.SizeBytes > maxTranscribeAudioBytes {
+		return "", false, fmt.Errorf("语音文件过大（超过 20MB），暂不支持转文字")
+	}
 	mediaDir := s.cfg.MediaDir
 	if mediaDir == "" {
 		mediaDir = "./media"
@@ -1866,8 +1909,19 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 		return "", false, fmt.Errorf("invalid audio storage path")
 	}
 	audioBytes, err := os.ReadFile(absFull)
+	if err != nil && os.IsNotExist(err) {
+		if ossStore := s.getMediaOSS(); ossStore != nil {
+			if data, oErr := ossStore.ReadRange(ctx, mf.StorageKey, 0, maxTranscribeAudioBytes); oErr == nil && len(data) > 0 {
+				audioBytes = data
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		return "", false, fmt.Errorf("failed to read audio file")
+	}
+	if len(audioBytes) > maxTranscribeAudioBytes {
+		return "", false, fmt.Errorf("语音文件过大（超过 20MB），暂不支持转文字")
 	}
 	mimeType := mf.MimeType
 	if !strings.HasPrefix(strings.ToLower(mimeType), "audio/") {
@@ -1886,6 +1940,12 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 
 func (s *Server) handleTranscribeMessage(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if claims != nil && !models.IsAdminRole(claims.Role) {
+		if !allowSlidingWindowRate(&s.transcribeRateMu, &s.transcribeRateMap, claims.UID, 20, time.Minute) {
+			writeErr(w, http.StatusTooManyRequests, "语音转文字请求过于频繁，请稍后再试")
+			return
+		}
+	}
 	msgID := strings.TrimSpace(chi.URLParam(r, "id"))
 	if msgID == "" {
 		writeErr(w, http.StatusBadRequest, "message id is required")

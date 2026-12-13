@@ -2,6 +2,7 @@
 
 .EmojiButton {
   cursor: var(--custom-cursor, pointer);
+  position: relative;
 
   display: inline-flex;
   align-items: center;
@@ -35,6 +36,24 @@
   & > img {
     width: 2rem;
     height: 2rem;
+  }
+
+  & > .emoji-native-fallback {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    font-size: 1.625rem;
+    line-height: 1;
+    user-select: none;
+  }
+
+  & > .emoji-img-loading {
+    pointer-events: none;
+    position: absolute;
+    inset: 0.125rem;
+    opacity: 0;
   }
 
   & > .custom-emoji {

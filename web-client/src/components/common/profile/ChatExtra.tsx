@@ -479,11 +479,36 @@ const ChatExtra = ({
             multiline
             narrow
             ripple
+            rightElement={user?.isSelf && !activeUsernames?.length ? (
+              <Button
+                round
+                size="smaller"
+                color="translucent"
+                ariaLabel={lang('QrCodeTitle')}
+                onClick={handleOpenQrCode}
+              >
+                <QrIcon />
+              </Button>
+            ) : undefined}
             onClick={handlePhoneClick}
             style={createVtnStyle('phone')}
           >
             <span className="title" dir={lang.isRtl ? 'rtl' : undefined}>{formattedNumber}</span>
             <span className="subtitle">{lang('Phone')}</span>
+          </ListItem>
+        )}
+        {!formattedNumber?.length && user?.isSelf && !activeUsernames?.length && (
+          <ListItem
+            icon="link"
+            iconBg="blue"
+            multiline
+            narrow
+            ripple
+            rightElement={<QrIcon />}
+            onClick={handleOpenQrCode}
+          >
+            <span className="title">{lang('QrCodeTitle')}</span>
+            <span className="subtitle">分享我的名片二维码</span>
           </ListItem>
         )}
         {activeUsernames && renderUsernames(activeUsernames)}

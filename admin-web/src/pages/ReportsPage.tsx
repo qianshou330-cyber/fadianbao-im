@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Flag,
   CheckCircle2,
@@ -9,10 +9,13 @@ import {
   Clock,
   MessageSquareWarning,
   UserX,
+  AlertCircle,
+  AlertTriangle,
 } from 'lucide-react';
 import { AdminApiClient, ModerationReport } from '../api';
 
 type StatusFilter = 'pending' | 'resolved' | 'dismissed' | 'all';
+type ResolveAction = 'dismiss' | 'delete_message' | 'ban_user' | 'delete_and_ban';
 
 const REASON_LABELS: Record<string, string> = {
   spam: '垃圾广告',
@@ -33,25 +36,72 @@ const RESOLUTION_LABELS: Record<string, string> = {
   delete_and_ban: '已删消息并封禁账号',
 };
 
+const ACTION_CONFIRM_META: Record<
+  Exclude<ResolveAction, 'dismiss'>,
+  { title: string; confirmLabel: string; desc: (rep: ModerationReport) => string; danger: boolean }
+> = {
+  delete_message: {
+    title: '确认全端删除违规消息',
+    confirmLabel: '确认删消息',
+    desc: (rep) =>
+      `将立即在全端撤回/删除消息 #${(rep.message_id || '').slice(0, 12)}（对象：${rep.target_name || rep.target_uid || rep.channel_id || '—'}），操作不可撤销。`,
+    danger: false,
+  },
+  ban_user: {
+    title: '确认封禁账号并强制踢下线',
+    confirmLabel: '确认封禁',
+    desc: (rep) =>
+      `将立即封禁账号「${rep.target_name || rep.target_uid || '—'}」并踢出其所有在线设备会话，是否继续？`,
+    danger: true,
+  },
+  delete_and_ban: {
+    title: '确认删除违规消息并封禁账号',
+    confirmLabel: '确认删消息并封禁',
+    desc: (rep) =>
+      `将同时全端删除涉事消息 #${(rep.message_id || '').slice(0, 12)}，并立即封禁账号「${rep.target_name || rep.target_uid || '—'}」且强制踢下线，是否继续？`,
+    danger: true,
+  },
+};
+
 export default function ReportsPage({ client }: { client: AdminApiClient }) {
   const [status, setStatus] = useState<StatusFilter>('pending');
   const [reports, setReports] = useState<ModerationReport[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [confirmTarget, setConfirmTarget] = useState<{
+    rep: ModerationReport;
+    action: Exclude<ResolveAction, 'dismiss'>;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    window.setTimeout(() => setToast(''), 3000);
+    setErrorMsg('');
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast('');
+      toastTimerRef.current = null;
+    }, 3500);
   };
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+  }, []);
 
   const load = async (nextStatus: StatusFilter = status) => {
     setLoading(true);
+    setErrorMsg('');
     try {
       const res = await client.listReports(nextStatus);
       setReports(res.reports || []);
     } catch (err) {
-      showToast(`加载失败：${err instanceof Error ? err.message : '未知错误'}`);
+      setErrorMsg(`加载失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
       setLoading(false);
     }
@@ -61,17 +111,17 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
     void load(status);
   }, [client, status]);
 
-  const handleResolve = async (
-    rep: ModerationReport,
-    action: 'dismiss' | 'delete_message' | 'ban_user' | 'delete_and_ban',
-  ) => {
+  const handleResolve = async (rep: ModerationReport, action: ResolveAction) => {
     setBusyId(rep.report_id);
+    setErrorMsg('');
     try {
       await client.resolveReport(rep.report_id, action, `管理员处置: ${RESOLUTION_LABELS[action] || action}`);
+      setConfirmTarget(null);
       showToast(`举报 ${rep.report_id} ${RESOLUTION_LABELS[action] || '已处置'}`);
       await load(status);
     } catch (err) {
-      showToast(`处置失败：${err instanceof Error ? err.message : '未知错误'}`);
+      setConfirmTarget(null);
+      setErrorMsg(`处置失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
       setBusyId(null);
     }
@@ -107,6 +157,13 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
         </button>
       </div>
 
+      {errorMsg && (
+        <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-sm">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       {toast && (
         <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-200 text-sm">
           <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
@@ -115,7 +172,7 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
       )}
 
       {/* Filter Bar */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {statusTabs.map((t) => (
           <button
             key={t.key}
@@ -225,8 +282,8 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
                     {rep.message_id && (
                       <button
                         disabled={busy}
-                        onClick={() => void handleResolve(rep, 'delete_message')}
-                        className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        onClick={() => setConfirmTarget({ rep, action: 'delete_message' })}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         全端删消息
@@ -235,8 +292,8 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
                     {rep.target_uid && (
                       <button
                         disabled={busy}
-                        onClick={() => void handleResolve(rep, 'ban_user')}
-                        className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        onClick={() => setConfirmTarget({ rep, action: 'ban_user' })}
+                        className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <Ban className="w-3.5 h-3.5" />
                         封禁并踢下线
@@ -245,8 +302,8 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
                     {rep.message_id && rep.target_uid && (
                       <button
                         disabled={busy}
-                        onClick={() => void handleResolve(rep, 'delete_and_ban')}
-                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        onClick={() => setConfirmTarget({ rep, action: 'delete_and_ban' })}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <UserX className="w-3.5 h-3.5" />
                         删消息并封禁
@@ -255,7 +312,7 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
                     <button
                       disabled={busy}
                       onClick={() => void handleResolve(rep, 'dismiss')}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ml-auto"
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ml-auto disabled:opacity-50"
                     >
                       <ShieldX className="w-3.5 h-3.5" />
                       驳回忽略
@@ -276,6 +333,50 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Destructive Report Action Confirmation Modal */}
+      {confirmTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#111318] border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2 text-rose-400 font-semibold text-sm">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {ACTION_CONFIRM_META[confirmTarget.action].title}
+            </div>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {ACTION_CONFIRM_META[confirmTarget.action].desc(confirmTarget.rep)}
+            </p>
+            {confirmTarget.rep.message_snippet && (
+              <div className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 break-words">
+                涉事快照：{confirmTarget.rep.message_snippet}
+              </div>
+            )}
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={busyId === confirmTarget.rep.report_id}
+                onClick={() => setConfirmTarget(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={busyId === confirmTarget.rep.report_id}
+                onClick={() => void handleResolve(confirmTarget.rep, confirmTarget.action)}
+                className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-50 ${
+                  ACTION_CONFIRM_META[confirmTarget.action].danger
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : 'bg-amber-600 hover:bg-amber-500'
+                }`}
+              >
+                {busyId === confirmTarget.rep.report_id
+                  ? '执行中…'
+                  : ACTION_CONFIRM_META[confirmTarget.action].confirmLabel}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

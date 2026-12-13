@@ -26,6 +26,8 @@ import {
   UserCog,
   Copy,
   Check,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { copyTextToClipboard } from '../api';
 import type {
@@ -484,6 +486,11 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
   const [renameValue, setRenameValue] = useState('');
   const [renameLock, setRenameLock] = useState(true);
   const [unlockRow, setUnlockRow] = useState<AdminUserCRMRow | null>(null);
+  const [resetPwdRow, setResetPwdRow] = useState<AdminUserCRMRow | null>(null);
+  const [resetPwdValue, setResetPwdValue] = useState('');
+  const [resetPwdVisible, setResetPwdVisible] = useState(false);
+  const [resetPwdError, setResetPwdError] = useState('');
+  const [roleConfirmRow, setRoleConfirmRow] = useState<AdminUserCRMRow | null>(null);
 
   // edit drawer
   const [editRow, setEditRow] = useState<AdminUserCRMRow | null>(null);
@@ -738,20 +745,50 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
     if (ok) setUnlockRow(null);
   };
 
-  const resetPassword = async (u: AdminUserCRMRow) => {
-    const np = window.prompt(`为 ${u.username} 设置新密码（至少 6 位）：`);
-    if (!np || np.length < 6) return;
-    await patchUser(u, { new_password: np }, `已重置 @${u.username} 的登录密码`);
+  const resetPassword = (u: AdminUserCRMRow) => {
+    setResetPwdRow(u);
+    setResetPwdValue('');
+    setResetPwdVisible(false);
+    setResetPwdError('');
   };
 
-  const toggleAdmin = async (u: AdminUserCRMRow) => {
+  const submitResetPassword = async () => {
+    if (!resetPwdRow) return;
+    const np = resetPwdValue.trim();
+    if (np.length < 6) {
+      setResetPwdError('新密码长度至少需要 6 位字符');
+      return;
+    }
+    setResetPwdError('');
+    setBusy(true);
+    const ok = await patchUser(resetPwdRow, { new_password: np }, `已重置 @${resetPwdRow.username} 的登录密码`);
+    setBusy(false);
+    if (ok) {
+      setResetPwdRow(null);
+      setResetPwdValue('');
+    }
+  };
+
+  const toggleAdmin = (u: AdminUserCRMRow) => {
     if (u.role === 'super_admin') return;
-    const nextRole = u.role === 'admin' ? 'member' : 'admin';
-    await patchUser(
-      u,
+    setRoleConfirmRow(u);
+  };
+
+  const submitToggleAdmin = async () => {
+    if (!roleConfirmRow || roleConfirmRow.role === 'super_admin') return;
+    const nextRole = roleConfirmRow.role === 'admin' ? 'member' : 'admin';
+    setBusy(true);
+    const ok = await patchUser(
+      roleConfirmRow,
       { role: nextRole },
-      nextRole === 'admin' ? `已将 @${u.username} 升级为管理员` : `已将 @${u.username} 降级为普通成员`,
+      nextRole === 'admin'
+        ? `已将 @${roleConfirmRow.username} 升级为管理员`
+        : `已将 @${roleConfirmRow.username} 降级为普通成员`,
     );
+    setBusy(false);
+    if (ok) {
+      setRoleConfirmRow(null);
+    }
   };
 
   const deleteUser = async (u: AdminUserCRMRow) => {
@@ -1065,7 +1102,12 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
               <button
                 type="button"
                 aria-label="清空输入"
-                onClick={() => setQueryInput('')}
+                onClick={() => {
+                  setQueryInput('');
+                  setPage(1);
+                  setSelected(new Map());
+                  setFilter((f) => ({ ...f, q: '' }));
+                }}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md text-slate-500 hover:text-white hover:bg-slate-800 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -1621,6 +1663,114 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
           <div>
             确定为 <span className="text-white font-semibold">{unlockRow.nickname || unlockRow.username}（@{unlockRow.username}）</span>{' '}
             解锁吗？解锁后对方可以再自主修改 1 次用户名，改完后会自动重新锁定。
+          </div>
+        </ModalShell>
+      )}
+
+      {resetPwdRow && (
+        <ModalShell
+          testId="crm-modal-reset-password"
+          title="重置登录密码"
+          icon={<KeyRound className="w-5 h-5 text-sky-400" />}
+          onClose={() => setResetPwdRow(null)}
+          footer={
+            <>
+              <button
+                type="button"
+                onClick={() => setResetPwdRow(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="reset-password-confirm"
+                disabled={busy}
+                onClick={() => void submitResetPassword()}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-40"
+              >
+                {busy ? '提交中…' : '确认重置密码'}
+              </button>
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <div>
+              为 <span className="text-white font-semibold">{resetPwdRow.nickname || resetPwdRow.username}（@{resetPwdRow.username}）</span>{' '}
+              设置新登录密码（至少 6 位字符）：
+            </div>
+            <div className="relative">
+              <input
+                type={resetPwdVisible ? 'text' : 'password'}
+                autoFocus
+                value={resetPwdValue}
+                onChange={(e) => {
+                  setResetPwdValue(e.target.value);
+                  if (resetPwdError) setResetPwdError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submitResetPassword();
+                }}
+                placeholder="请输入至少 6 位新密码"
+                className="w-full px-3.5 py-2 pr-10 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                aria-label={resetPwdVisible ? '隐藏密码' : '显示密码'}
+                onClick={() => setResetPwdVisible((v) => !v)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-white cursor-pointer"
+              >
+                {resetPwdVisible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            {resetPwdError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs">
+                {resetPwdError}
+              </div>
+            )}
+          </div>
+        </ModalShell>
+      )}
+
+      {roleConfirmRow && (
+        <ModalShell
+          testId="crm-modal-toggle-admin"
+          title={roleConfirmRow.role === 'admin' ? '确认降级为普通成员' : '确认升级为管理员'}
+          icon={<Shield className="w-5 h-5 text-amber-400" />}
+          onClose={() => setRoleConfirmRow(null)}
+          footer={
+            <>
+              <button
+                type="button"
+                onClick={() => setRoleConfirmRow(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="toggle-admin-confirm"
+                disabled={busy}
+                onClick={() => void submitToggleAdmin()}
+                className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-40 ${
+                  roleConfirmRow.role === 'admin'
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : 'bg-indigo-600 hover:bg-indigo-500'
+                }`}
+              >
+                {busy ? '处理中…' : roleConfirmRow.role === 'admin' ? '确认降级' : '确认升级为管理员'}
+              </button>
+            </>
+          }
+        >
+          <div>
+            确定要将{' '}
+            <span className="text-white font-semibold">
+              {roleConfirmRow.nickname || roleConfirmRow.username}（@{roleConfirmRow.username}）
+            </span>{' '}
+            {roleConfirmRow.role === 'admin'
+              ? '降级为普通成员吗？降级后将立即失去管理后台权限与管理员豁免标识。'
+              : '升级为管理员吗？升级后将拥有管理权限并自动豁免普通成员限制。'}
           </div>
         </ModalShell>
       )}

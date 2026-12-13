@@ -641,6 +641,7 @@ class FdbClient {
       || path.includes('/auth/register')
       || path.includes('/auth/sms/send')
       || path.includes('/auth/sms/login-or-register')
+      || path.includes('/auth/qr')
       || path.includes('/auth/logout');
 
     const isExplicitAccountBanOrFreeze = rawResp.status === 403
@@ -782,6 +783,7 @@ class FdbClient {
     poster?: Blob,
     onProgress?: (fraction: number) => void,
     abortSignal?: AbortSignal,
+    extraFields?: Record<string, string | number | undefined>,
   ): Promise<GoUploadedMedia> {
     this.syncFromStorageIfNeeded();
     const buildFd = () => {
@@ -793,6 +795,13 @@ class FdbClient {
       }
       if (poster) {
         fd.append('poster', poster, 'poster.jpg');
+      }
+      if (extraFields) {
+        for (const [k, v] of Object.entries(extraFields)) {
+          if (v !== undefined && v !== null && String(v).trim() !== '') {
+            fd.append(k, String(v));
+          }
+        }
       }
       return fd;
     };
@@ -1097,6 +1106,92 @@ class FdbClient {
     return res.user;
   }
 
+  public async createQrLoginToken(serverUrl?: string): Promise<{
+    token: string;
+    qr_url?: string;
+    expires_at?: number;
+    expires_in?: number;
+  }> {
+    const body = JSON.stringify({
+      install_id: getOrCreateInstallId(),
+      platform: getPlatformTag(),
+      device_name: isTauriRuntime() ? '发电报桌面端' : '发电报网页端',
+    });
+    try {
+      return await this.apiFetch<{
+        token: string;
+        qr_url?: string;
+        expires_at?: number;
+        expires_in?: number;
+      }>('/api/v1/auth/qr/create', { method: 'POST', body }, serverUrl);
+    } catch (err) {
+      if (err instanceof FdbApiError && err.status === 404) {
+        return this.apiFetch<{
+          token: string;
+          qr_url?: string;
+          expires_at?: number;
+          expires_in?: number;
+        }>('/api/v1/auth/qr', { method: 'POST', body }, serverUrl);
+      }
+      throw err;
+    }
+  }
+
+  public async pollQrLoginStatus(token: string, serverUrl?: string): Promise<{
+    status: string;
+    user?: GoUser;
+  }> {
+    let res: {
+      status?: string;
+      token?: string;
+      session_id?: string;
+      user?: GoUser;
+      settings?: any;
+    };
+    try {
+      res = await this.apiFetch(
+        `/api/v1/auth/qr/status?token=${encodeURIComponent(token)}`,
+        { method: 'GET' },
+        serverUrl,
+      );
+    } catch (err) {
+      if (err instanceof FdbApiError && err.status === 404) {
+        res = await this.apiFetch(
+          `/api/v1/auth/qr/${encodeURIComponent(token)}`,
+          { method: 'GET' },
+          serverUrl,
+        );
+      } else {
+        throw err;
+      }
+    }
+
+    const status = String(res?.status || 'pending').toLowerCase();
+    if (
+      (status === 'authorized' || status === 'confirmed' || status === 'success' || status === 'approved')
+      && res?.token
+      && res?.user
+    ) {
+      this.isSigningOut = false;
+      this.voluntaryLogoutInFlight = false;
+      if (serverUrl) {
+        setServerBaseUrl(serverUrl);
+      }
+      fdbFeatureFlags.setCurrentRole(res.user.role);
+      if (res.settings) {
+        if (res.settings.anti_recall_policy) {
+          this.antiRecallPolicy = res.settings.anti_recall_policy;
+        }
+        fdbFeatureFlags.applyServerSettings(res.settings);
+      }
+      this.saveAuthToStorage(res.token, res.user, res.session_id);
+      this.finishAuthenticatedBootstrap(res.user);
+      return { status: 'authorized', user: res.user };
+    }
+
+    return { status };
+  }
+
   private finishAuthenticatedBootstrap(user: GoUser, isReconnecting = false) {
     this.isSigningOut = false;
     this.usersByUid.set(user.uid, user);
@@ -1177,9 +1272,16 @@ class FdbClient {
       has_video_avatar: patch.has_video_avatar !== undefined
         ? patch.has_video_avatar
         : (patch.avatar_video_url === '' ? false : existing?.has_video_avatar),
-      avatar_video_start_ts: patch.avatar_video_start_ts !== undefined
-        ? patch.avatar_video_start_ts
-        : existing?.avatar_video_start_ts,
+      video_start_ts: patch.video_start_ts !== undefined
+        ? patch.video_start_ts
+        : (patch.avatar_video_start_ts !== undefined
+          ? patch.avatar_video_start_ts
+          : (patch.avatar_video_url === '' ? 0 : (existing?.video_start_ts ?? existing?.avatar_video_start_ts))),
+      avatar_video_start_ts: patch.video_start_ts !== undefined
+        ? patch.video_start_ts
+        : (patch.avatar_video_start_ts !== undefined
+          ? patch.avatar_video_start_ts
+          : (patch.avatar_video_url === '' ? 0 : (existing?.avatar_video_start_ts ?? existing?.video_start_ts))),
       bio: patch.bio !== undefined ? patch.bio : (existing?.bio || ''),
       role: patch.role ?? existing?.role ?? 'member',
       status: (patch as GoUser).status ?? (existing as GoUser | undefined)?.status ?? 'active',
@@ -2146,13 +2248,15 @@ class FdbClient {
     const isNewSender = Boolean(evt.from_uid && !this.usersByUid.has(evt.from_uid));
     if (evt.from_uid && (isNewSender || payload.auto_added_friend)) {
       const existingUser = this.usersByUid.get(evt.from_uid);
-      const stub: GoUser = existingUser || {
-        uid: evt.from_uid,
-        username: payload.from_username || evt.from_uid,
-        nickname: payload.from_name || evt.from_uid,
-        role: 'member',
-        online: true,
-      };
+      const stub: GoUser = existingUser
+        ? { ...existingUser, role: existingUser.role || 'member' }
+        : {
+          uid: evt.from_uid,
+          username: payload.from_username || evt.from_uid,
+          nickname: payload.from_name || evt.from_uid,
+          role: 'member',
+          online: true,
+        };
       this.usersByUid.set(evt.from_uid, stub);
       const { user, fullInfo } = mapGoUserToApiUser(stub, this.currentUser?.uid);
       if (payload.auto_added_friend) {

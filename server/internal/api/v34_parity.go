@@ -546,11 +546,16 @@ func (s *Server) handleResolveGroupUsername(w http.ResponseWriter, r *http.Reque
 	}
 	username := strings.TrimPrefix(strings.TrimSpace(chi.URLParam(r, "username")), "@")
 	g, err := s.store.GetGroupByPublicUsername(r.Context(), username)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "未找到该公开群组或频道")
+	if err != nil || g == nil {
+		if r.URL.Query().Get("strict") == "1" {
+			writeErr(w, http.StatusNotFound, "未找到该公开群组或频道")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"group": nil, "found": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+	s.hydrateGroupMedia(g)
+	writeJSON(w, http.StatusOK, map[string]any{"group": g, "found": true})
 }
 
 func (s *Server) handleSetGroupUsername(w http.ResponseWriter, r *http.Request) {
@@ -1273,8 +1278,15 @@ func (s *Server) handleSubscribeWebPush(w http.ResponseWriter, r *http.Request) 
 	if authSecret == "" {
 		authSecret = strings.TrimSpace(req.Keys.Auth)
 	}
+	ep := strings.TrimSpace(req.Endpoint)
+	if !s.hasCustomWebPushClient() {
+		if err := validateWebPushEndpoint(ep); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	sub := &models.WebPushSubscription{
-		Endpoint:   strings.TrimSpace(req.Endpoint),
+		Endpoint:   ep,
 		UserUID:    claims.UID,
 		P256DH:     p256dh,
 		AuthSecret: authSecret,

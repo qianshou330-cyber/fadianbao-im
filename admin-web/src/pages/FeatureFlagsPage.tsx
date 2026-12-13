@@ -230,14 +230,27 @@ export default function FeatureFlagsPage({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const savingRef = useRef(false);
-  const [toast, setToast] = useState('');
+  const toastTimerRef = useRef<number | null>(null);
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const isBusy = loading || savingKey !== null;
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast(''), 3000);
+  const showToast = (text: string, type: 'ok' | 'err' = 'ok') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ type, text });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, type === 'err' ? 5000 : 3000);
   };
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+  }, []);
 
   const load = async () => {
     setLoading(true);
@@ -295,32 +308,29 @@ export default function FeatureFlagsPage({
     setAntiRecallMode(effectiveAntiRecallMode);
     setAdminBypass(nextBypass);
     try {
-      const {
-        sms_password: _ignoreSmsPassword,
-        sms_password_configured: _ignoreSmsConfigured,
-        ...baseSettings
-      } = settings || {
-        registration_mode: 'open',
-        anti_recall_policy: 'all_users',
-        broadcast_policy: 'all_users',
-      };
+      const currentAntiRecallPolicy = settings?.anti_recall_policy;
       // Normalize anti_recall_policy when anti-recall protection is active so backend does not ignore it
       const normalizedAntiRecallPolicy =
         (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
-        (!baseSettings.anti_recall_policy || baseSettings.anti_recall_policy === 'disabled')
+        (!currentAntiRecallPolicy || currentAntiRecallPolicy === 'disabled')
           ? 'all_users'
-          : baseSettings.anti_recall_policy;
-      const res = await client.updateSettings({
-        ...baseSettings,
-        anti_recall_policy: normalizedAntiRecallPolicy,
+          : currentAntiRecallPolicy;
+      // Send partial PATCH with ONLY FeatureFlagsPage-owned fields so PoliciesPage fields are never overwritten
+      const patchPayload: Partial<SystemSettings> = {
         voice_call_policy: effectiveVoicePolicy,
         anti_recall_mode: effectiveAntiRecallMode,
         admin_bypass_flags: nextBypass,
         features: syncedFlags,
-        translate_api_url: translateOverride ? translateOverride.translate_api_url : translateUrl,
-        translate_api_key: translateOverride ? translateOverride.translate_api_key : translateKey,
-        translate_model: translateOverride ? translateOverride.translate_model : translateModel,
-      });
+      };
+      if (normalizedAntiRecallPolicy) {
+        patchPayload.anti_recall_policy = normalizedAntiRecallPolicy;
+      }
+      if (translateOverride) {
+        patchPayload.translate_api_url = translateOverride.translate_api_url;
+        patchPayload.translate_api_key = translateOverride.translate_api_key;
+        patchPayload.translate_model = translateOverride.translate_model;
+      }
+      const res = await client.updateSettings(patchPayload);
       const returnedPolicy = resolveVoiceCallPolicy(res.settings);
       const returnedAntiRecall = resolveAntiRecallMode(res.settings);
       setSettings(res.settings);
@@ -336,9 +346,9 @@ export default function FeatureFlagsPage({
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
-      showToast(`${label} — 已实时推送至 Web / EXE / Android / iOS 全部在线客户端`);
+      showToast(`${label} — 已实时推送至 Web / EXE / Android / iOS 全部在线客户端`, 'ok');
     } catch (err) {
-      showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`);
+      showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`, 'err');
       await load();
     } finally {
       savingRef.current = false;
@@ -547,9 +557,19 @@ export default function FeatureFlagsPage({
       </div>
 
       {toast && (
-        <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-200 text-sm">
-          <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
-          <span>{toast}</span>
+        <div
+          className={`flex items-center gap-2 px-4 py-3 rounded-xl text-sm border ${
+            toast.type === 'err'
+              ? 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+              : 'bg-sky-500/15 border-sky-500/30 text-sky-200'
+          }`}
+        >
+          {toast.type === 'err' ? (
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+          )}
+          <span>{toast.text}</span>
         </div>
       )}
 

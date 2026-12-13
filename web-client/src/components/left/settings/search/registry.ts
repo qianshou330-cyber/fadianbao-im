@@ -281,20 +281,6 @@ export const SETTINGS_SEARCH_SECTIONS: SettingsSearchSection[] = [
 ];
 
 export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
-  ...buildEntries(SettingsScreens.Main, ['WalletMenuItem'], {
-    requires: 'isWalletAvailable', icon: 'gram-filled', iconBg: 'blue',
-  }),
-  ...buildEntries(SettingsScreens.Main, ['TelegramPremium'], {
-    requires: 'canBuyPremium', icon: 'star', iconBg: 'premium',
-  }),
-  ...buildEntries(SettingsScreens.Main, ['MenuStars'], { icon: 'stars-filled', iconBg: 'orange' }),
-  ...buildEntries(SettingsScreens.Main, ['GramEarnings'], { icon: 'earnings', iconBg: 'blue' }),
-  ...buildEntries(SettingsScreens.Main, ['MenuSendGift'], {
-    requires: 'isGiveawayAvailable', icon: 'gift-filled', iconBg: 'orange',
-  }),
-  ...buildEntries(SettingsScreens.Main, ['AskAQuestion'], { icon: 'support-filled', iconBg: 'red' }),
-  ...buildEntries(SettingsScreens.Main, ['MenuTelegramFaq'], { icon: 'help-filled', iconBg: 'blue' }),
-  ...buildEntries(SettingsScreens.Main, ['MenuPrivacyPolicy'], { icon: 'privacy-policy-filled', iconBg: 'green' }),
   ...buildEntries(SettingsScreens.Main, ['LogOutTitle'], {
     keywordsKey: 'SettingsKeywordsLogOut', icon: 'logout', iconBg: 'gray',
   }),
@@ -371,7 +357,7 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
   ...buildEntries(SettingsScreens.ActiveWebsites, ['WebSessionsTitle', 'AuthSessionsLogOutApplications']),
 
   ...buildEntries(SettingsScreens.Privacy, [
-    'PrivacyTitle', 'SettingsWindowSystem', 'SettingsTitleChatName', 'DeleteMyAccount', 'DeleteAccountIfAwayFor',
+    'PrivacyTitle', 'SettingsWindowSystem', 'SettingsTitleChatName',
   ]),
   ...buildEntries(SettingsScreens.Privacy, ['SettingsSensitiveTitle', 'SettingsSensitiveDisableFiltering'], {
     requires: 'canChangeSensitive',
@@ -391,15 +377,7 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     ...buildEntries(screen, ['P2PEverybody', 'P2PContacts', 'P2PNobody']),
   ]),
   ...buildEntries(SettingsScreens.PrivacyLastSeen, ['HideReadTime'], { requires: 'canHideReadTime' }),
-  ...buildEntries(SettingsScreens.PrivacyGifts, [
-    'PrivacyDisplayGiftsButton', 'PrivacyAcceptedGiftTitle', 'PrivacyGiftLimitedEdition', 'PrivacyGiftUnlimited',
-    'PrivacyGiftUnique', 'PrivacyGiftPremiumSubscription',
-  ]),
   ...buildEntries(SettingsScreens.PrivacyPhoneCall, ['PrivacyP2P']),
-  ...buildEntries(SettingsScreens.PrivacyMessages, ['PrivacyMessagesTitle'], { isSectionHeader: true }),
-  ...buildEntries(SettingsScreens.PrivacyMessages, [
-    'P2PEverybody', 'PrivacyMessagesContactsAndPremium', 'PrivacyChargeForMessages',
-  ]),
 
   ...buildEntries(SettingsScreens.AutoDeleteMessages, [
     'SetAutoDeleteTimer', 'SettingsItemPrivacyOff', 'SetCustomTime',

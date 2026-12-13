@@ -168,6 +168,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
   // Delete modal state
   const [deleteTarget, setDeleteTarget] = useState<AdminMiniApp | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -314,9 +315,15 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
     }
 
     const wsUpstream = (form.ws_upstream_url || '').trim();
-    if (form.ws_relay_enabled && wsUpstream && !/^wss?:\/\/\S+/i.test(wsUpstream)) {
-      setFormError('企业游戏服 WS 地址需以 wss:// 或 ws:// 开头');
-      return;
+    if (form.ws_relay_enabled) {
+      if (!wsUpstream) {
+        setFormError('开启企业游戏服 WS 中继时，必须填写上游 WS 地址（ws:// 或 wss://）');
+        return;
+      }
+      if (!/^wss?:\/\/\S+/i.test(wsUpstream)) {
+        setFormError('企业游戏服 WS 地址需以 wss:// 或 ws:// 开头');
+        return;
+      }
     }
 
     const wsMaxConns = Math.max(1, Math.min(50000, Math.round(Number(form.ws_max_conns) || 500)));
@@ -485,13 +492,17 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
+    setDeleteError('');
     try {
       await client.deleteMiniApp(deleteTarget.id);
       showToast(`已删除小程序「${deleteTarget.title}」`);
       setDeleteTarget(null);
+      setDeleteError('');
       await load();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '删除失败');
+      const msg = err instanceof Error ? err.message : '删除失败';
+      setDeleteError(msg);
+      setErrorMsg(msg);
     } finally {
       setDeleting(false);
     }
@@ -848,7 +859,10 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setDeleteTarget(app)}
+                        onClick={() => {
+                          setDeleteError('');
+                          setDeleteTarget(app);
+                        }}
                         title="删除小程序"
                         className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-rose-400 cursor-pointer"
                       >
@@ -1093,7 +1107,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                     type="url"
                     value={form.fallback_url || ''}
                     onChange={(e) => setForm((prev) => ({ ...prev, fallback_url: e.target.value }))}
-                    placeholder="https://app.aiwl2027.com/miniapps/your-app/v1/index.html"
+                    placeholder="https://cdn.example.com/miniapps/your-app/v1/index.html"
                     className="w-full px-3 py-2 bg-[#0B0D11] border border-slate-800 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-teal-500"
                   />
                 </div>
@@ -1528,11 +1542,20 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
             <p className="text-sm text-slate-300 leading-relaxed">
               确定要删除小程序「<span className="text-white font-semibold">{deleteTarget.title}</span>」吗？删除后，所有客户端的左侧菜单与附件菜单将同步移除该入口。
             </p>
+            {deleteError && (
+              <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
             <div className="flex justify-end gap-2.5">
               <button
                 type="button"
                 disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => {
+                  setDeleteError('');
+                  setDeleteTarget(null);
+                }}
                 className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
               >
                 取消

@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.2';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.3';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.2：修复退出登录白屏与误弹下线提示、多标签切换不掉线、1v1视频通话与论坛话题修复、贴纸与GIF面板零破图修复、大文件(>100MB)真实进度上传与动态视频头像/链接预览全链路完善',
+          changelog: 'v4.6.3：表情面板秒开全汉化、动态视频头像截秒全链路修复、去蓝星与无效按钮清理、500MB 文件限额与定时媒体预览对齐、统一 aiwl2027.com 跨端链接与扫码登录',
         }, null, 2),
       });
     },

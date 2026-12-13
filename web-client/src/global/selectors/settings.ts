@@ -59,7 +59,7 @@ export function selectAvailableSettingsScreen<T extends GlobalState>(global: T, 
       return screen;
     case SettingsScreens.DoNotTranslate: {
       const { canTranslate, canTranslateChats } = global.settings.byKey;
-      const isTranslationEnabled = canTranslate || (canTranslateChats && selectIsCurrentUserPremium(global));
+      const isTranslationEnabled = canTranslate || canTranslateChats;
       return IS_TRANSLATION_SUPPORTED && isTranslationEnabled ? screen : undefined;
     }
     case SettingsScreens.QuickReaction:

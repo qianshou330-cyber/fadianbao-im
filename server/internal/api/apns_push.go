@@ -160,10 +160,49 @@ func (a *APNSSender) baseURL(sandbox bool) string {
 	return apnsProductionBase
 }
 
+// APNSError captures an Apple APNs HTTP error response status and body for token invalidation.
+type APNSError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *APNSError) Error() string {
+	return fmt.Sprintf("apns status %d: %s", e.StatusCode, e.Body)
+}
+
+func (e *APNSError) ShouldRemoveToken() bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode == http.StatusGone {
+		return true
+	}
+	if e.StatusCode == http.StatusBadRequest {
+		low := strings.ToLower(e.Body)
+		return strings.Contains(low, "baddevicetoken") || strings.Contains(low, "unregistered") || strings.Contains(low, "devicetokennotfortopic")
+	}
+	return false
+}
+
+// IsValidAPNsHexToken validates that token is a clean hex-encoded APNs device token (64..256 hex chars).
+func IsValidAPNsHexToken(token string) bool {
+	tok := strings.TrimSpace(token)
+	if len(tok) < 32 || len(tok) > 256 || len(tok)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *APNSSender) send(ctx context.Context, deviceToken, pushType, topic string, expirationUnix int64, payload map[string]any, sandbox bool) error {
 	cleanTok := strings.TrimSpace(deviceToken)
-	if cleanTok == "" {
-		return errors.New("empty apns device token")
+	if !IsValidAPNsHexToken(cleanTok) {
+		return &APNSError{StatusCode: http.StatusBadRequest, Body: "BadDeviceToken"}
 	}
 	jwtTok, err := a.SignToken(time.Now().UTC())
 	if err != nil {
@@ -194,7 +233,7 @@ func (a *APNSSender) send(ctx context.Context, deviceToken, pushType, topic stri
 		return nil
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	return fmt.Errorf("apns status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	return &APNSError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
 }
 
 // SendVoIPPush dispatches a PushKit VoIP wake push for non-CN CallKit builds.
@@ -254,14 +293,20 @@ func (s *Server) NotifyIncomingCallAPNs(ctx context.Context, calleeUID, callerNa
 		bgCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		for _, tok := range tokens {
+			var sendErr error
 			switch tok.TokenType {
 			case apnsTokenTypeVoIP:
-				if err := s.apnsSender.SendVoIPPush(bgCtx, tok.Token, callerName, callID, isAdminWakeup, tok.AppSandbox); err != nil {
-					log.Printf("[apns] voip push uid=%s failed: %v", calleeUID, err)
-				}
+				sendErr = s.apnsSender.SendVoIPPush(bgCtx, tok.Token, callerName, callID, isAdminWakeup, tok.AppSandbox)
 			case apnsTokenTypeAlert:
-				if err := s.apnsSender.SendCallAlertPush(bgCtx, tok.Token, callerName, callID, isAdminWakeup, tok.AppSandbox); err != nil {
-					log.Printf("[apns] alert push uid=%s failed: %v", calleeUID, err)
+				sendErr = s.apnsSender.SendCallAlertPush(bgCtx, tok.Token, callerName, callID, isAdminWakeup, tok.AppSandbox)
+			default:
+				continue
+			}
+			if sendErr != nil {
+				log.Printf("[apns] push type=%d uid=%s failed: %v", tok.TokenType, calleeUID, sendErr)
+				var apnsErr *APNSError
+				if errors.As(sendErr, &apnsErr) && apnsErr.ShouldRemoveToken() {
+					_ = s.store.DeletePushDeviceToken(bgCtx, calleeUID, tok.TokenType, tok.Token)
 				}
 			}
 		}

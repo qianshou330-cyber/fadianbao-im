@@ -276,6 +276,7 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 			if dbID > m.nextMsgID {
 				m.nextMsgID = dbID
 			}
+			m.trimMsgCacheLocked()
 			m.mu.Unlock()
 			return dbID
 		}
@@ -290,6 +291,7 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 	id := m.nextMsgID
 	m.msgGoToTG[goMsgID] = id
 	m.msgTGToGo[id] = goMsgID
+	m.trimMsgCacheLocked()
 	return id
 }
 
@@ -318,6 +320,7 @@ func (m *IDMapper) LookupMsgID(goMsgID string) int {
 			if dbID > m.nextMsgID {
 				m.nextMsgID = dbID
 			}
+			m.trimMsgCacheLocked()
 			m.mu.Unlock()
 			return dbID
 		}
@@ -348,6 +351,7 @@ func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
 			if tgMsgID > m.nextMsgID {
 				m.nextMsgID = tgMsgID
 			}
+			m.trimMsgCacheLocked()
 			m.mu.Unlock()
 			return goID
 		}
@@ -389,6 +393,7 @@ func (m *IDMapper) FileID(goFileID string) int64 {
 	}
 	m.fileGoToTG[goFileID] = id
 	m.fileTGToGo[id] = goFileID
+	m.trimFileCacheLocked()
 	m.mu.Unlock()
 
 	if st != nil {
@@ -425,6 +430,7 @@ func (m *IDMapper) FileIDNotEqual(goFileID string, avoidID int64) int64 {
 	}
 	m.fileGoToTG[goFileID] = alt
 	m.fileTGToGo[alt] = goFileID
+	m.trimFileCacheLocked()
 	st := m.st
 	m.mu.Unlock()
 
@@ -456,6 +462,7 @@ func (m *IDMapper) ResolveGoFileID(tgFileID int64) string {
 			m.mu.Lock()
 			m.fileGoToTG[fid] = tgFileID
 			m.fileTGToGo[tgFileID] = fid
+			m.trimFileCacheLocked()
 			m.mu.Unlock()
 			return fid
 		}
@@ -463,13 +470,45 @@ func (m *IDMapper) ResolveGoFileID(tgFileID int64) string {
 	return ""
 }
 
+const maxIDMapperCacheEntries = 200000
+
+func (m *IDMapper) trimMsgCacheLocked() {
+	if m.st == nil || len(m.msgGoToTG) <= maxIDMapperCacheEntries {
+		return
+	}
+	drop := len(m.msgGoToTG) / 4
+	for goID, tgID := range m.msgGoToTG {
+		delete(m.msgGoToTG, goID)
+		delete(m.msgTGToGo, tgID)
+		drop--
+		if drop <= 0 {
+			break
+		}
+	}
+}
+
+func (m *IDMapper) trimFileCacheLocked() {
+	if m.st == nil || len(m.fileGoToTG) <= maxIDMapperCacheEntries {
+		return
+	}
+	drop := len(m.fileGoToTG) / 4
+	for goFID, tgFID := range m.fileGoToTG {
+		delete(m.fileGoToTG, goFID)
+		delete(m.fileTGToGo, tgFID)
+		drop--
+		if drop <= 0 {
+			break
+		}
+	}
+}
+
 func (m *IDMapper) PollID(goPollID string) int64 {
 	if goPollID == "" {
 		return 0
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if id, ok := m.pollGoToTG[goPollID]; ok {
+		m.mu.Unlock()
 		return id
 	}
 	id := fnvPositive64("poll", goPollID, 3_000_000_000, 900_000_000_000)
@@ -481,13 +520,45 @@ func (m *IDMapper) PollID(goPollID string) int64 {
 	}
 	m.pollGoToTG[goPollID] = id
 	m.pollTGToGo[id] = goPollID
+	st := m.st
+	m.mu.Unlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = st.PersistMTProtoPollID(ctx, goPollID, id)
+		cancel()
+	}
 	return id
 }
 
 func (m *IDMapper) ResolveGoPollID(tgPollID int64) string {
+	if tgPollID == 0 {
+		return ""
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.pollTGToGo[tgPollID]
+	if pid, ok := m.pollTGToGo[tgPollID]; ok {
+		m.mu.RUnlock()
+		return pid
+	}
+	st := m.st
+	m.mu.RUnlock()
+
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		polls, err := st.ListMTProtoPollIDMappings(ctx)
+		cancel()
+		if err == nil && len(polls) > 0 {
+			m.mu.Lock()
+			for gp, tp := range polls {
+				m.pollGoToTG[gp] = tp
+				m.pollTGToGo[tp] = gp
+			}
+			found := m.pollTGToGo[tgPollID]
+			m.mu.Unlock()
+			return found
+		}
+	}
+	return ""
 }
 
 func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
@@ -521,11 +592,21 @@ func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
 			m.fileGoToTG[goFID] = tgFID
 			m.fileTGToGo[tgFID] = goFID
 		}
+		m.trimMsgCacheLocked()
+		m.trimFileCacheLocked()
 		m.mu.Unlock()
 		// Backfill any existing media_files rows so pre-v4.0.1 photos/avatars are immediately resolvable after restart
 		for _, fid := range mediaFileIDs {
 			m.FileID(fid)
 		}
+	}
+	if pollMap, err := st.ListMTProtoPollIDMappings(ctx); err == nil && len(pollMap) > 0 {
+		m.mu.Lock()
+		for goPID, tgPID := range pollMap {
+			m.pollGoToTG[goPID] = tgPID
+			m.pollTGToGo[tgPID] = goPID
+		}
+		m.mu.Unlock()
 	}
 }
 

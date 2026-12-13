@@ -156,25 +156,6 @@ const SettingsMain = ({
           </Island>
         )}
 
-        {isWalletAvailable && (
-          <Island>
-            <Row
-              before={<RowIcon name="gram-filled" color="blue" />}
-              title={lang('WalletMenuItem')}
-              after={walletBalance !== undefined && walletBalance >= MIN_SHOWN_WALLET_NANOS && (
-                <span className="settings-item__current-value">
-                  {formatTonAsIcon(lang, formatTonNumber(lang, walletBalance, true), {
-                    withIconLast: true,
-                    className: styles.balanceGem,
-                  })}
-                </span>
-              )}
-              dividerInset={RowDividerInset.IconCompact}
-              onClick={() => openWalletModal()}
-            />
-          </Island>
-        )}
-
         <Island>
           <Row
             before={<RowIcon name="account-filled" color="blue" />}

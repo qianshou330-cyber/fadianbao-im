@@ -10,7 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
+
+	"fadianbao/server/internal/models"
 )
 
 // TranslateEntity describes a Telegram/UTF-16 message formatting entity preserved across translation.
@@ -612,6 +615,12 @@ func (s *Server) handleTranslateMessageV41(w http.ResponseWriter, r *http.Reques
 	if !s.requireFeature(w, r, "allow_message_translate") {
 		return
 	}
+	if claims := getClaims(r.Context()); claims != nil && !models.IsAdminRole(claims.Role) {
+		if !allowSlidingWindowRate(&s.translateRateMu, &s.translateRateMap, claims.UID, 30, time.Minute) {
+			writeErr(w, http.StatusTooManyRequests, "翻译请求过于频繁，请稍后再试")
+			return
+		}
+	}
 	var req struct {
 		Texts      []string        `json:"texts"`
 		Text       string          `json:"text"`
@@ -653,6 +662,23 @@ func (s *Server) handleTranslateMessageV41(w http.ResponseWriter, r *http.Reques
 	}
 	if len(items) > 20 {
 		items = items[:20]
+	}
+	const (
+		maxTranslateItemRunes  = 8000
+		maxTranslateTotalRunes = 20000
+	)
+	totalRunes := 0
+	for i := range items {
+		rc := utf8.RuneCountInString(items[i].Text)
+		if rc > maxTranslateItemRunes {
+			writeErr(w, http.StatusBadRequest, "单条翻译文本超出长度限制（最多 8000 字符）")
+			return
+		}
+		totalRunes += rc
+		if totalRunes > maxTranslateTotalRunes {
+			writeErr(w, http.StatusBadRequest, "批量翻译文本总长度超出限制（最多 20000 字符）")
+			return
+		}
 	}
 
 	results, engine := s.TranslateRichItems(r.Context(), items, targetLang)

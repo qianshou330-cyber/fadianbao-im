@@ -317,6 +317,41 @@ function parseFdbLink(rawUrl: string): DeepLink | undefined {
     });
   }
 
+  if (lowerFirst === 'resolve' && queryParams.domain) {
+    if (queryParams.post) {
+      return buildPublicMessageLink({
+        username: queryParams.domain,
+        messageId: queryParams.post,
+        single: queryParams.single,
+        threadId: queryParams.thread,
+        commentId: queryParams.comment,
+        timestamp: queryParams.t,
+      });
+    }
+    return buildPublicUsernameOrBotLink({
+      username: queryParams.domain,
+      start: queryParams.start,
+      startGroup: queryParams.admin !== undefined ? undefined : queryParams.startgroup,
+      text: queryParams.text,
+      appName: queryParams.app,
+      startApp: queryParams.startapp,
+      mode: queryParams.mode,
+      startAttach: queryParams.startattach,
+      attach: queryParams.attach,
+      choose: queryParams.choose,
+      ref: queryParams.ref,
+      direct: queryParams.direct,
+      noPaidMessagesToken: queryParams.free,
+    });
+  }
+
+  if (lowerFirst === 'contact') {
+    const token = second || queryParams.token;
+    if (token) {
+      return buildContactLink({ token, noPaidMessagesToken: queryParams.free });
+    }
+  }
+
   if (lowerFirst === 'setlanguage' && second) {
     return buildLanguageLink({ langCode: second });
   }
@@ -330,8 +365,17 @@ function parseFdbLink(rawUrl: string): DeepLink | undefined {
     return buildPublicUsernameOrBotLink({
       username: first,
       start: queryParams.start,
+      startGroup: queryParams.startgroup,
       text: queryParams.text,
+      appName: second,
       startApp: queryParams.startapp,
+      mode: queryParams.mode,
+      startAttach: queryParams.startattach,
+      attach: queryParams.attach,
+      choose: queryParams.choose,
+      ref: queryParams.ref,
+      direct: queryParams.direct,
+      noPaidMessagesToken: queryParams.free,
     });
   }
 
@@ -349,7 +393,21 @@ function parseDeepLink(url: string) {
   if (RE_FDB_HASH_LINK.test(correctUrl)) {
     const hashMatch = correctUrl.match(/#\/?u\/([^/\s?#]+)/i);
     if (hashMatch?.[1]) {
-      return buildPublicUsernameOrBotLink({ username: decodeURIComponent(hashMatch[1]) });
+      return buildPublicUsernameOrBotLink({
+        username: decodeURIComponent(hashMatch[1]),
+        start: undefined,
+        startGroup: undefined,
+        text: undefined,
+        appName: undefined,
+        startApp: undefined,
+        mode: undefined,
+        startAttach: undefined,
+        attach: undefined,
+        choose: undefined,
+        ref: undefined,
+        direct: undefined,
+        noPaidMessagesToken: undefined,
+      });
     }
     return undefined;
   }
@@ -495,7 +553,10 @@ function parseHttpLink(url: URL): DeepLink | undefined {
     return link && SUBDOMAIN_LINK_TYPES.has(link.type) ? link : undefined;
   }
   const queryParams = getQueryParams(url);
-  const pathParams = getPathParams(url);
+  const rawPathParams = getPathParams(url);
+  const pathParams = rawPathParams[0]?.toLowerCase() === 'u' && rawPathParams.length >= 2
+    ? rawPathParams.slice(1)
+    : rawPathParams;
 
   const deepLinkType = getHttpDeepLinkType(queryParams, pathParams);
   switch (deepLinkType) {

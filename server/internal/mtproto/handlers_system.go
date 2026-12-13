@@ -28,20 +28,30 @@ func privacyKeyName(k tg.InputPrivacyKeyClass) string {
 		return "lastSeen"
 	case *tg.InputPrivacyKeyPhoneNumber:
 		return "phoneNumber"
+	case *tg.InputPrivacyKeyAddedByPhone:
+		return "addedByPhone"
 	case *tg.InputPrivacyKeyProfilePhoto:
 		return "profilePhoto"
 	case *tg.InputPrivacyKeyForwards:
 		return "forwards"
 	case *tg.InputPrivacyKeyChatInvite:
 		return "chatInvite"
-	case *tg.InputPrivacyKeyPhoneCall, *tg.InputPrivacyKeyPhoneP2P:
+	case *tg.InputPrivacyKeyPhoneCall:
 		return "phoneCall"
+	case *tg.InputPrivacyKeyPhoneP2P:
+		return "phoneP2P"
 	case *tg.InputPrivacyKeyVoiceMessages:
 		return "voiceMessages"
 	case *tg.InputPrivacyKeyAbout:
 		return "bio"
 	case *tg.InputPrivacyKeyBirthday:
 		return "birthday"
+	case *tg.InputPrivacyKeyStarGiftsAutoSave:
+		return "starGiftsAutoSave"
+	case *tg.InputPrivacyKeyNoPaidMessages:
+		return "noPaidMessages"
+	case *tg.InputPrivacyKeySavedMusic:
+		return "savedMusic"
 	default:
 		return "other"
 	}
@@ -189,7 +199,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			TestMode:                false,
 			ThisDC:                  thisDC,
 			DCOptions:               dcOptions,
-			DCTxtDomainName:         "fadianbao.local",
+			DCTxtDomainName:         "aiwl2027.com",
 			ChatSizeMax:             50000,
 			MegagroupSizeMax:        50000,
 			ForwardedCountMax:       100,
@@ -212,7 +222,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			CallRingTimeoutMs:       90000,
 			CallConnectTimeoutMs:    30000,
 			CallPacketTimeoutMs:     10000,
-			MeURLPrefix:             "https://t.me/",
+			MeURLPrefix:             "https://aiwl2027.com/u/",
 			AutoupdateURLPrefix:     updPrefix,
 			CaptionLengthMax:        4096,
 			MessageLengthMax:        8192,
@@ -537,12 +547,18 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.AccountGetPrivacyRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountGetPrivacyRequest
-		_ = req.Decode(r.buf)
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if rulesMap, err := g.store.GetUserPrivacySettings(r.ctx, uid); err == nil {
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if g.store != nil {
+			if rulesMap := g.getUserPrivacyCached(r.ctx, me.UID); rulesMap != nil {
 				if rule, ok := rulesMap[privacyKeyName(req.Key)]; ok {
-					tgRules, users := g.tgPrivacyRulesFromModel(r.ctx, rule, uid)
+					tgRules, users := g.tgPrivacyRulesFromModel(r.ctx, rule, me.UID)
 					return &tg.AccountPrivacyRules{Rules: tgRules, Users: users}, true, nil
 				}
 			}
@@ -562,6 +578,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		rule := g.modelPrivacyRuleFromTG(r.ctx, req.Rules)
 		_ = g.store.SetUserPrivacyRule(r.ctx, me.UID, privacyKeyName(req.Key), rule)
+		g.invalidateUserPrivacyCache(me.UID)
 		tgRules, users := g.tgPrivacyRulesFromModel(r.ctx, rule, me.UID)
 		return &tg.AccountPrivacyRules{Rules: tgRules, Users: users}, true, nil
 
@@ -1580,7 +1597,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 					adminInviteCode = inv.Code
 				}
 			} else {
-				usernameLocked = u.UsernameLocked
+				usernameLocked = isEffectiveUsernameLocked(u)
 			}
 		}
 	}
@@ -1698,7 +1715,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.2"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.3"}},
+		{Key: "fdb_media_cdn_base_url", Value: &tg.JSONString{Value: strings.TrimRight(strings.TrimSpace(g.cfg.MediaCDNBaseURL), "/")}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
