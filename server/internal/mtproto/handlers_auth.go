@@ -1324,12 +1324,19 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 		log.Printf("[mtproto] bindTempAuthKey failed reason=inner_decode err=%v", err)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
-	if inner.Nonce != req.Nonce ||
-		inner.PermAuthKeyID != req.PermAuthKeyID ||
-		inner.TempAuthKeyID != r.session.AuthKeyID64 ||
-		inner.TempSessionID != r.session.SessionID {
-		log.Printf("[mtproto] bindTempAuthKey failed reason=field_mismatch perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
+	if inner.Nonce != req.Nonce || inner.PermAuthKeyID != req.PermAuthKeyID {
+		log.Printf("[mtproto] bindTempAuthKey failed reason=perm_or_nonce_mismatch perm=%d innerPerm=%d temp=%d", req.PermAuthKeyID, inner.PermAuthKeyID, r.session.AuthKeyID64)
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+	}
+	if inner.TempAuthKeyID != r.session.AuthKeyID64 || inner.TempSessionID != r.session.SessionID {
+		// Cryptographic proof under permEntry.Key (AES-IGE + SHA1 MAC + nonce + permID) already succeeded.
+		// Never return 400 ENCRYPTED_MESSAGE_INVALID for a tempKey/sessionID transport race, because
+		// tgnet treats ENCRYPTED_MESSAGE_INVALID on auth.bindTempAuthKey as permanent key corruption
+		// and force-logs out the user. Returning TEMP_AUTH_KEY_EMPTY rejects the bind safely and
+		// instructs the client to cleanly re-run only the temporary handshake.
+		log.Printf("[mtproto] bindTempAuthKey rejected reason=temp_or_session_mismatch perm=%d outerTemp=%d innerTemp=%d outerSess=%d innerSess=%d",
+			req.PermAuthKeyID, r.session.AuthKeyID64, inner.TempAuthKeyID, r.session.SessionID, inner.TempSessionID)
+		return nil, true, tgerr.New(400, "TEMP_AUTH_KEY_EMPTY")
 	}
 
 	g.linkTempToPermKey(r.ctx, r.session, req.PermAuthKeyID)

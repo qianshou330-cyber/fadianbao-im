@@ -3,6 +3,8 @@ package mtproto
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -655,3 +657,97 @@ func TestRound13SingleflightPingDelayMigrationPresenceAndKillSwitches(t *testing
 		t.Fatalf("expected broadcastProfileUpdate to tag origin=mtproto for dedup")
 	}
 }
+
+func TestRound13BindTempAuthKeyMismatchNonFatal(t *testing.T) {
+	gw, _, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	var permRaw, tempRaw crypto.Key
+	_, _ = rand.Read(permRaw[:])
+	_, _ = rand.Read(tempRaw[:])
+	permKey := permRaw.WithID()
+	tempKey := tempRaw.WithID()
+	permID := int64(binary.LittleEndian.Uint64(permKey.ID[:]))
+	tempID := int64(binary.LittleEndian.Uint64(tempKey.ID[:]))
+
+	gw.saveAuthKeyWithMeta(ctx, permKey, 0, false, 0)
+	tempEntry := gw.saveAuthKeyWithMeta(ctx, tempKey, 0, true, int(time.Now().Unix())+86400)
+	sess, _ := gw.ensureLiveSession(0x1122334455667788, tempEntry, nil)
+
+	nonce := int64(0x7766554433221100)
+	expiresAt := int(time.Now().Unix()) + 86400
+
+	// 1. Valid perm MAC + nonce + permID, but inner TempAuthKeyID != outer session AuthKeyID64 (media-temp race)
+	encMismatchTemp, err := crypto.EncryptBindMessage(rand.Reader, permKey, time.Now().Unix()<<32, &crypto.BindAuthKeyInner{
+		Nonce:         nonce,
+		TempAuthKeyID: tempID ^ 0x1234, // mismatched temp key
+		PermAuthKeyID: permID,
+		TempSessionID: sess.SessionID,
+		ExpiresAt:     expiresAt,
+	})
+	if err != nil {
+		t.Fatalf("EncryptBindMessage: %v", err)
+	}
+	_, err = callRPC(t, gw, sess, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permID,
+		Nonce:            nonce,
+		ExpiresAt:        expiresAt,
+		EncryptedMessage: encMismatchTemp,
+	})
+	if err == nil {
+		t.Fatalf("expected error on mismatched temp_auth_key_id")
+	}
+	if rpcErr, ok := tgerr.As(err); !ok || rpcErr.Code != 400 || rpcErr.Message != "TEMP_AUTH_KEY_EMPTY" {
+		t.Fatalf("expected non-fatal 400 TEMP_AUTH_KEY_EMPTY on temp_auth_key_id race, got %v", err)
+	}
+	// Ensure temp key was NOT bound!
+	if cur, ok, _ := gw.lookupAuthKey(ctx, tempID); !ok || cur.PermAuthKeyID != 0 {
+		t.Fatalf("expected temp key to remain unbound after mismatch, got perm=%d", cur.PermAuthKeyID)
+	}
+
+	// 2. Bad nonce inside inner must still return 400 ENCRYPTED_MESSAGE_INVALID!
+	encBadNonce, err := crypto.EncryptBindMessage(rand.Reader, permKey, (time.Now().Unix()+1)<<32, &crypto.BindAuthKeyInner{
+		Nonce:         nonce ^ 1,
+		TempAuthKeyID: tempID,
+		PermAuthKeyID: permID,
+		TempSessionID: sess.SessionID,
+		ExpiresAt:     expiresAt,
+	})
+	if err != nil {
+		t.Fatalf("EncryptBindMessage bad nonce: %v", err)
+	}
+	_, err = callRPC(t, gw, sess, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permID,
+		Nonce:            nonce,
+		ExpiresAt:        expiresAt,
+		EncryptedMessage: encBadNonce,
+	})
+	if rpcErr, ok := tgerr.As(err); !ok || rpcErr.Code != 400 || rpcErr.Message != "ENCRYPTED_MESSAGE_INVALID" {
+		t.Fatalf("expected 400 ENCRYPTED_MESSAGE_INVALID on nonce mismatch, got %v", err)
+	}
+
+	// 3. Exact match succeeds and links temp -> perm!
+	encOK, err := crypto.EncryptBindMessage(rand.Reader, permKey, (time.Now().Unix()+2)<<32, &crypto.BindAuthKeyInner{
+		Nonce:         nonce,
+		TempAuthKeyID: tempID,
+		PermAuthKeyID: permID,
+		TempSessionID: sess.SessionID,
+		ExpiresAt:     expiresAt,
+	})
+	if err != nil {
+		t.Fatalf("EncryptBindMessage ok: %v", err)
+	}
+	if _, err := callRPC(t, gw, sess, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permID,
+		Nonce:            nonce,
+		ExpiresAt:        expiresAt,
+		EncryptedMessage: encOK,
+	}); err != nil {
+		t.Fatalf("expected exact bindTempAuthKey to succeed, got %v", err)
+	}
+	if cur, ok, _ := gw.lookupAuthKey(ctx, tempID); !ok || cur.PermAuthKeyID != permID {
+		t.Fatalf("expected temp key bound to perm=%d, got %d", permID, cur.PermAuthKeyID)
+	}
+}
+
