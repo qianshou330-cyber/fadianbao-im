@@ -239,7 +239,7 @@ export default function InspectorPage({
     try {
       await client.triggerInspectorScan();
       await loadAll(true);
-      showToast('ok', '已完成 9 大核心业务域全面巡检并更新缺陷清单');
+      showToast('ok', '已完成 13 大核心业务域全面巡检并更新缺陷清单');
     } catch (err) {
       showToast('err', `触发全面巡检失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
@@ -435,7 +435,7 @@ export default function InspectorPage({
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>9 大探针与深度修复工作台</span>
+            <span>13 大探针与深度修复工作台</span>
             {openCount > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold leading-none">
                 {openCount}
@@ -492,7 +492,7 @@ export default function InspectorPage({
             )}
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            7×24 覆盖 9 大核心业务域合成探针与四端异常聚合；所有深度修复严格限定于 7 大安全幂等白名单，先 Dry-Run 影响预览、确认后执行并自动复验转绿。
+            7×24 覆盖 13 大核心业务域合成探针与四端异常聚合；所有深度修复严格限定于 7 大安全幂等白名单，先 Dry-Run 影响预览、确认后执行并自动复验转绿。
           </p>
         </div>
 

@@ -2664,6 +2664,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 					OSSSynced:      existing.OSSSynced,
 				}
 				if err := s.store.SaveMediaFile(r.Context(), cloned); err == nil {
+					s.ensureMTProtoFileIDMapped(r.Context(), cloned.FileID)
 					s.populateMediaURLs(cloned)
 					s.mediaCache.Put(cloned)
 					writeJSON(w, http.StatusCreated, map[string]any{"file": cloned, "deduplicated": true})
@@ -2923,6 +2924,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.ensureMTProtoFileIDMapped(r.Context(), mf.FileID)
 	s.SyncMediaFileToOSS(r.Context(), mf)
 	if needAsyncVideo {
 		EnqueueVideoPostProcess(VideoPostProcessJob{

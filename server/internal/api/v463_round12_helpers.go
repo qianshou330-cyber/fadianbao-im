@@ -540,3 +540,24 @@ func (s *Server) handleQRLoginAccept(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// ensureMTProtoFileIDMapped immediately persists the deterministic MTProto int64 file ID for a REST-uploaded
+// MediaFile so native iOS/Android/Windows clients and the 7x24 avatar_integrity probe always find it mapped.
+func (s *Server) ensureMTProtoFileIDMapped(ctx context.Context, fileID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(fileID) == "" {
+		return
+	}
+	s.inspectorMu.RLock()
+	detFn := s.inspectorHooks.DeterministicFileID
+	s.inspectorMu.RUnlock()
+	var tgFID int64
+	if detFn != nil {
+		tgFID = detFn(fileID)
+	} else {
+		tgFID = deterministicFileIDForInspector(fileID)
+	}
+	if tgFID != 0 {
+		_ = s.store.UpsertMTProtoFileID(ctx, tgFID, fileID)
+	}
+}
+
+
