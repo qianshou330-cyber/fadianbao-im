@@ -88,9 +88,6 @@ const SettingsCustomEmoji = ({
               ))}
             </div>
           </Island>
-          <IslandDescription dir="auto">
-            {renderText(lang('EmojiBotInfo'), ['links'])}
-          </IslandDescription>
         </>
       )}
     </div>

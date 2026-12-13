@@ -76,7 +76,7 @@ const DeleteAccountModal = ({
     <Modal
       isOpen={isOpen}
       title={lang('SelfDestructTitle')}
-      onClose={closeGiftCodeModal}
+      onClose={onCloseHandler}
       className={styles.root}
     >
       <p>{lang('SelfDestructSessionsDescription')}</p>

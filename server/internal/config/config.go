@@ -49,6 +49,7 @@ type Config struct {
 	OSSSyncEnvFile           string
 	MiniAppCDNBaseURL        string
 	MiniAppSandboxBaseURL    string
+	DownloadsCDNBaseURL      string
 	WatchdogToken            string
 	TURNHost                 string
 	TURNPort                 int
@@ -171,6 +172,7 @@ func Load() Config {
 		OSSSyncEnvFile:           strings.TrimSpace(os.Getenv("OSS_SYNC_ENV_FILE")),
 		MiniAppCDNBaseURL:        strings.TrimRight(strings.TrimSpace(getEnv("MINIAPP_CDN_BASE_URL", "https://app.aiwl2027.com")), "/"),
 		MiniAppSandboxBaseURL:    miniAppSandboxBase,
+		DownloadsCDNBaseURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("DOWNLOADS_CDN_BASE_URL")), "/"),
 		WatchdogToken:            strings.TrimSpace(os.Getenv("WATCHDOG_TOKEN")),
 		TURNHost:                 strings.TrimSpace(os.Getenv("TURN_HOST")),
 		TURNPort:                 turnPort,

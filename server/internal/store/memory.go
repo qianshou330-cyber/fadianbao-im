@@ -426,6 +426,9 @@ func (m *MemoryStore) GetSettings(_ context.Context) (models.SystemSettings, err
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := m.settings
+	if len(m.settings.MediaCDNURLs) > 0 {
+		out.MediaCDNURLs = append([]string(nil), m.settings.MediaCDNURLs...)
+	}
 	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
 	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
 	out.AntiRecallMode = models.EffectiveAntiRecallMode(out)
@@ -473,6 +476,12 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 	m.settings.SMSTemplate = s.SMSTemplate
 	m.settings.SMSExtNo = s.SMSExtNo
 	m.settings.LoginLogoTgsURL = s.LoginLogoTgsURL
+	if len(s.MediaCDNURLs) > 0 {
+		m.settings.MediaCDNURLs = append([]string(nil), s.MediaCDNURLs...)
+	} else {
+		m.settings.MediaCDNURLs = nil
+	}
+	m.settings.MediaCDNDirectOSSEnabled = s.MediaCDNDirectOSSEnabled
 	return nil
 }
 

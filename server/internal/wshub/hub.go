@@ -53,19 +53,38 @@ type ClientConn struct {
 	writeMu   sync.Mutex
 	closed    bool
 	sendCh    chan []byte
+	done      chan struct{}
 	closeOnce sync.Once
 	cancel    context.CancelFunc
 }
 
+// SendEvent queues a JSON Event directly onto this specific WebSocket connection only.
+func (c *ClientConn) SendEvent(evt Event) {
+	if c == nil {
+		return
+	}
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		return
+	}
+	c.trySend(raw)
+}
+
 func (c *ClientConn) Close(reason string) {
 	c.closeOnce.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
 		if c.conn != nil {
 			c.writeMu.Lock()
 			c.closed = true
 			c.writeMu.Unlock()
-			close(c.sendCh)
+			closeCode := websocket.StatusNormalClosure
+			if reason == "slow_consumer" {
+				closeCode = websocket.StatusGoingAway
+			}
 			go func() {
-				_ = c.conn.Close(websocket.StatusNormalClosure, reason)
+				_ = c.conn.Close(closeCode, reason)
 				if c.cancel != nil {
 					c.cancel()
 				}
@@ -75,7 +94,6 @@ func (c *ClientConn) Close(reason string) {
 		if c.cancel != nil {
 			c.cancel()
 		}
-		close(c.sendCh)
 	})
 }
 
@@ -83,6 +101,9 @@ func (c *ClientConn) Close(reason string) {
 // BEFORE sending the WebSocket close frame with a custom close code (4001 revoked / 4003 banned/frozen).
 func (c *ClientConn) CloseWithEvent(evtRaw []byte, code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
 		if c.conn == nil {
 			if len(evtRaw) > 0 {
 				select {
@@ -93,7 +114,6 @@ func (c *ClientConn) CloseWithEvent(evtRaw []byte, code websocket.StatusCode, re
 			if c.cancel != nil {
 				c.cancel()
 			}
-			close(c.sendCh)
 			return
 		}
 		c.writeMu.Lock()
@@ -104,7 +124,6 @@ func (c *ClientConn) CloseWithEvent(evtRaw []byte, code websocket.StatusCode, re
 			wcancel()
 		}
 		c.writeMu.Unlock()
-		close(c.sendCh)
 		// Send close frame BEFORE canceling read ctx so the peer observes exact code 4001/4003,
 		// running the close handshake asynchronously so half-open clients never block HTTP revoke/ban handlers.
 		go func() {
@@ -415,6 +434,18 @@ func (h *Hub) SendMessage(ctx context.Context, fromUID, channelID string, channe
 // --- Real-time WebSocket Connection Lifecycle ---
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, platform string, groupIDs []string, onClientEvent func(uid, sessionID string, raw []byte)) {
+	var wrapped func(cc *ClientConn, uid, sessionID string, raw []byte)
+	if onClientEvent != nil {
+		wrapped = func(_ *ClientConn, u, s string, raw []byte) {
+			onClientEvent(u, s, raw)
+		}
+	}
+	h.ServeWSConn(w, r, uid, sessionID, platform, groupIDs, wrapped)
+}
+
+// ServeWSConn serves a live WebSocket client and passes the exact *ClientConn to onClientEvent
+// so connection-scoped frames (such as "ping" -> "pong") reply ONLY to the requesting connection.
+func (h *Hub) ServeWSConn(w http.ResponseWriter, r *http.Request, uid, sessionID, platform string, groupIDs []string, onClientEvent func(cc *ClientConn, uid, sessionID string, raw []byte)) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Auth validated via signed JWT bearer/query token
 		CompressionMode:    websocket.CompressionNoContextTakeover,
@@ -431,6 +462,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 		Platform:  platform,
 		conn:      conn,
 		sendCh:    make(chan []byte, clientSendBufSize),
+		done:      make(chan struct{}),
 		cancel:    cancel,
 	}
 
@@ -455,10 +487,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 			select {
 			case <-ctx.Done():
 				return
-			case msg, ok := <-cc.sendCh:
-				if !ok {
-					return
-				}
+			case <-cc.done:
+				return
+			case msg := <-cc.sendCh:
 				cc.writeMu.Lock()
 				if cc.closed {
 					cc.writeMu.Unlock()
@@ -504,7 +535,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 			return
 		}
 		if onClientEvent != nil {
-			onClientEvent(uid, sessionID, data)
+			onClientEvent(cc, uid, sessionID, data)
 		}
 	}
 }
@@ -516,17 +547,28 @@ func (h *Hub) RegisterMockOnlineForTest(uid, sessionID string, groupIDs []string
 		SessionID: sessionID,
 		Platform:  "bench",
 		sendCh:    make(chan []byte, clientSendBufSize),
+		done:      make(chan struct{}),
 	}
 	h.registerConn(cc, groupIDs)
 	return cc.sendCh
 }
 
 func (c *ClientConn) trySend(raw []byte) {
-	defer func() { _ = recover() }()
+	if c.done != nil {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+	}
 	select {
 	case c.sendCh <- raw:
 	default:
-		// Slow-consumer protection: never block fanout for other 49,999 members
+		// Slow-consumer protection: never block fanout for other 49,999 members,
+		// AND disconnect real WS clients whose outbound buffer overflowed so they reconnect and run sync()!
+		if c.conn != nil {
+			go c.Close("slow_consumer")
+		}
 	}
 }
 
@@ -608,6 +650,14 @@ func (h *Hub) detachOnlineIndexesLocked(uid string) {
 		}
 		delete(h.subTargets, uid)
 	}
+}
+
+// BroadcastPresence notifies viewport subscribers of uid's online/offline status (used by MTProto account.updateStatus).
+func (h *Hub) BroadcastPresence(uid string, online bool) {
+	if h == nil || uid == "" {
+		return
+	}
+	h.broadcastPresence(uid, online)
 }
 
 // broadcastPresence notifies ONLY viewport subscribers of uid (O(subscribers), zero BroadcastAll storm!).

@@ -33,13 +33,13 @@ const OpenMapModal = ({ modal, isOpen }: OwnProps) => {
     closeMapModal();
   });
 
-  const [googleUrl, bingUrl, appleUrl, osmUrl] = useMemo(() => {
-    const google = prepareMapUrl('google', geoPoint, zoom);
+  const [amapUrl, bingUrl, appleUrl, osmUrl] = useMemo(() => {
+    const amap = prepareMapUrl('amap', geoPoint, zoom);
     const bing = prepareMapUrl('bing', geoPoint, zoom);
     const apple = prepareMapUrl('apple', geoPoint, zoom);
     const osm = prepareMapUrl('osm', geoPoint, zoom);
 
-    return [google, bing, apple, osm];
+    return [amap, bing, apple, osm];
   }, [geoPoint, zoom]);
 
   const openUrl = useLastCallback((url: string) => {
@@ -47,8 +47,8 @@ const OpenMapModal = ({ modal, isOpen }: OwnProps) => {
     window.open(url, '_blank', 'noopener');
   });
 
-  const handleGoogleClick = useLastCallback(() => {
-    openUrl(googleUrl);
+  const handleAmapClick = useLastCallback(() => {
+    openUrl(amapUrl);
   });
 
   const handleBingClick = useLastCallback(() => {
@@ -81,14 +81,14 @@ const OpenMapModal = ({ modal, isOpen }: OwnProps) => {
       onClose={handleClose}
     >
       <div className={styles.buttons}>
-        <Button noForcedUpperCase fluid size="smaller" onClick={handleGoogleClick}>
-          Google Maps
+        <Button noForcedUpperCase fluid size="smaller" onClick={handleAmapClick}>
+          高德地图
         </Button>
         <Button noForcedUpperCase fluid size="smaller" onClick={handleAppleClick}>
-          Apple Maps
+          Apple 地图
         </Button>
         <Button noForcedUpperCase fluid size="smaller" onClick={handleBingClick}>
-          Bing Maps
+          必应地图
         </Button>
         <Button noForcedUpperCase fluid size="smaller" onClick={handleOsmClick}>
           OpenStreetMap

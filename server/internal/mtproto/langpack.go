@@ -143,7 +143,7 @@ func fdbZhHansLang() tg.LangPackLanguage {
 		PluralCode:      "zh",
 		StringsCount:    cnt,
 		TranslatedCount: cnt,
-		TranslationsURL: "https://fadianbao.local/lang/zh-hans",
+		TranslationsURL: "https://aiwl2027.com/lang/zh-hans",
 	}
 }
 
@@ -161,7 +161,7 @@ func fdbEnLang() tg.LangPackLanguage {
 		PluralCode:      "en",
 		StringsCount:    cnt,
 		TranslatedCount: cnt,
-		TranslationsURL: "https://fadianbao.local/lang/en",
+		TranslationsURL: "https://aiwl2027.com/lang/en",
 	}
 }
 

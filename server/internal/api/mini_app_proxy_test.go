@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -509,8 +510,9 @@ func TestMiniAppProxySSRFGuardAndAuthEnforcement(t *testing.T) {
 			authCookie = ck
 		}
 	}
-	if authCookie == nil || !authCookie.HttpOnly || authCookie.Path != "/" || authCookie.SameSite != http.SameSiteLaxMode {
-		t.Fatalf("expected HttpOnly SameSite=Lax cookie scoped to /, got %+v", authCookie)
+	expectedCookiePath := fmt.Sprintf("/api/v1/mini-apps/%d/", adminApp.ID)
+	if authCookie == nil || !authCookie.HttpOnly || authCookie.Path != expectedCookiePath || authCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax cookie scoped to %q, got %+v", expectedCookiePath, authCookie)
 	}
 
 	// Follow-up request with _fdb_ma_auth cookie succeeds AND does NOT leak cookie upstream

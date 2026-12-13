@@ -14,7 +14,7 @@ declare const __FDB_APP_VERSION__: string | undefined;
 export const FDB_CLIENT_VERSION = (
   typeof __FDB_APP_VERSION__ === 'string' && __FDB_APP_VERSION__.trim()
     ? __FDB_APP_VERSION__.trim()
-    : '4.6.3'
+    : '4.6.4'
 );
 
 export interface FdbPendingUpdate {
@@ -83,7 +83,9 @@ class FdbAppUpdater {
   private progress: FdbUpdateProgress = { stage: 'idle', percent: 0 };
   private listeners = new Set<Listener>();
   private monitorStarted = false;
+  private initTimer?: number;
   private pollTimer?: number;
+  private visibilityHandler?: () => void;
   private lastCheckAt = 0;
 
   public getSnapshot(): FdbUpdaterSnapshot {
@@ -120,7 +122,8 @@ class FdbAppUpdater {
     if (this.monitorStarted || typeof window === 'undefined') return;
     this.monitorStarted = true;
 
-    window.setTimeout(() => {
+    this.initTimer = window.setTimeout(() => {
+      this.initTimer = undefined;
       void this.checkForUpdate(true);
     }, 3000);
 
@@ -128,17 +131,29 @@ class FdbAppUpdater {
       void this.checkForUpdate(false);
     }, 5 * 60 * 1000);
 
-    document.addEventListener('visibilitychange', () => {
+    this.visibilityHandler = () => {
       if (!document.hidden && Date.now() - this.lastCheckAt > 60_000) {
         void this.checkForUpdate(false);
       }
-    });
+    };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
-  public stopMonitor() {
+  public stopMonitor(clearListeners = false) {
+    if (this.initTimer) {
+      window.clearTimeout(this.initTimer);
+      this.initTimer = undefined;
+    }
     if (this.pollTimer) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = undefined;
+    }
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = undefined;
+    }
+    if (clearListeners) {
+      this.listeners.clear();
     }
     this.monitorStarted = false;
   }

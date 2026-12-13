@@ -15,7 +15,7 @@ import { createWidgetSandbox } from './src/lib/widget-sandbox/vite.ts';
 import packageJson from './package.json' with { type: 'json' };
 
 const DIR_NAME = dirname(fileURLToPath(import.meta.url));
-const PRODUCTION_URL = 'https://web.telegram.org/a';
+const PRODUCTION_URL = 'https://aiwl2027.com/';
 
 const { version: APP_VERSION } = packageJson;
 const BUNDLE_STATS_OUT_DIR = 'bundle-stats';
@@ -81,7 +81,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   } = env;
   const appEnv = env.APP_ENV || (mode === 'development' ? 'development' : 'production');
   const defaultAppTitle = `发电报${appEnv !== 'production' ? ' Beta' : ''}`;
-  const baseUrl = env.BASE_URL || 'https://qianshou330-cyber.github.io/fadianbao-im/';
+  const baseUrl = env.BASE_URL || PRODUCTION_URL;
   const appTitle = env.APP_TITLE || defaultAppTitle;
   const isProductionApp = appEnv === 'production';
   const appleIcon = isProductionApp ? 'apple-touch-icon' : 'apple-touch-icon-dev';
@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.3';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.4';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.3：表情面板秒开全汉化、动态视频头像截秒全链路修复、去蓝星与无效按钮清理、500MB 文件限额与定时媒体预览对齐、统一 aiwl2027.com 跨端链接与扫码登录',
+          changelog: 'v4.6.4：国内多域名 CDN 加速与 60 秒熔断回源、零脏缓存防护、中文输入法防误发、断线重连零漏消息、全面品牌纯净化与中文错误文案补全、小程序安全票据隔离与一键诊断日志导出',
         }, null, 2),
       });
     },

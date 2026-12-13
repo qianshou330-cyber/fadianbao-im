@@ -1,4 +1,4 @@
-import { useEffect, useState } from '../../../../lib/teact/teact';
+import { useEffect, useRef, useState } from '../../../../lib/teact/teact';
 import { getActions } from '../../../../global';
 
 import type { ApiAttachment, ApiMessage } from '../../../../api/types';
@@ -45,9 +45,15 @@ export default function useAttachmentModal({
   shouldSendInHighQuality?: boolean;
 }) {
   const lang = useLang();
-  const { openLimitReachedModal, showAllowedMessageTypesNotification, showNotification } = getActions();
+  const { showAllowedMessageTypesNotification, showNotification } = getActions();
   const [shouldForceAsFile, setShouldForceAsFile] = useState<boolean>(false);
   const [shouldForceCompression, setShouldForceCompression] = useState<boolean>(false);
+
+  const activeChatIdRef = useRef(chatId);
+  const isMountedRef = useRef(true);
+  const attachmentsRef = useRef(attachments);
+  activeChatIdRef.current = chatId;
+  attachmentsRef.current = attachments;
 
   const handleClearAttachments = useLastCallback(() => {
     setAttachments((currentAttachments) => {
@@ -56,13 +62,35 @@ export default function useAttachmentModal({
     });
   });
 
-  const preparePendingAttachments = useLastCallback((pendingAttachments: ApiAttachment[]) => {
+  // Revoke any lingering preview Object URLs on chat switch or unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      attachmentsRef.current.forEach((attachment) => revokeAttachmentUrls(attachment));
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (attachmentsRef.current.length) {
+        attachmentsRef.current.forEach((attachment) => revokeAttachmentUrls(attachment));
+        setAttachments(MEMO_EMPTY_ARRAY);
+      }
+    };
+  }, [chatId, setAttachments]);
+
+  const preparePendingAttachments = useLastCallback((pendingAttachments: ApiAttachment[], targetChatId: string) => {
     pendingAttachments.forEach((pendingAttachment) => {
       void prepareAndUpdateAttachment(pendingAttachment);
     });
 
     async function prepareAndUpdateAttachment(pendingAttachment: ApiAttachment) {
       await rafPromise();
+      if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) {
+        revokeAttachmentUrls(pendingAttachment);
+        return;
+      }
 
       let preparedAttachment: ApiAttachment;
       let hasPhotoPreparationFailed = false;
@@ -76,6 +104,11 @@ export default function useAttachmentModal({
           isPreparing: undefined,
           shouldSendAsFile: hasPhotoPreparationFailed ? true : pendingAttachment.shouldSendAsFile,
         };
+      }
+
+      if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) {
+        revokeAttachmentUrls(preparedAttachment);
+        return;
       }
 
       let shouldNotifyPreparationFailure = false;
@@ -116,6 +149,7 @@ export default function useAttachmentModal({
 
   const handleSetAttachments = useLastCallback(
     (newValue: ApiAttachment[] | ((current: ApiAttachment[]) => ApiAttachment[])) => {
+      const targetChatId = activeChatIdRef.current;
       const newAttachments = typeof newValue === 'function' ? newValue(attachments) : newValue;
       if (!newAttachments.length) {
         handleClearAttachments();
@@ -136,7 +170,7 @@ export default function useAttachmentModal({
           || (type === 'file' && !canSendDocuments);
       })) {
         newAttachments.forEach((attachment) => revokeAttachmentUrls(attachment, attachments));
-        showAllowedMessageTypesNotification({ chatId });
+        showAllowedMessageTypesNotification({ chatId: targetChatId });
       } else if (newAttachments.some(({ size }) => size > fileSizeLimit)) {
         newAttachments.forEach((attachment) => revokeAttachmentUrls(attachment, attachments));
         showNotification({
@@ -148,7 +182,7 @@ export default function useAttachmentModal({
         ));
         attachments.forEach((attachment) => revokeAttachmentUrls(attachment, newAttachments));
         setAttachments(newAttachments);
-        preparePendingAttachments(pendingAttachments);
+        preparePendingAttachments(pendingAttachments, targetChatId);
         const shouldForce = newAttachments.some((attachment) => {
           const type = getAttachmentMediaType(attachment);
 
@@ -167,6 +201,7 @@ export default function useAttachmentModal({
     if (!canAttachFiles) {
       return;
     }
+    const targetChatId = activeChatIdRef.current;
 
     if (editedMessage) {
       if (editedMessage.groupedId && files[0].type === GIF_MIME_TYPE) {
@@ -175,6 +210,10 @@ export default function useAttachmentModal({
       }
 
       const newAttachment = await buildAttachment(files[0].name, files[0]);
+      if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) {
+        revokeAttachmentUrls(newAttachment);
+        return;
+      }
       const canReplace = editedMessage && canReplaceMessageMedia(editedMessage, newAttachment);
 
       if (editedMessage?.groupedId) {
@@ -192,7 +231,11 @@ export default function useAttachmentModal({
         buildAttachment(file.name, file,
           { shouldSendAsSpoiler: isSpoiler || undefined, shouldSendInHighQuality })
       )));
-      handleSetAttachments([...attachments, ...newAttachments]);
+      if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) {
+        newAttachments.forEach((attachment) => revokeAttachmentUrls(attachment));
+        return;
+      }
+      handleSetAttachments([...attachmentsRef.current, ...newAttachments]);
     }
   });
 
@@ -200,6 +243,7 @@ export default function useAttachmentModal({
     if (!canAttachFiles) {
       return;
     }
+    const targetChatId = activeChatIdRef.current;
 
     if (editedMessage) {
       if (editedMessage.groupedId && files[0].type === GIF_MIME_TYPE) {
@@ -208,6 +252,10 @@ export default function useAttachmentModal({
       }
 
       const newAttachment = await buildAttachment(files[0].name, files[0]);
+      if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) {
+        revokeAttachmentUrls(newAttachment);
+        return;
+      }
       const canReplace = editedMessage && canReplaceMessageMedia(editedMessage, newAttachment);
 
       if (editedMessage?.groupedId) {
@@ -223,6 +271,10 @@ export default function useAttachmentModal({
     } else {
       const newAttachments = await Promise.all(files.map((file) =>
         buildAttachment(file.name, file, { shouldSendInHighQuality })));
+      if (!isMountedRef.current || activeChatIdRef.current !== targetChatId) {
+        newAttachments.forEach((attachment) => revokeAttachmentUrls(attachment));
+        return;
+      }
       handleSetAttachments(newAttachments);
     }
   });

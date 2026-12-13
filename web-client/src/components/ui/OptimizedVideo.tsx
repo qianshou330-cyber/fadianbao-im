@@ -1,6 +1,13 @@
 import type { ElementRef } from '../../lib/teact/teact';
-import { memo, useMemo, useRef } from '../../lib/teact/teact';
+import {
+  memo, useEffect, useMemo, useRef, useState,
+} from '../../lib/teact/teact';
 
+import {
+  buildMediaCdnFallbackUrls,
+  recordMediaCdnFailure,
+  recordMediaCdnSuccess,
+} from '../../api/fadianbao/endpointRouter';
 import useBuffering from '../../hooks/useBuffering';
 import useLastCallback from '../../hooks/useLastCallback';
 import useSyncEffect from '../../hooks/useSyncEffect';
@@ -28,12 +35,22 @@ function OptimizedVideo({
   onReady,
   onBroken,
   onTimeUpdate,
+  src,
   ...restProps
 }: OwnProps) {
   const localRef = useRef<HTMLVideoElement>();
   if (!ref) {
     ref = localRef;
   }
+
+  const [fallbackSrc, setFallbackSrc] = useState<string | undefined>();
+  const triedSrcsRef = useRef<Set<string>>(new Set());
+  const effectiveSrc = fallbackSrc || src;
+
+  useEffect(() => {
+    setFallbackSrc(undefined);
+    triedSrcsRef.current = new Set(src ? [src] : []);
+  }, [src]);
 
   const { handlePlaying: handlePlayingForAutoPause } = useVideoAutoPause(ref, canPlay, isPriority);
 
@@ -57,10 +74,29 @@ function OptimizedVideo({
   }, [isBuffered, handleReady]);
 
   const handlePlaying = useLastCallback((e) => {
+    if (effectiveSrc && /^https?:\/\//i.test(effectiveSrc)) {
+      recordMediaCdnSuccess(effectiveSrc);
+    }
     handlePlayingForAutoPause();
     handlePlayingForBuffering(e);
     handleReady();
     restProps.onPlaying?.(e);
+  });
+
+  const handleError = useLastCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const failedUrl = effectiveSrc || '';
+    if (failedUrl && /^https?:\/\//i.test(failedUrl)) {
+      recordMediaCdnFailure(failedUrl, 'video_playback_error');
+      triedSrcsRef.current.add(failedUrl);
+      const candidates = buildMediaCdnFallbackUrls(src || failedUrl);
+      const nextUrl = candidates.find((cand) => !triedSrcsRef.current.has(cand));
+      if (nextUrl) {
+        triedSrcsRef.current.add(nextUrl);
+        setFallbackSrc(nextUrl);
+        return;
+      }
+    }
+    restProps.onError?.(e);
   });
 
   const mergedOtherBufferingHandlers = useMemo(() => {
@@ -85,8 +121,10 @@ function OptimizedVideo({
       autoPlay
       crossOrigin="anonymous"
       {...restProps}
+      src={effectiveSrc}
       {...mergedOtherBufferingHandlers}
       onPlaying={handlePlaying}
+      onError={handleError}
     >
       {children}
     </video>

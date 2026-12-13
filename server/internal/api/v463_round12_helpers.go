@@ -65,6 +65,34 @@ func isPublicMediaKind(kind string) bool {
 	}
 }
 
+// HydrateUserMedia is exported for cross-package callers (e.g., MTProto avatar broadcast).
+func (s *Server) HydrateUserMedia(ctx context.Context, u *models.User) {
+	s.hydrateUserMedia(ctx, u)
+}
+
+// HydrateGroupMedia is exported for cross-package callers (e.g., MTProto group avatar broadcast).
+func (s *Server) HydrateGroupMedia(g *models.Group) {
+	s.hydrateGroupMedia(g)
+}
+
+func (s *Server) isVideoAvatarOrigURL(ctx context.Context, rawURL, videoFileID string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+	low := strings.ToLower(u)
+	if strings.Contains(low, ".mp4") || strings.Contains(low, ".mov") || strings.Contains(low, ".webm") {
+		if !strings.Contains(low, "/poster") && !strings.Contains(low, "/m") && !strings.Contains(low, "/x") {
+			return true
+		}
+	}
+	if videoFileID != "" && strings.Contains(u, "/api/v1/media/"+videoFileID) &&
+		!strings.Contains(u, "/poster") && !strings.Contains(u, "/m") && !strings.Contains(u, "/x") {
+		return true
+	}
+	return false
+}
+
 // hydrateUserMedia signs local avatar URLs onto the configured CDN and hydrates primary
 // dynamic video avatar metadata (avatar_video_url, video_file_id, video_start_ts, has_video_avatar).
 func (s *Server) hydrateUserMedia(ctx context.Context, u *models.User) {
@@ -96,8 +124,12 @@ func (s *Server) hydrateUserMedia(ctx context.Context, u *models.User) {
 		u.VideoStartTS = primary.VideoStartTS
 		u.AvatarVideoURL = s.SignMediaURL(primary.VideoFileID, "")
 		u.HasVideoAvatar = true
-		if u.AvatarURL == "" {
-			u.AvatarURL = s.SignMediaURL(primary.VideoFileID, "poster")
+		if u.AvatarURL == "" || s.isVideoAvatarOrigURL(ctx, u.AvatarURL, primary.VideoFileID) {
+			if mf, mErr := s.store.GetMediaFile(ctx, primary.VideoFileID); mErr == nil && mf != nil && mf.PosterKey != "" {
+				u.AvatarURL = s.SignMediaURL(primary.VideoFileID, "poster")
+			} else if s.isVideoAvatarOrigURL(ctx, u.AvatarURL, primary.VideoFileID) {
+				u.AvatarURL = ""
+			}
 		}
 	}
 }
@@ -132,8 +164,12 @@ func (s *Server) hydrateContactMedia(ctx context.Context, c *models.Contact) {
 		c.VideoStartTS = primary.VideoStartTS
 		c.AvatarVideoURL = s.SignMediaURL(primary.VideoFileID, "")
 		c.HasVideoAvatar = true
-		if c.AvatarURL == "" {
-			c.AvatarURL = s.SignMediaURL(primary.VideoFileID, "poster")
+		if c.AvatarURL == "" || s.isVideoAvatarOrigURL(ctx, c.AvatarURL, primary.VideoFileID) {
+			if mf, mErr := s.store.GetMediaFile(ctx, primary.VideoFileID); mErr == nil && mf != nil && mf.PosterKey != "" {
+				c.AvatarURL = s.SignMediaURL(primary.VideoFileID, "poster")
+			} else if s.isVideoAvatarOrigURL(ctx, c.AvatarURL, primary.VideoFileID) {
+				c.AvatarURL = ""
+			}
 		}
 	}
 }
@@ -149,8 +185,14 @@ func (s *Server) hydrateGroupMedia(g *models.Group) {
 	if g.VideoFileID != "" {
 		g.AvatarVideoURL = s.SignMediaURL(g.VideoFileID, "")
 		g.HasVideoAvatar = true
-		if g.AvatarURL == "" {
-			g.AvatarURL = s.SignMediaURL(g.VideoFileID, "poster")
+		if g.AvatarURL == "" || s.isVideoAvatarOrigURL(context.Background(), g.AvatarURL, g.VideoFileID) {
+			if s.store != nil {
+				if mf, mErr := s.store.GetMediaFile(context.Background(), g.VideoFileID); mErr == nil && mf != nil && mf.PosterKey != "" {
+					g.AvatarURL = s.SignMediaURL(g.VideoFileID, "poster")
+				} else if s.isVideoAvatarOrigURL(context.Background(), g.AvatarURL, g.VideoFileID) {
+					g.AvatarURL = ""
+				}
+			}
 		}
 	}
 }

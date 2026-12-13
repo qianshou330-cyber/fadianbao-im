@@ -35,7 +35,6 @@ import { CLIPBOARD_ITEM_SUPPORTED, copyTextToClipboard } from '../../../util/cli
 import { isUserId } from '../../../util/entities/ids';
 import { createStyledQrCode } from '../../../util/qrCode/buildStyledQrCode';
 import { computeQrThemeColors } from '../../../util/qrCode/shareThemeColors';
-import { LOCAL_TGS_URLS } from '../../common/helpers/animatedAssets';
 import formatUsername from '../../common/helpers/formatUsername';
 import { getGiftAttributes } from '../../common/helpers/gifts';
 import { REM } from '../../common/helpers/mediaDimensions';
@@ -59,7 +58,6 @@ import useSyncEffect from '../../../hooks/useSyncEffect';
 import useFreeMessagesCode from './hooks/useFreeMessagesCode';
 import useQrCodeSwap from './hooks/useQrCodeSwap';
 
-import AnimatedIcon from '../../common/AnimatedIcon';
 import Loading from '../../ui/Loading';
 import Modal from '../../ui/Modal';
 import QrCodeFeePill from './QrCodeFeePill';
@@ -540,15 +538,24 @@ const QrCodeModal = ({
                 data-stricterdom-ignore
               />
               {canAnimate && <canvas ref={swapCanvasRef} className={styles.swapCanvas} />}
-              <AnimatedIcon
-                tgsUrl={LOCAL_TGS_URLS.QrPlane}
-                size={QR_PLANE_SIZE}
-                play
+              <div
                 className={buildClassName(styles.qrPlane, !isQrMounted && styles.qrPlaneHidden)}
-                nonInteractive
-                noLoop={false}
-                noTransition
-              />
+                aria-hidden="true"
+                style={`width:${QR_PLANE_SIZE}px;height:${QR_PLANE_SIZE}px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,0.12);`}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 64 64"
+                  width={QR_PLANE_SIZE - 4}
+                  height={QR_PLANE_SIZE - 4}
+                >
+                  <circle cx="32" cy="32" r="30" fill={colors.ink} />
+                  <path
+                    d="M36.2 12L17 35.6h12.6L26.8 52 47 28.4H34.4L36.2 12z"
+                    fill="#ffffff"
+                  />
+                </svg>
+              </div>
               <div className={buildClassName(styles.qrLoading, isQrMounted && styles.qrLoadingHidden)}>
                 <Loading />
               </div>

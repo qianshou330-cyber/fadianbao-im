@@ -10,9 +10,9 @@ export const APP_CODE_NAME = 'A';
 export const APP_ENV = import.meta.env.TG_APP_ENV;
 export const APP_NAME = import.meta.env.TG_APP_NAME || '发电报';
 
-export const PRODUCTION_HOSTNAME = 'qianshou330-cyber.github.io';
-export const PRODUCTION_URL = 'https://qianshou330-cyber.github.io/fadianbao-im/';
-export const WEB_VERSION_BASE = 'https://qianshou330-cyber.github.io/fadianbao-im/';
+export const PRODUCTION_HOSTNAME = 'aiwl2027.com';
+export const PRODUCTION_URL = 'https://aiwl2027.com/';
+export const WEB_VERSION_BASE = 'https://aiwl2027.com/';
 export const BASE_URL = import.meta.env.TG_PUBLIC_URL;
 export const ACCOUNT_QUERY = 'account';
 export const VAPID_SERVER_KEY = import.meta.env.TG_VAPID_KEY;
@@ -30,7 +30,7 @@ export const DEBUG_LOG_FILENAME = 'fdb-log.json';
 export const STRICTERDOM_ENABLED = false;
 export const FORCE_FALLBACK_LANG = false;
 
-export const BETA_CHANGELOG_URL = 'https://github.com/qianshou330-cyber/fadianbao-im/releases';
+export const BETA_CHANGELOG_URL = 'https://dl.aiwl2027.com/';
 
 export const DEBUG_GRAMJS = false;
 
@@ -478,7 +478,7 @@ export const SCHEDULED_WHEN_ONLINE = 0x7FFFFFFE;
 export const FEEDBACK_URL = 'https://aiwl2027.com/';
 export const FAQ_URL = 'https://aiwl2027.com/';
 export const PRIVACY_URL = 'https://aiwl2027.com/privacy';
-export const MINI_APP_TOS_URL = 'https://aiwl2027.com/tos';
+export const MINI_APP_TOS_URL = 'https://aiwl2027.com/terms';
 export const GENERAL_TOPIC_ID = 1;
 export const FRESH_AUTH_PERIOD = 0; // Immediate new-device confirmation banner
 export const GIVEAWAY_BOOST_PER_PREMIUM = 4;

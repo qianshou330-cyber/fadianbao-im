@@ -173,7 +173,7 @@ func BuildVAPIDAuthHeader(endpoint, subject, vapidPubB64, vapidPrivB64 string, n
 	}
 
 	if subject == "" {
-		subject = "mailto:push@fadianbao.local"
+		subject = "mailto:push@aiwl2027.com"
 	}
 	headerJSON, _ := json.Marshal(map[string]string{
 		"typ": "JWT",

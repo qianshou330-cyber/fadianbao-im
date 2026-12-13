@@ -361,7 +361,7 @@ func (s *Server) handlePreviewGroupInvite(w http.ResponseWriter, r *http.Request
 			"name":         g.Name,
 			"kind":         g.Kind,
 			"description":  g.Description,
-			"avatar_url":   g.AvatarURL,
+			"avatar_url":   s.SignMediaURLIfLocal(g.AvatarURL),
 			"member_count": g.MemberCount,
 			"invite_slug":  g.InviteSlug,
 		},

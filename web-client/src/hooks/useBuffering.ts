@@ -7,7 +7,7 @@ import useLastCallback from './useLastCallback';
 
 type BufferingEvent = (e: Event | React.SyntheticEvent<HTMLMediaElement>) => void;
 
-const MIN_READY_STATE = 3;
+const MIN_READY_STATE = 2;
 // Avoid flickering when re-mounting previously buffered video
 const DEBOUNCE = 200;
 const MIN_ALLOWED_MEDIA_DURATION = 0.1; // Some video emojis have weird duration of 0.04 causing extreme amount of events
@@ -58,7 +58,7 @@ const useBuffering = (
       }
 
       setIsBufferedDebounced(media.readyState >= MIN_READY_STATE || media.currentTime > 0);
-      setIsReady((current) => current || media.readyState > MIN_READY_STATE);
+      setIsReady((current) => current || media.readyState >= MIN_READY_STATE);
     }
   });
 

@@ -199,7 +199,7 @@ func extractInviteSlug(link string) string {
 		"https://aiwl2027.com/+", "http://aiwl2027.com/+",
 		"https://fdb.im/+", "http://fdb.im/+",
 		"https://t.me/+", "http://t.me/+",
-		"https://fadianbao.local/+", "+",
+		"+",
 	} {
 		if strings.HasPrefix(s, prefix) {
 			s = strings.TrimPrefix(s, prefix)
@@ -674,7 +674,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				if vmf.PosterKey != "" {
 					avatarURL = "/api/v1/media/" + vmf.FileID + "/poster"
 				} else {
-					avatarURL = "/api/v1/media/" + vmf.FileID
+					avatarURL = ""
 				}
 			}
 			if fObj, ok := ph.GetFile(); ok && fObj != nil {

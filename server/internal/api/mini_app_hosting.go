@@ -1018,7 +1018,7 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 				http.SetCookie(w, &http.Cookie{
 					Name:     miniAppAuthCookieName,
 					Value:    queryTok,
-					Path:     "/",
+					Path:     fmt.Sprintf("/api/v1/mini-apps/%d/", app.ID),
 					HttpOnly: true,
 					Secure:   isRequestHTTPS(r),
 					SameSite: http.SameSiteLaxMode,
@@ -1351,7 +1351,7 @@ func buildMiniAppWSUpstreamTarget(baseRaw, wildcardSubpath, rawClientQuery strin
 		if cq, qErr := url.ParseQuery(rawClientQuery); qErr == nil {
 			for k, vals := range cq {
 				lk := strings.ToLower(k)
-				if lk == "token" || lk == "fdb_proxy_token" {
+				if lk == "token" || lk == "fdb_proxy_token" || lk == "ticket" {
 					continue
 				}
 				for _, v := range vals {
@@ -1387,7 +1387,27 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, ok, authedByCookie := s.parseMiniAppRequestClaims(r)
+	var claims *Claims
+	var ok, authedByCookie bool
+	// Preferred: short-lived scoped WS ticket bound strictly to (user_id, mini_app_id, purpose="miniapp_ws").
+	rawTicket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if rawTicket == "" {
+		rawTicket = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if rawTicket == "" {
+		if ah := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(ah, "Bearer ") {
+			rawTicket = strings.TrimSpace(strings.TrimPrefix(ah, "Bearer "))
+		}
+	}
+	if rawTicket != "" {
+		if tc, tErr := s.VerifyMiniAppWSTicket(rawTicket, id); tErr == nil && tc != nil {
+			claims = &Claims{UID: tc.UID, Role: tc.Role}
+			ok = true
+		}
+	}
+	if !ok {
+		claims, ok, authedByCookie = s.parseMiniAppRequestClaims(r)
+	}
 	if !ok || claims == nil {
 		writeErr(w, http.StatusUnauthorized, "missing or invalid token")
 		return

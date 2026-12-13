@@ -38,6 +38,15 @@ func (s *Server) mountV34StoriesAndCallsRoutes(pr chi.Router) {
 
 // ==================== 24h Dynamic Stories (Moments) ====================
 
+func (s *Server) signStoryMedia(st *models.UserStory) {
+	if s == nil || st == nil {
+		return
+	}
+	st.MediaURL = s.SignMediaURLIfLocal(st.MediaURL)
+	st.ThumbURL = s.SignMediaURLIfLocal(st.ThumbURL)
+	st.AvatarURL = s.SignMediaURLIfLocal(st.AvatarURL)
+}
+
 func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_stories") {
 		return
@@ -47,6 +56,9 @@ func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range stories {
+		s.signStoryMedia(&stories[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
@@ -62,6 +74,9 @@ func (s *Server) handleListPeerStories(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range stories {
+		s.signStoryMedia(&stories[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
 
@@ -75,10 +90,18 @@ func (s *Server) handleListMyStoriesArchive(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range stories {
+		s.signStoryMedia(&stories[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
 
 func (s *Server) broadcastStoryUpdate(ctx context.Context, ownerUID string, action string, story *models.UserStory) {
+	if story != nil {
+		cp := *story
+		s.signStoryMedia(&cp)
+		story = &cp
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"action":    action,
 		"owner_uid": ownerUID,
@@ -103,7 +126,7 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		TTLHours  int    `json:"ttl_hours"`
 		IsPinned  bool   `json:"is_pinned"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.MediaURL) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || strings.TrimSpace(req.MediaURL) == "" {
 		writeErr(w, http.StatusBadRequest, "media_url is required")
 		return
 	}
@@ -138,6 +161,7 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		st.Nickname = u.Nickname
 		st.AvatarURL = u.AvatarURL
 	}
+	s.signStoryMedia(st)
 	s.broadcastStoryUpdate(r.Context(), claims.UID, "created", st)
 	writeJSON(w, http.StatusCreated, map[string]any{"story": st})
 }
@@ -207,6 +231,9 @@ func (s *Server) handleListStoryViewers(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range viewers {
+		viewers[i].AvatarURL = s.SignMediaURLIfLocal(viewers[i].AvatarURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"viewers": viewers, "count": len(viewers)})
 }

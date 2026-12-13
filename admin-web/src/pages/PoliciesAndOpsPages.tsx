@@ -30,6 +30,9 @@ import {
   Image as ImageIcon,
   X,
   Search,
+  Globe,
+  HardDrive,
+  Activity,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -39,6 +42,7 @@ import {
   AppRelease,
   copyTextToClipboard,
   InviteCode,
+  MediaOSSStatusResponse,
   SmsLogItem,
   SmsOverageResponse,
   SmsTestResponse,
@@ -161,7 +165,35 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
     sms_extno: raw.sms_extno || '',
     invite_greeting_template: raw.invite_greeting_template || DEFAULT_INVITE_GREETING,
     login_logo_tgs_url: raw.login_logo_tgs_url || '',
+    media_cdn_urls: Array.isArray(raw.media_cdn_urls)
+      ? raw.media_cdn_urls.map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean)
+      : [],
+    media_cdn_direct_oss_enabled: Boolean(raw.media_cdn_direct_oss_enabled),
   };
+}
+
+function parseCdnUrlsText(rawText: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of rawText.split(/[\n,]+/)) {
+    const clean = line.trim().replace(/\/+$/, '');
+    if (!clean) continue;
+    if (!/^https?:\/\//i.test(clean)) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+interface CdnDomainProbeResult {
+  checking?: boolean;
+  ok?: boolean;
+  status?: number;
+  latencyMs?: number;
+  corsOk?: boolean;
+  error?: string;
 }
 
 function formatSmsScene(scene: string): string {
@@ -196,6 +228,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     sms_password_configured: false,
     sms_template: '',
     sms_extno: '',
+    media_cdn_urls: [],
+    media_cdn_direct_oss_enabled: false,
   });
   const [smsPasswordInput, setSmsPasswordInput] = useState('');
   const [translateApiKeyInput, setTranslateApiKeyInput] = useState('');
@@ -207,13 +241,23 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [customCode, setCustomCode] = useState('');
   const [maxUses, setMaxUses] = useState(999999);
   const [creatingInvite, setCreatingInvite] = useState(false);
-  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | 'translate' | null>(null);
+  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | 'translate' | 'media_cdn' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
   const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
   const [smsSavedMsg, setSmsSavedMsg] = useState('');
   const [translateSavedMsg, setTranslateSavedMsg] = useState('');
+  const [mediaCdnSavedMsg, setMediaCdnSavedMsg] = useState('');
   const [saveErr, setSaveErr] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
+
+  // Media CDN & Aliyun OSS acceleration state
+  const [mediaCdnUrlsText, setMediaCdnUrlsText] = useState('');
+  const [ossStatus, setOssStatus] = useState<MediaOSSStatusResponse | null>(null);
+  const [ossLoading, setOssLoading] = useState(false);
+  const [ossRetrying, setOssRetrying] = useState(false);
+  const [ossRetryMsg, setOssRetryMsg] = useState('');
+  const [ossError, setOssError] = useState('');
+  const [cdnProbeResults, setCdnProbeResults] = useState<Record<string, CdnDomainProbeResult>>({});
 
   // AI Translation & Voice-to-Text live test state
   const [translateTestText, setTranslateTestText] = useState(DEFAULT_TRANSLATE_TEST_TEXT);
@@ -303,10 +347,89 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     }
   };
 
+  const loadOssStatus = async () => {
+    setOssLoading(true);
+    setOssError('');
+    try {
+      const status = await client.getMediaOSSStatus();
+      setOssStatus(status);
+    } catch (err) {
+      setOssError(err instanceof Error ? err.message : '获取 OSS 状态失败');
+    } finally {
+      setOssLoading(false);
+    }
+  };
+
+  const handleRetryOssSync = async () => {
+    setOssRetrying(true);
+    setOssRetryMsg('');
+    setOssError('');
+    try {
+      const res = await client.retryMediaOSSSync(100);
+      setOssRetryMsg(
+        `补传任务已执行：本次扫描 ${res.queued} 条，成功同步 ${res.synced} 条，剩余未同步 ${res.remaining} 条`,
+      );
+      await loadOssStatus();
+    } catch (err) {
+      setOssError(err instanceof Error ? err.message : '补传未同步媒体失败');
+    } finally {
+      setOssRetrying(false);
+    }
+  };
+
+  const probeCdnDomain = async (domainUrl: string) => {
+    const clean = domainUrl.trim().replace(/\/+$/, '');
+    if (!clean) return;
+    setCdnProbeResults((prev) => ({ ...prev, [clean]: { checking: true } }));
+    const started = performance.now();
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(`${clean}/api/v1/health`, {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const latencyMs = Math.round(performance.now() - started);
+      setCdnProbeResults((prev) => ({
+        ...prev,
+        [clean]: {
+          checking: false,
+          ok: resp.ok,
+          status: resp.status,
+          latencyMs,
+          corsOk: true,
+          error: resp.ok ? undefined : `HTTP ${resp.status}`,
+        },
+      }));
+    } catch (err) {
+      const latencyMs = Math.round(performance.now() - started);
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      setCdnProbeResults((prev) => ({
+        ...prev,
+        [clean]: {
+          checking: false,
+          ok: false,
+          latencyMs,
+          corsOk: false,
+          error: isAbort ? '连接超时 (>8s)' : '网络不可达或 CORS 响应头缺失',
+        },
+      }));
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const probeAllCdnDomains = async () => {
+    const urls = parseCdnUrlsText(mediaCdnUrlsText);
+    await Promise.all(urls.map((u) => probeCdnDomain(u)));
+  };
+
   const load = async () => {
     setSaveErr('');
     try {
-      const [s, inv, uRes, logsRes] = await Promise.all([
+      const [s, inv, uRes, logsRes, ossRes] = await Promise.all([
         client.getSettings(),
         client.listInvites(),
         client.searchUsersCRM(
@@ -315,9 +438,18 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           200,
         ),
         client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
+        client.getMediaOSSStatus().catch(() => null),
       ]);
       const normalized = normalizeSettings(s.settings);
       setSettings(normalized);
+      const initialCdnList =
+        normalized.media_cdn_urls && normalized.media_cdn_urls.length > 0
+          ? normalized.media_cdn_urls
+          : ossRes?.media_cdn_urls || [];
+      setMediaCdnUrlsText(initialCdnList.join('\n'));
+      if (ossRes) {
+        setOssStatus(ossRes);
+      }
       setSmsPasswordInput('');
       setTranslateApiKeyInput('');
       setUseCustomTranslateModel(
@@ -342,7 +474,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   }, [client]);
 
   const persistSettings = async (
-    section: 'policy' | 'retention' | 'sms' | 'translate',
+    section: 'policy' | 'retention' | 'sms' | 'translate' | 'media_cdn',
     successText: string,
   ) => {
     setSavingSection(section);
@@ -354,6 +486,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         (!settings.anti_recall_policy || settings.anti_recall_policy === 'disabled')
           ? 'all_users'
           : settings.anti_recall_policy;
+      const parsedCdnUrls = parseCdnUrlsText(mediaCdnUrlsText);
       const payload: SystemSettings = {
         ...settings,
         anti_recall_policy: normalizedAntiRecallPolicy,
@@ -375,6 +508,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         sms_account: (settings.sms_account || '').trim(),
         sms_template: (settings.sms_template || '').trim(),
         sms_extno: (settings.sms_extno || '').trim(),
+        media_cdn_urls: parsedCdnUrls,
+        media_cdn_direct_oss_enabled: Boolean(settings.media_cdn_direct_oss_enabled),
       };
       delete payload.sms_password_configured;
       delete payload.translate_api_key_configured;
@@ -396,6 +531,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       const res = await client.updateSettings(payload);
       const normalized = normalizeSettings(res.settings);
       setSettings(normalized);
+      setMediaCdnUrlsText((normalized.media_cdn_urls || parsedCdnUrls).join('\n'));
       setSmsPasswordInput('');
       setTranslateApiKeyInput('');
       setUseCustomTranslateModel(
@@ -411,6 +547,10 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       } else if (section === 'translate') {
         setTranslateSavedMsg(successText);
         setTimeout(() => setTranslateSavedMsg(''), 3500);
+      } else if (section === 'media_cdn') {
+        setMediaCdnSavedMsg(successText);
+        setTimeout(() => setMediaCdnSavedMsg(''), 4000);
+        void loadOssStatus();
       } else {
         setSmsSavedMsg(successText);
         setTimeout(() => setSmsSavedMsg(''), 3000);
@@ -1678,6 +1818,252 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300 flex items-center gap-1.5">
             <AlertCircle className="w-3.5 h-3.5 shrink-0" />
             <span>{loginLogoErr}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Media Acceleration & Multi-Domain CDN + Aliyun OSS Card */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Globe className="w-4 h-4 text-cyan-400" />
+              <span>媒体加速与多域名 CDN</span>
+              {ossStatus && (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                    ossStatus.oss_enabled
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {ossStatus.oss_enabled ? '阿里云 OSS 已接入' : 'OSS 未配置（本地直出）'}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 mt-1">
+              配置有序多域名媒体 CDN（首行为主域名，其余按序作为客户端 60 秒熔断故障切换备选），并监控阿里云 OSS 同步与一键补传。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={ossLoading}
+            onClick={() => void loadOssStatus()}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${ossLoading ? 'animate-spin' : ''}`} />
+            刷新 OSS 状态
+          </button>
+        </div>
+
+        {/* Ordered multi-CDN editor + Direct OSS toggle */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <label htmlFor="media-cdn-urls-input" className="text-xs font-semibold text-slate-200">
+                媒体 CDN 域名列表（每行一个，按优先级从上到下排序）
+              </label>
+              <span className="text-[11px] text-slate-500">
+                已解析 {parseCdnUrlsText(mediaCdnUrlsText).length} 个有效域名
+              </span>
+            </div>
+            <textarea
+              id="media-cdn-urls-input"
+              rows={4}
+              value={mediaCdnUrlsText}
+              onChange={(e) => setMediaCdnUrlsText(e.target.value)}
+              placeholder={'https://cdn1.aiwl2027.com\nhttps://cdn2.aiwl2027.com'}
+              className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500"
+            />
+
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-950/70 border border-slate-800 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(settings.media_cdn_direct_oss_enabled)}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    media_cdn_direct_oss_enabled: e.target.checked,
+                  })
+                }
+                className="mt-0.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-slate-200">
+                  启用阿里云 OSS 直出（media_cdn_direct_oss_enabled）
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  开启后，已同步至 OSS 的媒体优先通过国内 CDN 回源 OSS Bucket 分发，减轻源站带宽压力。
+                </div>
+              </div>
+            </label>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={savingSection !== null}
+                onClick={() =>
+                  void persistSettings(
+                    'media_cdn',
+                    '多域名媒体 CDN 与 OSS 策略已保存，将实时下发至各端！',
+                  )
+                }
+                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                {savingSection === 'media_cdn' ? '保存中…' : '保存媒体 CDN 配置'}
+              </button>
+              {parseCdnUrlsText(mediaCdnUrlsText).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void probeAllCdnDomains()}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                  一键检测全部域名
+                </button>
+              )}
+              {mediaCdnSavedMsg && (
+                <span className="text-xs text-emerald-400">{mediaCdnSavedMsg}</span>
+              )}
+            </div>
+          </div>
+
+          {/* Aliyun OSS Sync Monitor & Retry Panel */}
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/90 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                <HardDrive className="w-4 h-4 text-emerald-400" />
+                <span>阿里云 OSS 对象存储同步状态</span>
+              </div>
+              {ossStatus?.bucket && (
+                <span className="text-[11px] font-mono text-slate-400 truncate max-w-[220px]">
+                  {ossStatus.bucket}
+                  {ossStatus.region ? ` · ${ossStatus.region}` : ''}
+                </span>
+              )}
+            </div>
+
+            {ossStatus ? (
+              <>
+                <div className="grid grid-cols-3 gap-2.5 text-center">
+                  <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+                    <div className="text-[11px] text-slate-400">媒体总数</div>
+                    <div className="text-lg font-bold font-mono text-white mt-0.5">
+                      {ossStatus.total_media}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-900 border border-emerald-500/20">
+                    <div className="text-[11px] text-emerald-300/80">已同步 OSS</div>
+                    <div className="text-lg font-bold font-mono text-emerald-400 mt-0.5">
+                      {ossStatus.synced_media}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-900 border border-amber-500/20">
+                    <div className="text-[11px] text-amber-300/80">待补传 (unsynced)</div>
+                    <div className="text-lg font-bold font-mono text-amber-400 mt-0.5">
+                      {ossStatus.unsynced_media}
+                    </div>
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-400 space-y-1">
+                  <div>
+                    Bucket / Region：
+                    <span className="font-mono text-slate-300 ml-1">
+                      {ossStatus.oss_enabled
+                        ? `${ossStatus.bucket || '-'} / ${ossStatus.region || '-'}${ossStatus.prefix ? ` (prefix: ${ossStatus.prefix})` : ''}`
+                        : '未启用 OSS（需配置 OSS_ENDPOINT / OSS_BUCKET 等环境变量）'}
+                    </span>
+                  </div>
+                  {ossStatus.media_cdn_base_url && (
+                    <div>
+                      当前主媒体域：
+                      <span className="font-mono text-cyan-300 ml-1">{ossStatus.media_cdn_base_url}</span>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="text-xs text-slate-500 py-4 text-center">
+                {ossLoading ? '正在加载阿里云 OSS 同步状态…' : '暂无 OSS 状态数据，请点击右上角刷新'}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={ossRetrying || !ossStatus?.oss_enabled}
+                onClick={() => void handleRetryOssSync()}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Upload className={`w-3.5 h-3.5 ${ossRetrying ? 'animate-pulse' : ''}`} />
+                {ossRetrying ? '正在补传至 OSS…' : '立即补传未同步媒体至阿里云 OSS'}
+              </button>
+            </div>
+
+            {ossRetryMsg && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-300 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{ossRetryMsg}</span>
+              </div>
+            )}
+            {ossError && (
+              <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300 flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{ossError}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Per-CDN domain health & CORS test list */}
+        {parseCdnUrlsText(mediaCdnUrlsText).length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-slate-300">
+              域名健康与 CORS 连通性测试（探测 <span className="font-mono text-cyan-300">/api/v1/health</span>）
+            </div>
+            <div className="space-y-2">
+              {parseCdnUrlsText(mediaCdnUrlsText).map((domain, idx) => {
+                const probe = cdnProbeResults[domain];
+                return (
+                  <div
+                    key={domain}
+                    className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-slate-800/90 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-300 shrink-0">
+                        #{idx + 1} {idx === 0 ? '主' : '备'}
+                      </span>
+                      <span className="font-mono text-slate-100 truncate">{domain}</span>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      {probe && !probe.checking && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                            probe.ok && probe.corsOk
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                          }`}
+                        >
+                          {probe.ok && probe.corsOk
+                            ? `健康 · ${probe.latencyMs}ms · CORS OK (HTTP ${probe.status})`
+                            : `${probe.error || '异常'}${probe.latencyMs ? ` (${probe.latencyMs}ms)` : ''}`}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={Boolean(probe?.checking)}
+                        onClick={() => void probeCdnDomain(domain)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Activity className={`w-3 h-3 ${probe?.checking ? 'animate-spin text-cyan-400' : 'text-cyan-400'}`} />
+                        {probe?.checking ? '检测中…' : '测速 / CORS'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>

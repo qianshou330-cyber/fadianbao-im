@@ -53,8 +53,6 @@ type TabInfo = {
 const TABS: TabInfo[] = [
   { type: GlobalSearchContent.ChatList, key: 'SearchTabChats' },
   { type: GlobalSearchContent.ChannelList, key: 'SearchTabChannels' },
-  { type: GlobalSearchContent.BotApps, key: 'SearchTabApps' },
-  { type: GlobalSearchContent.PublicPosts, key: 'SearchTabPublicPosts' },
   { type: GlobalSearchContent.Media, key: 'SearchTabMedia' },
   { type: GlobalSearchContent.Links, key: 'SearchTabLinks' },
   { type: GlobalSearchContent.Files, key: 'SearchTabFiles' },
@@ -64,7 +62,7 @@ const TABS: TabInfo[] = [
 
 const CHAT_TABS: TabInfo[] = [
   { type: GlobalSearchContent.ChatList, key: 'SearchTabMessages' },
-  ...TABS.slice(3), // Skip ChatList, ChannelList and BotApps, replaced with All Messages
+  ...TABS.slice(2), // Skip ChatList and ChannelList, replaced with All Messages
 ];
 
 const LeftSearch = ({
@@ -79,17 +77,10 @@ const LeftSearch = ({
   const {
     setGlobalSearchContent,
     setGlobalSearchDate,
-    checkSearchPostsFlood,
   } = getActions();
 
   const lang = useLang();
   const dateSearchQuery = useMemo(() => parseDateString(searchQuery), [searchQuery]);
-
-  useEffect(() => {
-    if (isActive) {
-      checkSearchPostsFlood({});
-    }
-  }, [isActive]);
 
   const tabs = useMemo(() => {
     const arr = chatId ? CHAT_TABS : TABS;

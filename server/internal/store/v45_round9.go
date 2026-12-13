@@ -354,6 +354,15 @@ func (m *MemoryStore) UpdateMediaFileMetadata(_ context.Context, mf *models.Medi
 	if mf.PosterKey != "" {
 		existing.PosterKey = mf.PosterKey
 	}
+	if mf.ThumbSizeBytes > 0 {
+		existing.ThumbSizeBytes = mf.ThumbSizeBytes
+	}
+	if mf.PreviewSizeBytes > 0 {
+		existing.PreviewSizeBytes = mf.PreviewSizeBytes
+	}
+	if mf.PosterSizeBytes > 0 {
+		existing.PosterSizeBytes = mf.PosterSizeBytes
+	}
 	if mf.OSSSynced {
 		existing.OSSSynced = true
 	}
@@ -678,13 +687,15 @@ func (s *PostgresStore) ListMediaFilesForBackfill(ctx context.Context, limit int
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256, ''), storage_key,
-		       COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''), COALESCE(thumb_data_uri, ''),
+		       COALESCE(transcoded_key, ''), COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''),
+		       COALESCE(thumb_size_bytes, 0), COALESCE(preview_size_bytes, 0), COALESCE(poster_size_bytes, 0),
+		       COALESCE(oss_synced, FALSE), COALESCE(thumb_data_uri, ''),
 		       width, height, duration_ms, COALESCE(faststart_ready, FALSE), created_at
 		FROM media_files
 		WHERE ((kind IN ('image', 'avatar') OR mime_type LIKE 'image/%')
-		       AND (COALESCE(thumb_key, '') = '' OR COALESCE(preview_key, '') = '' OR COALESCE(thumb_data_uri, '') = '' OR width <= 0 OR height <= 0))
+		       AND (COALESCE(thumb_key, '') = '' OR COALESCE(preview_key, '') = '' OR COALESCE(thumb_data_uri, '') = '' OR width <= 0 OR height <= 0 OR COALESCE(thumb_size_bytes, 0) <= 0))
 		   OR ((kind = 'video' OR mime_type LIKE 'video/%')
-		       AND (COALESCE(poster_key, '') = '' OR width <= 0 OR height <= 0 OR COALESCE(faststart_ready, FALSE) = FALSE))
+		       AND (COALESCE(poster_key, '') = '' OR width <= 0 OR height <= 0 OR COALESCE(faststart_ready, FALSE) = FALSE OR COALESCE(poster_size_bytes, 0) <= 0))
 		ORDER BY created_at ASC
 		LIMIT $1
 	`, limit)
@@ -697,7 +708,9 @@ func (s *PostgresStore) ListMediaFilesForBackfill(ctx context.Context, limit int
 		var mf models.MediaFile
 		if err := rows.Scan(
 			&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
-			&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.ThumbDataURI,
+			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+			&mf.ThumbSizeBytes, &mf.PreviewSizeBytes, &mf.PosterSizeBytes,
+			&mf.OSSSynced, &mf.ThumbDataURI,
 			&mf.Width, &mf.Height, &mf.DurationMS, &mf.FastStartReady, &mf.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -726,10 +739,14 @@ func (s *PostgresStore) UpdateMediaFileMetadata(ctx context.Context, mf *models.
 		    height = CASE WHEN $12 > 0 THEN $12 ELSE height END,
 		    duration_ms = CASE WHEN $13 > 0 THEN $13 ELSE duration_ms END,
 		    faststart_ready = faststart_ready OR $14,
-		    oss_synced = oss_synced OR $15
+		    oss_synced = oss_synced OR $15,
+		    thumb_size_bytes = CASE WHEN $16 > 0 THEN $16 ELSE thumb_size_bytes END,
+		    preview_size_bytes = CASE WHEN $17 > 0 THEN $17 ELSE preview_size_bytes END,
+		    poster_size_bytes = CASE WHEN $18 > 0 THEN $18 ELSE poster_size_bytes END
 		WHERE file_id = $1
 	`, mf.FileID, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey, mf.TranscodedKey,
 		mf.ThumbKey, mf.PreviewKey, mf.PosterKey, mf.ThumbDataURI,
-		mf.Width, mf.Height, mf.DurationMS, mf.FastStartReady, mf.OSSSynced)
+		mf.Width, mf.Height, mf.DurationMS, mf.FastStartReady, mf.OSSSynced,
+		mf.ThumbSizeBytes, mf.PreviewSizeBytes, mf.PosterSizeBytes)
 	return err
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -328,7 +329,7 @@ type mtConn struct {
 	codec          codec.Codec
 	dcID           int
 	realRemoteAddr net.Addr
-	idleTimeout    time.Duration
+	idleTimeoutNs  atomic.Int64
 	writeMu        sync.Mutex
 	readMu         sync.Mutex
 	closed         chan struct{}
@@ -427,7 +428,7 @@ func acceptMTProtoConnWithOptions(raw net.Conn, opts acceptOptions) (*mtConn, st
 		mc := newMTConn(raw, r, w, c)
 		mc.dcID = dc
 		mc.realRemoteAddr = realRemote
-		mc.idleTimeout = idleTimeout
+		mc.setIdleTimeout(idleTimeout)
 		return mc
 	}
 
@@ -493,14 +494,32 @@ func (p *prefixReadWriter) Read(b []byte) (int, error)  { return p.r.Read(b) }
 func (p *prefixReadWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
 
 func newMTConn(raw net.Conn, r io.Reader, w io.Writer, c codec.Codec) *mtConn {
-	return &mtConn{
-		raw:         raw,
-		r:           r,
-		w:           w,
-		codec:       c,
-		idleTimeout: defaultMTProtoIdleReadTimeout,
-		closed:      make(chan struct{}),
+	mc := &mtConn{
+		raw:    raw,
+		r:      r,
+		w:      w,
+		codec:  c,
+		closed: make(chan struct{}),
 	}
+	mc.idleTimeoutNs.Store(int64(defaultMTProtoIdleReadTimeout))
+	return mc
+}
+
+func (c *mtConn) setIdleTimeout(d time.Duration) {
+	if c == nil || d <= 0 {
+		return
+	}
+	c.idleTimeoutNs.Store(int64(d))
+}
+
+func (c *mtConn) getIdleTimeout() time.Duration {
+	if c == nil {
+		return defaultMTProtoIdleReadTimeout
+	}
+	if ns := c.idleTimeoutNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultMTProtoIdleReadTimeout
 }
 
 func (c *mtConn) Send(ctx context.Context, b *bin.Buffer) error {
@@ -534,10 +553,7 @@ func (c *mtConn) Recv(ctx context.Context, b *bin.Buffer) error {
 			return c.codec.Read(c.r, b)
 		}
 	}
-	idle := c.idleTimeout
-	if idle <= 0 {
-		idle = defaultMTProtoIdleReadTimeout
-	}
+	idle := c.getIdleTimeout()
 	_ = c.raw.SetReadDeadline(time.Now().Add(idle))
 	defer func() { _ = c.raw.SetReadDeadline(time.Time{}) }()
 	return c.codec.Read(c.r, b)

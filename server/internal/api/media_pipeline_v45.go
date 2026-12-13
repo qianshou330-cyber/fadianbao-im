@@ -184,6 +184,7 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 	if mf.DurationMS <= 0 && vres.DurationMS > 0 {
 		mf.DurationMS = vres.DurationMS
 	}
+	PopulateMediaDerivativeSizes(job.MediaDir, mf)
 	if err := job.Store.UpdateMediaFileMetadata(ctx, mf); err != nil {
 		return
 	}
@@ -662,12 +663,26 @@ func ProcessUploadedVideo(ctx context.Context, mediaDir, blobBaseRel, curStorage
 	return res
 }
 
-// TranscodeVoiceToOgg converts Web-recorded audio/webm or audio/mp4 voice notes into standard
-// audio/ogg (libopus) so iOS, Android, Windows, and Web clients all play voice messages cleanly.
+// isOggSMagic reports whether the file at absPath starts with standard Ogg container magic bytes ("OggS").
+func isOggSMagic(absPath string) bool {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, err := io.ReadFull(f, hdr[:])
+	return err == nil && n == 4 && hdr[0] == 'O' && hdr[1] == 'g' && hdr[2] == 'g' && hdr[3] == 'S'
+}
+
+// TranscodeVoiceToOgg converts any non-OggS voice note (WebM, M4A, MP4, AAC, WAV, or misnamed .ogg)
+// into standard audio/ogg (libopus) so iOS, Android, Windows, and Web clients all play voice messages cleanly.
 func TranscodeVoiceToOgg(ctx context.Context, mediaDir, blobBaseRel, absPath, mimeType, origName string) (newStorageKey, newAbsPath, newMime string, size int64, sha string, ok bool) {
-	ml := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
-	ext := strings.ToLower(filepath.Ext(origName))
-	if ml != "audio/webm" && ml != "video/webm" && ml != "audio/mp4" && ml != "audio/x-m4a" && ext != ".webm" && ext != ".m4a" {
+	if strings.TrimSpace(absPath) == "" {
+		return "", "", "", 0, "", false
+	}
+	// Already a genuine Ogg container -> no transcode needed.
+	if isOggSMagic(absPath) {
 		return "", "", "", 0, "", false
 	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
@@ -823,10 +838,12 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 					changed = true
 				}
 				if changed {
+					PopulateMediaDerivativeSizes(s.cfg.MediaDir, &mf)
 					if err := s.store.UpdateMediaFileMetadata(r.Context(), &mf); err != nil {
 						failed++
 						continue
 					}
+					s.SyncMediaFileToOSS(r.Context(), &mf)
 					s.populateMediaURLs(&mf)
 					s.mediaCache.Put(&mf)
 					BroadcastMediaUpdated(&mf)
@@ -842,7 +859,17 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 			}
 		}
 
+		// Also backfill missing derivative byte sizes even when derivative keys already existed.
+		prevThumbSz, prevPreviewSz, prevPosterSz := mf.ThumbSizeBytes, mf.PreviewSizeBytes, mf.PosterSizeBytes
+		PopulateMediaDerivativeSizes(s.cfg.MediaDir, &mf)
+		if mf.ThumbSizeBytes != prevThumbSz || mf.PreviewSizeBytes != prevPreviewSz || mf.PosterSizeBytes != prevPosterSz {
+			changed = true
+		}
+
 		if !changed {
+			if !mf.OSSSynced {
+				s.SyncMediaFileToOSS(r.Context(), &mf)
+			}
 			skipped++
 			continue
 		}
@@ -850,6 +877,7 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 			failed++
 			continue
 		}
+		s.SyncMediaFileToOSS(r.Context(), &mf)
 		s.populateMediaURLs(&mf)
 		s.mediaCache.Put(&mf)
 		BroadcastMediaUpdated(&mf)

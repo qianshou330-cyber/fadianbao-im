@@ -21,6 +21,7 @@ import type {
 import {
   discoverHealthyEndpoint,
   getAllCandidateEndpoints,
+  getMediaCdnHealthSnapshot,
   getOrCreateInstallId,
   getPlatformTag,
   getServerBaseUrl,
@@ -41,6 +42,7 @@ import {
 } from './idMap';
 import {
   clearKnownContacts,
+  clearMediaRegistries,
   decodeBase64OrBytes,
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
@@ -56,8 +58,8 @@ import {
   serverEntitiesToApiEntities,
   setOnWebPageMapped,
 } from './mappers';
-import { seedMemoryBlob } from '../../util/mediaLoader';
-import { fdbAppUpdater } from './appUpdater';
+import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
+import { FDB_CLIENT_VERSION, fdbAppUpdater } from './appUpdater';
 import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
 import { loadRemoteStickerPacks, resetRemoteStickerPacks } from './stickers';
@@ -75,6 +77,7 @@ const PRESERVED_FDB_KEYS = new Set([
   'fdb_route_revision',
   'fdb_route_doh_hosts',
   'fdb_media_cdn_base_url',
+  'fdb_media_cdn_urls',
 ]);
 const WS_BACKOFF_CAPS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const MAX_CACHED_CHATS = 50;
@@ -109,9 +112,14 @@ class FdbClient {
   private onUpdate?: OnApiUpdate;
   private ws?: WebSocket;
   private reconnectTimer?: number;
+  private connectTimeoutTimer?: number;
   private pingTimer?: number;
   private pongTimeoutTimer?: number;
   private reconnectAttempts = 0;
+  private reconnectCount = 0;
+  private wsConnectedAt?: number;
+  private lastDisconnectAt?: number;
+  private recentErrors: Array<{ ts: string; scope: string; message: string }> = [];
   private consecutiveWsFailures = 0;
   private consecutive1006Count = 0;
   private needsMeRetry = false;
@@ -185,6 +193,15 @@ class FdbClient {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', (ev) => {
+        // Cross-tab logout detection: disconnect WS and clean local session immediately
+        const tokenRemoved = (ev.key === STORAGE_TOKEN_KEY && !ev.newValue)
+          || (ev.key === null && !localStorage.getItem(STORAGE_TOKEN_KEY));
+        if (tokenRemoved) {
+          if (this.token || this.ws) {
+            this.forceLocalSignOut();
+          }
+          return;
+        }
         if (ev.key === STORAGE_TOKEN_KEY || ev.key === STORAGE_USER_KEY || ev.key === STORAGE_SESSION_ID_KEY) {
           this.restoreFromStorage();
           if (this.currentUser) {
@@ -215,7 +232,79 @@ class FdbClient {
           });
         }
       });
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden || !this.token || this.closedManually) return;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+          const ws = this.ws;
+          if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+            this.reconnectAttempts = 0;
+            this.connectWS();
+            return;
+          }
+          if (ws.readyState === WebSocket.OPEN) {
+            // Immediate foreground health probe to catch half-open NAT sockets after sleep/background
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+              if (this.pongTimeoutTimer) window.clearTimeout(this.pongTimeoutTimer);
+              this.pongTimeoutTimer = window.setTimeout(() => {
+                if (this.ws !== ws) return;
+                this.recordDiagnosticError('ws', 'foreground_probe_timeout');
+                try {
+                  this.ws?.close(4000, 'foreground_probe_timeout');
+                } catch {
+                  // ignore
+                }
+              }, 5000);
+            } catch {
+              this.connectWS();
+            }
+          }
+        });
+      }
     }
+  }
+
+  public recordDiagnosticError(scope: string, rawMessage: string) {
+    const redacted = String(rawMessage || '')
+      .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+      .replace(/([?&](?:token|sig|ticket|auth|password|code|phone)=)[^&\s]+/gi, '$1[REDACTED]')
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[JWT_REDACTED]')
+      .replace(/(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)/g, '[PHONE_REDACTED]')
+      .slice(0, 240);
+    this.recentErrors.push({
+      ts: new Date().toISOString(),
+      scope: String(scope || 'client').slice(0, 40),
+      message: redacted,
+    });
+    if (this.recentErrors.length > 50) {
+      this.recentErrors.splice(0, this.recentErrors.length - 50);
+    }
+  }
+
+  public getDiagnosticsSnapshot() {
+    const wsStateNames = ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'];
+    let serverOrigin = '';
+    try {
+      serverOrigin = new URL(getServerBaseUrl()).origin;
+    } catch {
+      serverOrigin = '';
+    }
+    return {
+      exportedAt: new Date().toISOString(),
+      appVersion: FDB_CLIENT_VERSION,
+      platform: getPlatformTag(),
+      isTauri: isTauriRuntime(),
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+      online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+      serverOrigin,
+      wsState: this.ws ? (wsStateNames[this.ws.readyState] || String(this.ws.readyState)) : 'NONE',
+      wsConnectedAt: this.wsConnectedAt ? new Date(this.wsConnectedAt).toISOString() : undefined,
+      lastDisconnectAt: this.lastDisconnectAt ? new Date(this.lastDisconnectAt).toISOString() : undefined,
+      reconnectCount: this.reconnectCount,
+      cdnHealth: getMediaCdnHealthSnapshot(),
+      recentErrors: [...this.recentErrors],
+    };
   }
 
   public beginVoluntaryLogout() {
@@ -316,14 +405,21 @@ class FdbClient {
     this.currentUser = undefined;
     this.activeChatPeer = undefined;
     this.needsMeRetry = false;
+    this.hasConnectedOnce = false;
     if (this.meRefreshTimer) {
       window.clearTimeout(this.meRefreshTimer);
       this.meRefreshTimer = undefined;
     }
+    try { webrtcCallManager.hangUp(); } catch { /* ignore */ }
+    try { groupCallMesh.leave(); } catch { /* ignore */ }
+    try { fdbAppUpdater.stopMonitor(true); } catch { /* ignore */ }
+    try { clearAllMediaCaches(); } catch { /* ignore */ }
+    try { clearMediaRegistries(); } catch { /* ignore */ }
     this.usersByUid.clear();
     this.groupsById.clear();
     this.messagesByChatTgId.clear();
     this.rawMessagesByGoId.clear();
+    this.pendingClientMsgs.clear();
     clearKnownContacts();
     clearIdMappings();
     resetRemoteStickerPacks();
@@ -506,6 +602,7 @@ class FdbClient {
             status: nativeRes.status,
             ok: nativeRes.status >= 200 && nativeRes.status < 300,
             text: nativeRes.body || '',
+            refreshToken: nativeRes.refresh_token || undefined,
           };
         }
       }
@@ -1394,10 +1491,31 @@ class FdbClient {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
 
+      // 10s CONNECTING timeout so half-open sockets fail fast and trigger reconnect/failover
+      if (this.connectTimeoutTimer) {
+        window.clearTimeout(this.connectTimeoutTimer);
+      }
+      this.connectTimeoutTimer = window.setTimeout(() => {
+        this.connectTimeoutTimer = undefined;
+        if (this.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+          this.recordDiagnosticError('ws', 'ws_connect_timeout_10s');
+          try {
+            ws.close(4000, 'connect_timeout');
+          } catch {
+            // ignore
+          }
+        }
+      }, 10_000);
+
       ws.onopen = () => {
         if (this.ws !== ws) return;
+        if (this.connectTimeoutTimer) {
+          window.clearTimeout(this.connectTimeoutTimer);
+          this.connectTimeoutTimer = undefined;
+        }
         const isReconnect = this.hasConnectedOnce;
         this.hasConnectedOnce = true;
+        this.wsConnectedAt = Date.now();
         this.reconnectAttempts = 0;
         this.consecutiveWsFailures = 0;
         this.consecutive1006Count = 0;
@@ -1415,6 +1533,8 @@ class FdbClient {
           });
         }
         if (isReconnect) {
+          this.reconnectCount += 1;
+          this.emit({ '@type': 'requestSync' });
           void this.syncActiveChatGap();
         }
         // China ISP/4G/5G NAT-safe heartbeat: 15s ping + 6s dead-link detection
@@ -1427,6 +1547,7 @@ class FdbClient {
               if (this.pongTimeoutTimer) window.clearTimeout(this.pongTimeoutTimer);
               this.pongTimeoutTimer = window.setTimeout(() => {
                 if (this.ws !== ws) return;
+                this.recordDiagnosticError('ws', 'ping_timeout');
                 // Socket went silent across NAT — force clean reconnect immediately!
                 try {
                   this.ws?.close(4000, 'ping_timeout');
@@ -1461,6 +1582,11 @@ class FdbClient {
 
       ws.onclose = (ev: CloseEvent) => {
         if (this.ws !== ws) return;
+        this.lastDisconnectAt = Date.now();
+        if (this.connectTimeoutTimer) {
+          window.clearTimeout(this.connectTimeoutTimer);
+          this.connectTimeoutTimer = undefined;
+        }
         if (this.pingTimer) {
           window.clearInterval(this.pingTimer);
           this.pingTimer = undefined;
@@ -1483,6 +1609,9 @@ class FdbClient {
         }
 
         if (this.closedManually || !this.token) return;
+        if (ev.code !== 1000) {
+          this.recordDiagnosticError('ws', `close code=${ev.code} reason=${ev.reason || 'none'}`);
+        }
 
         // Detect revoked/banned session behind opaque proxy 1006 close on 2nd consecutive 1006
         if (ev.code === 1006) {
@@ -1534,6 +1663,7 @@ class FdbClient {
 
       ws.onerror = () => {
         if (this.ws !== ws) return;
+        this.recordDiagnosticError('ws', 'ws_error_event');
         // onclose will trigger backoff / failover reconnect
       };
     } catch {
@@ -1543,6 +1673,10 @@ class FdbClient {
 
   public disconnectWS() {
     this.closedManually = true;
+    if (this.connectTimeoutTimer) {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = undefined;
+    }
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;

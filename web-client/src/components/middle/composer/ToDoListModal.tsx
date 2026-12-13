@@ -10,6 +10,7 @@ import { requestMeasure } from '../../../lib/fasterdom/fasterdom';
 import { selectChatMessage } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
 import { generateUniqueNumberId } from '../../../util/generateUniqueId';
+import { isImeEvent } from '../../../util/ime';
 import { MEMO_EMPTY_ARRAY } from '../../../util/memo';
 
 import useCurrentOrPrev from '../../../hooks/useCurrentOrPrev';
@@ -218,7 +219,7 @@ const ToDoListModal = ({
   });
 
   const handleTitleKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') {
+    if (isImeEvent(e) || e.key !== 'Enter') {
       return;
     }
 
@@ -227,7 +228,7 @@ const ToDoListModal = ({
   });
 
   const handleItemKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') {
+    if (isImeEvent(e) || e.key !== 'Enter') {
       return;
     }
 

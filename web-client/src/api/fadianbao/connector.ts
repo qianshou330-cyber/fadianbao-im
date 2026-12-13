@@ -62,6 +62,12 @@ export function callApi<T extends keyof Methods>(
   const callArgs: any[] = [...args];
   if (typeof callArgs[callArgs.length - 1] === 'function') {
     onProgress = callArgs.pop() as ApiOnProgress;
+    if (!onProgress.abortController && typeof AbortController !== 'undefined') {
+      onProgress.abortController = new AbortController();
+    }
+    if (onProgress.isCanceled) {
+      onProgress.abortController?.abort();
+    }
   }
 
   const name = String(fnName);
@@ -95,6 +101,9 @@ export function callApiLocal<T extends keyof Methods>(
 
 export function cancelApiProgress(progressCallback: ApiOnProgress) {
   progressCallback.isCanceled = true;
+  if (!progressCallback.abortController && typeof AbortController !== 'undefined') {
+    progressCallback.abortController = new AbortController();
+  }
   progressCallback.abortController?.abort();
 }
 

@@ -8,6 +8,7 @@ import { getWebAppKey } from '../../../../global/helpers';
 import { getWebAppOrigin, isMessageFromIframe } from '../../../../util/browser/iframe';
 import { isValidProtocol } from '../../../../util/browser/url';
 import { extractCurrentThemeParams } from '../../../../util/themeStyle';
+import { getValidatedMiniAppOrigin } from '../../../../api/fadianbao/miniApps';
 import { REM } from '../../../common/helpers/mediaDimensions';
 
 import useLastCallback from '../../../../hooks/useLastCallback';
@@ -64,19 +65,20 @@ function useWebAppFrame(
   const windowSize = useWindowSize();
   const isSameOrigin = webApp?.isSameOrigin;
   const webAppOrigin = isSameOrigin ? getWebAppOrigin(webApp.url) : undefined;
+  const targetPostMessageOrigin = webAppOrigin || getValidatedMiniAppOrigin(webApp?.url);
 
   const flushPendingEvents = useCallback(() => {
     const frame = ref.current;
-    if (!frame?.contentWindow || (isSameOrigin && !webAppOrigin)) return;
+    if (!frame?.contentWindow || (isSameOrigin && !webAppOrigin) || !targetPostMessageOrigin) return;
     // The initial `about:blank` document inherits the parent's origin
     if (getIsFrameBlank(frame)) return;
 
     const events = pendingEventsRef.current;
     pendingEventsRef.current = [];
     events.forEach((event) => {
-      frame.contentWindow!.postMessage(JSON.stringify(event), webAppOrigin || '*');
+      frame.contentWindow!.postMessage(JSON.stringify(event), targetPostMessageOrigin);
     });
-  }, [isSameOrigin, ref, webAppOrigin]);
+  }, [isSameOrigin, ref, webAppOrigin, targetPostMessageOrigin]);
 
   useEffect(() => {
     if (!ref.current || !isOpen) return undefined;

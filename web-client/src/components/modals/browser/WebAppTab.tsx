@@ -39,7 +39,9 @@ import { fdbClient } from '../../../api/fadianbao/client';
 import { getServerBaseUrl } from '../../../api/fadianbao/endpointRouter';
 import {
   type FdbNetworkBridgePayload,
+  fetchMiniAppWsTicket,
   getMiniAppByBotId,
+  getValidatedMiniAppOrigin,
   type MiniAppRouteId,
   publishFdbNetworkBridgeState,
   resolveMiniAppRoutes,
@@ -219,8 +221,36 @@ const WebAppTab = ({
 
   const isOpen = modal?.isModalOpen || false;
 
-  // Stage 4: Multi-route failover & FdbNetworkBridge
+  // Stage 4: Multi-route failover & FdbNetworkBridge (strictly isolated via short-lived ws-ticket)
   const miniApp = webApp?.botId ? getMiniAppByBotId(webApp.botId) : undefined;
+  const [wsTicket, setWsTicket] = useState<string | undefined>();
+
+  useEffect(() => {
+    if (!isOpen || !miniApp?.ws_relay_enabled) {
+      setWsTicket(undefined);
+      return undefined;
+    }
+    let cancelled = false;
+    const refreshTicket = async () => {
+      const nextTicket = await fetchMiniAppWsTicket(
+        miniApp.id,
+        (path, init) => fdbClient.apiFetch(path, init),
+      );
+      if (!cancelled) {
+        setWsTicket(nextTicket);
+      }
+    };
+    void refreshTicket();
+    // Refresh short-lived 5-minute ticket every 4 minutes while open
+    const refreshTimer = window.setInterval(() => {
+      void refreshTicket();
+    }, 4 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(refreshTimer);
+    };
+  }, [isOpen, miniApp?.id, miniApp?.ws_relay_enabled]);
+
   const routeConfig = useMemo(() => {
     if (!miniApp) return undefined;
     const baseUrl = getServerBaseUrl();
@@ -228,9 +258,12 @@ const WebAppTab = ({
       miniApp,
       webApp?.requestUrl || miniApp.url || url || '',
       baseUrl,
-      fdbClient.token,
+      {
+        wsTicket,
+        adminProxyToken: miniApp.visibility === 'admin_only' ? fdbClient.token : undefined,
+      },
     );
-  }, [miniApp, webApp?.requestUrl, url]);
+  }, [miniApp, webApp?.requestUrl, url, wsTicket]);
 
   const [activeRouteId, setActiveRouteId] = useState<MiniAppRouteId | undefined>(
     () => routeConfig?.initialRoute.id,
@@ -346,10 +379,12 @@ const WebAppTab = ({
   const postNetworkBridgeToFrame = useLastCallback(() => {
     const win = frameRef.current?.contentWindow;
     if (!win || !routeConfig) return;
+    const targetOrigin = getValidatedMiniAppOrigin(effectiveUrl);
+    if (!targetOrigin) return;
     const payload = buildNetworkBridgePayload();
     publishFdbNetworkBridgeState(payload);
     try {
-      win.postMessage(payload, '*');
+      win.postMessage(payload, targetOrigin);
     } catch {
       // Cross-origin frame may reject during transition
     }
@@ -482,11 +517,18 @@ const WebAppTab = ({
   }, [isOpen, routeConfig, activeRouteOption?.id, triggerEnterpriseFailover, markUnloaded, showNotification]);
 
   useEffect(() => {
+    if (!isOpen || !isActive || !wsTicket || !frameConfirmedLoadedRef.current) return;
+    postNetworkBridgeToFrame();
+  }, [isOpen, isActive, wsTicket, postNetworkBridgeToFrame]);
+
+  useEffect(() => {
     if (!isOpen) return undefined;
 
     const handleBridgeMessage = (event: MessageEvent) => {
       const frame = frameRef.current;
       if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
+      const expectedOrigin = getValidatedMiniAppOrigin(effectiveUrl);
+      if (expectedOrigin && event.origin && event.origin !== expectedOrigin) return;
 
       let parsed: Record<string, unknown> | undefined;
       if (typeof event.data === 'string') {
@@ -518,7 +560,7 @@ const WebAppTab = ({
 
     window.addEventListener('message', handleBridgeMessage);
     return () => window.removeEventListener('message', handleBridgeMessage);
-  }, [isOpen, markLoaded, postNetworkBridgeToFrame]);
+  }, [isOpen, effectiveUrl, markLoaded, postNetworkBridgeToFrame]);
 
   const lang = useLang();
   const isSimple = Boolean(buttonText);

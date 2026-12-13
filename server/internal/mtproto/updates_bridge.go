@@ -640,16 +640,68 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		}
 		return
 
+	case "draft.updated":
+		var p struct {
+			models.UserDraft
+			Origin string `json:"origin"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil {
+			return
+		}
+		if p.Origin == "mtproto" {
+			return
+		}
+		targetUID := evt.TargetUID
+		if targetUID == "" {
+			targetUID = p.UserUID
+		}
+		if targetUID == "" || p.ChannelID == "" {
+			return
+		}
+		var peer tg.PeerClass
+		if p.ChannelType == models.ChannelTypeGroup {
+			peer = &tg.PeerChannel{ChannelID: g.idMap.GroupID(ctx, g.store, p.ChannelID)}
+		} else {
+			peer = &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, p.ChannelID)}
+		}
+		var draftObj tg.DraftMessageClass
+		if strings.TrimSpace(p.Text) == "" && strings.TrimSpace(p.ReplyToMsgID) == "" {
+			draftObj = &tg.DraftMessageEmpty{}
+		} else {
+			dm := &tg.DraftMessage{
+				Message: p.Text,
+				Date:    int(time.Now().Unix()),
+			}
+			if p.ReplyToMsgID != "" {
+				if replyNum := g.idMap.LookupMsgID(p.ReplyToMsgID); replyNum > 0 {
+					dm.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: replyNum})
+				}
+			}
+			draftObj = dm
+		}
+		g.pushUpdatesToUsers([]string{targetUID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateDraftMessage{Peer: peer, Draft: draftObj}},
+				Date:    int(time.Now().Unix()),
+			}
+		})
+		return
+
 	case "user.updated":
 		var p struct {
-			User *models.User `json:"user"`
+			User   *models.User `json:"user"`
+			Origin string       `json:"origin"`
 		}
 		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.User == nil {
 			return
 		}
+		// Deduplicate: MTProto broadcastProfileUpdate already pushed tg.UpdateUser directly.
+		if p.Origin == "mtproto" {
+			return
+		}
 		tgID := g.idMap.RegisterUser(p.User)
 		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-			tu := g.mapUser(sessCtx, p.User, viewerUID, false)
+			tu := g.mapUser(sessCtx, p.User, viewerUID, viewerUID == p.User.UID)
 			var usernames []tg.Username
 			if tu.Username != "" {
 				usernames = []tg.Username{{Editable: true, Active: true, Username: tu.Username}}
@@ -1123,6 +1175,14 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			if !hasReader {
 				targets = append(append([]string(nil), targets...), readerUID)
 			}
+			groupReadPts := 0
+			if evt.ChannelType == models.ChannelTypeGroup {
+				if readOrig.Key != (sessionKey{}) && readOrig.ChannelPts > 0 {
+					groupReadPts = readOrig.ChannelPts
+				} else {
+					groupReadPts = g.logChannelPtsRead(ctx, evt.ChannelID, readerUID, maxID)
+				}
+			}
 			readPtsMap := make(map[string]int, len(targets))
 			if evt.ChannelType != models.ChannelTypeGroup {
 				for _, u := range targets {
@@ -1151,16 +1211,21 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			}
 			g.pushUpdatesToUsers(targets, readOrig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 				if viewerUID == readerUID {
-					// Multi-device read sync: clear unread badge on reader's OTHER logged-in devices!
+					// Multi-device read sync: update unread badge on reader's OTHER logged-in devices with real StillUnreadCount!
 					if evt.ChannelType == models.ChannelTypeGroup {
 						gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
+						stillUnread := g.computeStillUnreadCount(sessCtx, viewerUID, evt.ChannelID, models.ChannelTypeGroup, maxID)
+						chPts := groupReadPts
+						if chPts <= 0 {
+							chPts = g.currentChannelPts(evt.ChannelID)
+						}
 						return &tg.Updates{
 							Updates: []tg.UpdateClass{
 								&tg.UpdateReadChannelInbox{
 									ChannelID:        gid,
 									MaxID:            maxID,
-									StillUnreadCount: 0,
-									Pts:              g.currentChannelPts(evt.ChannelID),
+									StillUnreadCount: stillUnread,
+									Pts:              chPts,
 								},
 							},
 							Date: int(time.Now().Unix()),
@@ -1178,12 +1243,14 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 					if uPts == 0 {
 						uPts = g.logUserPtsRead(sessCtx, viewerUID, "read_inbox", peerUID, maxID)
 					}
+					dmKey := auditChannelKey(viewerUID, peerUID, models.ChannelTypePerson)
+					stillUnread := g.computeStillUnreadCount(sessCtx, viewerUID, dmKey, models.ChannelTypePerson, maxID)
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{
 							&tg.UpdateReadHistoryInbox{
 								Peer:             &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, peerUID)},
 								MaxID:            maxID,
-								StillUnreadCount: 0,
+								StillUnreadCount: stillUnread,
 								Pts:              uPts,
 								PtsCount:         1,
 							},

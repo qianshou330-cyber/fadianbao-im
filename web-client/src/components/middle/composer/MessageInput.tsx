@@ -32,6 +32,7 @@ import captureKeyboardListeners, { hasActiveHandler } from '../../../util/captur
 import { getIsDirectTextInputDisabled } from '../../../util/directInputManager';
 import focusEditableElement from '../../../util/focusEditableElement';
 import { CODE_HIGHLIGHTING_CHANGED_META, subscribeToCodeLanguageLoad } from '../../../util/highlightCode';
+import { isImeEvent } from '../../../util/ime';
 import { getIsKeyboardShortcut, markKeyboardShortcutHandled } from '../../../util/keyboardShortcuts';
 import { debounce, fastRaf, throttleWith } from '../../../util/schedulers';
 import { getUtf8Length } from '../../../util/text/textFormat';
@@ -525,6 +526,13 @@ const MessageInput = ({
     console.warn('[MessageInput] Tiptap state:', editor, editor?.getJSON());
   });
 
+  const contextMenuCleanupRef = useRef<NoneToVoidFunction | undefined>();
+
+  useEffect(() => () => {
+    contextMenuCleanupRef.current?.();
+    contextMenuCleanupRef.current = undefined;
+  }, []);
+
   function handleMouseDown(e: React.MouseEvent<HTMLDivElement, MouseEvent>) {
     if (e.button !== 2) {
       return;
@@ -539,6 +547,14 @@ const MessageInput = ({
       refreshRichEditorTooltips(editor);
     }
 
+    function cleanupContextMenuListeners() {
+      document.removeEventListener('keydown', handleCloseContextMenu);
+      document.removeEventListener('mousedown', handleCloseContextMenu);
+      if (contextMenuCleanupRef.current === cleanupContextMenuListeners) {
+        contextMenuCleanupRef.current = undefined;
+      }
+    }
+
     function handleCloseContextMenu(e2: KeyboardEvent | MouseEvent) {
       if (e2 instanceof KeyboardEvent && e2.key !== 'Esc' && e2.key !== 'Escape') {
         return;
@@ -551,10 +567,11 @@ const MessageInput = ({
         }
       }, CONTEXT_MENU_CLOSE_DELAY_MS);
 
-      window.removeEventListener('keydown', handleCloseContextMenu);
-      window.removeEventListener('mousedown', handleCloseContextMenu);
+      cleanupContextMenuListeners();
     }
 
+    contextMenuCleanupRef.current?.();
+    contextMenuCleanupRef.current = cleanupContextMenuListeners;
     document.addEventListener('mousedown', handleCloseContextMenu);
     document.addEventListener('keydown', handleCloseContextMenu);
   }
@@ -586,7 +603,7 @@ const MessageInput = ({
       return;
     }
 
-    if (isReadOnly || e.isComposing) return;
+    if (isReadOnly || isImeEvent(e)) return;
 
     // Capture send shortcuts before ProseMirror handles them as editor commands
     if (isSendShortcut(e)) {
@@ -614,7 +631,7 @@ const MessageInput = ({
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    if (!e.isComposing && e.key === 'Escape' && isRichInputExpanded) {
+    if (!isImeEvent(e) && e.key === 'Escape' && isRichInputExpanded) {
       onRichInputCollapse?.();
     }
   }

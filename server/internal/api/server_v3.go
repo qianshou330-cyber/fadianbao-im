@@ -443,10 +443,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		platform = "web"
 	}
 
-	s.hub.ServeWS(w, r, claims.UID, sid, platform, groupIDs, s.handleWSClientFrame)
+	s.hub.ServeWSConn(w, r, claims.UID, sid, platform, groupIDs, s.handleWSClientFrameConn)
 }
 
 func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
+	s.handleWSClientFrameConn(nil, uid, sessionID, raw)
+}
+
+func (s *Server) handleWSClientFrameConn(cc *wshub.ClientConn, uid, sessionID string, raw []byte) {
 	var frame struct {
 		Type        string          `json:"type"`
 		ChannelID   string          `json:"channel_id"`
@@ -463,11 +467,16 @@ func (s *Server) handleWSClientFrame(uid, sessionID string, raw []byte) {
 	switch frame.Type {
 	case "ping":
 		s.touchSessionThrottled(ctx, sessionID)
-		s.hub.PushToUIDs([]string{uid}, wshub.Event{
+		pongEvt := wshub.Event{
 			Type:      "pong",
 			TargetUID: uid,
 			Timestamp: time.Now().UnixMilli(),
-		})
+		}
+		if cc != nil {
+			cc.SendEvent(pongEvt)
+		} else {
+			s.hub.PushToUIDs([]string{uid}, pongEvt)
+		}
 	case "presence.subscribe":
 		wsClaims := s.claimsForUID(ctx, uid)
 		if !s.checkFeature(ctx, wsClaims, "allow_online_presence") {
@@ -729,12 +738,14 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		avatarURL := strings.TrimSpace(u.AvatarURL)
 		if avatarURL != "" || videoFileID != "" {
-			if (avatarURL == "" || strings.HasSuffix(avatarURL, "/api/v1/media/"+videoFileID)) && videoFileID != "" {
+			if videoFileID != "" && (avatarURL == "" || s.isVideoAvatarOrigURL(r.Context(), avatarURL, videoFileID)) {
 				if mf, mfErr := s.store.GetMediaFile(r.Context(), videoFileID); mfErr == nil && mf != nil && mf.PosterKey != "" {
 					avatarURL = "/api/v1/media/" + videoFileID + "/poster"
 					_, _ = s.store.UpdateUserProfile(r.Context(), claims.UID, nil, nil, &avatarURL, nil)
-				} else if avatarURL == "" {
-					avatarURL = "/api/v1/media/" + videoFileID
+				} else if s.isVideoAvatarOrigURL(r.Context(), avatarURL, videoFileID) {
+					// Never store an .mp4 video URL inside static AvatarURL.
+					avatarURL = ""
+					_, _ = s.store.UpdateUserProfile(r.Context(), claims.UID, nil, nil, &avatarURL, nil)
 				}
 			}
 			_ = s.store.AddUserProfilePhoto(r.Context(), &models.UserProfilePhoto{
@@ -1276,6 +1287,13 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		avatarURL := updated.AvatarURL
 		if req.AvatarURL != nil {
 			avatarURL = strings.TrimSpace(*req.AvatarURL)
+		}
+		if vFileID != "" && (avatarURL == "" || s.isVideoAvatarOrigURL(r.Context(), avatarURL, vFileID)) {
+			if mf, mfErr := s.store.GetMediaFile(r.Context(), vFileID); mfErr == nil && mf != nil && mf.PosterKey != "" {
+				avatarURL = "/api/v1/media/" + vFileID + "/poster"
+			} else if s.isVideoAvatarOrigURL(r.Context(), avatarURL, vFileID) {
+				avatarURL = ""
+			}
 		}
 		if ex, err := s.store.UpdateGroupAvatarVideo(r.Context(), gid, avatarURL, vFileID, vStartTS, vMarkup); err == nil && ex != nil {
 			updated = ex

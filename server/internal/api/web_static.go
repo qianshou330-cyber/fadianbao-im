@@ -32,6 +32,16 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 		return
 	}
 
+	spaCSP := "default-src 'self' blob: data: https://cdn.aiwl2027.com https://dl.aiwl2027.com https://app.aiwl2027.com; " +
+		"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.aiwl2027.com https://dl.aiwl2027.com https://app.aiwl2027.com; " +
+		"style-src 'self' 'unsafe-inline' https://cdn.aiwl2027.com https://app.aiwl2027.com; " +
+		"img-src 'self' data: blob: https://cdn.aiwl2027.com https://dl.aiwl2027.com https://app.aiwl2027.com https:; " +
+		"media-src 'self' data: blob: https://cdn.aiwl2027.com https://dl.aiwl2027.com https://app.aiwl2027.com https:; " +
+		"font-src 'self' data: https://cdn.aiwl2027.com https://app.aiwl2027.com; " +
+		"connect-src 'self' wss: ws: blob: data: https://cdn.aiwl2027.com https://dl.aiwl2027.com https://app.aiwl2027.com https:; " +
+		"frame-src 'self' blob: data: https://app.aiwl2027.com https://cdn.aiwl2027.com https:; " +
+		"worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+
 	fsHandler := http.FileServer(http.Dir(dir))
 	serveWeb := func(w http.ResponseWriter, req *http.Request) {
 		p := req.URL.Path
@@ -65,9 +75,16 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 			// Never cache index.html or fdb-version.json; immutable cache for versioned assets, stickers, and emojis
 			if rel == "index.html" || rel == "fdb-version.json" || strings.HasSuffix(rel, ".html") {
 				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+				if rel == "index.html" || strings.HasSuffix(rel, ".html") {
+					w.Header().Set("Content-Security-Policy", spaCSP)
+				}
 			} else if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "stickers/") || strings.HasPrefix(rel, "img-apple-64/") {
+				w.Header().Del("Vary")
+				w.Header().Set("Access-Control-Allow-Origin", "*")
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			} else if strings.Contains(rel, ".") {
+				w.Header().Del("Vary")
+				w.Header().Set("Access-Control-Allow-Origin", "*")
 				w.Header().Set("Cache-Control", "public, max-age=604800")
 			}
 			fsHandler.ServeHTTP(w, req)
@@ -75,6 +92,7 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Content-Security-Policy", spaCSP)
 		http.ServeFile(w, req, indexPath)
 	}
 
@@ -182,8 +200,10 @@ func (s *Server) mountDownloadsStatic(r chi.Router) {
 			http.NotFound(w, req)
 			return
 		}
+		w.Header().Del("Vary")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(full)+`"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+sanitizeFilenameForHeader(filepath.Base(full))+`"`)
 		http.ServeFile(w, req, full)
 	}
 	r.Get("/downloads/*", serveDownload)

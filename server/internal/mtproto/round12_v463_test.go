@@ -282,18 +282,22 @@ func TestRound12P0TextParityDeviceMetadataAndLiveSessionSync(t *testing.T) {
 		t.Fatalf("P0-4 REGRESSION: InputPeerChat avatar auth failed: fid=%q err=%v", fid, err)
 	}
 
-	// 5. P0-4: InvokeWithoutUpdates sets per-session withoutUpdates=true.
+	// 5. v4.6.4: InvokeWithoutUpdates is scoped per-request and does NOT permanently mute the live session.
 	if s2.withoutUpdates.Load() {
 		t.Fatalf("expected withoutUpdates=false initially")
 	}
 	var iwBuf bin.Buffer
 	iwReq := &tg.InvokeWithoutUpdatesRequest{Query: &tg.HelpGetNearestDCRequest{}}
 	_ = iwReq.Encode(&iwBuf)
-	if err := gw.dispatchEnvelope(&reqCtx{ctx: ctx, session: s2, buf: &iwBuf}); err != nil && !strings.Contains(err.Error(), "nil session") && !strings.Contains(err.Error(), "nil conn") {
+	rc := &reqCtx{ctx: ctx, session: s2, buf: &iwBuf}
+	if err := gw.dispatchEnvelope(rc); err != nil && !strings.Contains(err.Error(), "nil session") && !strings.Contains(err.Error(), "nil conn") {
 		t.Fatalf("InvokeWithoutUpdatesRequest failed: %v", err)
 	}
-	if !s2.withoutUpdates.Load() {
-		t.Fatalf("expected InvokeWithoutUpdatesRequest to set withoutUpdates=true on download session")
+	if !rc.withoutUpdates {
+		t.Fatalf("expected InvokeWithoutUpdatesRequest to set rc.withoutUpdates=true on this request")
+	}
+	if s2.withoutUpdates.Load() {
+		t.Fatalf("expected InvokeWithoutUpdatesRequest NOT to permanently mute s2.withoutUpdates")
 	}
 }
 
@@ -320,7 +324,7 @@ func TestRound12CDNFileRefVideoAvatarDomainsAndUsernameLock(t *testing.T) {
 		t.Fatalf("unexpected help.getConfig domain: MeURLPrefix=%q DCTxt=%q", tgCfg.MeURLPrefix, tgCfg.DCTxtDomainName)
 	}
 
-	// 2. help.getAppConfig -> fdb_version=4.6.3, fdb_media_cdn_base_url, fdb_username_locked=true for test01!
+	// 2. help.getAppConfig -> fdb_version=4.6.4, fdb_media_cdn_base_url, fdb_username_locked=true for test01!
 	appCfgObj, err := callRPC(t, gw, s1, &tg.HelpGetAppConfigRequest{})
 	if err != nil {
 		t.Fatalf("help.getAppConfig: %v", err)
@@ -334,8 +338,8 @@ func TestRound12CDNFileRefVideoAvatarDomainsAndUsernameLock(t *testing.T) {
 			kvMap[kv.Key] = v.Value
 		}
 	}
-	if kvMap["fdb_version"] != "4.6.3" {
-		t.Fatalf("expected fdb_version=4.6.3, got %v", kvMap["fdb_version"])
+	if kvMap["fdb_version"] != "4.6.4" {
+		t.Fatalf("expected fdb_version=4.6.4, got %v", kvMap["fdb_version"])
 	}
 	if kvMap["fdb_media_cdn_base_url"] != "https://cdn.aiwl2027.com" {
 		t.Fatalf("expected fdb_media_cdn_base_url=https://cdn.aiwl2027.com, got %v", kvMap["fdb_media_cdn_base_url"])

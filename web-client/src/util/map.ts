@@ -1,8 +1,9 @@
 import type { ApiGeoPoint } from '../api/types';
 
 const PROVIDERS = {
-  google: 'https://maps.google.com/maps',
-  bing: 'https://bing.com/maps/default.aspx',
+  amap: 'https://uri.amap.com/marker',
+  google: 'https://uri.amap.com/marker',
+  bing: 'https://cn.bing.com/maps',
   osm: 'https://www.openstreetmap.org',
   apple: 'https://maps.apple.com',
 };
@@ -38,8 +39,9 @@ export function prepareMapUrl(provider: keyof typeof PROVIDERS, point: Omit<ApiG
   const { lat, long } = point;
   const providerUrl = PROVIDERS[provider];
   switch (provider) {
+    case 'amap':
     case 'google':
-      return `${providerUrl}/place/${lat}+${long}/@${lat},${long},${zoom}z`;
+      return `${providerUrl}?position=${long},${lat}&coordinate=wgs84&callnative=0`;
     case 'bing':
       return `${providerUrl}?cp=${lat}~${long}&lvl=${zoom}&sp=point.${lat}_${long}`;
     case 'apple':
@@ -51,13 +53,12 @@ export function prepareMapUrl(provider: keyof typeof PROVIDERS, point: Omit<ApiG
 }
 
 export function getMetersPerPixel(lat: number, zoom: number) {
-  // https://groups.google.com/g/google-maps-js-api-v3/c/hDRO4oHVSeM/m/osOYQYXg2oUJ
   return (156543.03392 * Math.cos(lat * (Math.PI / 180))) / 2 ** zoom;
 }
 
-export function getVenueIconUrl(type?: string) {
-  if (!type) return '';
-  return `https://ss3.4sqi.net/img/categories_v2/${type}_88.png`;
+export function getVenueIconUrl(_type?: string) {
+  // Avoid China-blocked ss3.4sqi.net venue icon requests
+  return '';
 }
 
 // https://github.com/TelegramMessenger/Telegram-iOS/blob/2a32c871882c4e1b1ccdecd34fccd301723b30d9/submodules/LocationResources/Sources/VenueIconResources.swift#L104

@@ -26,6 +26,7 @@ type StateProps = {
   activeWebPage?: ApiWebPageFull;
   browser: BrowserState;
   isMinimizedState?: boolean;
+  isScreenLocked?: boolean;
 };
 
 type BubblePos = {
@@ -83,7 +84,7 @@ function loadInitialPos(): BubblePos {
 }
 
 const MinimizedBrowserModal = ({
-  activeTabBot, activeWebAppName, activeWebPage, browser, isMinimizedState,
+  activeTabBot, activeWebAppName, activeWebPage, browser, isMinimizedState, isScreenLocked,
 }: StateProps) => {
   const {
     changeBrowserModalState,
@@ -124,7 +125,7 @@ const MinimizedBrowserModal = ({
 
   // Snap to actual rendered width on mount and window resize
   useEffect(() => {
-    if (!isMinimizedState) return undefined;
+    if (!isMinimizedState || isScreenLocked) return undefined;
 
     const reSnap = () => {
       const rect = bubbleRef.current?.getBoundingClientRect();
@@ -139,7 +140,7 @@ const MinimizedBrowserModal = ({
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', reSnap);
     };
-  }, [isMinimizedState, openedTabsCount, activeWebAppName]);
+  }, [isMinimizedState, isScreenLocked, openedTabsCount, activeWebAppName]);
 
   const handleCloseClick = useLastCallback((e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
@@ -234,7 +235,7 @@ const MinimizedBrowserModal = ({
     finishPointerInteraction(e, true);
   });
 
-  if (!isMinimizedState) return undefined;
+  if (!isMinimizedState || isScreenLocked) return undefined;
 
   const activeName = activeWebAppName || activeTabBot?.firstName || getWebPageTitle(activeWebPage) || '小程序';
 
@@ -305,6 +306,7 @@ export default memo(withGlobal(
       ? selectFullWebPage(global, activeTab.webPageId) : undefined;
     const isMinimizedState = browser.modalState === 'minimized';
     const activeTabBot = botId ? selectUser(global, botId) : undefined;
+    const isScreenLocked = Boolean(global.passcode?.isScreenLocked);
 
     return {
       activeTabBot,
@@ -312,6 +314,7 @@ export default memo(withGlobal(
       activeWebPage,
       browser,
       isMinimizedState,
+      isScreenLocked,
     };
   },
 )(MinimizedBrowserModal));

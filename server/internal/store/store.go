@@ -454,6 +454,11 @@ type Store interface {
 	ClaimDueScheduledMessages(ctx context.Context, limit int) ([]models.ScheduledMessage, error)
 	PersistMTProtoPollID(ctx context.Context, pollID string, tgPollID int64) error
 	ListMTProtoPollIDMappings(ctx context.Context) (map[string]int64, error)
+
+	// v4.6.4 (Round 13): OSS retry sweeper, OSS status counts, and clearing marked_unread on read.
+	ListUnsyncedMediaFiles(ctx context.Context, limit int) ([]models.MediaFile, error)
+	GetMediaOSSStats(ctx context.Context) (models.MediaOSSStats, error)
+	ClearChannelMarkedUnread(ctx context.Context, userUID, channelID string, channelType uint8) error
 }
 
 func DefaultSettings() models.SystemSettings {

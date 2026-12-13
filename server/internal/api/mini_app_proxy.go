@@ -448,12 +448,12 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 		queryTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token"))
 		if queryTok != "" {
 			if c, ok := s.parseRawJWTClaims(r.Context(), queryTok); ok && models.IsAdminRole(c.Role) {
-				// Scope _fdb_ma_auth to "/" (HttpOnly, stripped by stripInternalCookie before upstream forwarding)
-				// so admin_only mini-apps can load /proxy/, /hosted/, and root-relative referer-forwarded sub-assets.
+				// Scope _fdb_ma_auth strictly to /api/v1/mini-apps/<id>/ (HttpOnly, SameSite=Lax, stripped before upstream forwarding)
+				// so a compromised mini-app cookie never leaks across unrelated API routes or other mini-apps.
 				http.SetCookie(w, &http.Cookie{
 					Name:     miniAppAuthCookieName,
 					Value:    queryTok,
-					Path:     "/",
+					Path:     fmt.Sprintf("/api/v1/mini-apps/%d/", app.ID),
 					HttpOnly: true,
 					Secure:   isRequestHTTPS(r),
 					SameSite: http.SameSiteLaxMode,

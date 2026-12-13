@@ -25,6 +25,7 @@ import {
   NotificationTargetMode,
   NotificationTaskItem,
 } from '../api';
+import { isImeEvent } from '../ime';
 
 function formatDateTime(raw?: string | null): string {
   if (!raw) return '-';
@@ -542,7 +543,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                       setHasPreviewed(false);
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (!isImeEvent(e) && e.key === 'Enter') {
                         e.preventDefault();
                         void runPreview();
                       }
@@ -638,7 +639,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                     value={manualSearch}
                     onChange={(e) => setManualSearch(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (!isImeEvent(e) && e.key === 'Enter') {
                         e.preventDefault();
                         void searchManualUsers(manualSearch);
                       }

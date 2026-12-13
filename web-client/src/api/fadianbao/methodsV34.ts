@@ -76,6 +76,7 @@ function mapGoPrivacyRuleToApi(raw: any): ApiPrivacySettings {
     allowChatIds: Array.isArray(raw?.allow_chat_ids) ? raw.allow_chat_ids.map((g: string) => goGroupIdToTgId(g)) : [],
     blockUserIds: Array.isArray(raw?.block_user_ids) ? raw.block_user_ids.map((u: string) => goUserIdToTgId(u)) : [],
     blockChatIds: Array.isArray(raw?.block_chat_ids) ? raw.block_chat_ids.map((g: string) => goGroupIdToTgId(g)) : [],
+    botsPrivacy: 'none',
   };
 }
 
@@ -759,7 +760,7 @@ export async function dispatchFdbV34Method(
         }).catch(() => undefined);
         const g = fdbClient.groupsById.get(groupId);
         if (g) g.view_forum_as_messages = isEnabled;
-        fdbClient.emit({ '@type': 'updateChat', id: p.chat.id, chat: { isForumAsMessages: isEnabled } });
+        fdbClient.emit({ '@type': 'updateChat', id: p.chat.id, chat: { isForumAsMessages: isEnabled ? true : undefined } });
       }
       return { handled: true, value: true };
     }

@@ -70,6 +70,10 @@ services:
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?请设置强密码 ADMIN_PASSWORD}"
       MEDIA_DIR: "/data/media"
+      MEDIA_CDN_BASE_URL: "${MEDIA_CDN_BASE_URL:-https://cdn.aiwl2027.com}"
+      MINIAPP_CDN_BASE_URL: "${MINIAPP_CDN_BASE_URL:-https://app.aiwl2027.com}"
+      DOWNLOADS_CDN_BASE_URL: "${DOWNLOADS_CDN_BASE_URL:-https://dl.aiwl2027.com}"
+      OSS_SYNC_ENV_FILE: "${OSS_SYNC_ENV_FILE:-/etc/fadianbao/oss-sync.env}"
     volumes:
       - media_data:/data/media
       - ./routes.signed.json:/etc/fadianbao/routes.signed.json:ro

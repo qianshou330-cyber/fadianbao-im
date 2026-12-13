@@ -149,7 +149,15 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		now := int(time.Now().Unix())
 		updPrefix := ""
-		if g.cfg.PublicAPIURL != "" {
+		if dlBase := strings.TrimRight(strings.TrimSpace(g.cfg.DownloadsCDNBaseURL), "/"); dlBase != "" {
+			if strings.HasSuffix(strings.ToLower(dlBase), "/downloads/tdesktop") {
+				updPrefix = dlBase
+			} else {
+				updPrefix = dlBase + "/downloads/tdesktop"
+			}
+		} else if cdnBase, _, _ := g.effectiveMediaCDNConfig(r.ctx); cdnBase != "" {
+			updPrefix = "https://dl.aiwl2027.com/downloads/tdesktop"
+		} else if g.cfg.PublicAPIURL != "" {
 			updPrefix = strings.TrimRight(g.cfg.PublicAPIURL, "/") + "/downloads/tdesktop"
 		}
 		thisDC := g.sessionDC(r)
@@ -224,8 +232,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			CallPacketTimeoutMs:     10000,
 			MeURLPrefix:             "https://aiwl2027.com/u/",
 			AutoupdateURLPrefix:     updPrefix,
-			CaptionLengthMax:        4096,
-			MessageLengthMax:        8192,
+			CaptionLengthMax:        api.MaxMediaCaptionRunes,
+			MessageLengthMax:        api.MaxMessageTextRunes,
 			WebfileDCID:             thisDC,
 			SuggestedLangCode:       "zh-hans",
 			LangPackVersion:         fdbLangPackVersion,
@@ -292,7 +300,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.HelpGetSupportRequestTypeID:
 		var req tg.HelpGetSupportRequest
 		_ = req.Decode(r.buf)
-		return &tg.HelpSupport{PhoneNumber: "", User: &tg.UserEmpty{ID: 1}}, true, nil
+		return nil, true, tgerr.New(400, "SUPPORT_UNAVAILABLE")
 
 	case tg.HelpGetInviteTextRequestTypeID:
 		var req tg.HelpGetInviteTextRequest
@@ -1666,9 +1674,25 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 	maxFileParts := float64(maxUploadMB * 2) // 512KB per MTProto big file part
 	antiRecallMode := models.EffectiveAntiRecallMode(settings)
 
+	cdnBase, cdnURLs, directOSS := g.effectiveMediaCDNConfig(r.ctx)
+	cdnURLVals := make([]tg.JSONValueClass, 0, len(cdnURLs))
+	for _, u := range cdnURLs {
+		cdnURLVals = append(cdnURLVals, &tg.JSONString{Value: u})
+	}
+	resolvedLogoURL := strings.TrimSpace(settings.LoginLogoTgsURL)
+	if strings.HasPrefix(resolvedLogoURL, "/uploads/branding/") && cdnBase != "" {
+		resolvedLogoURL = cdnBase + resolvedLogoURL
+	}
+
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
+		{Key: "stargifts_blocked", Value: &tg.JSONBool{Value: true}},
+		{Key: "stars_purchase_blocked", Value: &tg.JSONBool{Value: true}},
+		{Key: "giveaway_gifts_purchase_available", Value: &tg.JSONBool{Value: false}},
+		{Key: "ai_compose_enabled", Value: &tg.JSONBool{Value: false}},
+		{Key: "passkeys_account_passkeys_max", Value: &tg.JSONNumber{Value: 0}},
+		{Key: "settings_display_passkeys", Value: &tg.JSONBool{Value: false}},
 		{Key: "wallet_enabled", Value: &tg.JSONBool{Value: false}},
 		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
 		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: true}},
@@ -1697,10 +1721,10 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "dialog_filters_limit_premium", Value: &tg.JSONNumber{Value: 20}},
 		{Key: "dialog_filters_chats_limit_default", Value: &tg.JSONNumber{Value: 200}},
 		{Key: "dialog_filters_chats_limit_premium", Value: &tg.JSONNumber{Value: 200}},
-		{Key: "caption_length_limit_default", Value: &tg.JSONNumber{Value: 4096}},
-		{Key: "caption_length_limit_premium", Value: &tg.JSONNumber{Value: 4096}},
-		{Key: "message_length_limit_default", Value: &tg.JSONNumber{Value: 8192}},
-		{Key: "message_length_limit_premium", Value: &tg.JSONNumber{Value: 8192}},
+		{Key: "caption_length_limit_default", Value: &tg.JSONNumber{Value: api.MaxMediaCaptionRunes}},
+		{Key: "caption_length_limit_premium", Value: &tg.JSONNumber{Value: api.MaxMediaCaptionRunes}},
+		{Key: "message_length_limit_default", Value: &tg.JSONNumber{Value: api.MaxMessageTextRunes}},
+		{Key: "message_length_limit_premium", Value: &tg.JSONNumber{Value: api.MaxMessageTextRunes}},
 		{Key: "about_length_limit_default", Value: &tg.JSONNumber{Value: 140}},
 		{Key: "about_length_limit_premium", Value: &tg.JSONNumber{Value: 140}},
 		{Key: "reactions_user_max_default", Value: &tg.JSONNumber{Value: 3}},
@@ -1715,8 +1739,10 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.3"}},
-		{Key: "fdb_media_cdn_base_url", Value: &tg.JSONString{Value: strings.TrimRight(strings.TrimSpace(g.cfg.MediaCDNBaseURL), "/")}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.4"}},
+		{Key: "fdb_media_cdn_base_url", Value: &tg.JSONString{Value: cdnBase}},
+		{Key: "fdb_media_cdn_urls", Value: &tg.JSONArray{Value: cdnURLVals}},
+		{Key: "fdb_media_cdn_direct_oss_enabled", Value: &tg.JSONBool{Value: directOSS}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},
@@ -1725,7 +1751,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_sms_register_enabled", Value: &tg.JSONBool{Value: api.IsSMSRegisterRequired(settings, g.cfg)}},
 		{Key: "fdb_group_retention_days", Value: &tg.JSONNumber{Value: float64(settings.GroupMessageRetentionDays)}},
 		{Key: "fdb_private_retention_days", Value: &tg.JSONNumber{Value: float64(settings.PrivateMessageRetentionDays)}},
-		{Key: "fdb_login_logo_tgs_url", Value: &tg.JSONString{Value: settings.LoginLogoTgsURL}},
+		{Key: "fdb_login_logo_tgs_url", Value: &tg.JSONString{Value: resolvedLogoURL}},
 		{Key: "fdb_miniapp_insecure_hosts", Value: &tg.JSONArray{Value: insecureHostValues}},
 		{Key: "fdb_miniapp_routes", Value: &tg.JSONObject{Value: miniAppRouteEntries}},
 		{Key: "fdb_voice_call_policy", Value: &tg.JSONString{Value: voicePolicy}},
@@ -1790,6 +1816,38 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		Hash:   int(time.Now().Unix()),
 		Config: &tg.JSONObject{Value: items},
 	}
+}
+
+func (g *Gateway) effectiveMediaCDNConfig(ctx context.Context) (baseURL string, urls []string, directOSS bool) {
+	if g == nil {
+		return "", nil, false
+	}
+	if g.apiSrv != nil {
+		baseURL, urls, directOSS = g.apiSrv.EffectiveMediaCDNConfig(ctx)
+		if baseURL != "" || len(urls) > 0 {
+			return baseURL, urls, directOSS
+		}
+	}
+	if g.store != nil {
+		if sys, err := g.store.GetSettings(ctx); err == nil {
+			for _, raw := range sys.MediaCDNURLs {
+				if u := strings.TrimRight(strings.TrimSpace(raw), "/"); u != "" {
+					urls = append(urls, u)
+				}
+			}
+			directOSS = directOSS || sys.MediaCDNDirectOSSEnabled
+		}
+	}
+	cfgBase := strings.TrimRight(strings.TrimSpace(g.cfg.MediaCDNBaseURL), "/")
+	if len(urls) == 0 && cfgBase != "" {
+		urls = []string{cfgBase}
+	}
+	if len(urls) > 0 {
+		baseURL = urls[0]
+	} else {
+		baseURL = cfgBase
+	}
+	return baseURL, urls, directOSS
 }
 
 func storeDefaultSettings() models.SystemSettings {

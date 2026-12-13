@@ -266,33 +266,54 @@ func (g *Gateway) resolveUserAvatarMeta(ctx context.Context, u *models.User) (fi
 		return
 	}
 	fileID = extractMediaFileIDFromURL(u.AvatarURL)
-	if fileID == "" {
-		return
-	}
 	if g.store != nil {
-		mf, _ = g.getMediaFileCached(ctx, fileID)
-		if mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
-			hasVideo = true
-			videoFileID = mf.FileID
-		}
 		if photos, err := g.store.ListUserProfilePhotos(ctx, u.UID); err == nil {
-			for _, pp := range photos {
-				if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID || pp.IsPrimary {
-					if pp.VideoFileID != "" {
+			if fileID == "" {
+				// Video-only avatar without static poster: AvatarURL is intentionally empty (never .mp4)
+				// so Web <img> never breaks, while MTProto still resolves the primary VideoFileID cleanly.
+				for _, pp := range photos {
+					if pp.IsPrimary && pp.VideoFileID != "" {
+						fileID = pp.PhotoID
+						if fileID == "" {
+							fileID = pp.VideoFileID
+						}
 						hasVideo = true
 						videoFileID = pp.VideoFileID
-					}
-					if pp.VideoStartTS > 0 {
 						videoStartTS = pp.VideoStartTS
-					}
-					if strings.TrimSpace(pp.VideoEmojiMarkup) != "" {
-						hasVideo = true
 						videoEmojiMarkup = pp.VideoEmojiMarkup
-					}
-					if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID {
 						break
 					}
 				}
+			}
+			if fileID != "" {
+				for _, pp := range photos {
+					if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID || pp.IsPrimary {
+						if pp.VideoFileID != "" {
+							hasVideo = true
+							videoFileID = pp.VideoFileID
+						}
+						if pp.VideoStartTS > 0 {
+							videoStartTS = pp.VideoStartTS
+						}
+						if strings.TrimSpace(pp.VideoEmojiMarkup) != "" {
+							hasVideo = true
+							videoEmojiMarkup = pp.VideoEmojiMarkup
+						}
+						if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID {
+							break
+						}
+					}
+				}
+			}
+		}
+		if fileID == "" {
+			return
+		}
+		mf, _ = g.getMediaFileCached(ctx, fileID)
+		if mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+			hasVideo = true
+			if videoFileID == "" {
+				videoFileID = mf.FileID
 			}
 		}
 	}

@@ -512,8 +512,31 @@ export function deleteChatMessages<T extends GlobalState>(
     ({ forwardInfo }) => forwardInfo?.isLinkedChannelPost,
   );
 
+  const deletedIdSet = new Set(messageIds);
+
   updatedThreads.forEach((threadMessageIds, threadId) => {
     const threadInfo = selectThreadInfo(global, chatId, threadId);
+
+    const editingId = selectThreadLocalStateParam(global, chatId, threadId, 'editingId');
+    if (editingId && deletedIdSet.has(editingId)) {
+      global = replaceThreadLocalStateParam(global, chatId, threadId, 'editingId', undefined);
+      global = replaceThreadLocalStateParam(global, chatId, threadId, 'editingDraft', undefined);
+    }
+
+    const draft = selectThreadLocalStateParam(global, chatId, threadId, 'draft');
+    const draftReplyPeerId = draft?.replyInfo && 'replyToPeerId' in draft.replyInfo
+      ? draft.replyInfo.replyToPeerId
+      : undefined;
+    if (
+      draft?.replyInfo?.replyToMsgId
+      && deletedIdSet.has(draft.replyInfo.replyToMsgId)
+      && (!draftReplyPeerId || draftReplyPeerId === chatId)
+    ) {
+      global = replaceThreadLocalStateParam(global, chatId, threadId, 'draft', {
+        ...draft,
+        replyInfo: undefined,
+      });
+    }
 
     let listedIds = selectListedIds(global, chatId, threadId);
     let pinnedIds = selectPinnedIds(global, chatId, threadId);
@@ -577,6 +600,20 @@ export function deleteChatMessages<T extends GlobalState>(
 
     if (threadInfo && newMessageCount !== undefined) {
       global = updateThreadInfoMessagesCount(global, chatId, threadId, newMessageCount);
+    }
+  });
+
+  Object.values(global.byTabId).forEach(({ id: tabId }) => {
+    const tabState = selectTabState(global, tabId);
+    const { forwardMessages } = tabState;
+    if (
+      forwardMessages?.fromChatId === chatId
+      && forwardMessages.messageIds?.some((id) => deletedIdSet.has(id))
+    ) {
+      const remainingIds = forwardMessages.messageIds.filter((id) => !deletedIdSet.has(id));
+      global = updateTabState(global, {
+        forwardMessages: remainingIds.length ? { ...forwardMessages, messageIds: remainingIds } : {},
+      }, tabId);
     }
   });
 

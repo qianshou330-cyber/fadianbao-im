@@ -46,6 +46,7 @@ export interface NativeHttpResponse {
   status: number;
   body: string;
   content_type?: string;
+  refresh_token?: string;
 }
 
 export function normalizeBaseUrl(raw: string): string {
@@ -334,17 +335,27 @@ export function getPlatformTag(): string {
 
 const STORAGE_INSTALL_ID_KEY = 'fdb_install_id';
 const STORAGE_MEDIA_CDN_KEY = 'fdb_media_cdn_base_url';
+const STORAGE_MEDIA_CDN_URLS_KEY = 'fdb_media_cdn_urls';
 const STORAGE_ROUTE_REV_KEY = 'fdb_route_revision';
 const STORAGE_DOH_HOSTS_KEY = 'fdb_route_doh_hosts';
+
+const CDN_CB_FAILURE_THRESHOLD = 3;
+const CDN_CB_WINDOW_MS = 30_000;
+const CDN_CB_COOLDOWN_MS = 60_000;
 
 export const FDB_ROUTE_PUBLIC_KEY_B64 = '3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ=';
 export const FDB_DEFAULT_ROUTE_BEACONS: string[] = [
   'https://dl.aiwl2027.com/downloads/routes.signed.json',
   'https://github.com/qianshou330-cyber/fadianbao-im/releases/latest/download/routes.signed.json',
 ];
+export const FDB_DEFAULT_DOH_TXT_HOSTS: string[] = [
+  '_fdb-routes.aiwl2027.com',
+];
 export const FDB_CHINA_DOH_ENDPOINTS: string[] = [
   'https://223.5.5.5/resolve',
-  'https://doh.pub/dns-query',
+  'https://dns.alidns.com/resolve',
+  'https://doh.pub/resolve',
+  'https://1.12.12.12/resolve',
 ];
 
 export interface SignedRouteEndpoint {
@@ -369,6 +380,7 @@ export interface SignedRoutePayload {
   beacon_urls?: string[];
   doh_txt_hosts?: string[];
   media_cdn_base_url?: string;
+  media_cdn_urls?: string[];
 }
 
 export interface SignedRouteEnvelope {
@@ -385,7 +397,41 @@ export interface SignedRouteEnvelope {
   api_endpoints?: string[];
 }
 
+interface CdnHostHealth {
+  failures: number[];
+  trippedUntil: number;
+  lastError?: string;
+  lastOkAt?: number;
+}
+
 let runtimeMediaCdnBaseUrl = '';
+let runtimeMediaCdnUrls: string[] = [];
+const cdnHostHealthMap = new Map<string, CdnHostHealth>();
+
+function extractCdnHostKey(urlOrHost: string): string {
+  const trimmed = String(urlOrHost || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    return parsed.host.toLowerCase();
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+  }
+}
+
+function normalizeCdnUrlList(urls?: string[] | string): string[] {
+  const rawList = Array.isArray(urls)
+    ? urls
+    : (typeof urls === 'string' ? urls.split(/[\r\n,;]+/) : []);
+  const out: string[] = [];
+  for (const item of rawList) {
+    const norm = normalizeBaseUrl(String(item || ''));
+    if (norm && !isLoopbackServerUrl(norm) && !out.includes(norm)) {
+      out.push(norm);
+    }
+  }
+  return out;
+}
 
 export function getOrCreateInstallId(): string {
   if (typeof window === 'undefined') return 'web_ssr';
@@ -405,6 +451,8 @@ export function getOrCreateInstallId(): string {
 }
 
 export function getMediaCdnBaseUrl(): string {
+  const list = getMediaCdnUrls();
+  if (list.length > 0) return list[0];
   if (runtimeMediaCdnBaseUrl) return runtimeMediaCdnBaseUrl;
   if (typeof window === 'undefined') return '';
   try {
@@ -419,16 +467,79 @@ export function getMediaCdnBaseUrl(): string {
   return '';
 }
 
+export function getMediaCdnUrls(): string[] {
+  if (runtimeMediaCdnUrls.length > 0) {
+    return [...runtimeMediaCdnUrls];
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(STORAGE_MEDIA_CDN_URLS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const normalized = normalizeCdnUrlList(parsed);
+        if (normalized.length > 0) {
+          runtimeMediaCdnUrls = normalized;
+          runtimeMediaCdnBaseUrl = normalized[0];
+          return [...normalized];
+        }
+      }
+      const single = normalizeBaseUrl(localStorage.getItem(STORAGE_MEDIA_CDN_KEY) || '');
+      if (single && !isLoopbackServerUrl(single)) {
+        runtimeMediaCdnBaseUrl = single;
+        runtimeMediaCdnUrls = [single];
+        return [single];
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (runtimeMediaCdnBaseUrl && !isLoopbackServerUrl(runtimeMediaCdnBaseUrl)) {
+    return [runtimeMediaCdnBaseUrl];
+  }
+  return [];
+}
+
+export function setMediaCdnUrls(urls?: string[] | string): string[] {
+  const normalized = normalizeCdnUrlList(urls);
+  runtimeMediaCdnUrls = normalized;
+  runtimeMediaCdnBaseUrl = normalized[0] || '';
+  if (typeof window !== 'undefined') {
+    try {
+      if (normalized.length > 0) {
+        localStorage.setItem(STORAGE_MEDIA_CDN_URLS_KEY, JSON.stringify(normalized));
+        localStorage.setItem(STORAGE_MEDIA_CDN_KEY, normalized[0]);
+      } else {
+        localStorage.removeItem(STORAGE_MEDIA_CDN_URLS_KEY);
+        localStorage.removeItem(STORAGE_MEDIA_CDN_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return [...normalized];
+}
+
 export function setMediaCdnBaseUrl(url?: string): string {
   const norm = normalizeBaseUrl(url || '');
   const valid = norm && !isLoopbackServerUrl(norm) ? norm : '';
   runtimeMediaCdnBaseUrl = valid;
+  if (valid) {
+    if (!runtimeMediaCdnUrls.includes(valid)) {
+      runtimeMediaCdnUrls = [valid, ...runtimeMediaCdnUrls];
+    }
+  } else if (runtimeMediaCdnUrls.length <= 1) {
+    runtimeMediaCdnUrls = [];
+  }
   if (typeof window !== 'undefined') {
     try {
       if (valid) {
         localStorage.setItem(STORAGE_MEDIA_CDN_KEY, valid);
+        localStorage.setItem(STORAGE_MEDIA_CDN_URLS_KEY, JSON.stringify(runtimeMediaCdnUrls));
       } else {
         localStorage.removeItem(STORAGE_MEDIA_CDN_KEY);
+        if (runtimeMediaCdnUrls.length === 0) {
+          localStorage.removeItem(STORAGE_MEDIA_CDN_URLS_KEY);
+        }
       }
     } catch {
       // ignore
@@ -437,20 +548,147 @@ export function setMediaCdnBaseUrl(url?: string): string {
   return valid;
 }
 
+export function isMediaCdnHostTripped(urlOrHost: string): boolean {
+  const hostKey = extractCdnHostKey(urlOrHost);
+  if (!hostKey) return false;
+  const entry = cdnHostHealthMap.get(hostKey);
+  if (!entry) return false;
+  if (entry.trippedUntil > Date.now()) {
+    return true;
+  }
+  if (entry.trippedUntil > 0 && entry.trippedUntil <= Date.now()) {
+    entry.trippedUntil = 0;
+    entry.failures = [];
+  }
+  return false;
+}
+
+export function recordMediaCdnFailure(urlOrHost: string, reason?: string): void {
+  const hostKey = extractCdnHostKey(urlOrHost);
+  if (!hostKey) return;
+  const now = Date.now();
+  const entry = cdnHostHealthMap.get(hostKey) || { failures: [], trippedUntil: 0 };
+  entry.failures = entry.failures.filter((ts) => now - ts <= CDN_CB_WINDOW_MS);
+  entry.failures.push(now);
+  if (reason) entry.lastError = reason.slice(0, 120);
+  if (entry.failures.length >= CDN_CB_FAILURE_THRESHOLD) {
+    entry.trippedUntil = now + CDN_CB_COOLDOWN_MS;
+  }
+  cdnHostHealthMap.set(hostKey, entry);
+}
+
+export function recordMediaCdnSuccess(urlOrHost: string): void {
+  const hostKey = extractCdnHostKey(urlOrHost);
+  if (!hostKey) return;
+  cdnHostHealthMap.set(hostKey, {
+    failures: [],
+    trippedUntil: 0,
+    lastOkAt: Date.now(),
+  });
+}
+
+export function getHealthyMediaCdnUrls(): string[] {
+  return getMediaCdnUrls().filter((cdnUrl) => !isMediaCdnHostTripped(cdnUrl));
+}
+
+export function getMediaCdnHealthSnapshot(): {
+  configured: string[];
+  healthy: string[];
+  tripped: Array<{ host: string; cooldownRemainingMs: number; recentFailures: number; lastError?: string }>;
+} {
+  const configured = getMediaCdnUrls();
+  const now = Date.now();
+  const healthy: string[] = [];
+  const tripped: Array<{ host: string; cooldownRemainingMs: number; recentFailures: number; lastError?: string }> = [];
+  for (const url of configured) {
+    const host = extractCdnHostKey(url);
+    const entry = cdnHostHealthMap.get(host);
+    if (entry && entry.trippedUntil > now) {
+      tripped.push({
+        host,
+        cooldownRemainingMs: Math.max(0, entry.trippedUntil - now),
+        recentFailures: entry.failures.filter((ts) => now - ts <= CDN_CB_WINDOW_MS).length,
+        lastError: entry.lastError,
+      });
+    } else {
+      healthy.push(url);
+    }
+  }
+  return { configured, healthy, tripped };
+}
+
+export function isKnownMediaCdnUrl(url: string): boolean {
+  const hostKey = extractCdnHostKey(url);
+  if (!hostKey) return false;
+  return getMediaCdnUrls().some((u) => extractCdnHostKey(u) === hostKey);
+}
+
+export function swapUrlOrigin(rawUrl: string, newBaseUrl: string): string | undefined {
+  const cleanBase = normalizeBaseUrl(newBaseUrl);
+  if (!cleanBase || !rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+    const target = new URL(cleanBase);
+    return `${target.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildMediaCdnFallbackUrls(rawUrl: string, baseUrl = getServerBaseUrl()): string[] {
+  const out: string[] = [];
+  const push = (u?: string) => {
+    if (u && !out.includes(u)) out.push(u);
+  };
+  if (!rawUrl) return out;
+  try {
+    const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+    const isMediaPath = parsed.pathname.includes('/api/v1/media/') || parsed.pathname.includes('/oss-media/');
+    if (!isMediaPath) {
+      push(rawUrl);
+      return out;
+    }
+    const healthyCdns = getHealthyMediaCdnUrls();
+    const rawHost = parsed.host.toLowerCase();
+    const rawIsCdn = isKnownMediaCdnUrl(rawUrl);
+    if (rawIsCdn && !isMediaCdnHostTripped(rawHost)) {
+      push(rawUrl);
+    }
+    for (const cdn of healthyCdns) {
+      push(swapUrlOrigin(rawUrl, cdn));
+    }
+    // If original URL was a non-CDN external URL (e.g. a signed CDN returned by server not yet in media_cdn_urls), keep it if not tripped
+    const serverNorm = normalizeBaseUrl(baseUrl);
+    const serverHost = extractCdnHostKey(serverNorm);
+    if (!rawIsCdn && rawHost !== serverHost && !isMediaCdnHostTripped(rawHost)) {
+      push(rawUrl);
+    }
+    // Finally add origin fallback (keeping /api/v1/media/... path)
+    if (serverNorm && parsed.pathname.includes('/api/v1/media/')) {
+      push(swapUrlOrigin(rawUrl, serverNorm));
+    } else if (!out.length) {
+      push(rawUrl);
+    }
+  } catch {
+    push(rawUrl);
+  }
+  return out;
+}
+
 export function resolveMediaUrl(fileIdOrUrl: string, baseUrl = getServerBaseUrl()): string {
   if (!fileIdOrUrl) return '';
   if (fileIdOrUrl.startsWith('./') || fileIdOrUrl.startsWith('blob:') || fileIdOrUrl.startsWith('data:')) {
     return fileIdOrUrl;
   }
 
-  const cdnBase = getMediaCdnBaseUrl();
+  const healthyCdnBase = getHealthyMediaCdnUrls()[0] || '';
   const pickBaseForPath = (pathAndQuery: string) => {
     if (
-      cdnBase
-      && pathAndQuery.startsWith('/api/v1/media/')
+      healthyCdnBase
+      && (pathAndQuery.startsWith('/api/v1/media/') || pathAndQuery.startsWith('/oss-media/'))
       && /[?&]sig=/.test(pathAndQuery)
     ) {
-      return cdnBase;
+      return healthyCdnBase;
     }
     return normalizeBaseUrl(baseUrl);
   };
@@ -458,8 +696,15 @@ export function resolveMediaUrl(fileIdOrUrl: string, baseUrl = getServerBaseUrl(
   if (/^https?:\/\//i.test(fileIdOrUrl)) {
     try {
       const parsed = new URL(fileIdOrUrl);
-      // CRITICAL (Module 6): Preserve non-loopback CDN / media origins (e.g. https://cdn.aiwl2027.com)!
+      // If this CDN host is tripped by circuit breaker, immediately rewrite to next healthy CDN or origin
       if (!isLoopbackServerUrl(parsed.origin)) {
+        const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+        if (
+          (parsed.pathname.startsWith('/api/v1/media/') || parsed.pathname.startsWith('/oss-media/'))
+          && isMediaCdnHostTripped(parsed.host)
+        ) {
+          return `${pickBaseForPath(pathAndQuery)}${pathAndQuery}`;
+        }
         return fileIdOrUrl;
       }
       const pathAndQuery = `${parsed.pathname}${parsed.search}`;
@@ -678,10 +923,48 @@ async function getEd25519PublicKey(): Promise<CryptoKey | null> {
   }
 }
 
+function isUnsignedManifestAllowed(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isTauriRuntime()) return false;
+  const host = (window.location?.hostname || '').toLowerCase();
+  const isDevLocal = host === 'localhost' || host === '127.0.0.1';
+  const appEnv = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.TG_APP_ENV;
+  return isDevLocal && appEnv !== 'production';
+}
+
+async function verifyEd25519Signature(
+  sigBytes: Uint8Array<ArrayBuffer>,
+  messageBytes: Uint8Array<ArrayBuffer>,
+  pubKey: CryptoKey | null,
+): Promise<boolean> {
+  if (pubKey) {
+    try {
+      return await crypto.subtle.verify(
+        { name: 'Ed25519' },
+        pubKey,
+        sigBytes,
+        messageBytes,
+      );
+    } catch {
+      // fall through to pure-JS verifier
+    }
+  }
+  try {
+    const rawPub = decodeBase64Bytes(FDB_ROUTE_PUBLIC_KEY_B64);
+    if (rawPub.byteLength === 32) {
+      return verifyEd25519PureJs(sigBytes, messageBytes, rawPub);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
- * Verifies a canonical `routesign.go` signed route envelope using Ed25519 over the
- * decoded raw bytes of `payload_b64`, enforces `expires_at` and monotonic anti-rollback
- * on `revision` (or `version`), and returns the authoritative parsed payload.
+ * Verifies a canonical `routesign.go` signed route envelope using Ed25519 over BOTH
+ * canonical `new TextEncoder().encode(payload_b64)` AND legacy decoded raw JSON bytes,
+ * enforces `expires_at` and monotonic anti-rollback on `revision` (or `version`),
+ * rejects unsigned manifests in production, and updates multi-CDN / beacon / DoH config.
  */
 export async function verifySignedRouteManifest(
   envelope: SignedRouteEnvelope | null | undefined,
@@ -691,41 +974,25 @@ export async function verifySignedRouteManifest(
   let payload: SignedRoutePayload | undefined;
 
   if (typeof envelope.payload_b64 === 'string' && envelope.payload_b64.trim()) {
+    const payloadB64 = envelope.payload_b64.trim();
     const sigB64 = String(envelope.signature_b64 || '').trim();
     if (!sigB64) return undefined;
 
     let rawBytes: Uint8Array<ArrayBuffer>;
     let sigBytes: Uint8Array<ArrayBuffer>;
     try {
-      rawBytes = decodeBase64Bytes(envelope.payload_b64) as Uint8Array<ArrayBuffer>;
+      rawBytes = decodeBase64Bytes(payloadB64) as Uint8Array<ArrayBuffer>;
       sigBytes = decodeBase64Bytes(sigB64) as Uint8Array<ArrayBuffer>;
     } catch {
       return undefined;
     }
     if (sigBytes.byteLength !== 64) return undefined;
 
+    const canonicalBytes = new TextEncoder().encode(payloadB64) as Uint8Array<ArrayBuffer>;
     const pubKey = await getEd25519PublicKey();
-    let verified = false;
-    if (pubKey) {
-      try {
-        verified = await crypto.subtle.verify(
-          { name: 'Ed25519' },
-          pubKey,
-          sigBytes,
-          rawBytes,
-        );
-      } catch {
-        verified = false;
-      }
-    } else {
-      try {
-        const rawPub = decodeBase64Bytes(FDB_ROUTE_PUBLIC_KEY_B64);
-        if (rawPub.byteLength === 32) {
-          verified = verifyEd25519PureJs(sigBytes, rawBytes, rawPub);
-        }
-      } catch {
-        verified = false;
-      }
+    let verified = await verifyEd25519Signature(sigBytes, canonicalBytes, pubKey);
+    if (!verified) {
+      verified = await verifyEd25519Signature(sigBytes, rawBytes, pubKey);
     }
     if (!verified) {
       return undefined;
@@ -737,8 +1004,8 @@ export async function verifySignedRouteManifest(
     } catch {
       return undefined;
     }
-  } else if (envelope.signed === true) {
-    // Marked as signed but missing payload_b64/signature_b64 — reject
+  } else if (envelope.signed === true || !isUnsignedManifestAllowed()) {
+    // Reject unsigned manifests in production (or whenever explicitly marked signed without signature)
     return undefined;
   } else if (envelope.payload && typeof envelope.payload === 'object') {
     payload = envelope.payload;
@@ -776,7 +1043,9 @@ export async function verifySignedRouteManifest(
   if (Array.isArray(payload.doh_txt_hosts) && payload.doh_txt_hosts.length > 0) {
     saveDoHHosts([...getSavedDoHHosts(), ...payload.doh_txt_hosts]);
   }
-  if (payload.media_cdn_base_url) {
+  if (Array.isArray(payload.media_cdn_urls) && payload.media_cdn_urls.length > 0) {
+    setMediaCdnUrls(payload.media_cdn_urls);
+  } else if (payload.media_cdn_base_url) {
     setMediaCdnBaseUrl(payload.media_cdn_base_url);
   }
 
@@ -801,7 +1070,7 @@ function extractEndpointsFromPayload(payload: SignedRoutePayload): string[] {
   return ordered;
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 4500, headers?: Record<string, string>): Promise<any> {
+async function fetchJsonWithTimeout(url: string, timeoutMs = 3000, headers?: Record<string, string>): Promise<any> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -811,6 +1080,10 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 4500, headers?: Rec
       signal: controller.signal,
     });
     if (!res.ok) return undefined;
+    const ct = (res.headers.get('Content-Type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+      return undefined;
+    }
     return await res.json();
   } catch {
     if (isTauriRuntime()) {
@@ -823,6 +1096,10 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 4500, headers?: Rec
           bypassProxy: true,
         });
         if (nativeRes && nativeRes.status >= 200 && nativeRes.status < 300) {
+          const nct = String(nativeRes.content_type || '').toLowerCase();
+          if (nct.includes('text/html') || nct.includes('application/xhtml+xml')) {
+            return undefined;
+          }
           return JSON.parse(nativeRes.body || '{}');
         }
       } catch {
@@ -835,89 +1112,129 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 4500, headers?: Rec
   }
 }
 
-async function fetchChinaDoHTxtRecords(host: string): Promise<string[]> {
-  const records: string[] = [];
-  await Promise.allSettled(
-    FDB_CHINA_DOH_ENDPOINTS.map(async (dohBase) => {
-      const qs = `name=${encodeURIComponent(host)}&type=TXT`;
-      const data = await fetchJsonWithTimeout(`${dohBase}?${qs}`, 4000, {
-        Accept: 'application/dns-json',
-      });
-      const answers = Array.isArray(data?.Answer) ? data.Answer : [];
-      for (const ans of answers) {
-        const raw = String(ans?.data || '').trim();
-        if (!raw) continue;
-        // DNS JSON TXT records are often wrapped in quotes or split into quoted chunks
-        const cleaned = raw.replace(/^"+|"+$/g, '').replace(/"\s+"+/g, '');
-        if (cleaned) records.push(cleaned);
-      }
-    }),
-  );
-  return Array.from(new Set(records));
+function isGithubUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'github.com' || host.endsWith('.github.com') || host.endsWith('.githubusercontent.com');
+  } catch {
+    return url.toLowerCase().includes('github.com');
+  }
+}
+
+function raceFirstValid<T>(tasks: Array<Promise<T | undefined>>, timeoutMs = 3000): Promise<T | undefined> {
+  if (!tasks.length) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve) => {
+    let remaining = tasks.length;
+    let settled = false;
+    const done = (val?: T) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = window.setTimeout(() => done(undefined), timeoutMs);
+    tasks.forEach((task) => {
+      task
+        .then((val) => {
+          if (val !== undefined) {
+            done(val);
+            return;
+          }
+          remaining -= 1;
+          if (remaining <= 0) done(undefined);
+        })
+        .catch(() => {
+          remaining -= 1;
+          if (remaining <= 0) done(undefined);
+        });
+    });
+  });
+}
+
+async function fetchChinaDoHTxtRecords(host: string, timeoutMs = 3000): Promise<string[]> {
+  const tasks = FDB_CHINA_DOH_ENDPOINTS.map(async (dohBase): Promise<string[] | undefined> => {
+    const qs = `name=${encodeURIComponent(host)}&type=TXT`;
+    const data = await fetchJsonWithTimeout(`${dohBase}?${qs}`, timeoutMs, {
+      Accept: 'application/dns-json',
+    });
+    const answers = Array.isArray(data?.Answer) ? data.Answer : [];
+    const parsed: string[] = [];
+    for (const ans of answers) {
+      const raw = String(ans?.data || '').trim();
+      if (!raw) continue;
+      // DNS JSON TXT records are often wrapped in quotes or split into quoted chunks
+      const cleaned = raw.replace(/^"+|"+$/g, '').replace(/"\s+"+/g, '');
+      if (cleaned) parsed.push(cleaned);
+    }
+    return parsed.length > 0 ? Array.from(new Set(parsed)) : undefined;
+  });
+  const first = await raceFirstValid(tasks, timeoutMs);
+  return first || [];
+}
+
+async function resolveBeaconManifest(beaconUrl: string, timeoutMs = 3000): Promise<SignedRoutePayload | undefined> {
+  const raw = await fetchJsonWithTimeout(beaconUrl, timeoutMs);
+  if (!raw) return undefined;
+  const verified = await verifySignedRouteManifest(raw as SignedRouteEnvelope);
+  if (!verified) return undefined;
+  return extractEndpointsFromPayload(verified).length > 0 ? verified : undefined;
 }
 
 async function discoverFromChinaDoH(
   dohHosts: string[],
-  candidates: Set<string>,
-): Promise<void> {
-  if (!dohHosts.length) return;
-  const beaconUrlsFromDns = new Set<string>();
-
-  await Promise.allSettled(
-    dohHosts.map(async (host) => {
-      const txts = await fetchChinaDoHTxtRecords(host);
-      for (const txt of txts) {
-        // Format 1: JSON signed envelope directly in TXT
-        if (txt.startsWith('{')) {
-          try {
-            const env = JSON.parse(txt) as SignedRouteEnvelope;
-            const verified = await verifySignedRouteManifest(env);
-            if (verified) {
-              extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
-            }
-          } catch {
-            // ignore malformed TXT JSON
+  timeoutMs = 3000,
+): Promise<SignedRoutePayload | undefined> {
+  if (!dohHosts.length) return undefined;
+  const hostTasks = dohHosts.map(async (host): Promise<SignedRoutePayload | undefined> => {
+    const txts = await fetchChinaDoHTxtRecords(host, timeoutMs);
+    const beaconUrlsFromDns: string[] = [];
+    for (const txt of txts) {
+      // Format 1: JSON signed envelope directly in TXT
+      if (txt.startsWith('{')) {
+        try {
+          const env = JSON.parse(txt) as SignedRouteEnvelope;
+          const verified = await verifySignedRouteManifest(env);
+          if (verified && extractEndpointsFromPayload(verified).length > 0) {
+            return verified;
           }
-          continue;
+        } catch {
+          // ignore malformed TXT JSON
         }
-        // Format 2: key=value pairs (`p=<payload_b64>;s=<signature_b64>` or `beacon=https://...`)
-        const kv: Record<string, string> = {};
-        txt.split(/[;\s]+/).forEach((part) => {
-          const idx = part.indexOf('=');
-          if (idx > 0) {
-            kv[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim();
-          }
-        });
-        if (kv.p && kv.s) {
-          const verified = await verifySignedRouteManifest({
-            signed: true,
-            payload_b64: kv.p,
-            signature_b64: kv.s,
-          });
-          if (verified) {
-            extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
-          }
-          continue;
-        }
-        const beaconUrl = kv.beacon || kv.routes || kv['fdb-beacon'] || kv['fdb-route'];
-        if (beaconUrl && /^https:\/\//i.test(beaconUrl)) {
-          beaconUrlsFromDns.add(beaconUrl);
-        }
+        continue;
       }
-    }),
-  );
-
-  if (beaconUrlsFromDns.size > 0) {
-    await Promise.allSettled(
-      Array.from(beaconUrlsFromDns).map(async (url) => {
-        const raw = await fetchJsonWithTimeout(url, 4500);
-        const verified = await verifySignedRouteManifest(raw as SignedRouteEnvelope);
-        if (verified) {
-          extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
+      // Format 2: key=value pairs (`p=<payload_b64>;s=<signature_b64>` or `beacon=https://...`)
+      const kv: Record<string, string> = {};
+      txt.split(/[;\s]+/).forEach((part) => {
+        const idx = part.indexOf('=');
+        if (idx > 0) {
+          kv[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim();
         }
-      }),
-    );
-  }
+      });
+      if (kv.p && kv.s) {
+        const verified = await verifySignedRouteManifest({
+          signed: true,
+          payload_b64: kv.p,
+          signature_b64: kv.s,
+        });
+        if (verified && extractEndpointsFromPayload(verified).length > 0) {
+          return verified;
+        }
+        continue;
+      }
+      const beaconUrl = kv.beacon || kv.routes || kv['fdb-beacon'] || kv['fdb-route'];
+      if (beaconUrl && /^https:\/\//i.test(beaconUrl) && !beaconUrlsFromDns.includes(beaconUrl)) {
+        beaconUrlsFromDns.push(beaconUrl);
+      }
+    }
+    if (beaconUrlsFromDns.length > 0) {
+      return raceFirstValid(
+        beaconUrlsFromDns.map((url) => resolveBeaconManifest(url, timeoutMs)),
+        timeoutMs,
+      );
+    }
+    return undefined;
+  });
+  return raceFirstValid(hostTasks, timeoutMs);
 }
 
 export function getAllCandidateEndpoints(): string[] {
@@ -934,8 +1251,9 @@ export function getAllCandidateEndpoints(): string[] {
   return Array.from(candidates);
 }
 
-// Multi-Route Auto-Racing Failover: verifies Ed25519 signed beacons + China DoH TXT fallback
-// and picks the lowest-latency healthy origin.
+// Multi-Route Auto-Racing Failover:
+// First-valid-wins parallel race (3.0s timeout) across China ESA beacons + China DoH TXT
+// (`_fdb-routes.aiwl2027.com` on cold start), with `github.com` beacons only as last fallback.
 export async function discoverHealthyEndpoint(
   extraBeacons: string[] = getSavedBeacons(),
 ): Promise<RouteHealthResult | undefined> {
@@ -944,39 +1262,41 @@ export async function discoverHealthyEndpoint(
     ...extraBeacons,
     ...FDB_DEFAULT_ROUTE_BEACONS,
   ].map((b) => b.trim()).filter(Boolean)));
-  const dohHosts = new Set<string>(getSavedDoHHosts());
+  const chinaBeacons = allBeacons.filter((b) => !isGithubUrl(b));
+  const fallbackGithubBeacons = allBeacons.filter((b) => isGithubUrl(b));
+  const dohHosts = Array.from(new Set([
+    ...FDB_DEFAULT_DOH_TXT_HOSTS,
+    ...getSavedDoHHosts(),
+  ].map((h) => h.trim()).filter(Boolean)));
 
-  let anySignedBeaconOk = false;
-  await Promise.allSettled(
-    allBeacons.map(async (beacon) => {
-      const raw = await fetchJsonWithTimeout(beacon, 4500);
-      if (!raw) return;
-      const verified = await verifySignedRouteManifest(raw as SignedRouteEnvelope);
-      if (!verified) return;
-      anySignedBeaconOk = true;
-      extractEndpointsFromPayload(verified).forEach((ep) => candidates.add(ep));
-      if (Array.isArray(verified.doh_txt_hosts)) {
-        verified.doh_txt_hosts.forEach((h) => {
-          if (typeof h === 'string' && h.trim()) dohHosts.add(h.trim());
-        });
-      }
-    }),
-  );
+  // Phase 1: First-valid-wins parallel race across China ESA beacons + China DoH (3.0s timeout)
+  const chinaManifest = await raceFirstValid<SignedRoutePayload>([
+    ...chinaBeacons.map((beacon) => resolveBeaconManifest(beacon, 3000)),
+    discoverFromChinaDoH(dohHosts, 3000),
+  ], 3000);
+  if (chinaManifest) {
+    extractEndpointsFromPayload(chinaManifest).forEach((ep) => candidates.add(ep));
+  }
 
-  // Race initial candidates + verified beacon endpoints
-  let probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 4500)));
+  let probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 3000)));
   let healthy = probes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
   if (healthy.length > 0) {
     setServerBaseUrl(healthy[0].url);
     return healthy[0];
   }
 
-  // Fallback to China DoH TXT (223.5.5.5 & doh.pub) if beacons failed or all known nodes are unreachable
-  if ((!anySignedBeaconOk || healthy.length === 0) && dohHosts.size > 0) {
+  // Phase 2 (Last fallback only): try GitHub beacons if China ESA + DoH did not find a healthy endpoint
+  if (fallbackGithubBeacons.length > 0) {
     const beforeSize = candidates.size;
-    await discoverFromChinaDoH(Array.from(dohHosts), candidates);
+    const ghManifest = await raceFirstValid<SignedRoutePayload>(
+      fallbackGithubBeacons.map((beacon) => resolveBeaconManifest(beacon, 3000)),
+      3000,
+    );
+    if (ghManifest) {
+      extractEndpointsFromPayload(ghManifest).forEach((ep) => candidates.add(ep));
+    }
     if (candidates.size > beforeSize) {
-      probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 4500)));
+      probes = await Promise.all(Array.from(candidates).map((ep) => probeServerHealth(ep, 3000)));
       healthy = probes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
       if (healthy.length > 0) {
         setServerBaseUrl(healthy[0].url);

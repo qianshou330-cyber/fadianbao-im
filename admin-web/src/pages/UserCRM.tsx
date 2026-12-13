@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isImeEvent } from '../ime';
 import {
   Search,
   X,
@@ -1094,7 +1095,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
               data-testid="crm-search"
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && applySearch()}
+              onKeyDown={(e) => !isImeEvent(e) && e.key === 'Enter' && applySearch()}
               placeholder="搜索 UID / 用户名 / 手机号 / 昵称 / 备注关键词，如：VIP客户 重点跟进"
               className="w-full pl-10 pr-9 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-sky-500"
             />
@@ -1709,7 +1710,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                   if (resetPwdError) setResetPwdError('');
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void submitResetPassword();
+                  if (!isImeEvent(e) && e.key === 'Enter') void submitResetPassword();
                 }}
                 placeholder="请输入至少 6 位新密码"
                 className="w-full px-3.5 py-2 pr-10 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-sky-500"

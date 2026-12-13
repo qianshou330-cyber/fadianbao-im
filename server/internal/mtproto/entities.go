@@ -3,10 +3,46 @@ package mtproto
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
+	"fadianbao/server/internal/api"
+
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
+
+// validateMTProtoMessageAndEntities enforces the same Round 13 (v4.6.4) anti-bomb limits
+// as REST: text<=4096 runes, caption<=1024 runes, entities<=100 with UTF-16 offset/length
+// bounds checking, and text_url scheme allowlist (http/https/fdb/mailto).
+func validateMTProtoMessageAndEntities(text string, hasMedia bool, entities []tg.MessageEntityClass) error {
+	if code, _ := api.ValidateMessageLength(text, hasMedia); code != "" {
+		return tgerr.New(400, "MESSAGE_TOO_LONG")
+	}
+	if len(entities) == 0 {
+		return nil
+	}
+	if len(entities) > api.MaxMessageEntities {
+		return tgerr.New(400, "MESSAGE_TOO_LONG")
+	}
+	textLen16 := api.UTF16Len(text)
+	for _, e := range entities {
+		if e == nil {
+			continue
+		}
+		off := e.GetOffset()
+		length := e.GetLength()
+		if off < 0 || length <= 0 || (textLen16 > 0 && off+length > textLen16) || (textLen16 == 0 && length > 0) {
+			return tgerr.New(400, "MESSAGE_TOO_LONG")
+		}
+		if tu, ok := e.(*tg.MessageEntityTextURL); ok {
+			if strings.TrimSpace(tu.URL) == "" || !api.ValidateTextURLScheme(tu.URL) {
+				return tgerr.New(400, "MESSAGE_TOO_LONG")
+			}
+		}
+	}
+	return nil
+}
 
 // encodeMessageEntities serializes MTProto MessageEntityClass items into JSON-friendly maps
 // stored in AuditMessage payload["entities"] so rich formatting survives persistence & reload.

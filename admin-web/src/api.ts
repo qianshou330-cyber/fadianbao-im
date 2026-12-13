@@ -266,6 +266,28 @@ export interface SystemSettings {
   sms_template?: string;
   sms_extno?: string;
   login_logo_tgs_url?: string;
+  media_cdn_urls?: string[];
+  media_cdn_direct_oss_enabled?: boolean;
+}
+
+export interface MediaOSSStatusResponse {
+  oss_enabled: boolean;
+  bucket: string;
+  region: string;
+  prefix: string;
+  total_media: number;
+  synced_media: number;
+  unsynced_media: number;
+  media_cdn_base_url: string;
+  media_cdn_urls: string[];
+  direct_oss_enabled: boolean;
+}
+
+export interface MediaOSSRetryResponse {
+  ok: boolean;
+  queued: number;
+  synced: number;
+  remaining: number;
 }
 
 export type MiniAppOpenMode = 'inline_webview' | 'fullscreen_webview' | 'external_browser';
@@ -1219,6 +1241,14 @@ export class AdminApiClient {
 
   updateSettings(settings: Partial<SystemSettings>) {
     return this.req<{ settings: SystemSettings }>('PATCH', '/api/v1/admin/settings', settings);
+  }
+
+  getMediaOSSStatus() {
+    return this.req<MediaOSSStatusResponse>('GET', '/api/v1/admin/media/oss-status');
+  }
+
+  retryMediaOSSSync(limit = 100) {
+    return this.req<MediaOSSRetryResponse>('POST', '/api/v1/admin/media/oss-retry', { limit });
   }
 
   testTranslateEngine(payload: {

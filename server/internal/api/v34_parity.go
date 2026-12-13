@@ -466,6 +466,9 @@ func (s *Server) handleListWallpapers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range list {
+		list[i].URL = s.SignMediaURLIfLocal(list[i].URL)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"wallpapers": list})
 }
 
@@ -476,7 +479,7 @@ func (s *Server) handleAddWallpaper(w http.ResponseWriter, r *http.Request) {
 		URL    string `json:"url"`
 		IsDark bool   `json:"is_dark"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
 		writeErr(w, http.StatusBadRequest, "url is required")
 		return
 	}
@@ -493,6 +496,7 @@ func (s *Server) handleAddWallpaper(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	wp.URL = s.SignMediaURLIfLocal(wp.URL)
 	writeJSON(w, http.StatusCreated, map[string]any{"wallpaper": wp})
 }
 
@@ -503,7 +507,11 @@ func (s *Server) handleListContactCustomPhotos(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"photos": m})
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = s.SignMediaURLIfLocal(v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"photos": out})
 }
 
 func (s *Server) handleSetContactCustomPhoto(w http.ResponseWriter, r *http.Request) {
@@ -512,15 +520,16 @@ func (s *Server) handleSetContactCustomPhoto(w http.ResponseWriter, r *http.Requ
 	var req struct {
 		PhotoURL string `json:"photo_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.SetContactCustomPhoto(r.Context(), claims.UID, peerUID, strings.TrimSpace(req.PhotoURL)); err != nil {
+	photoURL := strings.TrimSpace(req.PhotoURL)
+	if err := s.store.SetContactCustomPhoto(r.Context(), claims.UID, peerUID, photoURL); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID, "photo_url": strings.TrimSpace(req.PhotoURL)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID, "photo_url": s.SignMediaURLIfLocal(photoURL)})
 }
 
 // ==================== 3. Group Public @Username, Settings, Dissolve & Wipe Member ====================
@@ -843,8 +852,16 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 		OthersCanAppend   *bool    `json:"others_can_append"`
 		OthersCanComplete *bool    `json:"others_can_complete"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ChannelID) == "" || strings.TrimSpace(req.Title) == "" || len(req.Items) == 0 {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil || strings.TrimSpace(req.ChannelID) == "" || strings.TrimSpace(req.Title) == "" || len(req.Items) == 0 {
 		writeErr(w, http.StatusBadRequest, "channel_id, title and at least one item are required")
+		return
+	}
+	if len(req.Items) > MaxTodoItems {
+		writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("待办清单条目超过上限（最多 %d 项）", MaxTodoItems))
+		return
+	}
+	if code, msg := ValidateMessageLength(req.Title, false); code != "" {
+		writeValidationErr(w, code, msg)
 		return
 	}
 	if req.ChannelType != models.ChannelTypeGroup {
@@ -910,15 +927,23 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 	}
 	payloadBytes, _ := json.Marshal(payloadMap)
 	channelKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
-	_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+	audit := &models.AuditMessage{
 		MessageID:   msgID,
 		ChannelID:   channelKey,
 		ChannelType: req.ChannelType,
 		FromUID:     claims.UID,
 		MsgType:     models.MsgTypeTodoList,
 		PayloadJSON: string(payloadBytes),
-	})
+	}
+	_ = s.store.SaveAuditMessage(r.Context(), audit)
+	if audit.TGMsgID > 0 {
+		payloadMap["tg_msg_id"] = audit.TGMsgID
+		if upd, mErr := json.Marshal(payloadMap); mErr == nil {
+			payloadBytes = upd
+		}
+	}
 	_ = s.hub.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, payloadBytes)
+	s.clearUserDraftOnSend(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
 	writeJSON(w, http.StatusCreated, map[string]any{"todo": todo, "message_id": msgID})
 }
 

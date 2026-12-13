@@ -674,12 +674,20 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		AllowMultiple bool     `json:"allow_multiple"`
 		IsAnonymous   bool     `json:"is_anonymous"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	if strings.TrimSpace(req.Question) == "" || len(req.Options) < 2 {
 		writeErr(w, http.StatusBadRequest, "投票主题不能为空且至少包含 2 个选项")
+		return
+	}
+	if len(req.Options) > MaxPollOptions {
+		writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("投票选项超过上限（最多 %d 个）", MaxPollOptions))
+		return
+	}
+	if code, msg := ValidateMessageLength(req.Question, false); code != "" {
+		writeValidationErr(w, code, msg)
 		return
 	}
 	if req.ChannelType == 0 {
@@ -726,16 +734,26 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		"sent_at":    time.Now().UTC().Format(time.RFC3339),
 	}
 	raw, _ := json.Marshal(payload)
-	_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+	audit := &models.AuditMessage{
 		MessageID:   msgID,
 		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
 		ChannelType: req.ChannelType,
 		FromUID:     claims.UID,
 		MsgType:     models.MsgTypePoll,
 		PayloadJSON: string(raw),
-	})
+	}
+	_ = s.store.SaveAuditMessage(r.Context(), audit)
+	if audit.TGMsgID > 0 {
+		payload["tg_msg_id"] = audit.TGMsgID
+		if upd, mErr := json.Marshal(payload); mErr == nil {
+			raw = upd
+		}
+	}
 	if s.messenger != nil && req.ChannelID != "" {
 		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, raw)
+	}
+	if req.ChannelID != "" {
+		s.clearUserDraftOnSend(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"poll": poll, "message_id": msgID})
 }
@@ -939,6 +957,14 @@ func (s *Server) listAllStickerPacks(ctx context.Context, userUID string) ([]mod
 			continue
 		}
 		seen[dp.PackID] = struct{}{}
+		if len(dp.Items) > 0 {
+			signedItems := make([]models.StickerItem, len(dp.Items))
+			copy(signedItems, dp.Items)
+			for i := range signedItems {
+				signedItems[i].MediaURL = s.SignMediaURLIfLocal(signedItems[i].MediaURL)
+			}
+			dp.Items = signedItems
+		}
 		out = append(out, dp)
 	}
 	return out, nil

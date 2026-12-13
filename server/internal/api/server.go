@@ -335,6 +335,13 @@ func (s *Server) routes() chi.Router {
 	// MTProto-over-WSS binary tunnel for CDN/WSS anti-DDoS routing
 	r.Get("/mtproto-ws", s.handleMTProtoWS)
 
+	r.Get("/privacy", s.handlePrivacyPage)
+	r.Head("/privacy", s.handlePrivacyPage)
+	r.Get("/terms", s.handleTermsPage)
+	r.Head("/terms", s.handleTermsPage)
+	r.Get("/tos", s.handleTermsPage)
+	r.Head("/tos", s.handleTermsPage)
+
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
 	r.Get("/api/v1/mini-apps", s.handleListMiniApps)
@@ -398,6 +405,9 @@ func (s *Server) routes() chi.Router {
 		pr.Get("/api/v1/features", s.handleGetFeatures)
 		pr.Get("/api/v1/users/search", s.handleSearchUsers)
 		pr.Patch("/api/v1/account/sessions/{sessionID}", s.handleConfirmSession)
+		pr.Post("/api/v1/mini-apps/{id}/ws-ticket", s.handleIssueMiniAppWSTicket)
+		pr.Get("/api/v1/privacy/rules", s.handleGetPrivacySettings)
+		pr.Put("/api/v1/privacy/rules", s.handlePutPrivacyRules)
 
 		// MTProto <-> Web Unified Voice Call Bridge
 		pr.Route("/api/v1/calls/mtproto", func(cr chi.Router) {
@@ -489,6 +499,8 @@ func (s *Server) routes() chi.Router {
 			ar.Post("/api/v1/admin/notifications/send", s.handleAdminSendNotification)
 			ar.Get("/api/v1/admin/notifications/history", s.handleAdminNotificationHistory)
 			ar.Post("/api/v1/admin/media/backfill", s.handleAdminMediaBackfill)
+			ar.Get("/api/v1/admin/media/oss-status", s.handleAdminMediaOSSStatus)
+			ar.Post("/api/v1/admin/media/oss-retry", s.handleAdminMediaOSSRetry)
 			ar.Get("/api/v1/admin/sms/overage", s.handleAdminSMSOverage)
 			ar.Post("/api/v1/admin/sms/test", s.handleAdminSMSTest)
 			ar.Get("/api/v1/admin/sms/logs", s.handleAdminSMSLogs)
@@ -717,7 +729,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "4.6.3",
+		"version":         "4.6.4",
 		"mtproto_enabled": s.cfg.MTProtoListenAddr != "",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
@@ -743,6 +755,14 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.VoiceCallPolicy = policy
 	antiRecallMode := models.EffectiveAntiRecallMode(settings)
 	pubSettings.AntiRecallMode = antiRecallMode
+	cdnBase, cdnURLs, directOSS := s.EffectiveMediaCDNConfig(r.Context())
+	if cdnURLs == nil {
+		cdnURLs = []string{}
+	}
+	resolvedLogoURL := s.resolveBrandingURL(r.Context(), settings.LoginLogoTgsURL)
+	pubSettings.LoginLogoTgsURL = resolvedLogoURL
+	pubSettings.MediaCDNURLs = cdnURLs
+	pubSettings.MediaCDNDirectOSSEnabled = directOSS
 
 	viewerRole := models.RoleMember
 	if optClaims, ok := s.parseOptionalMediaClaims(r); ok && optClaims != nil {
@@ -756,11 +776,13 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                          "发电报",
-		"version":                        "4.6.3",
+		"version":                        "4.6.4",
 		"cluster_id":                     s.clusterID(),
 		"ws_url":                         s.cfg.PublicWSURL,
 		"api_url":                        s.cfg.PublicAPIURL,
-		"media_cdn_base_url":             s.cfg.MediaCDNBaseURL,
+		"media_cdn_base_url":             cdnBase,
+		"media_cdn_urls":                 cdnURLs,
+		"media_cdn_direct_oss_enabled":   directOSS,
 		"route_sign_public_key":          s.routeSignPublicKey(),
 		"voice_call_policy":              policy,
 		"allow_incoming_admin_call":      models.CanReceiveAdminVoiceCall(settings),
@@ -776,7 +798,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"private_message_retention_days": settings.PrivateMessageRetentionDays,
 		"translate_api_configured":       strings.TrimSpace(settings.TranslateAPIURL) != "",
 		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
-		"login_logo_tgs_url":             settings.LoginLogoTgsURL,
+		"login_logo_tgs_url":             resolvedLogoURL,
 		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(r.Context(), s.store),
 	})
 }
@@ -943,6 +965,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBuiltinStickerFile(w http.ResponseWriter, r *http.Request) {
+	w.Header().Del("Vary")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if s.builtinStickersFS == nil {
 		writeErr(w, http.StatusNotFound, "builtin stickers unavailable")
 		return
@@ -1026,7 +1050,7 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		createErr = s.store.CreateSession(r.Context(), newSess)
 	}
 	if createErr != nil {
-		log.Printf("error: CreateSession failed for uid=%s sid=%s: %v", u.UID, sid, createErr)
+		log.Printf("error: CreateSession failed for uid=%s sid=%s: %v", u.UID, TruncateSID(sid), createErr)
 		writeErr(w, http.StatusInternalServerError, "会话保存失败，请重试登录")
 		return
 	}
@@ -1371,7 +1395,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		TTLSec      int            `json:"ttl_sec"`
 		Payload     map[string]any `json:"payload"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1381,6 +1405,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	// P0-2: Always normalize legacy "content"/"caption" into canonical "text" so Windows/Android/iOS MTProto never see blank bubbles.
 	normalizeMessageTextPayload(req.Payload)
+	preMsgType := models.MsgTypeText
+	if t, ok := req.Payload["type"].(float64); ok {
+		preMsgType = int(t)
+	}
+	if code, detail := ValidatePayloadAntiBomb(req.Payload, preMsgType); code != "" {
+		writeValidationErr(w, code, detail)
+		return
+	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
@@ -1568,6 +1600,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.clearUserDraftOnSend(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
 
 	// Auto-record sent GIFs into user_saved_gifs so GIF history syncs across Web/Desktop/Android/iOS.
 	if isGIFPayload {
@@ -1709,6 +1742,34 @@ func intFromAny(v any) int {
 	}
 }
 
+// clearUserDraftOnSend atomically clears the sender's cloud draft for the target chat
+// and notifies the sender's other devices so ghost drafts never linger after sending a message.
+func (s *Server) clearUserDraftOnSend(ctx context.Context, uid, channelID string, channelType uint8) {
+	if s == nil || s.store == nil || uid == "" || channelID == "" {
+		return
+	}
+	if channelType == 0 {
+		channelType = models.ChannelTypePerson
+	}
+	cleared := models.UserDraft{
+		UserUID:     uid,
+		ChannelID:   channelID,
+		ChannelType: channelType,
+	}
+	_ = s.store.UpsertDraft(ctx, cleared)
+	if s.hub != nil {
+		payload, _ := json.Marshal(cleared)
+		s.hub.PushToUIDs([]string{uid}, wshub.Event{
+			Type:        "draft.updated",
+			ChannelID:   channelID,
+			ChannelType: channelType,
+			TargetUID:   uid,
+			Payload:     payload,
+			Timestamp:   time.Now().UnixMilli(),
+		})
+	}
+}
+
 func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_message_edit") {
 		return
@@ -1724,7 +1785,7 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		NewText     string `json:"new_text"`
 		Entities    []any  `json:"entities"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1740,6 +1801,17 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 	if orig.FromUID != claims.UID && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅可编辑自己的消息")
 		return
+	}
+	hasMedia := orig.MsgType != 0 && orig.MsgType != models.MsgTypeText
+	if code, detail := ValidateMessageLength(req.NewText, hasMedia); code != "" {
+		writeValidationErr(w, code, detail)
+		return
+	}
+	if len(req.Entities) > 0 {
+		if code, detail := ValidateEntityList(req.Entities, req.NewText); code != "" {
+			writeValidationErr(w, code, detail)
+			return
+		}
 	}
 	if orig.ChannelType == models.ChannelTypeGroup {
 		if g, gErr := s.store.GetGroup(r.Context(), orig.ChannelID); gErr == nil && g != nil {
@@ -1760,6 +1832,9 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		"old_text":  payload["text"],
 		"edited_at": time.Now().UTC().Format(time.RFC3339),
 	})
+	if len(hist) > MaxEditHistoryEntries {
+		hist = hist[len(hist)-MaxEditHistoryEntries:]
+	}
 	payload["text"] = req.NewText
 	payload["edited_at"] = time.Now().UTC().Format(time.RFC3339)
 	if len(req.Entities) > 0 {
@@ -1779,6 +1854,7 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		"type":              models.MsgTypeEdit,
 		"target_msg_id":     req.MessageID,
 		"target_message_id": req.MessageID,
+		"tg_msg_id":         orig.TGMsgID,
 		"new_text":          req.NewText,
 		"edited_at":         editedAtStr,
 		"operator_uid":      claims.UID,
@@ -1798,7 +1874,7 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 			_ = s.messenger.SendMessage(r.Context(), a, b, models.ChannelTypePerson, cmdPayload)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "edited", "message_id": req.MessageID})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "edited", "message_id": req.MessageID, "tg_msg_id": orig.TGMsgID})
 }
 
 func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
@@ -1809,7 +1885,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 		ChannelType uint8  `json:"channel_type"`
 		Revoke      *bool  `json:"revoke"` // optional; nil defaults to true (global recall)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1839,26 +1915,45 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	wantRevoke := req.Revoke == nil || *req.Revoke
 
-	// DM local-only delete (!revoke): always permitted for a DM participant without revoking for peer.
-	if orig.ChannelType == models.ChannelTypePerson && !wantRevoke {
-		if !isPersonChannelParticipant(orig.ChannelID, claims.UID) && !isSysAdmin {
-			writeErr(w, http.StatusForbidden, "无权删除此消息")
-			return
+	// Local-only delete (!revoke): permitted for BOTH private and group participants without affecting other members.
+	if !wantRevoke {
+		if orig.ChannelType == models.ChannelTypeGroup {
+			if !isSysAdmin && !s.store.IsGroupMember(r.Context(), orig.ChannelID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "无权删除此消息")
+				return
+			}
+		} else {
+			if !isPersonChannelParticipant(orig.ChannelID, claims.UID) && !isSysAdmin {
+				writeErr(w, http.StatusForbidden, "无权删除此消息")
+				return
+			}
 		}
 		if err := s.store.HideMessageForUser(r.Context(), claims.UID, orig.ChannelID, orig.MessageID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		peerCh := personChannelPeerUID(orig.ChannelID, claims.UID)
-		if peerCh == "" {
-			peerCh = strings.TrimSpace(req.ChannelID)
+		evChannelID := orig.ChannelID
+		if orig.ChannelType == models.ChannelTypePerson {
+			if peerCh := personChannelPeerUID(orig.ChannelID, claims.UID); peerCh != "" {
+				evChannelID = peerCh
+			} else if strings.TrimSpace(req.ChannelID) != "" {
+				evChannelID = strings.TrimSpace(req.ChannelID)
+			}
 		}
 		if s.hub != nil {
-			payload, _ := json.Marshal(map[string]any{"message_ids": []string{req.MessageID}, "local_only": true})
+			delMap := map[string]any{
+				"message_ids": []string{req.MessageID},
+				"tg_msg_id":   orig.TGMsgID,
+				"local_only":  true,
+			}
+			if orig.TGMsgID > 0 {
+				delMap["tg_msg_ids"] = []int{orig.TGMsgID}
+			}
+			payload, _ := json.Marshal(delMap)
 			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 				Type:        "message.deleted",
-				ChannelID:   peerCh,
-				ChannelType: models.ChannelTypePerson,
+				ChannelID:   evChannelID,
+				ChannelType: orig.ChannelType,
 				FromUID:     claims.UID,
 				Payload:     payload,
 				Timestamp:   time.Now().UnixMilli(),
@@ -1867,6 +1962,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":             "deleted_local",
 			"message_id":         req.MessageID,
+			"tg_msg_id":          orig.TGMsgID,
 			"anti_recall_mode":   mode,
 			"anti_recall_policy": settings.AntiRecallPolicy,
 		})
@@ -1896,6 +1992,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 			"type":               models.MsgTypeRecall,
 			"target_msg_id":      req.MessageID,
 			"target_message_id":  req.MessageID,
+			"tg_msg_id":          orig.TGMsgID,
 			"operator_uid":       claims.UID,
 			"recalled_at":        time.Now().UTC().Format(time.RFC3339),
 			"anti_recall_mode":   mode,
@@ -1911,11 +2008,16 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if s.hub != nil {
-		delPayload, _ := json.Marshal(map[string]any{
+		delMap := map[string]any{
 			"message_ids":      []string{req.MessageID},
+			"tg_msg_id":        orig.TGMsgID,
 			"operator_uid":     claims.UID,
 			"anti_recall_mode": mode,
-		})
+		}
+		if orig.TGMsgID > 0 {
+			delMap["tg_msg_ids"] = []int{orig.TGMsgID}
+		}
+		delPayload, _ := json.Marshal(delMap)
 		if orig.ChannelType == models.ChannelTypeGroup {
 			s.hub.PushToGroupOnline(orig.ChannelID, "", wshub.Event{
 				Type:        "message.deleted",
@@ -1953,6 +2055,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":             "recalled",
 		"message_id":         req.MessageID,
+		"tg_msg_id":          orig.TGMsgID,
 		"anti_recall_mode":   mode,
 		"anti_recall_policy": settings.AntiRecallPolicy,
 	})
@@ -1968,7 +2071,7 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 		LastReadMessageID string   `json:"last_read_message_id"`
 		MessageIDs        []string `json:"message_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1992,20 +2095,36 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	auditKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	msgTS := time.Now().UTC()
 	msgSenderUID := ""
+	tgMsgID := 0
 	if lastMsgID != "" {
-		if msg, err := s.store.GetMessageByID(r.Context(), lastMsgID); err == nil && msg != nil {
+		if msg, err := s.store.GetAuditMessage(r.Context(), lastMsgID); err == nil && msg != nil {
 			msgTS = msg.CreatedAt
 			msgSenderUID = msg.FromUID
+			tgMsgID = msg.TGMsgID
+		} else if msg2, err2 := s.store.GetMessageByID(r.Context(), lastMsgID); err2 == nil && msg2 != nil {
+			msgTS = msg2.CreatedAt
+			msgSenderUID = msg2.FromUID
+			tgMsgID = msg2.TGMsgID
 		}
 	} else if req.ChannelID != "" {
 		if latest, err := s.store.GetChannelLatestMessage(r.Context(), auditKey, req.ChannelType); err == nil && latest != nil {
 			lastMsgID = latest.MessageID
 			msgTS = latest.CreatedAt
 			msgSenderUID = latest.FromUID
+			tgMsgID = latest.TGMsgID
+			if tgMsgID == 0 {
+				if full, fErr := s.store.GetAuditMessage(r.Context(), lastMsgID); fErr == nil && full != nil {
+					tgMsgID = full.TGMsgID
+				}
+			}
 		}
 	}
 
 	advancedPeerMax := false
+	if req.ChannelID != "" {
+		// Always clear manual "mark as unread" badge when user reads the chat!
+		_ = s.store.ClearChannelMarkedUnread(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
+	}
 	if req.ChannelID != "" && lastMsgID != "" {
 		// Always update caller's own inbox read watermark so unread badges clear even when read receipts are disabled!
 		adv, err := s.store.UpsertChannelReadState(r.Context(), auditKey, req.ChannelType, claims.UID, lastMsgID, msgTS, msgSenderUID)
@@ -2030,6 +2149,7 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 		"channel_id":          req.ChannelID,
 		"channel_type":        req.ChannelType,
 		"last_msg_id":         lastMsgID,
+		"tg_msg_id":           tgMsgID,
 		"last_msg_created_at": msgTS.UTC().Format(time.RFC3339Nano),
 		"reader_uid":          claims.UID,
 		"read_at":             time.Now().UTC().Format(time.RFC3339Nano),
@@ -2052,6 +2172,7 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "ok",
 		"last_msg_id":         lastMsgID,
+		"tg_msg_id":           tgMsgID,
 		"last_msg_created_at": msgTS.UTC().Format(time.RFC3339Nano),
 		"broadcast":           shouldBroadcast,
 	})
@@ -2099,12 +2220,51 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	beforeTS := parseTS(r.URL.Query().Get("before_ts"))
 	afterTS := parseTS(r.URL.Query().Get("after_ts"))
+	beforeTGID, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("before_tg_msg_id")))
+	afterTGID, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("after_tg_msg_id")))
+	aroundTGID, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("around_tg_msg_id")))
 
 	auditKey := auditChannelKey(claims.UID, channelID, uint8(chTypeInt))
 	topicID := strings.TrimSpace(r.URL.Query().Get("topic_id"))
+	settings, _ := s.store.GetSettings(r.Context())
+	excludeRecalled := models.EffectiveAntiRecallMode(settings) == models.AntiRecallModeAllowNormal && !models.IsAdminRole(claims.Role)
+
 	var msgs []models.AuditMessage
 	var err error
-	if topicID != "" && uint8(chTypeInt) == models.ChannelTypeGroup {
+	if beforeTGID > 0 || afterTGID > 0 || aroundTGID > 0 {
+		q := models.TGHistoryQuery{
+			ChannelID:       auditKey,
+			ChannelType:     uint8(chTypeInt),
+			ViewerUID:       claims.UID,
+			Limit:           limit,
+			ExcludeRecalled: excludeRecalled,
+		}
+		if topicID != "" && uint8(chTypeInt) == models.ChannelTypeGroup {
+			q.TopicID = topicID
+			q.TopicAliases = normalizeTopicAliasesREST(topicID)
+			q.IncludeUntagged = isGeneralTopicIDREST(topicID)
+		}
+		switch {
+		case aroundTGID > 0:
+			q.OffsetID = aroundTGID
+			q.AddOffset = -(limit / 2)
+		case afterTGID > 0:
+			q.MinID = afterTGID
+			q.OffsetID = afterTGID + 1
+			q.AddOffset = -limit
+		default:
+			q.OffsetID = beforeTGID
+		}
+		var descMsgs []models.AuditMessage
+		descMsgs, _, err = s.store.ListChannelMessagesByTGID(r.Context(), q)
+		if err == nil {
+			// ListChannelMessagesByTGID returns newest-first; REST history returns chronological oldest-first.
+			msgs = make([]models.AuditMessage, len(descMsgs))
+			for i := range descMsgs {
+				msgs[len(descMsgs)-1-i] = descMsgs[i]
+			}
+		}
+	} else if topicID != "" && uint8(chTypeInt) == models.ChannelTypeGroup {
 		aliases := normalizeTopicAliasesREST(topicID)
 		includeUntagged := isGeneralTopicIDREST(topicID)
 		msgs, err = s.store.ListChannelMessagesByTopicKeyset(r.Context(), auditKey, uint8(chTypeInt), topicID, aliases, includeUntagged, beforeTS, afterTS, limit)
@@ -2120,18 +2280,24 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 	if rawCount > 0 {
 		rawOldestTS = msgs[0].CreatedAt.UnixMilli()
 	}
-	settings, _ := s.store.GetSettings(r.Context())
 	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
 	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 	oldestTS := rawOldestTS
-	if len(msgs) > 0 && (oldestTS == 0 || msgs[0].CreatedAt.UnixMilli() < oldestTS) {
-		oldestTS = msgs[0].CreatedAt.UnixMilli()
+	var oldestTGID, newestTGID int
+	if len(msgs) > 0 {
+		if oldestTS == 0 || msgs[0].CreatedAt.UnixMilli() < oldestTS {
+			oldestTS = msgs[0].CreatedAt.UnixMilli()
+		}
+		oldestTGID = msgs[0].TGMsgID
+		newestTGID = msgs[len(msgs)-1].TGMsgID
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages":           msgs,
 		"anti_recall_policy": settings.AntiRecallPolicy,
 		"anti_recall_mode":   models.EffectiveAntiRecallMode(settings),
 		"oldest_ts":          oldestTS,
+		"oldest_tg_msg_id":   oldestTGID,
+		"newest_tg_msg_id":   newestTGID,
 		"has_more":           rawCount == limit,
 	})
 }
@@ -2534,6 +2700,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	header.Filename = SanitizeFilename(header.Filename)
 
 	kind := r.FormValue("kind")
 	if kind == "" {
@@ -2637,6 +2804,9 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			_, statErr := os.Stat(existingPath)
 			if statErr == nil || existing.OSSSynced {
 				_ = os.Remove(tmpPath)
+				if !existing.OSSSynced && statErr == nil {
+					s.SyncMediaFileToOSS(r.Context(), existing)
+				}
 				if existing.UploaderUID == claims.UID {
 					s.populateMediaURLs(existing)
 					s.mediaCache.Put(existing)
@@ -2644,27 +2814,33 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				cloned := &models.MediaFile{
-					FileID:         "f_" + randomHex(8),
-					UploaderUID:    claims.UID,
-					Kind:           existing.Kind,
-					FileName:       header.Filename,
-					MimeType:       existing.MimeType,
-					SizeBytes:      existing.SizeBytes,
-					SHA256:         existing.SHA256,
-					StorageKey:     existing.StorageKey,
-					TranscodedKey:  existing.TranscodedKey,
-					ThumbKey:       existing.ThumbKey,
-					PreviewKey:     existing.PreviewKey,
-					PosterKey:      existing.PosterKey,
-					ThumbDataURI:   existing.ThumbDataURI,
-					Width:          existing.Width,
-					Height:         existing.Height,
-					FastStartReady: existing.FastStartReady,
-					DurationMS:     existing.DurationMS,
-					OSSSynced:      existing.OSSSynced,
+					FileID:           "f_" + randomHex(8),
+					UploaderUID:      claims.UID,
+					Kind:             existing.Kind,
+					FileName:         header.Filename,
+					MimeType:         existing.MimeType,
+					SizeBytes:        existing.SizeBytes,
+					SHA256:           existing.SHA256,
+					StorageKey:       existing.StorageKey,
+					TranscodedKey:    existing.TranscodedKey,
+					ThumbKey:         existing.ThumbKey,
+					PreviewKey:       existing.PreviewKey,
+					PosterKey:        existing.PosterKey,
+					ThumbSizeBytes:   existing.ThumbSizeBytes,
+					PreviewSizeBytes: existing.PreviewSizeBytes,
+					PosterSizeBytes:  existing.PosterSizeBytes,
+					ThumbDataURI:     existing.ThumbDataURI,
+					Width:            existing.Width,
+					Height:           existing.Height,
+					FastStartReady:   existing.FastStartReady,
+					DurationMS:       existing.DurationMS,
+					OSSSynced:        existing.OSSSynced,
 				}
 				if err := s.store.SaveMediaFile(r.Context(), cloned); err == nil {
 					s.ensureMTProtoFileIDMapped(r.Context(), cloned.FileID)
+					if !cloned.OSSSynced && statErr == nil {
+						s.SyncMediaFileToOSS(r.Context(), cloned)
+					}
 					s.populateMediaURLs(cloned)
 					s.mediaCache.Put(cloned)
 					writeJSON(w, http.StatusCreated, map[string]any{"file": cloned, "deduplicated": true})
@@ -2920,6 +3096,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		FastStartReady: fastStartReady,
 		DurationMS:     durationMS,
 	}
+	PopulateMediaDerivativeSizes(s.cfg.MediaDir, mf)
 	if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2949,7 +3126,9 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
-	// Always allow cross-origin CDN/WebClient media loading on /api/v1/media/*.
+	// Always strip Vary: Origin and allow cross-origin CDN/WebClient media loading on /api/v1/media/*
+	// so ESA / CDN edge caches never fragment per-Origin!
+	w.Header().Del("Vary")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	fileID := chi.URLParam(r, "fileID")
@@ -2960,13 +3139,7 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	if rawV == "" {
 		rawV = r.URL.Query().Get("variant")
 	}
-	variant := strings.ToLower(strings.TrimSpace(rawV))
-	if variant == "orig" {
-		variant = ""
-	}
-	if variant != "" && variant != "m" && variant != "x" && variant != "poster" {
-		variant = ""
-	}
+	variant := normalizeMediaVariant(rawV)
 
 	// Production security: require either a valid HMAC media signature (?sig=...&exp=...)
 	// OR a valid Bearer JWT / ?token= session. Bare unauthenticated requests are rejected with 401.
@@ -3004,6 +3177,14 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 
 	// Layer 3A: 50,000-entry O(1) in-memory LRU cache -> 0 DB hits under 10k concurrency!
 	mf, fromCache := s.mediaCache.Get(fileID)
+	if fromCache && mf != nil {
+		isVid := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") ||
+			strings.EqualFold(mf.Kind, "video") || strings.EqualFold(mf.Kind, "video_note")
+		if (isVid && !mf.FastStartReady) || (variant == "faststart" && strings.TrimSpace(mf.TranscodedKey) == "") {
+			// Avoid serving a stale pre-transcode cache entry after background faststart finishes.
+			fromCache = false
+		}
+	}
 	if !fromCache {
 		var err error
 		mf, err = s.store.GetMediaFile(r.Context(), fileID)
@@ -3034,7 +3215,11 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		relKey = m.StorageKey
 		contentType = m.MimeType
 		etagSuffix = "orig"
-		if variant == "" && isVideoMedia && strings.TrimSpace(m.TranscodedKey) != "" {
+		if variant == "raw" {
+			// Explicit "raw" variant ALWAYS serves immutable m.StorageKey, NEVER substituting TranscodedKey,
+			// so native MTProto clients verifying byte length against tg.Document.Size match 1:1.
+			etagSuffix = "raw"
+		} else if (variant == "" || variant == "faststart") && isVideoMedia && strings.TrimSpace(m.TranscodedKey) != "" {
 			tKey := filepath.ToSlash(filepath.Clean(strings.TrimSpace(m.TranscodedKey)))
 			if !strings.HasPrefix(tKey, "..") && !strings.HasPrefix(tKey, "/") {
 				tAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(tKey))
@@ -3103,6 +3288,11 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 
 	var f *os.File
 	var ossResp *http.Response
+	var ossHeadSize int64
+	var ossHeadOK bool
+	var ossRange416ContentRange string
+	var ossRange416 bool
+
 	xAccelPrefix := strings.TrimRight(strings.TrimSpace(s.cfg.XAccelMediaPrefix), "/")
 	bypassAccel := r.Header.Get("X-Bypass-Accel") != "" && s.isTrustedProxyRequest(r)
 	useXAccel := xAccelPrefix != "" && !bypassAccel
@@ -3152,6 +3342,72 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		// Check OSS BEFORE falling back to local origPath so evicted _m/_x derivatives are served from OSS
+		// instead of returning multi-MB originals!
+		if openErr != nil && os.IsNotExist(openErr) {
+			if ossStore := s.getMediaOSS(); ossStore != nil {
+				if r.Method == http.MethodHead {
+					if cl, ossCT, exists, hErr := ossStore.HeadObject(r.Context(), relKey); hErr == nil && exists {
+						ossHeadSize = cl
+						if ossCT != "" {
+							contentType = ossCT
+						}
+						ossHeadOK = true
+						openErr = nil
+					} else if etagSuffix == "faststart" && mf.StorageKey != "" && mf.StorageKey != relKey {
+						if cl2, ossCT2, exists2, hErr2 := ossStore.HeadObject(r.Context(), mf.StorageKey); hErr2 == nil && exists2 {
+							ossHeadSize = cl2
+							if ossCT2 != "" {
+								contentType = ossCT2
+							}
+							relKey = mf.StorageKey
+							etagSuffix = "orig"
+							ossHeadOK = true
+							openErr = nil
+						}
+					}
+				} else {
+					rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
+					if resp, gErr := ossStore.GetObject(r.Context(), relKey, rangeHdr); gErr == nil && resp != nil {
+						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							ossResp = resp
+							openErr = nil
+							// Opportunistically warm local SSD hot cache via singleflight + 8-slot semaphore for <=20MB objects.
+							if mf.SizeBytes <= 20<<20 {
+								absCopy := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
+								ossStore.TriggerLocalCacheBackfill(relKey, absCopy)
+							}
+						} else if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+							ossRange416 = true
+							ossRange416ContentRange = resp.Header.Get("Content-Range")
+							resp.Body.Close()
+							openErr = nil
+						} else {
+							resp.Body.Close()
+						}
+					}
+					if ossResp == nil && !ossRange416 && etagSuffix == "faststart" && mf.StorageKey != "" && mf.StorageKey != relKey {
+						if resp2, gErr2 := ossStore.GetObject(r.Context(), mf.StorageKey, rangeHdr); gErr2 == nil && resp2 != nil {
+							if resp2.StatusCode >= 200 && resp2.StatusCode < 300 {
+								ossResp = resp2
+								openErr = nil
+								relKey = mf.StorageKey
+								contentType = mf.MimeType
+								etagSuffix = "orig"
+							} else if resp2.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+								ossRange416 = true
+								ossRange416ContentRange = resp2.Header.Get("Content-Range")
+								resp2.Body.Close()
+								openErr = nil
+							} else {
+								resp2.Body.Close()
+							}
+						}
+					}
+				}
+			}
+		}
+		// Only if OSS did not have the evicted _m/_x derivative, fall back to local origPath for non-video images.
 		if openErr != nil && os.IsNotExist(openErr) && !isVideoMedia && (variant == "m" || variant == "x") && mf.StorageKey != "" {
 			origKey := filepath.ToSlash(filepath.Clean(mf.StorageKey))
 			if origKey != relKey && !strings.HasPrefix(origKey, "..") && !strings.HasPrefix(origKey, "/") {
@@ -3162,42 +3418,6 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 					relKey = origKey
 					contentType = mf.MimeType
 					etagSuffix = "orig"
-				}
-			}
-		}
-		if openErr != nil && os.IsNotExist(openErr) {
-			if ossStore := s.getMediaOSS(); ossStore != nil {
-				rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
-				if resp, gErr := ossStore.GetObject(r.Context(), relKey, rangeHdr); gErr == nil && resp != nil {
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						ossResp = resp
-						openErr = nil
-						// Opportunistically warm local SSD hot cache in background for <=20MB objects.
-						if mf.SizeBytes <= 20<<20 {
-							keyCopy := relKey
-							absCopy := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
-							go func() {
-								bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-								defer cancel()
-								_ = ossStore.DownloadToLocalCache(bgCtx, keyCopy, absCopy)
-							}()
-						}
-					} else {
-						resp.Body.Close()
-					}
-				}
-				if ossResp == nil && etagSuffix == "faststart" && mf.StorageKey != "" && mf.StorageKey != relKey {
-					if resp2, gErr2 := ossStore.GetObject(r.Context(), mf.StorageKey, rangeHdr); gErr2 == nil && resp2 != nil {
-						if resp2.StatusCode >= 200 && resp2.StatusCode < 300 {
-							ossResp = resp2
-							openErr = nil
-							relKey = mf.StorageKey
-							contentType = mf.MimeType
-							etagSuffix = "orig"
-						} else {
-							resp2.Body.Close()
-						}
-					}
 				}
 			}
 		}
@@ -3213,16 +3433,31 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if ossRange416 {
+		if ossRange416ContentRange != "" {
+			w.Header().Set("Content-Range", ossRange416ContentRange)
+		}
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+
 	etagHash := mf.SHA256
 	if etagHash == "" {
 		etagHash = mf.FileID
 	}
 	etag := fmt.Sprintf("\"%s-%s\"", etagHash, etagSuffix)
 
-	// Layer 3B: CDN-compliant Cache-Control: public 7d immutable for HMAC-signed URLs;
-	// private, no-store for token-only requests to prevent CDN cross-user cache leakage!
+	// Layer 3B: CDN-compliant Cache-Control:
+	// - Short 30s TTL for >4MB videos on default/orig variant while async FastStart transcode is pending
+	//   so ESA CDN never poisons a 7-day immutable cache with pre-transcode moov-at-end bytes!
+	// - 7d immutable for all other signed URLs (including explicit variant="raw" which is immutable forever).
+	// - private, no-store for token-only requests to prevent CDN cross-user cache leakage.
 	if hasValidSig {
-		w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+		if variant == "" && isVideoMedia && !mf.FastStartReady && mf.SizeBytes > 4<<20 {
+			w.Header().Set("Cache-Control", "public, max-age=30")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+		}
 	} else {
 		w.Header().Set("Cache-Control", "private, no-store")
 	}
@@ -3234,11 +3469,11 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Media-Variant", etagSuffix)
 	if isDangerousInlineFile(contentType, mf.FileName) {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", mf.FileName))
+		w.Header().Set("Content-Disposition", BuildContentDisposition("attachment", mf.FileName))
 	} else if isExplicitDownload {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", mf.FileName))
+		w.Header().Set("Content-Disposition", BuildContentDisposition("attachment", mf.FileName))
 	} else {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mf.FileName))
+		w.Header().Set("Content-Disposition", BuildContentDisposition("inline", mf.FileName))
 	}
 
 	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == "W/"+etag) {
@@ -3253,7 +3488,16 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Layer 3D: Stream directly from OSS when local hot cache was evicted
+	// Layer 3D: OSS HEAD fast-path (no GET body fetched from OSS)
+	if ossHeadOK {
+		if ossHeadSize > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(ossHeadSize, 10))
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Layer 3E: Stream directly from OSS when local hot cache was evicted
 	if ossResp != nil {
 		if cr := ossResp.Header.Get("Content-Range"); cr != "" {
 			w.Header().Set("Content-Range", cr)
@@ -3274,7 +3518,7 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	http.ServeContent(w, r, mf.FileName, st.ModTime(), f)
+	http.ServeContent(w, r, SanitizeFilename(mf.FileName), st.ModTime(), f)
 }
 
 func init() {
@@ -3596,6 +3840,8 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		SMSExtNo                    *string         `json:"sms_extno"`
 		LoginLogoTgsURL             *string         `json:"login_logo_tgs_url"`
 		VoiceCallPolicy             *string         `json:"voice_call_policy"`
+		MediaCDNURLs                *[]string       `json:"media_cdn_urls"`
+		MediaCDNDirectOSSEnabled    *bool           `json:"media_cdn_direct_oss_enabled"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -3694,6 +3940,12 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	if patch.LoginLogoTgsURL != nil {
 		cur.LoginLogoTgsURL = strings.TrimSpace(*patch.LoginLogoTgsURL)
+	}
+	if patch.MediaCDNURLs != nil {
+		cur.MediaCDNURLs = normalizeCDNURLs(*patch.MediaCDNURLs)
+	}
+	if patch.MediaCDNDirectOSSEnabled != nil {
+		cur.MediaCDNDirectOSSEnabled = *patch.MediaCDNDirectOSSEnabled
 	}
 	policyExplicit := false
 	if patch.VoiceCallPolicy != nil && strings.TrimSpace(*patch.VoiceCallPolicy) != "" {

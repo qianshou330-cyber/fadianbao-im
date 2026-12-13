@@ -1162,8 +1162,8 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	}
 	_, rawDevModel, sysVer, appVer, rawPlat, _, _ := r.session.getClientMeta()
 	devModel, plat := api.SanitizeDeviceDisplay(rawDevModel, sysVer, rawPlat)
-	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" {
-		appVer = "4.6.3"
+	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" {
+		appVer = "4.6.4"
 	}
 	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 	if permKeyID == 0 {
@@ -1209,7 +1209,7 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	if err := g.store.CreateSession(r.ctx, sessRec); err != nil {
 		time.Sleep(50 * time.Millisecond)
 		if err2 := g.store.CreateSession(r.ctx, sessRec); err2 != nil {
-			log.Printf("[mtproto] CreateSession failed after retry uid=%s sid=%s: %v", uid, sid, err2)
+			log.Printf("[mtproto] CreateSession failed after retry uid=%s sid=%s: %v", uid, api.TruncateSID(sid), err2)
 			return err2
 		}
 	}
@@ -1248,6 +1248,20 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 				Timestamp: now.UnixMilli(),
 			})
 		}
+	}
+	// v4.6.4: Push UpdateConfig post-login asynchronously so AuthAuthorization returns first
+	// without blocking unbuffered sockets, and clients refresh server config/appConfig & DC table.
+	if conn := r.session.getConn(); conn != nil {
+		sess := r.session
+		ts := int(now.Unix())
+		go func() {
+			pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = g.sendEncryptedOnConn(pctx, sess, conn, proto.MessageFromServer, true, &tg.UpdateShort{
+				Update: &tg.UpdateConfig{},
+				Date:   ts,
+			})
+		}()
 	}
 	return nil
 }

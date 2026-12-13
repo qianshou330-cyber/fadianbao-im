@@ -38,6 +38,7 @@ type RoutePayload struct {
 	Endpoints     []Endpoint `json:"endpoints"`
 	BeaconURLs    []string   `json:"beacon_urls,omitempty"`
 	DoHTXTHosts   []string   `json:"doh_txt_hosts,omitempty"`
+	MediaCDNURLs  []string   `json:"media_cdn_urls,omitempty"`
 }
 
 // SignedManifest wraps the canonical JSON payload alongside its Ed25519

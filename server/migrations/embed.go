@@ -55,3 +55,7 @@ var V462LocalDeletesAndSecuritySQL string
 
 //go:embed 018_v463_media_oss_and_avatar_video.sql
 var V463MediaOSSAndAvatarVideoSQL string
+
+//go:embed 019_v464_media_derivative_sizes.sql
+var V464MediaDerivativeSizesSQL string
+

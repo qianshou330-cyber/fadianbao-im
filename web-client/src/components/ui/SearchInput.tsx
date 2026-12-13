@@ -5,6 +5,7 @@ import {
 
 import { IS_TAURI } from '../../util/browser/globalEnvironment';
 import buildClassName from '../../util/buildClassName';
+import { isImeEvent } from '../../util/ime';
 
 import useFlag from '../../hooks/useFlag';
 import useInputFocusOnOpen from '../../hooks/useInputFocusOnOpen';
@@ -126,6 +127,7 @@ const SearchInput = ({
   }
 
   const handleKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeEvent(e)) return;
     if (e.key === 'Enter') {
       if (onEnter) {
         e.preventDefault();

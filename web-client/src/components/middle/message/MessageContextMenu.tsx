@@ -600,7 +600,7 @@ const MessageContextMenu = ({
         {canPin && <MenuItem icon="pin" testId="message-pin" onClick={onPin}>{lang('DialogPin')}</MenuItem>}
         {canUnpin && <MenuItem icon="unpin" testId="message-unpin" onClick={onUnpin}>{lang('DialogUnpin')}</MenuItem>}
         {canSaveGif && <MenuItem icon="gifs" onClick={onSaveGif}>{lang('ContextSaveGif')}</MenuItem>}
-        {canManageMusicInProfile && (
+        {false && canManageMusicInProfile && (
           !isMusicProfileStatusLoaded ? (
             <MenuItem customIcon={<span className="profile-music-menu-icon-placeholder" />} disabled>
               <Skeleton className="profile-music-menu-label-placeholder" animation="wave" />

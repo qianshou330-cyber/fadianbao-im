@@ -377,6 +377,7 @@ struct NativeHttpResponse {
   status: u16,
   body: String,
   content_type: String,
+  refresh_token: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -409,8 +410,14 @@ async fn send_native_http(req: &NativeHttpRequest, no_proxy: bool) -> Result<Nat
     .and_then(|v| v.to_str().ok())
     .unwrap_or("")
     .to_string();
+  let refresh_token = resp
+    .headers()
+    .get("x-fdb-refresh-token")
+    .and_then(|v| v.to_str().ok())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
   let body = resp.text().await.map_err(|e| e.to_string())?;
-  Ok(NativeHttpResponse { status, body, content_type })
+  Ok(NativeHttpResponse { status, body, content_type, refresh_token })
 }
 
 async fn send_native_binary(req: &NativeHttpRequest, no_proxy: bool) -> Result<NativeBinaryResponse, String> {
@@ -491,8 +498,8 @@ async fn download_update_file(
   use sha2::{Digest, Sha256};
   use std::io::Write;
 
-  if !(url.starts_with("http://") || url.starts_with("https://")) {
-    return Err("unsupported update URL scheme".to_string());
+  if !url.starts_with("https://") {
+    return Err("update download requires HTTPS URL".to_string());
   }
   let client = pooled_http_client(no_proxy);
   let mut resp = client
@@ -503,6 +510,15 @@ async fn download_update_file(
     .map_err(|e| format!("request failed: {}", e))?;
   if !resp.status().is_success() {
     return Err(format!("HTTP {}", resp.status().as_u16()));
+  }
+  let ct = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .to_lowercase();
+  if ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+    return Err("rejected HTML response from update endpoint".to_string());
   }
   let total = resp.content_length().unwrap_or(0);
   let mut file = std::fs::File::create(dest).map_err(|e| format!("create temp file failed: {}", e))?;

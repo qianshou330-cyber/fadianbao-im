@@ -34,7 +34,7 @@
   }
 
   #logo {
-    background: url("../../assets/telegram-logo.svg") center no-repeat;
+    background: url("../../assets/fadianbao-logo.svg") center no-repeat;
     background-size: 100%;
   }
 
@@ -68,7 +68,22 @@
     }
   }
 
-  @media (min-width: 600px) and (min-height: 450px) {
+  @media (max-height: 700px) {
+    padding: 1.5rem 1rem 1rem;
+
+    #logo,
+    .AvatarEditable label {
+      width: 5.5rem;
+      height: 5.5rem;
+      margin-bottom: 1rem;
+    }
+
+    .note {
+      margin-bottom: 1.25rem;
+    }
+  }
+
+  @media (min-width: 600px) and (min-height: 701px) {
     padding: 6.8125rem 1.5rem 1.5rem;
 
     &.qr {

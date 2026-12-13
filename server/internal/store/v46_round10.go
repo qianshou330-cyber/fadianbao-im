@@ -179,6 +179,9 @@ func (m *MemoryStore) ListChannelMessagesByTGID(_ context.Context, q models.TGHi
 	}
 	eligible := make([]models.AuditMessage, 0, len(bucket))
 	for _, msg := range bucket {
+		if q.ExcludeRecalled && msg.IsRecalled {
+			continue
+		}
 		if hasTopicFilter && !matchesTopicFilter(msg.TopicID, filterSet, q.IncludeUntagged) {
 			continue
 		}
@@ -963,6 +966,9 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 		conds := []string{fmt.Sprintf("m.channel_id = $%d", startIdx), fmt.Sprintf("m.channel_type = $%d", startIdx+1)}
 		args := []any{q.ChannelID, int(q.ChannelType)}
 		idx := startIdx + 2
+		if q.ExcludeRecalled {
+			conds = append(conds, "m.is_recalled = FALSE")
+		}
 		if q.ViewerUID != "" {
 			conds = append(conds,
 				fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $%d AND uh.channel_id = $%d AND uh.message_id = m.message_id)", idx, startIdx),
@@ -1736,7 +1742,9 @@ func (s *PostgresStore) ListRecentMediaFiles(ctx context.Context, limit int) ([]
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256, ''), storage_key,
-		       COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''), COALESCE(thumb_data_uri, ''),
+		       COALESCE(transcoded_key, ''), COALESCE(thumb_key, ''), COALESCE(preview_key, ''), COALESCE(poster_key, ''),
+		       COALESCE(thumb_size_bytes, 0), COALESCE(preview_size_bytes, 0), COALESCE(poster_size_bytes, 0),
+		       COALESCE(oss_synced, FALSE), COALESCE(thumb_data_uri, ''),
 		       width, height, duration_ms, COALESCE(faststart_ready, FALSE), created_at
 		FROM media_files
 		ORDER BY created_at DESC
@@ -1751,7 +1759,9 @@ func (s *PostgresStore) ListRecentMediaFiles(ctx context.Context, limit int) ([]
 		var mf models.MediaFile
 		if err := rows.Scan(
 			&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
-			&mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.ThumbDataURI,
+			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+			&mf.ThumbSizeBytes, &mf.PreviewSizeBytes, &mf.PosterSizeBytes,
+			&mf.OSSSynced, &mf.ThumbDataURI,
 			&mf.Width, &mf.Height, &mf.DurationMS, &mf.FastStartReady, &mf.CreatedAt,
 		); err != nil {
 			return nil, err

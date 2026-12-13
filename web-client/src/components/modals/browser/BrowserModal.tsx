@@ -955,6 +955,7 @@ const BrowserModal = ({
       dialogStyle={supportMultiTabMode && isMaximizedState ? draggableStyle : undefined}
       dialogContent={isDraggingEnabled && isMaximizedState ? renderResizeHandles() : undefined}
       isOpen={isOpen}
+      isMinimized={isMinimizedState}
       isLowStackPriority
       onClose={handleModalEscClose}
       header={renderHeader()}

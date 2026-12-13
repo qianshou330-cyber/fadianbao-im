@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="fdbBg" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#2E3035"/>
+      <stop offset="55%" stop-color="#15171A"/>
+      <stop offset="100%" stop-color="#090A0C"/>
+    </linearGradient>
+    <linearGradient id="fdbBolt" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#3390EC"/>
+    </linearGradient>
+  </defs>
+  <rect width="120" height="120" rx="28" fill="url(#fdbBg)"/>
+  <path d="M68.5 19L29 66.5h25.5L47.5 101 91 52.5H65.5L68.5 19Z" fill="url(#fdbBolt)"/>
+</svg>

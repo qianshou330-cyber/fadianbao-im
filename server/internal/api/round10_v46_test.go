@@ -152,7 +152,10 @@ func TestRound10AntiRecallHideMemberRevokeDefaultAndModes(t *testing.T) {
 		t.Fatalf("expected 200 for member DM local delete, got %d %s", wLocal.Code, wLocal.Body.String())
 	}
 
-	// 5. Group message: member delete MUST be 403 even with revoke=false; admin MUST succeed!
+	// 5. Group message in hide_member_revoke mode:
+	//    - member revoke=true MUST be 403 Forbidden;
+	//    - v4.6.4: member revoke=false performs local hide (deleted_local) without globally recalling for other members;
+	//    - admin revoke=true MUST succeed!
 	grp := &models.Group{
 		GroupID:    "g_r10_recall",
 		Name:       "R10 Group",
@@ -180,9 +183,16 @@ func TestRound10AntiRecallHideMemberRevokeDefaultAndModes(t *testing.T) {
 	_ = json.Unmarshal(wGrpSend.Body.Bytes(), &grpResp)
 	grpMsgID := grpResp.Message.MessageID
 
-	wGrpMemDel := doJSONReq(t, srv.Handler(), http.MethodPost, "/api/v1/messages/recall", u1Tok, map[string]any{"message_id": grpMsgID, "revoke": false})
-	if wGrpMemDel.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for member group delete in hide_member_revoke mode, got %d %s", wGrpMemDel.Code, wGrpMemDel.Body.String())
+	wGrpMemRevoke := doJSONReq(t, srv.Handler(), http.MethodPost, "/api/v1/messages/recall", u1Tok, map[string]any{"message_id": grpMsgID, "revoke": true})
+	if wGrpMemRevoke.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for member group revoke=true in hide_member_revoke mode, got %d %s", wGrpMemRevoke.Code, wGrpMemRevoke.Body.String())
+	}
+	wGrpMemLocal := doJSONReq(t, srv.Handler(), http.MethodPost, "/api/v1/messages/recall", u1Tok, map[string]any{"message_id": grpMsgID, "revoke": false})
+	if wGrpMemLocal.Code != http.StatusOK || !strings.Contains(wGrpMemLocal.Body.String(), `"deleted_local"`) {
+		t.Fatalf("expected 200 deleted_local for member group revoke=false, got %d %s", wGrpMemLocal.Code, wGrpMemLocal.Body.String())
+	}
+	if checkMsg, _ := st.GetAuditMessage(ctx, grpMsgID); checkMsg == nil || checkMsg.IsRecalled {
+		t.Fatalf("expected group revoke=false to stay un-recalled globally")
 	}
 	wGrpAdminDel := doJSONReq(t, srv.Handler(), http.MethodPost, "/api/v1/messages/recall", adminTok, map[string]any{"message_id": grpMsgID, "revoke": true})
 	if wGrpAdminDel.Code != http.StatusOK {

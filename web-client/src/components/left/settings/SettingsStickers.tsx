@@ -158,9 +158,6 @@ const SettingsStickers = ({
               ))}
             </div>
           </Island>
-          <IslandDescription dir="auto">
-            {renderText(lang('StickersBotInfo'), ['links'])}
-          </IslandDescription>
         </>
       )}
     </div>

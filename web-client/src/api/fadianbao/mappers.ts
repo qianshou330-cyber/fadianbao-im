@@ -34,7 +34,11 @@ import type {
 } from './types';
 
 import { FDB_CLIENT_VERSION } from './appUpdater';
-import { resolveMediaUrl } from './endpointRouter';
+import {
+  buildMediaCdnFallbackUrls,
+  isMediaCdnHostTripped,
+  resolveMediaUrl,
+} from './endpointRouter';
 import {
   goGroupIdToTgId,
   goMsgIdToTgNum,
@@ -43,11 +47,33 @@ import {
 } from './idMap';
 import { BUILTIN_STICKER_BY_ID, isBundledBuiltinStickerId } from './stickers';
 
+const MAX_MEDIA_URL_REGISTRY_ENTRIES = 1500;
+const MAX_DIRECT_STREAM_ENTRIES = 500;
+const MAX_WEBPAGE_PREVIEW_ENTRIES = 250;
+
 export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
 export const directStreamUrlRegistry = new Map<string, string>();
 export const knownContactUids = new Set<string>();
 const webPagePreviewByUrl = new Map<string, { webPage: ApiWebPageFull; raw: GoLinkPreview }>();
 let onWebPageMappedCallback: ((webPage: ApiWebPageFull) => void) | undefined;
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number) {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function clearMediaRegistries() {
+  mediaUrlRegistry.clear();
+  directStreamUrlRegistry.clear();
+  webPagePreviewByUrl.clear();
+}
 
 export function setOnWebPageMapped(cb: (webPage: ApiWebPageFull) => void) {
   onWebPageMappedCallback = cb;
@@ -108,9 +134,9 @@ export function mapGoLinkPreviewToWebPage(
   };
 
   if (finalUrl) {
-    webPagePreviewByUrl.set(finalUrl, { webPage: wp, raw: { ...preview, url: finalUrl } });
+    setBoundedMapEntry(webPagePreviewByUrl, finalUrl, { webPage: wp, raw: { ...preview, url: finalUrl } }, MAX_WEBPAGE_PREVIEW_ENTRIES);
     if (fallbackUrl && fallbackUrl.trim() !== finalUrl) {
-      webPagePreviewByUrl.set(fallbackUrl.trim(), { webPage: wp, raw: { ...preview, url: finalUrl } });
+      setBoundedMapEntry(webPagePreviewByUrl, fallbackUrl.trim(), { webPage: wp, raw: { ...preview, url: finalUrl } }, MAX_WEBPAGE_PREVIEW_ENTRIES);
     }
   }
   return wp;
@@ -227,19 +253,19 @@ export function buildAvatarApiPhoto(
 
 export function registerMediaUrl(key: string, url: string, mimeType?: string) {
   if (!key || !url) return;
-  mediaUrlRegistry.set(key, { url, mimeType });
+  setBoundedMapEntry(mediaUrlRegistry, key, { url, mimeType }, MAX_MEDIA_URL_REGISTRY_ENTRIES);
 }
 
 export function registerDirectStreamUrl(key: string, url: string) {
   if (!key || !url) return;
-  directStreamUrlRegistry.set(key, url);
+  setBoundedMapEntry(directStreamUrlRegistry, key, url, MAX_DIRECT_STREAM_ENTRIES);
 }
 
 function canDirectStreamUrl(url: string): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
-    if (!parsed.pathname.includes('/api/v1/media/')) {
+    if (!parsed.pathname.includes('/api/v1/media/') && !parsed.pathname.includes('/oss-media/')) {
       return true;
     }
     const sig = parsed.searchParams.get('sig');
@@ -251,15 +277,22 @@ function canDirectStreamUrl(url: string): boolean {
   }
 }
 
+function pickHealthyDirectUrl(rawUrl?: string): string | undefined {
+  if (!rawUrl || !canDirectStreamUrl(rawUrl)) return undefined;
+  if (!isMediaCdnHostTripped(rawUrl)) return rawUrl;
+  const fallbacks = buildMediaCdnFallbackUrls(rawUrl);
+  return fallbacks.find((u) => canDirectStreamUrl(u) && !isMediaCdnHostTripped(u));
+}
+
 export function resolveDirectStreamUrl(mediaHash: string): string | undefined {
   if (!mediaHash) return undefined;
   const exact = directStreamUrlRegistry.get(mediaHash);
-  if (exact) return canDirectStreamUrl(exact) ? exact : undefined;
+  if (exact) return pickHealthyDirectUrl(exact);
   const [baseKey, qs = ''] = mediaHash.split('?');
   // Never bypass thumbnail/poster image fetches (?size=m|x|s|a|b|c|v)
   if (/(?:^|&)size=/.test(qs)) return undefined;
   const fallback = directStreamUrlRegistry.get(baseKey);
-  return fallback && canDirectStreamUrl(fallback) ? fallback : undefined;
+  return pickHealthyDirectUrl(fallback);
 }
 
 export function isoToUnixSec(iso?: string): number {
@@ -1057,14 +1090,27 @@ export function mapGoAuditMessageToApiMessage(
     registerMediaUrl(`photo${photoId}?size=s`, previewUrl, 'image/jpeg');
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'image/jpeg');
     registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
+    const scaleToFit = (w: number, h: number, maxDim: number) => {
+      const safeW = Math.max(1, Math.round(w));
+      const safeH = Math.max(1, Math.round(h));
+      const longest = Math.max(safeW, safeH);
+      if (longest <= maxDim) return { width: safeW, height: safeH };
+      const ratio = maxDim / longest;
+      return {
+        width: Math.max(1, Math.round(safeW * ratio)),
+        height: Math.max(1, Math.round(safeH * ratio)),
+      };
+    };
+    const sizeM = scaleToFit(width, height, 480);
+    const sizeX = scaleToFit(width, height, 1280);
     const photo: ApiPhoto = {
       mediaType: 'photo',
       id: photoId,
       date,
       thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
       sizes: [
-        { type: 'm', width: Math.min(width, 480), height: Math.min(height, 480) },
-        { type: 'x', width: Math.min(width, 1280), height: Math.min(height, 1280) },
+        { type: 'm', width: sizeM.width, height: sizeM.height },
+        { type: 'x', width: sizeX.width, height: sizeX.height },
       ],
     };
     content.photo = photo;

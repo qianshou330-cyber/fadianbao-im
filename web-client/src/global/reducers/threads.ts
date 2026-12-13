@@ -61,7 +61,7 @@ export function updateThreadLocalState<T extends GlobalState>(
 ): T {
   const existingThread = selectThread(global, chatId, threadId);
   if (!existingThread && !threadUpdate) return global;
-  const currentThread = existingThread || { localState: {} };
+  const currentThread: Thread = existingThread || ({ localState: {} } as Thread);
 
   if (!threadUpdate && !currentThread.threadInfo) {
     return updateMessageStore(global, chatId, {
@@ -88,7 +88,7 @@ export function updateThreadLocalState<T extends GlobalState>(
 export function updateThreadReadState<T extends GlobalState>(
   global: T, chatId: string, threadId: ThreadId, threadUpdate: Partial<ThreadReadState>,
 ): T {
-  const currentThread = selectThread(global, chatId, threadId) || { localState: {} };
+  const currentThread: Thread = selectThread(global, chatId, threadId) || ({ localState: {} } as Thread);
 
   const updated: ThreadReadState = {
     ...currentThread.readState,

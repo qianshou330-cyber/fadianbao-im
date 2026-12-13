@@ -52,11 +52,11 @@ const FdbCallOverlay = () => {
 
   return (
     <div
-      style="position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,0.88);backdrop-filter:blur(18px);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;padding:24px;"
+      style="position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,0.88);backdrop-filter:blur(18px);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));"
       role="dialog"
       aria-label="发电报音视频通话"
     >
-      <div style="position:relative;width:100%;max-width:720px;min-height:420px;border-radius:24px;overflow:hidden;background:linear-gradient(145deg,#181b22 0%,#0b0d11 100%);box-shadow:0 24px 64px rgba(0,0,0,0.5);display:flex;flex-direction:column;align-items:center;justify-content:space-between;padding:32px 24px;">
+      <div style="position:relative;width:100%;max-width:720px;min-height:min(76vh,480px);max-height:92vh;border-radius:24px;overflow:hidden;background:linear-gradient(145deg,#181b22 0%,#0b0d11 100%);box-shadow:0 24px 64px rgba(0,0,0,0.5);display:flex;flex-direction:column;align-items:center;justify-content:space-between;padding:28px 20px 24px;">
         {callState.remoteStream && (
           <video
             ref={remoteVideoRef}
@@ -72,19 +72,19 @@ const FdbCallOverlay = () => {
             autoPlay
             muted
             playsInline
-            style="position:absolute;top:16px;right:16px;width:150px;height:105px;border-radius:12px;object-fit:cover;border:2px solid rgba(255,255,255,0.35);z-index:2;"
+            style="position:absolute;bottom:92px;right:14px;width:clamp(88px,24vw,144px);height:clamp(112px,30vw,108px);border-radius:12px;object-fit:cover;border:2px solid rgba(255,255,255,0.38);box-shadow:0 8px 20px rgba(0,0,0,0.45);z-index:3;pointer-events:none;"
           />
         )}
 
-        <div style="position:relative;z-index:2;text-align:center;">
-          <div style="width:76px;height:76px;border-radius:50%;margin:0 auto 14px;background:linear-gradient(135deg,#3390ec,#1d6fc2);display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:700;">
+        <div style="position:relative;z-index:2;text-align:center;max-width:100%;padding:0 12px;">
+          <div style="width:72px;height:72px;border-radius:50%;margin:0 auto 12px;background:linear-gradient(135deg,#3390ec,#1d6fc2);display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:700;">
             {(callState.peerName || 'U').slice(0, 1).toUpperCase()}
           </div>
-          <div style="font-size:24px;font-weight:600;margin-bottom:6px;">{callState.peerName}</div>
+          <div style="font-size:22px;font-weight:600;margin-bottom:6px;word-break:break-word;">{callState.peerName}</div>
           <div style="font-size:14px;color:rgba(255,255,255,0.8);">{phaseLabel}</div>
         </div>
 
-        <div style="position:relative;z-index:2;display:flex;align-items:center;gap:14px;flex-wrap:wrap;justify-content:center;">
+        <div style="position:relative;z-index:4;display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:center;width:100%;">
           {callState.phase === 'incoming' ? (
             <>
               <button

@@ -307,9 +307,6 @@ const AttachMenu = ({
                       {lang(!effectiveDocuments && canSendAudios ? 'InputAttachPopoverMusic' : 'AttachDocument')}
                     </MenuItem>
                   )}
-                {canSendAudios && !editingMessage && (
-                  <MenuItem icon="music" onClick={handleMusicSelect}>{lang('AttachMusic')}</MenuItem>
-                )}
                 {effectiveDocuments && shouldCollectDebugLogs && (
                   <MenuItem icon="bug" onClick={handleSendLogs}>
                     {lang('DebugSendLogs')}
@@ -325,9 +322,6 @@ const AttachMenu = ({
             )}
             {canInsertDate && !editingMessage && (
               <MenuItem icon="calendar" onClick={handleDateMenuClick}>{lang('GiftInfoDate')}</MenuItem>
-            )}
-            {canExpandRichInput && (
-              <MenuItem icon="article" onClick={onRichInputExpand}>{lang('AttachmentMenuArticle')}</MenuItem>
             )}
             {false && canSendMoney && !editingMessage && (
               <MenuItem icon="gram-outline" onClick={handleSendGram}>{lang('WalletSendMoney')}</MenuItem>

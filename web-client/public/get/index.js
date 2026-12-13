@@ -1,7 +1,7 @@
-const REPO = 'Ajaxy/telegram-tt';
-const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
-const LATEST_RELEASE_WEB_URL = `https://github.com/${REPO}/releases/latest`;
-const WEB_APP_URL = location.pathname.startsWith('/a/') ? '/a/' : '/';
+const DOWNLOAD_CENTER_URL = 'https://dl.aiwl2027.com/';
+const LATEST_RELEASE_API_URL = `${DOWNLOAD_CENTER_URL}latest.json`;
+const LATEST_RELEASE_WEB_URL = DOWNLOAD_CENTER_URL;
+const WEB_APP_URL = '/';
 
 const platform = getPlatform();
 const currentPage = location.href.includes('mac.html')
@@ -10,30 +10,29 @@ const currentPage = location.href.includes('mac.html')
     ? 'unsupported'
     : 'index';
 
-// Request the latest release information from GitHub
-const packagesPromise = fetch(LATEST_RELEASE_API_URL)
-  .then(response => response.json())
-  .then(data => {
-    return data.assets.reduce((acc, {
-      name,
-      browser_download_url,
-    }) => {
-      if (name.endsWith('.exe')) {
-        acc['win'] = browser_download_url;
-      } else if (name.endsWith('.AppImage')) {
-        acc['linux'] = browser_download_url;
-      } else if (name.endsWith('.dmg')) {
-        acc[`mac-${name.includes('arm') || name.includes('aarch') ? 'arm' : 'x64'}`] = browser_download_url;
-      }
-
-      return acc;
-    }, {
-      $version: data.name,
-    });
+// Request latest release manifest from FaDianBao download center (China-accessible)
+const packagesPromise = fetch(LATEST_RELEASE_API_URL, { cache: 'no-store' })
+  .then((response) => (response.ok ? response.json() : undefined))
+  .then((data) => {
+    if (!data || typeof data !== 'object') {
+      return { $version: '4.6.4' };
+    }
+    const platforms = data.platforms || {};
+    return {
+      $version: data.version || data.name || '4.6.4',
+      win: platforms.windows?.url || data.win || DOWNLOAD_CENTER_URL,
+      linux: platforms.linux?.url || data.linux || DOWNLOAD_CENTER_URL,
+      'mac-arm': platforms['darwin-aarch64']?.url || data.mac_arm || DOWNLOAD_CENTER_URL,
+      'mac-x64': platforms['darwin-x86_64']?.url || data.mac_x64 || DOWNLOAD_CENTER_URL,
+    };
   })
-  .catch((error) => {
-    console.error('Error:', error);
-  });
+  .catch(() => ({
+    $version: '4.6.4',
+    win: DOWNLOAD_CENTER_URL,
+    linux: DOWNLOAD_CENTER_URL,
+    'mac-arm': DOWNLOAD_CENTER_URL,
+    'mac-x64': DOWNLOAD_CENTER_URL,
+  }));
 
 (function init() {
   if (platform === 'Windows') {
@@ -61,7 +60,6 @@ function getPlatform() {
   const iosPlatforms = ['iPhone', 'iPad', 'iPod'];
   if (
     iosPlatforms.indexOf(platform) !== -1
-    // For new IPads with M1 chip and IPadOS platform returns "MacIntel"
     || (platform === 'MacIntel' && ('maxTouchPoints' in navigator && navigator.maxTouchPoints > 2))
   ) {
     return 'iOS';
@@ -83,7 +81,9 @@ function getPlatform() {
 function setupDownloadButton() {
   document.addEventListener('DOMContentLoaded', () => {
     const downloadBtn = document.querySelector('.download-btn');
-    downloadBtn.append(` for ${platform}`);
+    if (downloadBtn && platform) {
+      downloadBtn.textContent = `立即下载（${platform}）`;
+    }
   });
 }
 
@@ -91,11 +91,12 @@ function setupVersion() {
   document.addEventListener('DOMContentLoaded', () => {
     packagesPromise.then((packages) => {
       const version = packages?.$version;
-      // Release title comes from an external API, never render it as HTML
       if (typeof version !== 'string' || !/^[\w .-]+$/.test(version)) return;
 
       const versionEl = document.querySelector('.version');
-      versionEl.textContent = `v. ${version} · `;
+      if (versionEl) {
+        versionEl.textContent = `v${version} · `;
+      }
     });
   });
 }
@@ -122,12 +123,13 @@ function downloadDefault() {
   } else if (platform === 'macOS') {
     redirectToMac();
   } else {
-    redirectToUnsupported();
+    redirectToFullList();
   }
 }
 
-function download(platform) {
+function download(targetPlatform) {
   packagesPromise.then((packages) => {
-    location.href = packages[platform];
+    const targetUrl = packages?.[targetPlatform] || DOWNLOAD_CENTER_URL;
+    location.href = targetUrl;
   });
 }

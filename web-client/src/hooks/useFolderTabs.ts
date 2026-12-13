@@ -121,7 +121,7 @@ const useFolderTabs = (params: Params) => {
 
     return displayedFolders.map((folder, i) => {
       const { id, title } = folder;
-      const isBlocked = id !== ALL_FOLDER_ID && i > maxFolders - 1;
+      const isBlocked = false;
       const canShareFolder = selectCanShareFolder(getGlobal(), id);
       const contextActions: MenuItemContextAction[] = [];
 

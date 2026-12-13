@@ -57,6 +57,7 @@ export type OwnProps = {
   withBalanceBar?: boolean;
   currencyInBalanceBar?: 'TON' | 'XTR';
   isCondensedHeader?: boolean;
+  isMinimized?: boolean;
   noFreezeOnClose?: boolean;
   onClose: NoneToVoidFunction;
   onCloseAnimationEnd?: NoneToVoidFunction;
@@ -67,6 +68,7 @@ const Modal = (props: OwnProps) => {
   const {
     dialogRef,
     isOpen,
+    isMinimized,
     noBackdropClose,
     noFreezeOnClose,
     isNativeDialog,
@@ -75,6 +77,8 @@ const Modal = (props: OwnProps) => {
     onCloseAnimationEnd,
     onEnter,
   } = props;
+
+  const isActiveModal = Boolean(isOpen && !isMinimized);
 
   const {
     ref: modalRef,
@@ -137,14 +141,14 @@ const Modal = (props: OwnProps) => {
   const withCloseButton = hasCloseButton || hasAbsoluteCloseButton;
 
   useEffect(() => {
-    if (!isOpen) {
+    if (!isActiveModal) {
       return undefined;
     }
 
     disableDirectTextInput();
 
     return enableDirectTextInput;
-  }, [isOpen]);
+  }, [isActiveModal]);
 
   const handleEnter = useLastCallback((e: KeyboardEvent) => {
     if (!onEnter) {
@@ -157,9 +161,12 @@ const Modal = (props: OwnProps) => {
   });
 
   useEffect(() => (
-    isOpen ? captureKeyboardListeners({ onEsc: onClose, onEnter: handleEnter }) : undefined
-  ), [isOpen, onClose, handleEnter]);
-  useEffect(() => (isOpen && modalRef.current ? trapFocus(modalRef.current) : undefined), [isOpen, modalRef]);
+    isActiveModal ? captureKeyboardListeners({ onEsc: onClose, onEnter: handleEnter }) : undefined
+  ), [isActiveModal, onClose, handleEnter]);
+  useEffect(
+    () => (isActiveModal && modalRef.current ? trapFocus(modalRef.current) : undefined),
+    [isActiveModal, modalRef],
+  );
 
   useLayoutEffect(() => {
     if (!isNativeDialog || !shouldRender) {
@@ -195,7 +202,7 @@ const Modal = (props: OwnProps) => {
     const handleCancel = (event: Event) => {
       event.preventDefault();
 
-      if (isOpen) {
+      if (isActiveModal) {
         onClose();
       }
     };
@@ -205,19 +212,19 @@ const Modal = (props: OwnProps) => {
     return () => {
       dialog.removeEventListener('cancel', handleCancel);
     };
-  }, [isNativeDialog, isOpen, nativeDialogRef, onClose, shouldRender]);
+  }, [isNativeDialog, isActiveModal, nativeDialogRef, onClose, shouldRender]);
 
   useHistoryBack({
-    isActive: isOpen,
+    isActive: isActiveModal,
     onBack: onClose,
   });
 
-  useLayoutEffectWithPrevDeps(([prevIsOpen]) => {
-    document.body.classList.toggle('has-open-dialog', Boolean(isOpen));
+  useLayoutEffectWithPrevDeps(([prevIsActive]) => {
+    document.body.classList.toggle('has-open-dialog', Boolean(isActiveModal));
 
-    const stopCounting = isOpen ? countOpenModal() : undefined;
+    const stopCounting = isActiveModal ? countOpenModal() : undefined;
 
-    if (isOpen || (!isOpen && prevIsOpen !== undefined)) {
+    if (isActiveModal || (!isActiveModal && prevIsActive !== undefined)) {
       beginHeavyAnimation(ANIMATION_DURATION);
     }
 
@@ -225,7 +232,7 @@ const Modal = (props: OwnProps) => {
       document.body.classList.remove('has-open-dialog');
       stopCounting?.();
     };
-  }, [isOpen]);
+  }, [isActiveModal]);
 
   const lang = useLang();
 

@@ -507,6 +507,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if req.Offline {
 			_ = g.store.UpdateUserLastSeen(r.ctx, me.UID, time.Now())
 		}
+		if g.hub != nil {
+			g.hub.BroadcastPresence(me.UID, !req.Offline)
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.PhotosUploadProfilePhotoRequestTypeID:
@@ -556,9 +559,11 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			if w <= 0 || h <= 0 {
 				w, h = 640, 640
 			}
-			// Fix Android video-only avatar breaking Web <img>: ALWAYS point static AvatarURL to JPEG poster!
-			avatarURL := "/api/v1/media/" + primaryMF.FileID
-			if !hasStaticFile && vmf.PosterKey != "" {
+			// Fix Android video-only avatar breaking Web <img>: NEVER write video/mp4 into AvatarURL!
+			avatarURL := ""
+			if hasStaticFile {
+				avatarURL = "/api/v1/media/" + primaryMF.FileID
+			} else if vmf.PosterKey != "" {
 				avatarURL = "/api/v1/media/" + vmf.FileID + "/poster"
 			}
 			_ = g.store.AddUserProfilePhoto(r.ctx, &models.UserProfilePhoto{
@@ -1311,7 +1316,10 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 	}
 	uCopy := *u
 	uCopy.PasswordHash = ""
-	payload, _ := json.Marshal(map[string]any{"user": uCopy})
+	if g.apiSrv != nil {
+		g.apiSrv.HydrateUserMedia(ctx, &uCopy)
+	}
+	payload, _ := json.Marshal(map[string]any{"user": uCopy, "origin": "mtproto"})
 	seen := map[string]struct{}{u.UID: {}}
 	targets := []string{u.UID}
 	addTarget := func(uid string) {

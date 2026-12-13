@@ -29,6 +29,7 @@ import buildClassName from '../../../util/buildClassName';
 import { formatShortDuration } from '../../../util/dates/duration';
 import { DAY, HOUR } from '../../../util/dates/units';
 import { generateUniqueNumberId } from '../../../util/generateUniqueId';
+import { isImeEvent } from '../../../util/ime';
 import { formatDateTime, secondsToDate } from '../../../util/localization/dateFormat';
 import { MEMO_EMPTY_ARRAY } from '../../../util/memo';
 import { getServerTime } from '../../../util/serverTime';
@@ -386,7 +387,7 @@ const PollModal = ({
   });
 
   const handleOptionKeyDown = useLastCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'Enter') {
+    if (isImeEvent(event) || event.key !== 'Enter') {
       return;
     }
 

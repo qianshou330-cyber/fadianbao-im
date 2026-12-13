@@ -55,6 +55,10 @@ services:
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-Admin123456!}"
       MEDIA_DIR: "/data/media"
+      MEDIA_CDN_BASE_URL: "${MEDIA_CDN_BASE_URL:-}"
+      MINIAPP_CDN_BASE_URL: "${MINIAPP_CDN_BASE_URL:-}"
+      DOWNLOADS_CDN_BASE_URL: "${DOWNLOADS_CDN_BASE_URL:-}"
+      OSS_SYNC_ENV_FILE: "${OSS_SYNC_ENV_FILE:-/etc/fadianbao/oss-sync.env}"
     volumes:
       - media_data:/data/media
     ports:

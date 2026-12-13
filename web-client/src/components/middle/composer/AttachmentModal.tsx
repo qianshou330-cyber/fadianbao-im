@@ -398,21 +398,7 @@ const AttachmentModal = ({
   );
 
   useEffect(() => {
-    if (!isOpen) {
-      // Sending clears the caption, while cancelling keeps it and the button through the close animation
-      if (richEditor.isEmpty()) setShouldShowAiButton(false);
-      return;
-    }
-
-    requestMeasure(() => {
-      const input = inputRef.current;
-      if (!getCaptionText() || !input) {
-        setShouldShowAiButton(false);
-        return;
-      }
-      const { totalLines } = calcTextLineHeightAndCount(input, true);
-      setShouldShowAiButton(totalLines >= 3);
-    });
+    setShouldShowAiButton(false);
   }, [getCaptionText, isOpen, richEditor]);
 
   const handleCloseAnimationEnd = useLastCallback(() => {
@@ -420,15 +406,7 @@ const AttachmentModal = ({
   });
 
   const handleOpenAiEditor = useLastCallback(() => {
-    if (!isForMessage) return;
-    const { text, entities } = getRichInputAsFormatted(getRichValue()) || { text: '' };
-    openAiMessageEditorModal({
-      chatId,
-      threadId,
-      content: { type: 'text', text: { text, entities } },
-      isFromAttachment: true,
-      isEditing: Boolean(editingMessage),
-    });
+    // AI message editor is disabled on FaDianBao private server
   });
 
   const sendAttachments = useLastCallback((

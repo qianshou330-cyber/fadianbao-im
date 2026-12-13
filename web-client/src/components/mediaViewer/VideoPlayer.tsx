@@ -5,6 +5,11 @@ import { getActions } from '../../global';
 
 import type { ApiDimensions, StoryboardInfo } from '../../api/types';
 
+import {
+  buildMediaCdnFallbackUrls,
+  recordMediaCdnFailure,
+  recordMediaCdnSuccess,
+} from '../../api/fadianbao/endpointRouter';
 import { IS_IOS, IS_TOUCH_ENV, IS_YA_BROWSER } from '../../util/browser/windowEnvironment';
 import getPointerPosition from '../../util/events/getPointerPosition';
 import { getIsKeyboardShortcut } from '../../util/keyboardShortcuts';
@@ -57,7 +62,7 @@ type OwnProps = {
 };
 
 const MAX_LOOP_DURATION = 30; // Seconds
-const MIN_READY_STATE = 4;
+const MIN_READY_STATE = 2;
 const REWIND_STEP = 5; // Seconds
 
 const VideoPlayer = ({
@@ -93,6 +98,15 @@ const VideoPlayer = ({
 
   const rootRef = useRef<HTMLDivElement>();
   const videoRef = useRef<HTMLVideoElement>();
+  const [fallbackUrl, setFallbackUrl] = useState<string | undefined>();
+  const triedUrlsRef = useRef<Set<string>>(new Set());
+  const effectiveUrl = fallbackUrl || url;
+
+  useEffect(() => {
+    setFallbackUrl(undefined);
+    triedUrlsRef.current = new Set(url ? [url] : []);
+  }, [url]);
+
   const [isPlaying, setIsPlaying] = useState(!IS_TOUCH_ENV || !IS_IOS);
   const [isFullscreen, setFullscreen, exitFullscreen] = useFullscreen(videoRef, setIsPlaying);
   const { isMobile } = useAppLayout();
@@ -347,7 +361,23 @@ const VideoPlayer = ({
 
   const handleLoadedMetadata = useLastCallback(() => {
     const { videoWidth: width, videoHeight: height } = videoRef.current!;
+    if (effectiveUrl && /^https?:\/\//i.test(effectiveUrl)) {
+      recordMediaCdnSuccess(effectiveUrl);
+    }
     if (width && height) onVideoSizeLoad?.({ width, height });
+  });
+
+  const handleVideoError = useLastCallback(() => {
+    const failedUrl = effectiveUrl || '';
+    if (!failedUrl || !/^https?:\/\//i.test(failedUrl)) return;
+    recordMediaCdnFailure(failedUrl, 'video_player_error');
+    triedUrlsRef.current.add(failedUrl);
+    const candidates = buildMediaCdnFallbackUrls(url || failedUrl);
+    const nextUrl = candidates.find((cand) => !triedUrlsRef.current.has(cand));
+    if (nextUrl) {
+      triedUrlsRef.current.add(nextUrl);
+      setFallbackUrl(nextUrl);
+    }
   });
 
   const wrapperStyle = posterSize && `width: ${posterSize.width}px; height: ${posterSize.height}px`;
@@ -383,6 +413,7 @@ const VideoPlayer = ({
           id="media-viewer-video"
           style={videoStyle}
           onLoadedMetadata={handleLoadedMetadata}
+          onError={handleVideoError}
           onWaiting={() => setIsVideoWaiting(true)}
           onPlay={() => setIsPlaying(true)}
           onEnded={handleEnded}
@@ -395,7 +426,7 @@ const VideoPlayer = ({
             bufferingHandlers.onPause(e);
           }}
           onTimeUpdate={handleTimeUpdate}
-          src={url}
+          src={effectiveUrl}
         />
       </div>
       {shouldRenderPlayButton && (

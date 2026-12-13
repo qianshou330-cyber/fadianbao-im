@@ -8,7 +8,7 @@ import {
 } from '../api/types';
 
 import {
-  DEBUG, MEDIA_CACHE_DISABLED, MEDIA_CACHE_NAME,
+  DEBUG, MEDIA_CACHE_DISABLED, MEDIA_CACHE_MAX_BYTES, MEDIA_CACHE_NAME,
   MEDIA_CACHE_NAME_AVATARS,
 } from '../config';
 import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
@@ -36,6 +36,7 @@ const asCacheApiType = {
 const PROGRESSIVE_URL_PREFIX = './progressive/';
 const DOWNLOAD_URL_PREFIX = './download/';
 const MAX_MEDIA_RETRIES = 5;
+const MAX_MEMORY_CACHE_ENTRIES = 250;
 const RELEASE_REVOKE_DELAY = 60000; // Lets the browser finish reading a blob it started saving
 
 const memoryCache = new Map<string, ApiPreparedMedia>();
@@ -44,6 +45,46 @@ const progressCallbacks = new Map<string, Map<string, ApiOnProgress>>();
 const cancellableCallbacks = new Map<string, ApiOnProgress>();
 
 let memoryCacheGeneration = 0;
+
+function isOggAudioMime(mime?: string): boolean {
+  const lower = String(mime || '').trim().toLowerCase();
+  return /^audio\/ogg(?:\s*;|$)/i.test(lower) || lower.includes('audio/opus');
+}
+
+function isDirtyHtmlMime(mime?: string): boolean {
+  const lower = String(mime || '').trim().toLowerCase();
+  return lower.includes('text/html') || lower.includes('application/xhtml+xml');
+}
+
+function getMemoryCacheEntry(url: string): ApiPreparedMedia | undefined {
+  const val = memoryCache.get(url);
+  if (val !== undefined) {
+    // Refresh LRU recency
+    memoryCache.delete(url);
+    memoryCache.set(url, val);
+  }
+  return val;
+}
+
+function setMemoryCacheEntry(url: string, value: ApiPreparedMedia) {
+  const existing = memoryCache.get(url);
+  if (existing !== undefined) {
+    memoryCache.delete(url);
+    if (typeof existing === 'string' && existing.startsWith('blob:') && existing !== value) {
+      setTimeout(() => URL.revokeObjectURL(existing), RELEASE_REVOKE_DELAY);
+    }
+  }
+  memoryCache.set(url, value);
+  while (memoryCache.size > MAX_MEMORY_CACHE_ENTRIES) {
+    const oldestKey = memoryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = memoryCache.get(oldestKey);
+    memoryCache.delete(oldestKey);
+    if (typeof evicted === 'string' && evicted.startsWith('blob:')) {
+      URL.revokeObjectURL(evicted);
+    }
+  }
+}
 
 function resolveBuiltinStickerAsset(url: string): { matched: boolean; resolvedUrl?: string } {
   const [baseKey, qs = ''] = url.split('?');
@@ -90,7 +131,7 @@ export function fetch<T extends ApiMediaFormat>(
     // v3.2.0: Direct HTTP 206 Partial Content Range streaming (0 JS RAM buffering, works on HTTP & HTTPS!)
     const directUrl = resolveDirectStreamUrl(url);
     if (directUrl) {
-      memoryCache.set(url, directUrl);
+      setMemoryCacheEntry(url, directUrl);
       return Promise.resolve(directUrl);
     }
     return (
@@ -103,7 +144,7 @@ export function fetch<T extends ApiMediaFormat>(
   if (mediaFormat === ApiMediaFormat.DownloadUrl) {
     const directUrl = resolveDirectStreamUrl(url);
     if (directUrl) {
-      memoryCache.set(url, directUrl);
+      setMemoryCacheEntry(url, directUrl);
       return Promise.resolve(directUrl);
     }
     return (
@@ -114,7 +155,7 @@ export function fetch<T extends ApiMediaFormat>(
   }
 
   // Fetching again would replace the cached blob URL, which stays in use, without revoking it
-  const cached = memoryCache.get(url);
+  const cached = getMemoryCacheEntry(url);
   if (cached !== undefined) {
     return Promise.resolve(cached);
   }
@@ -123,7 +164,7 @@ export function fetch<T extends ApiMediaFormat>(
   const builtinSticker = resolveBuiltinStickerAsset(url);
   if (builtinSticker.matched) {
     if (builtinSticker.resolvedUrl) {
-      memoryCache.set(url, builtinSticker.resolvedUrl);
+      setMemoryCacheEntry(url, builtinSticker.resolvedUrl);
     }
     return Promise.resolve(builtinSticker.resolvedUrl as ApiPreparedMedia);
   }
@@ -162,16 +203,31 @@ export function fetch<T extends ApiMediaFormat>(
 }
 
 export function getFromMemory(url: string) {
-  return memoryCache.get(url) as ApiPreparedMedia;
+  return getMemoryCacheEntry(url) as ApiPreparedMedia;
 }
 
 export function seedMemoryBlob(url: string, blob: Blob): string {
-  const prev = memoryCache.get(url);
-  const blobUrl = URL.createObjectURL(blob);
-  memoryCache.set(url, blobUrl);
-  if (typeof prev === 'string' && prev.startsWith('blob:') && prev !== blobUrl) {
-    setTimeout(() => URL.revokeObjectURL(prev), RELEASE_REVOKE_DELAY);
+  if (!blob || blob.size === 0 || isDirtyHtmlMime(blob.type)) {
+    return '';
   }
+  const blobUrl = URL.createObjectURL(blob);
+  setMemoryCacheEntry(url, blobUrl);
+
+  // Safari self-sent voice notes: asynchronously transcode audio/ogg (including parameterized codecs=opus) to WAV
+  if (!IS_OPUS_SUPPORTED && isOggAudioMime(blob.type)) {
+    const generation = memoryCacheGeneration;
+    void oggToWav(blob)
+      .then((wavBlob) => {
+        if (generation !== memoryCacheGeneration) return;
+        if (memoryCache.get(url) !== blobUrl) return;
+        const wavUrl = URL.createObjectURL(wavBlob);
+        setMemoryCacheEntry(url, wavUrl);
+      })
+      .catch(() => {
+        // Keep original blob if transcode fails
+      });
+  }
+
   return blobUrl;
 }
 
@@ -195,6 +251,11 @@ export function clearMemoryCache() {
   fetchPromises.clear();
   progressCallbacks.clear();
   cancellableCallbacks.clear();
+}
+
+export function clearAllMediaCaches() {
+  clearMemoryCache();
+  cacheApi.purgeClearableCache();
 }
 
 export function cancelProgress(progressCallback: ApiOnProgress) {
@@ -265,16 +326,24 @@ async function fetchFromCacheOrRemote(
     if (cached) {
       let media = cached;
 
-      if (cached.type === 'audio/ogg' && !IS_OPUS_SUPPORTED) {
-        media = await oggToWav(media);
+      if (cached instanceof Blob && isDirtyHtmlMime(cached.type)) {
+        await cacheApi.remove(cacheName, url);
+      } else {
+        if (cached instanceof Blob && isOggAudioMime(cached.type) && !IS_OPUS_SUPPORTED) {
+          try {
+            media = await oggToWav(media);
+          } catch {
+            // Fall through with original blob if transcode fails
+          }
+        }
+
+        const prepared = prepareMedia(media);
+
+        ensureCurrentMemoryCacheGeneration(generation, prepared);
+        setMemoryCacheEntry(url, prepared);
+
+        return prepared;
       }
-
-      const prepared = prepareMedia(media);
-
-      ensureCurrentMemoryCacheGeneration(generation, prepared);
-      memoryCache.set(url, prepared);
-
-      return prepared;
     }
   }
 
@@ -296,23 +365,49 @@ async function fetchFromCacheOrRemote(
   }
 
   const { mimeType } = remote;
+  if (isDirtyHtmlMime(mimeType) || (remote.dataBlob instanceof Blob && isDirtyHtmlMime(remote.dataBlob.type))) {
+    throw new Error(`Rejected dirty HTML media response for ${url}`);
+  }
+
+  if (
+    !MEDIA_CACHE_DISABLED
+    && remote.dataBlob instanceof Blob
+    && remote.dataBlob.size > 0
+    && remote.dataBlob.size <= MEDIA_CACHE_MAX_BYTES
+    && asCacheApiType[mediaFormat] === cacheApi.Type.Blob
+  ) {
+    const cacheName = url.startsWith('avatar') ? MEDIA_CACHE_NAME_AVATARS : MEDIA_CACHE_NAME;
+    void cacheApi.save(cacheName, url, remote.dataBlob);
+  }
+
   let prepared = prepareMedia(remote.dataBlob);
 
-  if (mimeType === 'audio/ogg' && !IS_OPUS_SUPPORTED) {
-    const blob = await fetchBlob(prepared);
-    URL.revokeObjectURL(prepared);
-    const media = await oggToWav(blob);
-    prepared = prepareMedia(media);
+  const effectiveMime = mimeType || (remote.dataBlob instanceof Blob ? remote.dataBlob.type : '');
+  if (isOggAudioMime(effectiveMime) && !IS_OPUS_SUPPORTED) {
+    try {
+      const blob = remote.dataBlob instanceof Blob ? remote.dataBlob : await fetchBlob(prepared);
+      const media = await oggToWav(blob);
+      if (typeof prepared === 'string' && prepared.startsWith('blob:')) {
+        URL.revokeObjectURL(prepared);
+      }
+      prepared = prepareMedia(media);
+    } catch {
+      // Fall back to original blob URL if transcode fails
+    }
   }
 
   ensureCurrentMemoryCacheGeneration(generation, prepared);
-  memoryCache.set(url, prepared);
+  setMemoryCacheEntry(url, prepared);
 
   return prepared;
 }
 
 export async function unload(url: string) {
+  const existing = memoryCache.get(url);
   memoryCache.delete(url);
+  if (typeof existing === 'string' && existing.startsWith('blob:')) {
+    setTimeout(() => URL.revokeObjectURL(existing), RELEASE_REVOKE_DELAY);
+  }
   if (!MEDIA_CACHE_DISABLED) {
     const cacheName = url.startsWith('avatar') ? MEDIA_CACHE_NAME_AVATARS : MEDIA_CACHE_NAME;
     await cacheApi.remove(cacheName, url);
@@ -323,6 +418,7 @@ function makeOnProgress(url: string, generation: number) {
   const onProgress: ApiOnProgress = (progress: number) => {
     if (generation !== memoryCacheGeneration) {
       onProgress.isCanceled = true;
+      onProgress.abortController?.abort();
       return;
     }
 
@@ -330,6 +426,7 @@ function makeOnProgress(url: string, generation: number) {
       callback(progress);
       if (callback.isCanceled) {
         onProgress.isCanceled = true;
+        onProgress.abortController?.abort();
         memoryCache.delete(url);
       }
     });

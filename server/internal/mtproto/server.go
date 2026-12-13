@@ -124,10 +124,11 @@ type Gateway struct {
 
 	// v4.6 (Round 10): Persistent PTS pruning counter, serialized per-channel bridge workers,
 	// and 5-minute (uid, random_id) send idempotency cache.
-	bridgeShards [ptsBridgeShardCount]chan func()
-	randIDMu     sync.Mutex
-	randIDCache  map[string]randIDCacheEntry
-	ptsWrites    atomic.Int64
+	bridgeShards   [ptsBridgeShardCount]chan func()
+	randIDMu       sync.Mutex
+	randIDCache    map[string]randIDCacheEntry
+	randIDInFlight map[string]*randIDFlight
+	ptsWrites      atomic.Int64
 
 	// v4.6.3 (Round 12): short-TTL per-user privacy map cache avoiding 14x redundant SQL queries on startup
 	privacyCacheMu sync.RWMutex
@@ -1009,7 +1010,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			return
 		}
 
-		sess, _ := g.ensureLiveSession(plain.SessionID, entry, conn)
+		sess, _, migrated := g.ensureLiveSessionWithMigration(plain.SessionID, entry, conn)
 		connSessions[sess.key()] = struct{}{}
 
 		if plain.Salt == 0 && sess.Salt != 0 {
@@ -1034,6 +1035,9 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 				UniqueID:   plain.SessionID ^ plain.MessageID,
 				ServerSalt: sess.Salt,
 			})
+		} else if migrated && sess.getUserUID() != "" {
+			// Same-session TCP migration: notify client to fetch any gap via updates.getDifference.
+			_ = g.sendEncryptedOnConn(connCtx, sess, conn, proto.MessageFromServer, true, &tg.UpdatesTooLong{})
 		}
 
 		reqData := append([]byte(nil), plain.Data()...)
@@ -1748,6 +1752,11 @@ func (g *Gateway) consumeAuthExport(tokKey string) (string, int64, bool) {
 }
 
 func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *mtConn) (*liveSession, bool) {
+	sess, created, _ := g.ensureLiveSessionWithMigration(sessionID, entry, conn)
+	return sess, created
+}
+
+func (g *Gateway) ensureLiveSessionWithMigration(sessionID int64, entry *authKeyEntry, conn *mtConn) (*liveSession, bool, bool) {
 	sk := sessionKey{authKeyID: uint64(entry.KeyID64), sessionID: sessionID}
 	effectivePerm := entry.PermAuthKeyID
 	if effectivePerm == 0 {
@@ -1842,6 +1851,8 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 	}
 
 	if existing, ok := g.liveSessions[sk]; ok {
+		prevConn := existing.getConn()
+		migrated := conn != nil && prevConn != conn
 		existing.setConn(conn)
 		if existing.getUserUID() == "" && entry.UserUID != "" {
 			existing.setUserUID(entry.UserUID)
@@ -1857,7 +1868,7 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 		if curDev == "" || curPlat == "" || curSys == "" || curApp == "" || curAPI == 0 {
 			existing.hydrateMissingMeta(mergedAPIID, mergedDev, mergedSys, mergedApp, mergedLang, mergedPlat)
 		}
-		return existing, false
+		return existing, false, migrated
 	}
 	sess := &liveSession{
 		SessionID:     sessionID,
@@ -1885,7 +1896,7 @@ func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *
 		}
 		g.sessionsByUser[entry.UserUID][sk] = sess
 	}
-	return sess, true
+	return sess, true, false
 }
 
 func (s *liveSession) hydrateMissingMeta(apiID int, deviceModel, systemVersion, appVersion, langPack, platform string) {
@@ -2183,6 +2194,15 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err := req.Decode(r.buf); err != nil {
 			return err
 		}
+		if r.reqConn != nil && req.DisconnectDelay > 0 {
+			d := time.Duration(req.DisconnectDelay) * time.Second
+			if d < 30*time.Second {
+				d = 30 * time.Second
+			} else if d > 480*time.Second {
+				d = 480 * time.Second
+			}
+			r.reqConn.setIdleTimeout(d)
+		}
 		return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, false, &mt.Pong{
 			MsgID:  r.msgID,
 			PingID: req.PingID,
@@ -2251,10 +2271,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.ID(); err != nil {
 			return err
 		}
+		// v4.6.4: Scope invokeWithoutUpdates strictly to this single RPC request;
+		// NEVER permanently mute updates for the entire session!
 		r.withoutUpdates = true
-		if r.session != nil {
-			r.session.withoutUpdates.Store(true)
-		}
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeAfterMsgRequestTypeID:

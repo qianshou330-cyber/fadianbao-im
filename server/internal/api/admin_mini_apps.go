@@ -181,6 +181,12 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 	}
 	pubSettings := redactedSettings(updated)
 	pubSettings.SMSEnabled = resolveSMSConfig(updated, s.cfg).Enabled
+	cdnBase, cdnURLs, directOSS := s.EffectiveMediaCDNConfig(ctx)
+	if cdnURLs == nil {
+		cdnURLs = []string{}
+	}
+	resolvedLogo := s.resolveBrandingURL(ctx, updated.LoginLogoTgsURL)
+	pubSettings.LoginLogoTgsURL = resolvedLogo
 	payload, _ := json.Marshal(map[string]any{
 		"settings":                       pubSettings,
 		"features":                       updated.Features,
@@ -190,7 +196,10 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 		"sms_register_required":          IsSMSRegisterRequired(updated, s.cfg),
 		"group_message_retention_days":   updated.GroupMessageRetentionDays,
 		"private_message_retention_days": updated.PrivateMessageRetentionDays,
-		"login_logo_tgs_url":             updated.LoginLogoTgsURL,
+		"login_logo_tgs_url":             resolvedLogo,
+		"media_cdn_base_url":             cdnBase,
+		"media_cdn_urls":                 cdnURLs,
+		"media_cdn_direct_oss_enabled":   directOSS,
 		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(ctx, s.store),
 	})
 	s.hub.BroadcastAll(wshub.Event{
@@ -743,6 +752,11 @@ func (s *Server) handleAdminUploadLoginLogo(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if ossStore := s.MediaObjectStore(); ossStore != nil {
+		upCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		_ = ossStore.PutRawBytes(upCtx, "branding/"+filename, "application/x-tgsticker", raw)
+		cancel()
+	}
 
 	cur, err := s.store.GetSettings(r.Context())
 	if err != nil {
@@ -755,16 +769,28 @@ func (s *Server) handleAdminUploadLoginLogo(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	updated, _ := s.store.GetSettings(r.Context())
+	resolvedLogoURL := s.resolveBrandingURL(r.Context(), cur.LoginLogoTgsURL)
 	s.recordAdminAction(r, "upload_login_logo", "system", "login_logo_tgs_url", map[string]any{
-		"login_logo_tgs_url": cur.LoginLogoTgsURL,
+		"login_logo_tgs_url": resolvedLogoURL,
 		"size_bytes":         len(raw),
 	})
 	s.broadcastConfigUpdated(r.Context(), updated)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
-		"login_logo_tgs_url": cur.LoginLogoTgsURL,
+		"login_logo_tgs_url": resolvedLogoURL,
 		"settings":           s.adminViewSettings(updated),
 	})
+}
+
+func (s *Server) resolveBrandingURL(ctx context.Context, rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" || !strings.HasPrefix(u, "/uploads/branding/") {
+		return s.SignMediaURLIfLocal(u)
+	}
+	if cdnBase, _, _ := s.EffectiveMediaCDNConfig(ctx); cdnBase != "" {
+		return cdnBase + u
+	}
+	return u
 }
 
 // handleAdminDeleteLoginLogo serves DELETE /api/v1/admin/settings/login-logo.
@@ -791,29 +817,63 @@ func (s *Server) handleAdminDeleteLoginLogo(w http.ResponseWriter, r *http.Reque
 
 // handleServeBrandingFile serves GET/HEAD /uploads/branding/{filename} publicly for login screen branding assets.
 func (s *Server) handleServeBrandingFile(w http.ResponseWriter, r *http.Request) {
+	w.Header().Del("Vary")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
 	name := strings.TrimSpace(chi.URLParam(r, "filename"))
 	if name == "" || !rxBrandingFilename.MatchString(name) || strings.Contains(name, "..") {
 		http.NotFound(w, r)
 		return
 	}
-	full := filepath.Join(s.cfg.MediaDir, "branding", name)
-	st, err := os.Stat(full)
-	if err != nil || st.IsDir() {
-		http.NotFound(w, r)
-		return
-	}
+	ct := "application/octet-stream"
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".tgs":
-		w.Header().Set("Content-Type", "application/x-tgsticker")
+		ct = "application/x-tgsticker"
 	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
+		ct = "image/svg+xml"
 	case ".png":
-		w.Header().Set("Content-Type", "image/png")
+		ct = "image/png"
 	case ".json":
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	default:
-		w.Header().Set("Content-Type", "application/octet-stream")
+		ct = "application/json; charset=utf-8"
 	}
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeFile(w, r, full)
+	full := filepath.Join(s.cfg.MediaDir, "branding", name)
+	if st, err := os.Stat(full); err == nil && !st.IsDir() {
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		http.ServeFile(w, r, full)
+		return
+	}
+	// Fallback to OSS branding/<filename> when local SSD copy is missing.
+	if ossStore := s.MediaObjectStore(); ossStore != nil {
+		ossKey := "branding/" + name
+		if r.Method == http.MethodHead {
+			if cl, ossCT, exists, hErr := ossStore.HeadRawObject(r.Context(), ossKey); hErr == nil && exists {
+				if ossCT != "" {
+					ct = ossCT
+				}
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				if cl > 0 {
+					w.Header().Set("Content-Length", strconv.FormatInt(cl, 10))
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		} else if resp, gErr := ossStore.GetRawObject(r.Context(), ossKey, ""); gErr == nil && resp != nil {
+			defer resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				data, rErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				if rErr == nil {
+					_ = atomicWriteFile(full, data)
+					w.Header().Set("Content-Type", ct)
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(data)
+					return
+				}
+			}
+		}
+	}
+	http.NotFound(w, r)
 }

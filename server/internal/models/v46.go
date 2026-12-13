@@ -75,6 +75,14 @@ type TGHistoryQuery struct {
 	Limit           int
 	MaxID           int
 	MinID           int
+	ExcludeRecalled bool
+}
+
+// MediaOSSStats reports total/synced/unsynced media_files counts for Admin OSS status API.
+type MediaOSSStats struct {
+	TotalMedia    int64 `json:"total_media"`
+	SyncedMedia   int64 `json:"synced_media"`
+	UnsyncedMedia int64 `json:"unsynced_media"`
 }
 
 // TGChannelSearchQuery describes a SQL-backed search query for messages.getSearchResultsCalendar

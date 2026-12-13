@@ -124,7 +124,7 @@ const EmojiCategory = ({
             names={chunkNames}
             allEmojis={allEmojis}
             observeIntersection={observeIntersection}
-            forceRender={shouldRenderContent}
+            forceRender={chunkIdx === 0}
             height={chunkHeight}
             className={containerClassName}
             dir={dir}

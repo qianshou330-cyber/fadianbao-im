@@ -561,7 +561,30 @@ func scaledThumbDims(w, h int) (int, int) {
 }
 
 func (g *Gateway) buildThumbPhotoSizes(mf *models.MediaFile, w, h int) []tg.PhotoSizeClass {
+	if mf == nil {
+		return nil
+	}
 	_, sz, ok := g.mediaThumbPathAndSize(mf)
+	if !ok || sz <= 0 {
+		// 7-day local SSD eviction resilience: never drop video/doc thumbs when derivative is persisted in OSS!
+		if strings.TrimSpace(mf.PosterKey) != "" {
+			if mf.PosterSizeBytes > 0 {
+				sz = mf.PosterSizeBytes
+				ok = true
+			} else if mf.OSSSynced {
+				sz = 16384
+				ok = true
+			}
+		} else if strings.TrimSpace(mf.ThumbKey) != "" {
+			if mf.ThumbSizeBytes > 0 {
+				sz = mf.ThumbSizeBytes
+				ok = true
+			} else if mf.OSSSynced {
+				sz = 16384
+				ok = true
+			}
+		}
+	}
 	if !ok || sz <= 0 {
 		return nil
 	}
@@ -779,6 +802,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				if w <= 0 || h <= 0 {
 					w, h = existing.Width, existing.Height
 				}
+				if !existing.OSSSynced && g.apiSrv != nil {
+					g.apiSrv.SyncMediaFileToOSS(ctx, existing)
+				}
 				g.setMediaDims(existing.FileID, w, h)
 				g.putMediaFileCache(existing)
 				_ = g.idMap.FileID(existing.FileID)
@@ -787,7 +813,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			}
 		}
 
-		finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
+		finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, api.SanitizeFilename(fileName), headBytes)
+		finalName = api.SanitizeFilename(finalName)
 		goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 		relKey := goFileID + ext
 		fullPath := filepath.Join(mediaDir, relKey)
@@ -882,9 +909,18 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				}
 				fastStartReady = vRes.FastStartReady
 			}
-		} else if strings.EqualFold(kind, "voice") && durationMS <= 0 {
-			if probed := api.ProbeAudioDurationMS(fullPath); probed > 0 {
-				durationMS = probed
+		} else if strings.EqualFold(kind, "voice") {
+			if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := api.TranscodeVoiceToOgg(ctx, mediaDir, goFileID, fullPath, mimeType, finalName); ok {
+				relKey = oggKey
+				fullPath = oggAbs
+				mimeType = oggMime
+				sizeBytes = oggSize
+				shaHex = oggSHA
+			}
+			if durationMS <= 0 {
+				if probed := api.ProbeAudioDurationMS(fullPath); probed > 0 {
+					durationMS = probed
+				}
 			}
 		}
 		if len(uploadedThumbBytes) > 0 && thumbKey == "" {
@@ -910,6 +946,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			FastStartReady: fastStartReady,
 			CreatedAt:      time.Now(),
 		}
+		api.PopulateMediaDerivativeSizes(mediaDir, mf)
 		if err := g.store.SaveMediaFile(ctx, mf); err != nil {
 			_ = os.Remove(fullPath)
 			return nil, 0, 0, err
@@ -973,6 +1010,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			if w <= 0 || h <= 0 {
 				w, h = existing.Width, existing.Height
 			}
+			if !existing.OSSSynced && g.apiSrv != nil {
+				g.apiSrv.SyncMediaFileToOSS(ctx, existing)
+			}
 			g.setMediaDims(existing.FileID, w, h)
 			g.putMediaFileCache(existing)
 			committed = true
@@ -980,7 +1020,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		}
 	}
 
-	finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, fileName, headBytes)
+	finalName, mimeType, ext := normalizeCommittedMediaMeta(kind, defaultMime, api.SanitizeFilename(fileName), headBytes)
+	finalName = api.SanitizeFilename(finalName)
 	goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	var thumbKey, previewKey, posterKey, thumbDataURI string
 	var durationMS int
@@ -1062,9 +1103,18 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			}
 			fastStartReady = vRes.FastStartReady
 		}
-	} else if strings.EqualFold(kind, "voice") && durationMS <= 0 {
-		if probed := api.ProbeAudioDurationMS(fullPath); probed > 0 {
-			durationMS = probed
+	} else if strings.EqualFold(kind, "voice") {
+		if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := api.TranscodeVoiceToOgg(ctx, mediaDir, goFileID, fullPath, mimeType, finalName); ok {
+			relKey = oggKey
+			fullPath = oggAbs
+			mimeType = oggMime
+			sizeBytes = oggSize
+			shaHex = oggSHA
+		}
+		if durationMS <= 0 {
+			if probed := api.ProbeAudioDurationMS(fullPath); probed > 0 {
+				durationMS = probed
+			}
 		}
 	}
 	if len(uploadedThumbBytes) > 0 && thumbKey == "" {
@@ -1090,6 +1140,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		FastStartReady: fastStartReady,
 		CreatedAt:      time.Now(),
 	}
+	api.PopulateMediaDerivativeSizes(mediaDir, mf)
 	if err := g.store.SaveMediaFile(ctx, mf); err != nil {
 		_ = os.Remove(fullPath)
 		return nil, 0, 0, err
@@ -1400,7 +1451,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		doc := &tg.Document{
 			ID:            did,
 			AccessHash:    g.idMap.AccessHash("doc", did),
-			FileReference: g.buildCDNFileReference(mf.FileID, ""),
+			FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
 			Date:          int(mf.CreatedAt.Unix()),
 			MimeType:      mf.MimeType,
 			Size:          mf.SizeBytes,
@@ -1443,7 +1494,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 					doc := &tg.Document{
 						ID:            idoc.ID,
 						AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
-						FileReference: g.buildCDNFileReference(mf.FileID, ""),
+						FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
 						Date:          int(mf.CreatedAt.Unix()),
 						MimeType:      mf.MimeType,
 						Size:          mf.SizeBytes,
@@ -1994,10 +2045,18 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 			if mf.PosterKey != "" {
 				if _, pBytes, ok := g.mediaVariantAbsPath(mf.PosterKey); ok && pBytes > 0 {
 					size = int(pBytes)
+				} else if mf.PosterSizeBytes > 0 {
+					size = int(mf.PosterSizeBytes)
+				} else if mf.OSSSynced {
+					size = 16384
 				}
 			} else if mf.ThumbKey != "" {
 				if _, tBytes, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok && tBytes > 0 {
 					size = int(tBytes)
+				} else if mf.ThumbSizeBytes > 0 {
+					size = int(mf.ThumbSizeBytes)
+				} else if mf.OSSSynced {
+					size = 16384
 				}
 			}
 		} else if size <= 0 {
@@ -2024,7 +2083,9 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 		}
 	}
 
-	// Medium thumbnail ("m"): use true _m.jpg variant dimensions & byte size when available.
+	// Medium thumbnail ("m"): use true _m.jpg variant dimensions & byte size when available,
+	// falling back to persisted ThumbSizeBytes (or safe bounded estimate when evicted to OSS)
+	// so m size is NEVER misreported as multi-MB origSize!
 	mw, mh := w, h
 	if mw > 320 || mh > 320 {
 		if mw >= mh {
@@ -2042,18 +2103,35 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 			if tw, th := detectImageDimsFromFile(mPath); tw > 0 && th > 0 {
 				mw, mh = tw, th
 			}
+		} else if mf.ThumbSizeBytes > 0 {
+			mSize = int(mf.ThumbSizeBytes)
+		} else if mf.OSSSynced {
+			mSize = minInt(size, 24576)
 		}
 	}
 	sizes = append(sizes, &tg.PhotoSize{Type: "m", W: mw, H: mh, Size: mSize})
 
 	// Display preview ("x") + full original ("y") when original >1280px and distinct _x.jpg exists.
 	if mf != nil && (w > 1280 || h > 1280) && mf.PreviewKey != "" {
+		xw, xh := w, h
+		if xw >= xh {
+			xh = maxInt(1, h*1280/w)
+			xw = 1280
+		} else {
+			xw = maxInt(1, w*1280/h)
+			xh = 1280
+		}
 		if xPath, xBytes, ok := g.mediaVariantAbsPath(mf.PreviewKey); ok {
-			xw, xh := w, h
 			if pw, ph := detectImageDimsFromFile(xPath); pw > 0 && ph > 0 {
 				xw, xh = pw, ph
 			}
 			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(xBytes)})
+			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
+		} else if mf.PreviewSizeBytes > 0 {
+			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(mf.PreviewSizeBytes)})
+			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
+		} else if mf.OSSSynced {
+			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: minInt(size, 131072)})
 			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
 		} else {
 			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: w, H: h, Size: size})
@@ -2080,15 +2158,25 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 
 // buildCDNFileReference encodes an optional 7-day quantized HMAC CDN offload hint inside MTProto
 // FileReference ("fdb1|<fileID>|<pathVariant>|<exp>|<sig>") so native clients can fetch static/video
-// media directly from ESA CDN (using help.getAppConfig fdb_media_cdn_base_url) with automatic
-// fallback to MTProto upload.getFile. Returns []byte("fdb") when MediaCDNBaseURL or fileID is empty.
+// media directly from ESA CDN (using help.getAppConfig fdb_media_cdn_base_url / fdb_media_cdn_urls)
+// with automatic fallback to MTProto upload.getFile.
+// Documents emit variant="raw" (immutable StorageKey matching tg.Document.Size 1:1); photos emit "orig".
 func (g *Gateway) buildCDNFileReference(fileID, variant string) []byte {
 	fid := strings.TrimSpace(fileID)
-	if g == nil || fid == "" || strings.TrimSpace(g.cfg.MediaCDNBaseURL) == "" {
+	if g == nil || fid == "" {
+		return []byte("fdb")
+	}
+	cdnBase, _, _ := g.effectiveMediaCDNConfig(context.Background())
+	if strings.TrimSpace(cdnBase) == "" {
 		return []byte("fdb")
 	}
 	v := strings.ToLower(strings.TrimSpace(variant))
-	if v == "orig" {
+	switch v {
+	case "", "orig":
+		v = ""
+	case "m", "x", "poster", "raw", "faststart":
+		// valid explicit variants
+	default:
 		v = ""
 	}
 	pathVariant := v

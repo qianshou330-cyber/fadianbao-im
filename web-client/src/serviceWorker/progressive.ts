@@ -107,15 +107,36 @@ export async function respondForProgressive(e: FetchEvent) {
   }
 
   const { arrayBuffer, fullSize, mimeType } = partInfo;
+  const normalizedMime = String(mimeType || '').toLowerCase();
+  const isDirtyHtml = normalizedMime.includes('text/html') || normalizedMime.includes('application/xhtml+xml');
+  if (
+    !arrayBuffer
+    || arrayBuffer.byteLength <= 0
+    || !Number.isFinite(fullSize)
+    || fullSize <= 0
+    || start >= fullSize
+    || isDirtyHtml
+  ) {
+    return new Response('', {
+      status: 502,
+      statusText: 'Invalid media payload',
+    });
+  }
 
-  const partSize = Math.min(end - start + 1, arrayBuffer.byteLength);
+  const partSize = Math.min(end - start + 1, arrayBuffer.byteLength, fullSize - start);
+  if (partSize <= 0) {
+    return new Response('', {
+      status: 416,
+      statusText: 'Range Not Satisfiable',
+    });
+  }
   end = start + partSize - 1;
   const arrayBufferPart = arrayBuffer.slice(0, partSize);
   const headers: [string, string][] = [
     ['Content-Range', `bytes ${start}-${end}/${fullSize}`],
     ['Accept-Ranges', 'bytes'],
     ['Content-Length', String(partSize)],
-    ['Content-Type', mimeType],
+    ['Content-Type', mimeType || 'application/octet-stream'],
   ];
 
   if (
@@ -138,25 +159,51 @@ export async function respondForProgressive(e: FetchEvent) {
 }
 
 // We can not cache 206 responses: https://github.com/GoogleChrome/workbox/issues/1644#issuecomment-638741359
-async function fetchFromCache(accountSlot: number | undefined, cacheKey: string) {
+async function fetchFromCache(
+  accountSlot: number | undefined,
+  cacheKey: string,
+): Promise<[ArrayBuffer, [string, string][]] | []> {
   const cacheName = !accountSlot ? MEDIA_PROGRESSIVE_CACHE_NAME : `${MEDIA_PROGRESSIVE_CACHE_NAME}_${accountSlot}`;
   const cache = await self.caches.open(cacheName);
 
-  return Promise.all([
-    cache.match(`${cacheKey}&type=arrayBuffer`).then((r) => (r ? r.arrayBuffer() : undefined)),
-    cache.match(`${cacheKey}&type=headers`).then((r) => (r ? r.json() : undefined)),
+  const [bufRes, hdrRes] = await Promise.all([
+    cache.match(`${cacheKey}&type=arrayBuffer`),
+    cache.match(`${cacheKey}&type=headers`),
   ]);
+  if (!bufRes || !hdrRes) return [];
+  const [buf, hdrs] = await Promise.all([
+    bufRes.arrayBuffer().catch(() => undefined),
+    hdrRes.json().catch(() => undefined),
+  ]);
+  if (!buf || buf.byteLength <= 0 || !Array.isArray(hdrs)) {
+    return [];
+  }
+  const ctEntry = hdrs.find((pair: any) => Array.isArray(pair) && String(pair[0]).toLowerCase() === 'content-type');
+  const ctVal = String(ctEntry?.[1] || '').toLowerCase();
+  if (ctVal.includes('text/html') || ctVal.includes('application/xhtml+xml')) {
+    void cache.delete(`${cacheKey}&type=arrayBuffer`);
+    void cache.delete(`${cacheKey}&type=headers`);
+    return [];
+  }
+  return [buf, hdrs as [string, string][]];
 }
 
 async function saveToCache(
   accountSlot: number | undefined, cacheKey: string, arrayBuffer: ArrayBuffer, headers: HeadersInit,
 ) {
+  if (!arrayBuffer || arrayBuffer.byteLength <= 0) return;
   const cacheName = !accountSlot ? MEDIA_PROGRESSIVE_CACHE_NAME : `${MEDIA_PROGRESSIVE_CACHE_NAME}_${accountSlot}`;
   const cache = await self.caches.open(cacheName);
+  const nowStr = Date.now().toString();
+  const bufHeaders = new Headers({ 'X-Last-Access': nowStr });
+  const metaHeaders = new Headers({
+    'Content-Type': 'application/json',
+    'X-Last-Access': nowStr,
+  });
 
-  return Promise.all([
-    cache.put(new Request(`${cacheKey}&type=arrayBuffer`), new Response(arrayBuffer)),
-    cache.put(new Request(`${cacheKey}&type=headers`), new Response(JSON.stringify(headers))),
+  await Promise.all([
+    cache.put(new Request(`${cacheKey}&type=arrayBuffer`), new Response(arrayBuffer, { headers: bufHeaders })),
+    cache.put(new Request(`${cacheKey}&type=headers`), new Response(JSON.stringify(headers), { headers: metaHeaders })),
   ]);
 }
 

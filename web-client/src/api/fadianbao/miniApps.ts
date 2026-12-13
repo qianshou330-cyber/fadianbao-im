@@ -103,13 +103,45 @@ export function getMiniAppOriginalUrl(botId?: string): string | undefined {
   return raw || undefined;
 }
 
-export function buildMiniAppProxyUrl(app: GoMiniApp, apiBaseUrl: string, token?: string): string {
+export function getValidatedMiniAppOrigin(rawUrl?: string): string | undefined {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (!parsed.origin || parsed.origin === 'null') return undefined;
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fetchMiniAppWsTicket(
+  appId: string | number,
+  apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>,
+): Promise<string | undefined> {
+  const idStr = String(appId || '').trim();
+  if (!idStr) return undefined;
+  try {
+    const res = await apiFetch<{ ticket?: string }>(
+      `/api/v1/mini-apps/${encodeURIComponent(idStr)}/ws-ticket`,
+      { method: 'POST', body: '{}' },
+    );
+    const ticket = typeof res?.ticket === 'string' ? res.ticket.trim() : '';
+    return ticket || undefined;
+  } catch {
+    // Graceful fallback if backend does not support ws-ticket; NEVER leak main user Bearer JWT!
+    return undefined;
+  }
+}
+
+export function buildMiniAppProxyUrl(app: GoMiniApp, apiBaseUrl: string, adminProxyToken?: string): string {
   const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
   if (!cleanBase) {
     return app.url;
   }
   const basePath = `${cleanBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/proxy/`;
-  const cleanToken = (token || '').trim();
+  const cleanToken = (adminProxyToken || '').trim();
   if (app.visibility === 'admin_only' && cleanToken) {
     return `${basePath}?fdb_proxy_token=${encodeURIComponent(cleanToken)}`;
   }
@@ -133,14 +165,14 @@ export function normalizeMiniAppRouteMode(app?: GoMiniApp): MiniAppRouteMode {
 export function buildMiniAppWsRelayUrl(
   app: GoMiniApp | undefined,
   apiBaseUrl: string,
-  token?: string,
+  wsTicket?: string,
 ): string | undefined {
   if (!app || !app.ws_relay_enabled) return undefined;
   const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
   const wsBase = cleanBase
     .replace(/^https:\/\//i, 'wss://')
     .replace(/^http:\/\//i, 'ws://');
-  const cleanToken = (token || '').trim();
+  const cleanTicket = (wsTicket || '').trim();
 
   const rawRelay = (app.ws_relay_url || '').trim();
   let resolved = '';
@@ -157,9 +189,10 @@ export function buildMiniAppWsRelayUrl(
   }
 
   if (!resolved) return undefined;
-  if (cleanToken && !resolved.includes('token=')) {
+  // Security isolation: ONLY attach a short-lived single-app ws-ticket (NEVER the main user Bearer JWT).
+  if (cleanTicket && !resolved.includes('ticket=') && !resolved.includes('token=')) {
     const sep = resolved.includes('?') ? '&' : '?';
-    return `${resolved}${sep}token=${encodeURIComponent(cleanToken)}`;
+    return `${resolved}${sep}ticket=${encodeURIComponent(cleanTicket)}`;
   }
   return resolved;
 }
@@ -168,7 +201,7 @@ export function resolveMiniAppRoutes(
   app: GoMiniApp | undefined,
   fallbackTargetUrl: string,
   apiBaseUrl: string,
-  token?: string,
+  options?: { wsTicket?: string; adminProxyToken?: string },
 ): MiniAppRouteConfig {
   const routeMode = normalizeMiniAppRouteMode(app);
   const primaryUrl = (app?.url || fallbackTargetUrl || '').trim();
@@ -176,7 +209,9 @@ export function resolveMiniAppRoutes(
   const shouldBuildProxy = Boolean(
     app && apiBaseUrl && (app.use_compat_proxy !== false || routeMode === 'proxy_only'),
   );
-  const proxyUrl = shouldBuildProxy ? buildMiniAppProxyUrl(app!, apiBaseUrl, token) : undefined;
+  const proxyUrl = shouldBuildProxy
+    ? buildMiniAppProxyUrl(app!, apiBaseUrl, options?.adminProxyToken)
+    : undefined;
 
   const routes: MiniAppRouteOption[] = [];
   const seenUrls = new Set<string>();
@@ -212,7 +247,7 @@ export function resolveMiniAppRoutes(
   }
 
   const wsRelayEnabled = Boolean(app?.ws_relay_enabled);
-  const wsRelayUrl = buildMiniAppWsRelayUrl(app, apiBaseUrl, token);
+  const wsRelayUrl = buildMiniAppWsRelayUrl(app, apiBaseUrl, options?.wsTicket);
 
   return {
     appId: app ? String(app.id) : '',

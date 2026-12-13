@@ -38,11 +38,6 @@ func (destroyAuthKeyOk) Encode(b *bin.Buffer) error {
 	return nil
 }
 
-type randIDCacheEntry struct {
-	updates   tg.UpdatesClass
-	expiresAt time.Time
-}
-
 type ptsLogDeletePayload struct {
 	TGIDs []int `json:"tg_ids,omitempty"`
 }
@@ -155,7 +150,130 @@ func (g *Gateway) handleDestroyAuthKey(r *reqCtx) error {
 	return err
 }
 
-// --- 5-minute (uid, random_id) idempotency cache ---
+type randIDCacheEntry struct {
+	rawTL     []byte
+	expiresAt time.Time
+}
+
+type randIDFlight struct {
+	done  chan struct{}
+	rawTL []byte
+	err   error
+}
+
+func cloneUpdatesFromTL(raw []byte) (tg.UpdatesClass, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var b bin.Buffer
+	b.Buf = append([]byte(nil), raw...)
+	return tg.DecodeUpdates(&b)
+}
+
+func encodeUpdatesToTL(upd tg.UpdatesClass) ([]byte, error) {
+	if upd == nil {
+		return nil, nil
+	}
+	var b bin.Buffer
+	if err := upd.Encode(&b); err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), b.Buf...), nil
+}
+
+// --- 5-minute (uid, random_id) idempotency cache + in-flight singleflight ---
+
+// doWithRandomID deduplicates both concurrent in-flight and recent (5-minute) sends
+// sharing the same (uid, randomID), guaranteeing at-most-once persistence and returning
+// an isolated tg.UpdatesClass copy per caller (eliminating concurrent gotd SetFlags data races).
+func (g *Gateway) doWithRandomID(ctx context.Context, uid string, randomID int64, fn func() (tg.UpdatesClass, error)) (tg.UpdatesClass, error) {
+	if uid == "" || randomID == 0 {
+		return fn()
+	}
+	key := fmt.Sprintf("%s:%d", uid, randomID)
+	for {
+		now := time.Now()
+		g.randIDMu.Lock()
+		if ent, ok := g.randIDCache[key]; ok {
+			if !now.After(ent.expiresAt) {
+				raw := ent.rawTL
+				g.randIDMu.Unlock()
+				if cloned, err := cloneUpdatesFromTL(raw); err == nil && cloned != nil {
+					return cloned, nil
+				}
+			} else {
+				delete(g.randIDCache, key)
+			}
+		}
+		if fl, ok := g.randIDInFlight[key]; ok {
+			g.randIDMu.Unlock()
+			select {
+			case <-fl.done:
+				if fl.err == nil && len(fl.rawTL) > 0 {
+					if cloned, err := cloneUpdatesFromTL(fl.rawTL); err == nil && cloned != nil {
+						return cloned, nil
+					}
+				}
+				// Leader failed or panicked: retry acquisition cleanly.
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if g.randIDInFlight == nil {
+			g.randIDInFlight = make(map[string]*randIDFlight, 64)
+		}
+		fl := &randIDFlight{done: make(chan struct{})}
+		g.randIDInFlight[key] = fl
+		g.randIDMu.Unlock()
+
+		var upd tg.UpdatesClass
+		var err error
+		finished := false
+		func() {
+			defer func() {
+				if !finished {
+					g.randIDMu.Lock()
+					delete(g.randIDInFlight, key)
+					close(fl.done)
+					g.randIDMu.Unlock()
+				}
+			}()
+			upd, err = fn()
+			var rawTL []byte
+			if err == nil && upd != nil {
+				rawTL, _ = encodeUpdatesToTL(upd)
+			}
+			fl.rawTL = rawTL
+			fl.err = err
+			g.randIDMu.Lock()
+			delete(g.randIDInFlight, key)
+			if err == nil && len(rawTL) > 0 {
+				if g.randIDCache == nil {
+					g.randIDCache = make(map[string]randIDCacheEntry, 1024)
+				}
+				if len(g.randIDCache) >= randomIDCacheMax {
+					for k, v := range g.randIDCache {
+						if now.After(v.expiresAt) {
+							delete(g.randIDCache, k)
+						}
+					}
+					if len(g.randIDCache) >= randomIDCacheMax {
+						g.randIDCache = make(map[string]randIDCacheEntry, 1024)
+					}
+				}
+				g.randIDCache[key] = randIDCacheEntry{
+					rawTL:     rawTL,
+					expiresAt: time.Now().Add(randomIDCacheTTL),
+				}
+			}
+			close(fl.done)
+			finished = true
+			g.randIDMu.Unlock()
+		}()
+		return upd, err
+	}
+}
 
 func (g *Gateway) getCachedRandomIDResult(uid string, randomID int64) (tg.UpdatesClass, bool) {
 	if uid == "" || randomID == 0 {
@@ -164,19 +282,29 @@ func (g *Gateway) getCachedRandomIDResult(uid string, randomID int64) (tg.Update
 	key := fmt.Sprintf("%s:%d", uid, randomID)
 	now := time.Now()
 	g.randIDMu.Lock()
-	defer g.randIDMu.Unlock()
 	ent, ok := g.randIDCache[key]
 	if !ok || now.After(ent.expiresAt) {
 		if ok {
 			delete(g.randIDCache, key)
 		}
+		g.randIDMu.Unlock()
 		return nil, false
 	}
-	return ent.updates, true
+	raw := ent.rawTL
+	g.randIDMu.Unlock()
+	cloned, err := cloneUpdatesFromTL(raw)
+	if err != nil || cloned == nil {
+		return nil, false
+	}
+	return cloned, true
 }
 
 func (g *Gateway) putCachedRandomIDResult(uid string, randomID int64, upd tg.UpdatesClass) {
 	if uid == "" || randomID == 0 || upd == nil {
+		return
+	}
+	raw, err := encodeUpdatesToTL(upd)
+	if err != nil || len(raw) == 0 {
 		return
 	}
 	key := fmt.Sprintf("%s:%d", uid, randomID)
@@ -197,7 +325,7 @@ func (g *Gateway) putCachedRandomIDResult(uid string, randomID int64, upd tg.Upd
 		}
 	}
 	g.randIDCache[key] = randIDCacheEntry{
-		updates:   upd,
+		rawTL:     raw,
 		expiresAt: now.Add(randomIDCacheTTL),
 	}
 }
@@ -438,6 +566,152 @@ func (g *Gateway) logChannelPtsPin(ctx context.Context, gid string, tgIDs []int,
 	})
 }
 
+func (g *Gateway) logChannelPtsRead(ctx context.Context, gid, readerUID string, maxID int) int {
+	raw, _ := json.Marshal(ptsLogReadPayload{PeerUID: readerUID, MaxID: maxID})
+	return g.advanceChannelPtsLogged(ctx, gid, 1, &models.MTProtoPtsLogEntry{
+		Kind:        "read_inbox",
+		ChannelID:   gid,
+		ChannelType: models.ChannelTypeGroup,
+		TGMsgID:     int64(maxID),
+		PtsCount:    1,
+		PayloadJSON: string(raw),
+	})
+}
+
+func (g *Gateway) computeStillUnreadCount(ctx context.Context, viewerUID, channelKey string, channelType uint8, maxID int) int {
+	if g.store == nil || viewerUID == "" || channelKey == "" {
+		return 0
+	}
+	settings, _ := g.store.GetSettings(ctx)
+	excludeRecalled := !g.shouldRetainRecalledForViewer(ctx, settings, viewerUID)
+	msgs, _, err := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
+		ChannelID:       channelKey,
+		ChannelType:     channelType,
+		MinID:           maxID,
+		Limit:           100,
+		ViewerUID:       viewerUID,
+		ExcludeRecalled: excludeRecalled,
+	})
+	if err != nil || len(msgs) == 0 {
+		return 0
+	}
+	unread := 0
+	for i := range msgs {
+		if msgs[i].FromUID != viewerUID {
+			unread++
+		}
+	}
+	return unread
+}
+
+func (g *Gateway) populateDialogUnreadMentions(ctx context.Context, me *models.User, dlg *tg.Dialog, channelKey string, channelType uint8, isSaved bool) {
+	if g.store == nil || me == nil || dlg == nil || isSaved || channelKey == "" || me.Username == "" {
+		return
+	}
+	mentions, err := g.store.ListUnreadMentions(ctx, me.UID, me.Username, channelKey, channelType, 100)
+	if err == nil && len(mentions) > 0 {
+		dlg.UnreadMentionsCount = len(mentions)
+	}
+}
+
+func (g *Gateway) isAuditHiddenForViewer(
+	ctx context.Context,
+	viewerUID string,
+	audit *models.AuditMessage,
+	hiddenCache map[string]map[string]struct{},
+	clearCache map[string]*time.Time,
+) bool {
+	if g.store == nil || viewerUID == "" || audit == nil || audit.ChannelID == "" {
+		return false
+	}
+	hiddenSet, ok := hiddenCache[audit.ChannelID]
+	if !ok {
+		var err error
+		hiddenSet, err = g.store.ListHiddenMessageIDs(ctx, viewerUID, audit.ChannelID)
+		if err != nil || hiddenSet == nil {
+			hiddenSet = map[string]struct{}{}
+		}
+		hiddenCache[audit.ChannelID] = hiddenSet
+	}
+	if _, hidden := hiddenSet[audit.MessageID]; hidden {
+		return true
+	}
+	clearedBefore, cOk := clearCache[audit.ChannelID]
+	if !cOk {
+		cw, err := g.store.GetUserChannelClearWatermark(ctx, viewerUID, audit.ChannelID)
+		if err == nil {
+			clearedBefore = cw
+		}
+		clearCache[audit.ChannelID] = clearedBefore
+	}
+	if clearedBefore != nil && !audit.CreatedAt.After(*clearedBefore) {
+		return true
+	}
+	return false
+}
+
+func (g *Gateway) loadChannelDialogSummary(ctx context.Context, me *models.User, gid string) models.DialogSummary {
+	var summary models.DialogSummary
+	found := false
+	for _, archived := range []bool{false, true} {
+		if list, _, err := g.store.ListDialogs(ctx, me.UID, archived, "", 500); err == nil {
+			for _, d := range list {
+				if d.ChannelType == models.ChannelTypeGroup && d.ChannelID == gid {
+					summary = d
+					found = true
+					break
+				}
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
+		summary.ChannelID = gid
+		summary.ChannelType = models.ChannelTypeGroup
+		pref := g.loadChannelPref(ctx, me.UID, gid, models.ChannelTypeGroup)
+		summary.IsPinned = pref.IsPinned
+		summary.IsArchived = pref.IsArchived
+		summary.IsMuted = pref.IsMuted
+		summary.MarkedUnread = pref.MarkedUnread
+		if drafts, err := g.store.ListDrafts(ctx, me.UID); err == nil {
+			for _, dr := range drafts {
+				if dr.ChannelType == models.ChannelTypeGroup && dr.ChannelID == gid {
+					summary.DraftText = dr.Text
+					summary.DraftReplyTo = dr.ReplyToMsgID
+					break
+				}
+			}
+		}
+	}
+	if summary.LastReadInboxMsgID == "" || summary.LastReadOutboxMsgID == "" {
+		if readStates, rErr := g.store.GetChannelReadStates(ctx, gid, models.ChannelTypeGroup); rErr == nil {
+			var bestOutAt time.Time
+			for uid, rs := range readStates {
+				if uid == me.UID {
+					if summary.LastReadInboxMsgID == "" && rs.LastReadMsgID != "" {
+						summary.LastReadInboxMsgID = rs.LastReadMsgID
+					}
+				} else if rs.LastReadMsgID != "" && (bestOutAt.IsZero() || rs.LastReadMsgTS.After(bestOutAt)) {
+					bestOutAt = rs.LastReadMsgTS
+					if summary.LastReadOutboxMsgID == "" {
+						summary.LastReadOutboxMsgID = rs.LastReadMsgID
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		readInID := 0
+		if summary.LastReadInboxMsgID != "" {
+			readInID = g.idMap.LookupMsgID(summary.LastReadInboxMsgID)
+		}
+		summary.UnreadCount = g.computeStillUnreadCount(ctx, me.UID, gid, models.ChannelTypeGroup, readInID)
+	}
+	return summary
+}
+
 // --- Exact updates.getDifference & updates.getChannelDifference replay ---
 
 func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, req *tg.UpdatesGetDifferenceRequest) tg.UpdatesDifferenceClass {
@@ -495,6 +769,8 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 
 	settings, _ := g.store.GetSettings(ctx)
 	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+	hiddenCache := make(map[string]map[string]struct{}, 8)
+	clearCache := make(map[string]*time.Time, 8)
 
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
@@ -520,6 +796,9 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 					if audit.IsRecalled && !retainRecalled {
 						continue
 					}
+					if g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
+						continue
+					}
 					m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
 					newMsgs = append(newMsgs, m)
 					collectUsersAndChats(userMap, chatMap, us, cs)
@@ -529,6 +808,9 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 		case "edit_message":
 			if e.MessageID != "" {
 				if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
+					if g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
+						continue
+					}
 					if audit.IsRecalled && !retainRecalled {
 						tgID := audit.TGMsgID
 						if tgID <= 0 {
@@ -572,10 +854,12 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 			}
 			if peerUID != "" {
 				peerTGID := g.idMap.UserID(ctx, g.store, peerUID)
+				dmKey := auditChannelKey(me.UID, peerUID, models.ChannelTypePerson)
+				stillUnread := g.computeStillUnreadCount(ctx, me.UID, dmKey, models.ChannelTypePerson, rp.MaxID)
 				otherUpds = append(otherUpds, &tg.UpdateReadHistoryInbox{
 					Peer:             &tg.PeerUser{UserID: peerTGID},
 					MaxID:            rp.MaxID,
-					StillUnreadCount: 0,
+					StillUnreadCount: stillUnread,
 					Pts:              int(e.Pts),
 					PtsCount:         ptsCount,
 				})
@@ -722,6 +1006,8 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 
 	settings, _ := g.store.GetSettings(ctx)
 	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+	hiddenCache := make(map[string]map[string]struct{}, 1)
+	clearCache := make(map[string]*time.Time, 1)
 
 	// Try exact pts_log replay first; check for pruned-floor gap!
 	scopeKey := channelPtsScope(gid)
@@ -759,6 +1045,9 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 						if audit.IsRecalled && !retainRecalled {
 							continue
 						}
+						if g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
+							continue
+						}
 						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
 						if msgInRanges(m.ID, ranges) {
 							newMsgs = append(newMsgs, m)
@@ -770,6 +1059,9 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 			case "edit_message":
 				if e.MessageID != "" {
 					if audit, err := g.store.GetAuditMessage(ctx, e.MessageID); err == nil && audit != nil {
+						if g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
+							continue
+						}
 						if audit.IsRecalled && !retainRecalled {
 							tgID := audit.TGMsgID
 							if tgID <= 0 {
@@ -824,6 +1116,18 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 					Pts:       int(e.Pts),
 					PtsCount:  ptsCount,
 				})
+			case "read_inbox":
+				var rp ptsLogReadPayload
+				_ = json.Unmarshal([]byte(e.PayloadJSON), &rp)
+				if rp.PeerUID == me.UID && rp.MaxID > 0 {
+					stillUnread := g.computeStillUnreadCount(ctx, me.UID, gid, models.ChannelTypeGroup, rp.MaxID)
+					otherUpds = append(otherUpds, &tg.UpdateReadChannelInbox{
+						ChannelID:        ch.ChannelID,
+						MaxID:            rp.MaxID,
+						StillUnreadCount: stillUnread,
+						Pts:              int(e.Pts),
+					})
+				}
 			}
 		}
 		// P0-2: When paginated (Final: false), ALWAYS set Pts to the last emitted log entry's pts
@@ -844,12 +1148,13 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 
 	// P0-2: NEVER pass req.Pts into ListChannelMessagesAfterTGID!
 	// For initial sync (req.Pts == 0), huge gap (>2000), empty pts_log, or pruned floor gap,
-	// return a SPEC-COMPLIANT UpdatesChannelDifferenceTooLong with valid Dialog.Pts, TopMessage, and DESC messages!
+	// return a SPEC-COMPLIANT UpdatesChannelDifferenceTooLong with real dialog unread/mute/pin via buildTGDialog!
 	recent, _, _ := g.store.ListChannelMessagesByTGID(ctx, models.TGHistoryQuery{
-		ChannelID:   gid,
-		ChannelType: models.ChannelTypeGroup,
-		Limit:       min(limit, 50),
-		ViewerUID:   me.UID,
+		ChannelID:       gid,
+		ChannelType:     models.ChannelTypeGroup,
+		Limit:           min(limit, 50),
+		ViewerUID:       me.UID,
+		ExcludeRecalled: !retainRecalled,
 	})
 	var topMsgs []tg.MessageClass
 	topMsgID := 0
@@ -868,28 +1173,10 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 		collectUsersAndChats(userMap, chatMap, us, cs)
 		g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
 	}
-	notify := tg.PeerNotifySettings{}
-	notify.SetShowPreviews(true)
-	dlg := &tg.Dialog{
-		Peer:           &tg.PeerChannel{ChannelID: ch.ChannelID},
-		TopMessage:     topMsgID,
-		NotifySettings: notify,
-	}
+	summary := g.loadChannelDialogSummary(ctx, me, gid)
+	dlg := g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ChannelID}, topMsgID, summary, true, gid, false)
+	g.populateDialogUnreadMentions(ctx, me, dlg, gid, models.ChannelTypeGroup, false)
 	dlg.SetPts(pts)
-	if readStates, rErr := g.store.GetChannelReadStates(ctx, gid, models.ChannelTypeGroup); rErr == nil {
-		if rs, ok := readStates[me.UID]; ok && rs.LastReadMsgID != "" {
-			if rid := g.idMap.LookupMsgID(rs.LastReadMsgID); rid > 0 {
-				dlg.ReadInboxMaxID = rid
-			}
-		}
-		for uid, rs := range readStates {
-			if uid != me.UID && rs.LastReadMsgID != "" {
-				if rid := g.idMap.LookupMsgID(rs.LastReadMsgID); rid > dlg.ReadOutboxMaxID {
-					dlg.ReadOutboxMaxID = rid
-				}
-			}
-		}
-	}
 	dlg.SetFlags()
 	return &tg.UpdatesChannelDifferenceTooLong{
 		Final:    true,

@@ -1,7 +1,7 @@
 // Live Feature Flags Store synchronized with FaDianBao Admin Console via REST + WS `config.updated`
 import { useEffect, useState } from '../../lib/teact/teact';
 
-import { getServerBaseUrl, setMediaCdnBaseUrl } from './endpointRouter';
+import { getServerBaseUrl, setMediaCdnBaseUrl, setMediaCdnUrls } from './endpointRouter';
 import { setLocalCacheEnabled } from './localCache';
 
 export type VoiceCallPolicy = 'disabled' | 'admin_to_member' | 'all_users';
@@ -159,6 +159,7 @@ export interface FdbFeatureSnapshot {
   allowIncomingAdminCall: boolean;
   antiRecallMode: AntiRecallMode;
   mediaCdnBaseUrl: string;
+  mediaCdnUrls: string[];
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
@@ -178,6 +179,7 @@ class FdbFeatureFlagStore {
   private allowIncomingAdminCall = true;
   private antiRecallMode: AntiRecallMode = 'hide_member_revoke';
   private mediaCdnBaseUrl = '';
+  private mediaCdnUrls: string[] = [];
   private listeners = new Set<Listener>();
 
   public getSnapshot(): FdbFeatureSnapshot {
@@ -195,6 +197,7 @@ class FdbFeatureFlagStore {
       allowIncomingAdminCall: this.allowIncomingAdminCall,
       antiRecallMode: this.antiRecallMode,
       mediaCdnBaseUrl: this.mediaCdnBaseUrl,
+      mediaCdnUrls: this.mediaCdnUrls,
     };
   }
 
@@ -269,6 +272,7 @@ class FdbFeatureFlagStore {
     anti_recall_mode?: string;
     anti_recall_policy?: string;
     media_cdn_base_url?: string;
+    media_cdn_urls?: string[] | string;
     cdn_base_url?: string;
   }) {
     if (!settings) return;
@@ -320,8 +324,22 @@ class FdbFeatureFlagStore {
       this.antiRecallMode = 'allow_normal';
     }
     const cdnRaw = settings.media_cdn_base_url ?? settings.cdn_base_url;
-    if (typeof cdnRaw === 'string') {
+    if (Array.isArray(settings.media_cdn_urls) || typeof settings.media_cdn_urls === 'string') {
+      const parsedUrls = setMediaCdnUrls(settings.media_cdn_urls);
+      if (parsedUrls.length > 0) {
+        this.mediaCdnUrls = parsedUrls;
+        this.mediaCdnBaseUrl = parsedUrls[0];
+      } else if (typeof cdnRaw === 'string' && cdnRaw.trim()) {
+        const single = setMediaCdnBaseUrl(cdnRaw);
+        this.mediaCdnBaseUrl = single;
+        this.mediaCdnUrls = single ? [single] : [];
+      } else {
+        this.mediaCdnUrls = [];
+        this.mediaCdnBaseUrl = '';
+      }
+    } else if (typeof cdnRaw === 'string') {
       this.mediaCdnBaseUrl = setMediaCdnBaseUrl(cdnRaw);
+      this.mediaCdnUrls = this.mediaCdnBaseUrl ? [this.mediaCdnBaseUrl] : [];
     }
     if (settings.features && typeof settings.features === 'object') {
       this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
@@ -341,10 +359,17 @@ class FdbFeatureFlagStore {
       } catch {
         // ignore
       }
-      const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/api/v1/config/public`, {
+      const cleanBase = baseUrl.replace(/\/+$/, '');
+      let res = await fetch(`${cleanBase}/api/v1/config/public`, {
         cache: 'no-store',
         headers,
       });
+      if (res.status === 404) {
+        res = await fetch(`${cleanBase}/api/v1/public/config`, {
+          cache: 'no-store',
+          headers,
+        });
+      }
       if (!res.ok) return;
       const data = await res.json();
       const merged: {
@@ -362,6 +387,7 @@ class FdbFeatureFlagStore {
         anti_recall_mode?: string;
         anti_recall_policy?: string;
         media_cdn_base_url?: string;
+        media_cdn_urls?: string[] | string;
         cdn_base_url?: string;
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
@@ -403,6 +429,9 @@ class FdbFeatureFlagStore {
       }
       if (typeof data?.anti_recall_policy === 'string' && data.anti_recall_policy) {
         merged.anti_recall_policy = data.anti_recall_policy;
+      }
+      if (Array.isArray(data?.media_cdn_urls) || typeof data?.media_cdn_urls === 'string') {
+        merged.media_cdn_urls = data.media_cdn_urls;
       }
       if (typeof data?.media_cdn_base_url === 'string') {
         merged.media_cdn_base_url = data.media_cdn_base_url;
@@ -463,6 +492,7 @@ export function useFdbFeatureFlags() {
     allowIncomingAdminCall: snap.allowIncomingAdminCall,
     antiRecallMode: snap.antiRecallMode,
     mediaCdnBaseUrl: snap.mediaCdnBaseUrl,
+    mediaCdnUrls: snap.mediaCdnUrls,
     isAllowed,
     isEnabled: isAllowed,
     canAcceptIncomingVoiceCall,

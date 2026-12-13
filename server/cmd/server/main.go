@@ -148,13 +148,14 @@ func main() {
 	go srv.StartExpirySweeper(ctx)
 	go srv.StartInspectorLoop(ctx)
 	go srv.StartLocalMediaCacheEvictionLoop(ctx)
+	go srv.StartOSSRetryLoop(ctx)
 
 	go func() {
 		engine := "builtin-ws"
 		if cfg.WuKongAPIURL != "" {
 			engine = "wukongim:" + cfg.WuKongAPIURL
 		}
-		log.Printf("发电报 im-api v4.6.3 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws MTProtoWS=/mtproto-ws SeedTests=%v)",
+		log.Printf("发电报 im-api v4.6.4 listening on :%s (Cluster=%s Engine=%s MTProto=%s AdminUI=/admin/ WS=/ws MTProtoWS=/mtproto-ws SeedTests=%v)",
 			cfg.Port, cfg.ClusterID, engine, cfg.MTProtoListenAddr, cfg.SeedTestAccounts)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)

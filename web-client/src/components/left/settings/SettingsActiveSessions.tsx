@@ -245,7 +245,6 @@ const SettingsActiveSessions = ({
     <div className="settings-content custom-scroll">
       {currentSession && renderCurrentSession(currentSession)}
       {hasOtherSessions && renderOtherSessions(otherSessionHashes)}
-      {renderAutoTerminate()}
       <SettingsActiveSession isOpen={isModalOpen} hash={openedSessionHash} onClose={handleCloseSessionModal} />
     </div>
   );

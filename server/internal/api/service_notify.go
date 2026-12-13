@@ -249,6 +249,13 @@ func (s *Server) SendServiceNotification(ctx context.Context, targetUID, title, 
 	if err := s.store.SaveAuditMessage(ctx, audit); err != nil {
 		return nil, err
 	}
+	if audit.TGMsgID > 0 {
+		payloadMap["tg_msg_id"] = audit.TGMsgID
+		if updatedBytes, mErr := json.Marshal(payloadMap); mErr == nil {
+			payloadBytes = updatedBytes
+			audit.PayloadJSON = string(updatedBytes)
+		}
+	}
 
 	if s.hub != nil {
 		_ = s.hub.SendMessage(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, payloadBytes)

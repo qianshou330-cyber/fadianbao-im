@@ -134,7 +134,6 @@ func extractChatlistSlug(raw string) string {
 		"https://aiwl2027.com/addlist/", "http://aiwl2027.com/addlist/",
 		"https://fdb.im/addlist/", "http://fdb.im/addlist/",
 		"https://t.me/addlist/", "http://t.me/addlist/",
-		"https://fadianbao.local/addlist/",
 	} {
 		if strings.HasPrefix(s, p) {
 			s = strings.TrimPrefix(s, p)
@@ -291,7 +290,7 @@ func (g *Gateway) buildWallPaperFromUserModel(ctx context.Context, uw models.Use
 			doc := &tg.Document{
 				ID:            did,
 				AccessHash:    g.idMap.AccessHash("doc", did),
-				FileReference: g.buildCDNFileReference(mf.FileID, ""),
+				FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
 				Date:          int(mf.CreatedAt.Unix()),
 				MimeType:      mf.MimeType,
 				Size:          mf.SizeBytes,
@@ -371,7 +370,7 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 					Document: &tg.Document{
 						ID:            did,
 						AccessHash:    g.idMap.AccessHash("doc", did),
-						FileReference: g.buildCDNFileReference(mf.FileID, ""),
+						FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
 						Date:          int(mf.CreatedAt.Unix()),
 						MimeType:      mf.MimeType,
 						Size:          mf.SizeBytes,

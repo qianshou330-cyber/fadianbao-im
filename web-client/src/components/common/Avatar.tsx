@@ -1,6 +1,6 @@
 import type { ElementRef, TeactNode } from '../../lib/teact/teact';
 import {
-  memo, useMemo, useRef, useState,
+  memo, useEffect, useMemo, useRef, useState,
 } from '../../lib/teact/teact';
 import { getActions } from '../../global';
 
@@ -12,6 +12,7 @@ import type { CustomPeer, StoryViewerOrigin } from '../../types';
 import { ApiMediaFormat } from '../../api/types';
 
 import { IS_TEST } from '../../config';
+import { recordMediaCdnFailure } from '../../api/fadianbao/endpointRouter';
 import {
   getChatAvatarHash,
   getChatTitle,
@@ -30,6 +31,7 @@ import { isApiPeerChat, isApiPeerUser } from '../../global/helpers/peers';
 import buildClassName from '../../util/buildClassName';
 import buildStyle from '../../util/buildStyle';
 import { isUserId } from '../../util/entities/ids';
+import * as mediaLoader from '../../util/mediaLoader';
 import { getFirstLetters } from '../../util/text/textFormat';
 import { REM } from './helpers/mediaDimensions';
 import renderText from './helpers/renderText';
@@ -211,6 +213,15 @@ const Avatar = ({
     return undefined;
   }, [isCustomPeer, isSavedMessages, isDeleted, isReplies, isAnonymousForwards, peer, isSavedDialog]);
 
+  const [recoveredImgUrl, setRecoveredImgUrl] = useState<string | undefined>();
+  const [hasImgFailed, setHasImgFailed] = useState(false);
+  const retriedAvatarHashRef = useRef<string | undefined>();
+
+  useEffect(() => {
+    setRecoveredImgUrl(undefined);
+    setHasImgFailed(false);
+  }, [imageHash]);
+
   const imgBlobUrl = useMedia(imageHash, false, ApiMediaFormat.BlobUrl);
   const videoBlobUrl = useMedia(videoHash, !shouldLoadVideo, ApiMediaFormat.BlobUrl);
 
@@ -226,7 +237,8 @@ const Avatar = ({
     };
   }
   const peerImage = peerId && loadedImageRef.current?.peerId === peerId ? loadedImageRef.current : undefined;
-  const imgUrl = imgBlobUrl || previewUrl || peerImage?.url;
+  const rawImgUrl = recoveredImgUrl || imgBlobUrl || previewUrl || peerImage?.url;
+  const imgUrl = hasImgFailed ? undefined : rawImgUrl;
   const replacedImgUrl = imgBlobUrl && peerImage?.replacedUrl;
   const hasBlobUrl = Boolean(imgUrl || videoBlobUrl);
   // `videoBlobUrl` can be taken from memory cache, so we need to check `shouldLoadVideo` again
@@ -235,8 +247,32 @@ const Avatar = ({
   const { ref: mediaRef } = useMediaTransition<HTMLImageElement>({ hasMediaData: hasBlobUrl });
 
   const handleImgLoad = useLastCallback(() => {
+    setHasImgFailed(false);
     if (replacedImgUrl) setFadingImgUrl(replacedImgUrl);
     onLoad?.();
+  });
+
+  const handleImgError = useLastCallback(() => {
+    if (rawImgUrl && /^https?:\/\//i.test(rawImgUrl)) {
+      recordMediaCdnFailure(rawImgUrl, 'avatar_img_error');
+    }
+    if (imageHash && retriedAvatarHashRef.current !== imageHash) {
+      retriedAvatarHashRef.current = imageHash;
+      void mediaLoader.unload(imageHash).then(() => (
+        mediaLoader.fetch(imageHash!, ApiMediaFormat.BlobUrl)
+      )).then((freshUrl) => {
+        if (freshUrl) {
+          setRecoveredImgUrl(freshUrl);
+          setHasImgFailed(false);
+        } else {
+          setHasImgFailed(true);
+        }
+      }).catch(() => {
+        setHasImgFailed(true);
+      });
+      return;
+    }
+    setHasImgFailed(true);
   });
 
   const handleVideoLoadedMetadata = useLastCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -281,6 +317,7 @@ const Avatar = ({
           decoding="async"
           draggable={false}
           onLoad={handleImgLoad}
+          onError={handleImgError}
         />
         {shouldPlayVideo && (
           <OptimizedVideo

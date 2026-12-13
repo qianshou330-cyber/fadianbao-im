@@ -406,6 +406,8 @@ type SystemSettings struct {
 	LoginLogoTgsURL             string       `json:"login_logo_tgs_url"`
 	VoiceCallPolicy             string       `json:"voice_call_policy"`
 	AntiRecallMode              string       `json:"anti_recall_mode"`
+	MediaCDNURLs                []string     `json:"media_cdn_urls,omitempty"`
+	MediaCDNDirectOSSEnabled    bool         `json:"media_cdn_direct_oss_enabled"`
 }
 
 type Contact struct {
@@ -636,10 +638,13 @@ type MediaFile struct {
 	SHA256         string    `json:"sha256"`
 	StorageKey     string    `json:"-"`
 	TranscodedKey  string    `json:"-"`
-	ThumbKey       string    `json:"-"`
-	PreviewKey     string    `json:"-"`
-	PosterKey      string    `json:"-"`
-	OSSSynced      bool      `json:"oss_synced,omitempty"`
+	ThumbKey         string    `json:"-"`
+	PreviewKey       string    `json:"-"`
+	PosterKey        string    `json:"-"`
+	ThumbSizeBytes   int64     `json:"thumb_size_bytes,omitempty"`
+	PreviewSizeBytes int64     `json:"preview_size_bytes,omitempty"`
+	PosterSizeBytes  int64     `json:"poster_size_bytes,omitempty"`
+	OSSSynced        bool      `json:"oss_synced,omitempty"`
 	ThumbDataURI   string    `json:"thumb_data_uri,omitempty"`
 	Width          int       `json:"width,omitempty"`
 	Height         int       `json:"height,omitempty"`

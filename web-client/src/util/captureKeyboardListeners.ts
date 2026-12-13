@@ -1,3 +1,5 @@
+import { isImeEvent } from './ime';
+
 type HandlerName =
   'onEnter'
   | 'onBackspace'
@@ -75,7 +77,7 @@ export function hasActiveHandler(key: string, targetDocument = document) {
 }
 
 function handleKeyDown(e: KeyboardEvent) {
-  if (e.isComposing) {
+  if (isImeEvent(e)) {
     return;
   }
 

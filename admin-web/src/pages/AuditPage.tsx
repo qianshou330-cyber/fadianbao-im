@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldAlert, Search, Download, RefreshCw, AlertCircle } from 'lucide-react';
 import { AdminApiClient, AuditMessage } from '../api';
+import { isImeEvent } from '../ime';
 
 const MSG_TYPE_LABELS: Record<string, string> = {
   '1': '[文本]',
@@ -175,7 +176,7 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
               <input
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void load('all', q)}
+                onKeyDown={(e) => !isImeEvent(e) && e.key === 'Enter' && void load('all', q)}
                 placeholder="输入关键词检索历史消息..."
                 className="w-full pl-9 pr-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-sm text-white"
               />

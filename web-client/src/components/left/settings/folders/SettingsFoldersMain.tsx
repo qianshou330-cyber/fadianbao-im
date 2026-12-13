@@ -261,7 +261,7 @@ const SettingsFoldersMain = ({
       <Island>
         <div className="settings-sortable-container" style={`height: ${(folderIds?.length || 0) * FOLDER_HEIGHT_PX}px`}>
           {userFolders?.length ? userFolders.map((folder, i) => {
-            const isBlocked = i > maxFolders - 1;
+            const isBlocked = false;
             const isDragged = state.draggedIndex === i;
             const draggedTop = (state.orderedFolderIds?.indexOf(folder.id) ?? 0) * FOLDER_HEIGHT_PX;
             const top = (state.dragOrderIds?.indexOf(folder.id) ?? 0) * FOLDER_HEIGHT_PX;
@@ -403,23 +403,18 @@ const SettingsFoldersMain = ({
           </Island>
         </>
       )}
-      <Island>
-        <div className="settings-item-relative">
-          <Checkbox
-            label={lang('ShowFolderTags')}
-            subLabel={lang('ShowFolderTagsHint')}
-            checked={isPremium && areTagsEnabled}
-            onChange={handleToggleTags}
-            onClickLabel={(event) => {
-              if (!isPremium) {
-                event.preventDefault();
-                openPremiumModal();
-              }
-            }}
-          />
-          {!isPremium && <Icon name="lock-filled" className="settings-folders-lock-icon" />}
-        </div>
-      </Island>
+      {isPremium && (
+        <Island>
+          <div className="settings-item-relative">
+            <Checkbox
+              label={lang('ShowFolderTags')}
+              subLabel={lang('ShowFolderTagsHint')}
+              checked={areTagsEnabled}
+              onChange={handleToggleTags}
+            />
+          </div>
+        </Island>
+      )}
       {!isMobile && (
         <>
           <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>{lang('TabsPosition')}</IslandTitle>

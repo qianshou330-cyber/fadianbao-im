@@ -595,6 +595,8 @@ func renderBuiltinGIFBytes(spec builtinGIFSpec) []byte {
 }
 
 func (s *Server) handleServeBuiltinGIF(w http.ResponseWriter, r *http.Request) {
+	w.Header().Del("Vary")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 	id := strings.TrimSuffix(chi.URLParam(r, "gifID"), ".gif")
 	for _, spec := range builtinGIFCatalog {
 		if spec.ID == id {
@@ -613,6 +615,18 @@ func (s *Server) handleServeBuiltinGIF(w http.ResponseWriter, r *http.Request) {
 	writeErr(w, http.StatusNotFound, "gif not found")
 }
 
+func (s *Server) signSavedGIFMedia(g *models.SavedGIF) {
+	if s == nil || g == nil {
+		return
+	}
+	if g.URL != "" {
+		g.URL = s.SignMediaURLIfLocal(g.URL)
+	}
+	if g.ThumbURL != "" {
+		g.ThumbURL = s.SignMediaURLIfLocal(g.ThumbURL)
+	}
+}
+
 func (s *Server) handleSearchGIFs(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_gif_search") {
 		return
@@ -627,6 +641,7 @@ func (s *Server) handleSearchGIFs(w http.ResponseWriter, r *http.Request) {
 	saved, _ := s.store.ListUserGIFs(r.Context(), claims.UID, 100)
 	for _, g := range saved {
 		if q == "" || strings.Contains(strings.ToLower(g.Title+" "+g.Tags), q) {
+			s.signSavedGIFMedia(&g)
 			out = append(out, g)
 			seen[g.GifID] = struct{}{}
 		}
@@ -662,6 +677,9 @@ func (s *Server) handleListSavedGIFs(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range list {
+		s.signSavedGIFMedia(&list[i])
 	}
 	// If user has no saved GIFs yet, include top 4 built-in GIFs so panel is never empty
 	if len(list) == 0 {

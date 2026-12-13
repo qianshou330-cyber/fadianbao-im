@@ -259,6 +259,35 @@ const SettingsMain = ({
             testId="settings-sessions"
           />
         </Island>
+
+        <Island>
+          <Row
+            before={<RowIcon name="bug" color="gray" />}
+            title="导出诊断日志"
+            subtitle="导出脱敏版本、网络、CDN 健康状态与近期异常（不含令牌、手机号与聊天记录）"
+            dividerInset={RowDividerInset.IconCompact}
+            onClick={() => {
+              try {
+                const snapshot = fdbClient.getDiagnosticsSnapshot();
+                const json = JSON.stringify(snapshot, null, 2);
+                const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+                const dlUrl = URL.createObjectURL(blob);
+                const ts = new Date().toISOString().replace(/[:.]/g, '-');
+                const anchor = document.createElement('a');
+                anchor.href = dlUrl;
+                anchor.download = `fadianbao-diagnostics-v${snapshot.appVersion}-${ts}.json`;
+                document.body.appendChild(anchor);
+                anchor.click();
+                document.body.removeChild(anchor);
+                window.setTimeout(() => URL.revokeObjectURL(dlUrl), 5000);
+                showNotification({ message: '诊断日志已导出（已自动脱敏）' });
+              } catch {
+                showNotification({ message: '导出诊断日志失败，请重试' });
+              }
+            }}
+            testId="settings-export-diagnostics"
+          />
+        </Island>
       </div>
     </div>
   );

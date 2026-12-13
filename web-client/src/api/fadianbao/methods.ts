@@ -27,11 +27,16 @@ import type {
 
 import { fdbClient, FdbApiError } from './client';
 import {
+  getHealthyMediaCdnUrls,
   getServerBaseUrl,
   invokeTauriNativeBinary,
+  isKnownMediaCdnUrl,
   isTauriRuntime,
   normalizeBaseUrl,
+  recordMediaCdnFailure,
+  recordMediaCdnSuccess,
   resolveMediaUrl,
+  swapUrlOrigin,
 } from './endpointRouter';
 import { fdbFeatureFlags } from './featureFlags';
 import {
@@ -137,6 +142,7 @@ const gifMetaRegistry = new Map<string, {
   size_bytes: number;
   file_name: string;
 }>();
+const retryClientMsgIdMap = new Map<string, string>();
 let defaultQuickReaction = '👍';
 let defaultHistoryTtlSec = 0;
 let localMessageSeq = 0;
@@ -570,7 +576,7 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: 0,
-        version: 462,
+        version: 464,
         strings: langCode === 'en' ? {} : ZH_HANS_STRINGS,
         keysToRemove: [],
       };
@@ -581,8 +587,8 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: fromV,
-        version: 462,
-        strings: (langCode !== 'en' && fromV < 462) ? ZH_HANS_STRINGS : {},
+        version: 464,
+        strings: (langCode !== 'en' && fromV < 464) ? ZH_HANS_STRINGS : {},
         keysToRemove: [],
       };
     }
@@ -2028,28 +2034,38 @@ export async function dispatchFdbMethod(
 
       const limit = Math.min(Number(p?.limit || 40), 200);
       const addOffsetVal = Number(p?.addOffset || 0);
+      const offsetIdNum = Number(p?.offsetId || 0);
+      const hasValidOffsetId = Number.isFinite(offsetIdNum) && offsetIdNum > 0;
       let cursorQuery = '';
       let isAroundAnchor = false;
+      let isBackwardsLoad = false;
+      let isForwardsLoad = false;
       let aroundAnchorDate = 0;
-      if (p?.offsetId) {
-        const anchorMsg = fdbClient.messagesByChatTgId.get(chat.id)?.get(Number(p.offsetId));
-        if (anchorMsg?.date) {
-          // Telegram Web-A addOffset conventions (see src/global/actions/api/messages.ts):
-          // - LoadMoreDirection.Backwards: addOffset = -1 (or 0) -> older messages including/before anchor
-          // - LoadMoreDirection.Around:    addOffset = -(round(slice/2) + 1) -> messages around anchor
-          // - LoadMoreDirection.Forwards:  addOffset = -(slice + 1) (<= -(limit - 2)) -> strictly newer messages
-          if (addOffsetVal <= -(limit - 2)) {
-            cursorQuery = `&after_ts=${anchorMsg.date}`;
-          } else if (addOffsetVal < -2) {
-            isAroundAnchor = true;
-            aroundAnchorDate = anchorMsg.date;
-          } else {
-            cursorQuery = `&before_ts=${anchorMsg.date + (addOffsetVal === -1 ? 1 : 0)}`;
+      if (hasValidOffsetId) {
+        const anchorMsg = fdbClient.messagesByChatTgId.get(chat.id)?.get(offsetIdNum);
+        // Telegram Web-A addOffset conventions (see src/global/actions/api/messages.ts):
+        // - LoadMoreDirection.Backwards: addOffset = -1 (or 0) -> older messages including/before anchor
+        // - LoadMoreDirection.Around:    addOffset = -(round(slice/2) + 1) -> messages around anchor
+        // - LoadMoreDirection.Forwards:  addOffset = -(slice + 1) (<= -(limit - 2)) -> strictly newer messages
+        if (addOffsetVal <= -(limit - 2)) {
+          isForwardsLoad = true;
+          cursorQuery = `&after_tg_msg_id=${Math.floor(offsetIdNum)}`;
+          if (anchorMsg?.date) {
+            cursorQuery += `&after_ts=${anchorMsg.date}`;
+          }
+        } else if (addOffsetVal < -2) {
+          isAroundAnchor = true;
+          aroundAnchorDate = anchorMsg?.date || 0;
+        } else {
+          isBackwardsLoad = true;
+          cursorQuery = `&before_tg_msg_id=${Math.floor(offsetIdNum)}`;
+          if (anchorMsg?.date) {
+            cursorQuery += `&before_ts=${anchorMsg.date + (addOffsetVal === -1 ? 1 : 0)}`;
           }
         }
       }
 
-      const isInitialLoad = !p?.offsetId && (!p?.threadId || p.threadId === MAIN_THREAD_ID);
+      const isInitialLoad = !hasValidOffsetId && (!p?.threadId || p.threadId === MAIN_THREAD_ID);
 
       // Instant-open <10ms SWR hydration from IndexedDB before cross-border network round-trip completes!
       if (isInitialLoad && meUid && !fdbClient.messagesByChatTgId.has(chat.id)) {
@@ -2076,35 +2092,49 @@ export async function dispatchFdbMethod(
         anti_recall_policy?: string;
         anti_recall_mode?: string;
       };
-      if (isAroundAnchor && aroundAnchorDate > 0) {
-        const halfLimit = Math.min(Math.max(Math.ceil(limit / 2) + 5, 20), 200);
-        const [olderRes, newerRes] = await Promise.all([
-          fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string }>(
-            `${baseHistoryUrl}&limit=${limit}&before_ts=${aroundAnchorDate + 1}`,
-          ).catch((): { messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string } => {
-            networkFailed = true;
-            return { messages: [] };
-          }),
-          fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string }>(
-            `${baseHistoryUrl}&limit=${halfLimit}&after_ts=${aroundAnchorDate}`,
-          ).catch((): { messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string } => ({
-            messages: [],
-          })),
-        ]);
-        const mergedMap = new Map<string, GoAuditMessage>();
-        for (const m of (olderRes?.messages || [])) mergedMap.set(m.message_id, m);
-        for (const m of (newerRes?.messages || [])) mergedMap.set(m.message_id, m);
-        const merged = Array.from(mergedMap.values()).sort((a, b) => {
-          if (a.tg_msg_id && b.tg_msg_id && a.tg_msg_id !== b.tg_msg_id) {
-            return a.tg_msg_id - b.tg_msg_id;
-          }
-          return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+      if (isAroundAnchor) {
+        // Monotonic tg_msg_id around-anchor pagination (works even when jumping >200 messages away!)
+        const aroundRes = await fdbClient.apiFetch<{
+          messages?: GoAuditMessage[];
+          anti_recall_policy?: string;
+          anti_recall_mode?: string;
+        }>(`${baseHistoryUrl}&limit=${limit}&around_tg_msg_id=${Math.floor(offsetIdNum)}`).catch(() => {
+          networkFailed = true;
+          return { messages: [] as GoAuditMessage[] };
         });
-        res = {
-          messages: merged,
-          anti_recall_policy: olderRes?.anti_recall_policy || newerRes?.anti_recall_policy,
-          anti_recall_mode: olderRes?.anti_recall_mode || newerRes?.anti_recall_mode,
-        };
+        if ((aroundRes?.messages?.length || 0) > 0 || aroundAnchorDate <= 0) {
+          res = aroundRes || { messages: [] };
+        } else {
+          // Legacy backward fallback if server did not return around_tg_msg_id results
+          const halfLimit = Math.min(Math.max(Math.ceil(limit / 2) + 5, 20), 200);
+          const [olderRes, newerRes] = await Promise.all([
+            fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string }>(
+              `${baseHistoryUrl}&limit=${limit}&before_ts=${aroundAnchorDate + 1}`,
+            ).catch((): { messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string } => {
+              networkFailed = true;
+              return { messages: [] };
+            }),
+            fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string }>(
+              `${baseHistoryUrl}&limit=${halfLimit}&after_ts=${aroundAnchorDate}`,
+            ).catch((): { messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string } => ({
+              messages: [],
+            })),
+          ]);
+          const mergedMap = new Map<string, GoAuditMessage>();
+          for (const m of (olderRes?.messages || [])) mergedMap.set(m.message_id, m);
+          for (const m of (newerRes?.messages || [])) mergedMap.set(m.message_id, m);
+          const merged = Array.from(mergedMap.values()).sort((a, b) => {
+            if (a.tg_msg_id && b.tg_msg_id && a.tg_msg_id !== b.tg_msg_id) {
+              return a.tg_msg_id - b.tg_msg_id;
+            }
+            return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+          });
+          res = {
+            messages: merged,
+            anti_recall_policy: olderRes?.anti_recall_policy || newerRes?.anti_recall_policy,
+            anti_recall_mode: olderRes?.anti_recall_mode || newerRes?.anti_recall_mode,
+          };
+        }
       } else {
         const endpoint = isInitialLoad
           ? `/api/v1/channels/bootstrap?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=${limit}`
@@ -2176,18 +2206,23 @@ export async function dispatchFdbMethod(
       }
 
       let filtered = mapped;
-      if (p?.offsetId && (!p?.addOffset || p.addOffset === 0)) {
-        filtered = mapped.filter((m) => m.id < Number(p.offsetId));
+      if (hasValidOffsetId && (!p?.addOffset || p.addOffset === 0)) {
+        filtered = mapped.filter((m) => m.id < offsetIdNum);
       }
 
-      // Always ensure threadInfo exists for BOTH main threads AND forum topics so MessageList never gets stuck loading!
+      // CRITICAL: NEVER overwrite threadInfo.lastMessageId during Backwards or Around pagination,
+      // otherwise scrolling down hits `offsetId >= threadInfo.lastMessageId` deadlock!
+      const shouldUpdateLastMessageId = !isBackwardsLoad && !isAroundAnchor && (
+        isInitialLoad || isForwardsLoad || !hasValidOffsetId
+      );
+      const newestIdInBatch = filtered[filtered.length - 1]?.id;
       fdbClient.emit({
         '@type': 'updateThreadInfo',
         threadInfo: {
           isCommentsInfo: false,
           chatId: chat.id,
           threadId: activeThreadId,
-          lastMessageId: filtered[filtered.length - 1]?.id,
+          ...(shouldUpdateLastMessageId && newestIdInBatch ? { lastMessageId: newestIdInBatch } : {}),
         },
       });
 
@@ -2473,9 +2508,18 @@ export async function dispatchFdbMethod(
               || (isVoice ? 'voice.ogg' : isGifFile ? (rawMime.startsWith('video/') ? 'animation.mp4' : 'animation.gif') : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
             const durationMs = attachment.voice?.duration ? Math.max(1000, Math.round(attachment.voice.duration * 1000)) : 0;
 
+            const isUploadCanceled = () => Boolean(onProgress?.isCanceled || onProgress?.abortController?.signal.aborted);
+            if (isUploadCanceled()) {
+              throw new Error('上传已取消');
+            }
+
             let videoMeta: { poster?: Blob; width?: number; height?: number; duration?: number } = {};
             if (isVideo || (isGifFile && rawMime.startsWith('video/'))) {
               videoMeta = await captureVideoPoster(blob);
+            }
+
+            if (isUploadCanceled()) {
+              throw new Error('上传已取消');
             }
 
             reportProgress(0.05);
@@ -2488,6 +2532,9 @@ export async function dispatchFdbMethod(
               (pct) => reportProgress(0.05 + pct * 0.88),
               onProgress?.abortController?.signal,
             );
+            if (isUploadCanceled()) {
+              throw new Error('上传已取消');
+            }
             reportProgress(0.95);
 
             payload.file_id = uploaded.file_id;
@@ -2546,6 +2593,11 @@ export async function dispatchFdbMethod(
           }
         }
 
+        // Guard: NEVER proceed to send message if the user canceled the upload!
+        if (onProgress?.isCanceled || onProgress?.abortController?.signal.aborted) {
+          throw new Error('上传已取消');
+        }
+
         // Support Scheduled Messages when `scheduledAt` is specified
         if (isScheduled) {
           const sendAtIso = new Date(Number(p.scheduledAt) * 1000).toISOString();
@@ -2600,10 +2652,22 @@ export async function dispatchFdbMethod(
           return undefined;
         }
 
-        const clientRand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
-          : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-        const clientMessageId = `web_${clientRand}`;
+        // Idempotent retry: reuse clientMsgId when retrying the same failed localMessage!
+        const retryKey = localMessageArg?.id ? `${chat.id}:${localMessageArg.id}` : '';
+        let clientMessageId = (retryKey ? retryClientMsgIdMap.get(retryKey) : undefined) || '';
+        if (!clientMessageId) {
+          const clientRand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+            : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          clientMessageId = `web_${clientRand}`;
+          if (retryKey) {
+            retryClientMsgIdMap.set(retryKey, clientMessageId);
+            if (retryClientMsgIdMap.size > 500) {
+              const oldest = retryClientMsgIdMap.keys().next().value;
+              if (oldest !== undefined) retryClientMsgIdMap.delete(oldest);
+            }
+          }
+        }
         if (!payload.message_id) {
           payload.message_id = clientMessageId;
         }
@@ -2631,6 +2695,10 @@ export async function dispatchFdbMethod(
 
           if (!sendRes?.message) {
             throw new Error('服务端未确认消息发送');
+          }
+
+          if (retryKey) {
+            retryClientMsgIdMap.delete(retryKey);
           }
 
           const msgWithTgId: GoAuditMessage = sendRes.tg_msg_id && !sendRes.message.tg_msg_id
@@ -2678,8 +2746,20 @@ export async function dispatchFdbMethod(
           fdbClient.clearPendingClientMsg(clientMessageId);
         }
       } catch (err: any) {
+        const isCanceled = Boolean(
+          onProgress?.isCanceled
+          || onProgress?.abortController?.signal.aborted
+          || String(err?.message || '') === '上传已取消',
+        );
+        if (isCanceled) {
+          if (localMessageArg?.id) {
+            retryClientMsgIdMap.delete(`${chat.id}:${localMessageArg.id}`);
+          }
+          return undefined;
+        }
         // eslint-disable-next-line no-console
         console.warn('[FaDianBao] sendMessage failed:', err);
+        fdbClient.recordDiagnosticError('sendMessage', String(err?.message || err || 'send_failed'));
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
         const isPolicyRejection = errCode === 'USER_MUTED'
           || errCode === 'ACCOUNT_FROZEN'
@@ -3400,26 +3480,116 @@ export async function dispatchFdbMethod(
 
       if (!targetUrl) return undefined;
 
-      const headerMap: Record<string, string> = {};
       const normalizedServerBase = normalizeBaseUrl(getServerBaseUrl());
-      const isSameApiOrigin = Boolean(normalizedServerBase && targetUrl.startsWith(normalizedServerBase));
-      if (isSameApiOrigin && fdbClient.token) {
-        headerMap.Authorization = `Bearer ${fdbClient.token}`;
-      }
       const rangeStart = typeof p?.start === 'number' && p.start >= 0 ? Math.floor(p.start) : undefined;
       const rangeEnd = typeof p?.end === 'number' && p.end >= 0 ? Math.floor(p.end) : undefined;
-      if (rangeStart !== undefined) {
-        // CRITICAL (Module 6): Service Worker already passes inclusive Range end (`start + partSize - 1`)
-        const inclusiveEnd = rangeEnd !== undefined && rangeEnd >= rangeStart ? rangeEnd : '';
-        headerMap.Range = `bytes=${rangeStart}-${inclusiveEnd}`;
-      }
+      const rangeHeaderValue = rangeStart !== undefined
+        ? `bytes=${rangeStart}-${rangeEnd !== undefined && rangeEnd >= rangeStart ? rangeEnd : ''}`
+        : undefined;
 
-      // Build fallback URL (stripping only expired sig/exp while keeping variant v) for authenticated 403 retry
-      const stripExpiredSig = (rawUrl: string): string | undefined => {
-        if (!isSameApiOrigin || !fdbClient.token || !rawUrl.includes('/api/v1/media/')) return undefined;
+      const expectedLowerMime = String(mimeType || '').toLowerCase();
+      const isImageOrThumb = isThumbSizeLookup
+        || expectedLowerMime.startsWith('image/')
+        || baseKey.startsWith('avatar')
+        || baseKey.startsWith('photo');
+      const attemptTimeoutMs = isImageOrThumb ? 12_000 : 25_000;
+
+      const isDirtyHtmlPayload = (respContentType: string, dataBuf: ArrayBuffer): boolean => {
+        const ct = String(respContentType || '').trim().toLowerCase();
+        if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+          return true;
+        }
+        if (mediaFormat !== ApiMediaFormat.Text && !expectedLowerMime.includes('svg') && dataBuf.byteLength >= 5) {
+          const headBytes = new Uint8Array(dataBuf, 0, Math.min(96, dataBuf.byteLength));
+          const headText = new TextDecoder('utf-8', { fatal: false }).decode(headBytes).trimStart().toLowerCase();
+          if (
+            headText.startsWith('<!doctype html')
+            || headText.startsWith('<html')
+            || headText.startsWith('<head')
+            || headText.startsWith('<script')
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const validateAndExtractMedia = (
+        status: number,
+        respContentType: string,
+        contentRangeHeader: string | null | undefined,
+        contentLengthHeader: number,
+        dataBuf: ArrayBuffer,
+      ): { buf: ArrayBuffer; detectedMime: string; fullSize: number } | { rejectReason: string } => {
+        if (status !== 200 && status !== 206) {
+          return { rejectReason: `http_${status}` };
+        }
+        if (!dataBuf || dataBuf.byteLength === 0) {
+          return { rejectReason: 'empty_body' };
+        }
+        if (isDirtyHtmlPayload(respContentType, dataBuf)) {
+          return { rejectReason: 'dirty_html_waf' };
+        }
+
+        let computedFullSize = dataBuf.byteLength;
+        if (status === 206) {
+          if (!contentRangeHeader) {
+            return { rejectReason: 'missing_content_range' };
+          }
+          const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRangeHeader.trim());
+          if (!crMatch) {
+            return { rejectReason: 'malformed_content_range' };
+          }
+          const crStart = Number(crMatch[1]);
+          const crEnd = Number(crMatch[2]);
+          const crTotal = crMatch[3] === '*' ? undefined : Number(crMatch[3]);
+          if (
+            !Number.isFinite(crStart)
+            || !Number.isFinite(crEnd)
+            || crEnd < crStart
+            || (crTotal !== undefined && (!Number.isFinite(crTotal) || crTotal <= crEnd))
+          ) {
+            return { rejectReason: 'invalid_content_range_bounds' };
+          }
+          if (rangeStart !== undefined && crStart !== rangeStart) {
+            return { rejectReason: 'content_range_start_mismatch' };
+          }
+          const expectedSliceLen = crEnd - crStart + 1;
+          if (dataBuf.byteLength < expectedSliceLen) {
+            return { rejectReason: 'truncated_range_body' };
+          }
+          computedFullSize = crTotal ?? Math.max(crEnd + 1, dataBuf.byteLength);
+        } else {
+          if (Number.isFinite(contentLengthHeader) && contentLengthHeader > 0 && dataBuf.byteLength < contentLengthHeader) {
+            return { rejectReason: 'truncated_body' };
+          }
+          if (Number.isFinite(contentLengthHeader) && contentLengthHeader > computedFullSize) {
+            computedFullSize = contentLengthHeader;
+          }
+        }
+
+        // Never overwrite a real response Content-Type with expected MIME to disguise error payloads
+        const cleanRespCt = String(respContentType || '').split(';')[0].trim().toLowerCase();
+        const isGenericRespCt = !cleanRespCt || cleanRespCt === 'application/octet-stream' || cleanRespCt === 'binary/octet-stream';
+        const finalMime = isGenericRespCt
+          ? (mimeType || respContentType || 'application/octet-stream')
+          : respContentType;
+
+        return {
+          buf: dataBuf,
+          detectedMime: finalMime,
+          fullSize: computedFullSize,
+        };
+      };
+
+      // Fix stripExpiredSig so it works whether original URL was on a CDN origin OR the API origin!
+      const stripExpiredSigToOrigin = (rawUrl: string): string | undefined => {
+        if (!normalizedServerBase || !rawUrl.includes('/api/v1/media/')) return undefined;
         try {
-          const parsed = new URL(rawUrl);
-          if (!parsed.searchParams.has('sig') && !parsed.searchParams.has('exp')) return undefined;
+          const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : normalizedServerBase);
+          const originParsed = new URL(normalizedServerBase);
+          parsed.protocol = originParsed.protocol;
+          parsed.host = originParsed.host;
           parsed.searchParams.delete('sig');
           parsed.searchParams.delete('exp');
           return parsed.toString();
@@ -3428,65 +3598,182 @@ export async function dispatchFdbMethod(
         }
       };
 
-      const attemptUrls = [targetUrl];
-      const fallbackAuthUrl = stripExpiredSig(targetUrl);
+      type MediaAttempt = { url: string; isCdn: boolean; attachAuth: boolean };
+      const attempts: MediaAttempt[] = [];
+      const seenUrls = new Set<string>();
+      const pushAttempt = (attempt: MediaAttempt) => {
+        if (!attempt.url || seenUrls.has(attempt.url)) return;
+        seenUrls.add(attempt.url);
+        attempts.push(attempt);
+      };
 
-      let buf: ArrayBuffer | undefined;
-      let detectedMime = mimeType || 'application/octet-stream';
-      let fullSize = 0;
+      const isMediaApiPath = targetUrl.includes('/api/v1/media/') || targetUrl.includes('/oss-media/');
+      const isSignedQuery = /[?&]sig=/.test(targetUrl);
+      const isTargetSameApiOrigin = Boolean(normalizedServerBase && targetUrl.startsWith(normalizedServerBase));
 
-      for (let idx = 0; idx < attemptUrls.length && !buf; idx += 1) {
-        const reqUrl = attemptUrls[idx];
-        let gotForbidden = false;
-
-        if (isTauriRuntime() && /^https?:\/\//i.test(reqUrl)) {
-          const nativeRes = await invokeTauriNativeBinary({
-            url: reqUrl,
-            method: 'GET',
-            headers: headerMap,
-            timeoutMs: 30000,
-          }).catch(() => undefined);
-          if (nativeRes && (nativeRes.status === 200 || nativeRes.status === 206)) {
-            buf = nativeRes.buffer;
-            detectedMime = mimeType || nativeRes.contentType || 'application/octet-stream';
-            fullSize = buf.byteLength;
-            if (nativeRes.contentRange) {
-              const match = nativeRes.contentRange.match(/\/(\d+)$/);
-              if (match) fullSize = Number(match[1]);
-            } else if (nativeRes.contentLength && nativeRes.contentLength > fullSize) {
-              fullSize = nativeRes.contentLength;
-            }
-          } else if (nativeRes && nativeRes.status === 403) {
-            gotForbidden = true;
+      if (isMediaApiPath && isSignedQuery) {
+        // 1) Try every healthy CDN host from media_cdn_urls[] in priority order
+        const healthyCdns = getHealthyMediaCdnUrls();
+        if (!isTargetSameApiOrigin && isKnownMediaCdnUrl(targetUrl)) {
+          const targetHostHealthy = healthyCdns.some((c) => targetUrl.startsWith(c));
+          if (targetHostHealthy) {
+            pushAttempt({ url: targetUrl, isCdn: true, attachAuth: false });
           }
         }
-
-        if (!buf) {
-          const headers = new Headers(headerMap);
-          const res = await fetch(reqUrl, { headers });
-          if (res.ok || res.status === 206) {
-            buf = await res.arrayBuffer();
-            detectedMime = mimeType || res.headers.get('Content-Type') || 'application/octet-stream';
-            fullSize = buf.byteLength;
-            const contentRange = res.headers.get('Content-Range');
-            if (contentRange) {
-              const match = contentRange.match(/\/(\d+)$/);
-              if (match) fullSize = Number(match[1]);
-            } else {
-              const cl = Number(res.headers.get('Content-Length') || 0);
-              if (cl > fullSize) fullSize = cl;
-            }
-          } else if (res.status === 403) {
-            gotForbidden = true;
+        for (const cdnBase of healthyCdns) {
+          const swapped = swapUrlOrigin(targetUrl, cdnBase);
+          if (swapped) {
+            pushAttempt({ url: swapped, isCdn: true, attachAuth: false });
           }
         }
+        if (!isTargetSameApiOrigin && !isKnownMediaCdnUrl(targetUrl)) {
+          pushAttempt({ url: targetUrl, isCdn: true, attachAuth: false });
+        }
+      } else {
+        pushAttempt({
+          url: targetUrl,
+          isCdn: !isTargetSameApiOrigin && /^https?:\/\//i.test(targetUrl),
+          attachAuth: isTargetSameApiOrigin,
+        });
+      }
 
-        if (!buf && gotForbidden && idx === 0 && fallbackAuthUrl) {
-          attemptUrls.push(fallbackAuthUrl);
+      // 2) Origin fallback (keeps signed path if same-origin, plus authenticated sig-stripped URL for 403/401 or CDN outage)
+      if (isMediaApiPath && normalizedServerBase && targetUrl.includes('/api/v1/media/')) {
+        const originAuthUrl = stripExpiredSigToOrigin(targetUrl);
+        if (originAuthUrl && fdbClient.token) {
+          pushAttempt({ url: originAuthUrl, isCdn: false, attachAuth: true });
+        } else {
+          const originSignedUrl = swapUrlOrigin(targetUrl, normalizedServerBase);
+          if (originSignedUrl) {
+            pushAttempt({ url: originSignedUrl, isCdn: false, attachAuth: Boolean(fdbClient.token) });
+          }
         }
       }
 
-      if (!buf) return undefined;
+      let validResult: { buf: ArrayBuffer; detectedMime: string; fullSize: number } | undefined;
+      let skipRemainingCdnsForExpiredSig = false;
+
+      for (let idx = 0; idx < attempts.length && !validResult; idx += 1) {
+        const attempt = attempts[idx];
+        if (onProgress?.isCanceled || onProgress?.abortController?.signal.aborted) {
+          return undefined;
+        }
+        if (skipRemainingCdnsForExpiredSig && attempt.isCdn) {
+          continue;
+        }
+
+        const headerMap: Record<string, string> = {};
+        if (attempt.attachAuth && fdbClient.token && normalizedServerBase && attempt.url.startsWith(normalizedServerBase)) {
+          headerMap.Authorization = `Bearer ${fdbClient.token}`;
+        }
+        if (rangeHeaderValue) {
+          headerMap.Range = rangeHeaderValue;
+        }
+
+        if (isTauriRuntime() && /^https?:\/\//i.test(attempt.url)) {
+          const nativeRes = await invokeTauriNativeBinary({
+            url: attempt.url,
+            method: 'GET',
+            headers: headerMap,
+            timeoutMs: attemptTimeoutMs,
+          }).catch(() => undefined);
+          if (nativeRes) {
+            const check = validateAndExtractMedia(
+              nativeRes.status,
+              nativeRes.contentType || '',
+              nativeRes.contentRange,
+              Number(nativeRes.contentLength || 0),
+              nativeRes.buffer,
+            );
+            if ('buf' in check) {
+              validResult = check;
+              if (attempt.isCdn) recordMediaCdnSuccess(attempt.url);
+              break;
+            }
+            if (nativeRes.status === 401 || nativeRes.status === 403) {
+              if (attempt.isCdn) {
+                skipRemainingCdnsForExpiredSig = true;
+              }
+              continue;
+            }
+            if (attempt.isCdn) {
+              recordMediaCdnFailure(attempt.url, check.rejectReason);
+              fdbClient.recordDiagnosticError('media_cdn', `tauri ${check.rejectReason}`);
+              continue;
+            }
+          }
+        }
+
+        const controller = new AbortController();
+        const timeoutHandle = typeof window !== 'undefined'
+          ? window.setTimeout(() => controller.abort(), attemptTimeoutMs)
+          : setTimeout(() => controller.abort(), attemptTimeoutMs);
+        const onOuterAbort = () => controller.abort();
+        onProgress?.abortController?.signal.addEventListener('abort', onOuterAbort, { once: true });
+
+        try {
+          const headers = new Headers(headerMap);
+          const res = await fetch(attempt.url, {
+            headers,
+            signal: controller.signal,
+          });
+          if (res.status === 401 || res.status === 403) {
+            if (attempt.isCdn) {
+              skipRemainingCdnsForExpiredSig = true;
+            }
+            continue;
+          }
+          if (res.status !== 200 && res.status !== 206) {
+            if (attempt.isCdn) {
+              recordMediaCdnFailure(attempt.url, `http_${res.status}`);
+              fdbClient.recordDiagnosticError('media_cdn', `http_${res.status}`);
+            }
+            continue;
+          }
+          const respCt = res.headers.get('Content-Type') || '';
+          const lowerRespCt = respCt.toLowerCase();
+          // Reject HTML WAF/challenge pages BEFORE reading/buffering full body
+          if (lowerRespCt.includes('text/html') || lowerRespCt.includes('application/xhtml+xml')) {
+            if (attempt.isCdn) {
+              recordMediaCdnFailure(attempt.url, 'dirty_html_waf');
+              fdbClient.recordDiagnosticError('media_cdn', 'dirty_html_waf');
+            }
+            continue;
+          }
+          const dataBuf = await res.arrayBuffer();
+          const check = validateAndExtractMedia(
+            res.status,
+            respCt,
+            res.headers.get('Content-Range'),
+            Number(res.headers.get('Content-Length') || 0),
+            dataBuf,
+          );
+          if ('buf' in check) {
+            validResult = check;
+            if (attempt.isCdn) recordMediaCdnSuccess(attempt.url);
+            break;
+          }
+          if (attempt.isCdn) {
+            recordMediaCdnFailure(attempt.url, check.rejectReason);
+            fdbClient.recordDiagnosticError('media_cdn', check.rejectReason);
+          }
+        } catch (err: any) {
+          if (onProgress?.isCanceled || onProgress?.abortController?.signal.aborted) {
+            return undefined;
+          }
+          const reason = err?.name === 'AbortError' ? 'timeout' : (err?.message || 'network_error');
+          if (attempt.isCdn) {
+            recordMediaCdnFailure(attempt.url, reason);
+            fdbClient.recordDiagnosticError('media_cdn', reason);
+          }
+        } finally {
+          clearTimeout(timeoutHandle);
+          onProgress?.abortController?.signal.removeEventListener('abort', onOuterAbort);
+        }
+      }
+
+      if (!validResult) return undefined;
+      const { buf, detectedMime, fullSize } = validResult;
 
       if (mediaFormat === ApiMediaFormat.Text) {
         return {
@@ -5296,7 +5583,9 @@ export async function dispatchFdbMethod(
       }
 
       const apiBase = getServerBaseUrl();
-      const routeConfig = resolveMiniAppRoutes(app, targetUrl, apiBase, fdbClient.token);
+      const routeConfig = resolveMiniAppRoutes(app, targetUrl, apiBase, {
+        adminProxyToken: app?.visibility === 'admin_only' ? fdbClient.token : undefined,
+      });
       const resolvedUrl = routeConfig.initialRoute.url || targetUrl;
       const isSameOrigin = Boolean(routeConfig.initialRoute.isSameOrigin);
 

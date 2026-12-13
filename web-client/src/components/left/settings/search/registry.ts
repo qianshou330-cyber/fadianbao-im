@@ -45,8 +45,6 @@ const PRIVACY_VISIBILITY_SCREENS: [SettingsScreens, RegularLangKey][] = [
   [SettingsScreens.PrivacyProfilePhoto, 'PrivacyProfilePhotoTitle'],
   [SettingsScreens.PrivacyBio, 'PrivacyBioTitle'],
   [SettingsScreens.PrivacyBirthday, 'PrivacyBirthdayTitle'],
-  [SettingsScreens.PrivacyGifts, 'PrivacyGiftsTitle'],
-  [SettingsScreens.PrivacySavedMusic, 'PrivacyMusicTitle'],
   [SettingsScreens.PrivacyForwarding, 'PrivacyForwardsTitle'],
   [SettingsScreens.PrivacyPhoneCall, 'WhoCanCallMe'],
   [SettingsScreens.PrivacyVoiceMessages, 'PrivacyVoiceMessagesTitle'],
@@ -196,21 +194,6 @@ export const SETTINGS_SEARCH_SECTIONS: SettingsSearchSection[] = [
     screenWhen: { flag: 'hasPassword', screen: SettingsScreens.TwoFaEnabled },
   },
   {
-    screen: SettingsScreens.Passkeys,
-    parent: SettingsScreens.Privacy,
-    titleKey: 'SettingsPasskeyTitle',
-    aliasKey: 'SettingsItemPrivacyPasskeys',
-    keywordsKey: 'SettingsKeywordsPasskeys',
-    requires: 'hasPasskeys',
-  },
-  {
-    screen: SettingsScreens.ActiveWebsites,
-    parent: SettingsScreens.Privacy,
-    titleKey: 'OtherWebSessions',
-    aliasKey: 'PrivacySettingsWebSessions',
-    requires: 'hasWebSessions',
-  },
-  {
     screen: SettingsScreens.AutoDeleteMessages,
     parent: SettingsScreens.Privacy,
     titleKey: 'AutoDeleteMessages',
@@ -244,16 +227,6 @@ export const SETTINGS_SEARCH_SECTIONS: SettingsSearchSection[] = [
     titleKey: 'PrivacyBirthday',
   },
   {
-    screen: SettingsScreens.PrivacyGifts,
-    parent: SettingsScreens.Privacy,
-    titleKey: 'PrivacyGifts',
-  },
-  {
-    screen: SettingsScreens.PrivacySavedMusic,
-    parent: SettingsScreens.Privacy,
-    titleKey: 'PrivacyMusic',
-  },
-  {
     screen: SettingsScreens.PrivacyForwarding,
     parent: SettingsScreens.Privacy,
     titleKey: 'PrivacyForwards',
@@ -269,11 +242,6 @@ export const SETTINGS_SEARCH_SECTIONS: SettingsSearchSection[] = [
     titleKey: 'PrivacyVoiceMessages',
   },
   {
-    screen: SettingsScreens.PrivacyMessages,
-    parent: SettingsScreens.Privacy,
-    titleKey: 'PrivacyMessages',
-  },
-  {
     screen: SettingsScreens.PrivacyGroupChats,
     parent: SettingsScreens.Privacy,
     titleKey: 'AutodownloadGroupChats',
@@ -286,7 +254,7 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
   }),
 
   ...buildEntries(SettingsScreens.EditProfile, [
-    'FirstName', 'LastName', 'UserBio', 'SettingsBirthday', 'Username', 'PersonalChannelTitle',
+    'FirstName', 'LastName', 'UserBio', 'SettingsBirthday', 'Username',
   ]),
 
   ...buildEntries(SettingsScreens.KeyboardShortcuts, [
@@ -346,30 +314,18 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     'ShowTranslateButton', 'ShowTranslateChatButton', 'LocalizationInterfaceLanguage',
   ]),
 
-  ...buildEntries(SettingsScreens.Folders, ['ShowFolderTags']),
   ...buildEntries(SettingsScreens.Folders, ['TabsPosition', 'TabsPositionLeft', 'TabsPositionTop'], {
     requires: 'isDesktopLayout',
   }),
 
-  ...buildEntries(SettingsScreens.ActiveSessions, ['TerminateOldSessionHeader', 'IfInactiveFor']),
   ...buildEntries(SettingsScreens.ActiveSessions, ['AuthSessionsCurrentSession'], { requires: 'areSessionsLoaded' }),
   ...buildEntries(SettingsScreens.ActiveSessions, ['TerminateAllSessions'], { requires: 'hasOtherSessions' }),
-  ...buildEntries(SettingsScreens.ActiveWebsites, ['WebSessionsTitle', 'AuthSessionsLogOutApplications']),
 
   ...buildEntries(SettingsScreens.Privacy, [
     'PrivacyTitle', 'SettingsWindowSystem', 'SettingsTitleChatName',
   ]),
   ...buildEntries(SettingsScreens.Privacy, ['SettingsSensitiveTitle', 'SettingsSensitiveDisableFiltering'], {
     requires: 'canChangeSensitive',
-  }),
-  ...buildEntries(SettingsScreens.Privacy, ['NewChatsFromNonContacts'], {
-    requires: 'canDisplayAutoarchiveSetting',
-  }),
-  ...buildEntries(SettingsScreens.Privacy, ['ArchiveAndMute'], {
-    requires: 'canDisplayAutoarchiveSetting', keywordsKey: 'SettingsKeywordsArchiveAndMute',
-  }),
-  ...buildEntries(SettingsScreens.Privacy, ['SettingsItemPrivacyPasskeys'], {
-    requires: 'arePasskeysAvailable', keywordsKey: 'SettingsKeywordsPasskeys',
   }),
 
   ...PRIVACY_VISIBILITY_SCREENS.flatMap(([screen, titleKey]) => [
@@ -391,7 +347,6 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     'PasscodeAutoLockDisabled', 'PasscodeAutoLock1Min', 'PasscodeAutoLock5Min', 'PasscodeAutoLock30Min',
     'PasscodeAutoLock1Hour',
   ], { requires: 'hasPasscode' }),
-  ...buildEntries(SettingsScreens.PasscodeEnabled, ['PasscodePasskeyTitle'], { requires: 'canUnlockWithPasskey' }),
 ];
 
 function buildEntries(

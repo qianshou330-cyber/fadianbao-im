@@ -16,6 +16,7 @@ import {
   selectChat, selectChatMessage, selectPeerAvatarPhoto, selectTabState, selectUser, selectUserFullInfo,
 } from '../../../global/selectors';
 import { selectCurrentLimit } from '../../../global/selectors/limits';
+import { isImeEvent } from '../../../util/ime';
 import { formatDateTime } from '../../../util/localization/dateFormat';
 import { NEXT_ARROW_REPLACEMENT } from '../../../util/localization/format';
 import { throttle } from '../../../util/schedulers';
@@ -350,7 +351,7 @@ const SettingsEditProfile = ({
   });
 
   const handleNameKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter' || e.isComposing || !isSaveButtonShown || isLoading) return;
+    if (e.key !== 'Enter' || isImeEvent(e) || !isSaveButtonShown || isLoading) return;
 
     e.preventDefault();
     handleProfileSave();
@@ -486,38 +487,6 @@ const SettingsEditProfile = ({
             onEditUsername={setEditableUsername}
           />
         )}
-
-        <Island>
-          {personalChannel ? (
-            <div
-              className={styles.personalChannelItem}
-              data-settings-anchor="PersonalChannelTitle"
-              onClick={handlePersonalChannelPickerOpen}
-            >
-              <Chat
-                chatId={personalChannel.id}
-                orderDiff={0}
-                shiftDiff={0}
-                animationType={ChatAnimationTypes.None}
-                isPreview
-                previewMessageId={personalChannelId === currentPersonalChannelId
-                  ? currentPersonalChannelMessageId : undefined}
-              />
-            </div>
-          ) : (
-            <Row
-              before={<RowIcon name="megaphone-filled" color="orange" />}
-              title={lang('PersonalChannelTitle')}
-              subtitle={lang('PersonalChannelAddHint')}
-              dividerInset={RowDividerInset.IconCompact}
-              disabled={personalChannelIds === undefined}
-              onClick={handlePersonalChannelPickerOpen}
-            />
-          )}
-        </Island>
-        <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
-          {lang('PersonalChannelDescription')}
-        </IslandDescription>
       </Surface>
 
       <FloatingActionButton

@@ -45,7 +45,8 @@ body {
 }
 
 .telegram-logo {
-  background-image: url('./icon.webp');
+  border-radius: 20px;
+  background-image: url('../fadianbao-logo.png');
 }
 
 .apple-logo {

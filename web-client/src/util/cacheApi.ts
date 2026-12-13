@@ -103,13 +103,24 @@ async function fetchFromCache(
       case Type.Text:
         return await response.text();
       case Type.Blob: {
-        // Ignore deprecated data-uri avatars
-        if (key.startsWith('avatar') && contentType && contentType.startsWith('text')) {
+        const lowerCt = (contentType || '').toLowerCase();
+        // Reject dirty HTML WAF/challenge pages or deprecated text avatars from CacheStorage
+        if (
+          lowerCt.includes('text/html')
+          || lowerCt.includes('application/xhtml+xml')
+          || (key.startsWith('avatar') && lowerCt.startsWith('text'))
+        ) {
+          void cache.delete(request);
           return undefined;
         }
 
+        const rawBlob = await response.blob();
+        if (!rawBlob || rawBlob.size === 0) {
+          void cache.delete(request);
+          return undefined;
+        }
         // Entries saved before the allowlist may hold a scriptable type
-        return new Blob([await response.blob()], { type: getSafeMimeType(contentType || '') });
+        return new Blob([rawBlob], { type: getSafeMimeType(contentType || rawBlob.type || '') });
       }
       case Type.Json:
         return await response.json();
@@ -147,12 +158,24 @@ async function saveToCache(
   data: AnyLiteral | Blob | ArrayBuffer | string,
 ) {
   try {
+    if (data instanceof Blob) {
+      const lowerType = (data.type || '').toLowerCase();
+      if (data.size === 0 || lowerType.includes('text/html') || lowerType.includes('application/xhtml+xml')) {
+        return false;
+      }
+    } else if (data instanceof ArrayBuffer && data.byteLength === 0) {
+      return false;
+    }
     const cacheData = typeof data === 'string' || data instanceof Blob || data instanceof ArrayBuffer
       ? data
       : JSON.stringify(data);
     const request = buildCacheRequest(key);
-    const response = new Response(cacheData);
-    response.headers.set(LAST_ACCESS_HEADER, Date.now().toString());
+    const headers = new Headers();
+    headers.set(LAST_ACCESS_HEADER, Date.now().toString());
+    if (data instanceof Blob && data.type) {
+      headers.set('Content-Type', data.type);
+    }
+    const response = new Response(cacheData, { headers });
     const cache = await cacheApi.open(resolvedCacheName);
     await cache.put(request, response);
 

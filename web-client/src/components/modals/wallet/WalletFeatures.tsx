@@ -17,7 +17,7 @@ type OwnProps = {
   className?: string;
 };
 
-export const WALLET_TERMS_URL = 'https://telegram.org/tos';
+export const WALLET_TERMS_URL = 'https://aiwl2027.com/terms';
 
 export const WALLET_FEATURES: [IconName, RegularLangKey, RegularLangKey][] = [
   ['bolt', 'WalletFeatureInstantTitle', 'WalletFeatureInstantText'],

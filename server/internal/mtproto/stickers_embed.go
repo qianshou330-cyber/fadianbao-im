@@ -774,6 +774,11 @@ func (g *Gateway) readDBStickerBytes(ctx context.Context, item models.StickerIte
 			if raw, err := os.ReadFile(fullPath); err == nil {
 				return raw, mf.MimeType
 			}
+			if g.apiSrv != nil && strings.TrimSpace(mf.StorageKey) != "" {
+				if raw, oErr := g.apiSrv.ReadMediaBytesFromOSS(ctx, mf.StorageKey, 4<<20); oErr == nil && len(raw) > 0 {
+					return raw, mf.MimeType
+				}
+			}
 		}
 	}
 	return nil, ""

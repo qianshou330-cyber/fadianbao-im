@@ -107,6 +107,7 @@ func ComputeMediaMAC(secret, fileID, variant string, exp int64) string {
 }
 
 func computeMediaMAC(secret, fileID, variant string, exp int64) string {
+	variant = normalizeMediaVariant(variant)
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte("fdb-media:"))
 	_, _ = mac.Write([]byte(fileID))
@@ -119,18 +120,32 @@ func computeMediaMAC(secret, fileID, variant string, exp int64) string {
 }
 
 func (s *Server) mediaBaseURL() string {
-	if b := strings.TrimRight(strings.TrimSpace(s.cfg.MediaCDNBaseURL), "/"); b != "" {
-		return b
+	if s != nil {
+		if b, _, _ := s.EffectiveMediaCDNConfig(context.Background()); b != "" {
+			return b
+		}
+		return strings.TrimRight(strings.TrimSpace(s.cfg.PublicAPIURL), "/")
 	}
-	return strings.TrimRight(strings.TrimSpace(s.cfg.PublicAPIURL), "/")
+	return ""
 }
 
-// SignMediaURL generates a 7-day quantized HMAC-signed CDN media URL for fileID and variant ("", "m", "x", "poster").
+func normalizeMediaVariant(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "orig":
+		return ""
+	case "m", "x", "poster", "raw", "faststart":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return ""
+	}
+}
+
+// SignMediaURL generates a 7-day quantized HMAC-signed CDN media URL for fileID and variant ("", "m", "x", "poster", "raw", "faststart").
 func (s *Server) SignMediaURL(fileID, variant string) string {
 	if s == nil || strings.TrimSpace(fileID) == "" {
 		return ""
 	}
-	return s.signMediaURL(strings.TrimSpace(fileID), variant)
+	return s.signMediaURL(strings.TrimSpace(fileID), normalizeMediaVariant(variant))
 }
 
 // SignMediaURLIfLocal rewrites any local /api/v1/media/{fileID}[/{variant}] URL (signed or unsigned)
@@ -158,15 +173,13 @@ func (s *Server) SignMediaURLIfLocal(rawURL string) string {
 	fid := strings.TrimSpace(parts[0])
 	variant := ""
 	if len(parts) >= 2 {
-		v := strings.ToLower(strings.TrimSpace(parts[1]))
-		if v == "m" || v == "x" || v == "poster" {
-			variant = v
-		}
+		variant = normalizeMediaVariant(parts[1])
 	}
 	return s.signMediaURL(fid, variant)
 }
 
 func (s *Server) signMediaURL(fileID, variant string) string {
+	variant = normalizeMediaVariant(variant)
 	exp := ((time.Now().Unix() / mediaSigBucketSeconds) + 2) * mediaSigBucketSeconds
 	sig := computeMediaMAC(s.cfg.JWTSecret, fileID, variant, exp)
 	base := s.mediaBaseURL() + "/api/v1/media/" + fileID
@@ -185,12 +198,70 @@ func (s *Server) verifyMediaSignature(fileID, variant, expStr, sig string) bool 
 	if err != nil || exp < time.Now().Unix() {
 		return false
 	}
-	expected := computeMediaMAC(s.cfg.JWTSecret, fileID, variant, exp)
-	return hmac.Equal([]byte(expected), []byte(sig))
+	norm := normalizeMediaVariant(variant)
+	expected := computeMediaMAC(s.cfg.JWTSecret, fileID, norm, exp)
+	if hmac.Equal([]byte(expected), []byte(sig)) {
+		return true
+	}
+	// Backward compatibility for any legacy pre-v4.6.4 signatures hashed with literal "orig"
+	if norm == "" {
+		mac := hmac.New(sha256.New, []byte(s.cfg.JWTSecret))
+		_, _ = mac.Write([]byte("fdb-media:" + fileID + ":orig:" + strconv.FormatInt(exp, 10)))
+		legacy := hex.EncodeToString(mac.Sum(nil)[:16])
+		if hmac.Equal([]byte(legacy), []byte(sig)) {
+			return true
+		}
+	}
+	return false
+}
+
+func directOSSObjectURL(cdnBase, relKey string) string {
+	cdnBase = strings.TrimRight(strings.TrimSpace(cdnBase), "/")
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(relKey))), "/")
+	clean = strings.TrimPrefix(clean, "./")
+	if cdnBase == "" || clean == "" || clean == "." || strings.HasPrefix(clean, "..") {
+		return ""
+	}
+	return cdnBase + "/oss-media/" + clean
 }
 
 func (s *Server) populateMediaURLs(mf *models.MediaFile) {
 	if mf == nil {
+		return
+	}
+	cdnBase, _, directOSS := s.EffectiveMediaCDNConfig(context.Background())
+	useDirect := directOSS && mf.OSSSynced && cdnBase != ""
+	if useDirect {
+		primaryKey := mf.StorageKey
+		if mf.FastStartReady && mf.TranscodedKey != "" {
+			primaryKey = mf.TranscodedKey
+		}
+		if u := directOSSObjectURL(cdnBase, primaryKey); u != "" {
+			mf.URL = u
+		} else {
+			mf.URL = s.signMediaURL(mf.FileID, "")
+		}
+		if mf.ThumbKey != "" {
+			if u := directOSSObjectURL(cdnBase, mf.ThumbKey); u != "" {
+				mf.PreviewURL = u
+			} else {
+				mf.PreviewURL = s.signMediaURL(mf.FileID, "m")
+			}
+		}
+		if mf.PreviewKey != "" {
+			if u := directOSSObjectURL(cdnBase, mf.PreviewKey); u != "" {
+				mf.DisplayURL = u
+			} else {
+				mf.DisplayURL = s.signMediaURL(mf.FileID, "x")
+			}
+		}
+		if mf.PosterKey != "" {
+			if u := directOSSObjectURL(cdnBase, mf.PosterKey); u != "" {
+				mf.PosterURL = u
+			} else {
+				mf.PosterURL = s.signMediaURL(mf.FileID, "poster")
+			}
+		}
 		return
 	}
 	mf.URL = s.signMediaURL(mf.FileID, "")
@@ -202,6 +273,32 @@ func (s *Server) populateMediaURLs(mf *models.MediaFile) {
 	}
 	if mf.PosterKey != "" {
 		mf.PosterURL = s.signMediaURL(mf.FileID, "poster")
+	}
+}
+
+// PopulateMediaDerivativeSizes fills ThumbSizeBytes/PreviewSizeBytes/PosterSizeBytes from disk when present.
+func PopulateMediaDerivativeSizes(mediaDir string, mf *models.MediaFile) {
+	if mf == nil || strings.TrimSpace(mediaDir) == "" {
+		return
+	}
+	statKey := func(rel string) int64 {
+		rel = strings.TrimSpace(rel)
+		if rel == "" {
+			return 0
+		}
+		if st, err := os.Stat(filepath.Join(mediaDir, filepath.FromSlash(rel))); err == nil && !st.IsDir() && st.Size() > 0 {
+			return st.Size()
+		}
+		return 0
+	}
+	if sz := statKey(mf.ThumbKey); sz > 0 {
+		mf.ThumbSizeBytes = sz
+	}
+	if sz := statKey(mf.PreviewKey); sz > 0 {
+		mf.PreviewSizeBytes = sz
+	}
+	if sz := statKey(mf.PosterKey); sz > 0 {
+		mf.PosterSizeBytes = sz
 	}
 }
 
@@ -370,16 +467,93 @@ func encodeJPEGBytes(img image.Image, quality int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// generateImagePyramid decodes an uploaded image and writes atomic m (480px) & x (1280px) JPEGs
-// plus a ~600B 32px Base64 micro-thumbnail data URI for 0ms progressive blur-up rendering.
-func generateImagePyramid(srcPath, mediaDir, blobBaseRel string) (thumbKey, previewKey, thumbDataURI string, width, height int, ok bool) {
+func isWebPMagic(data []byte) bool {
+	return len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+}
+
+func decodeImageFileWithWebPFallback(srcPath string) (image.Image, error) {
 	f, err := os.Open(srcPath)
 	if err != nil {
-		return "", "", "", 0, 0, false
+		return nil, err
 	}
-	defer f.Close()
+	img, _, decErr := image.Decode(f)
+	_ = f.Close()
+	if decErr == nil {
+		return img, nil
+	}
+	// Fallback for WebP (and HEIF/AVIF) when ffmpeg is available on host.
+	hdr := make([]byte, 16)
+	if rf, oErr := os.Open(srcPath); oErr == nil {
+		n, _ := io.ReadFull(rf, hdr)
+		_ = rf.Close()
+		hdr = hdr[:n]
+	}
+	if !isWebPMagic(hdr) && !strings.EqualFold(filepath.Ext(srcPath), ".webp") {
+		return nil, decErr
+	}
+	ffmpegBin, lErr := exec.LookPath("ffmpeg")
+	if lErr != nil || ffmpegBin == "" {
+		return nil, decErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, rErr := exec.CommandContext(ctx, ffmpegBin,
+		"-v", "error",
+		"-i", srcPath,
+		"-vframes", "1",
+		"-f", "image2pipe",
+		"-vcodec", "png",
+		"-",
+	).Output()
+	if rErr != nil || len(out) == 0 {
+		return nil, decErr
+	}
+	img2, _, err2 := image.Decode(bytes.NewReader(out))
+	if err2 != nil {
+		return nil, decErr
+	}
+	return img2, nil
+}
 
-	img, _, err := image.Decode(f)
+func decodeImageBytesWithWebPFallback(raw []byte) (image.Image, error) {
+	img, _, decErr := image.Decode(bytes.NewReader(raw))
+	if decErr == nil {
+		return img, nil
+	}
+	if !isWebPMagic(raw) {
+		return nil, decErr
+	}
+	ffmpegBin, lErr := exec.LookPath("ffmpeg")
+	if lErr != nil || ffmpegBin == "" {
+		return nil, decErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegBin,
+		"-v", "error",
+		"-f", "webp_pipe",
+		"-i", "pipe:0",
+		"-vframes", "1",
+		"-f", "image2pipe",
+		"-vcodec", "png",
+		"-",
+	)
+	cmd.Stdin = bytes.NewReader(raw)
+	out, rErr := cmd.Output()
+	if rErr != nil || len(out) == 0 {
+		return nil, decErr
+	}
+	img2, _, err2 := image.Decode(bytes.NewReader(out))
+	if err2 != nil {
+		return nil, decErr
+	}
+	return img2, nil
+}
+
+// generateImagePyramid decodes an uploaded image (including WebP via ffmpeg fallback) and writes atomic
+// m (480px) & x (1280px) JPEGs plus a ~600B 32px Base64 micro-thumbnail data URI for 0ms progressive blur-up rendering.
+func generateImagePyramid(srcPath, mediaDir, blobBaseRel string) (thumbKey, previewKey, thumbDataURI string, width, height int, ok bool) {
+	img, err := decodeImageFileWithWebPFallback(srcPath)
 	if err != nil {
 		return "", "", "", 0, 0, false
 	}
@@ -427,7 +601,7 @@ func generateImagePyramid(srcPath, mediaDir, blobBaseRel string) (thumbKey, prev
 }
 
 func generateMicroThumbFromBytes(raw []byte) (thumbDataURI string, width, height int) {
-	img, _, err := image.Decode(bytes.NewReader(raw))
+	img, err := decodeImageBytesWithWebPFallback(raw)
 	if err != nil {
 		return "", 0, 0
 	}

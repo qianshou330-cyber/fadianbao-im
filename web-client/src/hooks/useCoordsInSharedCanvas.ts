@@ -131,7 +131,7 @@ export default function useCoordsInSharedCanvas(containerRef: ElementRef<HTMLDiv
 
     const target = container.classList.contains('sticker-set-cover') || container.classList.contains('sticker-reaction')
       ? container
-      : (container.querySelector('img, .sticker-media') || container);
+      : (container.querySelector<HTMLElement>('img, .sticker-media') || container);
     if (!target) {
       return;
     }

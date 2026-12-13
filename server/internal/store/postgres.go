@@ -168,6 +168,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V463MediaOSSAndAvatarVideoSQL); err != nil {
 		return fmt.Errorf("init v4.6.3 media oss and avatar video schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V464MediaDerivativeSizesSQL); err != nil {
+		return fmt.Errorf("init v4.6.4 media derivative sizes schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -492,6 +495,15 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			if strings.TrimSpace(v) != "" {
 				out.VoiceCallPolicy = models.NormalizeVoiceCallPolicy(v)
 			}
+		case "media_cdn_urls_json":
+			if strings.TrimSpace(v) != "" {
+				var urls []string
+				if err := json.Unmarshal([]byte(v), &urls); err == nil {
+					out.MediaCDNURLs = urls
+				}
+			}
+		case "media_cdn_direct_oss_enabled":
+			out.MediaCDNDirectOSSEnabled = v == "true" || v == "1"
 		}
 	}
 	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
@@ -507,6 +519,10 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 	set.AntiRecallMode = models.EffectiveAntiRecallMode(set)
 	set.Features.AntiRecallMode = set.AntiRecallMode
 	featBytes, _ := json.Marshal(set.Features)
+	cdnURLsBytes, _ := json.Marshal(set.MediaCDNURLs)
+	if len(set.MediaCDNURLs) == 0 {
+		cdnURLsBytes = []byte("[]")
+	}
 	groupDays := set.GroupMessageRetentionDays
 	if groupDays < 0 {
 		groupDays = 0
@@ -539,21 +555,24 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"sms_extno":                      set.SMSExtNo,
 		"login_logo_tgs_url":             set.LoginLogoTgsURL,
 		"voice_call_policy":              set.VoiceCallPolicy,
+		"media_cdn_urls_json":            string(cdnURLsBytes),
+		"media_cdn_direct_oss_enabled":   strconv.FormatBool(set.MediaCDNDirectOSSEnabled),
 	}
 	allowEmpty := map[string]bool{
-		"features_json":      true,
-		"translate_api_url":  true,
-		"translate_api_key":  true,
-		"translate_model":    true,
-		"sms_gateway_url":    true,
-		"sms_status_url":     true,
-		"sms_call_url":       true,
-		"sms_userid":         true,
-		"sms_account":        true,
-		"sms_password":       true,
-		"sms_template":       true,
-		"sms_extno":          true,
-		"login_logo_tgs_url": true,
+		"features_json":       true,
+		"translate_api_url":   true,
+		"translate_api_key":   true,
+		"translate_model":     true,
+		"sms_gateway_url":     true,
+		"sms_status_url":      true,
+		"sms_call_url":        true,
+		"sms_userid":          true,
+		"sms_account":         true,
+		"sms_password":        true,
+		"sms_template":        true,
+		"sms_extno":           true,
+		"login_logo_tgs_url":  true,
+		"media_cdn_urls_json": true,
 	}
 	for k, v := range pairs {
 		if v == "" && !allowEmpty[k] {
@@ -1152,12 +1171,16 @@ func (s *PostgresStore) SaveMediaFile(ctx context.Context, mf *models.MediaFile)
 	return s.pool.QueryRow(ctx, `
 		INSERT INTO media_files (
 			file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
-			transcoded_key, thumb_key, preview_key, poster_key, oss_synced, thumb_data_uri, width, height, faststart_ready, duration_ms
+			transcoded_key, thumb_key, preview_key, poster_key,
+			thumb_size_bytes, preview_size_bytes, poster_size_bytes,
+			oss_synced, thumb_data_uri, width, height, faststart_ready, duration_ms
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 		RETURNING created_at
 	`, mf.FileID, mf.UploaderUID, mf.Kind, mf.FileName, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey,
-		mf.TranscodedKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey, mf.OSSSynced, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
+		mf.TranscodedKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey,
+		mf.ThumbSizeBytes, mf.PreviewSizeBytes, mf.PosterSizeBytes,
+		mf.OSSSynced, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
 }
 
 func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*models.MediaFile, error) {
@@ -1165,6 +1188,7 @@ func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*model
 	err := s.pool.QueryRow(ctx, `
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
 		       COALESCE(transcoded_key,''), COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
+		       COALESCE(thumb_size_bytes,0), COALESCE(preview_size_bytes,0), COALESCE(poster_size_bytes,0),
 		       COALESCE(oss_synced,FALSE),
 		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
 		       duration_ms, created_at
@@ -1172,6 +1196,7 @@ func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*model
 	`, fileID).Scan(
 		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
 		&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
+		&mf.ThumbSizeBytes, &mf.PreviewSizeBytes, &mf.PosterSizeBytes,
 		&mf.OSSSynced,
 		&mf.ThumbDataURI, &mf.Width, &mf.Height, &mf.FastStartReady,
 		&mf.DurationMS, &mf.CreatedAt,
