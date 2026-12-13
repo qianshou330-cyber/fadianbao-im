@@ -112,8 +112,12 @@ func (m *MemoryStore) GetMessageByID(_ context.Context, messageID string) (*mode
 func (m *MemoryStore) enrichMemoryDialogReadStateLocked(d *models.DialogSummary, auditKey, userUID string, bucket []*models.AuditMessage) {
 	chStates := m.channelReadStates[auditKey]
 	var myTS time.Time
+	if d.LastMessage != nil && d.LastMessage.TGMsgID == 0 {
+		d.LastMessage.TGMsgID = m.mtprotoMsgGoToTG[d.LastMessage.MessageID]
+	}
 	if selfSt, ok := chStates[userUID]; ok {
 		d.LastReadInboxMsgID = selfSt.LastReadMsgID
+		d.LastReadInboxTGMsgID = m.mtprotoMsgGoToTG[selfSt.LastReadMsgID]
 		ts := selfSt.LastReadMsgTS
 		d.LastReadInboxMsgAt = &ts
 		myTS = selfSt.LastReadMsgTS
@@ -132,6 +136,7 @@ func (m *MemoryStore) enrichMemoryDialogReadStateLocked(d *models.DialogSummary,
 	}
 	if hasPeer {
 		d.LastReadOutboxMsgID = peerBest.LastReadMsgID
+		d.LastReadOutboxTGMsgID = m.mtprotoMsgGoToTG[peerBest.LastReadMsgID]
 		ts := peerBest.LastReadMsgTS
 		d.LastReadOutboxMsgAt = &ts
 	}

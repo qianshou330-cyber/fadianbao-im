@@ -1552,15 +1552,16 @@ func (s *PostgresStore) ListUnreadMentions(ctx context.Context, userUID, usernam
 
 	pattern := "%@" + strings.ToLower(username) + "%"
 	rows, err := s.pool.Query(ctx, `
-		SELECT message_id, channel_id, channel_type, from_uid, msg_type, payload_json,
-		       is_edited, COALESCE(edit_history_json,'[]'), is_recalled, COALESCE(recalled_by,''), recalled_at,
-		       COALESCE(topic_id,''), COALESCE(views_count,0), expires_at, created_at
-		FROM message_audit_logs
-		WHERE channel_id = $1 AND channel_type = $2
-		  AND is_recalled = FALSE AND from_uid <> $3
-		  AND created_at > $4
-		  AND LOWER(payload_json) LIKE $5
-		ORDER BY created_at DESC
+		SELECT m.message_id, COALESCE(mi.tg_msg_id, 0), m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json,
+		       m.is_edited, COALESCE(m.edit_history_json,'[]'), m.is_recalled, COALESCE(m.recalled_by,''), m.recalled_at,
+		       COALESCE(m.topic_id,''), COALESCE(m.views_count,0), m.expires_at, m.created_at
+		FROM message_audit_logs m
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
+		WHERE m.channel_id = $1 AND m.channel_type = $2
+		  AND m.is_recalled = FALSE AND m.from_uid <> $3
+		  AND m.created_at > $4
+		  AND LOWER(m.payload_json) LIKE $5
+		ORDER BY m.created_at DESC
 		LIMIT $6
 	`, channelKey, channelType, userUID, mark, pattern, limit)
 	if err != nil {
@@ -1570,7 +1571,7 @@ func (s *PostgresStore) ListUnreadMentions(ctx context.Context, userUID, usernam
 	out := make([]models.AuditMessage, 0)
 	for rows.Next() {
 		var m models.AuditMessage
-		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+		if err := rows.Scan(&m.MessageID, &m.TGMsgID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON,
 			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.TopicID, &m.ViewsCount,
 			&m.ExpiresAt, &m.CreatedAt); err != nil {
 			return nil, err
@@ -1600,10 +1601,11 @@ func (s *PostgresStore) ListUnreadReactions(ctx context.Context, userUID, channe
 	`, userUID, channelKey, channelType).Scan(&mark)
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT m.message_id, m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json,
+		SELECT DISTINCT m.message_id, COALESCE(mi.tg_msg_id, 0), m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json,
 		       m.is_edited, COALESCE(m.edit_history_json,'[]'), m.is_recalled, COALESCE(m.recalled_by,''), m.recalled_at,
 		       COALESCE(m.topic_id,''), COALESCE(m.views_count,0), m.expires_at, m.created_at
 		FROM message_audit_logs m
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 		INNER JOIN message_reactions r ON r.message_id = m.message_id
 		WHERE m.channel_id = $1 AND m.channel_type = $2
 		  AND m.is_recalled = FALSE AND m.from_uid = $3
@@ -1618,7 +1620,7 @@ func (s *PostgresStore) ListUnreadReactions(ctx context.Context, userUID, channe
 	out := make([]models.AuditMessage, 0)
 	for rows.Next() {
 		var m models.AuditMessage
-		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+		if err := rows.Scan(&m.MessageID, &m.TGMsgID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON,
 			&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.TopicID, &m.ViewsCount,
 			&m.ExpiresAt, &m.CreatedAt); err != nil {
 			return nil, err

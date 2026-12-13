@@ -959,4 +959,30 @@ func TestRound13DraftClearGroupLocalHideReadStateHistoryAndWS(t *testing.T) {
 	if !foundDraftCleared || !foundReadTGID || !found777000TGID {
 		t.Fatalf("missing expected WS events: draft=%v readTGID=%v svc777000TGID=%v", foundDraftCleared, foundReadTGID, found777000TGID)
 	}
+
+	// 5. Verify /api/v1/dialogs exposes monotonic tg_msg_id on last_message + read watermarks!
+	dlgRec := doReq(t, h, http.MethodGet, "/api/v1/dialogs?limit=50", bobTok, nil)
+	if dlgRec.Code != http.StatusOK {
+		t.Fatalf("dialogs failed: %d %s", dlgRec.Code, dlgRec.Body.String())
+	}
+	var dlgResp struct {
+		Dialogs []models.DialogSummary `json:"dialogs"`
+	}
+	if err := json.Unmarshal(dlgRec.Body.Bytes(), &dlgResp); err != nil {
+		t.Fatalf("unmarshal dialogs: %v", err)
+	}
+	var grpDlg *models.DialogSummary
+	for i := range dlgResp.Dialogs {
+		if dlgResp.Dialogs[i].ChannelID == grp.GroupID {
+			grpDlg = &dlgResp.Dialogs[i]
+			break
+		}
+	}
+	if grpDlg == nil || grpDlg.LastMessage == nil || grpDlg.LastMessage.TGMsgID != grpTGIDs[4] {
+		t.Fatalf("expected group dialog last_message.tg_msg_id=%d, got %+v", grpTGIDs[4], grpDlg)
+	}
+	if grpDlg.LastReadInboxTGMsgID != grpTGIDs[4] {
+		t.Fatalf("expected group dialog last_read_inbox_tg_msg_id=%d, got %d", grpTGIDs[4], grpDlg.LastReadInboxTGMsgID)
+	}
 }
+

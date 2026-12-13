@@ -1116,6 +1116,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				COALESCE(d.text, '') AS draft_text,
 				COALESCE(d.reply_to_msg_id, '') AS draft_reply_to,
 				lm.message_id AS lm_id,
+				lm.tg_msg_id AS lm_tg_id,
 				lm.from_uid AS lm_from,
 				lm.msg_type AS lm_type,
 				lm.payload_json AS lm_payload,
@@ -1134,8 +1135,9 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			LEFT JOIN user_channel_clear_watermarks cw
 				ON cw.user_uid = $1 AND cw.channel_id = c.audit_channel_id
 			LEFT JOIN LATERAL (
-				SELECT message_id, from_uid, msg_type, payload_json, is_edited, is_recalled, created_at
+				SELECT m.message_id, COALESCE(mi.tg_msg_id, 0) AS tg_msg_id, m.from_uid, m.msg_type, m.payload_json, m.is_edited, m.is_recalled, m.created_at
 				FROM message_audit_logs m
+				LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 				WHERE m.channel_id = c.audit_channel_id
 				  AND m.channel_type = c.channel_type
 				  AND ($5 OR m.is_recalled = FALSE)
@@ -1159,10 +1161,10 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			e.channel_id, e.audit_channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.marked_unread,
 			(e.pref_protect OR e.group_protect) AS protect_content,
 			e.draft_text, e.draft_reply_to, e.sort_ts,
-			e.lm_id, e.lm_from, e.lm_type, e.lm_payload, e.lm_edited, e.lm_recalled, e.lm_created,
+			e.lm_id, e.lm_tg_id, e.lm_from, e.lm_type, e.lm_payload, e.lm_edited, e.lm_recalled, e.lm_created,
 			-- v3.2.0 read watermarks & bounded unread count (evaluated ONLY on paged rows!)
-			COALESCE(peer_rs.last_read_msg_id, ''), peer_rs.last_read_msg_ts,
-			COALESCE(my_rs.last_read_msg_id, ''), my_rs.last_read_msg_ts,
+			COALESCE(peer_rs.last_read_msg_id, ''), COALESCE(peer_mi.tg_msg_id, 0), peer_rs.last_read_msg_ts,
+			COALESCE(my_rs.last_read_msg_id, ''), COALESCE(my_mi.tg_msg_id, 0), my_rs.last_read_msg_ts,
 			COALESCE(uc.cnt, 0),
 			-- peer user fields (when channel_type = 1)
 			u.username, COALESCE(u.phone, ''), u.nickname, u.avatar_url, u.bio, u.role, u.last_seen_at, COALESCE(f.remark, ''), COALESCE(f.note, ''),
@@ -1172,6 +1174,8 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		FROM paged e
 		LEFT JOIN channel_read_states my_rs
 			ON my_rs.channel_key = e.audit_channel_id AND my_rs.user_uid = $1
+		LEFT JOIN mtproto_msg_ids my_mi
+			ON my_mi.message_id = my_rs.last_read_msg_id
 		LEFT JOIN user_channel_clear_watermarks cw2
 			ON cw2.user_uid = $1 AND cw2.channel_id = e.audit_channel_id
 		LEFT JOIN LATERAL (
@@ -1181,6 +1185,8 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			ORDER BY last_read_msg_ts DESC
 			LIMIT 1
 		) peer_rs ON TRUE
+		LEFT JOIN mtproto_msg_ids peer_mi
+			ON peer_mi.message_id = peer_rs.last_read_msg_id
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*)::int AS cnt FROM (
 				SELECT 1 FROM message_audit_logs m
@@ -1214,7 +1220,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		var auditChannelID string
 		var (
 			lmID, lmFrom, lmPayload *string
-			lmType                  *int
+			lmTGID, lmType          *int
 			lmEdited, lmRecalled    *bool
 			lmCreated               *time.Time
 
@@ -1231,9 +1237,9 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 		if err := rows.Scan(
 			&d.ChannelID, &auditChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MarkedUnread,
 			&d.ProtectContent, &d.DraftText, &d.DraftReplyTo, &d.LastMessageAt,
-			&lmID, &lmFrom, &lmType, &lmPayload, &lmEdited, &lmRecalled, &lmCreated,
-			&d.LastReadOutboxMsgID, &d.LastReadOutboxMsgAt,
-			&d.LastReadInboxMsgID, &d.LastReadInboxMsgAt,
+			&lmID, &lmTGID, &lmFrom, &lmType, &lmPayload, &lmEdited, &lmRecalled, &lmCreated,
+			&d.LastReadOutboxMsgID, &d.LastReadOutboxTGMsgID, &d.LastReadOutboxMsgAt,
+			&d.LastReadInboxMsgID, &d.LastReadInboxTGMsgID, &d.LastReadInboxMsgAt,
 			&d.UnreadCount,
 			&uUsername, &uPhone, &uNickname, &uAvatar, &uBio, &uRole, &uLastSeen, &fRemark, &fNote,
 			&gName, &gKind, &gDesc, &gAvatar, &gOwner, &gAnn, &gSlug,
@@ -1248,6 +1254,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			}
 			msg := &models.AuditMessage{
 				MessageID:   *lmID,
+				TGMsgID:     derefInt(lmTGID),
 				ChannelID:   msgChannelID,
 				ChannelType: d.ChannelType,
 				FromUID:     derefStr(lmFrom),

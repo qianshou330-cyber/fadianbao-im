@@ -506,10 +506,12 @@ type DialogSummary struct {
 	LastMessage         *AuditMessage `json:"last_message,omitempty"`
 	LastMessageAt       time.Time     `json:"last_message_at"`
 	UnreadCount         int           `json:"unread_count"`
-	LastReadOutboxMsgID string        `json:"last_read_outbox_msg_id,omitempty"`
-	LastReadOutboxMsgAt *time.Time    `json:"last_read_outbox_msg_at,omitempty"`
-	LastReadInboxMsgID  string        `json:"last_read_inbox_msg_id,omitempty"`
-	LastReadInboxMsgAt  *time.Time    `json:"last_read_inbox_msg_at,omitempty"`
+	LastReadOutboxMsgID   string        `json:"last_read_outbox_msg_id,omitempty"`
+	LastReadOutboxTGMsgID int           `json:"last_read_outbox_tg_msg_id,omitempty"`
+	LastReadOutboxMsgAt   *time.Time    `json:"last_read_outbox_msg_at,omitempty"`
+	LastReadInboxMsgID    string        `json:"last_read_inbox_msg_id,omitempty"`
+	LastReadInboxTGMsgID  int           `json:"last_read_inbox_tg_msg_id,omitempty"`
+	LastReadInboxMsgAt    *time.Time    `json:"last_read_inbox_msg_at,omitempty"`
 	IsPinned            bool          `json:"is_pinned"`
 	IsArchived          bool          `json:"is_archived"`
 	IsMuted             bool          `json:"is_muted"`

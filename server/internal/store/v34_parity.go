@@ -1216,7 +1216,7 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		out := make([]models.AuditMessage, 0)
 		for rows.Next() {
 			var m models.AuditMessage
-			if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
+			if err := rows.Scan(&m.MessageID, &m.TGMsgID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
 				&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
 				&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt); err != nil {
 				return nil, err
@@ -1244,7 +1244,9 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 	}
 
 	const selectCols = `
-		SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
+		SELECT message_id,
+		       COALESCE((SELECT mi.tg_msg_id FROM mtproto_msg_ids mi WHERE mi.message_id = message_audit_logs.message_id), 0),
+		       channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
 		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
 		       views_count, comment_count, link_preview_json, created_at
 		FROM message_audit_logs`
