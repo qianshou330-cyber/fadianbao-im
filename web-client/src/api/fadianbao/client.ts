@@ -128,6 +128,7 @@ class FdbClient {
   private meRefreshTimer?: number;
   private closedManually = false;
   private hasConnectedOnce = false;
+  private isMarkedConnecting = false;
   private pendingClientMsgs = new Map<string, {
     chatId: string;
     localId: number;
@@ -216,8 +217,32 @@ class FdbClient {
         if (this.needsMeRetry) {
           void this.refreshCurrentUserMe();
         }
-        if (!this.closedManually && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+        if (this.closedManually) return;
+        const ws = this.ws;
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
           this.connectWS();
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          // Immediately probe live socket after network recovery and catch up any missed messages;
+          // receiving pong or any frame clears connectionStateConnecting back to connectionStateReady.
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+            if (this.pongTimeoutTimer) window.clearTimeout(this.pongTimeoutTimer);
+            this.pongTimeoutTimer = window.setTimeout(() => {
+              if (this.ws !== ws) return;
+              this.recordDiagnosticError('ws', 'online_probe_timeout');
+              try {
+                this.ws?.close(4000, 'online_probe_timeout');
+              } catch {
+                // ignore
+              }
+            }, 4000);
+          } catch {
+            this.connectWS();
+            return;
+          }
+          void this.syncActiveChatGap();
         }
       });
       window.addEventListener('offline', () => {
@@ -226,6 +251,7 @@ class FdbClient {
           this.reconnectTimer = undefined;
         }
         if (this.token) {
+          this.isMarkedConnecting = true;
           this.emit({
             '@type': 'updateConnectionState',
             connectionState: 'connectionStateConnecting',
@@ -1519,6 +1545,7 @@ class FdbClient {
         this.reconnectAttempts = 0;
         this.consecutiveWsFailures = 0;
         this.consecutive1006Count = 0;
+        this.isMarkedConnecting = false;
         this.emit({
           '@type': 'updateConnectionState',
           connectionState: 'connectionStateReady',
@@ -1567,6 +1594,13 @@ class FdbClient {
         if (this.pongTimeoutTimer) {
           window.clearTimeout(this.pongTimeoutTimer);
           this.pongTimeoutTimer = undefined;
+        }
+        if (this.isMarkedConnecting) {
+          this.isMarkedConnecting = false;
+          this.emit({
+            '@type': 'updateConnectionState',
+            connectionState: 'connectionStateReady',
+          });
         }
         try {
           const safeRaw = String(ev.data).replace(
@@ -1623,6 +1657,7 @@ class FdbClient {
           this.consecutive1006Count = 0;
         }
 
+        this.isMarkedConnecting = true;
         this.emit({
           '@type': 'updateConnectionState',
           connectionState: 'connectionStateConnecting',
