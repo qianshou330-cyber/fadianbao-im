@@ -1152,8 +1152,8 @@ func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"users": []models.User{}})
 		return
 	}
-	// Anti-enumeration: reject single-character fuzzy search for non-admins unless it is an exact numeric ID.
-	if !isAdmin && len([]rune(q)) < 2 && !models.IsAllASCIIUnsignedDigits(q) {
+	// Anti-enumeration: require at least 2 characters for non-admin user search (valid FdbIDs are 6+ digits).
+	if !isAdmin && len([]rune(q)) < 2 {
 		writeJSON(w, http.StatusOK, map[string]any{"users": []models.User{}})
 		return
 	}

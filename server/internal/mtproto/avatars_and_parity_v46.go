@@ -800,17 +800,11 @@ func (g *Gateway) handlePhotosUploadContactProfilePhoto(r *reqCtx) (bin.Encoder,
 	if err := req.Decode(r.buf); err != nil {
 		return nil, true, err
 	}
-	var target *models.User
-	switch u := req.UserID.(type) {
-	case *tg.InputUser:
-		if uid := g.idMap.ResolveUserUID(r.ctx, g.store, u.UserID); uid != "" {
-			target, _ = g.store.GetUserByUID(r.ctx, uid)
-		}
-	case *tg.InputUserFromMessage:
-		if uid := g.idMap.ResolveUserUID(r.ctx, g.store, u.UserID); uid != "" {
-			target, _ = g.store.GetUserByUID(r.ctx, uid)
-		}
+	targetUID, _, hashErr := g.checkUserAccessHash(r.ctx, me, req.UserID)
+	if hashErr != nil || targetUID == "" {
+		return nil, true, tgerr.New(400, "USER_ID_INVALID")
 	}
+	target, _ := g.store.GetUserByUID(r.ctx, targetUID)
 	if target == nil {
 		return nil, true, tgerr.New(400, "USER_ID_INVALID")
 	}

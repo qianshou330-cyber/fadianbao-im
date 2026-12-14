@@ -1087,7 +1087,12 @@ func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.store.GetUserByPhone(r.Context(), phone)
-	if err != nil {
+	if err != nil || u == nil {
+		writeErr(w, http.StatusNotFound, "未找到该手机号对应的用户")
+		return
+	}
+	isAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	if !isAdmin && (models.IsSystemUser(u.UID, u.Role) || u.Status != "active" || u.IsFrozen()) {
 		writeErr(w, http.StatusNotFound, "未找到该手机号对应的用户")
 		return
 	}

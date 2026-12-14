@@ -231,8 +231,6 @@ const TME_HOSTNAMES = new Set([...TME_WEB_DOMAINS]);
 const RE_HTTP_PROTOCOL = /^https?:/i;
 const RE_TG_SLASHES_PROTOCOL = /^tg:\/\//i;
 const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:join|u)\/[^/\s?#]+/i;
-const TME_SUBDOMAIN_SUFFIX = '.t.me';
-const SUBDOMAIN_LINK_TYPES = new Set<DeepLinkType>(['publicUsernameOrBotLink', 'publicMessageLink', 'groupCallLink']);
 const MAX_BOT_START_PARAMETER_LENGTH = 64;
 // Up to nine decimals: a finer amount would round into one the link does not name
 const RE_GRAMS_AMOUNT = /^\d+(\.\d{1,9})?$/;
@@ -545,12 +543,7 @@ function parseTgLink(url: URL) {
 
 function parseHttpLink(url: URL): DeepLink | undefined {
   if (!TME_HOSTNAMES.has(url.hostname)) {
-    const subdomainUsername = getTmeSubdomainUsername(url.hostname);
-    if (!subdomainUsername) {
-      return undefined;
-    }
-    const link = parseHttpLink(new URL(`https://t.me/${subdomainUsername}${url.pathname}${url.search}`));
-    return link && SUBDOMAIN_LINK_TYPES.has(link.type) ? link : undefined;
+    return undefined;
   }
   const queryParams = getQueryParams(url);
   const rawPathParams = getPathParams(url);
@@ -765,7 +758,7 @@ function getTgDeepLinkType(
         return 'oauth';
       }
 
-      // `t.me/sendgrams` reaches the web app as `tg://resolve?domain=sendgrams` in `tgaddr`
+      // `aiwl2027.com/sendgrams` reaches the web app as `tg://resolve?domain=sendgrams` in `tgaddr`
       if (domain === WALLET_SEND_LINK_DOMAIN) {
         return 'sendGramsLink';
       }
@@ -1202,14 +1195,6 @@ function isNumber(s: string) {
 
 function getGroupCallInviteHash(queryParams: Record<string, string>) {
   return queryParams.livestream ?? queryParams.videochat ?? queryParams.voicechat;
-}
-
-function getTmeSubdomainUsername(hostname: string) {
-  if (!hostname.endsWith(TME_SUBDOMAIN_SUFFIX)) {
-    return undefined;
-  }
-  const subdomain = hostname.slice(0, -TME_SUBDOMAIN_SUFFIX.length);
-  return isUsernameValid(subdomain) ? subdomain : undefined;
 }
 
 function getPathParams(url: URL) {

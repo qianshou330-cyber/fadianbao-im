@@ -904,18 +904,14 @@ func (g *Gateway) handleChannelsInviteToChannel(
 	for _, u := range g.groupMemberUIDs(ctx, gid, grp.MemberUIDs) {
 		existingSet[u] = struct{}{}
 	}
+	isAdmin := models.IsAdminRole(me.Role)
 	seenAdd := make(map[string]struct{}, len(usersIn))
 	var addUIDs []string
+	blockedCount := 0
 	for _, in := range usersIn {
-		var uid string
-		switch iu := in.(type) {
-		case *tg.InputUser:
-			uid = g.idMap.ResolveUserUID(ctx, g.store, iu.UserID)
-		case *tg.InputUserFromMessage:
-			uid = g.idMap.ResolveUserUID(ctx, g.store, iu.UserID)
-		}
-		if uid == "" {
-			continue
+		uid, _, hashErr := g.checkUserAccessHash(ctx, me, in)
+		if hashErr != nil || uid == "" {
+			return nil, tgerr.New(400, "USER_ID_INVALID")
 		}
 		if _, already := existingSet[uid]; already {
 			continue
@@ -923,8 +919,15 @@ func (g *Gateway) handleChannelsInviteToChannel(
 		if _, dup := seenAdd[uid]; dup {
 			continue
 		}
+		if !isAdmin && g.store.IsBlocked(ctx, uid, me.UID) {
+			blockedCount++
+			continue
+		}
 		seenAdd[uid] = struct{}{}
 		addUIDs = append(addUIDs, uid)
+	}
+	if len(addUIDs) == 0 && blockedCount > 0 {
+		return nil, tgerr.New(403, "USER_IS_BLOCKED")
 	}
 
 	now := time.Now()

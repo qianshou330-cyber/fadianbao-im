@@ -79,6 +79,9 @@ func (g *Gateway) checkUserAccessHash(ctx context.Context, me *models.User, in t
 		if v.Peer == nil || v.MsgID <= 0 || g.store == nil {
 			return "", v.UserID, tgerr.New(400, "USER_ID_INVALID")
 		}
+		if _, nested := v.Peer.(*tg.InputPeerUserFromMessage); nested {
+			return "", v.UserID, tgerr.New(400, "USER_ID_INVALID")
+		}
 		rp, err := g.resolveInputPeer(ctx, me, v.Peer)
 		if err != nil || rp == nil || !g.canAccessChannel(ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return "", v.UserID, tgerr.New(400, "USER_ID_INVALID")
@@ -100,7 +103,11 @@ func (g *Gateway) checkUserAccessHash(ctx context.Context, me *models.User, in t
 	}
 }
 
-// checkPeerUserAccessHash validates user access_hash on InputPeerClass (used by contacts.block/unblock).
+// checkPeerUserAccessHash validates user access_hash on InputPeerClass (used by resolveInputPeer,
+// messages.getPeerDialogs, messages.getPeerSettings, contacts.block/unblock).
+// In addition to checkUserAccessHash exemptions (self/system/admin/HasContact), zero hash is
+// also allowed when me and target already have DM conversation history to avoid breaking legacy
+// dialog sessions without cached access_hash.
 func (g *Gateway) checkPeerUserAccessHash(ctx context.Context, me *models.User, in tg.InputPeerClass) (string, int64, error) {
 	if me == nil || in == nil {
 		return "", 0, tgerr.New(400, "PEER_ID_INVALID")
@@ -110,10 +117,15 @@ func (g *Gateway) checkPeerUserAccessHash(ctx context.Context, me *models.User, 
 		return me.UID, g.idMap.UserID(ctx, g.store, me.UID), nil
 	case *tg.InputPeerUser:
 		uid, tgID, err := g.checkUserAccessHash(ctx, me, &tg.InputUser{UserID: ip.UserID, AccessHash: ip.AccessHash})
-		if err != nil {
-			return "", ip.UserID, tgerr.New(400, "PEER_ID_INVALID")
+		if err == nil {
+			return uid, tgID, nil
 		}
-		return uid, tgID, nil
+		if ip.AccessHash == 0 && ip.UserID > 0 && g.store != nil {
+			if histUID := g.idMap.ResolveUserUID(ctx, g.store, ip.UserID); histUID != "" && g.store.HasConversationHistory(ctx, me.UID, histUID) {
+				return histUID, ip.UserID, nil
+			}
+		}
+		return "", ip.UserID, tgerr.New(400, "PEER_ID_INVALID")
 	case *tg.InputPeerUserFromMessage:
 		uid, tgID, err := g.checkUserAccessHash(ctx, me, &tg.InputUserFromMessage{Peer: ip.Peer, MsgID: ip.MsgID, UserID: ip.UserID})
 		if err != nil {

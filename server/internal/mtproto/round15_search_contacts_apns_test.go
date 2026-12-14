@@ -552,3 +552,202 @@ func TestRound15WaveformReplyMediaThumbTypingAndEdit(t *testing.T) {
 	}
 	_ = s2
 }
+
+func TestRound15Wave1ASecuritySideDoorsAndGroupCallHash(t *testing.T) {
+	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	settings, _ := st.GetSettings(ctx)
+	settings.Features.AllowCreateGroup = true
+	settings.Features.AllowVoiceCall = true
+	settings.Features.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
+	settings.VoiceCallPolicy = models.VoiceCallPolicyAllUsers
+	settings.Features.AllowStrangerDM = true
+	_ = st.UpdateSettings(ctx, settings)
+
+	alice := &models.User{UID: "u_r15w1a_alice", Username: "r15w1a_alice", Nickname: "AliceW1A", Phone: "+8613800152001", Role: models.RoleMember, Status: "active"}
+	bob := &models.User{UID: "u_r15w1a_bob", Username: "r15w1a_bob", Nickname: "BobW1A", Phone: "+8613800152002", Role: models.RoleMember, Status: "active"}
+	carol := &models.User{UID: "u_r15w1a_carol", Username: "r15w1a_carol", Nickname: "CarolW1A", Phone: "+8613800152003", Role: models.RoleMember, Status: "active"}
+	for _, u := range []*models.User{alice, bob, carol} {
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("create user %s: %v", u.UID, err)
+		}
+	}
+	sAlice := newSignedInSessionForUID(t, gw, 95501, alice.UID)
+
+	bobTGID := gw.idMap.UserID(ctx, st, bob.UID)
+	bobHash := gw.idMap.AccessHash("user", bobTGID)
+	carolTGID := gw.idMap.UserID(ctx, st, carol.UID)
+	carolHash := gw.idMap.AccessHash("user", carolTGID)
+
+	// 1. P0: messages.getPeerDialogs rejects/skips stranger AccessHash=0, wrong hash, fake/nested InputPeerUserFromMessage, and >100 peers.
+	pdZeroRes, err := callRPC(t, gw, sAlice, &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUser{UserID: bobTGID, AccessHash: 0}},
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUser{UserID: bobTGID, AccessHash: 12345}},
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUserFromMessage{Peer: &tg.InputPeerSelf{}, MsgID: 999999, UserID: bobTGID}},
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUserFromMessage{Peer: &tg.InputPeerUserFromMessage{Peer: &tg.InputPeerSelf{}, MsgID: 1, UserID: bobTGID}, MsgID: 1, UserID: bobTGID}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("getPeerDialogs(stranger hash=0) unexpected error: %v", err)
+	}
+	pdZero := pdZeroRes.(*tg.MessagesPeerDialogs)
+	if len(pdZero.Dialogs) != 0 {
+		t.Fatalf("P0 REGRESSION: getPeerDialogs returned %d dialogs for stranger with hash=0/invalid", len(pdZero.Dialogs))
+	}
+	for _, uc := range pdZero.Users {
+		if u, ok := uc.(*tg.User); ok && u.ID == bobTGID {
+			t.Fatalf("P0 REGRESSION: getPeerDialogs leaked stranger tg.User (id=%d, access_hash=%d)!", u.ID, u.AccessHash)
+		}
+	}
+
+	// Over 100 peers in messages.getPeerDialogs -> 400 PEERS_TOO_MANY
+	tooMany := make([]tg.InputDialogPeerClass, 101)
+	for i := range tooMany {
+		tooMany[i] = &tg.InputDialogPeer{Peer: &tg.InputPeerSelf{}}
+	}
+	if _, err := callRPC(t, gw, sAlice, &tg.MessagesGetPeerDialogsRequest{Peers: tooMany}); !tgerr.Is(err, "PEERS_TOO_MANY") {
+		t.Fatalf("P0 REGRESSION: getPeerDialogs(101 peers) expected PEERS_TOO_MANY, got %v", err)
+	}
+
+	// resolveInputPeer rejects stranger hash=0 via messages.getHistory as well
+	if _, err := callRPC(t, gw, sAlice, &tg.MessagesGetHistoryRequest{
+		Peer:  &tg.InputPeerUser{UserID: bobTGID, AccessHash: 0},
+		Limit: 10,
+	}); !tgerr.Is(err, "PEER_ID_INVALID") {
+		t.Fatalf("P0 REGRESSION: messages.getHistory(stranger hash=0) expected PEER_ID_INVALID, got %v", err)
+	}
+
+	// Legacy conversation history exemption: once Alice and Carol have DM history (even without contact),
+	// getPeerDialogs(AccessHash=0) succeeds while wrong non-zero hash is still rejected.
+	if err := st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   "m_r15w1a_legacy_dm",
+		ChannelID:   auditChannelKey(alice.UID, carol.UID, models.ChannelTypePerson),
+		ChannelType: models.ChannelTypePerson,
+		FromUID:     carol.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"legacy hello"}`,
+		CreatedAt:   time.Now(),
+	}); err != nil {
+		t.Fatalf("save legacy DM: %v", err)
+	}
+	pdHistRes, err := callRPC(t, gw, sAlice, &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUser{UserID: carolTGID, AccessHash: 0}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("getPeerDialogs(legacy history hash=0): %v", err)
+	}
+	if len(pdHistRes.(*tg.MessagesPeerDialogs).Dialogs) != 1 {
+		t.Fatalf("expected 1 dialog for legacy DM with HasConversationHistory, got %d", len(pdHistRes.(*tg.MessagesPeerDialogs).Dialogs))
+	}
+	pdWrongHashRes, err := callRPC(t, gw, sAlice, &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUser{UserID: carolTGID, AccessHash: 54321}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("getPeerDialogs(wrong non-zero hash): %v", err)
+	}
+	if len(pdWrongHashRes.(*tg.MessagesPeerDialogs).Dialogs) != 0 {
+		t.Fatalf("wrong non-zero hash must still be rejected even with conversation history")
+	}
+
+	// 2. P0: photos.uploadContactProfilePhoto rejects stranger AccessHash=0 and wrong hash with USER_ID_INVALID
+	if _, err := callRPC(t, gw, sAlice, &tg.PhotosUploadContactProfilePhotoRequest{
+		UserID: &tg.InputUser{UserID: bobTGID, AccessHash: 0},
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P0 REGRESSION: uploadContactProfilePhoto(stranger hash=0) expected USER_ID_INVALID, got %v", err)
+	}
+	if _, err := callRPC(t, gw, sAlice, &tg.PhotosUploadContactProfilePhotoRequest{
+		UserID: &tg.InputUser{UserID: bobTGID, AccessHash: 12345},
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P0 REGRESSION: uploadContactProfilePhoto(wrong hash) expected USER_ID_INVALID, got %v", err)
+	}
+	if _, err := callRPC(t, gw, sAlice, &tg.PhotosUploadContactProfilePhotoRequest{
+		UserID: &tg.InputUser{UserID: bobTGID, AccessHash: bobHash},
+	}); err != nil {
+		t.Fatalf("uploadContactProfilePhoto(valid hash) failed: %v", err)
+	}
+
+	// 3. P1: messages.createChat enforces checkUserAccessHash and IsBlocked
+	if _, err := callRPC(t, gw, sAlice, &tg.MessagesCreateChatRequest{
+		Title: "StrangerHashZeroGrp",
+		Users: []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: 0}},
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P1 REGRESSION: messages.createChat(stranger hash=0) expected USER_ID_INVALID, got %v", err)
+	}
+	_ = st.BlockUser(ctx, bob.UID, alice.UID)
+	if _, err := callRPC(t, gw, sAlice, &tg.MessagesCreateChatRequest{
+		Title: "BlockedOnlyGrp",
+		Users: []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: bobHash}},
+	}); !tgerr.Is(err, "USER_IS_BLOCKED") {
+		t.Fatalf("P1 REGRESSION: messages.createChat(blocked target) expected USER_IS_BLOCKED, got %v", err)
+	}
+	// Mixed [blocked bob, non-blocked carol]: creates group with carol, skips blocked bob
+	createMixedRes, err := callRPC(t, gw, sAlice, &tg.MessagesCreateChatRequest{
+		Title: "MixedInviteGrp",
+		Users: []tg.InputUserClass{
+			&tg.InputUser{UserID: bobTGID, AccessHash: bobHash},
+			&tg.InputUser{UserID: carolTGID, AccessHash: carolHash},
+		},
+	})
+	if err != nil {
+		t.Fatalf("messages.createChat(mixed blocked+valid): %v", err)
+	}
+	createdCh := createMixedRes.(*tg.MessagesInvitedUsers).Updates.(*tg.Updates).Chats[0].(*tg.Channel)
+	createdGID := gw.idMap.ResolveGroupID(ctx, st, createdCh.ID)
+	if st.IsGroupMember(ctx, createdGID, bob.UID) {
+		t.Fatal("P1 REGRESSION: blocked user bob was added to created group!")
+	}
+	if !st.IsGroupMember(ctx, createdGID, carol.UID) {
+		t.Fatal("expected non-blocked carol to be added to created group")
+	}
+
+	// 4. P1: channels.inviteToChannel enforces checkUserAccessHash and IsBlocked
+	inCh := &tg.InputChannel{ChannelID: createdCh.ID, AccessHash: createdCh.AccessHash}
+	if _, err := callRPC(t, gw, sAlice, &tg.ChannelsInviteToChannelRequest{
+		Channel: inCh,
+		Users:   []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: 0}},
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P1 REGRESSION: inviteToChannel(stranger hash=0) expected USER_ID_INVALID, got %v", err)
+	}
+	if _, err := callRPC(t, gw, sAlice, &tg.ChannelsInviteToChannelRequest{
+		Channel: inCh,
+		Users:   []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: bobHash}},
+	}); !tgerr.Is(err, "USER_IS_BLOCKED") {
+		t.Fatalf("P1 REGRESSION: inviteToChannel(blocked target) expected USER_IS_BLOCKED, got %v", err)
+	}
+	if st.IsGroupMember(ctx, createdGID, bob.UID) {
+		t.Fatal("P1 REGRESSION: blocked bob became group member via inviteToChannel!")
+	}
+	_ = st.UnblockUser(ctx, bob.UID, alice.UID)
+	if _, err := callRPC(t, gw, sAlice, &tg.ChannelsInviteToChannelRequest{
+		Channel: inCh,
+		Users:   []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: bobHash}},
+	}); err != nil {
+		t.Fatalf("inviteToChannel(unblocked valid hash): %v", err)
+	}
+	if !st.IsGroupMember(ctx, createdGID, bob.UID) {
+		t.Fatal("expected unblocked bob with valid hash to join group")
+	}
+
+	// 5. P1: resolveCallTargetUID & phone.requestCall enforce checkUserAccessHash
+	if got := gw.resolveCallTargetUID(ctx, alice, &tg.InputUser{UserID: bobTGID, AccessHash: 0}); got != "" {
+		t.Fatalf("P1 REGRESSION: resolveCallTargetUID(stranger hash=0) returned %q, want empty", got)
+	}
+	if got := gw.resolveCallTargetUID(ctx, alice, &tg.InputUser{UserID: bobTGID, AccessHash: bobHash}); got != bob.UID {
+		t.Fatalf("resolveCallTargetUID(valid hash) returned %q, want %q", got, bob.UID)
+	}
+	if _, err := callRPC(t, gw, sAlice, &tg.PhoneRequestCallRequest{
+		UserID:   &tg.InputUser{UserID: bobTGID, AccessHash: 0},
+		RandomID: 955901,
+		GAHash:   make([]byte, 32),
+		Protocol: tg.PhoneCallProtocol{MinLayer: 65, MaxLayer: 92},
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P1 REGRESSION: phone.requestCall(stranger hash=0) expected USER_ID_INVALID, got %v", err)
+	}
+}

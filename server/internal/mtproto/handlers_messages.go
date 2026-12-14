@@ -94,26 +94,26 @@ func (g *Gateway) resolveInputPeer(ctx context.Context, me *models.User, peer tg
 			TGPeer:      &tg.PeerUser{UserID: tgID},
 		}, nil
 	case *tg.InputPeerUser:
-		uid := g.idMap.ResolveUserUID(ctx, g.store, p.UserID)
-		if uid == "" {
+		uid, tgID, err := g.checkPeerUserAccessHash(ctx, me, p)
+		if err != nil || uid == "" {
 			return nil, tgerr.New(400, "PEER_ID_INVALID")
 		}
 		return &resolvedPeer{
 			ChannelType: models.ChannelTypePerson,
 			TargetID:    uid,
 			ChannelKey:  auditChannelKey(me.UID, uid, models.ChannelTypePerson),
-			TGPeer:      &tg.PeerUser{UserID: p.UserID},
+			TGPeer:      &tg.PeerUser{UserID: tgID},
 		}, nil
 	case *tg.InputPeerUserFromMessage:
-		uid := g.idMap.ResolveUserUID(ctx, g.store, p.UserID)
-		if uid == "" {
+		uid, tgID, err := g.checkPeerUserAccessHash(ctx, me, p)
+		if err != nil || uid == "" {
 			return nil, tgerr.New(400, "PEER_ID_INVALID")
 		}
 		return &resolvedPeer{
 			ChannelType: models.ChannelTypePerson,
 			TargetID:    uid,
 			ChannelKey:  auditChannelKey(me.UID, uid, models.ChannelTypePerson),
-			TGPeer:      &tg.PeerUser{UserID: p.UserID},
+			TGPeer:      &tg.PeerUser{UserID: tgID},
 		}, nil
 	case *tg.InputPeerChannel:
 		gid := g.idMap.ResolveGroupID(ctx, g.store, p.ChannelID)
@@ -174,6 +174,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		var req tg.MessagesGetPeerDialogsRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if len(req.Peers) > 100 {
+			return nil, true, tgerr.New(400, "PEERS_TOO_MANY")
 		}
 		var dialogs []tg.DialogClass
 		var msgs []tg.MessageClass

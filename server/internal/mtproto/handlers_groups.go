@@ -521,28 +521,29 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if title == "" {
 			return nil, true, tgerr.New(400, "CHAT_TITLE_EMPTY")
 		}
+		isAdmin := models.IsAdminRole(me.Role)
 		seen := map[string]struct{}{me.UID: {}}
 		memberUIDs := []string{me.UID}
+		blockedCount := 0
 		for _, in := range reqUsers {
-			var uid string
-			switch iu := in.(type) {
-			case *tg.InputUser:
-				uid = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-			case *tg.InputUserFromMessage:
-				uid = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-			case *tg.InputUserSelf:
-				uid = me.UID
-			}
-			if uid == "" {
-				continue
+			uid, _, hashErr := g.checkUserAccessHash(r.ctx, me, in)
+			if hashErr != nil || uid == "" {
+				return nil, true, tgerr.New(400, "USER_ID_INVALID")
 			}
 			if _, dup := seen[uid]; dup {
+				continue
+			}
+			if !isAdmin && g.store.IsBlocked(r.ctx, uid, me.UID) {
+				blockedCount++
 				continue
 			}
 			if u, uErr := g.store.GetUserByUID(r.ctx, uid); uErr == nil && u != nil {
 				seen[uid] = struct{}{}
 				memberUIDs = append(memberUIDs, uid)
 			}
+		}
+		if len(memberUIDs) == 1 && blockedCount > 0 {
+			return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
 		}
 		grp, svcMsg, chPts, users, fErr := g.finalizeGroupCreation(r.ctx, r.session.key(), me, models.GroupKindGroup, title, "", memberUIDs)
 		if fErr != nil {

@@ -409,17 +409,11 @@ func (g *Gateway) pushTGPhoneCallUpdateExclude(targetUID string, exclude session
 }
 
 func (g *Gateway) resolveCallTargetUID(ctx context.Context, me *models.User, in tg.InputUserClass) string {
-	switch u := in.(type) {
-	case *tg.InputUser:
-		return g.idMap.ResolveUserUID(ctx, g.store, u.UserID)
-	case *tg.InputUserFromMessage:
-		return g.idMap.ResolveUserUID(ctx, g.store, u.UserID)
-	case *tg.InputUserSelf:
-		if me != nil {
-			return me.UID
-		}
+	uid, _, err := g.checkUserAccessHash(ctx, me, in)
+	if err != nil {
+		return ""
 	}
-	return ""
+	return uid
 }
 
 // handleCallsRPC handles Layer 236 1-on-1 E2E Voice/Video Call RPCs.

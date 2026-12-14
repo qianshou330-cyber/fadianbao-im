@@ -559,3 +559,94 @@ drainLoop:
 		t.Fatalf("admin DM recall message.deleted ChannelID=%q want %q", gotDelCh, wantDMKey)
 	}
 }
+
+func TestRound15Wave1ARESTSearchDigitAndByPhoneFilter(t *testing.T) {
+	srv, st, adminTok := newV341TestEnv(t, "")
+	ctx := context.Background()
+
+	alice, aliceTok := createAndLoginUser(t, srv, adminTok, "r15w1a_alice", "13800159001", "Alice1W1A")
+	bob, _ := createAndLoginUser(t, srv, adminTok, "r15w1a_bob1", "13800159002", "Bob1W1A")
+	frozenUser, _ := createAndLoginUser(t, srv, adminTok, "r15w1a_frozen", "13800159003", "FrozenW1A")
+	disabledUser, _ := createAndLoginUser(t, srv, adminTok, "r15w1a_disabled", "13800159004", "DisabledW1A")
+	sysUser := &models.User{
+		UID:      "u_r15w1a_sys",
+		Username: "r15w1a_sys",
+		Nickname: "SysNotice",
+		Phone:    "13800159005",
+		Role:     models.RoleSystem,
+		Status:   "active",
+	}
+	if err := st.CreateUser(ctx, sysUser); err != nil {
+		t.Fatalf("create system user: %v", err)
+	}
+	if rec := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/admin/users/"+frozenUser.UID, adminTok, map[string]any{
+		"status":          "frozen",
+		"disabled_reason": "risk-control",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("freeze user: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/admin/users/"+disabledUser.UID, adminTok, map[string]any{
+		"status":          "disabled",
+		"disabled_reason": "banned",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("disable user: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = alice
+
+	// P2-1: Single-digit query ?q=1 (and fullwidth ?q=１) MUST return empty [] for non-admin,
+	// while valid 6+ digit FdbID still finds bob.
+	for _, q := range []string{"1", "１"} {
+		rec := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/users/search?q="+q, aliceTok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("search q=%q status=%d", q, rec.Code)
+		}
+		var sRes struct {
+			Users []map[string]any `json:"users"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &sRes)
+		if len(sRes.Users) != 0 {
+			t.Fatalf("P2-1 REGRESSION: non-admin single-digit search q=%q bypassed <2 gate and returned %d users", q, len(sRes.Users))
+		}
+	}
+	rec := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/users/search?q="+strconv.FormatInt(100000+bob.ID, 10), aliceTok, nil)
+	var fdbRes struct {
+		Users []map[string]any `json:"users"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &fdbRes)
+	if len(fdbRes.Users) != 1 || fdbRes.Users[0]["uid"] != bob.UID {
+		t.Fatalf("expected 6+ digit FdbID search to still find bob, got %v", fdbRes.Users)
+	}
+	// Admin is exempt from the <2 gate
+	recAdmin := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/users/search?q=1", adminTok, nil)
+	var admRes struct {
+		Users []map[string]any `json:"users"`
+	}
+	_ = json.Unmarshal(recAdmin.Body.Bytes(), &admRes)
+	if len(admRes.Users) == 0 {
+		t.Fatal("expected admin single-digit search q=1 to still return matching users")
+	}
+
+	// P2-2: GET /api/v1/users/by-phone returns 404 for frozen, disabled, and system accounts to non-admins,
+	// while active user returns 200 and admin can still inspect frozen user.
+	for _, tc := range []struct {
+		name  string
+		phone string
+	}{
+		{"frozen", "13800159003"},
+		{"disabled", "13800159004"},
+		{"system", "13800159005"},
+	} {
+		rec := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/users/by-phone?phone="+tc.phone, aliceTok, nil)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("P2-2 REGRESSION: non-admin by-phone for %s user expected 404, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	recActive := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/users/by-phone?phone=13800159002", aliceTok, nil)
+	if recActive.Code != http.StatusOK {
+		t.Fatalf("non-admin by-phone for active user expected 200, got %d (%s)", recActive.Code, recActive.Body.String())
+	}
+	recAdminFrozen := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/users/by-phone?phone=13800159003", adminTok, nil)
+	if recAdminFrozen.Code != http.StatusOK {
+		t.Fatalf("admin by-phone for frozen user expected 200, got %d (%s)", recAdminFrozen.Code, recAdminFrozen.Body.String())
+	}
+}
