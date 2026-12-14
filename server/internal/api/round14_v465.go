@@ -70,19 +70,12 @@ func (s *Server) canDiscoverUserByPhone(ctx context.Context, viewer, target *mod
 	if viewer != nil && s.store != nil && s.store.IsBlocked(ctx, target.UID, viewer.UID) {
 		return false
 	}
-	isContact := viewer != nil && s.store != nil &&
-		(s.store.IsFriend(ctx, target.UID, viewer.UID) || s.store.IsFriend(ctx, viewer.UID, target.UID))
+	isContact := viewer != nil && s.store != nil && s.store.HasContact(ctx, target.UID, viewer.UID)
 	rules, err := s.store.GetUserPrivacySettings(ctx, target.UID)
 	if err != nil || rules == nil {
 		return true
 	}
-	abpRule, hasABP := rules["addedByPhone"]
-	if !hasABP {
-		if legacy, ok := rules["addByPhone"]; ok {
-			abpRule = legacy
-			hasABP = true
-		}
-	}
+	abpRule, hasABP := models.GetAddedByPhonePrivacyRule(rules)
 	if hasABP {
 		if !evalAPIPrivacyRule(viewer, target, isContact, &abpRule) {
 			return false
@@ -101,22 +94,9 @@ func (s *Server) canDiscoverUserByPhone(ctx context.Context, viewer, target *mod
 }
 
 // queryMatchedOnlyByPhone reports whether a non-empty user search query matched target ONLY via
-// target.Phone (and NOT via target.Username or target.Nickname).
+// target.Phone (and NOT via exact self-owned ID, username, or nickname).
 func queryMatchedOnlyByPhone(q string, u *models.User) bool {
-	if u == nil {
-		return false
-	}
-	ql := strings.ToLower(strings.TrimSpace(q))
-	if ql == "" {
-		return false
-	}
-	if u.Username != "" && strings.Contains(strings.ToLower(u.Username), ql) {
-		return false
-	}
-	if u.Nickname != "" && strings.Contains(strings.ToLower(u.Nickname), ql) {
-		return false
-	}
-	return u.Phone != "" && strings.Contains(strings.ToLower(u.Phone), ql)
+	return models.QueryMatchedOnlyByPhone(q, u)
 }
 
 // attachGroupViewerRights hydrates per-viewer personal mute/banned rights on REST group objects.

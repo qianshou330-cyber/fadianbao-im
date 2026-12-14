@@ -1097,8 +1097,8 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	}
 	_, rawDevModel, sysVer, appVer, rawPlat, _, _ := r.session.getClientMeta()
 	devModel, plat := api.SanitizeDeviceDisplay(rawDevModel, sysVer, rawPlat)
-	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" || appVer == "4.6.4" {
-		appVer = "4.6.5"
+	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" || appVer == "4.6.4" || appVer == "4.6.5" {
+		appVer = models.ServerVersion
 	}
 	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 	if permKeyID == 0 {
@@ -1351,17 +1351,24 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	isSelf := viewerUID != "" && u.UID == viewerUID
 	var viewer *models.User
 	var viewerRemark string
-	isFriend := false
+	viewerHasTarget := false
+	targetHasViewer := false
+	blockedByTarget := false
 	if !isSelf && viewerUID != "" && g.store != nil {
 		viewer, _ = g.store.GetUserByUID(ctx, viewerUID)
 		var friendRow bool
 		viewerRemark, _, friendRow, _ = g.store.GetFriendship(ctx, viewerUID, u.UID)
-		isFriend = friendRow
+		viewerHasTarget = friendRow
+		targetHasViewer = g.store.HasContact(ctx, u.UID, viewerUID)
 	} else if isSelf {
 		viewer = u
 	}
 	isAdminViewer := viewer != nil && models.IsAdminRole(viewer.Role)
-	isContact := isSelf || isSelfOrFriend || isFriend
+	if !isSelf && !isAdminViewer && viewerUID != "" && g.store != nil {
+		blockedByTarget = g.store.IsBlocked(ctx, u.UID, viewerUID)
+	}
+	_ = isSelfOrFriend
+	isMutual := viewerHasTarget && targetHasViewer
 
 	firstName := strings.TrimSpace(u.Nickname)
 	if firstName == "" {
@@ -1372,12 +1379,10 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	}
 
 	// Privacy lookup for phoneNumber and lastSeen (admins & self always bypass).
+	// P0-5: Target's "contacts only" privacy strictly requires HasContact(target, viewer)!
 	var phoneRule, lastSeenRule *models.PrivacyRule
-	canContactCheck := isContact
+	canContactCheck := isSelf || targetHasViewer
 	if !isSelf && !isAdminViewer && g.store != nil {
-		if !canContactCheck && viewerUID != "" {
-			canContactCheck = g.store.IsFriend(ctx, u.UID, viewerUID)
-		}
 		if rules, err := g.store.GetUserPrivacySettings(ctx, u.UID); err == nil && rules != nil {
 			if r, ok := rules[models.PrivacyKeyPhoneNumber]; ok {
 				cp := r
@@ -1392,7 +1397,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 
 	var status tg.UserStatusClass
 	showLastSeen := isSelf || isAdminViewer ||
-		(g.isOnlinePresenceAllowedForViewer(ctx, viewerUID) && models.CanViewUserLastSeen(viewer, u, canContactCheck, lastSeenRule))
+		(!blockedByTarget && g.isOnlinePresenceAllowedForViewer(ctx, viewerUID) && models.CanViewUserLastSeen(viewer, u, canContactCheck, lastSeenRule))
 	if !showLastSeen {
 		status = &tg.UserStatusEmpty{}
 	} else if g.isUserOnline(u.UID) {
@@ -1406,7 +1411,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	username := u.Username
 	// Admins ALWAYS get phone & username ignoring privacy and admin_bypass_flags.
 	// Regular non-contacts respect allow_add_contact=false.
-	if !isSelf && !isAdminViewer && !isContact && viewerUID != "" && g.store != nil {
+	if !isSelf && !isAdminViewer && !viewerHasTarget && !targetHasViewer && viewerUID != "" && g.store != nil {
 		if settings, err := g.store.GetSettings(ctx); err == nil && !settings.Features.AllowAddContact {
 			username = ""
 		}
@@ -1417,8 +1422,8 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		ID:            tgID,
 		AccessHash:    g.idMap.AccessHash("user", tgID),
 		Self:          isSelf,
-		Contact:       isContact && !isSelf,
-		MutualContact: isContact && !isSelf,
+		Contact:       viewerHasTarget && !isSelf,
+		MutualContact: isMutual && !isSelf,
 		Premium:       false, // Round 12: remove fake Premium badge; native clients play video avatars directly from HasVideo/VideoSizes.
 		FirstName:     firstName,
 		Status:        status,
@@ -1428,10 +1433,11 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		res.SetUsername(username)
 	}
 	// Phone visibility: only set Phone flag when visible AND non-empty (NEVER send "" when hidden).
-	if models.CanViewUserPhone(viewer, u, canContactCheck, phoneRule) && strings.TrimSpace(u.Phone) != "" {
+	if !blockedByTarget && models.CanViewUserPhone(viewer, u, canContactCheck, phoneRule) && strings.TrimSpace(u.Phone) != "" {
 		res.SetPhone(normalizeTGPhone(u.Phone))
 	}
-	if fileID != "" {
+	// P2-2: Hide profile photo when blocked by target (admins/self bypass).
+	if !blockedByTarget && fileID != "" {
 		pid := g.idMap.FileID(fileID)
 		up := &tg.UserProfilePhoto{
 			HasVideo: hasVideo,

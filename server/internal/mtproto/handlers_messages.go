@@ -285,24 +285,19 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != "" && rp.TargetID != me.UID && !models.IsSystemUser(rp.TargetID, "") {
-			settings, _ := g.store.GetSettings(r.ctx)
-			adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
-			if !adminBypass && !settings.Features.AllowStrangerDM && !g.store.IsFriend(r.ctx, me.UID, rp.TargetID) {
-				targetIsAdmin := false
-				if tu, uErr := g.store.GetUserByUID(r.ctx, rp.TargetID); uErr == nil && tu != nil && models.IsAdminRole(tu.Role) {
-					targetIsAdmin = true
-				}
-				if !targetIsAdmin {
-					return nil, true, tgerr.New(403, "PEER_STRANGER_DM_DISABLED")
-				}
-			}
-		}
 		res, hErr := g.handleMessagesGetHistory(r.ctx, me, rp, &req)
 		if hErr != nil {
 			return nil, true, hErr
 		}
 		return res, true, nil
+
+	case tg.MessagesHidePeerSettingsBarRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesHidePeerSettingsBarRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetMessagesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -509,7 +504,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				"sent_at":       time.Now().UTC().Format(time.RFC3339),
 			}
 			if rt, ok := req.GetReplyTo(); ok {
-				g.applyReplyToPayload(payload, rt)
+				g.applyReplyToPayload(payload, rt, rp.ChannelKey, rp.ChannelType)
 			}
 			if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
 				payload["entities"] = ents
@@ -705,7 +700,8 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		payload := map[string]any{}
 		_ = json.Unmarshal([]byte(orig.PayloadJSON), &payload)
 
-		// S9: Close Poll via messages.editMessage(media=InputMediaPoll{Poll.Closed: true})
+		// S9: Close Poll via messages.editMessage(media=InputMediaPoll{Poll.Closed: true});
+		// reject any other media replacement with MEDIA_EDIT_INVALID instead of silently dropping it.
 		if mediaIn, hasMedia := req.GetMedia(); hasMedia {
 			if imp, ok := mediaIn.(*tg.InputMediaPoll); ok && imp.Poll.Closed {
 				if pollMap, ok := payload["poll"].(map[string]any); ok {
@@ -738,6 +734,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					}
 				}
 			}
+			return nil, true, tgerr.New(400, "MEDIA_EDIT_INVALID")
 		}
 
 		if sys, err := g.store.GetSettings(r.ctx); err == nil {
@@ -793,10 +790,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		orig.EditHistoryJSON = string(histBytes)
 		orig.IsEdited = true
 
+		editVer := g.editSeq.Add(1)
+		editOriginKey := fmt.Sprintf("edit:%s:%d", goMsgID, editVer)
 		var pts int
 		if rp.ChannelType == models.ChannelTypeGroup {
 			pts = g.logChannelPtsMessage(r.ctx, rp.ChannelKey, "edit_message", orig)
-			g.markOriginSession("edit:"+goMsgID, r.session.key(), pts)
+			g.markOriginSession(editOriginKey, r.session.key(), pts)
 			oldStr, _ := oldText.(string)
 			newStr, _ := payload["text"].(string)
 			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
@@ -809,7 +808,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			})
 		} else {
 			pts = g.logUserPtsMessage(r.ctx, me.UID, "edit_message", orig)
-			g.markOriginSession("edit:"+goMsgID, r.session.key(), pts)
+			g.markOriginSession(editOriginKey, r.session.key(), pts)
 		}
 		if g.hub != nil {
 			curText, _ := payload["text"].(string)
@@ -825,6 +824,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				"new_text":          curText,
 				"edited_at":         nowISO,
 				"operator_uid":      me.UID,
+				"edit_ver":          editVer,
 			}
 			if ents, hasEnts := payload["entities"]; hasEnts {
 				editEvt["entities"] = ents
@@ -923,10 +923,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 					return &tg.BoolTrue{}, true, nil
 				}
 			}
-			act := "typing"
-			if _, isCancel := req.Action.(*tg.SendMessageCancelAction); isCancel {
-				act = "cancel"
-			}
+			act := encodeTypingActionName(req.Action)
 			tPayload, _ := json.Marshal(map[string]any{"from_uid": me.UID, "action": act})
 			tEvt := wshub.Event{
 				Type:        "typing.update",
@@ -2378,7 +2375,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			return nil, true, tgerr.New(400, "RESULT_ID_INVALID")
 		}
 		if rt, ok := req.GetReplyTo(); ok {
-			g.applyReplyToPayload(payload, rt)
+			g.applyReplyToPayload(payload, rt, rp.ChannelKey, rp.ChannelType)
 		}
 		if req.Silent {
 			payload["silent"] = true
@@ -3516,7 +3513,9 @@ func (g *Gateway) checkCanSend(ctx context.Context, me *models.User, rp *resolve
 	if g.store.IsBlocked(ctx, rp.TargetID, me.UID) {
 		return tgerr.New(403, "USER_IS_BLOCKED")
 	}
-	if !settings.Features.AllowStrangerDM && !adminBypass && !g.store.IsFriend(ctx, me.UID, rp.TargetID) {
+	if !settings.Features.AllowStrangerDM && !adminBypass &&
+		!g.store.HasContact(ctx, rp.TargetID, me.UID) &&
+		!g.store.HasConversationHistory(ctx, me.UID, rp.TargetID) {
 		if target, err := g.store.GetUserByUID(ctx, rp.TargetID); err == nil && target != nil && models.IsAdminRole(target.Role) {
 			return nil
 		}
@@ -3692,22 +3691,31 @@ func (g *Gateway) checkGroupGranularMediaAllowed(ctx context.Context, me *models
 	return nil
 }
 
-func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyToClass) {
+func (g *Gateway) applyReplyToPayload(payload map[string]any, rt tg.InputReplyToClass, channelKey string, channelType uint8) {
 	rtm, ok := rt.(*tg.InputReplyToMessage)
 	if !ok || rtm == nil {
 		return
 	}
 	if rtm.ReplyToMsgID > 0 {
 		if replyGoID := g.idMap.ResolveGoMsgID(rtm.ReplyToMsgID); replyGoID != "" {
-			payload["reply_to_msg_id"] = replyGoID
 			if strings.HasPrefix(replyGoID, "top_") || strings.HasPrefix(replyGoID, "t_") {
+				payload["reply_to_msg_id"] = replyGoID
+				payload["reply_to_tg_msg_id"] = rtm.ReplyToMsgID
 				payload["topic_id"] = replyGoID
 				payload["reply_to_top_id"] = rtm.ReplyToMsgID
 			} else if g.store != nil {
-				if repliedMsg, err := g.store.GetMessageByID(context.Background(), replyGoID); err == nil && repliedMsg != nil && strings.TrimSpace(repliedMsg.TopicID) != "" {
-					payload["topic_id"] = strings.TrimSpace(repliedMsg.TopicID)
-					payload["reply_to_top_id"] = g.idMap.MsgID(strings.TrimSpace(repliedMsg.TopicID))
+				if repliedMsg, err := g.store.GetMessageByID(context.Background(), replyGoID); err == nil && repliedMsg != nil &&
+					(channelKey == "" || (repliedMsg.ChannelID == channelKey && repliedMsg.ChannelType == channelType)) {
+					payload["reply_to_msg_id"] = replyGoID
+					payload["reply_to_tg_msg_id"] = rtm.ReplyToMsgID
+					if strings.TrimSpace(repliedMsg.TopicID) != "" {
+						payload["topic_id"] = strings.TrimSpace(repliedMsg.TopicID)
+						payload["reply_to_top_id"] = g.idMap.MsgID(strings.TrimSpace(repliedMsg.TopicID))
+					}
 				}
+			} else {
+				payload["reply_to_msg_id"] = replyGoID
+				payload["reply_to_tg_msg_id"] = rtm.ReplyToMsgID
 			}
 		}
 	}
@@ -4361,6 +4369,7 @@ func (g *Gateway) persistAndFanoutMessage(
 			}
 		}
 		g.apiSrv.NotifyWebPushMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview)
+		g.apiSrv.NotifyMessageAPNs(ctx, me.UID, rp.TargetID, rp.ChannelType, audit.TGMsgID, me.Nickname, preview)
 	}
 
 	tgMsg, users, chats := g.mapAuditMessage(ctx, audit, me.UID)
@@ -4871,7 +4880,7 @@ func (g *Gateway) handleSendMedia(
 
 	attachCommon := func(payload map[string]any) {
 		if rt, ok := req.GetReplyTo(); ok {
-			g.applyReplyToPayload(payload, rt)
+			g.applyReplyToPayload(payload, rt, rp.ChannelKey, rp.ChannelType)
 		}
 		if ents := encodeMessageEntities(req.Entities); len(ents) > 0 {
 			payload["entities"] = ents
@@ -5115,9 +5124,10 @@ func (g *Gateway) handleSendMultiMedia(
 		payload["grouped_id"] = groupedIDStr
 		if hasReplyTo && replyTo != nil {
 			// Thread TopMsgID / topic_id into every album item; keep reply_to_msg_id on the first item.
-			g.applyReplyToPayload(payload, replyTo)
+			g.applyReplyToPayload(payload, replyTo, rp.ChannelKey, rp.ChannelType)
 			if i > 0 {
 				delete(payload, "reply_to_msg_id")
+				delete(payload, "reply_to_tg_msg_id")
 				delete(payload, "reply_quote_text")
 				delete(payload, "reply_quote_entities")
 				delete(payload, "reply_quote_offset")
@@ -6707,10 +6717,8 @@ func (g *Gateway) mapAuditMessage(ctx context.Context, audit *models.AuditMessag
 						dur = 2
 					}
 					audioAttr := &tg.DocumentAttributeAudio{Voice: true, Duration: dur}
-					if wfB64, _ := payload["waveform"].(string); wfB64 != "" {
-						if wf, err := base64.StdEncoding.DecodeString(wfB64); err == nil && len(wf) > 0 {
-							audioAttr.SetWaveform(wf)
-						}
+					if wf := packWaveform5BitFromAny(payload["waveform"]); len(wf) > 0 {
+						audioAttr.SetWaveform(wf)
 					}
 					attrs = append(attrs, audioAttr)
 				} else if audit.MsgType == models.MsgTypeVideoNote {

@@ -463,6 +463,15 @@ type Store interface {
 	// v4.6.5 (Round 14): Local media eviction flag (anti-disk-full LRU) & owner-leave automatic succession/dissolution.
 	MarkMediaLocalEvicted(ctx context.Context, fileID string, evicted bool) error
 	LeaveGroupWithSuccession(ctx context.Context, groupID, uid string) (newOwnerUID string, dissolved bool, err error)
+
+	// v4.6.6 (Round 15): Direct numeric ID & strict username lookup, official one-way contact queries,
+	// DM history reply check, and batched iOS APNs alert token lookup.
+	GetUserByID(ctx context.Context, id int64) (*models.User, error)
+	GetUserByUsername(ctx context.Context, username string) (*models.User, error)
+	HasContact(ctx context.Context, ownerUID, peerUID string) bool
+	IsMutualContact(ctx context.Context, uidA, uidB string) bool
+	HasConversationHistory(ctx context.Context, uidA, uidB string) bool
+	ListPushDeviceTokensByUsers(ctx context.Context, uids []string) (map[string][]models.PushDeviceToken, error)
 }
 
 func DefaultSettings() models.SystemSettings {

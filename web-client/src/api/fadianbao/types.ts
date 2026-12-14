@@ -2,6 +2,7 @@
 
 export interface GoUser {
   id?: number;
+  fdb_id?: number;
   uid: string;
   username: string;
   phone?: string;
@@ -27,6 +28,7 @@ export interface GoUser {
   muted_until?: string | null;
   muted_reason?: string;
   is_contact?: boolean;
+  is_mutual_contact?: boolean;
   contact_remark?: string;
   contact_note?: string;
   remark?: string;
@@ -36,6 +38,8 @@ export interface GoUser {
 }
 
 export interface GoContact {
+  id?: number;
+  fdb_id?: number;
   uid: string;
   username: string;
   phone?: string;
@@ -49,6 +53,8 @@ export interface GoContact {
   has_video_avatar?: boolean;
   bio?: string;
   role?: string;
+  is_contact?: boolean;
+  is_mutual_contact?: boolean;
   remark?: string;
   note?: string;
   contact_remark?: string;
@@ -98,6 +104,7 @@ export interface GoGroup {
 }
 
 export interface GoGroupMemberInfo {
+  fdb_id?: number;
   uid: string;
   username: string;
   phone?: string;

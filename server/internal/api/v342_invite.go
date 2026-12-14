@@ -262,6 +262,7 @@ func (s *Server) applyPostInviteRegistration(ctx context.Context, settings model
 		return nil
 	}
 	_ = s.store.AddFriend(ctx, u.UID, inviterAdmin.UID, "")
+	_ = s.store.AddFriend(ctx, inviterAdmin.UID, u.UID, "")
 
 	if s.hub != nil {
 		uCopy := *u

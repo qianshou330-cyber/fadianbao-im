@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"fadianbao/server/internal/config"
+	"fadianbao/server/internal/models"
 )
 
 const (
@@ -270,7 +271,6 @@ func (a *APNSSender) SendCallAlertPush(ctx context.Context, deviceToken, callerN
 			},
 			"sound":              "fdb_ringtone_30s.caf",
 			"interruption-level": "time-sensitive",
-			"mutable-content":    1,
 		},
 		"type":         "incoming_call",
 		"call_id":      callID,
@@ -278,6 +278,231 @@ func (a *APNSSender) SendCallAlertPush(ctx context.Context, deviceToken, callerN
 		"admin_wakeup": isAdminWakeup,
 	}
 	return a.send(ctx, deviceToken, "alert", a.bundleID, exp, payload, sandbox)
+}
+
+// APNSMessageAlert carries the structured fields for an iOS APNs plaintext message alert push.
+type APNSMessageAlert struct {
+	Title         string
+	Body          string
+	IsGroup       bool
+	PeerTGID      int64 // DM: sender TG user ID ("from_id"); Group: TG channel ID ("channel_id")
+	TGMsgID       int   // MTProto monotonic message ID ("msg_id")
+	RecipientTGID int64 // Recipient TG user ID ("userId", JSON integer)
+}
+
+// SendMessageAlertPush dispatches a plaintext iOS APNs alert notification obeying all 3 client iron rules:
+//  1. NEVER includes "mutable-content": 1 (prevents 30s NSE hang on plaintext alerts).
+//  2. "from_id" (DM), "channel_id" (group, NEVER "chat_id"), and "msg_id" are strictly JSON strings.
+//  3. "userId" is strictly a JSON integer matching AppDelegate's `as? Int`.
+func (a *APNSSender) SendMessageAlertPush(ctx context.Context, deviceToken string, sandbox bool, msg APNSMessageAlert) error {
+	exp := time.Now().UTC().Add(24 * time.Hour).Unix()
+	title := strings.TrimSpace(msg.Title)
+	if title == "" {
+		title = "发电报"
+	}
+	body := strings.TrimSpace(msg.Body)
+	if body == "" {
+		body = "您有一条新消息"
+	}
+	payload := map[string]any{
+		"aps": map[string]any{
+			"alert": map[string]any{
+				"title": title,
+				"body":  body,
+			},
+			"sound": "default",
+		},
+		"msg_id": strconv.Itoa(msg.TGMsgID),
+		"userId": msg.RecipientTGID,
+	}
+	if msg.IsGroup {
+		payload["channel_id"] = strconv.FormatInt(msg.PeerTGID, 10)
+	} else {
+		payload["from_id"] = strconv.FormatInt(msg.PeerTGID, 10)
+	}
+	return a.send(ctx, deviceToken, "alert", a.bundleID, exp, payload, sandbox)
+}
+
+// apnsMsgWorkerSem bounds concurrent APNs alert fanout goroutines on large groups.
+var apnsMsgWorkerSem = make(chan struct{}, 16)
+
+// NotifyMessageAPNs asynchronously sends iOS APNs alert pushes to offline, unmuted recipients.
+func (s *Server) NotifyMessageAPNs(ctx context.Context, fromUID, targetChannelID string, channelType uint8, tgMsgID int, title, body string) {
+	if s == nil || s.apnsSender == nil || s.store == nil || strings.TrimSpace(targetChannelID) == "" {
+		return
+	}
+	isGroup := channelType == models.ChannelTypeGroup
+	if !isGroup {
+		if targetChannelID == fromUID || models.IsSystemUser(targetChannelID, "") {
+			return
+		}
+	}
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		s.notifyMessageAPNsSync(bgCtx, fromUID, targetChannelID, channelType, tgMsgID, title, body)
+	}()
+}
+
+// notifyMessageAPNsSync executes APNs alert delivery synchronously (used by NotifyMessageAPNs and deterministic unit tests).
+func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChannelID string, channelType uint8, tgMsgID int, title, body string) {
+	if s == nil || s.apnsSender == nil || s.store == nil || strings.TrimSpace(targetChannelID) == "" {
+		return
+	}
+	isGroup := channelType == models.ChannelTypeGroup
+	var recipients []string
+	var peerForMute string
+	if isGroup {
+		peerForMute = targetChannelID
+		if memberUIDs, err := s.store.ListGroupMemberUIDs(ctx, targetChannelID); err == nil {
+			recipients = make([]string, 0, len(memberUIDs))
+			for _, mUID := range memberUIDs {
+				if mUID != "" && mUID != fromUID && !models.IsSystemUser(mUID, "") {
+					recipients = append(recipients, mUID)
+				}
+			}
+		}
+	} else {
+		if targetChannelID == fromUID || models.IsSystemUser(targetChannelID, "") {
+			return
+		}
+		peerForMute = fromUID
+		recipients = []string{targetChannelID}
+	}
+	if len(recipients) == 0 {
+		return
+	}
+
+	tokensByUser, err := s.store.ListPushDeviceTokensByUsers(ctx, recipients)
+	if err != nil || len(tokensByUser) == 0 {
+		return
+	}
+
+	finalTitle := strings.TrimSpace(title)
+	if finalTitle == "" {
+		if isGroup {
+			if grp, gErr := s.store.GetGroup(ctx, targetChannelID); gErr == nil && grp != nil && strings.TrimSpace(grp.Name) != "" {
+				finalTitle = grp.Name
+			}
+		} else if u, uErr := s.store.GetUserByUID(ctx, fromUID); uErr == nil && u != nil && strings.TrimSpace(u.Nickname) != "" {
+			finalTitle = u.Nickname
+		}
+		if strings.TrimSpace(finalTitle) == "" {
+			finalTitle = "发电报"
+		}
+	}
+	finalBody := strings.TrimSpace(body)
+	if finalBody == "" {
+		finalBody = "您有一条新消息"
+	}
+	if len([]rune(finalBody)) > 140 {
+		finalBody = string([]rune(finalBody)[:140]) + "…"
+	}
+
+	var peerTGID int64
+	if isGroup {
+		peerTGID = s.resolveTGGroupID(ctx, targetChannelID)
+	} else {
+		peerTGID = s.resolveTGUserID(ctx, fromUID)
+	}
+
+	now := time.Now().UTC()
+	nowUnix := int(now.Unix())
+	type apnsTask struct {
+		uid   string
+		tok   models.PushDeviceToken
+		alert APNSMessageAlert
+	}
+	var tasks []apnsTask
+	for uid, toks := range tokensByUser {
+		if len(toks) == 0 {
+			continue
+		}
+		// Skip users currently online on Web WS or active non-auxiliary MTProto session.
+		if s.isUserOnlineForPush(uid) {
+			continue
+		}
+		if !isGroup && s.store.IsBlocked(ctx, uid, fromUID) {
+			continue
+		}
+		// Per-channel mute check
+		muted := false
+		if prefs, pErr := s.store.ListChannelPrefs(ctx, uid); pErr == nil {
+			for _, p := range prefs {
+				if p.ChannelType != channelType {
+					continue
+				}
+				if p.ChannelID == peerForMute || (!isGroup && p.ChannelID == canonicalPersonChannel(uid, peerForMute)) {
+					if p.IsMuted && (p.MuteUntil == nil || p.MuteUntil.After(now)) {
+						muted = true
+					}
+					break
+				}
+			}
+		}
+		if muted {
+			continue
+		}
+		// Global scope mute & ShowPreviews check
+		showPreviews := true
+		if ns, nErr := s.store.GetUserNotificationSettings(ctx, uid); nErr == nil {
+			scope := ns.Private
+			if isGroup {
+				scope = ns.Group
+			}
+			if scope.Silent || scope.MuteUntil > nowUnix {
+				continue
+			}
+			showPreviews = scope.ShowPreviews
+		}
+		bodyForUser := finalBody
+		if !showPreviews {
+			bodyForUser = "您有一条新消息"
+		}
+		recipientTGID := s.resolveTGUserID(ctx, uid)
+		for _, tok := range toks {
+			if tok.TokenType != apnsTokenTypeAlert || strings.TrimSpace(tok.Token) == "" {
+				continue
+			}
+			tasks = append(tasks, apnsTask{
+				uid: uid,
+				tok: tok,
+				alert: APNSMessageAlert{
+					Title:         finalTitle,
+					Body:          bodyForUser,
+					IsGroup:       isGroup,
+					PeerTGID:      peerTGID,
+					TGMsgID:       tgMsgID,
+					RecipientTGID: recipientTGID,
+				},
+			})
+		}
+	}
+	if len(tasks) == 0 {
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, t := range tasks {
+		task := t
+		apnsMsgWorkerSem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-apnsMsgWorkerSem }()
+			pushCtx, pCancel := context.WithTimeout(ctx, 8*time.Second)
+			sendErr := s.apnsSender.SendMessageAlertPush(pushCtx, task.tok.Token, task.tok.AppSandbox, task.alert)
+			pCancel()
+			if sendErr != nil {
+				log.Printf("[apns] message alert push uid=%s failed: %v", task.uid, sendErr)
+				var apnsErr *APNSError
+				if errors.As(sendErr, &apnsErr) && apnsErr.ShouldRemoveToken() {
+					_ = s.store.DeletePushDeviceToken(context.Background(), task.uid, task.tok.TokenType, task.tok.Token)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // NotifyIncomingCallAPNs wakes up all registered iOS devices of calleeUID for an incoming voice call.

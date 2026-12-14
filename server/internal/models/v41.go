@@ -19,12 +19,17 @@ const (
 	ContactNoteMaxRunes   = 256
 )
 
-// IsValidUsername validates the canonical username regex ^[a-zA-Z0-9_]{3,32}$.
+// IsValidUsername validates the canonical username regex ^[a-zA-Z][a-zA-Z0-9_]{4,31}$.
+// Leading ASCII letter and minimum length 5 prevent numeric usernames from impersonating phone numbers.
 func IsValidUsername(s string) bool {
-	if len(s) < 3 || len(s) > 32 {
+	if len(s) < 5 || len(s) > 32 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	first := s[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
 		c := s[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
 			return false

@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.5';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.6';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.5：建群与频道创建全链路修复、媒体 /oss-media/ 多 CDN 容灾与流式下载进度、视频首帧看门狗降级、Safari 语音 WAV 播放修复、回复跳转分页锚点与云端草稿恢复、全站中文输入法防误发与小程序防误切加固',
+          changelog: 'v4.6.6：统一跨端自有数字 ID、修复全局搜索陌生人渲染空白与精确用户名解析、修复首聊上榜置顶与单向联系人加删同步刷新、macOS Safari/WKWebView 中文 IME 防误发、语音波形兼容解码、编辑媒体说明防丢附件、断网重连补洞及名片二维码隐私加固',
         }, null, 2),
       });
     },

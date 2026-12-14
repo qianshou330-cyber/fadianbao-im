@@ -21,11 +21,15 @@ type IDMapper struct {
 	secret []byte
 	st     store.Store
 
-	uidToTG map[string]int64
-	tgToUID map[int64]string
+	uidToTG       map[string]int64
+	tgToUID       map[int64]string
+	userMissCache map[int64]time.Time // P1-6: bounded 30s negative cache per tgUserID
+	userSF        int64Singleflight
 
-	gidToTG map[string]int64
-	tgToGID map[int64]string
+	gidToTG        map[string]int64
+	tgToGID        map[int64]string
+	groupMissCache map[int64]time.Time // P1-6: bounded 30s negative cache per tgChannelID
+	groupSF        int64Singleflight
 
 	msgGoToTG    map[string]int    // goMsgID -> positive monotonic int32 msg ID
 	msgTGToGo    map[int]string    // int32 msg ID -> goMsgID
@@ -48,7 +52,43 @@ const (
 	idMapRefreshCooldown = 30 * time.Second
 	msgMissCacheTTL      = 30 * time.Second
 	msgMissCacheMax      = 20000
+	idMissCacheTTL       = 30 * time.Second
+	idMissCacheMax       = 20000
 )
+
+type int64FlightCall struct {
+	done chan struct{}
+	val  string
+}
+
+type int64Singleflight struct {
+	mu    sync.Mutex
+	calls map[int64]*int64FlightCall
+}
+
+func (sf *int64Singleflight) do(key int64, fn func() string) string {
+	sf.mu.Lock()
+	if sf.calls == nil {
+		sf.calls = make(map[int64]*int64FlightCall)
+	}
+	if c, ok := sf.calls[key]; ok {
+		sf.mu.Unlock()
+		<-c.done
+		return c.val
+	}
+	c := &int64FlightCall{done: make(chan struct{})}
+	sf.calls[key] = c
+	sf.mu.Unlock()
+
+	defer func() {
+		close(c.done)
+		sf.mu.Lock()
+		delete(sf.calls, key)
+		sf.mu.Unlock()
+	}()
+	c.val = fn()
+	return c.val
+}
 
 type idMapRefreshGate struct {
 	mu          sync.Mutex
@@ -93,19 +133,21 @@ func NewIDMapper(secret string) *IDMapper {
 		secret = "fadianbao-mtproto-access-hash"
 	}
 	return &IDMapper{
-		secret:       []byte(secret),
-		uidToTG:      make(map[string]int64),
-		tgToUID:      make(map[int64]string),
-		gidToTG:      make(map[string]int64),
-		tgToGID:      make(map[int64]string),
-		msgGoToTG:    make(map[string]int),
-		msgTGToGo:    make(map[int]string),
-		msgMissCache: make(map[int]time.Time),
-		nextMsgID:    1000,
-		fileGoToTG:   make(map[string]int64),
-		fileTGToGo:   make(map[int64]string),
-		pollGoToTG:   make(map[string]int64),
-		pollTGToGo:   make(map[int64]string),
+		secret:         []byte(secret),
+		uidToTG:        make(map[string]int64),
+		tgToUID:        make(map[int64]string),
+		userMissCache:  make(map[int64]time.Time),
+		gidToTG:        make(map[string]int64),
+		tgToGID:        make(map[int64]string),
+		groupMissCache: make(map[int64]time.Time),
+		msgGoToTG:      make(map[string]int),
+		msgTGToGo:      make(map[int]string),
+		msgMissCache:   make(map[int]time.Time),
+		nextMsgID:      1000,
+		fileGoToTG:     make(map[string]int64),
+		fileTGToGo:     make(map[int64]string),
+		pollGoToTG:     make(map[string]int64),
+		pollTGToGo:     make(map[int64]string),
 	}
 }
 
@@ -128,6 +170,23 @@ func (m *IDMapper) AccessHash(kind string, id int64) int64 {
 	return int64(binary.LittleEndian.Uint64(out[:8]))
 }
 
+func (m *IDMapper) recordIDMissLocked(cache *map[int64]time.Time, key int64, now time.Time) {
+	if *cache == nil {
+		*cache = make(map[int64]time.Time)
+	}
+	if len(*cache) >= idMissCacheMax {
+		for k, ts := range *cache {
+			if now.Sub(ts) >= idMissCacheTTL {
+				delete(*cache, k)
+			}
+		}
+		if len(*cache) >= idMissCacheMax {
+			*cache = make(map[int64]time.Time)
+		}
+	}
+	(*cache)[key] = now
+}
+
 func (m *IDMapper) RegisterUser(u *models.User) int64 {
 	if u == nil || u.UID == "" {
 		return 0
@@ -137,16 +196,18 @@ func (m *IDMapper) RegisterUser(u *models.User) int64 {
 	if models.IsSystemUser(u.UID, u.Role) {
 		m.uidToTG[u.UID] = models.SystemServiceTGID
 		m.tgToUID[models.SystemServiceTGID] = u.UID
+		delete(m.userMissCache, models.SystemServiceTGID)
 		return models.SystemServiceTGID
 	}
 	if existing, ok := m.uidToTG[u.UID]; ok {
+		delete(m.userMissCache, existing)
 		return existing
 	}
 	var id int64
 	if u.ID > 0 {
 		id = 100000 + u.ID
 	} else {
-		id = fnvPositive64("user", u.UID, 10_000_000, 800_000_000)
+		id = models.DeterministicUserTGIDFallback(u.UID)
 	}
 	for {
 		if id == models.SystemServiceTGID {
@@ -160,6 +221,7 @@ func (m *IDMapper) RegisterUser(u *models.User) int64 {
 	}
 	m.uidToTG[u.UID] = id
 	m.tgToUID[id] = u.UID
+	delete(m.userMissCache, id)
 	return id
 }
 
@@ -171,6 +233,7 @@ func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64
 		m.mu.Lock()
 		m.uidToTG[uid] = models.SystemServiceTGID
 		m.tgToUID[models.SystemServiceTGID] = uid
+		delete(m.userMissCache, models.SystemServiceTGID)
 		m.mu.Unlock()
 		return models.SystemServiceTGID
 	}
@@ -191,7 +254,7 @@ func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64
 	if id, ok := m.uidToTG[uid]; ok {
 		return id
 	}
-	id := fnvPositive64("user", uid, 10_000_000, 800_000_000)
+	id := models.DeterministicUserTGIDFallback(uid)
 	for {
 		if id == models.SystemServiceTGID {
 			id++
@@ -204,6 +267,7 @@ func (m *IDMapper) UserID(ctx context.Context, st store.Store, uid string) int64
 	}
 	m.uidToTG[uid] = id
 	m.tgToUID[id] = uid
+	delete(m.userMissCache, id)
 	return id
 }
 
@@ -211,31 +275,69 @@ func (m *IDMapper) ResolveUserUID(ctx context.Context, st store.Store, tgID int6
 	if tgID == models.SystemServiceTGID {
 		return models.SystemServiceUID
 	}
+	if tgID <= 0 {
+		return ""
+	}
+	now := time.Now()
 	m.mu.RLock()
-	uid, ok := m.tgToUID[tgID]
-	m.mu.RUnlock()
-	if ok {
+	if uid, ok := m.tgToUID[tgID]; ok {
+		m.mu.RUnlock()
 		return uid
 	}
-	// P0-D8: Refresh from store via singleflight + 30s cooldown so bogus ID scans cannot trigger repeated full-table DB scans.
-	if st != nil {
-		m.userSyncGate.run(func() {
-			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if users, err := st.ListAllUsersForSync(syncCtx, 20000); err == nil {
-				for i := range users {
-					m.RegisterUser(&users[i])
-				}
-			}
-		})
-		m.mu.RLock()
-		uid, ok = m.tgToUID[tgID]
+	if missAt, missed := m.userMissCache[tgID]; missed && now.Sub(missAt) < idMissCacheTTL {
 		m.mu.RUnlock()
-		if ok {
+		return ""
+	}
+	m.mu.RUnlock()
+	if st == nil {
+		return ""
+	}
+	// P1-6: Per-key singleflight + direct O(1) GetUserByID(tgID-100000) lookup eliminates the 20,000-user cap
+	// and 30s full-table refresh cooldown window that caused PEER_ID_INVALID / UserEmpty for newly registered users.
+	return m.userSF.do(tgID, func() string {
+		m.mu.RLock()
+		if uid, ok := m.tgToUID[tgID]; ok {
+			m.mu.RUnlock()
 			return uid
 		}
-	}
-	return ""
+		if missAt, missed := m.userMissCache[tgID]; missed && time.Since(missAt) < idMissCacheTTL {
+			m.mu.RUnlock()
+			return ""
+		}
+		m.mu.RUnlock()
+
+		if tgID > 100000 {
+			lookupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			u, err := st.GetUserByID(lookupCtx, tgID-100000)
+			cancel()
+			if err == nil && u != nil {
+				m.RegisterUser(u)
+				return u.UID
+			}
+		}
+		// Fallback for FNV-derived user IDs (users without numeric DB ID) via bounded singleflight gate.
+		if tgID >= 10_000_000 {
+			m.userSyncGate.run(func() {
+				syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if users, err := st.ListAllUsersForSync(syncCtx, 20000); err == nil {
+					for i := range users {
+						m.RegisterUser(&users[i])
+					}
+				}
+			})
+			m.mu.RLock()
+			if uid, ok := m.tgToUID[tgID]; ok {
+				m.mu.RUnlock()
+				return uid
+			}
+			m.mu.RUnlock()
+		}
+		m.mu.Lock()
+		m.recordIDMissLocked(&m.userMissCache, tgID, time.Now())
+		m.mu.Unlock()
+		return ""
+	})
 }
 
 func (m *IDMapper) RegisterGroup(g *models.Group) int64 {
@@ -245,9 +347,10 @@ func (m *IDMapper) RegisterGroup(g *models.Group) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.gidToTG[g.GroupID]; ok {
+		delete(m.groupMissCache, existing)
 		return existing
 	}
-	id := fnvPositive64("group", g.GroupID, 1_100_000_000, 800_000_000)
+	id := models.DeterministicGroupTGID(g.GroupID)
 	for {
 		if cur, taken := m.tgToGID[id]; !taken || cur == g.GroupID {
 			break
@@ -256,6 +359,7 @@ func (m *IDMapper) RegisterGroup(g *models.Group) int64 {
 	}
 	m.gidToTG[g.GroupID] = id
 	m.tgToGID[id] = g.GroupID
+	delete(m.groupMissCache, id)
 	return id
 }
 
@@ -280,7 +384,7 @@ func (m *IDMapper) GroupID(ctx context.Context, st store.Store, groupID string) 
 	if id, ok := m.gidToTG[groupID]; ok {
 		return id
 	}
-	id := fnvPositive64("group", groupID, 1_100_000_000, 800_000_000)
+	id := models.DeterministicGroupTGID(groupID)
 	for {
 		if cur, taken := m.tgToGID[id]; !taken || cur == groupID {
 			break
@@ -289,17 +393,40 @@ func (m *IDMapper) GroupID(ctx context.Context, st store.Store, groupID string) 
 	}
 	m.gidToTG[groupID] = id
 	m.tgToGID[id] = groupID
+	delete(m.groupMissCache, id)
 	return id
 }
 
 func (m *IDMapper) ResolveGroupID(ctx context.Context, st store.Store, tgChannelID int64) string {
+	if tgChannelID <= 0 {
+		return ""
+	}
+	now := time.Now()
 	m.mu.RLock()
-	gid, ok := m.tgToGID[tgChannelID]
-	m.mu.RUnlock()
-	if ok {
+	if gid, ok := m.tgToGID[tgChannelID]; ok {
+		m.mu.RUnlock()
 		return gid
 	}
-	if st != nil {
+	if missAt, missed := m.groupMissCache[tgChannelID]; missed && now.Sub(missAt) < idMissCacheTTL {
+		m.mu.RUnlock()
+		return ""
+	}
+	m.mu.RUnlock()
+	if st == nil {
+		return ""
+	}
+	return m.groupSF.do(tgChannelID, func() string {
+		m.mu.RLock()
+		if gid, ok := m.tgToGID[tgChannelID]; ok {
+			m.mu.RUnlock()
+			return gid
+		}
+		if missAt, missed := m.groupMissCache[tgChannelID]; missed && time.Since(missAt) < idMissCacheTTL {
+			m.mu.RUnlock()
+			return ""
+		}
+		m.mu.RUnlock()
+
 		m.groupSyncGate.run(func() {
 			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -310,13 +437,17 @@ func (m *IDMapper) ResolveGroupID(ctx context.Context, st store.Store, tgChannel
 			}
 		})
 		m.mu.RLock()
-		gid, ok = m.tgToGID[tgChannelID]
-		m.mu.RUnlock()
-		if ok {
+		if gid, ok := m.tgToGID[tgChannelID]; ok {
+			m.mu.RUnlock()
 			return gid
 		}
-	}
-	return ""
+		m.mu.RUnlock()
+
+		m.mu.Lock()
+		m.recordIDMissLocked(&m.groupMissCache, tgChannelID, time.Now())
+		m.mu.Unlock()
+		return ""
+	})
 }
 
 func (m *IDMapper) MsgID(goMsgID string) int {

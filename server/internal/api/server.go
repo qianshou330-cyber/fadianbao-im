@@ -64,6 +64,9 @@ type Server struct {
 	webPushHTTPClient             *http.Client
 	mtprotoOnlineFn               func() int
 	mtprotoUserOnlineFn           func(uid string) bool
+	mtprotoActiveSessionFn        func(uid string) bool
+	mtprotoUserIDFn               func(ctx context.Context, uid string) int64
+	mtprotoGroupIDFn              func(ctx context.Context, gid string) int64
 	mtprotoWSHandler              http.HandlerFunc
 	mtprotoCallBridge             MTProtoCallBridge
 	fallbackCallOnce              sync.Once
@@ -351,6 +354,10 @@ func (s *Server) routes() chi.Router {
 	r.Head("/terms", s.handleTermsPage)
 	r.Get("/tos", s.handleTermsPage)
 	r.Head("/tos", s.handleTermsPage)
+	r.Get("/.well-known/apple-app-site-association", s.handleAppleAppSiteAssociation)
+	r.Head("/.well-known/apple-app-site-association", s.handleAppleAppSiteAssociation)
+	r.Get("/.well-known/assetlinks.json", s.handleAndroidAssetLinks)
+	r.Head("/.well-known/assetlinks.json", s.handleAndroidAssetLinks)
 
 	r.Get("/api/v1/health", s.handleHealth)
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
@@ -424,6 +431,7 @@ func (s *Server) routes() chi.Router {
 		pr.Get("/api/v1/auth/my-invite-code", s.handleMyInviteCode)
 		pr.Get("/api/v1/features", s.handleGetFeatures)
 		pr.Get("/api/v1/users/search", s.handleSearchUsers)
+		pr.Get("/api/v1/users/resolve/{username}", s.handleResolveUsername)
 		pr.Patch("/api/v1/account/sessions/{sessionID}", s.handleConfirmSession)
 		pr.Post("/api/v1/mini-apps/{id}/ws-ticket", s.handleIssueMiniAppWSTicket)
 		pr.Get("/api/v1/privacy/rules", s.handleGetPrivacySettings)
@@ -443,6 +451,8 @@ func (s *Server) routes() chi.Router {
 		// Contacts & Groups
 		pr.Get("/api/v1/contacts", s.handleListContacts)
 		pr.Post("/api/v1/contacts/add", s.handleAddContact)
+		pr.Post("/api/v1/contacts/token", s.handleExportContactToken)
+		pr.Post("/api/v1/contacts/token/import", s.handleImportContactToken)
 		pr.Get("/api/v1/groups", s.handleListGroups)
 		pr.Post("/api/v1/groups", s.handleCreateGroup)
 		pr.Post("/api/v1/groups/{groupID}/members", s.handleAddGroupMembers)
@@ -749,7 +759,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "4.6.5",
+		"version":         models.ServerVersion,
 		"mtproto_enabled": s.cfg.MTProtoListenAddr != "",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
@@ -796,7 +806,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                          "发电报",
-		"version":                        "4.6.5",
+		"version":                        models.ServerVersion,
 		"cluster_id":                     s.clusterID(),
 		"ws_url":                         s.cfg.PublicWSURL,
 		"api_url":                        s.cfg.PublicAPIURL,
@@ -1095,6 +1105,7 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		_, _ = s.SendServiceNotification(r.Context(), u.UID, alertTitle, alertBody, false)
 	}
 	userOut := *u
+	models.PopulateUserFdbID(&userOut)
 	s.hydrateUserMedia(r.Context(), &userOut)
 	resp := map[string]any{
 		"token":       jwtToken,
@@ -1119,6 +1130,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	models.PopulateUserFdbID(u)
 	s.hydrateUserMedia(r.Context(), u)
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1135,7 +1147,16 @@ func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
 	if !isAdmin && !s.requireFeature(w, r, "allow_global_search") {
 		return
 	}
-	q := r.URL.Query().Get("q")
+	q := models.NormalizeSearchQuery(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"users": []models.User{}})
+		return
+	}
+	// Anti-enumeration: reject single-character fuzzy search for non-admins unless it is an exact numeric ID.
+	if !isAdmin && len([]rune(q)) < 2 && !models.IsAllASCIIUnsignedDigits(q) {
+		writeJSON(w, http.StatusOK, map[string]any{"users": []models.User{}})
+		return
+	}
 	users, err := s.store.ListUsers(r.Context(), q, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1145,7 +1166,13 @@ func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
 	allowAddContact := isAdmin || s.checkFeature(r.Context(), claims, "allow_add_contact")
 	filtered := make([]models.User, 0, len(users))
 	for _, u := range users {
-		if !allowAddContact && !s.canInteractWithUser(r.Context(), claims, u.UID) {
+		if u.UID == claims.UID || models.IsSystemUser(u.UID, u.Role) || u.Status != "active" || u.IsFrozen() {
+			continue
+		}
+		if !isAdmin && s.store.IsBlocked(r.Context(), u.UID, claims.UID) {
+			continue
+		}
+		if !allowAddContact && !s.store.HasContact(r.Context(), claims.UID, u.UID) && !s.canInteractWithUser(r.Context(), claims, u.UID) {
 			continue
 		}
 		if !isAdmin && queryMatchedOnlyByPhone(q, &u) && !s.canDiscoverUserByPhone(r.Context(), viewer, &u) {
@@ -1205,6 +1232,7 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 		PeerUID   string `json:"peer_uid"`
 		TargetUID string `json:"target_uid"`
 		Username  string `json:"username"`
+		Phone     string `json:"phone"`
 		Remark    string `json:"remark"`
 		Note      string `json:"note"`
 	}
@@ -1212,16 +1240,31 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	viewer := s.viewerUser(r.Context(), claims)
 	peerUID := strings.TrimSpace(req.PeerUID)
 	if peerUID == "" {
 		peerUID = strings.TrimSpace(req.TargetUID)
 	}
 	var peer *models.User
 	var err error
+	matchedByPhone := false
 	if peerUID != "" {
 		peer, err = s.store.GetUserByUID(r.Context(), peerUID)
+	} else if phoneRaw := strings.TrimSpace(req.Phone); phoneRaw != "" {
+		peer, err = s.store.GetUserByPhone(r.Context(), phoneRaw)
+		matchedByPhone = true
 	} else {
-		peer, err = s.store.GetUserByUsernameOrPhone(r.Context(), strings.TrimSpace(req.Username))
+		raw := strings.TrimSpace(req.Username)
+		normUname := models.NormalizeSearchQuery(raw)
+		if models.IsValidUsername(normUname) {
+			peer, err = s.store.GetUserByUsername(r.Context(), normUname)
+		}
+		if peer == nil && len(models.ExtractDigits(raw)) >= 7 {
+			peer, err = s.store.GetUserByPhone(r.Context(), raw)
+			if err == nil && peer != nil {
+				matchedByPhone = true
+			}
+		}
 	}
 	if err != nil || peer == nil {
 		writeErr(w, http.StatusNotFound, "目标用户不存在")
@@ -1239,7 +1282,15 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "目标用户账号已被禁用或冻结，无法添加为好友")
 		return
 	}
-	alreadyFriend := s.store.IsFriend(r.Context(), claims.UID, peer.UID)
+	if !isAdmin && s.store.IsBlocked(r.Context(), peer.UID, claims.UID) {
+		writeErr(w, http.StatusForbidden, "对方已将您拉黑，无法添加为联系人")
+		return
+	}
+	if matchedByPhone && !s.canDiscoverUserByPhone(r.Context(), viewer, peer) {
+		writeErr(w, http.StatusNotFound, "目标用户不存在")
+		return
+	}
+	alreadyFriend := s.store.HasContact(r.Context(), claims.UID, peer.UID)
 	if !alreadyFriend && !isAdmin && !s.requireFeature(w, r, "allow_add_contact") {
 		return
 	}
@@ -1252,23 +1303,23 @@ func (s *Server) handleAddContact(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Note) != "" {
 		_ = s.store.UpdateContactNote(r.Context(), claims.UID, peer.UID, note)
 	}
-	if !alreadyFriend {
-		_ = s.store.AddFriend(r.Context(), peer.UID, claims.UID, "")
-	}
+	s.broadcastContactChanged(r.Context(), claims.UID, peer.UID, "add")
 
-	viewer := s.viewerUser(r.Context(), claims)
+	savedRemark, savedNote, _, _ := s.store.GetFriendship(r.Context(), claims.UID, peer.UID)
 	showPresence := isAdmin || s.checkFeature(r.Context(), claims, "allow_online_presence")
 	contact := models.Contact{
-		UID:        peer.UID,
-		Username:   peer.Username,
-		Phone:      peer.Phone,
-		Nickname:   peer.Nickname,
-		AvatarURL:  peer.AvatarURL,
-		Bio:        peer.Bio,
-		Role:       peer.Role,
-		Remark:     remark,
-		Note:       note,
-		LastSeenAt: peer.LastSeenAt,
+		FdbID:           models.ComputeUserFdbID(peer),
+		UID:             peer.UID,
+		Username:        peer.Username,
+		Phone:           peer.Phone,
+		Nickname:        peer.Nickname,
+		AvatarURL:       peer.AvatarURL,
+		Bio:             peer.Bio,
+		Role:            peer.Role,
+		Remark:          savedRemark,
+		Note:            savedNote,
+		IsMutualContact: s.store.IsMutualContact(r.Context(), claims.UID, peer.UID),
+		LastSeenAt:      peer.LastSeenAt,
 	}
 	s.sanitizeContactForViewer(r.Context(), viewer, &contact, showPresence)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1625,6 +1676,39 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		req.Payload["topic_id"] = req.TopicID
 	}
 
+	expectedAuditKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	if rawReplyID, ok := req.Payload["reply_to_msg_id"].(string); ok {
+		replyID := strings.TrimSpace(rawReplyID)
+		if replyID != "" {
+			parentMsg, pErr := s.store.GetAuditMessage(r.Context(), replyID)
+			if pErr != nil || parentMsg == nil {
+				parentMsg, pErr = s.store.GetMessageByID(r.Context(), replyID)
+			}
+			if pErr == nil && parentMsg != nil {
+				if parentMsg.ChannelID != expectedAuditKey || parentMsg.ChannelType != req.ChannelType {
+					// P2-9: Prevent cross-conversation reply citation leak.
+					delete(req.Payload, "reply_to_msg_id")
+					delete(req.Payload, "reply_to_tg_msg_id")
+					delete(req.Payload, "reply_quote_text")
+					delete(req.Payload, "reply_quote_entities")
+					delete(req.Payload, "reply_quote_offset")
+				} else {
+					parentTGID := parentMsg.TGMsgID
+					if parentTGID <= 0 {
+						if resolvedID, rErr := s.store.GetOrCreateMTProtoMsgID(r.Context(), parentMsg.MessageID); rErr == nil && resolvedID > 0 {
+							parentTGID = resolvedID
+						}
+					}
+					if parentTGID > 0 {
+						req.Payload["reply_to_tg_msg_id"] = parentTGID
+					}
+				}
+			} else {
+				delete(req.Payload, "reply_to_tg_msg_id")
+			}
+		}
+	}
+
 	var expiresAt *time.Time
 	effectiveTTL := s.resolveEffectiveAutoDeleteTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, req.TTLSec)
 	if effectiveTTL > 0 {
@@ -1637,7 +1721,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	audit := &models.AuditMessage{
 		MessageID:   req.MessageID,
-		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
+		ChannelID:   expectedAuditKey,
 		ChannelType: req.ChannelType,
 		TopicID:     req.TopicID,
 		FromUID:     claims.UID,
@@ -1784,6 +1868,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, fromName, previewText)
+	s.NotifyMessageAPNs(r.Context(), claims.UID, req.ChannelID, req.ChannelType, audit.TGMsgID, fromName, previewText)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message":   audit,
@@ -2100,13 +2185,9 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 			} else {
 				targets = append(targets, claims.UID)
 			}
-			peerCh := personChannelPeerUID(orig.ChannelID, claims.UID)
-			if peerCh == "" {
-				peerCh = b
-			}
 			s.hub.PushToUIDs(targets, wshub.Event{
 				Type:        "message.deleted",
-				ChannelID:   peerCh,
+				ChannelID:   orig.ChannelID,
 				ChannelType: models.ChannelTypePerson,
 				FromUID:     claims.UID,
 				Payload:     delPayload,
@@ -2207,7 +2288,7 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	shouldBroadcast := allowReceipts && req.ChannelID != "" && lastMsgID != "" && (req.ChannelType == models.ChannelTypePerson || advancedPeerMax)
+	shouldBroadcast := allowReceipts && req.ChannelID != "" && lastMsgID != "" && advancedPeerMax
 	cmdPayload, _ := json.Marshal(map[string]any{
 		"type":                models.MsgTypeRead,
 		"channel_id":          req.ChannelID,
@@ -2217,12 +2298,13 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 		"last_msg_created_at": msgTS.UTC().Format(time.RFC3339Nano),
 		"reader_uid":          claims.UID,
 		"read_at":             time.Now().UTC().Format(time.RFC3339Nano),
+		"advanced":            advancedPeerMax,
 	})
 	if shouldBroadcast {
 		if s.messenger != nil {
 			_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, cmdPayload)
 		}
-	} else if req.ChannelID != "" && lastMsgID != "" && s.hub != nil {
+	} else if advancedPeerMax && req.ChannelID != "" && lastMsgID != "" && s.hub != nil {
 		// Still sync unread=0 across reader's own devices without fanning out read receipts to peers
 		s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 			Type:        "message.event",

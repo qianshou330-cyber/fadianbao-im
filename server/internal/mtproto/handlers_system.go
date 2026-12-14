@@ -148,17 +148,14 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.HelpGetConfigRequest
 		_ = req.Decode(r.buf)
 		now := int(time.Now().Unix())
-		updPrefix := ""
-		if dlBase := strings.TrimRight(strings.TrimSpace(g.cfg.DownloadsCDNBaseURL), "/"); dlBase != "" {
+		const defaultAutoupdateURLPrefix = "https://cdn.aiwl2027.com/downloads/tdesktop"
+		updPrefix := defaultAutoupdateURLPrefix
+		if dlBase := strings.TrimRight(strings.TrimSpace(g.cfg.DownloadsCDNBaseURL), "/"); dlBase != "" && strings.HasPrefix(strings.ToLower(dlBase), "https://") {
 			if strings.HasSuffix(strings.ToLower(dlBase), "/downloads/tdesktop") {
 				updPrefix = dlBase
 			} else {
 				updPrefix = dlBase + "/downloads/tdesktop"
 			}
-		} else if cdnBase, _, _ := g.effectiveMediaCDNConfig(r.ctx); cdnBase != "" {
-			updPrefix = "https://dl.aiwl2027.com/downloads/tdesktop"
-		} else if g.cfg.PublicAPIURL != "" {
-			updPrefix = strings.TrimRight(g.cfg.PublicAPIURL, "/") + "/downloads/tdesktop"
 		}
 		thisDC := g.sessionDC(r)
 		type dcHostPort struct {
@@ -1808,7 +1805,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.5"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: models.ServerVersion}},
 		{Key: "fdb_media_cdn_base_url", Value: &tg.JSONString{Value: cdnBase}},
 		{Key: "fdb_media_cdn_urls", Value: &tg.JSONArray{Value: cdnURLVals}},
 		{Key: "fdb_media_cdn_direct_oss_enabled", Value: &tg.JSONBool{Value: directOSS}},

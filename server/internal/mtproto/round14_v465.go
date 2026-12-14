@@ -858,7 +858,7 @@ func (g *Gateway) broadcastUserStatusToOnlineFriends(ctx context.Context, me *mo
 			return nil
 		}
 		viewer, _ := g.store.GetUserByUID(sessCtx, viewerUID)
-		isContact := g.store.IsFriend(sessCtx, me.UID, viewerUID) || g.store.IsFriend(sessCtx, viewerUID, me.UID)
+		isContact := g.store.HasContact(sessCtx, me.UID, viewerUID)
 		if !models.CanViewUserLastSeen(viewer, me, isContact, lastSeenRule) {
 			return nil
 		}
@@ -872,22 +872,9 @@ func (g *Gateway) broadcastUserStatusToOnlineFriends(ctx context.Context, me *mo
 	})
 }
 
-// queryMatchedOnlyByPhoneMT reports whether search query q matched u ONLY via u.Phone (and not username/nickname).
+// queryMatchedOnlyByPhoneMT reports whether search query q matched u ONLY via u.Phone (and not username/nickname/exact ID).
 func queryMatchedOnlyByPhoneMT(q string, u *models.User) bool {
-	if u == nil {
-		return false
-	}
-	ql := strings.ToLower(strings.TrimSpace(q))
-	if ql == "" {
-		return false
-	}
-	if u.Username != "" && strings.Contains(strings.ToLower(u.Username), ql) {
-		return false
-	}
-	if u.Nickname != "" && strings.Contains(strings.ToLower(u.Nickname), ql) {
-		return false
-	}
-	return u.Phone != "" && strings.Contains(strings.ToLower(u.Phone), ql)
+	return models.QueryMatchedOnlyByPhone(q, u)
 }
 
 // handleChannelsInviteToChannel implements both Layer 236 channels.inviteToChannel#c9e33d54

@@ -679,7 +679,7 @@ func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, ca
 			return nil, api.ErrCallPolicyDenied
 		}
 	}
-	if !adminBypass && !models.IsAdminRole(callerRole) && !models.IsAdminRole(callee.Role) && !settings.Features.AllowStrangerDM && !g.store.IsFriend(ctx, callerUID, calleeUID) {
+	if !adminBypass && !models.IsAdminRole(callerRole) && !models.IsAdminRole(callee.Role) && !settings.Features.AllowStrangerDM && !g.store.HasContact(ctx, calleeUID, callerUID) && !g.store.HasConversationHistory(ctx, callerUID, calleeUID) {
 		return nil, api.ErrCallPolicyDenied
 	}
 	_ = caller
@@ -781,7 +781,7 @@ func (g *Gateway) canUserCallTarget(ctx context.Context, callerUID, calleeUID st
 	case "nobody":
 		return false
 	case "contacts":
-		return g.store.IsFriend(ctx, calleeUID, callerUID)
+		return g.store.HasContact(ctx, calleeUID, callerUID)
 	default:
 		return true
 	}

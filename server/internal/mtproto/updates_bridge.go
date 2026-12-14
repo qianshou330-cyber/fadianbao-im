@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -885,7 +886,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 						return nil
 					}
 					if targetUser != nil {
-						isContact := g.store != nil && (g.store.IsFriend(sessCtx, p.UID, viewerUID) || g.store.IsFriend(sessCtx, viewerUID, p.UID))
+						isContact := g.store != nil && g.store.HasContact(sessCtx, p.UID, viewerUID)
 						if !models.CanViewUserLastSeen(viewer, targetUser, isContact, lastSeenRule) {
 							return nil
 						}
@@ -898,6 +899,32 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			}
 		})
 
+	case "contact.updated":
+		var p struct {
+			ActorUID string `json:"actor_uid"`
+			PeerUID  string `json:"peer_uid"`
+			Action   string `json:"action"`
+			Origin   string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || p.ActorUID == "" || p.PeerUID == "" {
+			return
+		}
+		g.notifyContactChanged(ctx, p.ActorUID, p.PeerUID, sessionKey{}, p.Action, false)
+
+	case "block.updated":
+		var p struct {
+			ActorUID  string `json:"actor_uid"`
+			TargetUID string `json:"target_uid"`
+			Blocked   bool   `json:"blocked"`
+			Origin    string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" || p.ActorUID == "" || p.TargetUID == "" {
+			return
+		}
+		g.notifyBlockChanged(ctx, p.ActorUID, p.TargetUID, sessionKey{}, p.Blocked, false)
+
 	case "typing.update":
 		fromUID := evt.FromUID
 		if fromUID == "" {
@@ -907,10 +934,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			Action string `json:"action"`
 		}
 		_ = json.Unmarshal(evt.Payload, &tp)
-		var act tg.SendMessageActionClass = &tg.SendMessageTypingAction{}
-		if strings.EqualFold(strings.TrimSpace(tp.Action), "cancel") {
-			act = &tg.SendMessageCancelAction{}
-		}
+		act := decodeTypingActionClass(tp.Action)
 		fromID := g.idMap.UserID(ctx, g.store, fromUID)
 		settings, _ := g.store.GetSettings(ctx)
 		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -1133,7 +1157,13 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 				return
 			}
 			if audit, err := g.store.GetAuditMessage(ctx, targetID); err == nil && audit != nil {
-				orig := g.originForMsg("edit:" + targetID)
+				var orig recentOrigin
+				if editVer := int64(asFloat(payload["edit_ver"])); editVer > 0 {
+					orig = g.originForMsg(fmt.Sprintf("edit:%s:%d", targetID, editVer))
+				}
+				if orig.Key == (sessionKey{}) && orig.ChannelPts == 0 {
+					orig = g.originForMsg("edit:" + targetID)
+				}
 				if audit.ChannelType == models.ChannelTypeGroup {
 					chPts := orig.ChannelPts
 					if chPts <= 0 {

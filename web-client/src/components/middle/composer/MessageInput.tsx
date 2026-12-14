@@ -32,7 +32,7 @@ import captureKeyboardListeners, { hasActiveHandler } from '../../../util/captur
 import { getIsDirectTextInputDisabled } from '../../../util/directInputManager';
 import focusEditableElement from '../../../util/focusEditableElement';
 import { CODE_HIGHLIGHTING_CHANGED_META, subscribeToCodeLanguageLoad } from '../../../util/highlightCode';
-import { isImeEvent } from '../../../util/ime';
+import { isImeEvent, isRecentCompositionEndEnter, markCompositionEnd } from '../../../util/ime';
 import { getIsKeyboardShortcut, markKeyboardShortcutHandled } from '../../../util/keyboardShortcuts';
 import { debounce, fastRaf, throttleWith } from '../../../util/schedulers';
 import { getUtf8Length } from '../../../util/text/textFormat';
@@ -604,7 +604,15 @@ const MessageInput = ({
       return;
     }
 
-    if (isReadOnly || isImeEvent(e)) return;
+    if (isReadOnly) return;
+
+    if (isRecentCompositionEndEnter(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
+    if (isImeEvent(e)) return;
 
     // Capture send shortcuts before ProseMirror handles them as editor commands
     if (isSendShortcut(e)) {
@@ -788,6 +796,7 @@ const MessageInput = ({
             className={inputScrollerContentClass}
             data-stricterdom-ignore
             onKeyDownCapture={handleKeyDownCapture}
+            onCompositionEnd={markCompositionEnd}
           >
             {/* Inside the scrolled content, as custom emoji are placed by layout offsets that ignore scrolling */}
             {canRenderRichEditor && <SharedCanvas canvasRef={sharedCanvasRef} scrollerRef={scrollerRef} />}

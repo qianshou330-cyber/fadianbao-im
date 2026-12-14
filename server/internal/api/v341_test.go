@@ -149,6 +149,7 @@ func TestV341RestrictAddContactAndGroupStrangerDM(t *testing.T) {
 
 	// Alice & Bob are existing friends; Alice & Charlie are NOT friends, only in same group
 	_ = st.AddFriend(context.Background(), alice.UID, bob.UID, "")
+	_ = st.AddFriend(context.Background(), bob.UID, alice.UID, "")
 	rec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/groups", adminTok, map[string]any{
 		"name":        "Restricted Group",
 		"member_uids": []string{alice.UID, bob.UID, charlie.UID},

@@ -23,6 +23,7 @@ export interface ApiUser {
   isPremium?: boolean;
   isCloseFriend?: boolean;
   isContact?: true;
+  isMutualContact?: true;
   isSupport?: true;
   type: ApiUserType;
   firstName?: string;

@@ -376,17 +376,24 @@ func TestRound9MTProtoMediaPipelineGroupBanForwardRecalledAndStrangerDM(t *testi
 		t.Fatalf("expected editing recalled message blocked with MESSAGE_ID_INVALID, got %v", err)
 	}
 
-	// 5. MessagesGetHistory enforces allow_stranger_dm=false for non-friend strangers
+	// 5. v4.6.6 P1-2: MessagesGetHistory never returns 403 on AllowStrangerDM=false (prevents Android white-screen spinner),
+	// while MessagesSendMessage still strictly enforces AllowStrangerDM=false for strangers.
 	stranger := &models.User{UID: "u_r9_stranger", Username: "r9_stranger", Nickname: "Stranger", Role: models.RoleMember, Status: "active"}
 	_ = st.CreateUser(ctx, stranger)
 	strangerTGID := gw.idMap.UserID(ctx, st, stranger.UID)
+	strangerPeer := &tg.InputPeerUser{UserID: strangerTGID, AccessHash: gw.idMap.AccessHash("user", strangerTGID)}
 	sys, _ := st.GetSettings(ctx)
 	sys.Features.AllowStrangerDM = false
 	_ = st.UpdateSettings(ctx, sys)
 	if _, err := callRPC(t, gw, s1, &tg.MessagesGetHistoryRequest{
-		Peer: &tg.InputPeerUser{UserID: strangerTGID, AccessHash: gw.idMap.AccessHash("user", strangerTGID)}, Limit: 10,
+		Peer: strangerPeer, Limit: 10,
+	}); err != nil {
+		t.Fatalf("v4.6.6 P1-2: MessagesGetHistory to stranger must not error, got %v", err)
+	}
+	if _, err := callRPC(t, gw, s1, &tg.MessagesSendMessageRequest{
+		Peer: strangerPeer, Message: "hi stranger", RandomID: 998877,
 	}); !tgerr.Is(err, "PEER_STRANGER_DM_DISABLED") {
-		t.Fatalf("expected PEER_STRANGER_DM_DISABLED on MessagesGetHistory to stranger, got %v", err)
+		t.Fatalf("expected PEER_STRANGER_DM_DISABLED on MessagesSendMessage to stranger, got %v", err)
 	}
 }
 

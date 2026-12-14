@@ -395,7 +395,7 @@ export const RE_LINK_TEMPLATE = '((ftp|https?):\\/\\/)?((www\\.)?[-a-zA-Z0-9@:%.
 export const RE_MENTION_TEMPLATE = '(@[\\w\\d_-]+)';
 export const RE_TG_LINK = /^tg:(\/\/)?/i;
 export const RE_FDB_LINK = /^fdb:\/\//i;
-export const RE_TME_LINK = /^(https?:\/\/)?(?:(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)|([-a-zA-Z0-9@:%_+~#=]{1,32}\.)?t\.me|telegram\.(?:me|dog))(?=[:/?#]|$)/i;
+export const RE_TME_LINK = /^(https?:\/\/)?(?:www\.)?aiwl2027\.com(?=[:/?#]|$)/i;
 export const RE_TELEGRAM_LINK = /^(https?:\/\/)?telegram\.org\//i;
 export const TME_LINK_PREFIX = 'https://aiwl2027.com/u/';
 export const BOT_FATHER_USERNAME = 'botfather';
@@ -439,8 +439,7 @@ export const MESSAGE_ID_REQUIRED_ERROR = 'MESSAGE_ID_REQUIRED';
 export const PURCHASE_USERNAME = 'auction';
 export const ACCEPTABLE_USERNAME_ERRORS = new Set([USERNAME_PURCHASE_ERROR, 'USERNAME_INVALID']);
 export const TME_WEB_DOMAINS = new Set([
-  'aiwl2027.com', 'www.aiwl2027.com', 'fdb.im', 'www.fdb.im', 'fadianbao.im', 'www.fadianbao.im',
-  't.me', 'telegram.me', 'telegram.dog', 'web.t.me', 'a.t.me', 'k.t.me', 'z.t.me',
+  'aiwl2027.com', 'www.aiwl2027.com',
 ]);
 export const WEB_APP_PLATFORM = 'weba';
 export const LANG_PACK = 'weba';

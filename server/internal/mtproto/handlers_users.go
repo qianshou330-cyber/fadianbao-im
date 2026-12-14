@@ -2,9 +2,6 @@ package mtproto
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,11 +144,13 @@ func (g *Gateway) canDiscoverUserByPhone(ctx context.Context, viewer, target *mo
 	if viewer != nil && g.store != nil && g.store.IsBlocked(ctx, target.UID, viewer.UID) {
 		return false
 	}
-	isContact := viewer != nil && g.store != nil && (g.store.IsFriend(ctx, target.UID, viewer.UID) || g.store.IsFriend(ctx, viewer.UID, target.UID))
+	// P0-5: Target's "contacts only" privacy strictly requires target having viewer as a contact.
+	isContact := viewer != nil && g.store != nil && g.store.HasContact(ctx, target.UID, viewer.UID)
 	rules := g.getUserPrivacyCached(ctx, target.UID)
 	if rules != nil {
-		if r, ok := rules["addedByPhone"]; ok {
-			if !evalPrivacyRule(viewer, target, isContact, &r) {
+		abp, hasABP := models.GetAddedByPhonePrivacyRule(rules)
+		if hasABP {
+			if !evalPrivacyRule(viewer, target, isContact, &abp) {
 				return false
 			}
 		}
@@ -160,7 +159,7 @@ func (g *Gateway) canDiscoverUserByPhone(ctx context.Context, viewer, target *mo
 				// If phoneNumber is nobody, addedByPhone (default everybody/contacts) governs discovery;
 				// if addedByPhone is explicitly contacts/nobody we already checked above.
 				if strings.EqualFold(r.Visibility, "nobody") {
-					if abp, hasABP := rules["addedByPhone"]; !hasABP || strings.EqualFold(abp.Visibility, "nobody") {
+					if !hasABP || strings.EqualFold(abp.Visibility, "nobody") {
 						return isContact
 					}
 				}
@@ -224,8 +223,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					out = append(out, g.buildMiniAppBotUser(r.ctx, *app))
 					continue
 				}
-				uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID)
-				if uid != "" {
+				if uid, _, hashErr := g.checkUserAccessHash(r.ctx, me, v); hashErr == nil && uid != "" {
 					if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
 						out = append(out, g.mapUser(r.ctx, u, me.UID, false))
 						continue
@@ -237,8 +235,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					out = append(out, g.buildMiniAppBotUser(r.ctx, *app))
 					continue
 				}
-				uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID)
-				if uid != "" {
+				if uid, _, hashErr := g.checkUserAccessHash(r.ctx, me, v); hashErr == nil && uid != "" {
 					if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
 						out = append(out, g.mapUser(r.ctx, u, me.UID, false))
 						continue
@@ -261,22 +258,15 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if app, ok := g.resolveMiniAppFromInputUser(r.ctx, me, req.ID); ok {
 			return g.buildMiniAppFullUser(r.ctx, *app), true, nil
 		}
+		targetUID, _, hashErr := g.checkUserAccessHash(r.ctx, me, req.ID)
+		if hashErr != nil || targetUID == "" {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
 		var target *models.User
-		switch v := req.ID.(type) {
-		case *tg.InputUserSelf:
+		if targetUID == me.UID {
 			target = me
-		case *tg.InputUser:
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID); uid != "" {
-				if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
-					target = u
-				}
-			}
-		case *tg.InputUserFromMessage:
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID); uid != "" {
-				if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
-					target = u
-				}
-			}
+		} else if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
+			target = u
 		}
 		if target == nil {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
@@ -322,7 +312,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			CanPinMessage:    !isTargetSys,
 			CommonChatsCount: len(commonGroups),
 			NotifySettings:   notify,
-			Settings:         tg.PeerSettings{},
+			Settings:         g.buildPeerSettings(r.ctx, me, target),
 		}
 		full.SetPhoneCallsAvailable(allowVoice && target.UID != me.UID && !isTargetSys)
 		full.SetVideoCallsAvailable(allowVideo && target.UID != me.UID && !isTargetSys)
@@ -360,13 +350,16 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if wp := g.loadChatWallpaper(r.ctx, me.UID, target.UID, models.ChannelTypePerson); wp != nil {
 			full.SetWallpaper(wp)
 		}
-		if fid, _, _, videoFileID, videoStartTS, videoEmojiMarkup := g.resolveUserAvatarMeta(r.ctx, target); fid != "" {
-			w, h := g.getMediaDims(fid)
-			photo := g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
-			if vs := g.buildAvatarVideoSizes(r.ctx, videoFileID, videoStartTS, videoEmojiMarkup); len(vs) > 0 {
-				photo.SetVideoSizes(vs)
+		blockedByTarget := target.UID != me.UID && !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, target.UID, me.UID)
+		if !blockedByTarget {
+			if fid, _, _, videoFileID, videoStartTS, videoEmojiMarkup := g.resolveUserAvatarMeta(r.ctx, target); fid != "" {
+				w, h := g.getMediaDims(fid)
+				photo := g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+				if vs := g.buildAvatarVideoSizes(r.ctx, videoFileID, videoStartTS, videoEmojiMarkup); len(vs) > 0 {
+					photo.SetVideoSizes(vs)
+				}
+				full.SetProfilePhoto(photo)
 			}
-			full.SetProfilePhoto(photo)
 		}
 		if target.UID != me.UID {
 			if customPhotos, err := g.store.ListContactCustomPhotos(r.ctx, me.UID); err == nil {
@@ -705,78 +698,78 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		targetUID := me.UID
-		switch v := req.UserID.(type) {
-		case *tg.InputUser:
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, v.UserID); uid != "" {
-				targetUID = uid
-			}
+		targetUID, _, hashErr := g.checkUserAccessHash(r.ctx, me, req.UserID)
+		if hashErr != nil || targetUID == "" {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		u, _ := g.store.GetUserByUID(r.ctx, targetUID)
 		var photos []tg.PhotoClass
 		var users []tg.UserClass
 		if u != nil {
 			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
-			seenFID := map[string]struct{}{}
-			dcID := g.dcFromCtx(r.ctx)
-			history, _ := g.store.ListUserProfilePhotos(r.ctx, targetUID)
-			metaByFID := map[string]models.UserProfilePhoto{}
-			for _, pp := range history {
-				if pfid := extractMediaFileIDFromURL(pp.URL); pfid != "" {
-					metaByFID[pfid] = pp
-				}
-			}
-			appendAvatarByURL := func(rawURL string, createdAt time.Time) {
-				fid := extractMediaFileIDFromURL(rawURL)
-				if fid == "" {
-					return
-				}
-				if _, dup := seenFID[fid]; dup {
-					return
-				}
-				seenFID[fid] = struct{}{}
-				w, h := g.getMediaDims(fid)
-				if w <= 0 || h <= 0 {
-					w, h = 512, 512
-				}
-				if createdAt.IsZero() {
-					createdAt = u.CreatedAt
-				}
-				photo := g.buildPhotoForDC(g.idMap.FileID(fid), createdAt, w, h, 0, dcID)
-				videoFID := ""
-				var startTS float64
-				var emojiMarkup string
-				if pp, ok := metaByFID[fid]; ok {
-					videoFID = pp.VideoFileID
-					startTS = pp.VideoStartTS
-					emojiMarkup = pp.VideoEmojiMarkup
-				}
-				if videoFID == "" {
-					if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
-						videoFID = mf.FileID
+			blockedByTarget := targetUID != me.UID && !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, targetUID, me.UID)
+			if !blockedByTarget {
+				seenFID := map[string]struct{}{}
+				dcID := g.dcFromCtx(r.ctx)
+				history, _ := g.store.ListUserProfilePhotos(r.ctx, targetUID)
+				metaByFID := map[string]models.UserProfilePhoto{}
+				for _, pp := range history {
+					if pfid := extractMediaFileIDFromURL(pp.URL); pfid != "" {
+						metaByFID[pfid] = pp
 					}
 				}
-				if vs := g.buildAvatarVideoSizes(r.ctx, videoFID, startTS, emojiMarkup); len(vs) > 0 {
-					photo.SetVideoSizes(vs)
+				appendAvatarByURL := func(rawURL string, createdAt time.Time) {
+					fid := extractMediaFileIDFromURL(rawURL)
+					if fid == "" {
+						return
+					}
+					if _, dup := seenFID[fid]; dup {
+						return
+					}
+					seenFID[fid] = struct{}{}
+					w, h := g.getMediaDims(fid)
+					if w <= 0 || h <= 0 {
+						w, h = 512, 512
+					}
+					if createdAt.IsZero() {
+						createdAt = u.CreatedAt
+					}
+					photo := g.buildPhotoForDC(g.idMap.FileID(fid), createdAt, w, h, 0, dcID)
+					videoFID := ""
+					var startTS float64
+					var emojiMarkup string
+					if pp, ok := metaByFID[fid]; ok {
+						videoFID = pp.VideoFileID
+						startTS = pp.VideoStartTS
+						emojiMarkup = pp.VideoEmojiMarkup
+					}
+					if videoFID == "" {
+						if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+							videoFID = mf.FileID
+						}
+					}
+					if vs := g.buildAvatarVideoSizes(r.ctx, videoFID, startTS, emojiMarkup); len(vs) > 0 {
+						photo.SetVideoSizes(vs)
+					}
+					photos = append(photos, photo)
 				}
-				photos = append(photos, photo)
-			}
-			// Primary avatar first, then full historical multi-avatar gallery from store.ListUserProfilePhotos
-			if u.AvatarURL != "" {
-				appendAvatarByURL(u.AvatarURL, u.CreatedAt)
-			}
-			for _, pp := range history {
-				appendAvatarByURL(pp.URL, pp.CreatedAt)
-			}
-			if req.Offset > 0 {
-				if req.Offset >= len(photos) {
-					photos = nil
-				} else {
-					photos = photos[req.Offset:]
+				// Primary avatar first, then full historical multi-avatar gallery from store.ListUserProfilePhotos
+				if u.AvatarURL != "" {
+					appendAvatarByURL(u.AvatarURL, u.CreatedAt)
 				}
-			}
-			if req.Limit > 0 && req.Limit < len(photos) {
-				photos = photos[:req.Limit]
+				for _, pp := range history {
+					appendAvatarByURL(pp.URL, pp.CreatedAt)
+				}
+				if req.Offset > 0 {
+					if req.Offset >= len(photos) {
+						photos = nil
+					} else {
+						photos = photos[req.Offset:]
+					}
+				}
+				if req.Limit > 0 && req.Limit < len(photos) {
+					photos = photos[:req.Limit]
+				}
 			}
 		}
 		return &tg.PhotosPhotos{Photos: photos, Users: users}, true, nil
@@ -797,7 +790,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				continue
 			}
 			tu := g.mapUser(r.ctx, u, me.UID, true)
-			contacts = append(contacts, tg.Contact{UserID: tu.ID, Mutual: true})
+			contacts = append(contacts, tg.Contact{UserID: tu.ID, Mutual: g.store.IsMutualContact(r.ctx, me.UID, u.UID)})
 			users = append(users, tu)
 		}
 		return &tg.ContactsContacts{
@@ -823,8 +816,17 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				continue
 			}
 			tgID := g.idMap.RegisterUser(u)
+			var lastSeenRule *models.PrivacyRule
+			if rules := g.getUserPrivacyCached(r.ctx, u.UID); rules != nil {
+				if lr, ok := rules[models.PrivacyKeyLastSeen]; ok {
+					cp := lr
+					lastSeenRule = &cp
+				}
+			}
+			// P0-5: Target's "contacts" privacy strictly checks target -> viewer.
+			canViewLastSeen := models.CanViewUserLastSeen(me, u, g.store.HasContact(r.ctx, u.UID, me.UID), lastSeenRule)
 			var st tg.UserStatusClass
-			if !allowPresence || g.store.IsBlocked(r.ctx, u.UID, me.UID) {
+			if !allowPresence || g.store.IsBlocked(r.ctx, u.UID, me.UID) || !canViewLastSeen {
 				st = &tg.UserStatusEmpty{}
 			} else if g.isUserOnline(u.UID) {
 				st = &tg.UserStatusOnline{Expires: now + 300}
@@ -857,7 +859,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+		uname := models.NormalizeSearchQuery(req.Username)
 		// S8: Virtual @gif inline bot so Telegram clients' built-in GIF search works natively!
 		if strings.EqualFold(uname, "gif") {
 			botUser := g.virtualGifBotUser(r.ctx)
@@ -874,13 +876,24 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				Users: []tg.UserClass{botUser},
 			}, true, nil
 		}
-		if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, uname); err == nil && u != nil {
+		// P0-1: Strict username validation & username-only lookup (NEVER falls back to phone!)
+		if !models.IsValidUsername(uname) {
+			return nil, true, tgerr.New(400, "USERNAME_INVALID")
+		}
+		if u, err := g.store.GetUserByUsername(r.ctx, uname); err == nil && u != nil {
+			isAdminViewer := models.IsAdminRole(me.Role)
+			if !isAdminViewer && (u.Status != "active" || u.IsFrozen()) {
+				return nil, true, tgerr.New(400, "USERNAME_NOT_OCCUPIED")
+			}
+			if u.UID != me.UID && !isAdminViewer && g.store.IsBlocked(r.ctx, u.UID, me.UID) {
+				return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
+			}
 			settings, _ := g.store.GetSettings(r.ctx)
-			allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
-			if u.UID != me.UID && !allowStranger && !g.store.IsFriend(r.ctx, me.UID, u.UID) {
+			allowStranger := settings.Features.AllowAddContact || (isAdminViewer && settings.AdminBypassFlags)
+			if u.UID != me.UID && !allowStranger && !g.store.HasContact(r.ctx, me.UID, u.UID) {
 				return nil, true, tgerr.New(403, "USERNAME_SEARCH_DISABLED")
 			}
-			tu := g.mapUser(r.ctx, u, me.UID, false)
+			tu := g.mapUser(r.ctx, u, me.UID, u.UID == me.UID)
 			return &tg.ContactsResolvedPeer{
 				Peer:  &tg.PeerUser{UserID: tu.ID},
 				Users: []tg.UserClass{tu},
@@ -904,6 +917,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		_ = req.Decode(r.buf)
 		exp := time.Now().UTC().Add(15 * time.Minute).Unix()
 		token := g.signContactToken(me.UID, exp)
+		if token == "" {
+			return nil, true, tgerr.New(500, "CONTACT_TOKEN_SECRET_MISSING")
+		}
 		return &tg.ExportedContactToken{
 			URL:     "https://aiwl2027.com/contact/" + token,
 			Expires: int(exp),
@@ -923,7 +939,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			return nil, true, tgerr.New(400, "IMPORT_TOKEN_INVALID")
 		}
 		targetUser, err := g.store.GetUserByUID(r.ctx, targetUID)
-		if err != nil || targetUser == nil {
+		if err != nil || targetUser == nil || targetUser.Status != "active" || targetUser.IsFrozen() {
 			return nil, true, tgerr.New(400, "IMPORT_TOKEN_INVALID")
 		}
 		if targetUser.UID != me.UID && !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, targetUser.UID, me.UID) {
@@ -931,7 +947,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		}
 		settings, _ := g.store.GetSettings(r.ctx)
 		allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
-		if targetUser.UID != me.UID && !allowStranger && !g.store.IsFriend(r.ctx, me.UID, targetUser.UID) {
+		if targetUser.UID != me.UID && !allowStranger && !g.store.HasContact(r.ctx, me.UID, targetUser.UID) {
 			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
 		}
 		return g.mapUser(r.ctx, targetUser, me.UID, targetUser.UID == me.UID), true, nil
@@ -945,39 +961,21 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		rawPhone := strings.TrimSpace(req.Phone)
-		cleanDigits := strings.Map(func(c rune) rune {
-			if c >= '0' && c <= '9' {
-				return c
-			}
-			return -1
-		}, rawPhone)
-		if cleanDigits == "" {
+		// P1-6 & P0-2: Only call GetUserByPhone (never GetUserByUsernameOrPhone).
+		found, err := g.store.GetUserByPhone(r.ctx, req.Phone)
+		if err != nil || found == nil || found.Phone == "" {
 			return nil, true, tgerr.New(400, "PHONE_NOT_OCCUPIED")
 		}
-		candidates := []string{rawPhone, "+" + cleanDigits, cleanDigits}
-		if strings.HasPrefix(cleanDigits, "86") && len(cleanDigits) > 10 {
-			candidates = append(candidates, strings.TrimPrefix(cleanDigits, "86"))
-		}
-		var found *models.User
-		for _, cand := range candidates {
-			if cand == "" {
-				continue
-			}
-			if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, cand); err == nil && u != nil && u.Phone != "" {
-				found = u
-				break
-			}
-		}
-		if found == nil {
+		isAdminViewer := models.IsAdminRole(me.Role)
+		if !isAdminViewer && (found.Status != "active" || found.IsFrozen()) {
 			return nil, true, tgerr.New(400, "PHONE_NOT_OCCUPIED")
 		}
 		if !g.canDiscoverUserByPhone(r.ctx, me, found) {
 			return nil, true, tgerr.New(400, "PHONE_NOT_OCCUPIED")
 		}
 		settings, _ := g.store.GetSettings(r.ctx)
-		allowStranger := settings.Features.AllowAddContact || (models.IsAdminRole(me.Role) && settings.AdminBypassFlags)
-		if found.UID != me.UID && !allowStranger && !g.store.IsFriend(r.ctx, me.UID, found.UID) {
+		allowStranger := settings.Features.AllowAddContact || (isAdminViewer && settings.AdminBypassFlags)
+		if found.UID != me.UID && !allowStranger && !g.store.HasContact(r.ctx, me.UID, found.UID) {
 			return nil, true, tgerr.New(403, "USERNAME_SEARCH_DISABLED")
 		}
 		tu := g.mapUser(r.ctx, found, me.UID, found.UID == me.UID)
@@ -995,13 +993,14 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		q := strings.TrimSpace(req.Q)
+		q := models.NormalizeSearchQuery(req.Q)
 		limit := req.Limit
 		if limit <= 0 || limit > 50 {
 			limit = 20
 		}
 		settings, _ := g.store.GetSettings(r.ctx)
-		adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+		isAdminViewer := models.IsAdminRole(me.Role)
+		adminBypass := isAdminViewer && settings.AdminBypassFlags
 		allowGlobalSearch := (settings.Features.AllowAddContact && settings.Features.AllowGlobalSearch) || adminBypass
 
 		var myRes, globalRes []tg.PeerClass
@@ -1009,11 +1008,23 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var chats []tg.ChatClass
 		seenUsers := map[string]struct{}{}
 
-		// Always search own contacts
+		// Always search own contacts (match Nickname / Username / Remark / Note / self-owned FdbID/UID)
 		contacts, _ := g.store.ListContacts(r.ctx, me.UID)
 		ql := strings.ToLower(q)
 		for _, c := range contacts {
-			if ql == "" || strings.Contains(strings.ToLower(c.Nickname), ql) || strings.Contains(strings.ToLower(c.Username), ql) {
+			matched := ql == "" ||
+				strings.Contains(strings.ToLower(c.Nickname), ql) ||
+				strings.Contains(strings.ToLower(c.Username), ql) ||
+				strings.Contains(strings.ToLower(c.Remark), ql) ||
+				strings.Contains(strings.ToLower(c.Note), ql) ||
+				strings.EqualFold(c.UID, q) ||
+				(c.FdbID > 0 && strconv.FormatInt(c.FdbID, 10) == q)
+			if !matched {
+				if u, uErr := g.store.GetUserByUID(r.ctx, c.UID); uErr == nil && u != nil && models.IsQueryExactUserIDMatch(q, u) {
+					matched = true
+				}
+			}
+			if matched {
 				if u, err := g.store.GetUserByUID(r.ctx, c.UID); err == nil && u != nil {
 					tu := g.mapUser(r.ctx, u, me.UID, true)
 					myRes = append(myRes, &tg.PeerUser{UserID: tu.ID})
@@ -1031,20 +1042,28 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				chats = append(chats, ch)
 			}
 		}
-		// Global user search ONLY when allow_add_contact & allow_global_search are enabled or user is admin
-		if allowGlobalSearch && q != "" {
+		// Global user search ONLY when allow_add_contact & allow_global_search are enabled or user is admin.
+		// Anti-enumeration (P1-1): non-admins cannot run single-character fuzzy global search.
+		if allowGlobalSearch && q != "" && (isAdminViewer || len([]rune(q)) >= 2) {
 			found, _ := g.store.ListUsers(r.ctx, q, limit)
-			isAdminViewer := models.IsAdminRole(me.Role)
 			for i := range found {
-				if found[i].UID == me.UID {
+				if found[i].UID == me.UID || models.IsSystemUser(found[i].UID, found[i].Role) {
 					continue
 				}
 				if _, dup := seenUsers[found[i].UID]; dup {
 					continue
 				}
-				// v4.6.5: Non-admins cannot reverse-discover hidden phones via global search.
-				if !isAdminViewer && queryMatchedOnlyByPhoneMT(q, &found[i]) && !g.canDiscoverUserByPhone(r.ctx, me, &found[i]) {
-					continue
+				if !isAdminViewer {
+					if found[i].Status != "active" || found[i].IsFrozen() {
+						continue
+					}
+					if g.store.IsBlocked(r.ctx, found[i].UID, me.UID) {
+						continue
+					}
+					// Exact self-owned ID match is exempt inside queryMatchedOnlyByPhoneMT.
+					if queryMatchedOnlyByPhoneMT(q, &found[i]) && !g.canDiscoverUserByPhone(r.ctx, me, &found[i]) {
+						continue
+					}
 				}
 				tu := g.mapUser(r.ctx, &found[i], me.UID, false)
 				globalRes = append(globalRes, &tg.PeerUser{UserID: tu.ID})
@@ -1070,46 +1089,37 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
 			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
 		}
+		const maxImportBatch = 500
 		inputContacts := req.Contacts
-		if len(inputContacts) > 100 {
-			inputContacts = inputContacts[:100]
+		var retryContacts []int64
+		if len(inputContacts) > maxImportBatch {
+			overflow := inputContacts[maxImportBatch:]
+			retryContacts = make([]int64, 0, len(overflow))
+			for _, oc := range overflow {
+				retryContacts = append(retryContacts, oc.ClientID)
+			}
+			inputContacts = inputContacts[:maxImportBatch]
 		}
 		var imported []tg.ImportedContact
 		var users []tg.UserClass
 		seenTarget := map[string]struct{}{}
 		for _, c := range inputContacts {
-			// Support matching by phone, username (typed in phone or first/last name), or exact nickname
-			cands := []string{
-				strings.TrimSpace(c.Phone),
-				strings.TrimPrefix(strings.TrimSpace(c.Phone), "+"),
-				strings.TrimPrefix(strings.TrimSpace(c.Phone), "@"),
-				strings.TrimPrefix(strings.TrimSpace(c.FirstName), "@"),
+			// P1-4: NEVER look up users by FirstName; only match c.Phone (phone or explicit username in Phone field).
+			rawPhone := strings.TrimSpace(c.Phone)
+			if rawPhone == "" {
+				continue
 			}
 			var target *models.User
 			matchedByPhone := false
-			for _, cand := range cands {
-				if cand == "" {
-					continue
-				}
-				if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, cand); err == nil && u != nil && u.UID != me.UID {
-					target = u
-					if u.Phone != "" && strings.EqualFold(strings.TrimPrefix(u.Phone, "+"), strings.TrimPrefix(cand, "+")) {
-						matchedByPhone = true
+			if u, err := g.store.GetUserByPhone(r.ctx, rawPhone); err == nil && u != nil && u.UID != me.UID {
+				target = u
+				matchedByPhone = true
+			} else {
+				uname := models.NormalizeSearchQuery(rawPhone)
+				if models.IsValidUsername(uname) {
+					if u, err := g.store.GetUserByUsername(r.ctx, uname); err == nil && u != nil && u.UID != me.UID {
+						target = u
 					}
-					break
-				}
-				if u, err := g.store.GetUserByPhone(r.ctx, cand); err == nil && u != nil && u.UID != me.UID {
-					target = u
-					matchedByPhone = true
-					break
-				}
-			}
-			if target == nil && strings.TrimSpace(c.Phone) != "" {
-				// Strip non-alphanumeric separators (e.g. "+86 138-0000-0000" or "@alice") and try again
-				cleaned := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(strings.TrimSpace(c.Phone))
-				if u, err := g.store.GetUserByUsernameOrPhone(r.ctx, strings.TrimPrefix(cleaned, "+")); err == nil && u != nil && u.UID != me.UID {
-					target = u
-					matchedByPhone = true
 				}
 			}
 			if target == nil || models.IsSystemUser(target.UID, target.Role) || target.Status != "active" || target.IsFrozen() {
@@ -1122,7 +1132,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				continue
 			}
 			remark := models.TruncateRunes(strings.TrimSpace(strings.TrimSpace(c.FirstName)+" "+strings.TrimSpace(c.LastName)), models.ContactRemarkMaxRunes)
-			_ = g.store.AddFriend(r.ctx, me.UID, target.UID, remark)
+			if err := g.store.AddFriend(r.ctx, me.UID, target.UID, remark); err != nil {
+				continue
+			}
 			tu := g.mapUser(r.ctx, target, me.UID, true)
 			imported = append(imported, tg.ImportedContact{
 				UserID:   tu.ID,
@@ -1131,21 +1143,13 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			if _, dup := seenTarget[target.UID]; !dup {
 				seenTarget[target.UID] = struct{}{}
 				users = append(users, tu)
-				// Notify the newly added friend in real time so both sides see each other immediately
-				g.pushUpdatesToUsers([]string{target.UID}, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
-					meU := g.mapUser(sessCtx, me, target.UID, true)
-					return &tg.Updates{
-						Updates: []tg.UpdateClass{&tg.UpdateUserName{UserID: meU.ID, FirstName: meU.FirstName}},
-						Users:   []tg.UserClass{meU},
-						Date:    int(time.Now().Unix()),
-						Seq:     0,
-					}
-				})
+				g.notifyContactChanged(r.ctx, me.UID, target.UID, r.session.key(), "add", true)
 			}
 		}
 		return &tg.ContactsImportedContacts{
-			Imported: imported,
-			Users:    users,
+			Imported:      imported,
+			RetryContacts: retryContacts,
+			Users:         users,
 		}, true, nil
 
 	case tg.ContactsAddContactRequestTypeID:
@@ -1157,17 +1161,8 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		var targetUID string
-		switch iu := req.ID.(type) {
-		case *tg.InputUser:
-			if iu.AccessHash != 0 && iu.AccessHash != g.idMap.AccessHash("user", iu.UserID) {
-				return nil, true, tgerr.New(400, "USER_ID_INVALID")
-			}
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		case *tg.InputUserFromMessage:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		}
-		if targetUID == "" || targetUID == me.UID {
+		targetUID, _, hashErr := g.checkUserAccessHash(r.ctx, me, req.ID)
+		if hashErr != nil || targetUID == "" || targetUID == me.UID {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		targetUser, uErr := g.store.GetUserByUID(r.ctx, targetUID)
@@ -1177,39 +1172,86 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, targetUID, me.UID) {
 			return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
 		}
-		// Existing friends may always update their contact remark even when allow_add_contact=false!
-		alreadyFriend := g.store.IsFriend(r.ctx, me.UID, targetUID)
+		// Existing contacts may always update their remark/note even when allow_add_contact=false.
+		oldRemark, oldNote, alreadyFriend, _ := g.store.GetFriendship(r.ctx, me.UID, targetUID)
 		if !alreadyFriend && !models.IsAdminRole(me.Role) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
 			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
 		}
 		remark := models.TruncateRunes(strings.TrimSpace(strings.TrimSpace(req.FirstName)+" "+strings.TrimSpace(req.LastName)), models.ContactRemarkMaxRunes)
-		_ = g.store.AddFriend(r.ctx, me.UID, targetUID, remark)
+		if err := g.store.AddFriend(r.ctx, me.UID, targetUID, remark); err != nil {
+			return nil, true, tgerr.New(500, "CONTACT_ADD_FAILED")
+		}
+		noteChanged := false
 		if noteVal, hasNote := req.GetNote(); hasNote {
 			note := models.TruncateRunes(noteVal.Text, models.ContactNoteMaxRunes)
-			_ = g.store.UpdateContactNote(r.ctx, me.UID, targetUID, note)
+			if err := g.store.UpdateContactNote(r.ctx, me.UID, targetUID, note); err != nil {
+				return nil, true, tgerr.New(500, "CONTACT_NOTE_SAVE_FAILED")
+			}
+			noteChanged = note != oldNote
 		}
-		u := targetUser
-		var users []tg.UserClass
-		var updList []tg.UpdateClass
-		if u != nil {
-			tu := g.mapUser(r.ctx, u, me.UID, true)
-			users = append(users, tu)
-			updList = append(updList, &tg.UpdateUser{UserID: tu.ID})
-			g.pushUpdatesToUsers([]string{targetUID}, sessionKey{}, func(sessCtx context.Context, _ string) tg.UpdatesClass {
-				meU := g.mapUser(sessCtx, me, targetUID, true)
-				return &tg.Updates{
-					Updates: []tg.UpdateClass{&tg.UpdateUserName{UserID: meU.ID, FirstName: meU.FirstName}},
-					Users:   []tg.UserClass{meU},
-					Date:    int(time.Now().Unix()),
-					Seq:     0,
-				}
-			})
+		remarkChanged := remark != "" && remark != oldRemark
+		changed := !alreadyFriend || remarkChanged || noteChanged
+
+		tu := g.mapUser(r.ctx, targetUser, me.UID, true)
+		ps := g.buildPeerSettings(r.ctx, me, targetUser)
+		updList := []tg.UpdateClass{
+			&tg.UpdateUser{UserID: tu.ID},
+			&tg.UpdatePeerSettings{Peer: &tg.PeerUser{UserID: tu.ID}, Settings: ps},
+		}
+		if changed {
+			action := "add"
+			if alreadyFriend {
+				action = "update"
+			}
+			g.notifyContactChanged(r.ctx, me.UID, targetUID, r.session.key(), action, true)
 		}
 		return &tg.Updates{
 			Updates: updList,
-			Users:   users,
+			Users:   []tg.UserClass{tu},
 			Date:    int(time.Now().Unix()),
 			Seq:     0,
+		}, true, nil
+
+	case tg.ContactsAcceptContactRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsAcceptContactRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		targetUID, _, hashErr := g.checkUserAccessHash(r.ctx, me, req.ID)
+		if hashErr != nil || targetUID == "" || targetUID == me.UID {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		targetUser, uErr := g.store.GetUserByUID(r.ctx, targetUID)
+		if uErr != nil || targetUser == nil || models.IsSystemUser(targetUser.UID, targetUser.Role) || targetUser.Status != "active" || targetUser.IsFrozen() {
+			return nil, true, tgerr.New(400, "USER_ID_INVALID")
+		}
+		if !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, targetUID, me.UID) {
+			return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
+		}
+		alreadyFriend := g.store.HasContact(r.ctx, me.UID, targetUID)
+		if !alreadyFriend && !models.IsAdminRole(me.Role) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
+			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
+		}
+		if err := g.store.AddFriend(r.ctx, me.UID, targetUID, ""); err != nil {
+			return nil, true, tgerr.New(500, "CONTACT_ADD_FAILED")
+		}
+		tu := g.mapUser(r.ctx, targetUser, me.UID, true)
+		ps := g.buildPeerSettings(r.ctx, me, targetUser)
+		if !alreadyFriend {
+			g.notifyContactChanged(r.ctx, me.UID, targetUID, r.session.key(), "add", true)
+		}
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateUser{UserID: tu.ID},
+				&tg.UpdatePeerSettings{Peer: &tg.PeerUser{UserID: tu.ID}, Settings: ps},
+			},
+			Users: []tg.UserClass{tu},
+			Date:  int(time.Now().Unix()),
+			Seq:   0,
 		}, true, nil
 
 	case tg.ContactsUpdateContactNoteRequestTypeID:
@@ -1221,20 +1263,12 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		var targetUID string
-		switch iu := req.ID.(type) {
-		case *tg.InputUser:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		case *tg.InputUserFromMessage:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		case *tg.InputUserSelf:
-			targetUID = me.UID
-		}
-		if targetUID == "" {
+		targetUID, _, hashErr := g.checkUserAccessHash(r.ctx, me, req.ID)
+		if hashErr != nil || targetUID == "" {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		// Must work for admins even if allow_add_contact=false; regular users may update notes on existing contacts or when allow_add_contact is enabled.
-		if !models.IsAdminRole(me.Role) && !g.store.IsFriend(r.ctx, me.UID, targetUID) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
+		if !models.IsAdminRole(me.Role) && !g.store.HasContact(r.ctx, me.UID, targetUID) && !g.isFeatureAllowed(r.ctx, me, "allow_add_contact") {
 			return nil, true, tgerr.New(403, "CONTACT_ADD_DISABLED_BY_ADMIN")
 		}
 		note := models.TruncateRunes(req.Note.Text, models.ContactNoteMaxRunes)
@@ -1252,14 +1286,38 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		var users []tg.UserClass
+		var updList []tg.UpdateClass
+		seen := map[string]struct{}{}
 		for _, in := range req.ID {
-			if iu, ok := in.(*tg.InputUser); ok {
-				if uid := g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID); uid != "" {
-					_ = g.store.DeleteContact(r.ctx, me.UID, uid)
-				}
+			uid, _, hashErr := g.checkUserAccessHash(r.ctx, me, in)
+			if hashErr != nil || uid == "" || uid == me.UID {
+				continue
 			}
+			if _, dup := seen[uid]; dup {
+				continue
+			}
+			seen[uid] = struct{}{}
+			if err := g.store.DeleteContact(r.ctx, me.UID, uid); err != nil {
+				continue
+			}
+			if targetUser, uErr := g.store.GetUserByUID(r.ctx, uid); uErr == nil && targetUser != nil {
+				tu := g.mapUser(r.ctx, targetUser, me.UID, false)
+				ps := g.buildPeerSettings(r.ctx, me, targetUser)
+				users = append(users, tu)
+				updList = append(updList,
+					&tg.UpdateUser{UserID: tu.ID},
+					&tg.UpdatePeerSettings{Peer: &tg.PeerUser{UserID: tu.ID}, Settings: ps},
+				)
+			}
+			g.notifyContactChanged(r.ctx, me.UID, uid, r.session.key(), "delete", true)
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
+		return &tg.Updates{
+			Updates: updList,
+			Users:   users,
+			Date:    int(time.Now().Unix()),
+			Seq:     0,
+		}, true, nil
 
 	case tg.ContactsGetBlockedRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1287,18 +1345,12 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		var targetTGID int64
-		switch ip := req.ID.(type) {
-		case *tg.InputPeerUser:
-			targetTGID = ip.UserID
-		case *tg.InputPeerUserFromMessage:
-			targetTGID = ip.UserID
+		uid, _, hashErr := g.checkPeerUserAccessHash(r.ctx, me, req.ID)
+		if hashErr != nil || uid == "" || uid == me.UID {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
 		}
-		if targetTGID > 0 {
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, targetTGID); uid != "" {
-				_ = g.store.BlockUser(r.ctx, me.UID, uid)
-			}
-		}
+		_ = g.store.BlockUser(r.ctx, me.UID, uid)
+		g.notifyBlockChanged(r.ctx, me.UID, uid, r.session.key(), true, true)
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.ContactsUnblockRequestTypeID:
@@ -1310,18 +1362,12 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		var targetTGID int64
-		switch ip := req.ID.(type) {
-		case *tg.InputPeerUser:
-			targetTGID = ip.UserID
-		case *tg.InputPeerUserFromMessage:
-			targetTGID = ip.UserID
+		uid, _, hashErr := g.checkPeerUserAccessHash(r.ctx, me, req.ID)
+		if hashErr != nil || uid == "" || uid == me.UID {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
 		}
-		if targetTGID > 0 {
-			if uid := g.idMap.ResolveUserUID(r.ctx, g.store, targetTGID); uid != "" {
-				_ = g.store.UnblockUser(r.ctx, me.UID, uid)
-			}
-		}
+		_ = g.store.UnblockUser(r.ctx, me.UID, uid)
+		g.notifyBlockChanged(r.ctx, me.UID, uid, r.session.key(), false, true)
 		return &tg.BoolTrue{}, true, nil
 	}
 	return nil, false, nil
@@ -1403,58 +1449,22 @@ func (g *Gateway) broadcastChannelUpdate(ctx context.Context, grp *models.Group)
 }
 
 func (g *Gateway) contactTokenSecret() []byte {
-	sec := strings.TrimSpace(g.cfg.JWTSecret)
-	if sec == "" {
-		sec = "fdb-contact-token-fallback"
+	sec, err := models.ResolveContactTokenSecret(g.cfg.AccessHashSecret, g.cfg.JWTSecret)
+	if err != nil {
+		return nil
 	}
-	return []byte("fdb-contact-token:" + sec)
+	return sec
 }
 
 func (g *Gateway) signContactToken(uid string, exp int64) string {
-	body := fmt.Sprintf("%s|%d", uid, exp)
-	mac := hmac.New(sha256.New, g.contactTokenSecret())
-	_, _ = mac.Write([]byte(body))
-	sig := mac.Sum(nil)[:16]
-	raw := body + "|" + base64.RawURLEncoding.EncodeToString(sig)
-	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+	tok, err := models.SignContactToken(g.contactTokenSecret(), uid, exp)
+	if err != nil {
+		return ""
+	}
+	return tok
 }
 
 func (g *Gateway) verifyContactToken(token string) (string, bool) {
-	t := strings.TrimSpace(token)
-	for _, pfx := range []string{
-		"https://aiwl2027.com/contact/", "http://aiwl2027.com/contact/",
-		"https://t.me/contact/", "http://t.me/contact/",
-		"https://telegram.me/contact/", "tg://contact?token=",
-	} {
-		if strings.HasPrefix(t, pfx) {
-			t = strings.TrimPrefix(t, pfx)
-			break
-		}
-	}
-	rawBytes, err := base64.RawURLEncoding.DecodeString(t)
-	if err != nil {
-		return "", false
-	}
-	parts := strings.Split(string(rawBytes), "|")
-	if len(parts) != 3 {
-		return "", false
-	}
-	uid := strings.TrimSpace(parts[0])
-	exp, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || uid == "" || time.Now().UTC().Unix() > exp {
-		return "", false
-	}
-	gotSig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(gotSig) != 16 {
-		return "", false
-	}
-	body := fmt.Sprintf("%s|%d", uid, exp)
-	mac := hmac.New(sha256.New, g.contactTokenSecret())
-	_, _ = mac.Write([]byte(body))
-	wantSig := mac.Sum(nil)[:16]
-	if !hmac.Equal(gotSig, wantSig) {
-		return "", false
-	}
-	return uid, true
+	return models.VerifyContactToken(g.contactTokenSecret(), token)
 }
 

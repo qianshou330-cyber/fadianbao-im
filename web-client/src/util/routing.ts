@@ -44,7 +44,8 @@ function captureInitialLocation() {
   url.hash = navigation;
   if (hasAuth || parameters.size) window.history.replaceState(window.history.state, '', url);
 
-  const brandedHashMatch = navigation.match(/^\/?(u|join|contact)\/([^/?#]+)$/i);
+  const brandedHashMatch = navigation.match(/^\/?(u|join|joinchat|contact)\/([^/?#]+)$/i);
+  const phoneHashMatch = !brandedHashMatch ? navigation.match(/^\/?(\+\d+)$/) : undefined;
   if (brandedHashMatch) {
     const kind = brandedHashMatch[1].toLowerCase();
     const val = brandedHashMatch[2];
@@ -52,6 +53,16 @@ function captureInitialLocation() {
     parsedInitialLocationHash = {
       ...baseParams,
       tgaddr: `https://aiwl2027.com/${kind}/${val}`,
+    };
+    messageHash = undefined;
+    url.hash = '';
+    window.history.replaceState(window.history.state, '', url);
+  } else if (phoneHashMatch) {
+    const phoneSeg = phoneHashMatch[1];
+    const baseParams = parameters.size ? Object.fromEntries(parameters) : {};
+    parsedInitialLocationHash = {
+      ...baseParams,
+      tgaddr: `https://aiwl2027.com/${phoneSeg}`,
     };
     messageHash = undefined;
     url.hash = '';

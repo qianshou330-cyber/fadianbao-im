@@ -10,6 +10,7 @@ import type {
   ApiShareTheme,
   ApiShareThemeBackdrop,
   ApiStickerSet,
+  PrivacyVisibility,
 } from '../../../api/types';
 import type { TabState } from '../../../global/types';
 import type { QrEmojiSource, QrLayerSnapshot, QrMediaSource } from './generateQrCodeCard';
@@ -74,6 +75,7 @@ export type OwnProps = {
 type StateProps = {
   peer?: ApiPeer;
   username?: string;
+  phoneNumberPrivacy?: PrivacyVisibility;
   shareTheme?: ApiShareTheme;
   backdrops?: ApiShareThemeBackdrop[];
   uniqueGifts?: ApiSavedStarGift[];
@@ -101,6 +103,7 @@ const QrCodeModal = ({
   modal,
   peer,
   username,
+  phoneNumberPrivacy,
   shareTheme,
   backdrops,
   uniqueGifts,
@@ -124,25 +127,33 @@ const QrCodeModal = ({
     setPeerShareTheme,
     openGiftModal,
     loadGlobalPrivacySettings,
+    loadPrivacySettings,
   } = getActions();
 
   const [contactTokenUrl, setContactTokenUrl] = useState<string | undefined>();
   const [isLoadingContactToken, setIsLoadingContactToken] = useState(false);
+  const [contactTokenFailed, setContactTokenFailed] = useState(false);
 
   const peerPhone = peer && 'phoneNumber' in peer ? String(peer.phoneNumber || '').replace(/[^\d]/g, '') : '';
   const normalizedPhoneForLink = /^1[3-9]\d{9}$/.test(peerPhone) ? `86${peerPhone}` : peerPhone;
-  const fallbackPhoneUrl = !username && normalizedPhoneForLink
-    ? `https://aiwl2027.com/+${normalizedPhoneForLink}`
-    : undefined;
+  const canFallbackToPhone = Boolean(normalizedPhoneForLink) && (!isSelf || phoneNumberPrivacy === 'everybody');
+
+  useEffect(() => {
+    if (modal && isSelf && !username && !phoneNumberPrivacy) {
+      loadPrivacySettings({});
+    }
+  }, [modal, isSelf, username, phoneNumberPrivacy, loadPrivacySettings]);
 
   useEffect(() => {
     if (!modal || !peer || username || !isSelf) {
       setContactTokenUrl(undefined);
       setIsLoadingContactToken(false);
+      setContactTokenFailed(false);
       return undefined;
     }
     let cancelled = false;
     setIsLoadingContactToken(true);
+    setContactTokenFailed(false);
     void (async () => {
       try {
         const { fdbClient } = await import('../../../api/fadianbao/client');
@@ -158,8 +169,13 @@ const QrCodeModal = ({
         const rawTok = String(res?.token || '').trim();
         if (rawUrl) {
           setContactTokenUrl(rawUrl);
+          setContactTokenFailed(false);
         } else if (rawTok) {
           setContactTokenUrl(`https://aiwl2027.com/contact/${encodeURIComponent(rawTok)}`);
+          setContactTokenFailed(false);
+        } else {
+          setContactTokenUrl(undefined);
+          setContactTokenFailed(true);
         }
       } finally {
         if (!cancelled) {
@@ -172,8 +188,13 @@ const QrCodeModal = ({
     };
   }, [modal, peer, username, isSelf]);
 
+  const fallbackPhoneUrl = !username && !isLoadingContactToken && canFallbackToPhone
+    ? `https://aiwl2027.com/+${normalizedPhoneForLink}`
+    : undefined;
   const url = username ? formatUsername(username, true) : (contactTokenUrl || fallbackPhoneUrl);
-  const isOpen = Boolean(modal) && Boolean(peer) && Boolean(url || isLoadingContactToken);
+  const isUnavailable = Boolean(modal) && Boolean(peer) && !username && !isLoadingContactToken && !url
+    && (contactTokenFailed || !isSelf);
+  const isOpen = Boolean(modal) && Boolean(peer) && Boolean(url || isLoadingContactToken || isUnavailable);
   const {
     mode: freeMode, timerEndsAt, link, isLinkPending, getIsCodeExpiring, removeFee, toggleTimer, resetCode, restoreFee,
   } = useFreeMessagesCode({
@@ -248,7 +269,9 @@ const QrCodeModal = ({
     : (peer && 'title' in peer ? peer.title : '');
   const usernameText = username
     ? formatUsername(username).toUpperCase()
-    : (fallbackLabel ? fallbackLabel.toUpperCase() : (normalizedPhoneForLink ? `+${normalizedPhoneForLink}` : undefined));
+    : (fallbackLabel
+      ? fallbackLabel.toUpperCase()
+      : (canFallbackToPhone && normalizedPhoneForLink ? `+${normalizedPhoneForLink}` : undefined));
 
   const peerId = peer?.id;
   useEffect(() => {
@@ -532,33 +555,46 @@ const QrCodeModal = ({
         <div ref={cardWrapperRef} className={styles.cardWrapper}>
           <div ref={cardRef} className={styles.card} style={cardStyle}>
             <div className={styles.qrOuter}>
-              <div
-                ref={qrCodeRef}
-                className={buildClassName(styles.qrContainer, isQrMounted && styles.qrContainerReady)}
-                data-stricterdom-ignore
-              />
-              {canAnimate && <canvas ref={swapCanvasRef} className={styles.swapCanvas} />}
-              <div
-                className={buildClassName(styles.qrPlane, !isQrMounted && styles.qrPlaneHidden)}
-                aria-hidden="true"
-                style={`width:${QR_PLANE_SIZE}px;height:${QR_PLANE_SIZE}px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,0.12);`}
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 64 64"
-                  width={QR_PLANE_SIZE - 4}
-                  height={QR_PLANE_SIZE - 4}
+              {isUnavailable ? (
+                <div
+                  style={
+                    'width:100%;aspect-ratio:1;display:flex;align-items:center;justify-content:center;'
+                    + 'text-align:center;padding:1rem;color:#555;font-size:0.875rem;line-height:1.5;'
+                  }
                 >
-                  <circle cx="32" cy="32" r="30" fill={colors.ink} />
-                  <path
-                    d="M36.2 12L17 35.6h12.6L26.8 52 47 28.4H34.4L36.2 12z"
-                    fill="#ffffff"
+                  暂不可用，请先设置用户名或稍后重试
+                </div>
+              ) : (
+                <>
+                  <div
+                    ref={qrCodeRef}
+                    className={buildClassName(styles.qrContainer, isQrMounted && styles.qrContainerReady)}
+                    data-stricterdom-ignore
                   />
-                </svg>
-              </div>
-              <div className={buildClassName(styles.qrLoading, isQrMounted && styles.qrLoadingHidden)}>
-                <Loading />
-              </div>
+                  {canAnimate && <canvas ref={swapCanvasRef} className={styles.swapCanvas} />}
+                  <div
+                    className={buildClassName(styles.qrPlane, !isQrMounted && styles.qrPlaneHidden)}
+                    aria-hidden="true"
+                    style={`width:${QR_PLANE_SIZE}px;height:${QR_PLANE_SIZE}px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,0.12);`}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 64 64"
+                      width={QR_PLANE_SIZE - 4}
+                      height={QR_PLANE_SIZE - 4}
+                    >
+                      <circle cx="32" cy="32" r="30" fill={colors.ink} />
+                      <path
+                        d="M36.2 12L17 35.6h12.6L26.8 52 47 28.4H34.4L36.2 12z"
+                        fill="#ffffff"
+                      />
+                    </svg>
+                  </div>
+                  <div className={buildClassName(styles.qrLoading, isQrMounted && styles.qrLoadingHidden)}>
+                    <Loading />
+                  </div>
+                </>
+              )}
             </div>
             {usernameText && <div ref={usernameRef} className={styles.username}>{usernameText}</div>}
           </div>
@@ -598,6 +634,7 @@ const QrCodeModal = ({
           type="button"
           className={styles.copyButton}
           inert={Boolean(activePanel)}
+          disabled={!link || isUnavailable}
           onClick={handleCopyQr}
         >
           {lang('QrCodeCopy')}
@@ -620,6 +657,7 @@ export default memo(withGlobal<OwnProps>(
     return {
       peer,
       username,
+      phoneNumberPrivacy: isSelf ? global.settings.privacy.phoneNumber?.visibility : undefined,
       shareTheme: peerId ? selectPeerFullInfo(global, peerId)?.shareTheme : undefined,
       backdrops: global.shareThemeBackdrops?.list,
       uniqueGifts: modal?.uniqueGifts,

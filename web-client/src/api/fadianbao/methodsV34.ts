@@ -917,7 +917,7 @@ export async function dispatchFdbV34Method(
         };
       }
       const res = await fdbClient.apiFetch<{ dialogs?: any[] }>('/api/v1/saved/dialogs').catch(() => ({ dialogs: [] }));
-      const selfChat = mapGoUserToPrivateChat(me, me.uid);
+      const selfChat = mapGoUserToPrivateChat(me, me.uid, true);
       const selfMapped = mapGoUserToApiUser(me, me.uid);
       const messages: ApiMessage[] = [];
       const lastMessageByChatId: Record<string, number> = {};

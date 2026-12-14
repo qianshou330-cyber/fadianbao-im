@@ -73,6 +73,7 @@ func IsGlobalNonBypassFlag(flagKey string) bool {
 
 type User struct {
 	ID                   int64      `json:"id"`
+	FdbID                int64      `json:"fdb_id,omitempty"`
 	UID                  string     `json:"uid"`
 	Username             string     `json:"username"`
 	Phone                string     `json:"phone"`
@@ -86,7 +87,7 @@ type User struct {
 	Birthday             string     `json:"birthday,omitempty"`
 	PasswordHash         string     `json:"-"`
 	Role                 string     `json:"role"`
-	Status               string     `json:"status"` // active | disabled | frozen
+	Status               string     `json:"status,omitempty"` // active | disabled | frozen
 	DisabledReason       string     `json:"disabled_reason,omitempty"`
 	OnlinePrivacy        string     `json:"online_privacy"` // everyone | contacts | nobody
 	AccountTTLDays       int        `json:"account_ttl_days,omitempty"`
@@ -103,6 +104,9 @@ type User struct {
 	MutedUntil        *time.Time `json:"muted_until"`
 	MutedReason       string     `json:"-"`
 	AdminRemark       string     `json:"-"`
+	// v4.6.6: viewer-scoped contact relationship flags (populated on REST user/search responses).
+	IsContact       bool `json:"is_contact,omitempty"`
+	IsMutualContact bool `json:"is_mutual_contact,omitempty"`
 }
 
 // UserStatusFrozen marks an account frozen by an admin: login refused, all
@@ -412,21 +416,23 @@ type SystemSettings struct {
 }
 
 type Contact struct {
-	UID            string     `json:"uid"`
-	Username       string     `json:"username"`
-	Phone          string     `json:"phone,omitempty"`
-	Nickname       string     `json:"nickname"`
-	AvatarURL      string     `json:"avatar_url"`
-	AvatarVideoURL string     `json:"avatar_video_url,omitempty"`
-	VideoFileID    string     `json:"video_file_id,omitempty"`
-	VideoStartTS   float64    `json:"video_start_ts,omitempty"`
-	HasVideoAvatar bool       `json:"has_video_avatar,omitempty"`
-	Bio            string     `json:"bio"`
-	Role           string     `json:"role"`
-	Remark         string     `json:"remark"`
-	Note           string     `json:"note,omitempty"`
-	Online         bool       `json:"online"`
-	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
+	FdbID           int64      `json:"fdb_id,omitempty"`
+	UID             string     `json:"uid"`
+	Username        string     `json:"username"`
+	Phone           string     `json:"phone,omitempty"`
+	Nickname        string     `json:"nickname"`
+	AvatarURL       string     `json:"avatar_url"`
+	AvatarVideoURL  string     `json:"avatar_video_url,omitempty"`
+	VideoFileID     string     `json:"video_file_id,omitempty"`
+	VideoStartTS    float64    `json:"video_start_ts,omitempty"`
+	HasVideoAvatar  bool       `json:"has_video_avatar,omitempty"`
+	Bio             string     `json:"bio"`
+	Role            string     `json:"role"`
+	Remark          string     `json:"remark"`
+	Note            string     `json:"note,omitempty"`
+	Online          bool       `json:"online"`
+	IsMutualContact bool       `json:"is_mutual_contact,omitempty"`
+	LastSeenAt      *time.Time `json:"last_seen_at,omitempty"`
 }
 
 type Group struct {

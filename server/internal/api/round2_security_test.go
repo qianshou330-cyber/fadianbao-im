@@ -270,17 +270,20 @@ func TestRound2SecurityAndHardening(t *testing.T) {
 		t.Fatalf("expected joined folder to contain group %s, got %+v", gid, folders[0].Items)
 	}
 
-	// 7. Bidirectional DeleteContact removes both sides.
-	_ = st.AddFriend(context.Background(), alice.UID, bob.UID, "")
-	_ = st.AddFriend(context.Background(), bob.UID, alice.UID, "")
-	if !st.IsFriend(context.Background(), alice.UID, bob.UID) || !st.IsFriend(context.Background(), bob.UID, alice.UID) {
-		t.Fatalf("expected bidirectional friendship")
+	// 7. v4.6.6: Official Telegram one-way DeleteContact removes only actor's side, preserving peer's contact record.
+	_ = st.AddFriend(context.Background(), alice.UID, bob.UID, "AliceRemark")
+	_ = st.AddFriend(context.Background(), bob.UID, alice.UID, "BobRemark")
+	if !st.HasContact(context.Background(), alice.UID, bob.UID) || !st.HasContact(context.Background(), bob.UID, alice.UID) {
+		t.Fatalf("expected mutual contacts before delete")
 	}
 	if err := st.DeleteContact(context.Background(), alice.UID, bob.UID); err != nil {
 		t.Fatal(err)
 	}
-	if st.IsFriend(context.Background(), alice.UID, bob.UID) || st.IsFriend(context.Background(), bob.UID, alice.UID) {
-		t.Fatalf("expected DeleteContact to remove friendship bidirectionally")
+	if st.HasContact(context.Background(), alice.UID, bob.UID) {
+		t.Fatalf("expected DeleteContact to remove alice->bob contact")
+	}
+	if !st.HasContact(context.Background(), bob.UID, alice.UID) {
+		t.Fatalf("expected one-way DeleteContact to preserve bob->alice contact")
 	}
 
 	// 8. Deleted user's existing JWT is rejected immediately with 401.

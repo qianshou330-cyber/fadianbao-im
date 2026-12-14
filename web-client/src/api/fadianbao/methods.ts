@@ -25,6 +25,7 @@ import type {
   GoUserSession,
 } from './types';
 
+import { getGlobal } from '../../global';
 import { fdbClient, FdbApiError } from './client';
 import {
   getHealthyMediaCdnUrls,
@@ -151,29 +152,7 @@ let localMessageSeq = 0;
 let lastWebRtcCallStartAt = 0;
 
 function buildPeerSettingsForUid(uid: string | undefined) {
-  if (!uid) {
-    return {
-      canAddContact: false,
-      canBlockContact: false,
-      canReportSpam: false,
-    };
-  }
-  const myUid = fdbClient.currentUser?.uid;
-  const isSelf = Boolean(myUid && uid === myUid);
-  const isSystemOrMiniApp = uid === '777000'
-    || uid === 'sys_777000'
-    || uid.startsWith('miniapp_')
-    || uid.startsWith('bot_');
-  const cached = fdbClient.usersByUid.get(uid) as GoUser | undefined;
-  const isContact = cached?.is_contact !== undefined
-    ? Boolean(cached.is_contact)
-    : knownContactUids.has(uid);
-  const isStranger = !isContact && !isSelf && !isSystemOrMiniApp;
-  return {
-    canAddContact: isStranger && fdbFeatureFlags.isAllowed('allow_add_contact'),
-    canBlockContact: isStranger,
-    canReportSpam: isStranger && fdbFeatureFlags.isAllowed('allow_user_reports'),
-  };
+  return fdbClient.buildPeerSettings(uid);
 }
 
 function buildDefaultAppConfig() {
@@ -764,10 +743,15 @@ export async function dispatchFdbMethod(
           if (d.peer_user.uid === me.uid && !fdbFeatureFlags.isAllowed('allow_saved_messages')) {
             continue;
           }
-          const existingPeer = fdbClient.usersByUid.get(d.peer_user.uid);
+          const existingPeer = fdbClient.usersByUid.get(d.peer_user.uid) as (GoUser & GoContact) | undefined;
           const mergedPeer: GoContact = {
             ...(existingPeer as GoContact | undefined),
             ...d.peer_user,
+            fdb_id: d.peer_user.fdb_id ?? existingPeer?.fdb_id,
+            is_contact: d.peer_user.is_contact !== undefined ? d.peer_user.is_contact : existingPeer?.is_contact,
+            is_mutual_contact: d.peer_user.is_mutual_contact !== undefined
+              ? d.peer_user.is_mutual_contact
+              : existingPeer?.is_mutual_contact,
             remark: d.peer_user.remark ?? d.peer_user.contact_remark ?? (existingPeer as GoContact | undefined)?.remark,
             note: d.peer_user.note ?? d.peer_user.contact_note ?? (existingPeer as GoContact | undefined)?.note,
           };
@@ -776,7 +760,7 @@ export async function dispatchFdbMethod(
           const mapped = mapGoUserToApiUser(mergedPeer, me.uid);
           users.push(mapped.user);
           userStatusesById[mapped.user.id] = mapped.status;
-          chat = mapGoUserToPrivateChat(mergedPeer, me.uid);
+          chat = mapGoUserToPrivateChat(mergedPeer, me.uid, true);
         }
         if (!chat) continue;
 
@@ -850,7 +834,7 @@ export async function dispatchFdbMethod(
 
       // Include Saved Messages on first page of active chat list only if allow_saved_messages is enabled
       if (!isNextPage && !archived && fdbFeatureFlags.isAllowed('allow_saved_messages')) {
-        const savedChat = mapGoUserToPrivateChat(me, me.uid);
+        const savedChat = mapGoUserToPrivateChat(me, me.uid, true);
         if (!chatIds.includes(savedChat.id)) {
           chats.push(savedChat);
           chatIds.push(savedChat.id);
@@ -901,7 +885,7 @@ export async function dispatchFdbMethod(
       for (const d of res?.dialogs || []) {
         if (!d.is_pinned) continue;
         if (d.channel_type === 2 && d.group) pinnedIds.push(goGroupIdToTgId(d.group.group_id));
-        else if (d.peer_user) pinnedIds.push(goUserIdToTgId(d.peer_user.uid));
+        else if (d.peer_user) pinnedIds.push(goUserIdToTgId(d.peer_user.uid, d.peer_user.fdb_id));
       }
       return { orderedPinnedIds: pinnedIds };
     }
@@ -916,6 +900,9 @@ export async function dispatchFdbMethod(
         const merged: GoContact = {
           ...existing,
           ...c,
+          fdb_id: c.fdb_id ?? existing?.fdb_id,
+          is_contact: true,
+          is_mutual_contact: c.is_mutual_contact ?? existing?.is_mutual_contact,
           contact_remark: c.remark ?? c.contact_remark ?? existing?.contact_remark,
           contact_note: c.note ?? c.contact_note ?? existing?.contact_note,
           phone: c.phone !== undefined ? c.phone : existing?.phone,
@@ -1096,6 +1083,7 @@ export async function dispatchFdbMethod(
         const goU: GoUser = {
           ...existing,
           uid: m.uid,
+          fdb_id: m.fdb_id ?? existing?.fdb_id,
           username: m.username,
           nickname: m.nickname,
           phone: m.phone !== undefined ? m.phone : existing?.phone,
@@ -1147,6 +1135,7 @@ export async function dispatchFdbMethod(
         ...(existing || {}),
         ...(remote || {}),
         uid,
+        fdb_id: remote?.fdb_id ?? existing?.fdb_id,
         username: remote?.username ?? existing?.username ?? '',
         nickname: remote?.nickname ?? existing?.nickname ?? '',
         role: remote?.role ?? existing?.role ?? 'member',
@@ -1155,6 +1144,7 @@ export async function dispatchFdbMethod(
           : (existing?.phone || ''),
         phone_visible: remote?.phone_visible ?? existing?.phone_visible,
         is_contact: remote?.is_contact ?? existing?.is_contact,
+        is_mutual_contact: remote?.is_mutual_contact ?? existing?.is_mutual_contact,
         contact_remark: remote?.contact_remark !== undefined
           ? String(remote.contact_remark || '')
           : (existing?.contact_remark ?? existing?.remark),
@@ -1223,6 +1213,7 @@ export async function dispatchFdbMethod(
           '@type': 'updateChat',
           id: chat.id,
           chat: { title: chat.title, avatarPhotoId: chat.avatarPhotoId },
+          noTopChatsRequest: true,
         });
       }
       return {
@@ -1254,7 +1245,7 @@ export async function dispatchFdbMethod(
       if (!fdbFeatureFlags.isAllowed('allow_global_search')) {
         return { accountResultIds: [], globalResultIds: [], chats: [], users: [] };
       }
-      const query = String(p?.query || '').trim().replace(/^@/, '');
+      const query = String(p?.query || '').trim().replace(/^[@＠]+/, '');
       if (!query) {
         return { accountResultIds: [], globalResultIds: [], chats: [], users: [] };
       }
@@ -1262,30 +1253,53 @@ export async function dispatchFdbMethod(
         `/api/v1/users/search?q=${encodeURIComponent(query)}`,
       ).catch(() => ({ users: [] }));
 
+      const myUid = fdbClient.currentUser?.uid;
       const users: ApiUser[] = [];
+      const userEntries: Array<{ user: ApiUser; status: ApiUserStatus; fullInfo: any }> = [];
       const chats: ApiChat[] = [];
       const globalResultIds: string[] = [];
       const accountResultIds: string[] = [];
+      const addedIds = new Set<string>();
 
       for (const u of res?.users || []) {
-        fdbClient.usersByUid.set(u.uid, u);
-        const mapped = mapGoUserToApiUser(u, fdbClient.currentUser?.uid);
-        const chat = mapGoUserToPrivateChat(u, fdbClient.currentUser?.uid);
+        if (!u?.uid || (myUid && u.uid === myUid)) continue;
+        const prev = fdbClient.usersByUid.get(u.uid) as (GoUser & GoContact) | undefined;
+        const merged: GoUser = {
+          ...(prev || {}),
+          ...u,
+          fdb_id: u.fdb_id ?? prev?.fdb_id,
+          is_contact: u.is_contact !== undefined ? u.is_contact : prev?.is_contact,
+          is_mutual_contact: u.is_mutual_contact !== undefined ? u.is_mutual_contact : prev?.is_mutual_contact,
+        };
+        if (typeof u.is_contact === 'boolean') {
+          markKnownContact(u.uid, u.is_contact);
+        }
+        fdbClient.usersByUid.set(u.uid, merged);
+        const mapped = mapGoUserToApiUser(merged, myUid);
+        const chat = mapGoUserToPrivateChat(merged, myUid);
+        if (addedIds.has(chat.id)) continue;
+        addedIds.add(chat.id);
         users.push(mapped.user);
+        userEntries.push(mapped);
         chats.push(chat);
-        globalResultIds.push(chat.id);
+        const isContact = merged.is_contact === true
+          || (merged.is_contact === undefined && knownContactUids.has(merged.uid));
+        if (isContact) {
+          accountResultIds.push(chat.id);
+        } else {
+          globalResultIds.push(chat.id);
+        }
       }
 
       // Also match local groups by title / public username / invite slug
       const qLower = query.toLowerCase();
-      const addedIds = new Set<string>(globalResultIds);
       fdbClient.groupsById.forEach((g) => {
         if (
           g.name.toLowerCase().includes(qLower)
           || (g.public_username || '').toLowerCase().includes(qLower)
           || (g.invite_slug || '').toLowerCase().includes(qLower)
         ) {
-          const { chat } = mapGoGroupToApiChat(g, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          const { chat } = mapGoGroupToApiChat(g, myUid, fdbClient.currentUser?.role);
           if (!addedIds.has(chat.id)) {
             addedIds.add(chat.id);
             chats.push(chat);
@@ -1301,7 +1315,7 @@ export async function dispatchFdbMethod(
         ).catch(() => undefined);
         if (pubRes?.group) {
           fdbClient.groupsById.set(pubRes.group.group_id, pubRes.group);
-          const { chat } = mapGoGroupToApiChat(pubRes.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          const { chat } = mapGoGroupToApiChat(pubRes.group, myUid, fdbClient.currentUser?.role);
           if (!addedIds.has(chat.id)) {
             addedIds.add(chat.id);
             chats.push(chat);
@@ -1310,28 +1324,86 @@ export async function dispatchFdbMethod(
         }
       }
 
+      // Hydrate Redux global state before returning IDs so stranger search rows render immediately (Web P0-1)
+      for (const entry of userEntries) {
+        fdbClient.emit({
+          '@type': 'updateUser',
+          id: entry.user.id,
+          user: entry.user,
+          fullInfo: entry.fullInfo,
+        });
+        fdbClient.emit({
+          '@type': 'updateUserStatus',
+          userId: entry.user.id,
+          status: entry.status,
+        });
+      }
+      for (const chat of chats) {
+        fdbClient.emit({
+          '@type': 'updateChat',
+          id: chat.id,
+          chat,
+          noTopChatsRequest: true,
+        });
+      }
+
       return { accountResultIds, globalResultIds, chats, users };
     }
 
     case 'getChatByUsername': {
-      const username = String(p || '').replace(/^@/, '').trim();
+      const username = String(p || '').replace(/^[@＠]+/, '').trim();
       if (!username) return undefined;
-      const res = await fdbClient.apiFetch<{ users?: GoUser[] }>(
-        `/api/v1/users/search?q=${encodeURIComponent(username)}`,
-      ).catch(() => ({ users: [] }));
-      const exact = (res?.users || []).find((u) => u.username.toLowerCase() === username.toLowerCase()) || res?.users?.[0];
-      if (exact) {
-        fdbClient.usersByUid.set(exact.uid, exact);
-        const mapped = mapGoUserToApiUser(exact, fdbClient.currentUser?.uid);
-        const chat = mapGoUserToPrivateChat(exact, fdbClient.currentUser?.uid);
+
+      const userRes = await fdbClient.apiFetch<{ user?: GoUser } & Partial<GoUser>>(
+        `/api/v1/users/resolve/${encodeURIComponent(username)}`,
+      ).catch(() => undefined);
+      const exactUser: GoUser | undefined = userRes?.user?.uid
+        ? userRes.user
+        : (userRes?.uid ? (userRes as GoUser) : undefined);
+      if (exactUser?.uid) {
+        const prev = fdbClient.usersByUid.get(exactUser.uid) as (GoUser & GoContact) | undefined;
+        const merged: GoUser = {
+          ...(prev || {}),
+          ...exactUser,
+          fdb_id: exactUser.fdb_id ?? prev?.fdb_id,
+          is_contact: exactUser.is_contact !== undefined ? exactUser.is_contact : prev?.is_contact,
+          is_mutual_contact: exactUser.is_mutual_contact !== undefined
+            ? exactUser.is_mutual_contact
+            : prev?.is_mutual_contact,
+        };
+        if (typeof exactUser.is_contact === 'boolean') {
+          markKnownContact(exactUser.uid, exactUser.is_contact);
+        }
+        fdbClient.usersByUid.set(exactUser.uid, merged);
+        const mapped = mapGoUserToApiUser(merged, fdbClient.currentUser?.uid);
+        const chat = mapGoUserToPrivateChat(merged, fdbClient.currentUser?.uid);
+        fdbClient.emit({
+          '@type': 'updateUser',
+          id: mapped.user.id,
+          user: mapped.user,
+          fullInfo: mapped.fullInfo,
+        });
+        fdbClient.emit({
+          '@type': 'updateChat',
+          id: chat.id,
+          chat,
+          noTopChatsRequest: true,
+        });
         return { chat, user: mapped.user };
       }
+
       const pubGroup = await fdbClient.apiFetch<{ group?: GoGroup }>(
         `/api/v1/groups/resolve/${encodeURIComponent(username)}`,
       ).catch(() => undefined);
       if (pubGroup?.group) {
         fdbClient.groupsById.set(pubGroup.group.group_id, pubGroup.group);
         const { chat } = mapGoGroupToApiChat(pubGroup.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+        fdbClient.emit({
+          '@type': 'updateChat',
+          id: chat.id,
+          chat,
+          noTopChatsRequest: true,
+        });
         return { chat };
       }
       return undefined;
@@ -1363,6 +1435,33 @@ export async function dispatchFdbMethod(
           }
         });
       }
+      const emitAddedContactUpdates = (contactObj: GoUser & GoContact) => {
+        markKnownContact(contactObj.uid, true);
+        fdbClient.usersByUid.set(contactObj.uid, contactObj);
+        const mapped = mapGoUserToApiUser(contactObj, fdbClient.currentUser?.uid);
+        const settings = buildPeerSettingsForUid(contactObj.uid);
+        mapped.fullInfo.settings = settings;
+        const chat = mapGoUserToPrivateChat(contactObj, fdbClient.currentUser?.uid);
+        const hasChatInStore = Boolean(getGlobal()?.chats?.byId?.[chat.id]);
+        fdbClient.emit({
+          '@type': 'updateUser',
+          id: mapped.user.id,
+          user: mapped.user,
+          fullInfo: mapped.fullInfo,
+        });
+        fdbClient.emit({
+          '@type': 'updateUserFullInfo',
+          id: mapped.user.id,
+          fullInfo: { settings },
+        });
+        fdbClient.emit({
+          '@type': 'updateChat',
+          id: chat.id,
+          chat: hasChatInStore ? { title: chat.title, avatarPhotoId: chat.avatarPhotoId } : chat,
+          noTopChatsRequest: true,
+        });
+        return mapped.user.id;
+      };
       if (targetUserId) {
         const res = await fdbClient.apiFetch<{ contact?: GoContact }>('/api/v1/contacts/add', {
           method: 'POST',
@@ -1379,38 +1478,53 @@ export async function dispatchFdbMethod(
             body: JSON.stringify({ remark }),
           }).catch(() => undefined);
         }
-        const existing = fdbClient.usersByUid.get(targetUserId) as GoContact | undefined;
-        const mergedContact: GoContact | undefined = res?.contact
-          ? { ...(existing || {}), ...res.contact, ...(remark ? { remark, contact_remark: remark } : {}) }
-          : (existing ? { ...existing, ...(remark ? { remark, contact_remark: remark } : {}) } : undefined);
-        if (mergedContact) {
-          fdbClient.usersByUid.set(mergedContact.uid, mergedContact);
-          const mapped = mapGoUserToApiUser(mergedContact, fdbClient.currentUser?.uid);
-          const chat = mapGoUserToPrivateChat(mergedContact, fdbClient.currentUser?.uid);
-          fdbClient.emit({ '@type': 'updateUser', id: mapped.user.id, user: mapped.user, fullInfo: mapped.fullInfo });
-          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
-          return mapped.user.id;
+        const existing = fdbClient.usersByUid.get(targetUserId) as (GoUser & GoContact) | undefined;
+        const baseContact = res?.contact
+          ? { ...(existing || {}), ...res.contact }
+          : existing;
+        if (baseContact) {
+          const nextRemark = remark || baseContact.contact_remark || baseContact.remark || '';
+          const mergedContact: GoUser & GoContact = {
+            ...baseContact,
+            uid: baseContact.uid || targetUserId,
+            fdb_id: res?.contact?.fdb_id ?? existing?.fdb_id,
+            role: baseContact.role || 'member',
+            is_contact: true,
+            is_mutual_contact: res?.contact?.is_mutual_contact ?? existing?.is_mutual_contact,
+            ...(nextRemark ? { remark: nextRemark, contact_remark: nextRemark } : {}),
+          };
+          return emitAddedContactUpdates(mergedContact);
         }
-        return p.id || goUserIdToTgId(targetUserId);
+        const fallbackId = p.id || goUserIdToTgId(targetUserId);
+        fdbClient.emit({
+          '@type': 'updateUserFullInfo',
+          id: fallbackId,
+          fullInfo: { settings: buildPeerSettingsForUid(targetUserId) },
+        });
+        return fallbackId;
       }
       if (targetUsername) {
         const res = await fdbClient.apiFetch<{ contact?: GoContact }>('/api/v1/contacts/add', {
           method: 'POST',
           body: JSON.stringify({
-            username: targetUsername.replace(/^@/, ''),
+            username: targetUsername.replace(/^[@＠]+/, ''),
             ...(rawPhone ? { phone: rawPhone } : {}),
             ...(remark ? { remark } : {}),
           }),
         });
         if (res?.contact) {
-          markKnownContact(res.contact.uid, true);
-          const mergedContact: GoContact = { ...res.contact, ...(remark ? { remark, contact_remark: remark } : {}) };
-          fdbClient.usersByUid.set(mergedContact.uid, mergedContact);
-          const mapped = mapGoUserToApiUser(mergedContact, fdbClient.currentUser?.uid);
-          const chat = mapGoUserToPrivateChat(mergedContact, fdbClient.currentUser?.uid);
-          fdbClient.emit({ '@type': 'updateUser', id: mapped.user.id, user: mapped.user, fullInfo: mapped.fullInfo });
-          fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
-          return mapped.user.id;
+          const existing = fdbClient.usersByUid.get(res.contact.uid) as (GoUser & GoContact) | undefined;
+          const nextRemark = remark || res.contact.contact_remark || res.contact.remark || existing?.contact_remark || existing?.remark || '';
+          const mergedContact: GoUser & GoContact = {
+            ...(existing || {}),
+            ...res.contact,
+            fdb_id: res.contact.fdb_id ?? existing?.fdb_id,
+            role: res.contact.role || existing?.role || 'member',
+            is_contact: true,
+            is_mutual_contact: res.contact.is_mutual_contact ?? existing?.is_mutual_contact,
+            ...(nextRemark ? { remark: nextRemark, contact_remark: nextRemark } : {}),
+          };
+          return emitAddedContactUpdates(mergedContact);
         }
       }
       return undefined;
@@ -1424,24 +1538,63 @@ export async function dispatchFdbMethod(
         ? (typeof p.note === 'string' ? p.note : String(p.note?.text || '')).slice(0, 256)
         : undefined;
       if (targetUid) {
-        try {
-          await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
-            method: 'PATCH',
+        const isAdminViewer = fdbClient.currentUser?.role === 'admin' || fdbClient.currentUser?.role === 'super_admin';
+        const existing = fdbClient.usersByUid.get(targetUid) as (GoUser & GoContact) | undefined;
+        const wasContact = existing?.is_contact === true
+          || (existing?.is_contact === undefined && knownContactUids.has(targetUid));
+        let addedContactResp: GoContact | undefined;
+
+        if (!wasContact) {
+          if (!isAdminViewer && !fdbFeatureFlags.isAllowed('allow_add_contact')) {
+            fdbClient.emit({
+              '@type': 'error',
+              error: { message: '当前暂不支持添加好友', isSlowMode: false },
+            });
+            return false;
+          }
+          const addRes = await fdbClient.apiFetch<{ contact?: GoContact }>('/api/v1/contacts/add', {
+            method: 'POST',
             body: JSON.stringify({
-              remark,
-              ...(noteText !== undefined ? { note: noteText } : {}),
+              peer_uid: targetUid,
+              target_uid: targetUid,
+              ...(remark ? { remark } : {}),
             }),
           });
-        } catch {
-          // If friendship row did not exist yet, create it then patch remark
-          await fdbClient.apiFetch('/api/v1/contacts/add', {
-            method: 'POST',
-            body: JSON.stringify({ peer_uid: targetUid, target_uid: targetUid, remark }),
-          }).catch(() => undefined);
-          await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ remark }),
-          }).catch(() => undefined);
+          addedContactResp = addRes?.contact;
+          if (remark) {
+            await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                remark,
+                ...(noteText !== undefined ? { note: noteText } : {}),
+              }),
+            }).catch(() => undefined);
+          }
+        } else {
+          try {
+            await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                remark,
+                ...(noteText !== undefined ? { note: noteText } : {}),
+              }),
+            });
+          } catch (err) {
+            if (err instanceof FdbApiError && err.status !== 404) {
+              throw err;
+            }
+            const addRes = await fdbClient.apiFetch<{ contact?: GoContact }>('/api/v1/contacts/add', {
+              method: 'POST',
+              body: JSON.stringify({ peer_uid: targetUid, target_uid: targetUid, remark }),
+            });
+            addedContactResp = addRes?.contact;
+            if (remark) {
+              await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ remark }),
+              }).catch(() => undefined);
+            }
+          }
         }
         if (noteText !== undefined) {
           await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}/note`, {
@@ -1451,31 +1604,60 @@ export async function dispatchFdbMethod(
         }
         markKnownContact(targetUid, true);
         const cached = fdbClient.usersByUid.get(targetUid) as (GoUser & GoContact) | undefined;
-        if (cached) {
-          cached.remark = remark;
-          cached.contact_remark = remark;
-          cached.is_contact = true;
-          if (noteText !== undefined) {
-            cached.note = noteText;
-            cached.contact_note = noteText;
+        const mergedCached: (GoUser & GoContact) | undefined = (cached || addedContactResp)
+          ? {
+            ...(cached || {}),
+            ...(addedContactResp || {}),
+            uid: targetUid,
+            fdb_id: addedContactResp?.fdb_id ?? cached?.fdb_id,
+            username: addedContactResp?.username ?? cached?.username ?? '',
+            nickname: addedContactResp?.nickname ?? cached?.nickname ?? '',
+            role: addedContactResp?.role ?? cached?.role ?? 'member',
+            is_contact: true,
+            is_mutual_contact: addedContactResp?.is_mutual_contact ?? cached?.is_mutual_contact,
+            remark,
+            contact_remark: remark,
+            ...(noteText !== undefined ? { note: noteText, contact_note: noteText } : {}),
           }
-          const displayName = remark || cached.nickname || cached.username;
+          : undefined;
+        const settings = buildPeerSettingsForUid(targetUid);
+        if (mergedCached) {
+          fdbClient.usersByUid.set(targetUid, mergedCached);
+          const mapped = mapGoUserToApiUser(mergedCached, fdbClient.currentUser?.uid);
+          mapped.fullInfo.settings = settings;
+          const displayName = remark || mergedCached.nickname || mergedCached.username || mergedCached.uid;
           fdbClient.emit({
             '@type': 'updateUser',
             id: p.id,
-            user: { isContact: true, firstName: displayName, lastName: '' },
+            user: {
+              ...mapped.user,
+              isContact: true,
+              firstName: displayName,
+              lastName: '',
+            },
+            fullInfo: mapped.fullInfo,
           });
-          if (noteText !== undefined) {
-            fdbClient.emit({
-              '@type': 'updateUserFullInfo',
-              id: p.id,
-              fullInfo: { note: noteText ? { text: noteText, entities: [] } : undefined },
-            });
-          }
+          fdbClient.emit({
+            '@type': 'updateUserFullInfo',
+            id: p.id,
+            fullInfo: {
+              settings,
+              ...(noteText !== undefined
+                ? { note: noteText ? { text: noteText, entities: [] } : undefined }
+                : {}),
+            },
+          });
           fdbClient.emit({
             '@type': 'updateChat',
             id: p.id,
             chat: { title: displayName },
+            noTopChatsRequest: true,
+          });
+        } else {
+          fdbClient.emit({
+            '@type': 'updateUserFullInfo',
+            id: p.id,
+            fullInfo: { settings },
           });
         }
       }
@@ -1487,9 +1669,45 @@ export async function dispatchFdbMethod(
       if (targetUid) {
         await fdbClient.apiFetch(`/api/v1/contacts/${encodeURIComponent(targetUid)}`, {
           method: 'DELETE',
-        }).catch(() => undefined);
+        });
         markKnownContact(targetUid, false);
-        fdbClient.emit({ '@type': 'updateUser', id: p.id, user: { isContact: undefined } });
+        const cached = fdbClient.usersByUid.get(targetUid) as (GoUser & GoContact) | undefined;
+        if (cached) {
+          cached.is_contact = false;
+          cached.is_mutual_contact = false;
+          cached.remark = '';
+          cached.contact_remark = '';
+        }
+        const tgId = p.id || goUserIdToTgId(targetUid, cached?.fdb_id);
+        const restoredName = cached
+          ? (cached.nickname || cached.username || cached.uid).trim()
+          : undefined;
+        const settings = buildPeerSettingsForUid(targetUid);
+        if (getGlobal()?.users?.byId?.[tgId]) {
+          fdbClient.emit({ '@type': 'deleteContact', id: tgId });
+        }
+        fdbClient.emit({
+          '@type': 'updateUser',
+          id: tgId,
+          user: {
+            isContact: undefined,
+            isMutualContact: undefined,
+            ...(restoredName ? { firstName: restoredName, lastName: '' } : {}),
+          },
+        });
+        if (restoredName) {
+          fdbClient.emit({
+            '@type': 'updateChat',
+            id: tgId,
+            chat: { title: restoredName },
+            noTopChatsRequest: true,
+          });
+        }
+        fdbClient.emit({
+          '@type': 'updateUserFullInfo',
+          id: tgId,
+          fullInfo: { settings },
+        });
       }
       return true;
     }
@@ -2397,6 +2615,7 @@ export async function dispatchFdbMethod(
             areReactionsPossible: true,
           };
           fdbClient.rememberMessage(chat.id, apiMsg);
+          fdbClient.ensureChatListedInActive(chat.id);
           if (localMessageArg?.id) {
             fdbClient.emit({ '@type': 'updateMessageSendSucceeded', chatId: chat.id, localId: localMessageArg.id, message: apiMsg });
           } else {
@@ -2442,6 +2661,7 @@ export async function dispatchFdbMethod(
             areReactionsPossible: true,
           };
           fdbClient.rememberMessage(chat.id, apiMsg, pollRes.message);
+          fdbClient.ensureChatListedInActive(chat.id);
           fdbClient.emit({ '@type': 'updateMessagePoll', pollId: pollRes.poll.poll_id, pollUpdate: apiPoll });
           if (localMessageArg?.id) {
             fdbClient.emit({
@@ -2793,6 +3013,7 @@ export async function dispatchFdbMethod(
           }
           fdbClient.rememberMessage(chat.id, apiMsg, sendRes.message);
           reportProgress(1);
+          fdbClient.ensureChatListedInActive(chat.id);
 
           const pendingState = fdbClient.getPendingClientMsg(clientMessageId);
           if (localMessageArg?.id) {
@@ -3378,6 +3599,7 @@ export async function dispatchFdbMethod(
             hide_sender: Boolean(p?.withoutAuthor),
           }),
         });
+        fdbClient.ensureChatListedInActive(toChat.id);
         return true;
       } catch (err: any) {
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
@@ -5450,10 +5672,35 @@ export async function dispatchFdbMethod(
       const phone = String(p || '').trim();
       if (!phone) return undefined;
       const res = await fdbClient.apiFetch<{ user?: GoUser }>(`/api/v1/users/by-phone?phone=${encodeURIComponent(phone)}`).catch(() => undefined);
-      if (!res?.user) return undefined;
-      fdbClient.usersByUid.set(res.user.uid, res.user);
-      const mapped = mapGoUserToApiUser(res.user, fdbClient.currentUser?.uid);
-      const chat = mapGoUserToPrivateChat(res.user, fdbClient.currentUser?.uid);
+      if (!res?.user?.uid) return undefined;
+      const prev = fdbClient.usersByUid.get(res.user.uid) as (GoUser & GoContact) | undefined;
+      const merged: GoUser = {
+        ...(prev || {}),
+        ...res.user,
+        fdb_id: res.user.fdb_id ?? prev?.fdb_id,
+        is_contact: res.user.is_contact !== undefined ? res.user.is_contact : prev?.is_contact,
+        is_mutual_contact: res.user.is_mutual_contact !== undefined
+          ? res.user.is_mutual_contact
+          : prev?.is_mutual_contact,
+      };
+      if (typeof res.user.is_contact === 'boolean') {
+        markKnownContact(res.user.uid, res.user.is_contact);
+      }
+      fdbClient.usersByUid.set(res.user.uid, merged);
+      const mapped = mapGoUserToApiUser(merged, fdbClient.currentUser?.uid);
+      const chat = mapGoUserToPrivateChat(merged, fdbClient.currentUser?.uid);
+      fdbClient.emit({
+        '@type': 'updateUser',
+        id: mapped.user.id,
+        user: mapped.user,
+        fullInfo: mapped.fullInfo,
+      });
+      fdbClient.emit({
+        '@type': 'updateChat',
+        id: chat.id,
+        chat,
+        noTopChatsRequest: true,
+      });
       return { chat, user: mapped.user };
     }
 
@@ -5825,26 +6072,41 @@ export async function dispatchFdbMethod(
     case 'importContactToken': {
       const token = String(p?.token || '').trim();
       if (!token) return { messageKey: 'ContactLinkInvalid' };
-      let res: { user?: GoUser } | undefined;
+      let res: { user?: GoUser; contact?: GoContact } | undefined;
       try {
-        res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/contacts/token/import', {
+        res = await fdbClient.apiFetch<{ user?: GoUser; contact?: GoContact }>('/api/v1/contacts/token/import', {
           method: 'POST',
           body: JSON.stringify({ token }),
         });
       } catch (err) {
         if (err instanceof FdbApiError && err.status === 404) {
-          res = await fdbClient.apiFetch<{ user?: GoUser }>('/api/v1/contacts/import-token', {
+          res = await fdbClient.apiFetch<{ user?: GoUser; contact?: GoContact }>('/api/v1/contacts/import-token', {
             method: 'POST',
             body: JSON.stringify({ token }),
           }).catch(() => undefined);
         }
       }
-      if (!res?.user?.uid) {
+      const resolvedUser = (res?.user || res?.contact) as (GoUser & GoContact) | undefined;
+      if (!resolvedUser?.uid) {
         return { messageKey: 'ContactLinkInvalid' };
       }
-      fdbClient.usersByUid.set(res.user.uid, res.user);
-      const mapped = mapGoUserToApiUser(res.user, fdbClient.currentUser?.uid);
-      const chat = mapGoUserToPrivateChat(res.user, fdbClient.currentUser?.uid);
+      const prev = fdbClient.usersByUid.get(resolvedUser.uid) as (GoUser & GoContact) | undefined;
+      const merged: GoUser & GoContact = {
+        ...(prev || {}),
+        ...resolvedUser,
+        fdb_id: resolvedUser.fdb_id ?? prev?.fdb_id,
+        role: resolvedUser.role || prev?.role || 'member',
+        is_contact: resolvedUser.is_contact !== undefined ? resolvedUser.is_contact : prev?.is_contact,
+        is_mutual_contact: resolvedUser.is_mutual_contact !== undefined
+          ? resolvedUser.is_mutual_contact
+          : prev?.is_mutual_contact,
+      };
+      if (typeof resolvedUser.is_contact === 'boolean') {
+        markKnownContact(resolvedUser.uid, resolvedUser.is_contact);
+      }
+      fdbClient.usersByUid.set(resolvedUser.uid, merged);
+      const mapped = mapGoUserToApiUser(merged, fdbClient.currentUser?.uid);
+      const chat = mapGoUserToPrivateChat(merged, fdbClient.currentUser?.uid);
       fdbClient.emit({
         '@type': 'updateUser',
         id: mapped.user.id,
@@ -5855,6 +6117,7 @@ export async function dispatchFdbMethod(
         '@type': 'updateChat',
         id: chat.id,
         chat,
+        noTopChatsRequest: true,
       });
       return mapped.user;
     }

@@ -2713,7 +2713,7 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 		}
 		cfgUpdMu.Unlock()
 
-		// BUG C-1 & C-3: Alice imports Bob via ContactsImportContacts -> bidirectional friendship + mutual messaging!
+		// v4.6.6: Alice imports Bob via ContactsImportContacts (strictly one-way: Alice->Bob, NOT Bob->Alice)
 		impRes, err := apiA.ContactsImportContacts(ctx, []tg.InputPhoneContact{
 			{ClientID: 42, Phone: "bob_s1", FirstName: "小波"},
 		})
@@ -2725,12 +2725,42 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 		}
 		bobTgUser := impRes.Users[0].(*tg.User)
 		bobPeer := &tg.InputPeerUser{UserID: bobTgUser.ID, AccessHash: bobTgUser.AccessHash}
+		if !st.HasContact(ctx, uAlice.UID, "u_stage1_bob") || st.HasContact(ctx, "u_stage1_bob", uAlice.UID) {
+			t.Fatalf("v4.6.6 ONE-WAY REGRESSION: expected Alice->Bob=true, Bob->Alice=false")
+		}
 
-		// Alice sends text & animated sticker to Bob
-		if _, err := apiA.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
-			Peer: bobPeer, Message: "你好小波，加上好友啦！", RandomID: 92001,
+		// With AllowStrangerDM=false, Bob (who already has Alice's peer) can message Alice since Alice has Bob as a contact,
+		// establishing conversation history so Alice can also send text & sticker to Bob!
+		if err := clientBob.Run(ctx, func(ctx context.Context) error {
+			apiB := clientBob.API()
+			if _, err := apiB.AuthSignIn(ctx, &tg.AuthSignInRequest{
+				PhoneNumber: "bob_s1", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
+			}); err != nil {
+				t.Fatalf("bob signIn: %v", err)
+			}
+			resA, err := apiB.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: "alice_s1"})
+			if err != nil || len(resA.Users) == 0 {
+				t.Fatalf("bob resolve alice failed: %v", err)
+			}
+			aliceU := resA.Users[0].(*tg.User)
+			alicePeerForBob := &tg.InputPeerUser{UserID: aliceU.ID, AccessHash: aliceU.AccessHash}
+			if _, err := apiB.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+				Peer: alicePeerForBob, Message: "收到！单向联系人互通成功！", RandomID: 92003,
+			}); err != nil {
+				t.Fatalf("C-3 REGRESSION: Bob failed to message Alice (who added Bob): %v", err)
+			}
+			return nil
 		}); err != nil {
-			t.Fatalf("alice -> bob DM failed: %v", err)
+			t.Fatalf("clientBob failed: %v", err)
+		}
+
+		// Even after allow_add_contact is turned OFF, Alice CAN reply to Bob (existing history) with text & animated sticker!
+		sys.Features.AllowAddContact = false
+		_ = st.UpdateSettings(ctx, sys)
+		if _, err := apiA.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: bobPeer, Message: "你好小波，回复成功！", RandomID: 92001,
+		}); err != nil {
+			t.Fatalf("alice -> bob DM reply failed: %v", err)
 		}
 		if _, err := apiA.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
 			Peer: bobPeer,
@@ -2742,37 +2772,8 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 			t.Fatalf("alice -> bob sticker failed: %v", err)
 		}
 
-		// Bob signs in and replies to Alice (verifying C-3 bidirectional friendship even if allow_add_contact is turned back off!)
-		sys.Features.AllowAddContact = false
-		_ = st.UpdateSettings(ctx, sys)
-		if err := clientBob.Run(ctx, func(ctx context.Context) error {
-			apiB := clientBob.API()
-			if _, err := apiB.AuthSignIn(ctx, &tg.AuthSignInRequest{
-				PhoneNumber: "bob_s1", PhoneCodeHash: "fdb-login", PhoneCode: "Test123456!",
-			}); err != nil {
-				t.Fatalf("bob signIn: %v", err)
-			}
-			bobDlgs, _ := apiB.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
-			var alicePeerForBob *tg.InputPeerUser
-			for _, u := range bobDlgs.(*tg.MessagesDialogs).Users {
-				if tu, ok := u.(*tg.User); ok && tu.Username == "alice_s1" {
-					alicePeerForBob = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
-				}
-			}
-			if alicePeerForBob == nil {
-				t.Fatalf("C-3 REGRESSION: Bob does not see Alice in dialogs after Alice added Bob!")
-			}
-			if _, err := apiB.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
-				Peer: alicePeerForBob, Message: "收到！双向好友互通成功！", RandomID: 92003,
-			}); err != nil {
-				t.Fatalf("C-3 REGRESSION: Bob failed to reply to Alice: %v", err)
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("clientBob failed: %v", err)
-		}
-
-		// BUG C-2: Re-enable allow_add_contact, Alice adds Carol from group via InputUserFromMessage!
+		// BUG C-2 + P0-4: Re-enable allow_add_contact, Carol sends a real message in group,
+		// then Alice adds Carol from group via InputUserFromMessage referencing that real message!
 		sys.Features.AllowAddContact = true
 		_ = st.UpdateSettings(ctx, sys)
 		aliceDlgs, _ := apiA.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
@@ -2787,9 +2788,21 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 		}
 		grpPeer := &tg.InputPeerChannel{ChannelID: grpCh.ID, AccessHash: grpCh.AccessHash}
 		carolID := gw.idMap.UserID(ctx, st, uCarol.UID)
+		carolGroupMsgID := "m_stage1_carol_grp_1"
+		carolGroupTGID := gw.idMap.MsgID(carolGroupMsgID)
+		_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+			MessageID:   carolGroupMsgID,
+			TGMsgID:     carolGroupTGID,
+			ChannelID:   "g_fdb_test_room",
+			ChannelType: models.ChannelTypeGroup,
+			FromUID:     uCarol.UID,
+			MsgType:     models.MsgTypeText,
+			PayloadJSON: `{"type":1,"text":"hello group from carol"}`,
+			CreatedAt:   time.Now(),
+		})
 		if _, err := apiA.ContactsAddContact(ctx, &tg.ContactsAddContactRequest{
 			ID: &tg.InputUserFromMessage{
-				Peer: grpPeer, MsgID: 1, UserID: carolID,
+				Peer: grpPeer, MsgID: carolGroupTGID, UserID: carolID,
 			},
 			FirstName: "小卡",
 		}); err != nil {
@@ -2802,22 +2815,26 @@ func TestMTProto20Stage1LangSwitchRestartContactsAnd48Flags(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("carol signIn: %v", err)
 			}
+			// Under official one-way contacts, Carol does NOT automatically have Alice in ContactsGetContacts until Carol adds Alice.
 			carolContacts, _ := apiC.ContactsGetContacts(ctx, 0)
-			var alicePeerForCarol *tg.InputPeerUser
 			if cc, ok := carolContacts.(*tg.ContactsContacts); ok {
 				for _, u := range cc.Users {
 					if tu, ok := u.(*tg.User); ok && tu.Username == "alice_s1" {
-						alicePeerForCarol = &tg.InputPeerUser{UserID: tu.ID, AccessHash: tu.AccessHash}
+						t.Fatalf("v4.6.6 ONE-WAY REGRESSION: Carol should not automatically have Alice in contacts!")
 					}
 				}
 			}
-			if alicePeerForCarol == nil {
-				t.Fatalf("C-2/C-3 REGRESSION: Carol missing Alice in contacts after InputUserFromMessage add!")
+			resA, err := apiC.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: "alice_s1"})
+			if err != nil || len(resA.Users) == 0 {
+				t.Fatalf("carol resolve alice failed: %v", err)
 			}
+			aliceU := resA.Users[0].(*tg.User)
+			alicePeerForCarol := &tg.InputPeerUser{UserID: aliceU.ID, AccessHash: aliceU.AccessHash}
+			// Because Alice added Carol (HasContact(alice, carol)=true), Carol CAN message Alice even with AllowStrangerDM=false!
 			if _, err := apiC.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
-				Peer: alicePeerForCarol, Message: "群友互加成功！", RandomID: 92004,
+				Peer: alicePeerForCarol, Message: "群友单向添加后互通成功！", RandomID: 92004,
 			}); err != nil {
-				t.Fatalf("carol -> alice reply failed: %v", err)
+				t.Fatalf("carol -> alice message failed: %v", err)
 			}
 			return nil
 		}); err != nil {

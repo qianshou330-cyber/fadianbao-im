@@ -112,7 +112,7 @@ func (s *Server) canInteractWithUser(ctx context.Context, claims *Claims, target
 	if s.checkFeature(ctx, claims, "allow_stranger_dm") {
 		return true
 	}
-	if s.store.IsFriend(ctx, claims.UID, targetUID) {
+	if s.store.HasContact(ctx, targetUID, claims.UID) || s.store.HasConversationHistory(ctx, claims.UID, targetUID) {
 		return true
 	}
 	if target, err := s.store.GetUserByUID(ctx, targetUID); err == nil && target != nil && (models.IsAdminRole(target.Role) || models.IsSystemUser(target.UID, target.Role)) {
@@ -231,6 +231,7 @@ func (s *Server) handleUpdateContact(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.broadcastContactChanged(r.Context(), claims.UID, peerUID, "update")
 	resp := map[string]any{"ok": true, "peer_uid": peerUID}
 	if req.Remark != nil {
 		resp["remark"] = savedRemark
@@ -248,6 +249,7 @@ func (s *Server) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.broadcastContactChanged(r.Context(), claims.UID, peerUID, "delete")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer_uid": peerUID})
 }
 
@@ -649,6 +651,7 @@ func (s *Server) handleBlockUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.broadcastBlockChanged(claims.UID, targetUID, true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "blocked": targetUID})
 }
 
@@ -659,6 +662,7 @@ func (s *Server) handleUnblockUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.broadcastBlockChanged(claims.UID, targetUID, false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unblocked": targetUID})
 }
 
@@ -676,12 +680,12 @@ func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	username := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("username")), "@")
+	username := models.NormalizeSearchQuery(r.URL.Query().Get("username"))
 	if !models.IsValidUsername(username) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available": false,
 			"locked":    false,
-			"reason":    "用户名需为 3-32 位字母、数字或下划线",
+			"reason":    "用户名需为 5-32 位字母开头，可含字母、数字或下划线",
 		})
 		return
 	}
@@ -722,9 +726,9 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	req.Username = strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+	req.Username = models.NormalizeSearchQuery(req.Username)
 	if !models.IsValidUsername(req.Username) {
-		writeErr(w, http.StatusBadRequest, "用户名需为 3-32 位字母、数字或下划线")
+		writeErr(w, http.StatusBadRequest, "用户名需为 5-32 位字母开头，可含字母、数字或下划线")
 		return
 	}
 	u, err := s.store.UpdateUsernameWithLock(r.Context(), claims.UID, req.Username, !isAdmin)

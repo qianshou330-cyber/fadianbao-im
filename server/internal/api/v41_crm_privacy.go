@@ -49,7 +49,10 @@ func (s *Server) canViewUserPhone(ctx context.Context, viewer, target *models.Us
 	}
 	isContact := false
 	if viewer != nil && viewer.UID != "" {
-		isContact = s.store.IsFriend(ctx, target.UID, viewer.UID) || s.store.IsFriend(ctx, viewer.UID, target.UID)
+		if s.store.IsBlocked(ctx, target.UID, viewer.UID) {
+			return false
+		}
+		isContact = s.store.HasContact(ctx, target.UID, viewer.UID)
 	}
 	rules := s.loadUserPrivacyRules(ctx, target.UID)
 	var rulePtr *models.PrivacyRule
@@ -68,7 +71,10 @@ func (s *Server) canViewUserLastSeen(ctx context.Context, viewer, target *models
 	}
 	isContact := false
 	if viewer != nil && viewer.UID != "" {
-		isContact = s.store.IsFriend(ctx, target.UID, viewer.UID) || s.store.IsFriend(ctx, viewer.UID, target.UID)
+		if s.store.IsBlocked(ctx, target.UID, viewer.UID) {
+			return false
+		}
+		isContact = s.store.HasContact(ctx, target.UID, viewer.UID)
 	}
 	rules := s.loadUserPrivacyRules(ctx, target.UID)
 	var rulePtr *models.PrivacyRule
@@ -82,11 +88,25 @@ func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User,
 	if target == nil {
 		return
 	}
+	models.PopulateUserFdbID(target)
 	s.hydrateUserMedia(ctx, target)
+	isSelf := viewer != nil && viewer.UID == target.UID
+	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+	isAdminOrSelf := isSelf || isAdmin
+	if viewer != nil && viewer.UID != "" && !isSelf && s.store != nil {
+		target.IsContact = s.store.HasContact(ctx, viewer.UID, target.UID)
+		target.IsMutualContact = target.IsContact && s.store.HasContact(ctx, target.UID, viewer.UID)
+		if !isAdmin && s.store.IsBlocked(ctx, target.UID, viewer.UID) {
+			target.AvatarURL = ""
+			target.AvatarVideoURL = ""
+			target.VideoFileID = ""
+			target.HasVideoAvatar = false
+			target.LastSeenAt = nil
+		}
+	}
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		target.Phone = ""
 	}
-	isAdminOrSelf := viewer != nil && (viewer.UID == target.UID || models.IsAdminRole(viewer.Role))
 	if !isAdminOrSelf {
 		showGlobalPresence := s.checkFeature(ctx, &Claims{UID: viewerUIDOf(viewer), Role: viewerRoleOf(viewer)}, "allow_online_presence")
 		if !showGlobalPresence || !s.canViewUserLastSeen(ctx, viewer, target) {
@@ -94,6 +114,11 @@ func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User,
 		}
 		target.UsernameLocked = false
 		target.MutedUntil = nil
+		target.InvitedByUID = ""
+		target.InvitedByCode = ""
+		target.PersonalInviteCode = ""
+		target.DisabledReason = ""
+		target.Status = ""
 	}
 }
 
@@ -105,6 +130,18 @@ func (s *Server) sanitizeContactForViewer(ctx context.Context, viewer *models.Us
 	target, err := s.store.GetUserByUID(ctx, c.UID)
 	if err != nil || target == nil {
 		target = &models.User{UID: c.UID, Phone: c.Phone, Role: c.Role, LastSeenAt: c.LastSeenAt}
+	}
+	if c.FdbID == 0 {
+		c.FdbID = models.ComputeUserFdbID(target)
+	}
+	if viewer != nil && viewer.UID != "" && viewer.UID != c.UID && s.store != nil {
+		c.IsMutualContact = s.store.IsMutualContact(ctx, viewer.UID, c.UID)
+		if !models.IsAdminRole(viewer.Role) && s.store.IsBlocked(ctx, c.UID, viewer.UID) {
+			c.AvatarURL = ""
+			c.AvatarVideoURL = ""
+			c.VideoFileID = ""
+			c.HasVideoAvatar = false
+		}
 	}
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		c.Phone = ""
@@ -234,6 +271,8 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 
 	remark, note, isContact, _ := s.store.GetFriendship(r.Context(), claims.UID, target.UID)
+	isMutual := isContact && s.store.HasContact(r.Context(), target.UID, claims.UID)
+	blockedByTarget := !isSelf && !isAdmin && s.store.IsBlocked(r.Context(), target.UID, claims.UID)
 	phoneVisible := s.canViewUserPhone(r.Context(), viewer, target)
 	phone := ""
 	if phoneVisible {
@@ -248,21 +287,27 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 
 	noForwardsMy, noForwardsPeer := s.get1v1ProtectContentFlags(r.Context(), claims.UID, target.UID)
 
+	avatarURL := target.AvatarURL
+	if blockedByTarget {
+		avatarURL = ""
+	}
 	resp := map[string]any{
 		"uid":                      target.UID,
+		"fdb_id":                   models.ComputeUserFdbID(target),
 		"username":                 username,
 		"nickname":                 target.Nickname,
-		"avatar_url":               target.AvatarURL,
+		"avatar_url":               avatarURL,
 		"bio":                      target.Bio,
 		"phone_visible":            phoneVisible,
 		"role":                     target.Role,
 		"is_contact":               isContact,
+		"is_mutual_contact":        isMutual,
 		"contact_remark":           remark,
 		"contact_note":             note,
 		"no_forwards_my_enabled":   noForwardsMy,
 		"no_forwards_peer_enabled": noForwardsPeer,
 	}
-	if target.HasVideoAvatar {
+	if target.HasVideoAvatar && !blockedByTarget {
 		resp["has_video_avatar"] = true
 		resp["avatar_video_url"] = target.AvatarVideoURL
 		resp["video_file_id"] = target.VideoFileID

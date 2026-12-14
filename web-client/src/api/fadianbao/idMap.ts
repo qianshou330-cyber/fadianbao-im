@@ -30,7 +30,23 @@ function fnv1a32(input: string): number {
   return (hash >>> 0) % 900_000_000;
 }
 
-export function goUserIdToTgId(uid: string): string {
+function normalizeFdbId(fdbId?: number | string): string | undefined {
+  if (typeof fdbId === 'number') {
+    if (Number.isSafeInteger(fdbId) && fdbId > 0) {
+      return String(fdbId);
+    }
+    return undefined;
+  }
+  if (typeof fdbId === 'string') {
+    const trimmed = fdbId.trim();
+    if (/^[1-9]\d{0,15}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+export function goUserIdToTgId(uid: string, fdbId?: number | string): string {
   if (!uid) return '100000001';
   if (uid === 'sys_777000' || uid === '777000') {
     goUserToTg.set('sys_777000', '777000');
@@ -38,12 +54,23 @@ export function goUserIdToTgId(uid: string): string {
     tgToGoUser.set('777000', 'sys_777000');
     return '777000';
   }
+  const normalizedFdbId = normalizeFdbId(fdbId);
   const existing = goUserToTg.get(uid);
-  if (existing) return existing;
+  if (existing) {
+    // Keep existing forward mapping stable so cached messages/chats in Redux remain intact,
+    // while still binding reverse lookup for the canonical server fdb_id if unclaimed.
+    if (normalizedFdbId && normalizedFdbId !== existing && !tgToGoUser.has(normalizedFdbId)) {
+      tgToGoUser.set(normalizedFdbId, uid);
+    }
+    return existing;
+  }
 
-  // Keep numeric positive IDs if already strictly numeric
+  // Prefer authoritative server fdb_id (100000 + db id) so Web matches MTProto numeric IDs 1:1
   let tgId: string;
-  if (/^[1-9]\d{4,12}$/.test(uid)) {
+  if (normalizedFdbId && (!tgToGoUser.has(normalizedFdbId) || tgToGoUser.get(normalizedFdbId) === uid)) {
+    tgId = normalizedFdbId;
+  } else if (/^[1-9]\d{4,12}$/.test(uid)) {
+    // Keep numeric positive IDs if already strictly numeric
     tgId = uid;
   } else {
     let candidate = USER_ID_BASE + fnv1a32(uid);
@@ -58,12 +85,20 @@ export function goUserIdToTgId(uid: string): string {
   return tgId;
 }
 
+export function registerGoUserFdbId(uid?: string, fdbId?: number | string): string | undefined {
+  if (!uid) return undefined;
+  return goUserIdToTgId(uid, fdbId);
+}
+
 export function tgIdToGoUserId(tgId: string): string | undefined {
   if (tgId === '777000') {
     return tgToGoUser.get('777000') || 'sys_777000';
   }
   return tgToGoUser.get(tgId);
 }
+
+export const uidToTgUserId = goUserIdToTgId;
+export const tgUserIdToUid = tgIdToGoUserId;
 
 export function goGroupIdToTgId(groupId: string): string {
   if (!groupId) return String(-CHANNEL_ID_BASE - 100001n);

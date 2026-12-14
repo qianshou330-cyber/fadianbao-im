@@ -279,6 +279,7 @@ func (s *Server) SendServiceNotification(ctx context.Context, targetUID, title, 
 		pushTitle = models.SystemServiceNickname + " · " + cleanTitle
 	}
 	s.NotifyWebPushMessage(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, pushTitle, cleanBody)
+	s.NotifyMessageAPNs(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, audit.TGMsgID, pushTitle, cleanBody)
 	return audit, nil
 }
 

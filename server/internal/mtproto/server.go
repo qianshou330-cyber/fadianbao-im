@@ -182,6 +182,7 @@ type Gateway struct {
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
+	editSeq    atomic.Int64
 }
 
 type cachedPrivacyEntry struct {
@@ -550,6 +551,11 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		maxConnsPerIP = 256
 	}
 
+	accessHashSecret := strings.TrimSpace(cfg.AccessHashSecret)
+	if accessHashSecret == "" {
+		accessHashSecret = cfg.JWTSecret
+	}
+
 	g := &Gateway{
 		cfg:                cfg,
 		store:              st,
@@ -558,7 +564,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		rsaKey:             priv,
 		cipher:             crypto.NewServerCipher(rand.Reader),
 		msgIDGen:           proto.NewMessageIDGen(clock.System.Now),
-		idMap:              NewIDMapper(cfg.JWTSecret),
+		idMap:              NewIDMapper(accessHashSecret),
 		typesMap:           tg.TypesMap(),
 		dcID:               dcID,
 		publicHost:         pubHost,
@@ -624,11 +630,31 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	}
 	if apiSrv != nil {
 		apiSrv.SetMTProtoOnlineChecker(g.IsUserOnline)
+		apiSrv.SetMTProtoActiveSessionChecker(g.HasLiveNonAuxSession)
+		apiSrv.SetMTProtoIDResolvers(
+			func(ctx context.Context, uid string) int64 { return g.idMap.UserID(ctx, g.store, uid) },
+			func(ctx context.Context, gid string) int64 { return g.idMap.GroupID(ctx, g.store, gid) },
+		)
 		apiSrv.SetMTProtoCallBridge(g)
 		apiSrv.SetPrivacyUpdatedHook(g.InvalidatePrivacyCache)
 	}
 	api.RegisterMediaUpdatedHook(g.InvalidateOrUpdateMediaCache)
 	return g, nil
+}
+
+// HasLiveNonAuxSession reports whether uid currently has at least one live non-auxiliary MTProto session.
+func (g *Gateway) HasLiveNonAuxSession(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, sess := range g.sessionsByUser[uid] {
+		if sess != nil && !isAuxiliaryMediaOnlySession(sess) {
+			return true
+		}
+	}
+	return false
 }
 
 // OnlineUserCount returns the number of unique authenticated users currently online via MTProto.

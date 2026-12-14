@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -246,6 +247,7 @@ func (m *MemoryStore) CreateUser(_ context.Context, u *models.User) error {
 	u.Phone = phone
 	u.ID = m.nextID
 	m.nextID++
+	models.PopulateUserFdbID(u)
 	u.CreatedAt = time.Now()
 	cp := *u
 	m.users[u.UID] = &cp
@@ -264,12 +266,14 @@ func (m *MemoryStore) GetUserByUsernameOrPhone(_ context.Context, login string) 
 	if uid, ok := m.usersByUsername[strings.ToLower(strings.TrimSpace(login))]; ok {
 		if u, ok2 := m.users[uid]; ok2 {
 			cp := *u
+			models.PopulateUserFdbID(&cp)
 			return &cp, nil
 		}
 	}
 	if uid, ok := m.usersByPhone[login]; ok {
 		if u, ok2 := m.users[uid]; ok2 {
 			cp := *u
+			models.PopulateUserFdbID(&cp)
 			return &cp, nil
 		}
 	}
@@ -284,24 +288,70 @@ func (m *MemoryStore) GetUserByUID(_ context.Context, uid string) (*models.User,
 		return nil, ErrNotFound
 	}
 	cp := *u
+	models.PopulateUserFdbID(&cp)
 	return &cp, nil
 }
 
 func (m *MemoryStore) ListUsers(_ context.Context, query string, limit int) ([]models.User, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	q := strings.ToLower(strings.TrimSpace(query))
-	out := make([]models.User, 0)
-	for _, u := range m.users {
-		if models.IsSystemUser(u.UID, u.Role) {
-			continue
-		}
-		if q == "" || strings.Contains(strings.ToLower(u.Username), q) || strings.Contains(strings.ToLower(u.Nickname), q) || strings.Contains(strings.ToLower(u.Phone), q) {
-			out = append(out, *u)
+	normQ := models.NormalizeSearchQuery(query)
+	ql := strings.ToLower(normQ)
+	digits := models.ExtractDigits(normQ)
+	var numID int64
+	if models.IsAllASCIIUnsignedDigits(normQ) {
+		if parsed, err := strconv.ParseInt(normQ, 10, 64); err == nil && parsed > 0 {
+			numID = parsed
 		}
 	}
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+
+	type rankedUser struct {
+		user models.User
+		rank int
+	}
+	matched := make([]rankedUser, 0)
+	for _, u := range m.users {
+		if u == nil || models.IsSystemUser(u.UID, u.Role) {
+			continue
+		}
+		if u.Status != "" && u.Status != "active" {
+			continue
+		}
+		cp := *u
+		models.PopulateUserFdbID(&cp)
+		if normQ == "" {
+			matched = append(matched, rankedUser{user: cp, rank: 2})
+			continue
+		}
+		unameLow := strings.ToLower(cp.Username)
+		nickLow := strings.ToLower(cp.Nickname)
+		exactID := cp.UID == normQ || (numID > 0 && cp.ID > 0 && (cp.ID == numID || 100000+cp.ID == numID))
+		exactUsername := cp.Username != "" && unameLow == ql
+		if exactID || exactUsername {
+			matched = append(matched, rankedUser{user: cp, rank: 0})
+			continue
+		}
+		if cp.Username != "" && strings.HasPrefix(unameLow, ql) {
+			matched = append(matched, rankedUser{user: cp, rank: 1})
+			continue
+		}
+		phoneExact := len(digits) >= 7 && models.MatchExactPhone(cp.Phone, digits)
+		if strings.Contains(unameLow, ql) || strings.Contains(nickLow, ql) || phoneExact {
+			matched = append(matched, rankedUser{user: cp, rank: 2})
+		}
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].rank != matched[j].rank {
+			return matched[i].rank < matched[j].rank
+		}
+		return matched[i].user.ID > matched[j].user.ID
+	})
+	if limit > 0 && len(matched) > limit {
+		matched = matched[:limit]
+	}
+	out := make([]models.User, len(matched))
+	for i := range matched {
+		out[i] = matched[i].user
 	}
 	return out, nil
 }
@@ -491,34 +541,17 @@ func (m *MemoryStore) AddFriend(_ context.Context, userUID, peerUID, remark stri
 	if m.friends[userUID] == nil {
 		m.friends[userUID] = make(map[string]string)
 	}
-	m.friends[userUID][peerUID] = remark
+	if existing, exists := m.friends[userUID][peerUID]; !exists || remark != "" {
+		m.friends[userUID][peerUID] = remark
+	} else {
+		m.friends[userUID][peerUID] = existing
+	}
 	m.touchFriendLocked(userUID, peerUID)
-	if m.friends[peerUID] == nil {
-		m.friends[peerUID] = make(map[string]string)
-	}
-	if _, exists := m.friends[peerUID][userUID]; !exists {
-		m.friends[peerUID][userUID] = ""
-	}
 	return nil
 }
 
-func (m *MemoryStore) IsFriend(_ context.Context, userUID, peerUID string) bool {
-	if userUID == "" || peerUID == "" {
-		return false
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if fMap, ok := m.friends[userUID]; ok {
-		if _, yes := fMap[peerUID]; yes {
-			return true
-		}
-	}
-	if fMap, ok := m.friends[peerUID]; ok {
-		if _, yes := fMap[userUID]; yes {
-			return true
-		}
-	}
-	return false
+func (m *MemoryStore) IsFriend(ctx context.Context, userUID, peerUID string) bool {
+	return m.HasContact(ctx, userUID, peerUID)
 }
 
 func (m *MemoryStore) ListContacts(_ context.Context, userUID string) ([]models.Contact, error) {
@@ -527,17 +560,20 @@ func (m *MemoryStore) ListContacts(_ context.Context, userUID string) ([]models.
 	out := make([]models.Contact, 0, len(m.friends[userUID]))
 	for peerUID, remark := range m.friends[userUID] {
 		if u, ok := m.users[peerUID]; ok {
+			_, peerHasMe := m.friends[peerUID][userUID]
 			out = append(out, models.Contact{
-				UID:        u.UID,
-				Username:   u.Username,
-				Phone:      u.Phone,
-				Nickname:   u.Nickname,
-				AvatarURL:  u.AvatarURL,
-				Bio:        u.Bio,
-				Role:       u.Role,
-				Remark:     remark,
-				Note:       m.contactNotes[userUID][peerUID],
-				LastSeenAt: u.LastSeenAt,
+				FdbID:           models.ComputeUserFdbID(u),
+				UID:             u.UID,
+				Username:        u.Username,
+				Phone:           u.Phone,
+				Nickname:        u.Nickname,
+				AvatarURL:       u.AvatarURL,
+				Bio:             u.Bio,
+				Role:            u.Role,
+				Remark:          remark,
+				Note:            m.contactNotes[userUID][peerUID],
+				IsMutualContact: peerHasMe,
+				LastSeenAt:      u.LastSeenAt,
 			})
 		}
 	}

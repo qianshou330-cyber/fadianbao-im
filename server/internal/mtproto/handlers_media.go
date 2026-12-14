@@ -590,21 +590,16 @@ func (g *Gateway) buildThumbPhotoSizes(mf *models.MediaFile, w, h int) []tg.Phot
 	}
 	_, sz, ok := g.mediaThumbPathAndSize(mf)
 	if !ok || sz <= 0 {
-		// 7-day local SSD eviction resilience: never drop video/doc thumbs when derivative is persisted in OSS!
+		// 7-day local SSD eviction resilience: use true persisted derivative sizes from DB;
+		// NEVER fabricate a fake 16384 size that would trigger Content-Length mismatch rejection.
 		if strings.TrimSpace(mf.PosterKey) != "" {
 			if mf.PosterSizeBytes > 0 {
 				sz = mf.PosterSizeBytes
-				ok = true
-			} else if mf.OSSSynced {
-				sz = 16384
 				ok = true
 			}
 		} else if strings.TrimSpace(mf.ThumbKey) != "" {
 			if mf.ThumbSizeBytes > 0 {
 				sz = mf.ThumbSizeBytes
-				ok = true
-			} else if mf.OSSSynced {
-				sz = 16384
 				ok = true
 			}
 		}
@@ -822,6 +817,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
 					if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
 						existing.ThumbKey = tk
+						existing.ThumbSizeBytes = int64(len(uploadedThumbBytes))
+						_ = g.store.UpdateMediaFileMetadata(ctx, existing)
 					}
 				}
 				if w <= 0 || h <= 0 {
@@ -1030,6 +1027,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			if len(uploadedThumbBytes) > 0 && existing.ThumbKey == "" {
 				if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
 					existing.ThumbKey = tk
+					existing.ThumbSizeBytes = int64(len(uploadedThumbBytes))
+					_ = g.store.UpdateMediaFileMetadata(ctx, existing)
 				}
 			}
 			if w <= 0 || h <= 0 {
@@ -2062,6 +2061,7 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 	if goID := g.idMap.ResolveGoFileID(photoID); goID != "" {
 		mf, _ = g.getMediaFileCached(context.Background(), goID)
 	}
+	missingVariantSize := false
 	if mf != nil {
 		if (w <= 0 || h <= 0) && mf.Width > 0 && mf.Height > 0 {
 			w, h = mf.Width, mf.Height
@@ -2074,16 +2074,16 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 					size = int(pBytes)
 				} else if mf.PosterSizeBytes > 0 {
 					size = int(mf.PosterSizeBytes)
-				} else if mf.OSSSynced {
-					size = 16384
+				} else {
+					missingVariantSize = true
 				}
 			} else if mf.ThumbKey != "" {
 				if _, tBytes, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok && tBytes > 0 {
 					size = int(tBytes)
 				} else if mf.ThumbSizeBytes > 0 {
 					size = int(mf.ThumbSizeBytes)
-				} else if mf.OSSSynced {
-					size = 16384
+				} else {
+					missingVariantSize = true
 				}
 			}
 		} else if size <= 0 {
@@ -2101,6 +2101,7 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 	}
 	if size <= 0 {
 		size = 16384
+		missingVariantSize = true
 	}
 
 	sizes := make([]tg.PhotoSizeClass, 0, 4)
@@ -2110,9 +2111,9 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 		}
 	}
 
-	// Medium thumbnail ("m"): use true _m.jpg variant dimensions & byte size when available,
-	// falling back to persisted ThumbSizeBytes (or safe bounded estimate when evicted to OSS)
-	// so m size is NEVER misreported as multi-MB origSize!
+	// Medium thumbnail ("m"): use true _m.jpg variant dimensions & byte size when available
+	// on disk or persisted in DB. NEVER fabricate 24576 for CDN offload (prevents Content-Length mismatch
+	// rejection on native clients and 60s Windows CDN circuit breaker).
 	mw, mh := w, h
 	if mw > 320 || mh > 320 {
 		if mw >= mh {
@@ -2132,13 +2133,13 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 			}
 		} else if mf.ThumbSizeBytes > 0 {
 			mSize = int(mf.ThumbSizeBytes)
-		} else if mf.OSSSynced {
-			mSize = minInt(size, 24576)
+		} else {
+			missingVariantSize = true
 		}
 	}
 	sizes = append(sizes, &tg.PhotoSize{Type: "m", W: mw, H: mh, Size: mSize})
 
-	// Display preview ("x") + full original ("y") when original >1280px and distinct _x.jpg exists.
+	// Display preview ("x") + full original ("y") when original >1280px and true _x.jpg byte size is known.
 	if mf != nil && (w > 1280 || h > 1280) && mf.PreviewKey != "" {
 		xw, xh := w, h
 		if xw >= xh {
@@ -2157,10 +2158,8 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 		} else if mf.PreviewSizeBytes > 0 {
 			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(mf.PreviewSizeBytes)})
 			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
-		} else if mf.OSSSynced {
-			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: minInt(size, 131072)})
-			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
 		} else {
+			missingVariantSize = true
 			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: w, H: h, Size: size})
 		}
 	} else {
@@ -2173,10 +2172,14 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 	} else {
 		refFileID = g.idMap.ResolveGoFileID(photoID)
 	}
+	fileRef := []byte("fdb")
+	if !missingVariantSize {
+		fileRef = g.buildCDNFileReference(refFileID, "")
+	}
 	return &tg.Photo{
 		ID:            photoID,
 		AccessHash:    g.idMap.AccessHash("photo", photoID),
-		FileReference: g.buildCDNFileReference(refFileID, ""),
+		FileReference: fileRef,
 		Date:          int(createdAt.Unix()),
 		DCID:          dcID,
 		Sizes:         sizes,

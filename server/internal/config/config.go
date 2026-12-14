@@ -64,6 +64,9 @@ type Config struct {
 	MTProtoMaxConnsPerIP     int
 	TrustedCDNHeader         string
 	OriginAuthSecret         string
+	AccessHashSecret         string
+	AASAAppIDs               string
+	AndroidCertSHA256        string
 }
 
 const DefaultRouteSignPublicKey = "3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ="
@@ -189,6 +192,9 @@ func Load() Config {
 		MTProtoMaxConnsPerIP:     mtMaxConnsPerIP,
 		TrustedCDNHeader:         strings.TrimSpace(os.Getenv("TRUSTED_CDN_HEADER")),
 		OriginAuthSecret:         strings.TrimSpace(os.Getenv("ORIGIN_AUTH_SECRET")),
+		AccessHashSecret:         strings.TrimSpace(os.Getenv("ACCESS_HASH_SECRET")),
+		AASAAppIDs:               strings.TrimSpace(os.Getenv("AASA_APP_IDS")),
+		AndroidCertSHA256:        strings.TrimSpace(os.Getenv("ANDROID_CERT_SHA256")),
 	}
 }
 

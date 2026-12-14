@@ -250,7 +250,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Username != nil {
 		uname := strings.TrimPrefix(strings.TrimSpace(*req.Username), "@")
 		if !models.IsValidUsername(uname) {
-			writeErr(w, http.StatusBadRequest, "用户名仅支持 3-32 位字母、数字或下划线")
+			writeErr(w, http.StatusBadRequest, "用户名须以字母开头，5-32 位字母、数字或下划线")
 			return
 		}
 		*req.Username = uname

@@ -217,6 +217,9 @@ func (s *PostgresStore) CreateUser(ctx context.Context, u *models.User) error {
 	if isUniqueViolation(err) {
 		return ErrConflict
 	}
+	if err == nil {
+		models.PopulateUserFdbID(u)
+	}
 	return err
 }
 
@@ -235,6 +238,9 @@ func (s *PostgresStore) GetUserByUsernameOrPhone(ctx context.Context, login stri
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	if err == nil {
+		models.PopulateUserFdbID(&u)
+	}
 	return &u, err
 }
 
@@ -251,30 +257,74 @@ func (s *PostgresStore) GetUserByUID(ctx context.Context, uid string) (*models.U
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	if err == nil {
+		models.PopulateUserFdbID(&u)
+	}
 	return &u, err
 }
 
 func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) ([]models.User, error) {
+	normQ := models.NormalizeSearchQuery(query)
 	if limit <= 0 {
 		limit = 50
-	} else if limit > 200 {
+	} else if normQ != "" && limit > 200 {
 		limit = 200
+	} else if limit > 10000 {
+		limit = 10000
 	}
 	var rows pgx.Rows
 	var err error
-	if strings.TrimSpace(query) == "" {
+	if normQ == "" {
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
-			FROM users WHERE role <> 'system' AND uid <> 'sys_777000' ORDER BY id DESC LIMIT $1
+			FROM users WHERE role <> 'system' AND uid <> 'sys_777000' AND status = 'active' ORDER BY id DESC LIMIT $1
 		`, limit)
 	} else {
-		pattern := "%" + strings.TrimSpace(query) + "%"
+		escaped := models.EscapeLikePattern(normQ)
+		likeContains := "%" + escaped + "%"
+		likePrefix := escaped + "%"
+		var numID int64
+		if models.IsAllASCIIUnsignedDigits(normQ) {
+			if parsed, pErr := strconv.ParseInt(normQ, 10, 64); pErr == nil && parsed > 0 {
+				numID = parsed
+			}
+		}
+		digits := models.ExtractDigits(normQ)
+		phoneExact := ""
+		phoneAlt := ""
+		if len(digits) >= 7 {
+			phoneExact = digits
+			if len(digits) == 11 {
+				phoneAlt = "86" + digits
+			} else if len(digits) == 13 && strings.HasPrefix(digits, "86") {
+				phoneAlt = digits[2:]
+			} else {
+				phoneAlt = digits
+			}
+		}
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, uid, username, phone, nickname, avatar_url, bio, online_privacy, disabled_reason, last_seen_at, invited_by_uid, invited_by_code, role, status, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 			FROM users
-			WHERE role <> 'system' AND uid <> 'sys_777000' AND (username ILIKE $1 OR nickname ILIKE $1 OR phone ILIKE $1)
-			ORDER BY id DESC LIMIT $2
-		`, pattern, limit)
+			WHERE role <> 'system'
+			  AND uid <> 'sys_777000'
+			  AND status = 'active'
+			  AND (
+				uid = $1
+				OR ($2::BIGINT > 0 AND (id = $2 OR (100000 + id) = $2))
+				OR LOWER(username) = LOWER($1)
+				OR username ILIKE $3 ESCAPE '\'
+				OR nickname ILIKE $3 ESCAPE '\'
+				OR ($4 <> '' AND phone <> '' AND LTRIM(phone, '+') IN ($4, $5))
+			  )
+			ORDER BY
+			  CASE
+				WHEN uid = $1 OR ($2::BIGINT > 0 AND (id = $2 OR (100000 + id) = $2)) OR LOWER(username) = LOWER($1) THEN 0
+				WHEN username ILIKE $6 ESCAPE '\' THEN 1
+				ELSE 2
+			  END ASC,
+			  id DESC
+			LIMIT $7
+		`, normQ, numID, likeContains, phoneExact, phoneAlt, likePrefix, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -286,6 +336,7 @@ func (s *PostgresStore) ListUsers(ctx context.Context, query string, limit int) 
 		if err := rows.Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio, &u.OnlinePrivacy, &u.DisabledReason, &u.LastSeenAt, &u.InvitedByUID, &u.InvitedByCode, &u.Role, &u.Status, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark); err != nil {
 			return nil, err
 		}
+		models.PopulateUserFdbID(&u)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -596,40 +647,26 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 func (s *PostgresStore) AddFriend(ctx context.Context, userUID, peerUID, remark string) error {
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO friendships (user_uid, peer_uid, remark) VALUES ($1, $2, $3)
-		ON CONFLICT (user_uid, peer_uid) DO UPDATE SET remark = EXCLUDED.remark, updated_at = NOW()
+		ON CONFLICT (user_uid, peer_uid) DO UPDATE
+		SET remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE friendships.remark END,
+		    updated_at = NOW()
 	`, userUID, peerUID, remark)
-	if err != nil {
-		return err
-	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO friendships (user_uid, peer_uid, remark) VALUES ($1, $2, '')
-		ON CONFLICT (user_uid, peer_uid) DO NOTHING
-	`, peerUID, userUID)
 	return err
 }
 
 func (s *PostgresStore) IsFriend(ctx context.Context, userUID, peerUID string) bool {
-	if userUID == "" || peerUID == "" {
-		return false
-	}
-	var exists bool
-	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM friendships
-			WHERE (user_uid = $1 AND peer_uid = $2) OR (user_uid = $2 AND peer_uid = $1)
-		)
-	`, userUID, peerUID).Scan(&exists)
-	return err == nil && exists
+	return s.HasContact(ctx, userUID, peerUID)
 }
 
 func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]models.Contact, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.phone, u.nickname, u.avatar_url, u.bio, u.role, f.remark, f.note, u.last_seen_at
+		SELECT u.id, u.uid, u.username, u.phone, u.nickname, u.avatar_url, u.bio, u.role, f.remark, f.note, u.last_seen_at,
+		       EXISTS(SELECT 1 FROM friendships f2 WHERE f2.user_uid = f.peer_uid AND f2.peer_uid = f.user_uid) AS is_mutual
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
 		ORDER BY f.created_at DESC
-		LIMIT 500
+		LIMIT 5000
 	`, userUID)
 	if err != nil {
 		return nil, err
@@ -638,8 +675,12 @@ func (s *PostgresStore) ListContacts(ctx context.Context, userUID string) ([]mod
 	out := make([]models.Contact, 0)
 	for rows.Next() {
 		var c models.Contact
-		if err := rows.Scan(&c.UID, &c.Username, &c.Phone, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.Note, &c.LastSeenAt); err != nil {
+		var dbID int64
+		if err := rows.Scan(&dbID, &c.UID, &c.Username, &c.Phone, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.Note, &c.LastSeenAt, &c.IsMutualContact); err != nil {
 			return nil, err
+		}
+		if dbID > 0 {
+			c.FdbID = 100000 + dbID
 		}
 		out = append(out, c)
 	}

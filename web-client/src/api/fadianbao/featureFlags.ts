@@ -99,7 +99,7 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_quick_replies: true,
   allow_shared_folders: true,
   allow_channel_stats: true,
-  allow_stranger_dm: false,
+  allow_stranger_dm: true,
   allow_change_profile: true,
   allow_change_avatar: true,
   allow_change_username: true,

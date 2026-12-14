@@ -594,13 +594,19 @@ func (m *MemoryStore) ListCommonGroups(_ context.Context, uidA, uidB string, lim
 }
 
 func (m *MemoryStore) GetUserByPhone(_ context.Context, phone string) (*models.User, error) {
+	digits := models.ExtractDigits(phone)
+	if len(digits) < 7 {
+		return nil, ErrNotFound
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	clean := strings.TrimSpace(strings.TrimPrefix(phone, "+"))
 	for _, u := range m.users {
-		p := strings.TrimSpace(strings.TrimPrefix(u.Phone, "+"))
-		if p != "" && (p == clean || strings.HasSuffix(p, clean) || strings.HasSuffix(clean, p)) {
+		if u == nil || u.Phone == "" {
+			continue
+		}
+		if models.MatchExactPhone(u.Phone, digits) {
 			cp := *u
+			models.PopulateUserFdbID(&cp)
 			return &cp, nil
 		}
 	}
@@ -1415,16 +1421,25 @@ func (s *PostgresStore) ListCommonGroups(ctx context.Context, uidA, uidB string,
 }
 
 func (s *PostgresStore) GetUserByPhone(ctx context.Context, phone string) (*models.User, error) {
-	clean := strings.TrimSpace(strings.TrimPrefix(phone, "+"))
+	digits := models.ExtractDigits(phone)
+	if len(digits) < 7 {
+		return nil, ErrNotFound
+	}
+	alt := digits
+	if len(digits) == 11 {
+		alt = "86" + digits
+	} else if len(digits) == 13 && strings.HasPrefix(digits, "86") {
+		alt = digits[2:]
+	}
 	var u models.User
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, uid, username, COALESCE(phone,''), nickname, COALESCE(avatar_url,''), COALESCE(bio,''),
 		       role, status, COALESCE(disabled_reason,''), COALESCE(online_privacy,'everyone'),
 		       COALESCE(account_ttl_days,365), last_seen_at, created_at, username_locked, username_changed_at, muted_until, muted_reason, admin_remark
 		FROM users
-		WHERE phone <> '' AND (LTRIM(phone, '+') = $1 OR RIGHT(LTRIM(phone, '+'), LENGTH($1)) = $1)
+		WHERE phone <> '' AND LTRIM(phone, '+') IN ($1, $2)
 		LIMIT 1
-	`, clean).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio,
+	`, digits, alt).Scan(&u.ID, &u.UID, &u.Username, &u.Phone, &u.Nickname, &u.AvatarURL, &u.Bio,
 		&u.Role, &u.Status, &u.DisabledReason, &u.OnlinePrivacy, &u.AccountTTLDays, &u.LastSeenAt, &u.CreatedAt, &u.UsernameLocked, &u.UsernameChangedAt, &u.MutedUntil, &u.MutedReason, &u.AdminRemark)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1432,6 +1447,7 @@ func (s *PostgresStore) GetUserByPhone(ctx context.Context, phone string) (*mode
 	if err != nil {
 		return nil, err
 	}
+	models.PopulateUserFdbID(&u)
 	return &u, nil
 }
 

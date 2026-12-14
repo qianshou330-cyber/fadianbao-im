@@ -257,7 +257,17 @@ const ChatResults: FC<OwnProps & StateProps> = ({
   useHorizontalScroll(chatSelectionRef, !localResults.length || isChannelList, true);
 
   const globalResults = useMemo(() => {
-    if (!searchQuery || searchQuery.length < MIN_QUERY_LENGTH_FOR_GLOBAL_SEARCH || !globalPeerIds) {
+    const trimmedQuery = searchQuery?.trim() || '';
+    const isShortAllowedGlobalQuery = trimmedQuery.length >= 1 && (
+      /^\d+$/.test(trimmedQuery)
+      || trimmedQuery.startsWith('@')
+      || trimmedQuery.startsWith('＠')
+    );
+    if (
+      !trimmedQuery
+      || (!isShortAllowedGlobalQuery && trimmedQuery.length < MIN_QUERY_LENGTH_FOR_GLOBAL_SEARCH)
+      || !globalPeerIds
+    ) {
       return MEMO_EMPTY_ARRAY;
     }
 

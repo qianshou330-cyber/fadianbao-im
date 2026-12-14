@@ -1,6 +1,5 @@
 // FaDianBao Core HTTP + WebSocket Client & State Bridge for Official Telegram Web A
 import type {
-  ApiChat,
   ApiMessage,
   ApiUpdate,
   ApiUser,
@@ -18,6 +17,8 @@ import type {
   GoWSEvent,
 } from './types';
 
+import { getGlobal } from '../../global';
+import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
 import {
   discoverHealthyEndpoint,
   getAllCandidateEndpoints,
@@ -37,6 +38,7 @@ import {
   goMsgIdToTgNum,
   goTopicIdToTgId,
   goUserIdToTgId,
+  registerGoUserFdbId,
   tgIdToGoUserId,
   tgMsgNumToGoId,
 } from './idMap';
@@ -45,6 +47,7 @@ import {
   clearMediaRegistries,
   decodeBase64OrBytes,
   isoToUnixSec,
+  knownContactUids,
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
   mapGoGroupToApiChat,
@@ -58,7 +61,6 @@ import {
   serverEntitiesToApiEntities,
   setOnWebPageMapped,
 } from './mappers';
-import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
 import { FDB_CLIENT_VERSION, fdbAppUpdater } from './appUpdater';
 import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
@@ -404,6 +406,9 @@ class FdbClient {
       const rawUser = localStorage.getItem(STORAGE_USER_KEY);
       if (rawUser) {
         this.currentUser = JSON.parse(rawUser) as GoUser;
+        if (this.currentUser?.uid && this.currentUser.fdb_id) {
+          registerGoUserFdbId(this.currentUser.uid, this.currentUser.fdb_id);
+        }
       } else if (!this.token) {
         this.currentUser = undefined;
       }
@@ -415,6 +420,9 @@ class FdbClient {
   private saveAuthToStorage(token: string, user: GoUser, sessionId?: string) {
     this.token = token;
     this.currentUser = user;
+    if (user?.uid && user.fdb_id) {
+      registerGoUserFdbId(user.uid, user.fdb_id);
+    }
     if (sessionId) this.sessionId = sessionId;
     try {
       localStorage.setItem(STORAGE_TOKEN_KEY, token);
@@ -422,6 +430,80 @@ class FdbClient {
       if (sessionId) localStorage.setItem(STORAGE_SESSION_ID_KEY, sessionId);
     } catch {
       // ignore
+    }
+  }
+
+  public buildPeerSettings(uid: string | undefined) {
+    if (!uid) {
+      return {
+        canAddContact: false,
+        canBlockContact: false,
+        canReportSpam: false,
+      };
+    }
+    const myUid = this.currentUser?.uid;
+    const isSelf = Boolean(myUid && uid === myUid);
+    const isSystemOrMiniApp = uid === '777000'
+      || uid === 'sys_777000'
+      || uid.startsWith('miniapp_')
+      || uid.startsWith('bot_');
+    const cached = this.usersByUid.get(uid) as GoUser | undefined;
+    const isContact = cached?.is_contact !== undefined
+      ? Boolean(cached.is_contact)
+      : knownContactUids.has(uid);
+    const isStranger = !isContact && !isSelf && !isSystemOrMiniApp;
+    return {
+      canAddContact: isStranger && fdbFeatureFlags.isAllowed('allow_add_contact'),
+      canBlockContact: isStranger,
+      canReportSpam: isStranger && fdbFeatureFlags.isAllowed('allow_user_reports'),
+    };
+  }
+
+  public ensureChatListedInActive(chatId: string) {
+    if (!chatId) return;
+    const global = getGlobal();
+    const activeIds = global?.chats?.listIds?.active;
+    const archivedIds = global?.chats?.listIds?.archived;
+    const existingChat = global?.chats?.byId?.[chatId];
+    const isAlreadyListed = Boolean(
+      activeIds?.includes(chatId) || archivedIds?.includes(chatId),
+    );
+
+    if (!existingChat) {
+      const uid = tgIdToGoUserId(chatId);
+      const cachedUser = uid ? this.usersByUid.get(uid) : undefined;
+      if (cachedUser) {
+        const chat = mapGoUserToPrivateChat(cachedUser, this.currentUser?.uid, true);
+        this.emit({
+          '@type': 'updateChat',
+          id: chat.id,
+          chat,
+          noTopChatsRequest: true,
+        });
+      }
+    } else if (!existingChat.isListed) {
+      this.emit({
+        '@type': 'updateChat',
+        id: chatId,
+        chat: { isListed: true },
+        noTopChatsRequest: true,
+      });
+    }
+
+    if (activeIds && !isAlreadyListed) {
+      this.emit({
+        '@type': 'updateChatListType',
+        id: chatId,
+        folderId: 0,
+      });
+      this.emit({
+        '@type': 'updateThreadInfo',
+        threadInfo: {
+          isCommentsInfo: false,
+          chatId,
+          threadId: MAIN_THREAD_ID,
+        },
+      });
     }
   }
 
@@ -1362,9 +1444,18 @@ class FdbClient {
       const res = await this.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=200');
       for (const c of res?.contacts || []) {
         markKnownContact(c.uid, true);
-        const existing = this.usersByUid.get(c.uid);
-        this.usersByUid.set(c.uid, existing ? { ...existing, ...c } : c);
-        const mapped = mapGoUserToApiUser(c, this.currentUser?.uid);
+        const existing = this.usersByUid.get(c.uid) as (GoUser & GoContact) | undefined;
+        const merged: GoContact = {
+          ...(existing || {}),
+          ...c,
+          fdb_id: c.fdb_id ?? existing?.fdb_id,
+          is_contact: true,
+          is_mutual_contact: c.is_mutual_contact ?? existing?.is_mutual_contact,
+          remark: c.remark ?? c.contact_remark ?? existing?.remark,
+          contact_remark: c.contact_remark ?? c.remark ?? existing?.contact_remark,
+        };
+        this.usersByUid.set(c.uid, merged);
+        const mapped = mapGoUserToApiUser(merged, this.currentUser?.uid);
         this.enqueueEmit({
           '@type': 'updateUser',
           id: mapped.user.id,
@@ -1382,11 +1473,12 @@ class FdbClient {
     seedAvatarBlob?: Blob,
     seedVideoBlob?: Blob,
   ): { user: ApiUser; fullInfo: any } {
-    const existing = this.usersByUid.get(patch.uid);
+    const existing = this.usersByUid.get(patch.uid) as (GoUser & GoContact) | undefined;
     const merged: GoUser = {
       ...(existing as GoUser | undefined),
       ...patch,
       uid: patch.uid,
+      fdb_id: patch.fdb_id ?? existing?.fdb_id,
       username: patch.username ?? existing?.username ?? '',
       nickname: patch.nickname ?? existing?.nickname ?? '',
       avatar_url: patch.avatar_url !== undefined ? patch.avatar_url : (existing?.avatar_url || ''),
@@ -1412,6 +1504,16 @@ class FdbClient {
       bio: patch.bio !== undefined ? patch.bio : (existing?.bio || ''),
       role: patch.role ?? existing?.role ?? 'member',
       status: (patch as GoUser).status ?? (existing as GoUser | undefined)?.status ?? 'active',
+      is_contact: patch.is_contact !== undefined ? patch.is_contact : existing?.is_contact,
+      is_mutual_contact: patch.is_mutual_contact !== undefined
+        ? patch.is_mutual_contact
+        : existing?.is_mutual_contact,
+      contact_remark: patch.contact_remark !== undefined
+        ? patch.contact_remark
+        : (patch.remark !== undefined ? patch.remark : existing?.contact_remark),
+      remark: patch.remark !== undefined
+        ? patch.remark
+        : (patch.contact_remark !== undefined ? patch.contact_remark : existing?.remark),
     };
     this.usersByUid.set(merged.uid, merged);
 
@@ -1459,6 +1561,7 @@ class FdbClient {
         usernames: chat.usernames,
         hasUsername: chat.hasUsername,
       },
+      noTopChatsRequest: true,
     });
     if (isSelf) {
       this.emit({
@@ -1475,20 +1578,23 @@ class FdbClient {
     if (!active || !this.currentUser) return;
     try {
       const existing = this.messagesByChatTgId.get(active.tgChatId);
-      let latestDate = 0;
-      if (existing) {
-        existing.forEach((m) => {
-          if (m.date > latestDate) latestDate = m.date;
-        });
-      }
-      const afterParam = latestDate > 0 ? `&after_ts=${latestDate - 2}` : '';
       const res = await this.apiFetch<{ messages?: GoAuditMessage[] }>(
-        `/api/v1/messages/history?channel_id=${encodeURIComponent(active.channelId)}&channel_type=${active.channelType}&limit=30${afterParam}`,
+        `/api/v1/messages/history?channel_id=${encodeURIComponent(active.channelId)}&channel_type=${active.channelType}&limit=30`,
       );
       const groupId = active.channelType === 2 ? active.channelId : undefined;
+      let latestMsg: ApiMessage | undefined;
       for (const m of res?.messages || []) {
         const apiMsg = mapGoAuditMessageToApiMessage(m, active.tgChatId, this.currentUser.uid, groupId);
-        if (!existing?.has(apiMsg.id)) {
+        if (
+          !latestMsg
+          || apiMsg.id > latestMsg.id
+          || (apiMsg.id === latestMsg.id && apiMsg.date >= latestMsg.date)
+        ) {
+          latestMsg = apiMsg;
+        }
+        const prev = existing?.get(apiMsg.id);
+        const prevRaw = this.rawMessagesByGoId.get(m.message_id);
+        if (!prev) {
           this.rememberMessage(active.tgChatId, apiMsg, m);
           this.enqueueEmit({
             '@type': 'newMessage',
@@ -1496,7 +1602,33 @@ class FdbClient {
             id: apiMsg.id,
             message: apiMsg,
           });
+        } else {
+          const editedChanged = Boolean(m.is_edited) !== Boolean(prev.isEdited)
+            || Boolean(m.is_edited) !== Boolean(prevRaw?.is_edited);
+          const recalledChanged = Boolean(m.is_recalled) !== Boolean(prevRaw?.is_recalled);
+          const textChanged = (apiMsg.content?.text?.text || '') !== (prev.content?.text?.text || '');
+          if (editedChanged || recalledChanged || textChanged) {
+            this.rememberMessage(active.tgChatId, apiMsg, m);
+            this.enqueueEmit({
+              '@type': 'updateMessage',
+              chatId: active.tgChatId,
+              id: apiMsg.id,
+              message: {
+                content: apiMsg.content,
+                isEdited: apiMsg.isEdited,
+                editDate: apiMsg.editDate,
+              },
+            });
+          }
         }
+      }
+      if (latestMsg) {
+        this.ensureChatListedInActive(active.tgChatId);
+        this.enqueueEmit({
+          '@type': 'updateChatLastMessage',
+          id: active.tgChatId,
+          lastMessage: latestMsg,
+        });
       }
     } catch {
       // ignore catch-up errors
@@ -1823,26 +1955,176 @@ class FdbClient {
       case 'user.updated': {
         const u = evt.payload?.user;
         if (u?.uid) {
-          if (evt.payload?.auto_added_friend) {
-            markKnownContact(u.uid, true);
-          }
           this.syncUserProfile(u);
           if (this.currentUser && u.uid === this.currentUser.uid) {
             this.scheduleMeRefresh();
           }
-          if (evt.payload?.auto_added_friend) {
-            const tgId = goUserIdToTgId(u.uid);
-            const chat: ApiChat = mapGoUserToPrivateChat(u, this.currentUser?.uid);
-            this.emit({ '@type': 'updateUser', id: tgId, user: { isContact: true } });
-            this.emit({ '@type': 'updateChat', id: chat.id, chat });
-            this.emit({ '@type': 'updateChatListType', id: chat.id, folderId: 0 });
+        }
+        break;
+      }
+
+      case 'contact.updated': {
+        const payload = evt.payload || {};
+        const myUid = this.currentUser?.uid;
+        const rawUser = (payload.user || payload.contact) as (GoUser & GoContact) | undefined;
+        const actorUid = String(payload.actor_uid || evt.from_uid || '');
+        const rawPeerUid = String(
+          rawUser?.uid
+          || payload.peer_uid
+          || payload.target_uid
+          || payload.uid
+          || evt.target_uid
+          || '',
+        );
+
+        // Peer-side notification: another user (actorUid) added/deleted us; only our mutual status with actorUid changes.
+        if (myUid && actorUid && actorUid !== myUid && rawPeerUid === myUid) {
+          const existingActor = this.usersByUid.get(actorUid) as (GoUser & GoContact) | undefined;
+          const myHasActor = existingActor?.is_contact !== undefined
+            ? Boolean(existingActor.is_contact)
+            : knownContactUids.has(actorUid);
+          const nextMutual = myHasActor && Boolean(payload.is_mutual_contact ?? payload.mutual);
+          if (existingActor) {
+            existingActor.is_mutual_contact = nextMutual;
+          }
+          const tgId = goUserIdToTgId(actorUid, existingActor?.fdb_id);
+          if (getGlobal()?.users?.byId?.[tgId]) {
             this.emit({
-              '@type': 'updateThreadInfo',
-              threadInfo: {
-                isCommentsInfo: false,
-                chatId: chat.id,
-                threadId: MAIN_THREAD_ID,
+              '@type': 'updateUser',
+              id: tgId,
+              user: {
+                isMutualContact: nextMutual ? true : undefined,
               },
+            });
+          }
+          break;
+        }
+
+        const peerUid = rawPeerUid || actorUid;
+        if (!peerUid || peerUid === myUid) break;
+
+        const action = String(payload.action || '').toLowerCase();
+        const isDeleted = action === 'delete' || action === 'deleted' || action === 'remove' || action === 'removed';
+        const existing = this.usersByUid.get(peerUid) as (GoUser & GoContact) | undefined;
+        const isContact: boolean = typeof payload.is_contact === 'boolean'
+          ? payload.is_contact
+          : (typeof rawUser?.is_contact === 'boolean'
+            ? rawUser.is_contact
+            : (isDeleted
+              ? false
+              : (action === 'add' || action === 'added' || action === 'update' || action === 'updated'
+                ? true
+                : Boolean(existing?.is_contact ?? knownContactUids.has(peerUid)))));
+        const isMutual: boolean = typeof payload.is_mutual_contact === 'boolean'
+          ? payload.is_mutual_contact
+          : (typeof payload.mutual === 'boolean'
+            ? payload.mutual
+            : (typeof rawUser?.is_mutual_contact === 'boolean'
+              ? rawUser.is_mutual_contact
+              : (isContact ? Boolean(existing?.is_mutual_contact) : false)));
+
+        const explicitRemark = payload.contact_remark !== undefined
+          ? String(payload.contact_remark || '').trim()
+          : (payload.remark !== undefined
+            ? String(payload.remark || '').trim()
+            : (rawUser?.contact_remark !== undefined
+              ? String(rawUser.contact_remark || '').trim()
+              : (rawUser?.remark !== undefined ? String(rawUser.remark || '').trim() : undefined)));
+        const nextRemark = isContact
+          ? (explicitRemark !== undefined ? explicitRemark : (existing?.contact_remark ?? existing?.remark ?? ''))
+          : '';
+
+        const explicitNote = payload.contact_note !== undefined
+          ? String(payload.contact_note || '')
+          : (payload.note !== undefined
+            ? String(payload.note || '')
+            : (rawUser?.contact_note !== undefined
+              ? String(rawUser.contact_note || '')
+              : (rawUser?.note !== undefined ? String(rawUser.note || '') : undefined)));
+
+        markKnownContact(peerUid, isContact);
+        const fdbId = rawUser?.fdb_id ?? payload.fdb_id ?? existing?.fdb_id;
+        if (fdbId) {
+          registerGoUserFdbId(peerUid, fdbId);
+        }
+
+        if (existing || rawUser) {
+          const merged: GoUser & GoContact = {
+            ...(existing || {}),
+            ...(rawUser || {}),
+            uid: peerUid,
+            fdb_id: fdbId,
+            username: rawUser?.username ?? existing?.username ?? '',
+            nickname: rawUser?.nickname ?? existing?.nickname ?? '',
+            role: rawUser?.role ?? existing?.role ?? 'member',
+            is_contact: isContact,
+            is_mutual_contact: isMutual,
+            remark: nextRemark,
+            contact_remark: nextRemark,
+            ...(explicitNote !== undefined ? { note: explicitNote, contact_note: explicitNote } : {}),
+          };
+          this.usersByUid.set(peerUid, merged);
+
+          const mapped = mapGoUserToApiUser(merged, myUid);
+          const settings = this.buildPeerSettings(peerUid);
+          mapped.fullInfo.settings = settings;
+          const chat = mapGoUserToPrivateChat(merged, myUid);
+          const globalState = getGlobal();
+
+          if (!isContact && globalState?.users?.byId?.[mapped.user.id]) {
+            this.emit({ '@type': 'deleteContact', id: mapped.user.id });
+          }
+          this.emit({
+            '@type': 'updateUser',
+            id: mapped.user.id,
+            user: mapped.user,
+            fullInfo: mapped.fullInfo,
+          });
+          this.emit({
+            '@type': 'updateUserFullInfo',
+            id: mapped.user.id,
+            fullInfo: {
+              settings,
+              ...(explicitNote !== undefined
+                ? { note: explicitNote ? { text: explicitNote, entities: [] } : undefined }
+                : {}),
+            },
+          });
+          if (globalState?.chats?.byId?.[chat.id]) {
+            this.emit({
+              '@type': 'updateChat',
+              id: chat.id,
+              chat: { title: chat.title, avatarPhotoId: chat.avatarPhotoId },
+              noTopChatsRequest: true,
+            });
+          } else if (isContact) {
+            this.emit({
+              '@type': 'updateChat',
+              id: chat.id,
+              chat,
+              noTopChatsRequest: true,
+            });
+          }
+        } else {
+          const tgId = goUserIdToTgId(peerUid, fdbId);
+          const globalState = getGlobal();
+          if (globalState?.users?.byId?.[tgId]) {
+            const settings = this.buildPeerSettings(peerUid);
+            if (!isContact) {
+              this.emit({ '@type': 'deleteContact', id: tgId });
+            }
+            this.emit({
+              '@type': 'updateUser',
+              id: tgId,
+              user: {
+                isContact: isContact ? true : undefined,
+                isMutualContact: isContact && isMutual ? true : undefined,
+              },
+            });
+            this.emit({
+              '@type': 'updateUserFullInfo',
+              id: tgId,
+              fullInfo: { settings },
             });
           }
         }
@@ -2414,47 +2696,29 @@ class FdbClient {
   private handleIncomingMessageEvent(evt: GoWSEvent) {
     const payload = evt.payload || {};
     const msgType = Number(payload.type || 1);
+    if (evt.from_uid && payload.from_fdb_id) {
+      registerGoUserFdbId(evt.from_uid, payload.from_fdb_id);
+    }
     const { tgChatId, groupId } = this.resolveTgChatIdFromEvent(evt);
 
-    // Ensure sender user & private chat exist in global store so name/avatar/chat render immediately
-    if (evt.from_uid && payload.auto_added_friend) {
-      markKnownContact(evt.from_uid, true);
-    }
+    // Ensure sender user exists in global store so name/avatar render immediately (never auto-add as contact)
     const isNewSender = Boolean(evt.from_uid && !this.usersByUid.has(evt.from_uid));
-    if (evt.from_uid && (isNewSender || payload.auto_added_friend)) {
-      const existingUser = this.usersByUid.get(evt.from_uid);
-      const stub: GoUser = existingUser
-        ? { ...existingUser, role: existingUser.role || 'member' }
-        : {
-          uid: evt.from_uid,
-          username: payload.from_username || evt.from_uid,
-          nickname: payload.from_name || evt.from_uid,
-          role: 'member',
-          online: true,
-        };
+    if (evt.from_uid && isNewSender) {
+      const stub: GoUser = {
+        uid: evt.from_uid,
+        fdb_id: payload.from_fdb_id ? Number(payload.from_fdb_id) : undefined,
+        username: payload.from_username || evt.from_uid,
+        nickname: payload.from_name || evt.from_uid,
+        role: 'member',
+        online: true,
+      };
       this.usersByUid.set(evt.from_uid, stub);
       const { user, fullInfo } = mapGoUserToApiUser(stub, this.currentUser?.uid);
-      if (payload.auto_added_friend) {
-        user.isContact = true;
-      }
       this.emit({ '@type': 'updateUser', id: user.id, user, fullInfo });
-      if (evt.channel_type !== 2) {
-        const chat: ApiChat = mapGoUserToPrivateChat(stub, this.currentUser?.uid);
-        this.emit({ '@type': 'updateChat', id: chat.id, chat });
-        this.emit({ '@type': 'updateChatListType', id: chat.id, folderId: 0 });
-        this.emit({
-          '@type': 'updateThreadInfo',
-          threadInfo: {
-            isCommentsInfo: false,
-            chatId: chat.id,
-            threadId: MAIN_THREAD_ID,
-          },
-        });
-      }
     }
 
     if (msgType === 101) {
-      // Message Edited (propagate updated entities cleanly and clear stale ones)
+      // Message Edited (propagate updated entities cleanly and preserve media attachments even after LRU eviction)
       const targetGoId = String(payload.target_message_id || payload.target_msg_id || payload.message_id || '');
       if (!targetGoId) return;
       const srvTgId = Number(payload.target_tg_msg_id || payload.tg_msg_id || 0);
@@ -2467,8 +2731,11 @@ class FdbClient {
       const newText = String(payload.new_text ?? payload.text ?? '');
       const parsedEntities = serverEntitiesToApiEntities(payload.entities);
       const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+      const reduxContent = existing
+        ? undefined
+        : getGlobal()?.messages?.byChatId?.[tgChatId]?.byId?.[tgMsgId]?.content;
       const updatedContent = {
-        ...(existing?.content || {}),
+        ...(existing?.content || reduxContent || {}),
         text: parsedEntities?.length
           ? { text: newText, entities: parsedEntities }
           : { text: newText },
@@ -2669,7 +2936,7 @@ class FdbClient {
         };
         this.usersByUid.set(sysUid, sysUser);
         const mapped = mapGoUserToApiUser(sysUser, this.currentUser?.uid);
-        const sysChat = mapGoUserToPrivateChat(sysUser, this.currentUser?.uid);
+        const sysChat = mapGoUserToPrivateChat(sysUser, this.currentUser?.uid, true);
         this.enqueueEmit({
           '@type': 'updateUser',
           id: mapped.user.id,
@@ -2719,6 +2986,7 @@ class FdbClient {
         seedMemoryBlob(`document${confirmedMsg.content.voice.id}`, pendingClient.voiceBlob);
       }
       this.rememberMessage(tgChatId, confirmedMsg, auditMsg);
+      this.ensureChatListedInActive(tgChatId);
       this.emit({
         '@type': 'updateMessageSendSucceeded',
         chatId: pendingClient.chatId || tgChatId,
@@ -2736,6 +3004,7 @@ class FdbClient {
     this.rememberMessage(tgChatId, apiMsg, auditMsg);
 
     if (!alreadyHad) {
+      this.ensureChatListedInActive(tgChatId);
       this.enqueueEmit({
         '@type': 'newMessage',
         chatId: tgChatId,
@@ -2812,17 +3081,21 @@ class FdbClient {
       this.antiRecallPolicy = policyOverride;
     }
     const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+    const fallbackContent = existing
+      ? undefined
+      : getGlobal()?.messages?.byChatId?.[tgChatId]?.byId?.[tgMsgId]?.content;
+    const baseContent = existing?.content || fallbackContent;
     const allowOriginal = this.antiRecallPolicy === 'all_users'
       || this.currentUser?.role === 'admin'
       || this.currentUser?.role === 'super_admin';
-    const origText = existing?.content?.text?.text || '';
+    const origText = baseContent?.text?.text || '';
     const updatedText = allowOriginal
       ? (origText.includes('防撤回已保留')
         ? origText
         : `${origText ? `${origText}\n\n` : ''}🛡️ [对方已尝试撤回 · 发电报防撤回已保留]`)
       : '[对方已撤回一条消息]';
     const updatedContent = {
-      ...(allowOriginal ? (existing?.content || {}) : {}),
+      ...(allowOriginal ? (baseContent || {}) : {}),
       text: { text: updatedText },
     };
     if (existing) {

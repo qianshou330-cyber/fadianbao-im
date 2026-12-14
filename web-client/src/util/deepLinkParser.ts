@@ -227,7 +227,7 @@ type OAuthLinkBuilderParams = Omit<BuilderParams<OAuthLink>, 'url'> & {
   url: string;
 };
 
-const TME_HOSTNAMES = new Set([...TME_WEB_DOMAINS, 'www.t.me']);
+const TME_HOSTNAMES = new Set([...TME_WEB_DOMAINS]);
 const RE_HTTP_PROTOCOL = /^https?:/i;
 const RE_TG_SLASHES_PROTOCOL = /^tg:\/\//i;
 const RE_FDB_HASH_LINK = /^https?:\/\/[^#]+#\/?(?:join|u)\/[^/\s?#]+/i;

@@ -401,17 +401,20 @@ func (m *MemoryStore) ListContactsPaginated(_ context.Context, userUID, query, c
 		for i := offset; i < end; i++ {
 			peerUID := uids[i]
 			if u, ok := m.users[peerUID]; ok {
+				_, peerHasMe := m.friends[peerUID][userUID]
 				matched = append(matched, models.Contact{
-					UID:        u.UID,
-					Username:   u.Username,
-					Phone:      u.Phone,
-					Nickname:   u.Nickname,
-					AvatarURL:  u.AvatarURL,
-					Bio:        u.Bio,
-					Role:       u.Role,
-					Remark:     fmap[peerUID],
-					Note:       m.contactNotes[userUID][peerUID],
-					LastSeenAt: u.LastSeenAt,
+					FdbID:           models.ComputeUserFdbID(u),
+					UID:             u.UID,
+					Username:        u.Username,
+					Phone:           u.Phone,
+					Nickname:        u.Nickname,
+					AvatarURL:       u.AvatarURL,
+					Bio:             u.Bio,
+					Role:            u.Role,
+					Remark:          fmap[peerUID],
+					Note:            m.contactNotes[userUID][peerUID],
+					IsMutualContact: peerHasMe,
+					LastSeenAt:      u.LastSeenAt,
 				})
 			}
 		}
@@ -432,17 +435,20 @@ func (m *MemoryStore) ListContactsPaginated(_ context.Context, userUID, query, c
 			strings.Contains(strings.ToLower(u.Nickname), q) ||
 			strings.Contains(strings.ToLower(remark), q) ||
 			strings.Contains(strings.ToLower(note), q) {
+			_, peerHasMe := m.friends[peerUID][userUID]
 			matched = append(matched, models.Contact{
-				UID:        u.UID,
-				Username:   u.Username,
-				Phone:      u.Phone,
-				Nickname:   u.Nickname,
-				AvatarURL:  u.AvatarURL,
-				Bio:        u.Bio,
-				Role:       u.Role,
-				Remark:     remark,
-				Note:       note,
-				LastSeenAt: u.LastSeenAt,
+				FdbID:           models.ComputeUserFdbID(u),
+				UID:             u.UID,
+				Username:        u.Username,
+				Phone:           u.Phone,
+				Nickname:        u.Nickname,
+				AvatarURL:       u.AvatarURL,
+				Bio:             u.Bio,
+				Role:            u.Role,
+				Remark:          remark,
+				Note:            note,
+				IsMutualContact: peerHasMe,
+				LastSeenAt:      u.LastSeenAt,
 			})
 		}
 	}
@@ -481,9 +487,6 @@ func (m *MemoryStore) DeleteContact(_ context.Context, userUID, peerUID string) 
 	defer m.mu.Unlock()
 	if m.friends[userUID] != nil {
 		delete(m.friends[userUID], peerUID)
-	}
-	if m.friends[peerUID] != nil {
-		delete(m.friends[peerUID], userUID)
 	}
 	return nil
 }
@@ -1320,7 +1323,7 @@ func (s *PostgresStore) ListContactsPaginated(ctx context.Context, userUID, quer
 		limit = 50
 	}
 	offset := parseOffsetCursor(cursor)
-	like := "%" + strings.TrimSpace(query) + "%"
+	like := "%" + models.EscapeLikePattern(strings.TrimSpace(query)) + "%"
 
 	var total int
 	if err := s.pool.QueryRow(ctx, `
@@ -1328,17 +1331,18 @@ func (s *PostgresStore) ListContactsPaginated(ctx context.Context, userUID, quer
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
-		  AND ($2 = '%%' OR u.username ILIKE $2 OR u.nickname ILIKE $2 OR f.remark ILIKE $2 OR f.note ILIKE $2)
+		  AND ($2 = '%%' OR u.username ILIKE $2 ESCAPE '\' OR u.nickname ILIKE $2 ESCAPE '\' OR f.remark ILIKE $2 ESCAPE '\' OR f.note ILIKE $2 ESCAPE '\')
 	`, userUID, like).Scan(&total); err != nil {
 		return nil, "", 0, err
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.uid, u.username, u.phone, u.nickname, u.avatar_url, u.bio, u.role, f.remark, f.note, u.last_seen_at
+		SELECT u.id, u.uid, u.username, u.phone, u.nickname, u.avatar_url, u.bio, u.role, f.remark, f.note, u.last_seen_at,
+		       EXISTS(SELECT 1 FROM friendships f2 WHERE f2.user_uid = f.peer_uid AND f2.peer_uid = f.user_uid) AS is_mutual
 		FROM friendships f
 		JOIN users u ON u.uid = f.peer_uid
 		WHERE f.user_uid = $1
-		  AND ($2 = '%%' OR u.username ILIKE $2 OR u.nickname ILIKE $2 OR f.remark ILIKE $2 OR f.note ILIKE $2)
+		  AND ($2 = '%%' OR u.username ILIKE $2 ESCAPE '\' OR u.nickname ILIKE $2 ESCAPE '\' OR f.remark ILIKE $2 ESCAPE '\' OR f.note ILIKE $2 ESCAPE '\')
 		ORDER BY f.created_at DESC, f.peer_uid ASC
 		LIMIT $3 OFFSET $4
 	`, userUID, like, limit, offset)
@@ -1350,8 +1354,12 @@ func (s *PostgresStore) ListContactsPaginated(ctx context.Context, userUID, quer
 	out := make([]models.Contact, 0, limit)
 	for rows.Next() {
 		var c models.Contact
-		if err := rows.Scan(&c.UID, &c.Username, &c.Phone, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.Note, &c.LastSeenAt); err != nil {
+		var dbID int64
+		if err := rows.Scan(&dbID, &c.UID, &c.Username, &c.Phone, &c.Nickname, &c.AvatarURL, &c.Bio, &c.Role, &c.Remark, &c.Note, &c.LastSeenAt, &c.IsMutualContact); err != nil {
 			return nil, "", 0, err
+		}
+		if dbID > 0 {
+			c.FdbID = 100000 + dbID
 		}
 		out = append(out, c)
 	}
@@ -1379,7 +1387,7 @@ func (s *PostgresStore) UpdateContactRemark(ctx context.Context, userUID, peerUI
 func (s *PostgresStore) DeleteContact(ctx context.Context, userUID, peerUID string) error {
 	_, err := s.pool.Exec(ctx, `
 		DELETE FROM friendships
-		WHERE (user_uid = $1 AND peer_uid = $2) OR (user_uid = $2 AND peer_uid = $1)
+		WHERE user_uid = $1 AND peer_uid = $2
 	`, userUID, peerUID)
 	return err
 }

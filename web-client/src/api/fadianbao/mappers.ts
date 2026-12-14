@@ -477,7 +477,7 @@ export function mapGoUserToApiUser(
   currentUid?: string,
 ): { user: ApiUser; status: ApiUserStatus; fullInfo: ApiUserFullInfo } {
   const isServiceNotice = isServiceNotificationsUid(u.uid);
-  const tgId = goUserIdToTgId(u.uid);
+  const tgId = goUserIdToTgId(u.uid, u.fdb_id);
   const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
   const rawRemark = !isSelf && !isServiceNotice
     ? String((u as GoUser).contact_remark ?? (u as GoContact).remark ?? '').trim()
@@ -494,11 +494,16 @@ export function mapGoUserToApiUser(
   const profilePhoto = buildAvatarApiPhoto(avatarPhotoId, videoAvatarUrl, videoStartTs);
 
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
+  const explicitIsContact = (u as GoUser).is_contact;
+  if (!isSelf && !isServiceNotice && explicitIsContact !== undefined) {
+    markKnownContact(u.uid, Boolean(explicitIsContact));
+  }
   const isFriend = !isSelf && !isServiceNotice && (
-    (u as GoUser).is_contact !== undefined
-      ? Boolean((u as GoUser).is_contact)
+    explicitIsContact !== undefined
+      ? Boolean(explicitIsContact)
       : knownContactUids.has(u.uid)
   );
+  const isMutualFriend = isFriend && Boolean((u as GoUser).is_mutual_contact);
   const role = (u as GoUser).role || '';
   const isAdmin = role === 'super_admin' || role === 'admin';
   const phoneVisible = (u as GoUser).phone_visible;
@@ -509,6 +514,7 @@ export function mapGoUserToApiUser(
     isMin: false,
     isSelf: isSelf ? true : undefined,
     isContact: isFriend ? true : undefined,
+    isMutualContact: isMutualFriend ? true : undefined,
     isVerified: isServiceNotice || isAdmin ? true : undefined,
     isSupport: isServiceNotice ? true : undefined,
     isPremium: undefined,
@@ -581,9 +587,10 @@ export function mapGoUserToApiUser(
 export function mapGoUserToPrivateChat(
   u: GoUser | GoContact,
   currentUid?: string,
+  isListed?: boolean,
 ): ApiChat {
   const isServiceNotice = isServiceNotificationsUid(u.uid);
-  const tgId = goUserIdToTgId(u.uid);
+  const tgId = goUserIdToTgId(u.uid, u.fdb_id);
   const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
   const videoAvatarUrl = resolveVideoAvatarUrl(u.avatar_video_url, u.video_file_id, u.avatar_url);
   const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl, videoAvatarUrl);
@@ -604,7 +611,7 @@ export function mapGoUserToPrivateChat(
     accessHash: tgId,
     avatarPhotoId,
     color: { type: 'regular', color: isServiceNotice ? 5 : peerColorIdx },
-    isListed: true,
+    ...(isListed ? { isListed: true } : {}),
     ...(isServiceNotice ? {
       defaultBannedRights: {
         sendMessages: true,
@@ -1292,13 +1299,18 @@ export function mapGoAuditMessageToApiMessage(
     registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
     registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
+    const decodedWaveformBytes = Array.isArray(payload.waveform) && payload.waveform.length > 0
+      ? payload.waveform.map((v: unknown) => Math.max(0, Math.min(255, Math.trunc(Number(v) || 0))))
+      : (typeof payload.waveform === 'string' && payload.waveform.trim()
+        ? decodeBase64OrBytes(payload.waveform.trim())
+        : undefined);
     content.voice = {
       mediaType: 'voice',
       id: voiceId,
       duration: Math.max(1, Math.round(Number(payload.duration_ms || 3000) / 1000)),
       size: fileSize || 4096,
-      waveform: Array.isArray(payload.waveform)
-        ? payload.waveform
+      waveform: decodedWaveformBytes && decodedWaveformBytes.length > 0
+        ? decodedWaveformBytes
         : [4, 12, 22, 16, 28, 19, 10, 24, 30, 18, 14, 22, 26, 15, 9, 18, 25, 19, 12, 8],
     };
     if (rawText) content.text = { text: rawText };

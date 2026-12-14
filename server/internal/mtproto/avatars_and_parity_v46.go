@@ -871,7 +871,11 @@ func (g *Gateway) handleMessagesGetPeerSettings(r *reqCtx) (bin.Encoder, bool, e
 	}
 	switch p := req.Peer.(type) {
 	case *tg.InputPeerUser:
-		if p.AccessHash != g.idMap.AccessHash("user", p.UserID) {
+		if _, _, hashErr := g.checkPeerUserAccessHash(r.ctx, me, p); hashErr != nil {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+	case *tg.InputPeerUserFromMessage:
+		if _, _, hashErr := g.checkPeerUserAccessHash(r.ctx, me, p); hashErr != nil {
 			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
 		}
 	case *tg.InputPeerChannel:
@@ -901,13 +905,7 @@ func (g *Gateway) handleMessagesGetPeerSettings(r *reqCtx) (bin.Encoder, bool, e
 		return &tg.MessagesPeerSettings{Settings: tg.PeerSettings{}}, true, nil
 	}
 	tgTarget := g.mapUser(r.ctx, target, me.UID, target.UID == me.UID)
-	ps := tg.PeerSettings{}
-	if target.UID != me.UID && !models.IsSystemUser(target.UID, target.Role) && !g.store.IsFriend(r.ctx, me.UID, target.UID) {
-		ps.AddContact = true
-		ps.BlockContact = true
-		ps.ReportSpam = true
-		ps.ShareContact = true
-	}
+	ps := g.buildPeerSettings(r.ctx, me, target)
 	return &tg.MessagesPeerSettings{
 		Settings: ps,
 		Users:    []tg.UserClass{tgTarget},
