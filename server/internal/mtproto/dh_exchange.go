@@ -265,7 +265,39 @@ func (g *Gateway) runServerDHExchange(ctx context.Context, conn transport.Conn, 
 	return g.runServerDHExchangeForIP(ctx, conn, defaultDC, "")
 }
 
+func (g *Gateway) acquireDHSlot(ctx context.Context) (func(), bool) {
+	sem := g.dhSem
+	if sem == nil {
+		return func() {}, true
+	}
+	wait := g.dhSemWait
+	if wait <= 0 {
+		wait = defaultDHSemAcquireWait
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	case <-timer.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
 func (g *Gateway) runServerDHExchangeForIP(ctx context.Context, conn transport.Conn, defaultDC int, clientIP string) (dhExchangeResult, error) {
+	releaseDH, ok := g.acquireDHSlot(ctx)
+	if !ok {
+		return dhExchangeResult{}, errors.New("dh concurrency limit exceeded")
+	}
+	defer releaseDH()
+
 	dhCtx, dhCancel := context.WithTimeout(ctx, dhExchangeTotalTimeout)
 	defer dhCancel()
 

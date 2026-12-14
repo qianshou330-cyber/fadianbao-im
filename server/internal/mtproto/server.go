@@ -58,6 +58,9 @@ const (
 	maxSlowModeEntries                = 10000
 	maxConcurrentUploadsPerUser       = 32
 	shardedRateLimiterMaxEntries      = 20000
+	maxMTProtoBatchIDs                = 200
+	defaultMaxConcurrentDH            = 128
+	defaultDHSemAcquireWait           = 2 * time.Second
 )
 
 var errEnvelopeLimitExceeded = errors.New("mtproto envelope limit exceeded")
@@ -138,6 +141,8 @@ type Gateway struct {
 	connGuardMu     sync.Mutex
 	activeConns     int
 	activeConnsByIP map[string]int
+	dhSem           chan struct{} // P1-2: global concurrent RSA/DH handshake cap (default 128)
+	dhSemWait       time.Duration // P1-2: max wait to acquire a DH concurrency slot (default 2s)
 
 	revokedMu       sync.RWMutex
 	revokedPermKeys map[int64]time.Time
@@ -594,6 +599,8 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		idleReadTimeout:    defaultMTProtoIdleReadTimeout,
 		kickFlushDelay:     defaultKickFlushDelay,
 		activeConnsByIP:    make(map[string]int),
+		dhSem:              make(chan struct{}, defaultMaxConcurrentDH),
+		dhSemWait:          defaultDHSemAcquireWait,
 		revokedPermKeys:    make(map[int64]time.Time),
 		revokedSessions:    make(map[string]time.Time),
 		sessionLastTouch:   make(map[string]time.Time),

@@ -31,9 +31,10 @@ import (
 // countingStore wraps store.MemoryStore to assert DB read/write amplification bounds in Anti-DDoS tests.
 type countingStore struct {
 	*store.MemoryStore
-	getAuthKeyCalls  atomic.Int64
-	saveAuthKeyCalls atomic.Int64
-	listUsersCalls   atomic.Int64
+	getAuthKeyCalls    atomic.Int64
+	saveAuthKeyCalls   atomic.Int64
+	listUsersCalls     atomic.Int64
+	resolveMsgIDCalls  atomic.Int64
 }
 
 func (c *countingStore) GetMTProtoAuthKey(ctx context.Context, keyID int64) (*models.MTProtoAuthKey, error) {
@@ -49,6 +50,11 @@ func (c *countingStore) UpsertMTProtoAuthKey(ctx context.Context, rec *models.MT
 func (c *countingStore) ListAllUsersForSync(ctx context.Context, limit int) ([]models.User, error) {
 	c.listUsersCalls.Add(1)
 	return c.MemoryStore.ListAllUsersForSync(ctx, limit)
+}
+
+func (c *countingStore) ResolveMTProtoMsgID(ctx context.Context, tgMsgID int) (string, error) {
+	c.resolveMsgIDCalls.Add(1)
+	return c.MemoryStore.ResolveMTProtoMsgID(ctx, tgMsgID)
 }
 
 func newCountingAntiDDoSGateway(t *testing.T) (*Gateway, *countingStore, func()) {
@@ -626,3 +632,126 @@ func TestRound14AntiDDoS_V10_HelpGetConfigRouteFailoverOrder(t *testing.T) {
 		}
 	}
 }
+
+// Vector 11 (P1-1): Layer 236 messages.getMessages, channels.getMessages, channels.getChannels, messages.getChats,
+// and messages.readMessageContents MUST enforce maxMTProtoBatchIDs (200) and IDMapper.ResolveGoMsgID MUST negative-cache misses.
+func TestRound14AntiDDoS_V11_Layer236BatchCapsAndMsgMissNegCache(t *testing.T) {
+	gw, cs, cleanup := newCountingAntiDDoSGateway(t)
+	defer cleanup()
+	s1, _ := signInTestSession(t, gw, 96911, "test01", "Test123456!")
+
+	// 11a. Layer 236 messages.getMessages with 250 IDs MUST reject with MESSAGES_TOO_MANY before hitting DB.
+	overIDs := make([]tg.InputMessageClass, 250)
+	for i := range overIDs {
+		overIDs[i] = &tg.InputMessageID{ID: 880000 + i}
+	}
+	beforeDB := cs.resolveMsgIDCalls.Load()
+	if _, err := callRPC(t, gw, s1, &tg.MessagesGetMessagesRequest{ID: overIDs}); err == nil {
+		t.Fatalf("P1-1 REGRESSION: messages.getMessages accepted 250 IDs (> maxMTProtoBatchIDs=200)")
+	}
+	if got := cs.resolveMsgIDCalls.Load() - beforeDB; got != 0 {
+		t.Fatalf("P1-1 REGRESSION: rejected messages.getMessages still hit DB %d times", got)
+	}
+
+	// 11b. Layer 236 channels.getMessages with 250 IDs MUST reject with MESSAGES_TOO_MANY.
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsGetMessagesRequest{
+		Channel: &tg.InputChannel{ChannelID: 12345, AccessHash: 0},
+		ID:      overIDs,
+	}); err == nil {
+		t.Fatalf("P1-1 REGRESSION: channels.getMessages accepted 250 IDs (> maxMTProtoBatchIDs=200)")
+	}
+
+	// 11c. Deduplication + ResolveGoMsgID 30s negative cache: sending 200 duplicate bogus IDs across 3 calls hits DB at most ONCE!
+	dupIDs := make([]tg.InputMessageClass, 200)
+	for i := range dupIDs {
+		dupIDs[i] = &tg.InputMessageID{ID: 99912345}
+	}
+	beforeDup := cs.resolveMsgIDCalls.Load()
+	for round := 0; round < 3; round++ {
+		if _, err := callRPC(t, gw, s1, &tg.MessagesGetMessagesRequest{ID: dupIDs}); err != nil {
+			t.Fatalf("messages.getMessages round %d: %v", round, err)
+		}
+	}
+	if got := cs.resolveMsgIDCalls.Load() - beforeDup; got > 1 {
+		t.Fatalf("P1-1 NEGATIVE CACHE REGRESSION: expected <= 1 DB ResolveMTProtoMsgID call for 3x200 repeated bogus IDs, got %d", got)
+	}
+
+	// 11d. messages.readMessageContents with 500 bogus IDs MUST cap to <= 200 unique lookups.
+	readIDs := make([]int, 500)
+	for i := range readIDs {
+		readIDs[i] = 770000 + i
+	}
+	beforeRead := cs.resolveMsgIDCalls.Load()
+	if _, err := callRPC(t, gw, s1, &tg.MessagesReadMessageContentsRequest{ID: readIDs}); err != nil {
+		t.Fatalf("messages.readMessageContents: %v", err)
+	}
+	if got := cs.resolveMsgIDCalls.Load() - beforeRead; got > maxMTProtoBatchIDs {
+		t.Fatalf("P1-1 REGRESSION: readMessageContents issued %d DB lookups (> cap %d)", got, maxMTProtoBatchIDs)
+	}
+
+	// 11e. channels.getChannels & messages.getChats with 500 IDs MUST complete cleanly within cap.
+	chIDs := make([]tg.InputChannelClass, 500)
+	chatIDs := make([]int64, 500)
+	for i := range chIDs {
+		chIDs[i] = &tg.InputChannel{ChannelID: int64(500000 + i)}
+		chatIDs[i] = int64(500000 + i)
+	}
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsGetChannelsRequest{ID: chIDs}); err != nil {
+		t.Fatalf("channels.getChannels: %v", err)
+	}
+	if _, err := callRPC(t, gw, s1, &tg.MessagesGetChatsRequest{ID: chatIDs}); err != nil {
+		t.Fatalf("messages.getChats: %v", err)
+	}
+}
+
+// Vector 12 (P1-2): Global DH concurrency semaphore MUST cap simultaneous distributed RSA/DH handshakes and fail fast.
+func TestRound14AntiDDoS_V12_GlobalDHSemaphoreBounded(t *testing.T) {
+	gw, _, cleanup := newCountingAntiDDoSGateway(t)
+	defer cleanup()
+	gw.dhSem = make(chan struct{}, 2)
+	gw.dhSemWait = 60 * time.Millisecond
+
+	// Saturate both global DH slots (simulating distributed IPs executing RSA/DH simultaneously).
+	gw.dhSem <- struct{}{}
+	gw.dhSem <- struct{}{}
+
+	serverRaw, clientRaw := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.HandleRawConn(ctx, serverRaw)
+	}()
+
+	_, _ = clientRaw.Write(codec.IntermediateClientStart[:])
+	clientMC := newMTConn(clientRaw, clientRaw, clientRaw, serverIntermediateCodec{})
+	var nonce bin.Int128
+	nonce[0] = 0x7F
+	start := time.Now()
+	_ = writeIntermediateUnencrypted(t, clientMC, &mt.ReqPqMultiRequest{Nonce: nonce})
+
+	// Expect fast rejection & disconnect once dhSemWait (60ms) expires, well before 1s!
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		_ = clientRaw.Close()
+		<-gw.dhSem
+		<-gw.dhSem
+		t.Fatalf("P1-2 REGRESSION: 3rd concurrent DH handshake was NOT rejected when global dhSem(2) was saturated")
+	}
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("P1-2 REGRESSION: DH semaphore rejection took too long (%v)", elapsed)
+	}
+	_ = clientRaw.Close()
+
+	// Release global DH slots and confirm subsequent DH exchange succeeds cleanly.
+	<-gw.dhSem
+	<-gw.dhSem
+	rel, ok := gw.acquireDHSlot(context.Background())
+	if !ok {
+		t.Fatalf("P1-2 REGRESSION: acquireDHSlot failed after slots were released")
+	}
+	rel()
+}
+

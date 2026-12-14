@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"hash/fnv"
 	"strings"
 	"sync"
@@ -26,9 +27,10 @@ type IDMapper struct {
 	gidToTG map[string]int64
 	tgToGID map[int64]string
 
-	msgGoToTG map[string]int // goMsgID -> positive monotonic int32 msg ID
-	msgTGToGo map[int]string // int32 msg ID -> goMsgID
-	nextMsgID int
+	msgGoToTG    map[string]int    // goMsgID -> positive monotonic int32 msg ID
+	msgTGToGo    map[int]string    // int32 msg ID -> goMsgID
+	msgMissCache map[int]time.Time // P1-1: bounded 30s negative cache for missing tgMsgIDs
+	nextMsgID    int
 
 	fileGoToTG map[string]int64
 	fileTGToGo map[int64]string
@@ -42,7 +44,11 @@ type IDMapper struct {
 	pollSyncGate  idMapRefreshGate
 }
 
-const idMapRefreshCooldown = 30 * time.Second
+const (
+	idMapRefreshCooldown = 30 * time.Second
+	msgMissCacheTTL      = 30 * time.Second
+	msgMissCacheMax      = 20000
+)
 
 type idMapRefreshGate struct {
 	mu          sync.Mutex
@@ -87,18 +93,19 @@ func NewIDMapper(secret string) *IDMapper {
 		secret = "fadianbao-mtproto-access-hash"
 	}
 	return &IDMapper{
-		secret:     []byte(secret),
-		uidToTG:    make(map[string]int64),
-		tgToUID:    make(map[int64]string),
-		gidToTG:    make(map[string]int64),
-		tgToGID:    make(map[int64]string),
-		msgGoToTG:  make(map[string]int),
-		msgTGToGo:  make(map[int]string),
-		nextMsgID:  1000,
-		fileGoToTG: make(map[string]int64),
-		fileTGToGo: make(map[int64]string),
-		pollGoToTG: make(map[string]int64),
-		pollTGToGo: make(map[int64]string),
+		secret:       []byte(secret),
+		uidToTG:      make(map[string]int64),
+		tgToUID:      make(map[int64]string),
+		gidToTG:      make(map[string]int64),
+		tgToGID:      make(map[int64]string),
+		msgGoToTG:    make(map[string]int),
+		msgTGToGo:    make(map[int]string),
+		msgMissCache: make(map[int]time.Time),
+		nextMsgID:    1000,
+		fileGoToTG:   make(map[string]int64),
+		fileTGToGo:   make(map[int64]string),
+		pollGoToTG:   make(map[string]int64),
+		pollTGToGo:   make(map[int64]string),
 	}
 }
 
@@ -332,6 +339,7 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 			m.mu.Lock()
 			m.msgGoToTG[goMsgID] = dbID
 			m.msgTGToGo[dbID] = goMsgID
+			delete(m.msgMissCache, dbID)
 			if dbID > m.nextMsgID {
 				m.nextMsgID = dbID
 			}
@@ -350,6 +358,7 @@ func (m *IDMapper) MsgID(goMsgID string) int {
 	id := m.nextMsgID
 	m.msgGoToTG[goMsgID] = id
 	m.msgTGToGo[id] = goMsgID
+	delete(m.msgMissCache, id)
 	m.trimMsgCacheLocked()
 	return id
 }
@@ -376,6 +385,7 @@ func (m *IDMapper) LookupMsgID(goMsgID string) int {
 			m.mu.Lock()
 			m.msgGoToTG[goMsgID] = dbID
 			m.msgTGToGo[dbID] = goMsgID
+			delete(m.msgMissCache, dbID)
 			if dbID > m.nextMsgID {
 				m.nextMsgID = dbID
 			}
@@ -391,10 +401,15 @@ func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
 	if tgMsgID <= 0 {
 		return ""
 	}
+	now := time.Now()
 	m.mu.RLock()
 	if id, ok := m.msgTGToGo[tgMsgID]; ok {
 		m.mu.RUnlock()
 		return id
+	}
+	if missAt, missed := m.msgMissCache[tgMsgID]; missed && now.Sub(missAt) < msgMissCacheTTL {
+		m.mu.RUnlock()
+		return ""
 	}
 	st := m.st
 	m.mu.RUnlock()
@@ -407,12 +422,31 @@ func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
 			m.mu.Lock()
 			m.msgGoToTG[goID] = tgMsgID
 			m.msgTGToGo[tgMsgID] = goID
+			delete(m.msgMissCache, tgMsgID)
 			if tgMsgID > m.nextMsgID {
 				m.nextMsgID = tgMsgID
 			}
 			m.trimMsgCacheLocked()
 			m.mu.Unlock()
 			return goID
+		}
+		if err == nil || errors.Is(err, store.ErrNotFound) {
+			m.mu.Lock()
+			if m.msgMissCache == nil {
+				m.msgMissCache = make(map[int]time.Time)
+			}
+			if len(m.msgMissCache) >= msgMissCacheMax {
+				for k, ts := range m.msgMissCache {
+					if now.Sub(ts) >= msgMissCacheTTL {
+						delete(m.msgMissCache, k)
+					}
+				}
+				if len(m.msgMissCache) >= msgMissCacheMax {
+					m.msgMissCache = make(map[int]time.Time)
+				}
+			}
+			m.msgMissCache[tgMsgID] = now
+			m.mu.Unlock()
 		}
 	}
 	return ""

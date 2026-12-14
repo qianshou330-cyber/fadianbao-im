@@ -847,6 +847,9 @@ addActionHandler('createChannel', async (global, actions, payload): Promise<void
   const {
     title, about, photo, memberIds, discussionChannelId, tabId = getCurrentTabId(),
   } = payload;
+  if (selectTabState(global, tabId).chatCreation?.progress === ChatCreationProgress.InProgress) {
+    return;
+  }
   const isChannel = 'isChannel' in payload ? payload.isChannel : undefined;
   const isSuperGroup = 'isSuperGroup' in payload ? payload.isSuperGroup : undefined;
 
@@ -1204,6 +1207,9 @@ addActionHandler('createGroupChat', async (global, actions, payload): Promise<vo
   const {
     title, memberIds, photo, tabId = getCurrentTabId(),
   } = payload;
+  if (selectTabState(global, tabId).chatCreation?.progress === ChatCreationProgress.InProgress) {
+    return;
+  }
   const users = (memberIds)
     .map((id) => selectUser(global, id))
     .filter(Boolean);

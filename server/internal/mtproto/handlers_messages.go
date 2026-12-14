@@ -313,6 +313,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if len(req.ID) > maxMTProtoBatchIDs {
+			return nil, true, tgerr.New(400, "MESSAGES_TOO_MANY")
+		}
 		return g.fetchMessagesByInputIDs(r.ctx, me, req.ID, "", 0), true, nil
 
 	case 0x4222fa74: // Android legacy messages.getMessages#4222fa74 id:Vector<int>
@@ -327,7 +330,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		if n < 0 || n > 500 {
+		if n < 0 || n > maxMTProtoBatchIDs {
 			return nil, true, tgerr.New(400, "MESSAGES_TOO_MANY")
 		}
 		inputIDs := make([]tg.InputMessageClass, 0, n)
@@ -348,6 +351,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		var req tg.ChannelsGetMessagesRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if len(req.ID) > maxMTProtoBatchIDs {
+			return nil, true, tgerr.New(400, "MESSAGES_TOO_MANY")
 		}
 		ic, ok := req.Channel.(*tg.InputChannel)
 		if !ok {
@@ -386,7 +392,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		if n < 0 || n > 500 {
+		if n < 0 || n > maxMTProtoBatchIDs {
 			return nil, true, tgerr.New(400, "MESSAGES_TOO_MANY")
 		}
 		inputIDs := make([]tg.InputMessageClass, 0, n)
@@ -1502,8 +1508,17 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		ids := req.ID
+		if len(ids) > maxMTProtoBatchIDs {
+			ids = ids[:maxMTProtoBatchIDs]
+		}
+		seen := make(map[int64]struct{}, len(ids))
 		var chats []tg.ChatClass
-		for _, cid := range req.ID {
+		for _, cid := range ids {
+			if _, dup := seen[cid]; dup {
+				continue
+			}
+			seen[cid] = struct{}{}
 			if gid := g.idMap.ResolveGroupID(r.ctx, g.store, cid); gid != "" {
 				if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
 					if !g.canAccessChannel(r.ctx, me.UID, gid, models.ChannelTypeGroup) && strings.TrimSpace(grp.PublicUsername) == "" {
@@ -1524,9 +1539,18 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		ids := req.ID
+		if len(ids) > maxMTProtoBatchIDs {
+			ids = ids[:maxMTProtoBatchIDs]
+		}
+		seen := make(map[int64]struct{}, len(ids))
 		var chats []tg.ChatClass
-		for _, in := range req.ID {
+		for _, in := range ids {
 			if ic, ok := in.(*tg.InputChannel); ok {
+				if _, dup := seen[ic.ChannelID]; dup {
+					continue
+				}
+				seen[ic.ChannelID] = struct{}{}
 				if gid := g.idMap.ResolveGroupID(r.ctx, g.store, ic.ChannelID); gid != "" {
 					if grp, err := g.store.GetGroup(r.ctx, gid); err == nil && grp != nil {
 						if !g.canAccessChannel(r.ctx, me.UID, gid, models.ChannelTypeGroup) && strings.TrimSpace(grp.PublicUsername) == "" {
@@ -2379,8 +2403,20 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		ids := req.ID
+		if len(ids) > maxMTProtoBatchIDs {
+			ids = ids[:maxMTProtoBatchIDs]
+		}
+		seen := make(map[int]struct{}, len(ids))
 		var readTGIDs []int
-		for _, mid := range req.ID {
+		for _, mid := range ids {
+			if mid <= 0 {
+				continue
+			}
+			if _, dup := seen[mid]; dup {
+				continue
+			}
+			seen[mid] = struct{}{}
 			goID := g.idMap.ResolveGoMsgID(mid)
 			if goID == "" {
 				continue
@@ -6065,6 +6101,14 @@ func (g *Gateway) buildPinnedDialogsResponse(ctx context.Context, me *models.Use
 }
 
 func (g *Gateway) fetchMessagesByInputIDs(ctx context.Context, me *models.User, ids []tg.InputMessageClass, expectedChannelID string, expectedChannelType uint8) *tg.MessagesMessages {
+	if len(ids) > maxMTProtoBatchIDs {
+		ids = ids[:maxMTProtoBatchIDs]
+	}
+	type msgLookupKey struct {
+		id        int
+		isReplyTo bool
+	}
+	seen := make(map[msgLookupKey]struct{}, len(ids))
 	var msgs []tg.MessageClass
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
@@ -6081,6 +6125,11 @@ func (g *Gateway) fetchMessagesByInputIDs(ctx context.Context, me *models.User, 
 		if msgID <= 0 {
 			continue
 		}
+		lk := msgLookupKey{id: msgID, isReplyTo: isReplyTo}
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
 		goID := g.idMap.ResolveGoMsgID(msgID)
 		if goID == "" {
 			continue

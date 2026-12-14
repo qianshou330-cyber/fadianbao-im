@@ -101,6 +101,10 @@ const NewChatStep2 = ({
   }, []);
 
   const handleCreateGroup = useCallback(() => {
+    if (isLoading) {
+      return;
+    }
+
     if (!title.length) {
       setError(CHAT_TITLE_EMPTY_ERROR);
       return;
@@ -116,9 +120,13 @@ const NewChatStep2 = ({
       photo,
       memberIds,
     });
-  }, [title, memberIds, maxGroupSize, createGroupChat, photo]);
+  }, [isLoading, title, memberIds, maxGroupSize, createGroupChat, photo]);
 
   const handleCreateChannel = useCallback(() => {
+    if (isLoading) {
+      return;
+    }
+
     if (!title.length) {
       setError(CHANNEL_TITLE_EMPTY_ERROR);
       return;
@@ -131,7 +139,7 @@ const NewChatStep2 = ({
       memberIds,
       isChannel: true,
     });
-  }, [title, createChannel, about, photo, memberIds]);
+  }, [isLoading, title, createChannel, about, photo, memberIds]);
 
   useEffect(() => {
     if (creationProgress === ChatCreationProgress.Complete) {
