@@ -750,4 +750,60 @@ func TestRound15Wave1ASecuritySideDoorsAndGroupCallHash(t *testing.T) {
 	}); !tgerr.Is(err, "USER_ID_INVALID") {
 		t.Fatalf("P1 REGRESSION: phone.requestCall(stranger hash=0) expected USER_ID_INVALID, got %v", err)
 	}
+
+	// 6. P0: account.setPrivacy must NOT accept/echo stranger AccessHash=0 in AllowUsers/DisallowUsers
+	privZeroRes, err := callRPC(t, gw, sAlice, &tg.AccountSetPrivacyRequest{
+		Key: &tg.InputPrivacyKeyPhoneNumber{},
+		Rules: []tg.InputPrivacyRuleClass{
+			&tg.InputPrivacyValueAllowUsers{Users: []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: 0}}},
+			&tg.InputPrivacyValueDisallowUsers{Users: []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: 0}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("account.setPrivacy(hash=0): %v", err)
+	}
+	if pr, ok := privZeroRes.(*tg.AccountPrivacyRules); !ok || len(pr.Users) != 0 {
+		t.Fatalf("P0 REGRESSION: account.setPrivacy(stranger hash=0) leaked users: %+v", privZeroRes)
+	}
+	// Valid hash succeeds and echoes bob
+	privValidRes, err := callRPC(t, gw, sAlice, &tg.AccountSetPrivacyRequest{
+		Key: &tg.InputPrivacyKeyPhoneNumber{},
+		Rules: []tg.InputPrivacyRuleClass{
+			&tg.InputPrivacyValueAllowUsers{Users: []tg.InputUserClass{&tg.InputUser{UserID: bobTGID, AccessHash: bobHash}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("account.setPrivacy(valid hash): %v", err)
+	}
+	if pr, ok := privValidRes.(*tg.AccountPrivacyRules); !ok || len(pr.Users) != 1 {
+		t.Fatalf("account.setPrivacy(valid hash) expected 1 user, got %+v", privValidRes)
+	}
+
+	// 7. P2: authorizePeerPhotoLocation rejects stranger AccessHash=0 and blocked caller
+	bobAvatar := "/api/v1/media/avatar_bob_r15"
+	_, _ = st.UpdateUserProfile(ctx, bob.UID, nil, nil, &bobAvatar, nil)
+	if _, err := gw.authorizePeerPhotoLocation(ctx, alice.UID, &tg.InputPeerUser{UserID: bobTGID, AccessHash: 0}, 0); err == nil {
+		t.Fatal("P2 REGRESSION: authorizePeerPhotoLocation allowed stranger AccessHash=0")
+	}
+	_ = st.BlockUser(ctx, bob.UID, alice.UID)
+	if _, err := gw.authorizePeerPhotoLocation(ctx, alice.UID, &tg.InputPeerUser{UserID: bobTGID, AccessHash: bobHash}, 0); err == nil {
+		t.Fatal("P2 REGRESSION: authorizePeerPhotoLocation allowed blocked viewer")
+	}
+	_ = st.UnblockUser(ctx, bob.UID, alice.UID)
+	if fid, err := gw.authorizePeerPhotoLocation(ctx, alice.UID, &tg.InputPeerUser{UserID: bobTGID, AccessHash: bobHash}, 0); err != nil || fid != "avatar_bob_r15" {
+		t.Fatalf("authorizePeerPhotoLocation(valid unblocked) got fid=%q err=%v", fid, err)
+	}
+
+	// 8. P2: channels.editAdmin & messages.hideChatJoinRequest enforce checkUserAccessHash
+	if _, err := callRPC(t, gw, sAlice, &tg.ChannelsEditAdminRequest{
+		Channel: inCh, UserID: &tg.InputUser{UserID: bobTGID, AccessHash: 0}, AdminRights: tg.ChatAdminRights{PinMessages: true},
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P2 REGRESSION: editAdmin(stranger hash=0) expected USER_ID_INVALID, got %v", err)
+	}
+	if _, err := callRPC(t, gw, sAlice, &tg.MessagesHideChatJoinRequestRequest{
+		Peer: &tg.InputPeerChannel{ChannelID: createdCh.ID, AccessHash: createdCh.AccessHash},
+		UserID: &tg.InputUser{UserID: bobTGID, AccessHash: 0}, Approved: true,
+	}); !tgerr.Is(err, "USER_ID_INVALID") {
+		t.Fatalf("P2 REGRESSION: hideChatJoinRequest(stranger hash=0) expected USER_ID_INVALID, got %v", err)
+	}
 }

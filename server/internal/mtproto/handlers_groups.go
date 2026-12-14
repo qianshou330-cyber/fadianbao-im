@@ -882,16 +882,8 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !isTopAuth && !g.hasGroupAdminRight(r.ctx, grp, me, "add_admins") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
-		var targetUID string
-		switch iu := req.UserID.(type) {
-		case *tg.InputUser:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		case *tg.InputUserFromMessage:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		case *tg.InputUserSelf:
-			targetUID = me.UID
-		}
-		if targetUID == "" {
+		targetUID, _, uErr := g.checkUserAccessHash(r.ctx, me, req.UserID)
+		if uErr != nil || targetUID == "" {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		if targetUID == grp.OwnerUID && !isTopAuth {
@@ -1809,14 +1801,8 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isGroupManager(r.ctx, grp, me) {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
-		var targetUID string
-		switch iu := req.UserID.(type) {
-		case *tg.InputUser:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		case *tg.InputUserFromMessage:
-			targetUID = g.idMap.ResolveUserUID(r.ctx, g.store, iu.UserID)
-		}
-		if targetUID == "" {
+		targetUID, _, uErr := g.checkUserAccessHash(r.ctx, me, req.UserID)
+		if uErr != nil || targetUID == "" {
 			return nil, true, tgerr.New(400, "USER_ID_INVALID")
 		}
 		if err := g.store.ReviewGroupJoinRequest(r.ctx, grp.GroupID, targetUID, me.UID, req.Approved); err != nil {

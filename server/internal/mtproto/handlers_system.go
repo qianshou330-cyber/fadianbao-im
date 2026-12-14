@@ -109,8 +109,11 @@ func (g *Gateway) tgPrivacyRulesFromModel(ctx context.Context, rule models.Priva
 	return out, users
 }
 
-func (g *Gateway) modelPrivacyRuleFromTG(ctx context.Context, rules []tg.InputPrivacyRuleClass) models.PrivacyRule {
+func (g *Gateway) modelPrivacyRuleFromTG(ctx context.Context, me *models.User, rules []tg.InputPrivacyRuleClass) models.PrivacyRule {
+	const maxPrivacyUsersPerRule = 200
 	res := models.PrivacyRule{Visibility: "everybody"}
+	seenAllow := map[string]struct{}{}
+	seenBlock := map[string]struct{}{}
 	for _, r := range rules {
 		switch v := r.(type) {
 		case *tg.InputPrivacyValueAllowAll:
@@ -123,16 +126,24 @@ func (g *Gateway) modelPrivacyRuleFromTG(ctx context.Context, rules []tg.InputPr
 			}
 		case *tg.InputPrivacyValueAllowUsers:
 			for _, in := range v.Users {
-				if iu, ok := in.(*tg.InputUser); ok {
-					if uid := g.idMap.ResolveUserUID(ctx, g.store, iu.UserID); uid != "" {
+				if len(res.AllowUserIDs) >= maxPrivacyUsersPerRule {
+					break
+				}
+				if uid, _, err := g.checkUserAccessHash(ctx, me, in); err == nil && uid != "" {
+					if _, dup := seenAllow[uid]; !dup {
+						seenAllow[uid] = struct{}{}
 						res.AllowUserIDs = append(res.AllowUserIDs, uid)
 					}
 				}
 			}
 		case *tg.InputPrivacyValueDisallowUsers:
 			for _, in := range v.Users {
-				if iu, ok := in.(*tg.InputUser); ok {
-					if uid := g.idMap.ResolveUserUID(ctx, g.store, iu.UserID); uid != "" {
+				if len(res.BlockUserIDs) >= maxPrivacyUsersPerRule {
+					break
+				}
+				if uid, _, err := g.checkUserAccessHash(ctx, me, in); err == nil && uid != "" {
+					if _, dup := seenBlock[uid]; !dup {
+						seenBlock[uid] = struct{}{}
 						res.BlockUserIDs = append(res.BlockUserIDs, uid)
 					}
 				}
@@ -650,7 +661,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		rule := g.modelPrivacyRuleFromTG(r.ctx, req.Rules)
+		rule := g.modelPrivacyRuleFromTG(r.ctx, me, req.Rules)
 		_ = g.store.SetUserPrivacyRule(r.ctx, me.UID, privacyKeyName(req.Key), rule)
 		g.invalidateUserPrivacyCache(me.UID)
 		tgRules, users := g.tgPrivacyRulesFromModel(r.ctx, rule, me.UID)

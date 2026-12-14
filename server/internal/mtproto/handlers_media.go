@@ -1923,9 +1923,18 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		return valid[0], nil
 	}
 
+	var viewerUser *models.User
+	if viewerUID != "" {
+		viewerUser, _ = g.store.GetUserByUID(ctx, viewerUID)
+	}
+	viewerIsAdmin := viewerUser != nil && models.IsAdminRole(viewerUser.Role)
+
 	authorizeUserByTGID := func(userID int64) (string, error) {
 		uid := g.idMap.ResolveUserUID(ctx, g.store, userID)
 		if uid == "" {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		if !viewerIsAdmin && viewerUID != "" && uid != viewerUID && g.store.IsBlocked(ctx, uid, viewerUID) {
 			return "", tgerr.New(404, "FILE_ID_INVALID")
 		}
 		u, err := g.store.GetUserByUID(ctx, uid)
@@ -1963,8 +1972,8 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		if viewerUID == "" {
 			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
-		u, err := g.store.GetUserByUID(ctx, viewerUID)
-		if err != nil || u == nil {
+		u := viewerUser
+		if u == nil {
 			return "", tgerr.New(404, "FILE_ID_INVALID")
 		}
 		allowed := []string{extractMediaFileIDFromURL(u.AvatarURL)}
@@ -1979,7 +1988,7 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		if viewerUID == "" {
 			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
-		if p.AccessHash != 0 && p.AccessHash != g.idMap.AccessHash("user", p.UserID) {
+		if _, _, err := g.checkPeerUserAccessHash(ctx, viewerUser, p); err != nil {
 			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
 		}
 		return authorizeUserByTGID(p.UserID)
@@ -1988,15 +1997,8 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 		if viewerUID == "" {
 			return "", tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
-		// Verify caller can access the referenced source chat before resolving sender's avatar.
-		if p.Peer != nil {
-			if viewerUser, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && viewerUser != nil {
-				if rp, rErr := g.resolveInputPeer(ctx, viewerUser, p.Peer); rErr == nil && rp != nil && rp.ChannelType == models.ChannelTypeGroup {
-					if !g.canAccessChannel(ctx, viewerUID, rp.ChannelKey, models.ChannelTypeGroup) {
-						return "", tgerr.New(403, "CHANNEL_PRIVATE")
-					}
-				}
-			}
+		if _, _, err := g.checkPeerUserAccessHash(ctx, viewerUser, p); err != nil {
+			return "", tgerr.New(400, "FILE_REFERENCE_INVALID")
 		}
 		return authorizeUserByTGID(p.UserID)
 

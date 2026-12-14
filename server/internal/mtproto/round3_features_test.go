@@ -777,7 +777,7 @@ func TestRound3TierAFeaturesA1A2A3A5(t *testing.T) {
 	}
 	admTGID := gw.idMap.UserID(ctx, st, uAdmin.UID)
 	if _, err := callRPC(t, gw, sess1, &tg.MessagesHideChatJoinRequestRequest{
-		Peer: chPeer, UserID: &tg.InputUser{UserID: admTGID}, Approved: true,
+		Peer: chPeer, UserID: &tg.InputUser{UserID: admTGID, AccessHash: gw.idMap.AccessHash("user", admTGID)}, Approved: true,
 	}); err != nil {
 		t.Fatalf("MessagesHideChatJoinRequest failed: %v", err)
 	}
