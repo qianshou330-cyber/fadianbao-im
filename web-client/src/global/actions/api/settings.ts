@@ -286,6 +286,11 @@ addActionHandler('uploadWallpaper', async (global, actions, payload): Promise<vo
   const file = payload;
   const previewBlobUrl = URL.createObjectURL(file);
 
+  const prevUploading = global.settings.loadedWallpapers?.find((w) => w.slug === UPLOADING_WALLPAPER_SLUG);
+  if (prevUploading?.document?.previewBlobUrl?.startsWith('blob:')) {
+    URL.revokeObjectURL(prevUploading.document.previewBlobUrl);
+  }
+
   global = {
     ...global,
     settings: {
@@ -301,14 +306,47 @@ addActionHandler('uploadWallpaper', async (global, actions, payload): Promise<vo
             previewBlobUrl,
           },
         },
-        ...(global.settings.loadedWallpapers || []),
+        ...(global.settings.loadedWallpapers || []).filter((w) => w.slug !== UPLOADING_WALLPAPER_SLUG),
       ],
     },
   };
   setGlobal(global);
 
-  const result = await callApi('uploadWallpaper', file);
+  let result;
+  try {
+    result = await callApi('uploadWallpaper', file);
+  } catch {
+    URL.revokeObjectURL(previewBlobUrl);
+    global = getGlobal();
+    if (global.settings.loadedWallpapers) {
+      global = {
+        ...global,
+        settings: {
+          ...global.settings,
+          loadedWallpapers: global.settings.loadedWallpapers.filter(
+            (w) => w.document?.previewBlobUrl !== previewBlobUrl,
+          ),
+        },
+      };
+      setGlobal(global);
+    }
+    return;
+  }
   if (!result) {
+    URL.revokeObjectURL(previewBlobUrl);
+    global = getGlobal();
+    if (global.settings.loadedWallpapers) {
+      global = {
+        ...global,
+        settings: {
+          ...global.settings,
+          loadedWallpapers: global.settings.loadedWallpapers.filter(
+            (w) => w.document?.previewBlobUrl !== previewBlobUrl,
+          ),
+        },
+      };
+      setGlobal(global);
+    }
     return;
   }
 
@@ -316,11 +354,18 @@ addActionHandler('uploadWallpaper', async (global, actions, payload): Promise<vo
 
   global = getGlobal();
   if (!global.settings.loadedWallpapers) {
+    URL.revokeObjectURL(previewBlobUrl);
     return;
   }
 
   const firstWallpaper = global.settings.loadedWallpapers[0];
-  if (!firstWallpaper || firstWallpaper.slug !== UPLOADING_WALLPAPER_SLUG || !wallpaper.document) {
+  if (
+    !firstWallpaper
+    || firstWallpaper.slug !== UPLOADING_WALLPAPER_SLUG
+    || firstWallpaper.document?.previewBlobUrl !== previewBlobUrl
+    || !wallpaper.document
+  ) {
+    URL.revokeObjectURL(previewBlobUrl);
     return;
   }
 

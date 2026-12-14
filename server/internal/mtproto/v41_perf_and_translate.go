@@ -19,7 +19,7 @@ const (
 	mtMediaCacheCapacity      = 50000
 	connMediaWorkerPoolSize   = 6
 	uploadSweepIntervalSec    = 60
-	uploadStaleMaxAge         = 15 * time.Minute
+	uploadStaleMaxAge         = 60 * time.Minute
 )
 
 // mtMediaMetaCache is a 50,000-entry O(1) LRU cache for MediaFile metadata so

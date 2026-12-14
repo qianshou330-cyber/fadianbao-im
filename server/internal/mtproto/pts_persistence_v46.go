@@ -134,14 +134,18 @@ func (g *Gateway) handleDestroyAuthKey(r *reqCtx) error {
 		}
 	}
 	g.mu.Lock()
-	delete(g.authKeys, authKeyID)
+	g.deleteAuthKeyLocked(authKeyID)
 	if permID != 0 {
-		delete(g.authKeys, permID)
-		for k, ent := range g.authKeys {
-			if ent != nil && ent.PermAuthKeyID == permID {
-				delete(g.authKeys, k)
+		if siblings := g.permAuthKeys[permID]; siblings != nil {
+			sibList := make([]int64, 0, len(siblings))
+			for k := range siblings {
+				sibList = append(sibList, k)
+			}
+			for _, k := range sibList {
+				g.deleteAuthKeyLocked(k)
 			}
 		}
+		g.deleteAuthKeyLocked(permID)
 	}
 	g.mu.Unlock()
 	if permID != 0 || dbSid != "" {
@@ -371,16 +375,15 @@ func userPtsScope(uid string) string    { return "u:" + uid }
 func channelPtsScope(gid string) string { return "c:" + gid }
 
 func (g *Gateway) seedScopePts(scopeKey string) int64 {
-	base := g.ptsBaseline()
 	if g.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		persisted, err := g.store.GetMTProtoPtsState(ctx, scopeKey)
 		cancel()
-		if err == nil && persisted > base {
-			base = persisted
+		if err == nil && persisted > 0 {
+			return persisted
 		}
 	}
-	return base
+	return defaultInitialPts
 }
 
 func (g *Gateway) maybePrunePtsLogAsync() {
@@ -737,11 +740,11 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 		entries = entries[:pageLimit]
 	}
 
-	// P0-2: NEVER pass req.Pts into ListChannelMessagesAfterTGID (PTS and tg_msg_id are distinct namespaces).
-	// If req.Pts is older than the pruned mtproto_pts_log floor, return UpdatesDifferenceTooLong so the client resyncs cleanly.
-	if len(entries) > 0 && floorErr == nil && logCount > 0 {
+	// P0-2 / v4.6.5: NEVER pass req.Pts into ListChannelMessagesAfterTGID (PTS and tg_msg_id are distinct namespaces).
+	// Only treat as pruned-floor gap when pts_log actually reached pruning capacity (logCount >= ptsLogKeepPerScope).
+	if len(entries) > 0 && floorErr == nil && logCount >= ptsLogKeepPerScope {
 		firstCount := int64(maxInt(entries[0].PtsCount, 1))
-		if minPts > g.ptsBaseline()+firstCount && int64(req.Pts) < minPts-firstCount {
+		if minPts > defaultInitialPts+firstCount && int64(req.Pts) < minPts-firstCount {
 			return &tg.UpdatesDifferenceTooLong{Pts: curPts}
 		}
 	}
@@ -799,10 +802,10 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 					if g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
 						continue
 					}
-					m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+					m, us, cs := g.mapAuditMessageClass(ctx, audit, me.UID)
 					newMsgs = append(newMsgs, m)
 					collectUsersAndChats(userMap, chatMap, us, cs)
-					g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+					g.ensureMessageClassPeersPopulated(ctx, me.UID, m, userMap, chatMap)
 				}
 			}
 		case "edit_message":
@@ -825,14 +828,14 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 						}
 						continue
 					}
-					m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+					m, us, cs := g.mapAuditMessageClass(ctx, audit, me.UID)
 					otherUpds = append(otherUpds, &tg.UpdateEditMessage{
 						Message:  m,
 						Pts:      int(e.Pts),
 						PtsCount: ptsCount,
 					})
 					collectUsersAndChats(userMap, chatMap, us, cs)
-					g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+					g.ensureMessageClassPeersPopulated(ctx, me.UID, m, userMap, chatMap)
 				}
 			}
 		case "delete_messages":
@@ -1009,14 +1012,14 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 	hiddenCache := make(map[string]map[string]struct{}, 1)
 	clearCache := make(map[string]*time.Time, 1)
 
-	// Try exact pts_log replay first; check for pruned-floor gap!
+	// Try exact pts_log replay first; check for pruned-floor gap only when logCount >= ptsLogKeepPerScope!
 	scopeKey := channelPtsScope(gid)
 	entries, err := g.store.ListMTProtoPtsLog(ctx, scopeKey, int64(req.Pts), limit+1)
 	minPts, logCount, floorErr := g.store.GetMTProtoPtsLogFloor(ctx, scopeKey)
 	hasLogGap := false
-	if err == nil && len(entries) > 0 && floorErr == nil && logCount > 0 {
+	if err == nil && len(entries) > 0 && floorErr == nil && logCount >= ptsLogKeepPerScope {
 		firstCount := int64(maxInt(entries[0].PtsCount, 1))
-		if minPts > g.ptsBaseline()+firstCount && int64(req.Pts) < minPts-firstCount {
+		if minPts > defaultInitialPts+firstCount && int64(req.Pts) < minPts-firstCount {
 			hasLogGap = true
 		}
 	}
@@ -1048,11 +1051,12 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 						if g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
 							continue
 						}
-						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
-						if msgInRanges(m.ID, ranges) {
+						m, us, cs := g.mapAuditMessageClass(ctx, audit, me.UID)
+						mID, _ := msgClassIDAndDate(m)
+						if msgInRanges(mID, ranges) {
 							newMsgs = append(newMsgs, m)
 							collectUsersAndChats(userMap, chatMap, us, cs)
-							g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+							g.ensureMessageClassPeersPopulated(ctx, me.UID, m, userMap, chatMap)
 						}
 					}
 				}
@@ -1077,15 +1081,16 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 							}
 							continue
 						}
-						m, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
-						if msgInRanges(m.ID, ranges) {
+						m, us, cs := g.mapAuditMessageClass(ctx, audit, me.UID)
+						mID, _ := msgClassIDAndDate(m)
+						if msgInRanges(mID, ranges) {
 							otherUpds = append(otherUpds, &tg.UpdateEditChannelMessage{
 								Message:  m,
 								Pts:      int(e.Pts),
 								PtsCount: ptsCount,
 							})
 							collectUsersAndChats(userMap, chatMap, us, cs)
-							g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+							g.ensureMessageClassPeersPopulated(ctx, me.UID, m, userMap, chatMap)
 						}
 					}
 				}
@@ -1162,16 +1167,17 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 		if recent[i].IsRecalled && !retainRecalled {
 			continue
 		}
-		m, us, cs := g.mapAuditMessage(ctx, &recent[i], me.UID)
-		if topMsgID == 0 && m.ID > topMsgID {
-			topMsgID = m.ID
+		m, us, cs := g.mapAuditMessageClass(ctx, &recent[i], me.UID)
+		mID, _ := msgClassIDAndDate(m)
+		if topMsgID == 0 && mID > topMsgID {
+			topMsgID = mID
 		}
-		if !msgInRanges(m.ID, ranges) {
+		if !msgInRanges(mID, ranges) {
 			continue
 		}
 		topMsgs = append(topMsgs, m)
 		collectUsersAndChats(userMap, chatMap, us, cs)
-		g.ensureMessagePeersPopulated(ctx, me.UID, m, userMap, chatMap)
+		g.ensureMessageClassPeersPopulated(ctx, me.UID, m, userMap, chatMap)
 	}
 	summary := g.loadChannelDialogSummary(ctx, me, gid)
 	dlg := g.buildTGDialog(&tg.PeerChannel{ChannelID: ch.ChannelID}, topMsgID, summary, true, gid, false)

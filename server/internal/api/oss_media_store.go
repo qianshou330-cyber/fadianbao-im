@@ -780,6 +780,11 @@ func (m *MediaObjectStore) DownloadToLocalCache(ctx context.Context, relKey, abs
 // TriggerLocalCacheBackfill schedules a bounded, deduplicated (singleflight + 8-slot semaphore) background
 // download from OSS to the local SSD hot cache so concurrent requests never trigger thundering herds.
 func (m *MediaObjectStore) TriggerLocalCacheBackfill(relKey, absPath string) bool {
+	return m.TriggerLocalCacheBackfillWithCallback(relKey, absPath, nil)
+}
+
+// TriggerLocalCacheBackfillWithCallback runs TriggerLocalCacheBackfill and invokes onSuccess if the file was written locally.
+func (m *MediaObjectStore) TriggerLocalCacheBackfillWithCallback(relKey, absPath string, onSuccess func()) bool {
 	if m == nil || m.cfg == nil || strings.TrimSpace(relKey) == "" || strings.TrimSpace(absPath) == "" {
 		return false
 	}
@@ -813,7 +818,9 @@ func (m *MediaObjectStore) TriggerLocalCacheBackfill(relKey, absPath string) boo
 		}()
 		bctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		_ = m.DownloadToLocalCache(bctx, rk, ap)
+		if err := m.DownloadToLocalCache(bctx, rk, ap); err == nil && onSuccess != nil {
+			onSuccess()
+		}
 	}(relKey, absPath)
 	return true
 }
@@ -1184,19 +1191,31 @@ func (s *Server) EvictOldLocalMediaCache(ctx context.Context, maxAge time.Durati
 		if !mf.OSSSynced {
 			return
 		}
+		allEvicted := true
 		for _, k := range mediaKeysForOSS(&mf) {
-			if refs, err := s.store.CountMediaStorageKeyRefs(ctx, k.relKey, mf.FileID); err != nil || refs > 0 {
+			if refs, err := s.store.CountMediaStorageKeyRefs(ctx, k.relKey, mf.FileID); err != nil {
+				allEvicted = false
+				continue
+			} else if refs > 0 {
 				continue
 			}
 			abs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(k.relKey))
 			st, err := os.Stat(abs)
 			if err != nil {
+				if !os.IsNotExist(err) {
+					allEvicted = false
+				}
 				continue
 			}
-			if os.Remove(abs) == nil {
+			if remErr := os.Remove(abs); remErr == nil {
 				evictedFiles++
 				freedBytes += st.Size()
+			} else if !os.IsNotExist(remErr) {
+				allEvicted = false
 			}
+		}
+		if allEvicted {
+			_ = s.store.MarkMediaLocalEvicted(ctx, mf.FileID, true)
 		}
 	}
 

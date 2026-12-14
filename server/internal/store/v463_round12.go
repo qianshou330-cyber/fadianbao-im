@@ -31,7 +31,7 @@ func (m *MemoryStore) ListOSSSyncedMediaFilesOlderThan(_ context.Context, cutoff
 	defer m.mu.RUnlock()
 	out := make([]models.MediaFile, 0)
 	for _, mf := range m.mediaFiles {
-		if mf == nil || !mf.OSSSynced {
+		if mf == nil || !mf.OSSSynced || mf.LocalEvicted {
 			continue
 		}
 		if !cutoff.IsZero() && !mf.CreatedAt.Before(cutoff) {
@@ -206,10 +206,10 @@ func (s *PostgresStore) ListOSSSyncedMediaFilesOlderThan(ctx context.Context, cu
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256,''), storage_key,
 		       COALESCE(transcoded_key,''), COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
 		       COALESCE(thumb_size_bytes,0), COALESCE(preview_size_bytes,0), COALESCE(poster_size_bytes,0),
-		       COALESCE(oss_synced,FALSE), COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0),
+		       COALESCE(oss_synced,FALSE), COALESCE(local_evicted,FALSE), COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0),
 		       COALESCE(faststart_ready,FALSE), duration_ms, created_at
 		FROM media_files
-		WHERE oss_synced = TRUE AND ($1::timestamptz = to_timestamp(0) OR created_at < $1)
+		WHERE oss_synced = TRUE AND COALESCE(local_evicted, FALSE) = FALSE AND ($1::timestamptz = to_timestamp(0) OR created_at < $1)
 		ORDER BY created_at ASC
 		LIMIT $2
 	`, cutoffOrEpoch(cutoff), limit)
@@ -224,7 +224,7 @@ func (s *PostgresStore) ListOSSSyncedMediaFilesOlderThan(ctx context.Context, cu
 			&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
 			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
 			&mf.ThumbSizeBytes, &mf.PreviewSizeBytes, &mf.PosterSizeBytes,
-			&mf.OSSSynced, &mf.ThumbDataURI, &mf.Width, &mf.Height,
+			&mf.OSSSynced, &mf.LocalEvicted, &mf.ThumbDataURI, &mf.Width, &mf.Height,
 			&mf.FastStartReady, &mf.DurationMS, &mf.CreatedAt,
 		); err != nil {
 			return nil, err

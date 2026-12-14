@@ -21,8 +21,11 @@ import (
 )
 
 const (
-	dhExchangeStepTimeout = 1 * time.Minute
-	dhOfficialPrimeHex    = "C71CAEB9C6B1C9048E6C522F70F13F73980D40238E3E21C14934D037563D930F" +
+	dhExchangeTotalTimeout  = 15 * time.Second
+	dhExchangeStepTimeout   = 15 * time.Second
+	maxDHMsgsAckSkip        = 3
+	maxDHResPQRetries       = 2
+	dhOfficialPrimeHex      = "C71CAEB9C6B1C9048E6C522F70F13F73980D40238E3E21C14934D037563D930F" +
 		"48198A0AA7C14058229493D22530F4DBFA336F6E0AC925139543AED44CCE7C37" +
 		"20FD51F69458705AC68CD4FE6B6B13ABDC9746512969328454F18FAF8C595F64" +
 		"2477FE96BB2A941D5BCD1D4AC8CC49880708FA9B378E3C4F3A9060BEE67CF9A4" +
@@ -183,7 +186,11 @@ func writeDHUnencrypted(ctx context.Context, conn transport.Conn, b *bin.Buffer,
 }
 
 func readDHUnencrypted(ctx context.Context, conn transport.Conn, b *bin.Buffer, data bin.Decoder) error {
+	ackSkipped := 0
 	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		b.Reset()
 		rctx, cancel := context.WithTimeout(ctx, dhExchangeStepTimeout)
 		err := conn.Recv(rctx, b)
@@ -192,8 +199,12 @@ func readDHUnencrypted(ctx context.Context, conn transport.Conn, b *bin.Buffer, 
 			return err
 		}
 
-		// Skip unencrypted TL_msgs_ack sent by Android tgnet during DH exchange.
+		// Skip unencrypted TL_msgs_ack sent by Android tgnet during DH exchange (bounded to 3 consecutive).
 		if isUnencryptedMsgsAck(b.Buf) {
+			ackSkipped++
+			if ackSkipped > maxDHMsgsAckSkip {
+				return errors.New("too many unencrypted msgs_ack during DH exchange")
+			}
 			continue
 		}
 
@@ -215,6 +226,10 @@ func readDHUnencrypted(ctx context.Context, conn transport.Conn, b *bin.Buffer, 
 		}
 		b.ResetTo(msg.MessageData)
 		if id, err := b.PeekID(); err == nil && id == mt.MsgsAckTypeID {
+			ackSkipped++
+			if ackSkipped > maxDHMsgsAckSkip {
+				return errors.New("too many msgs_ack during DH exchange")
+			}
 			continue
 		}
 		return data.Decode(b)
@@ -247,6 +262,13 @@ func generateDHGA(g int, dhPrime *big.Int) (a, ga *big.Int, err error) {
 // with full compatibility across Windows tdesktop, Android tgnet (unencrypted
 // msgs_ack + negative media-temp DC IDs + random obfs2 DC bytes), and iOS MTProtoKit.
 func (g *Gateway) runServerDHExchange(ctx context.Context, conn transport.Conn, defaultDC int) (dhExchangeResult, error) {
+	return g.runServerDHExchangeForIP(ctx, conn, defaultDC, "")
+}
+
+func (g *Gateway) runServerDHExchangeForIP(ctx context.Context, conn transport.Conn, defaultDC int, clientIP string) (dhExchangeResult, error) {
+	dhCtx, dhCancel := context.WithTimeout(ctx, dhExchangeTotalTimeout)
+	defer dhCancel()
+
 	wrapKeyNotFound := func(err error) error {
 		return &exchange.ServerExchangeError{Code: codec.CodeAuthKeyNotFound, Err: err}
 	}
@@ -254,7 +276,7 @@ func (g *Gateway) runServerDHExchange(ctx context.Context, conn transport.Conn, 
 
 	var req dhReqPQ
 	b := new(bin.Buffer)
-	if err := readDHUnencrypted(ctx, conn, b, &req); err != nil {
+	if err := readDHUnencrypted(dhCtx, conn, b, &req); err != nil {
 		return dhExchangeResult{}, err
 	}
 
@@ -263,9 +285,10 @@ func (g *Gateway) runServerDHExchange(ctx context.Context, conn transport.Conn, 
 		return dhExchangeResult{}, fmt.Errorf("generate server nonce: %w", err)
 	}
 	pq := big.NewInt(0x17ED48941A08F981)
+	retries := 0
 
 SendResPQ:
-	if err := writeDHUnencrypted(ctx, conn, b, &mt.ResPQ{
+	if err := writeDHUnencrypted(dhCtx, conn, b, &mt.ResPQ{
 		Pq:          pq.Bytes(),
 		Nonce:       req.Nonce,
 		ServerNonce: serverNonce,
@@ -277,11 +300,15 @@ SendResPQ:
 	}
 
 	var dhParams dhReqOrDH
-	if err := readDHUnencrypted(ctx, conn, b, &dhParams); err != nil {
+	if err := readDHUnencrypted(dhCtx, conn, b, &dhParams); err != nil {
 		return dhExchangeResult{}, err
 	}
 	switch dhParams.Type {
 	case mt.ReqPqRequestTypeID, mt.ReqPqMultiRequestTypeID:
+		retries++
+		if retries > maxDHResPQRetries || (clientIP != "" && !g.allowDHExchange(clientIP)) {
+			return dhExchangeResult{}, errors.New("dh exchange retry limit exceeded")
+		}
 		req = dhParams.Req
 		goto SendResPQ
 	}
@@ -367,7 +394,7 @@ SendResPQ:
 		return dhExchangeResult{}, err
 	}
 
-	if err := writeDHUnencrypted(ctx, conn, b, &mt.ServerDHParamsOk{
+	if err := writeDHUnencrypted(dhCtx, conn, b, &mt.ServerDHParamsOk{
 		Nonce:           req.Nonce,
 		ServerNonce:     serverNonce,
 		EncryptedAnswer: answer,
@@ -376,11 +403,15 @@ SendResPQ:
 	}
 
 	var nextMsg dhReqOrSetClient
-	if err := readDHUnencrypted(ctx, conn, b, &nextMsg); err != nil {
+	if err := readDHUnencrypted(dhCtx, conn, b, &nextMsg); err != nil {
 		return dhExchangeResult{}, err
 	}
 	switch nextMsg.Type {
 	case mt.ReqPqRequestTypeID, mt.ReqPqMultiRequestTypeID:
+		retries++
+		if retries > maxDHResPQRetries || (clientIP != "" && !g.allowDHExchange(clientIP)) {
+			return dhExchangeResult{}, errors.New("dh exchange retry limit exceeded")
+		}
 		req = nextMsg.Req
 		goto SendResPQ
 	}
@@ -408,7 +439,7 @@ SendResPQ:
 		return dhExchangeResult{}, wrapKeyNotFound(errors.New("auth_key is too big"))
 	}
 
-	if err := writeDHUnencrypted(ctx, conn, b, &mt.DhGenOk{
+	if err := writeDHUnencrypted(dhCtx, conn, b, &mt.DhGenOk{
 		Nonce:         req.Nonce,
 		ServerNonce:   serverNonce,
 		NewNonceHash1: crypto.NonceHash1(innerData.NewNonce, authKey),

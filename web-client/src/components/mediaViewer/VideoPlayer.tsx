@@ -204,7 +204,45 @@ const VideoPlayer = ({
   const {
     isReady, isBuffered, bufferedRanges, bufferingHandlers, bufferedProgress,
   } = useBuffering();
-  const isUnsupported = useUnsupportedMedia(videoRef, undefined, !url);
+  const hasLoadedFirstFrameRef = useRef(false);
+
+  const canReportUnsupported = useLastCallback(() => {
+    const currentUrl = effectiveUrl || '';
+    if (!currentUrl || !/^https?:\/\//i.test(currentUrl)) return true;
+    const candidates = buildMediaCdnFallbackUrls(url || currentUrl);
+    return !candidates.some((cand) => cand !== currentUrl && !triedUrlsRef.current.has(cand));
+  });
+
+  const isUnsupported = useUnsupportedMedia(
+    videoRef,
+    undefined,
+    !effectiveUrl,
+    effectiveUrl,
+    canReportUnsupported,
+  );
+
+  // 9s first-frame watchdog for direct HTTP/HTTPS <video> streams to auto-failover on silent packet drop
+  useEffect(() => {
+    hasLoadedFirstFrameRef.current = false;
+    if (!isMediaViewerOpen || !effectiveUrl || !/^https?:\/\//i.test(effectiveUrl)) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      const video = videoRef.current;
+      if (hasLoadedFirstFrameRef.current || (video && video.readyState >= MIN_READY_STATE)) {
+        return;
+      }
+      recordMediaCdnFailure(effectiveUrl, 'video_first_frame_timeout');
+      triedUrlsRef.current.add(effectiveUrl);
+      const candidates = buildMediaCdnFallbackUrls(url || effectiveUrl);
+      const nextUrl = candidates.find((cand) => !triedUrlsRef.current.has(cand));
+      if (nextUrl) {
+        triedUrlsRef.current.add(nextUrl);
+        setFallbackUrl(nextUrl);
+      }
+    }, 9000);
+    return () => window.clearTimeout(timer);
+  }, [isMediaViewerOpen, effectiveUrl, url]);
 
   const {
     shouldRender: shouldRenderSpinner,
@@ -229,13 +267,13 @@ const VideoPlayer = ({
   useEffect(() => {
     if (noPlay || !isMediaViewerOpen || isUnsupported) {
       videoRef.current!.pause();
-    } else if (url && !IS_TOUCH_ENV) {
-      // Chrome does not automatically start playing when `url` becomes available (even with `autoPlay`),
+    } else if (effectiveUrl && !IS_TOUCH_ENV) {
+      // Chrome does not automatically start playing when `effectiveUrl` becomes available (even with `autoPlay`),
       // so we force it here. Contrary, iOS does not allow to call `play` without mouse event,
       // so we need to use `autoPlay` instead to allow pre-buffering.
       safePlay(videoRef.current!);
     }
-  }, [noPlay, isMediaViewerOpen, url, setMediaViewerMuted, isUnsupported]);
+  }, [noPlay, isMediaViewerOpen, effectiveUrl, setMediaViewerMuted, isUnsupported]);
 
   useEffect(() => {
     videoRef.current!.volume = volume;
@@ -360,11 +398,19 @@ const VideoPlayer = ({
   }, [togglePlayState, isMediaViewerOpen, isFullscreen, isInPictureInPicture, setCurrentTime, toggleControls]);
 
   const handleLoadedMetadata = useLastCallback(() => {
+    hasLoadedFirstFrameRef.current = true;
     const { videoWidth: width, videoHeight: height } = videoRef.current!;
     if (effectiveUrl && /^https?:\/\//i.test(effectiveUrl)) {
       recordMediaCdnSuccess(effectiveUrl);
     }
     if (width && height) onVideoSizeLoad?.({ width, height });
+  });
+
+  const handleLoadedData = useLastCallback(() => {
+    hasLoadedFirstFrameRef.current = true;
+    if (effectiveUrl && /^https?:\/\//i.test(effectiveUrl)) {
+      recordMediaCdnSuccess(effectiveUrl);
+    }
   });
 
   const handleVideoError = useLastCallback(() => {
@@ -421,6 +467,10 @@ const VideoPlayer = ({
           onDoubleClick={!IS_TOUCH_ENV ? handleFullscreenChange : undefined}
 
           {...bufferingHandlers}
+          onLoadedData={(e) => {
+            handleLoadedData();
+            bufferingHandlers.onLoadedData(e);
+          }}
           onPause={(e) => {
             setIsPlaying(false);
             bufferingHandlers.onPause(e);

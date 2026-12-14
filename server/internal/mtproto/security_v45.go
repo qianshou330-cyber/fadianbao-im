@@ -124,6 +124,45 @@ func (g *Gateway) acquireConnSlot(ip string) bool {
 	return true
 }
 
+// acquirePreHandshakeSlot reserves the global slot immediately on TCP accept, and reserves
+// an IP slot immediately for non-proxy peers (trusted proxies defer IP accounting until PROXY v2
+// yields the real client IP, then call migrateConnSlot).
+func (g *Gateway) acquirePreHandshakeSlot(rawIP string, isTrustedProxy bool) (trackedIP string, ok bool) {
+	ip := rawIP
+	if isTrustedProxy {
+		ip = ""
+	}
+	if !g.acquireConnSlot(ip) {
+		return "", false
+	}
+	return ip, true
+}
+
+// migrateConnSlot transfers an already-acquired connection's per-IP slot from oldIP to newIP
+// (keeping the global activeConns slot untouched). If newIP exceeds maxConnsPerIP, oldIP is
+// untouched and ok is false so the caller's deferred releaseConnSlot(oldIP) cleans up cleanly.
+func (g *Gateway) migrateConnSlot(oldIP, newIP string) bool {
+	if oldIP == newIP {
+		return true
+	}
+	g.connGuardMu.Lock()
+	defer g.connGuardMu.Unlock()
+	if newIP != "" && g.maxConnsPerIP > 0 && g.activeConnsByIP[newIP] >= g.maxConnsPerIP {
+		return false
+	}
+	if oldIP != "" {
+		if cur := g.activeConnsByIP[oldIP]; cur <= 1 {
+			delete(g.activeConnsByIP, oldIP)
+		} else {
+			g.activeConnsByIP[oldIP] = cur - 1
+		}
+	}
+	if newIP != "" {
+		g.activeConnsByIP[newIP]++
+	}
+	return true
+}
+
 func (g *Gateway) releaseConnSlot(ip string) {
 	g.connGuardMu.Lock()
 	defer g.connGuardMu.Unlock()
@@ -143,29 +182,9 @@ func (g *Gateway) allowDHExchange(ip string) bool {
 	if ip == "" {
 		return true
 	}
-	now := time.Now()
-	cutoff := now.Add(-time.Minute)
-	g.connGuardMu.Lock()
-	defer g.connGuardMu.Unlock()
-	if len(g.dhRateByIP) > 20000 {
-		for k, ts := range g.dhRateByIP {
-			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
-				delete(g.dhRateByIP, k)
-			}
-		}
+	if g.dhLimiter != nil {
+		return g.dhLimiter.Allow(ip, time.Minute, maxDHExchangesPerIPMin)
 	}
-	prev := g.dhRateByIP[ip]
-	kept := prev[:0]
-	for _, t := range prev {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) >= maxDHExchangesPerIPMin {
-		g.dhRateByIP[ip] = kept
-		return false
-	}
-	g.dhRateByIP[ip] = append(kept, now)
 	return true
 }
 
@@ -235,6 +254,9 @@ func (g *Gateway) permKeyForAuthKey(authKeyID int64) int64 {
 	}
 	g.mu.RLock()
 	e := g.authKeys[authKeyID]
+	if e == nil && g.unboundAuthKeys != nil {
+		e, _ = g.unboundAuthKeys.GetReadLocked(authKeyID)
+	}
 	g.mu.RUnlock()
 	if e != nil && e.PermAuthKeyID != 0 {
 		return e.PermAuthKeyID

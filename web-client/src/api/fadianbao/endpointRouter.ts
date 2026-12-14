@@ -635,7 +635,55 @@ export function swapUrlOrigin(rawUrl: string, newBaseUrl: string): string | unde
   }
 }
 
-export function buildMediaCdnFallbackUrls(rawUrl: string, baseUrl = getServerBaseUrl()): string[] {
+const MAX_OSS_MEDIA_FALLBACK_ENTRIES = 1500;
+const ossMediaOriginFallbackMap = new Map<string, string>();
+
+function extractOssMediaKey(urlOrPath: string): string {
+  if (!urlOrPath) return '';
+  if (/^\/oss-media\//i.test(urlOrPath)) {
+    return urlOrPath.split('?')[0];
+  }
+  try {
+    const parsed = new URL(urlOrPath, typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+    return /^\/oss-media\//i.test(parsed.pathname) ? parsed.pathname : '';
+  } catch {
+    return '';
+  }
+}
+
+export function isOssMediaPath(urlOrPath: string): boolean {
+  return Boolean(extractOssMediaKey(urlOrPath));
+}
+
+export function registerOssMediaFallback(ossUrlOrPath: string, fallbackApiUrl?: string): void {
+  const key = extractOssMediaKey(ossUrlOrPath);
+  const cleanFallback = String(fallbackApiUrl || '').trim();
+  if (!key || !cleanFallback || isOssMediaPath(cleanFallback)) return;
+  if (ossMediaOriginFallbackMap.has(key)) {
+    ossMediaOriginFallbackMap.delete(key);
+  }
+  ossMediaOriginFallbackMap.set(key, cleanFallback);
+  while (ossMediaOriginFallbackMap.size > MAX_OSS_MEDIA_FALLBACK_ENTRIES) {
+    const oldest = ossMediaOriginFallbackMap.keys().next().value;
+    if (oldest === undefined) break;
+    ossMediaOriginFallbackMap.delete(oldest);
+  }
+}
+
+export function getOssMediaFallback(ossUrlOrPath: string): string | undefined {
+  const key = extractOssMediaKey(ossUrlOrPath);
+  return key ? ossMediaOriginFallbackMap.get(key) : undefined;
+}
+
+export function clearOssMediaFallbacks(): void {
+  ossMediaOriginFallbackMap.clear();
+}
+
+export function buildMediaCdnFallbackUrls(
+  rawUrl: string,
+  baseUrl = getServerBaseUrl(),
+  explicitFallbackUrl?: string,
+): string[] {
   const out: string[] = [];
   const push = (u?: string) => {
     if (u && !out.includes(u)) out.push(u);
@@ -643,8 +691,9 @@ export function buildMediaCdnFallbackUrls(rawUrl: string, baseUrl = getServerBas
   if (!rawUrl) return out;
   try {
     const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
-    const isMediaPath = parsed.pathname.includes('/api/v1/media/') || parsed.pathname.includes('/oss-media/');
-    if (!isMediaPath) {
+    const isApiMedia = /^\/api\/v1\/media\//i.test(parsed.pathname);
+    const isOssMedia = /^\/oss-media\//i.test(parsed.pathname);
+    if (!isApiMedia && !isOssMedia) {
       push(rawUrl);
       return out;
     }
@@ -663,9 +712,28 @@ export function buildMediaCdnFallbackUrls(rawUrl: string, baseUrl = getServerBas
     if (!rawIsCdn && rawHost !== serverHost && !isMediaCdnHostTripped(rawHost)) {
       push(rawUrl);
     }
-    // Finally add origin fallback (keeping /api/v1/media/... path)
-    if (serverNorm && parsed.pathname.includes('/api/v1/media/')) {
+    // Finally add origin fallback:
+    // - For /api/v1/media/... rewrite to API origin.
+    // - For /oss-media/... NEVER rewrite to origin /oss-media/; instead fall back to retained /api/v1/media/<fid> URL!
+    if (isApiMedia && serverNorm) {
       push(swapUrlOrigin(rawUrl, serverNorm));
+    } else if (isOssMedia) {
+      const originFallback = explicitFallbackUrl || getOssMediaFallback(parsed.pathname);
+      if (originFallback && !isOssMediaPath(originFallback)) {
+        if (serverNorm) {
+          if (/^https?:\/\//i.test(originFallback)) {
+            push(swapUrlOrigin(originFallback, serverNorm) || originFallback);
+          } else if (originFallback.startsWith('/')) {
+            push(`${serverNorm}${originFallback}`);
+          } else {
+            push(`${serverNorm}/api/v1/media/${encodeURIComponent(originFallback)}`);
+          }
+        } else {
+          push(originFallback);
+        }
+      } else if (!out.length) {
+        push(rawUrl);
+      }
     } else if (!out.length) {
       push(rawUrl);
     }
@@ -675,50 +743,72 @@ export function buildMediaCdnFallbackUrls(rawUrl: string, baseUrl = getServerBas
   return out;
 }
 
-export function resolveMediaUrl(fileIdOrUrl: string, baseUrl = getServerBaseUrl()): string {
+export function resolveMediaUrl(
+  fileIdOrUrl: string,
+  baseUrl = getServerBaseUrl(),
+  fallbackApiUrl?: string,
+): string {
   if (!fileIdOrUrl) return '';
   if (fileIdOrUrl.startsWith('./') || fileIdOrUrl.startsWith('blob:') || fileIdOrUrl.startsWith('data:')) {
     return fileIdOrUrl;
   }
 
+  if (fallbackApiUrl && isOssMediaPath(fileIdOrUrl)) {
+    registerOssMediaFallback(fileIdOrUrl, fallbackApiUrl);
+  }
+
   const healthyCdnBase = getHealthyMediaCdnUrls()[0] || '';
-  const pickBaseForPath = (pathAndQuery: string) => {
+  const serverBase = normalizeBaseUrl(baseUrl);
+
+  const resolveOssFallback = (pathAndQuery: string, original?: string): string => {
+    if (healthyCdnBase) {
+      return `${healthyCdnBase}${pathAndQuery}`;
+    }
+    const retainedFallback = fallbackApiUrl || getOssMediaFallback(pathAndQuery);
+    if (retainedFallback && !isOssMediaPath(retainedFallback)) {
+      return resolveMediaUrl(retainedFallback, baseUrl);
+    }
+    // Never rewrite /oss-media/ onto API origin server
+    return original || pathAndQuery;
+  };
+
+  const resolvePath = (pathAndQuery: string, original?: string): string => {
+    if (/^\/oss-media\//i.test(pathAndQuery)) {
+      return resolveOssFallback(pathAndQuery, original);
+    }
     if (
       healthyCdnBase
-      && (pathAndQuery.startsWith('/api/v1/media/') || pathAndQuery.startsWith('/oss-media/'))
+      && /^\/api\/v1\/media\//i.test(pathAndQuery)
       && /[?&]sig=/.test(pathAndQuery)
     ) {
-      return healthyCdnBase;
+      return `${healthyCdnBase}${pathAndQuery}`;
     }
-    return normalizeBaseUrl(baseUrl);
+    return `${serverBase}${pathAndQuery}`;
   };
 
   if (/^https?:\/\//i.test(fileIdOrUrl)) {
     try {
       const parsed = new URL(fileIdOrUrl);
-      // If this CDN host is tripped by circuit breaker, immediately rewrite to next healthy CDN or origin
+      const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+      const isApiMedia = /^\/api\/v1\/media\//i.test(parsed.pathname);
+      const isOssMedia = /^\/oss-media\//i.test(parsed.pathname);
       if (!isLoopbackServerUrl(parsed.origin)) {
-        const pathAndQuery = `${parsed.pathname}${parsed.search}`;
-        if (
-          (parsed.pathname.startsWith('/api/v1/media/') || parsed.pathname.startsWith('/oss-media/'))
-          && isMediaCdnHostTripped(parsed.host)
-        ) {
-          return `${pickBaseForPath(pathAndQuery)}${pathAndQuery}`;
+        if ((isApiMedia || isOssMedia) && isMediaCdnHostTripped(parsed.host)) {
+          return resolvePath(pathAndQuery, fileIdOrUrl);
         }
         return fileIdOrUrl;
       }
-      const pathAndQuery = `${parsed.pathname}${parsed.search}`;
-      return `${pickBaseForPath(pathAndQuery)}${pathAndQuery}`;
+      return resolvePath(pathAndQuery, fileIdOrUrl);
     } catch {
       return fileIdOrUrl;
     }
   }
 
   if (fileIdOrUrl.startsWith('/')) {
-    return `${pickBaseForPath(fileIdOrUrl)}${fileIdOrUrl}`;
+    return resolvePath(fileIdOrUrl);
   }
 
-  return `${normalizeBaseUrl(baseUrl)}/api/v1/media/${encodeURIComponent(fileIdOrUrl)}`;
+  return `${serverBase}/api/v1/media/${encodeURIComponent(fileIdOrUrl)}`;
 }
 
 export async function probeServerHealth(url: string, timeoutMs = 5000): Promise<RouteHealthResult> {

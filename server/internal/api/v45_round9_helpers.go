@@ -594,6 +594,26 @@ func (s *Server) checkGroupSendRestrictions(ctx context.Context, claims *Claims,
 	return 0, ""
 }
 
+const maxSlowModeTrackedEntries = 10000
+
+func (s *Server) pruneSlowModeMapLocked(now time.Time) {
+	if len(s.slowModeLastSent) < maxSlowModeTrackedEntries {
+		return
+	}
+	cutoff := now.Add(-time.Hour)
+	for k, ts := range s.slowModeLastSent {
+		if ts.Before(cutoff) {
+			delete(s.slowModeLastSent, k)
+		}
+	}
+	for len(s.slowModeLastSent) >= maxSlowModeTrackedEntries {
+		for k := range s.slowModeLastSent {
+			delete(s.slowModeLastSent, k)
+			break
+		}
+	}
+}
+
 // CheckAndRecordSlowMode atomically verifies and reserves a slow-mode slot shared by REST and MTProto.
 func (s *Server) CheckAndRecordSlowMode(groupID, uid string, slowModeSec int) (bool, int) {
 	if s == nil || slowModeSec <= 0 || groupID == "" || uid == "" {
@@ -617,6 +637,7 @@ func (s *Server) CheckAndRecordSlowMode(groupID, uid string, slowModeSec int) (b
 			return false, remain
 		}
 	}
+	s.pruneSlowModeMapLocked(now)
 	s.slowModeLastSent[key] = now
 	return true, 0
 }
@@ -626,10 +647,12 @@ func (s *Server) RecordSlowModeSend(groupID, uid string) {
 	if s == nil || groupID == "" || uid == "" {
 		return
 	}
+	now := time.Now()
 	s.slowModeMu.Lock()
 	if s.slowModeLastSent == nil {
 		s.slowModeLastSent = make(map[string]time.Time)
 	}
-	s.slowModeLastSent[groupID+":"+uid] = time.Now()
+	s.pruneSlowModeMapLocked(now)
+	s.slowModeLastSent[groupID+":"+uid] = now
 	s.slowModeMu.Unlock()
 }

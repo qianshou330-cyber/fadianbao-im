@@ -56,7 +56,6 @@ import {
   selectCurrentSharedMediaSearch,
   selectIsChatRestricted,
   selectIsCurrentUserFrozen,
-  selectIsCurrentUserPremium,
   selectIsRightColumnShown,
   selectMonoforumChannel,
   selectPeerStories,
@@ -69,7 +68,6 @@ import {
   selectUserCommonChats,
   selectUserFullInfo,
 } from '../../global/selectors';
-import { selectPremiumLimit } from '../../global/selectors/limits';
 import { selectMessageDownloadableMedia } from '../../global/selectors/media';
 import { selectActiveGiftsCollectionId } from '../../global/selectors/payments';
 import { selectSharedSettings } from '../../global/selectors/sharedState';
@@ -132,7 +130,6 @@ import Row, { RowDividerInset } from '../gili/layout/Row';
 import Surface from '../gili/layout/Surface';
 import ChatList from '../left/main/ChatList';
 import MediaStory from '../story/MediaStory';
-import Button from '../ui/Button';
 import FloatingActionButton from '../ui/FloatingActionButton';
 import InfiniteScroll from '../ui/InfiniteScroll';
 import Link from '../ui/Link';
@@ -202,8 +199,6 @@ type StateProps = {
   similarChannels?: string[];
   similarBots?: string[];
   botPreviewMedia?: ApiBotPreviewMedia[];
-  isCurrentUserPremium?: boolean;
-  limitSimilarPeers: number;
   isTopicInfo?: boolean;
   isSavedDialog?: boolean;
   isSavedMessages?: boolean;
@@ -336,8 +331,6 @@ const Profile = ({
   shouldWarnAboutFiles,
   similarChannels,
   similarBots,
-  isCurrentUserPremium,
-  limitSimilarPeers,
   isTopicInfo,
   isSavedDialog,
   isSavedMessages,
@@ -361,7 +354,6 @@ const Profile = ({
     setNewChatMembersDialogState,
     loadPeerProfileStories,
     loadStoriesArchive,
-    openPremiumModal,
     loadChannelRecommendations,
     loadBotRecommendations,
     loadPreviewMedias,
@@ -1296,31 +1288,12 @@ const Profile = ({
               <ListItem
                 key={channelId}
                 teactOrderKey={i}
-                className={buildClassName(
-                  'chat-item-clickable search-result',
-                  !isCurrentUserPremium && i === similarChannels!.length - 1 && 'blured',
-                )}
-
+                className="chat-item-clickable search-result"
                 onClick={() => openChat({ id: channelId })}
               >
                 <GroupChatInfo avatarSize="large" chatId={channelId} withFullInfo />
               </ListItem>
             ))}
-            {!isCurrentUserPremium && (
-              <>
-                <Button
-                  className={styles.showMoreChannels}
-                  onClick={() => openPremiumModal()}
-                  iconName="unlock-filled"
-                  iconAlignment="end"
-                >
-                  {lang('UnlockSimilar')}
-                </Button>
-                <div className={styles.moreSimilar}>
-                  {renderText(lang('MoreSimilarText', { limit: limitSimilarPeers }), ['simple_markdown'])}
-                </div>
-              </>
-            )}
           </div>
         ) : resultType === 'similarBots' ? (
           <div key={resultType}>
@@ -1328,11 +1301,7 @@ const Profile = ({
               <ListItem
                 key={userId}
                 teactOrderKey={i}
-                className={buildClassName(
-                  'chat-item-clickable search-result',
-                  !isCurrentUserPremium && i === similarBots!.length - 1 && 'blured',
-                )}
-
+                className="chat-item-clickable search-result"
                 onClick={() => openChat({ id: userId })}
               >
                 <PrivateChatInfo
@@ -1341,20 +1310,6 @@ const Profile = ({
                 />
               </ListItem>
             ))}
-            {!isCurrentUserPremium && (
-              <>
-                <Button className={styles.showMoreBots} onClick={() => openPremiumModal()} iconName="unlock-filled">
-                  {lang('UnlockMoreSimilarBots')}
-                </Button>
-                <div className={styles.moreSimilar}>
-                  {renderText(lang('MoreSimilarBotsDescription', { count: limitSimilarPeers }, {
-                    withNodes: true,
-                    withMarkdown: true,
-                    pluralValue: limitSimilarPeers,
-                  }))}
-                </div>
-              </>
-            )}
           </div>
         ) : resultType === 'gifts' ? (
           (renderingGifts?.map((gift) => {
@@ -1599,7 +1554,6 @@ export default memo(withGlobal<OwnProps>(
     const activeDownloads = selectActiveDownloads(global);
     const { similarChannelIds } = selectSimilarChannelIds(global, chatId) || {};
     const { similarBotsIds } = selectSimilarBotsIds(global, chatId) || {};
-    const isCurrentUserPremium = selectIsCurrentUserPremium(global);
     const isCurrentUserFrozen = selectIsCurrentUserFrozen(global);
 
     const peer = user || chat;
@@ -1695,12 +1649,10 @@ export default memo(withGlobal<OwnProps>(
       similarChannels: similarChannelIds,
       similarBots: similarBotsIds,
       botPreviewMedia,
-      isCurrentUserPremium,
       isTopicInfo,
       isSavedDialog,
       isSavedMessages,
       isSynced: global.isSynced,
-      limitSimilarPeers: selectPremiumLimit(global, 'recommendedChannels'),
       members: hasMembersTab ? members : undefined,
       adminMembersById: hasMembersTab ? adminMembersById : undefined,
       commonChatIds: commonChats?.ids,

@@ -1,4 +1,5 @@
 # 隐藏源站内部反代配置（仅由 cloudflared 隧道或 WireGuard 边缘转发机访问）
+# v4.6.5: /ws 与 /mtproto-ws 统一指向 Go im-api:8080 并剥离外部伪造 CDN 真实 IP 头
 :80 {
     header {
         X-Content-Type-Options "nosniff"
@@ -7,15 +8,21 @@
         -Server
     }
 
-    # WuKongIM WebSocket 网关
-    handle_path /ws* {
-        reverse_proxy wukongim:5200 {
+    # 发电报统一 WebSocket 与 MTProto-over-WSS 网关（直连 Go im-api:8080）
+    @ws_routes path /ws /mtproto-ws /api/v1/mini-apps/*/ws
+    handle @ws_routes {
+        reverse_proxy im-api:8080 {
             flush_interval -1
+            header_up -Ali-CDN-Real-IP
+            header_up -CF-Connecting-IP
         }
     }
 
     # 发电报 Go 业务 API、防撤回审计、媒体与签名路由接口
     handle {
-        reverse_proxy im-api:8080
+        reverse_proxy im-api:8080 {
+            header_up -Ali-CDN-Real-IP
+            header_up -CF-Connecting-IP
+        }
     }
 }

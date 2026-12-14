@@ -17,6 +17,7 @@ import {
   selectUser,
   selectUserFullInfo,
 } from '../../../global/selectors';
+import { isImeEvent } from '../../../util/ime';
 import { DEFAULT_MAX_NOTE_LENGTH } from '../../../limits';
 
 import useFlag from '../../../hooks/useFlag';
@@ -225,7 +226,7 @@ const ManageUser = ({
   }, [openBirthdaySetupModal, userId]);
 
   const handleNameKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter' || e.isComposing || !isProfileFieldsTouched
+    if (isImeEvent(e) || e.key !== 'Enter' || !isProfileFieldsTouched
       || progress === ManagementProgress.InProgress) {
       return;
     }

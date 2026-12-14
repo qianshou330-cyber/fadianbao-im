@@ -843,9 +843,10 @@ func TestRound9Module7CommercialFixesAndModule8AntiDDoSAndModule9CallsAPNs(t *te
 	}
 	trustedReq := httptest.NewRequest(http.MethodGet, "/", nil)
 	trustedReq.RemoteAddr = "10.88.0.5:12345"
-	trustedReq.Header.Set("Ali-CDN-Real-IP", "198.51.100.77")
+	trustedReq.Header.Set("X-Real-IP", "198.51.100.77")
+	trustedReq.Header.Set("Ali-CDN-Real-IP", "198.51.100.88")
 	if gotIP := rl.clientIP(trustedReq); gotIP != "198.51.100.77" {
-		t.Fatalf("trusted proxy should honor Ali-CDN-Real-IP, got %q", gotIP)
+		t.Fatalf("trusted proxy without TRUSTED_CDN_HEADER should honor X-Real-IP 198.51.100.77, got %q", gotIP)
 	}
 
 	// --- Module 8: Canonical Ed25519 SignedManifest verification ---

@@ -161,9 +161,9 @@ func TestV341RestrictAddContactAndGroupStrangerDM(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &grpRes)
 
-	// 1. Admin turns OFF allow_add_contact -> Alice CANNOT add Charlie
+	// 1. Admin turns OFF allow_add_contact & allow_stranger_dm -> Alice CANNOT add or DM Charlie
 	disableRec := doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/admin/settings", adminTok, map[string]any{
-		"features": map[string]any{"allow_add_contact": false},
+		"features": map[string]any{"allow_add_contact": false, "allow_stranger_dm": false},
 	})
 	if disableRec.Code != http.StatusOK {
 		t.Fatalf("admin disable allow_add_contact failed: %d %s", disableRec.Code, disableRec.Body.String())

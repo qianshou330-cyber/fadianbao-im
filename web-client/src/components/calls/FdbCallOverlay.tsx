@@ -52,7 +52,7 @@ const FdbCallOverlay = () => {
 
   return (
     <div
-      style="position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,0.88);backdrop-filter:blur(18px);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));"
+      style="position:fixed;inset:0;z-index:2500;background:rgba(15,23,42,0.88);backdrop-filter:blur(18px);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));"
       role="dialog"
       aria-label="发电报音视频通话"
     >
@@ -72,7 +72,7 @@ const FdbCallOverlay = () => {
             autoPlay
             muted
             playsInline
-            style="position:absolute;bottom:92px;right:14px;width:clamp(88px,24vw,144px);height:clamp(112px,30vw,108px);border-radius:12px;object-fit:cover;border:2px solid rgba(255,255,255,0.38);box-shadow:0 8px 20px rgba(0,0,0,0.45);z-index:3;pointer-events:none;"
+            style="position:absolute;bottom:92px;right:14px;width:clamp(88px,24vw,144px);height:clamp(108px,30vw,180px);border-radius:12px;object-fit:cover;border:2px solid rgba(255,255,255,0.38);box-shadow:0 8px 20px rgba(0,0,0,0.45);z-index:3;pointer-events:none;"
           />
         )}
 

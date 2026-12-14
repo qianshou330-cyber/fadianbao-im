@@ -92,8 +92,19 @@ func decodeChatBannedRights(raw string, isMuted bool, until *time.Time) (tg.Chat
 			return tg.ChatBannedRights{}, false
 		}
 	}
-	if isMuted {
+	if isMuted || s.SendMessages {
 		s.SendMessages = true
+		s.SendPlain = true
+		s.SendMedia = true
+		s.SendPhotos = true
+		s.SendVideos = true
+		s.SendRoundvideos = true
+		s.SendAudios = true
+		s.SendVoices = true
+		s.SendDocs = true
+		s.SendStickers = true
+		s.SendGifs = true
+		s.SendPolls = true
 	}
 	hasAny := s.ViewMessages || s.SendMessages || s.SendMedia || s.SendStickers ||
 		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
@@ -455,26 +466,64 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Users:       []tg.UserClass{tu},
 		}, true, nil
 
-	case tg.MessagesCreateChatRequestTypeID:
+	case tg.MessagesCreateChatRequestTypeID, 0x34a818: // Layer 236 & Android legacy messages.createChat#34a818
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
 		}
-		var req tg.MessagesCreateChatRequest
-		if err := req.Decode(r.buf); err != nil {
-			return nil, true, err
+		var reqUsers []tg.InputUserClass
+		var reqTitle string
+		if id == 0x34a818 {
+			// Android TLRPC.TL_messages_createChat#34a818: flags:# users:Vector<InputUser> title:string ttl_period:flags.0?int
+			if err := r.buf.ConsumeID(0x34a818); err != nil {
+				return nil, true, err
+			}
+			var flags bin.Fields
+			if err := flags.Decode(r.buf); err != nil {
+				return nil, true, err
+			}
+			n, vErr := r.buf.VectorHeader()
+			if vErr != nil {
+				return nil, true, vErr
+			}
+			if n < 0 || n > 200 {
+				return nil, true, tgerr.New(400, "USERS_TOO_MUCH")
+			}
+			reqUsers = make([]tg.InputUserClass, 0, n)
+			for i := 0; i < n; i++ {
+				iu, uErr := tg.DecodeInputUser(r.buf)
+				if uErr != nil {
+					return nil, true, uErr
+				}
+				reqUsers = append(reqUsers, iu)
+			}
+			reqTitle, err = r.buf.String()
+			if err != nil {
+				return nil, true, err
+			}
+			if flags.Has(0) {
+				if _, tErr := r.buf.Int(); tErr != nil {
+					return nil, true, tErr
+				}
+			}
+		} else {
+			var req tg.MessagesCreateChatRequest
+			if err := req.Decode(r.buf); err != nil {
+				return nil, true, err
+			}
+			reqUsers = req.Users
+			reqTitle = req.Title
 		}
 		if !g.isFeatureAllowed(r.ctx, me, "allow_create_group") {
 			return nil, true, tgerr.New(403, "GROUP_CREATE_DISABLED")
 		}
-		title := strings.TrimSpace(req.Title)
+		title := strings.TrimSpace(reqTitle)
 		if title == "" {
 			return nil, true, tgerr.New(400, "CHAT_TITLE_EMPTY")
 		}
 		seen := map[string]struct{}{me.UID: {}}
 		memberUIDs := []string{me.UID}
-		users := []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)}
-		for _, in := range req.Users {
+		for _, in := range reqUsers {
 			var uid string
 			switch iu := in.(type) {
 			case *tg.InputUser:
@@ -490,31 +539,27 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if _, dup := seen[uid]; dup {
 				continue
 			}
-			if u, err := g.store.GetUserByUID(r.ctx, uid); err == nil && u != nil {
+			if u, uErr := g.store.GetUserByUID(r.ctx, uid); uErr == nil && u != nil {
 				seen[uid] = struct{}{}
 				memberUIDs = append(memberUIDs, uid)
-				users = append(users, g.mapUser(r.ctx, u, me.UID, false))
 			}
 		}
-		grp := &models.Group{
-			GroupID:     "g_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
-			Name:        title,
-			Kind:        models.GroupKindGroup,
-			OwnerUID:    me.UID,
-			MemberUIDs:  memberUIDs,
-			MemberCount: len(memberUIDs),
-			CreatedAt:   time.Now(),
-		}
-		if err := g.store.CreateGroup(r.ctx, grp); err != nil {
-			return nil, true, tgerr.New(500, "GROUP_CREATE_FAILED")
-		}
-		if len(memberUIDs) > 1 {
-			_ = g.store.AddGroupMembers(r.ctx, grp.GroupID, memberUIDs[1:])
+		grp, svcMsg, chPts, users, fErr := g.finalizeGroupCreation(r.ctx, r.session.key(), me, models.GroupKindGroup, title, "", memberUIDs)
+		if fErr != nil {
+			return nil, true, fErr
 		}
 		ch := g.mapChannel(r.ctx, grp, me.UID)
+		upds := []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}}
+		if svcMsg != nil {
+			upds = append(upds, &tg.UpdateNewChannelMessage{
+				Message:  svcMsg,
+				Pts:      chPts,
+				PtsCount: 1,
+			})
+		}
 		return &tg.MessagesInvitedUsers{
 			Updates: &tg.Updates{
-				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
+				Updates: upds,
 				Chats:   []tg.ChatClass{ch},
 				Users:   users,
 				Date:    int(time.Now().Unix()),
@@ -619,18 +664,47 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isGroupManager(r.ctx, grp, me) {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
-		mutedAll := req.BannedRights.SendMessages
+		mutedAll := req.BannedRights.SendMessages || req.BannedRights.SendPlain
 		brJSON, _ := encodeChatBannedRights(req.BannedRights)
 		updated, err := g.store.UpdateGroupDefaultBannedRights(r.ctx, grp.GroupID, mutedAll, brJSON)
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "CHAT_EDIT_FAILED")
 		}
+		defBR, hasDef := decodeChatBannedRights(updated.DefaultBannedRightsJSON, updated.IsMutedAll, nil)
+		if !hasDef {
+			defBR = tg.ChatBannedRights{ChangeInfo: true, PinMessages: true, UntilDate: 0}
+		}
+		now := int(time.Now().Unix())
 		ch := g.mapChannel(r.ctx, updated, me.UID)
+		memberUIDs := g.groupMemberUIDs(r.ctx, updated.GroupID, updated.MemberUIDs)
+		g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			vch := g.mapChannel(sessCtx, updated, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateChannel{ChannelID: vch.ID},
+					&tg.UpdateChatDefaultBannedRights{
+						Peer:                &tg.PeerChannel{ChannelID: vch.ID},
+						DefaultBannedRights: defBR,
+						Version:             now,
+					},
+				},
+				Chats: []tg.ChatClass{vch},
+				Date:  now,
+				Seq:   0,
+			}
+		})
 		return &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
-			Chats:   []tg.ChatClass{ch},
-			Date:    int(time.Now().Unix()),
-			Seq:     0,
+			Updates: []tg.UpdateClass{
+				&tg.UpdateChannel{ChannelID: ch.ID},
+				&tg.UpdateChatDefaultBannedRights{
+					Peer:                &tg.PeerChannel{ChannelID: ch.ID},
+					DefaultBannedRights: defBR,
+					Version:             now,
+				},
+			},
+			Chats: []tg.ChatClass{ch},
+			Date:  now,
+			Seq:   0,
 		}, true, nil
 
 	case tg.ChannelsEditPhotoRequestTypeID:
@@ -761,7 +835,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		} else {
 			// Granular restrictions (mute, no media, no stickers, no links, timed until_date)
 			_ = g.store.RemoveGroupBan(r.ctx, gid, targetRP.TargetID)
-			muted := req.BannedRights.SendMessages
+			muted := req.BannedRights.SendMessages || req.BannedRights.SendPlain
 			brJSON, until := encodeChatBannedRights(req.BannedRights)
 			_ = g.store.UpdateGroupMemberBannedRights(r.ctx, gid, targetRP.TargetID, muted, brJSON, until)
 			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
@@ -925,14 +999,45 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if gid == "" {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		_ = g.store.RemoveGroupMember(r.ctx, gid, me.UID)
+		grpBefore, _ := g.store.GetGroup(r.ctx, gid)
+		newOwnerUID, dissolved, _ := g.store.LeaveGroupWithSuccession(r.ctx, gid, me.UID)
 		if g.hub != nil {
 			g.hub.LeaveGroupOnline(me.UID, gid)
 			g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, me.UID)
 		}
+		var chats []tg.ChatClass
+		var leftCh *tg.Channel
+		if !dissolved {
+			if grpAfter, gErr := g.store.GetGroup(r.ctx, gid); gErr == nil && grpAfter != nil {
+				leftCh = g.mapChannel(r.ctx, grpAfter, me.UID)
+				leftCh.Left = true
+				leftCh.Creator = false
+				if newOwnerUID != "" {
+					g.broadcastChannelUpdate(r.ctx, grpAfter)
+				}
+			}
+		} else if grpBefore != nil {
+			leftCh = g.mapChannel(r.ctx, grpBefore, me.UID)
+			leftCh.Left = true
+			leftCh.Creator = false
+		}
+		if leftCh != nil {
+			chats = []tg.ChatClass{leftCh}
+		}
+		now := int(time.Now().Unix())
+		// Multi-device sync: notify caller's other devices that this group was left.
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}},
+				Chats:   chats,
+				Date:    now,
+				Seq:     0,
+			}
+		})
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}},
-			Date:    int(time.Now().Unix()),
+			Chats:   chats,
+			Date:    now,
 			Seq:     0,
 		}, true, nil
 
@@ -1196,16 +1301,28 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		return ci, true, nil
 
-	case tg.MessagesImportChatInviteRequestTypeID:
+	case tg.MessagesImportChatInviteRequestTypeID, 0x6c50051c: // Layer 236 & Android legacy messages.importChatInvite#6c50051c
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
 		}
-		var req tg.MessagesImportChatInviteRequest
-		if err := req.Decode(r.buf); err != nil {
-			return nil, true, err
+		var hash string
+		if id == 0x6c50051c {
+			if err := r.buf.ConsumeID(0x6c50051c); err != nil {
+				return nil, true, err
+			}
+			hash, err = r.buf.String()
+			if err != nil {
+				return nil, true, err
+			}
+		} else {
+			var req tg.MessagesImportChatInviteRequest
+			if err := req.Decode(r.buf); err != nil {
+				return nil, true, err
+			}
+			hash = req.Hash
 		}
-		slug := extractInviteSlug(req.Hash)
+		slug := extractInviteSlug(hash)
 		inv, err := g.store.GetGroupInviteBySlug(r.ctx, slug)
 		if err != nil || inv == nil || inv.IsRevoked {
 			return nil, true, tgerr.New(400, "INVITE_HASH_EXPIRED")

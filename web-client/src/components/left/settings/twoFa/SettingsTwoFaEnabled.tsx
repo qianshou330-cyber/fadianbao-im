@@ -51,18 +51,6 @@ const SettingsTwoFaEnabled = ({
           dividerInset={RowDividerInset.IconRegular}
           onClick={() => openSettingsScreen({ screen: SettingsScreens.TwoFaChangePasswordCurrent })}
         />
-        <Row
-          before={<RowIcon name="lock-crossed" />}
-          title={lang('TurnPasswordOff')}
-          dividerInset={RowDividerInset.IconRegular}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.TwoFaTurnOff })}
-        />
-        <Row
-          before={<RowIcon name="email" />}
-          title={lang('SetRecoveryEmail')}
-          dividerInset={RowDividerInset.IconRegular}
-          onClick={() => openSettingsScreen({ screen: SettingsScreens.TwoFaRecoveryEmailCurrentPassword })}
-        />
       </Island>
     </div>
   );

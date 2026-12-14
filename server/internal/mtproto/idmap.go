@@ -35,6 +35,51 @@ type IDMapper struct {
 
 	pollGoToTG map[string]int64
 	pollTGToGo map[int64]string
+
+	// P0-D8: singleflight + 30s cooldown on full-table refreshes (prevents users.getUsers DB scan amplification)
+	userSyncGate  idMapRefreshGate
+	groupSyncGate idMapRefreshGate
+	pollSyncGate  idMapRefreshGate
+}
+
+const idMapRefreshCooldown = 30 * time.Second
+
+type idMapRefreshGate struct {
+	mu          sync.Mutex
+	inFlight    chan struct{}
+	lastRefresh time.Time
+}
+
+// run executes fn at most once concurrently (singleflight) and skips if a refresh completed within idMapRefreshCooldown.
+func (g *idMapRefreshGate) run(fn func()) {
+	g.mu.Lock()
+	if !g.lastRefresh.IsZero() && time.Since(g.lastRefresh) < idMapRefreshCooldown {
+		g.mu.Unlock()
+		return
+	}
+	if ch := g.inFlight; ch != nil {
+		g.mu.Unlock()
+		<-ch
+		return
+	}
+	ch := make(chan struct{})
+	g.inFlight = ch
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		g.lastRefresh = time.Now()
+		g.inFlight = nil
+		close(ch)
+		g.mu.Unlock()
+	}()
+	fn()
+}
+
+func (g *idMapRefreshGate) reset() {
+	g.mu.Lock()
+	g.lastRefresh = time.Time{}
+	g.mu.Unlock()
 }
 
 func NewIDMapper(secret string) *IDMapper {
@@ -165,15 +210,22 @@ func (m *IDMapper) ResolveUserUID(ctx context.Context, st store.Store, tgID int6
 	if ok {
 		return uid
 	}
-	// Refresh from store if cache missed (e.g., user created via REST after startup)
+	// P0-D8: Refresh from store via singleflight + 30s cooldown so bogus ID scans cannot trigger repeated full-table DB scans.
 	if st != nil {
-		if users, err := st.ListAllUsersForSync(ctx, 20000); err == nil {
-			for i := range users {
-				id := m.RegisterUser(&users[i])
-				if id == tgID {
-					return users[i].UID
+		m.userSyncGate.run(func() {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if users, err := st.ListAllUsersForSync(syncCtx, 20000); err == nil {
+				for i := range users {
+					m.RegisterUser(&users[i])
 				}
 			}
+		})
+		m.mu.RLock()
+		uid, ok = m.tgToUID[tgID]
+		m.mu.RUnlock()
+		if ok {
+			return uid
 		}
 	}
 	return ""
@@ -241,13 +293,20 @@ func (m *IDMapper) ResolveGroupID(ctx context.Context, st store.Store, tgChannel
 		return gid
 	}
 	if st != nil {
-		if groups, err := st.ListAllGroups(ctx, "", 5000); err == nil {
-			for i := range groups {
-				id := m.RegisterGroup(&groups[i])
-				if id == tgChannelID {
-					return groups[i].GroupID
+		m.groupSyncGate.run(func() {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if groups, err := st.ListAllGroups(syncCtx, "", 5000); err == nil {
+				for i := range groups {
+					m.RegisterGroup(&groups[i])
 				}
 			}
+		})
+		m.mu.RLock()
+		gid, ok = m.tgToGID[tgChannelID]
+		m.mu.RUnlock()
+		if ok {
+			return gid
 		}
 	}
 	return ""
@@ -544,19 +603,23 @@ func (m *IDMapper) ResolveGoPollID(tgPollID int64) string {
 	m.mu.RUnlock()
 
 	if st != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		polls, err := st.ListMTProtoPollIDMappings(ctx)
-		cancel()
-		if err == nil && len(polls) > 0 {
-			m.mu.Lock()
-			for gp, tp := range polls {
-				m.pollGoToTG[gp] = tp
-				m.pollTGToGo[tp] = gp
+		m.pollSyncGate.run(func() {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			polls, err := st.ListMTProtoPollIDMappings(syncCtx)
+			cancel()
+			if err == nil && len(polls) > 0 {
+				m.mu.Lock()
+				for gp, tp := range polls {
+					m.pollGoToTG[gp] = tp
+					m.pollTGToGo[tp] = gp
+				}
+				m.mu.Unlock()
 			}
-			found := m.pollTGToGo[tgPollID]
-			m.mu.Unlock()
-			return found
-		}
+		})
+		m.mu.RLock()
+		found := m.pollTGToGo[tgPollID]
+		m.mu.RUnlock()
+		return found
 	}
 	return ""
 }

@@ -203,8 +203,16 @@ func (s *Server) verifyMediaSignature(fileID, variant, expStr, sig string) bool 
 	if hmac.Equal([]byte(expected), []byte(sig)) {
 		return true
 	}
+	// Round 14 (P1): Allow derived photo thumbnails ("m"/"x") to verify against the canonical orig ("")
+	// signature for the exact same (fileID, exp) so native clients rewriting /orig -> /m or /x hit ESA CDN 200.
+	if norm == "m" || norm == "x" {
+		origExpected := computeMediaMAC(s.cfg.JWTSecret, fileID, "", exp)
+		if hmac.Equal([]byte(origExpected), []byte(sig)) {
+			return true
+		}
+	}
 	// Backward compatibility for any legacy pre-v4.6.4 signatures hashed with literal "orig"
-	if norm == "" {
+	if norm == "" || norm == "m" || norm == "x" {
 		mac := hmac.New(sha256.New, []byte(s.cfg.JWTSecret))
 		_, _ = mac.Write([]byte("fdb-media:" + fileID + ":orig:" + strconv.FormatInt(exp, 10)))
 		legacy := hex.EncodeToString(mac.Sum(nil)[:16])

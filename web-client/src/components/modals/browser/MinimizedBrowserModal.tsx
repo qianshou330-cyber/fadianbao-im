@@ -40,24 +40,57 @@ const DEFAULT_PILL_WIDTH = 164;
 const DEFAULT_PILL_HEIGHT = 44;
 const POS_STORAGE_KEY = 'fdb_miniapp_bubble_pos_v1';
 
-function clampPos(x: number, y: number, width: number, height: number): BubblePos {
+function getSafeAreaInsets(el?: HTMLElement | null): { top: number; right: number; bottom: number; left: number } {
+  if (typeof window === 'undefined') {
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
+  const parsePx = (v?: string) => {
+    const n = parseFloat(v || '0');
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  let top = 0;
+  let right = 0;
+  let bottom = 0;
+  let left = 0;
+  if (el) {
+    const cs = window.getComputedStyle(el);
+    top = parsePx(cs.scrollMarginTop);
+    right = parsePx(cs.scrollMarginRight);
+    bottom = parsePx(cs.scrollMarginBottom);
+    left = parsePx(cs.scrollMarginLeft);
+  }
+  const vv = window.visualViewport;
+  if (vv) {
+    top = Math.max(top, Math.max(0, vv.offsetTop));
+    left = Math.max(left, Math.max(0, vv.offsetLeft));
+    bottom = Math.max(bottom, Math.max(0, window.innerHeight - (vv.offsetTop + vv.height)));
+    right = Math.max(right, Math.max(0, window.innerWidth - (vv.offsetLeft + vv.width)));
+  }
+  return { top, right, bottom, left };
+}
+
+function clampPos(x: number, y: number, width: number, height: number, el?: HTMLElement | null): BubblePos {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-  const maxX = Math.max(EDGE_MARGIN, vw - width - EDGE_MARGIN);
-  const maxY = Math.max(EDGE_MARGIN, vh - height - EDGE_MARGIN);
+  const insets = getSafeAreaInsets(el);
+  const minX = EDGE_MARGIN + insets.left;
+  const minY = EDGE_MARGIN + insets.top;
+  const maxX = Math.max(minX, vw - width - EDGE_MARGIN - insets.right);
+  const maxY = Math.max(minY, vh - height - EDGE_MARGIN - insets.bottom);
   return {
-    x: Math.min(Math.max(EDGE_MARGIN, x), maxX),
-    y: Math.min(Math.max(EDGE_MARGIN, y), maxY),
+    x: Math.min(Math.max(minX, x), maxX),
+    y: Math.min(Math.max(minY, y), maxY),
   };
 }
 
-function snapToHorizontalEdge(x: number, y: number, width: number, height: number): BubblePos {
+function snapToHorizontalEdge(x: number, y: number, width: number, height: number, el?: HTMLElement | null): BubblePos {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-  const clamped = clampPos(x, y, width, height);
+  const insets = getSafeAreaInsets(el);
+  const minX = EDGE_MARGIN + insets.left;
+  const maxX = Math.max(minX, vw - width - EDGE_MARGIN - insets.right);
+  const clamped = clampPos(x, y, width, height, el);
   const centerX = clamped.x + width / 2;
-  const targetX = centerX < vw / 2
-    ? EDGE_MARGIN
-    : Math.max(EDGE_MARGIN, vw - width - EDGE_MARGIN);
+  const targetX = centerX < vw / 2 ? minX : maxX;
   return { x: targetX, y: clamped.y };
 }
 
@@ -123,22 +156,25 @@ const MinimizedBrowserModal = ({
     return openedApps.map((id) => id && selectUser(global, id)).filter(Boolean).slice(0, 2);
   }, [openedTabsCount, activeTabBot, openedTabsValues]);
 
-  // Snap to actual rendered width on mount and window resize
+  // Snap to actual rendered width and safe-area insets on mount and viewport resize
   useEffect(() => {
     if (!isMinimizedState || isScreenLocked) return undefined;
 
     const reSnap = () => {
-      const rect = bubbleRef.current?.getBoundingClientRect();
+      const el = bubbleRef.current;
+      const rect = el?.getBoundingClientRect();
       const width = rect?.width || DEFAULT_PILL_WIDTH;
       const height = rect?.height || DEFAULT_PILL_HEIGHT;
-      setPos((prev) => snapToHorizontalEdge(prev.x, prev.y, width, height));
+      setPos((prev) => snapToHorizontalEdge(prev.x, prev.y, width, height, el));
     };
 
     const raf = requestAnimationFrame(reSnap);
     window.addEventListener('resize', reSnap);
+    window.visualViewport?.addEventListener('resize', reSnap);
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', reSnap);
+      window.visualViewport?.removeEventListener('resize', reSnap);
     };
   }, [isMinimizedState, isScreenLocked, openedTabsCount, activeWebAppName]);
 
@@ -183,10 +219,11 @@ const MinimizedBrowserModal = ({
     }
 
     if (drag.hasMoved) {
-      const rect = bubbleRef.current?.getBoundingClientRect();
+      const el = bubbleRef.current;
+      const rect = el?.getBoundingClientRect();
       const width = rect?.width || DEFAULT_PILL_WIDTH;
       const height = rect?.height || DEFAULT_PILL_HEIGHT;
-      setPos(clampPos(drag.originX + dx, drag.originY + dy, width, height));
+      setPos(clampPos(drag.originX + dx, drag.originY + dy, width, height, el));
     }
   });
 
@@ -207,12 +244,13 @@ const MinimizedBrowserModal = ({
     setIsDragging(false);
 
     if (wasDragged) {
-      const rect = bubbleRef.current?.getBoundingClientRect();
+      const el = bubbleRef.current;
+      const rect = el?.getBoundingClientRect();
       const width = rect?.width || DEFAULT_PILL_WIDTH;
       const height = rect?.height || DEFAULT_PILL_HEIGHT;
       const dx = e.clientX - drag.startClientX;
       const dy = e.clientY - drag.startClientY;
-      const snapped = snapToHorizontalEdge(drag.originX + dx, drag.originY + dy, width, height);
+      const snapped = snapToHorizontalEdge(drag.originX + dx, drag.originY + dy, width, height, el);
       setPos(snapped);
       try {
         sessionStorage.setItem(POS_STORAGE_KEY, JSON.stringify(snapped));

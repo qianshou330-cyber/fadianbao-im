@@ -81,7 +81,7 @@ function setMemoryCacheEntry(url: string, value: ApiPreparedMedia) {
     const evicted = memoryCache.get(oldestKey);
     memoryCache.delete(oldestKey);
     if (typeof evicted === 'string' && evicted.startsWith('blob:')) {
-      URL.revokeObjectURL(evicted);
+      setTimeout(() => URL.revokeObjectURL(evicted), RELEASE_REVOKE_DELAY);
     }
   }
 }
@@ -210,24 +210,37 @@ export function seedMemoryBlob(url: string, blob: Blob): string {
   if (!blob || blob.size === 0 || isDirtyHtmlMime(blob.type)) {
     return '';
   }
-  const blobUrl = URL.createObjectURL(blob);
-  setMemoryCacheEntry(url, blobUrl);
 
-  // Safari self-sent voice notes: asynchronously transcode audio/ogg (including parameterized codecs=opus) to WAV
+  // Safari self-sent voice notes: do NOT expose unplayable raw audio/ogg blob URL synchronously;
+  // register oggToWav() conversion promise into fetchPromises so useMedia() awaits WAV and triggers re-render.
   if (!IS_OPUS_SUPPORTED && isOggAudioMime(blob.type)) {
     const generation = memoryCacheGeneration;
-    void oggToWav(blob)
+    const promise: Promise<ApiPreparedMedia | undefined> = oggToWav(blob)
       .then((wavBlob) => {
-        if (generation !== memoryCacheGeneration) return;
-        if (memoryCache.get(url) !== blobUrl) return;
+        if (generation !== memoryCacheGeneration) return undefined;
         const wavUrl = URL.createObjectURL(wavBlob);
         setMemoryCacheEntry(url, wavUrl);
+        return wavUrl;
       })
       .catch(() => {
-        // Keep original blob if transcode fails
+        if (generation !== memoryCacheGeneration) return undefined;
+        const fallbackUrl = URL.createObjectURL(blob);
+        setMemoryCacheEntry(url, fallbackUrl);
+        return fallbackUrl;
+      })
+      .finally(() => {
+        if (fetchPromises.get(url) !== promise) return;
+        fetchPromises.delete(url);
+        progressCallbacks.delete(url);
+        cancellableCallbacks.delete(url);
       });
+
+    fetchPromises.set(url, promise);
+    return '';
   }
 
+  const blobUrl = URL.createObjectURL(blob);
+  setMemoryCacheEntry(url, blobUrl);
   return blobUrl;
 }
 

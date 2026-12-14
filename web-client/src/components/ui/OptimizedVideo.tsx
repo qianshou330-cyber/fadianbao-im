@@ -24,6 +24,7 @@ type OwnProps =
     children?: React.ReactNode;
     onReady?: NoneToVoidFunction;
     onBroken?: NoneToVoidFunction;
+    onEffectiveSrcChange?: (src?: string) => void;
   }
   & VideoProps;
 
@@ -34,6 +35,7 @@ function OptimizedVideo({
   children,
   onReady,
   onBroken,
+  onEffectiveSrcChange,
   onTimeUpdate,
   src,
   ...restProps
@@ -52,6 +54,10 @@ function OptimizedVideo({
     triedSrcsRef.current = new Set(src ? [src] : []);
   }, [src]);
 
+  useEffect(() => {
+    onEffectiveSrcChange?.(effectiveSrc);
+  }, [effectiveSrc, onEffectiveSrcChange]);
+
   const { handlePlaying: handlePlayingForAutoPause } = useVideoAutoPause(ref, canPlay, isPriority);
 
   const isReadyRef = useRef(false);
@@ -62,9 +68,36 @@ function OptimizedVideo({
     }
   });
 
+  // 9s first-frame load watchdog for direct HTTP/HTTPS <video> streams to auto-failover on silent drop
+  useEffect(() => {
+    isReadyRef.current = false;
+    if (!effectiveSrc || !/^https?:\/\//i.test(effectiveSrc)) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      const video = ref.current;
+      if (isReadyRef.current || (video && video.readyState >= 2)) {
+        return;
+      }
+      recordMediaCdnFailure(effectiveSrc, 'video_first_frame_timeout');
+      triedSrcsRef.current.add(effectiveSrc);
+      const candidates = buildMediaCdnFallbackUrls(src || effectiveSrc);
+      const nextUrl = candidates.find((cand) => !triedSrcsRef.current.has(cand));
+      if (nextUrl) {
+        triedSrcsRef.current.add(nextUrl);
+        setFallbackSrc(nextUrl);
+      }
+    }, 9000);
+    return () => window.clearTimeout(timer);
+  }, [effectiveSrc, src, ref]);
+
   // This is only needed for browsers not allowing autoplay
   const { isBuffered, bufferingHandlers } = useBuffering(true, onTimeUpdate, onBroken);
-  const { onPlaying: handlePlayingForBuffering, ...otherBufferingHandlers } = bufferingHandlers;
+  const {
+    onPlaying: handlePlayingForBuffering,
+    onLoadedData: handleLoadedDataForBuffering,
+    ...otherBufferingHandlers
+  } = bufferingHandlers;
   useSyncEffect(([prevIsBuffered]) => {
     if (prevIsBuffered === undefined) {
       return;
@@ -81,6 +114,15 @@ function OptimizedVideo({
     handlePlayingForBuffering(e);
     handleReady();
     restProps.onPlaying?.(e);
+  });
+
+  const handleLoadedData = useLastCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
+    if (effectiveSrc && /^https?:\/\//i.test(effectiveSrc)) {
+      recordMediaCdnSuccess(effectiveSrc);
+    }
+    handleLoadedDataForBuffering(e);
+    handleReady();
+    restProps.onLoadedData?.(e);
   });
 
   const handleError = useLastCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -123,6 +165,7 @@ function OptimizedVideo({
       {...restProps}
       src={effectiveSrc}
       {...mergedOtherBufferingHandlers}
+      onLoadedData={handleLoadedData}
       onPlaying={handlePlaying}
       onError={handleError}
     >

@@ -171,6 +171,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V464MediaDerivativeSizesSQL); err != nil {
 		return fmt.Errorf("init v4.6.4 media derivative sizes schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V465LocalEvictedSQL); err != nil {
+		return fmt.Errorf("init v4.6.5 media local evicted schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{

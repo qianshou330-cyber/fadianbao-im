@@ -7,6 +7,7 @@ import type { TabState } from '../../../global/types';
 import { getUserFirstOrLastName } from '../../../global/helpers';
 import { getPeerTitle } from '../../../global/helpers/peers';
 import { selectCanEditRank, selectChat, selectUser } from '../../../global/selectors';
+import { isImeEvent } from '../../../util/ime';
 
 import useCurrentOrPrev from '../../../hooks/useCurrentOrPrev';
 import useLang from '../../../hooks/useLang';
@@ -82,7 +83,7 @@ const EditRankModal = ({
   });
 
   const handleKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
+    if (isImeEvent(e) || e.key !== 'Enter') return;
 
     e.preventDefault();
     handleSubmit();

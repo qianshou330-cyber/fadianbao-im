@@ -409,8 +409,8 @@ func TestRound13DraftClearGroupLocalHideReadStateAndDiffSync(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ChannelsReadHistory: %v", err)
 	}
-	if gw.currentChannelPts(grp.GroupID) <= ptsBeforeRead {
-		t.Fatalf("expected group read to append channel PTS log")
+	if gw.currentChannelPts(grp.GroupID) != ptsBeforeRead {
+		t.Fatalf("v4.6.5: group read must NOT advance shared channel PTS (before=%d after=%d)", ptsBeforeRead, gw.currentChannelPts(grp.GroupID))
 	}
 	prefs, _ := st.ListChannelPrefs(ctx, u2.UID)
 	for _, p := range prefs {
@@ -601,8 +601,8 @@ func TestRound13SingleflightPingDelayMigrationPresenceAndKillSwitches(t *testing
 	for _, entry := range appCfgObj.(*tg.HelpAppConfig).Config.(*tg.JSONObject).Value {
 		kv[entry.Key] = entry.Value
 	}
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.4" {
-		t.Fatalf("expected fdb_version=4.6.4, got %+v", kv["fdb_version"])
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.5" {
+		t.Fatalf("expected fdb_version=4.6.5, got %+v", kv["fdb_version"])
 	}
 	if v, ok := kv["stargifts_blocked"].(*tg.JSONBool); !ok || !v.Value {
 		t.Fatalf("expected stargifts_blocked=true")

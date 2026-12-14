@@ -24,6 +24,7 @@ import { getMessageHtmlId } from '../../../../global/helpers';
 import { getPeerTitle } from '../../../../global/helpers/peers';
 import { selectChat, selectPeer } from '../../../../global/selectors';
 import buildClassName from '../../../../util/buildClassName';
+import { isImeEvent } from '../../../../util/ime';
 import { buildCollectionByKey, shuffle } from '../../../../util/iteratees';
 import { NEXT_ARROW_REPLACEMENT, PREVIOUS_ARROW_REPLACEMENT } from '../../../../util/localization/format';
 import { getServerTime } from '../../../../util/serverTime';
@@ -377,7 +378,7 @@ const Poll = ({
   });
 
   const handleNewAnswerKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') {
+    if (isImeEvent(e) || e.key !== 'Enter') {
       return;
     }
 

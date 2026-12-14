@@ -165,14 +165,17 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 	// Round 12 (P0-5): NEVER overwrite or delete the active mf.StorageKey / mf.SizeBytes!
 	// MTProto upload.getFile relies on immutable StorageKey matching tg.Document.Size already broadcast to clients.
 	// Store the transcoded / faststart MP4 separately in mf.TranscodedKey for HTTP streaming.
-	if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey {
+	derivativesChanged := false
+	if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey && vres.StorageKey != mf.TranscodedKey {
 		mf.TranscodedKey = vres.StorageKey
+		derivativesChanged = true
 	}
 	if vres.FastStartReady {
 		mf.FastStartReady = true
 	}
 	if mf.PosterKey == "" && vres.PosterKey != "" {
 		mf.PosterKey = vres.PosterKey
+		derivativesChanged = true
 	}
 	if mf.ThumbDataURI == "" && vres.ThumbDataURI != "" {
 		mf.ThumbDataURI = vres.ThumbDataURI
@@ -185,6 +188,14 @@ func runAsyncVideoPostProcessJob(job VideoPostProcessJob) {
 		mf.DurationMS = vres.DurationMS
 	}
 	PopulateMediaDerivativeSizes(job.MediaDir, mf)
+	if derivativesChanged {
+		// Round 14 (P1): Reset oss_synced=FALSE in DB before persisting new derivative keys so
+		// directOSS URLs never point to un-uploaded transcoded/poster objects; OnUpdated uploads to OSS and restores TRUE.
+		mf.OSSSynced = false
+		mf.LocalEvicted = false
+		_ = job.Store.MarkMediaOSSSynced(ctx, mf.FileID, false)
+		_ = job.Store.MarkMediaLocalEvicted(ctx, mf.FileID, false)
+	}
 	if err := job.Store.UpdateMediaFileMetadata(ctx, mf); err != nil {
 		return
 	}

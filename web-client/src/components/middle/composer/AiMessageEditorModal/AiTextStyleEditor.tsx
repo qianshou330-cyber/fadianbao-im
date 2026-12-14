@@ -13,6 +13,7 @@ import { hasAiEditorContent } from '../../../../global/helpers/aiMessageEditor';
 import { selectTabState } from '../../../../global/selectors';
 import { compareAiTones, getInputTone } from '../../../../util/aiComposeTones';
 import buildClassName from '../../../../util/buildClassName';
+import { isImeEvent } from '../../../../util/ime';
 import { MEMO_EMPTY_ARRAY } from '../../../../util/memo';
 
 import useLang from '../../../../hooks/useLang';
@@ -183,7 +184,7 @@ const AiTextStyleEditor = ({
   });
 
   const handlePromptKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter' || e.isComposing || e.repeat || result || error) return;
+    if (isImeEvent(e) || e.key !== 'Enter' || e.repeat || result || error) return;
     e.preventDefault();
     onGenerate();
   });

@@ -59,3 +59,7 @@ var V463MediaOSSAndAvatarVideoSQL string
 //go:embed 019_v464_media_derivative_sizes.sql
 var V464MediaDerivativeSizesSQL string
 
+//go:embed 020_v465_local_evicted.sql
+var V465LocalEvictedSQL string
+
+

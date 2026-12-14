@@ -28,9 +28,11 @@ import type {
 import { fdbClient, FdbApiError } from './client';
 import {
   getHealthyMediaCdnUrls,
+  getOssMediaFallback,
   getServerBaseUrl,
   invokeTauriNativeBinary,
   isKnownMediaCdnUrl,
+  isOssMediaPath,
   isTauriRuntime,
   normalizeBaseUrl,
   recordMediaCdnFailure,
@@ -816,11 +818,33 @@ export async function dispatchFdbMethod(
           threadId: MAIN_THREAD_ID,
           lastMessageId: lastMessageByChatId[chat.id],
         });
-        if (d.draft?.text) {
+        const draftText = d.draft?.text || d.draft_text || '';
+        const draftReplyRaw = d.draft?.reply_to_msg_id || d.draft_reply_to || '';
+        if (draftText || draftReplyRaw) {
+          let replyInfo: { type: 'message'; replyToMsgId: number } | undefined;
+          if (draftReplyRaw) {
+            const numericReply = Number(draftReplyRaw);
+            const replyToMsgId = Number.isSafeInteger(numericReply) && numericReply > 0
+              ? numericReply
+              : goMsgIdToTgNum(chat.id, draftReplyRaw);
+            if (replyToMsgId > 0) {
+              replyInfo = { type: 'message', replyToMsgId };
+            }
+          }
           draftsById[chat.id] = {
-            text: { text: d.draft.text },
-            date: isoToUnixSec(d.draft.updated_at),
+            ...(draftText ? { text: { text: draftText } } : {}),
+            ...(replyInfo ? { replyInfo } : {}),
+            date: isoToUnixSec(
+              d.draft?.updated_at || d.last_message_at || d.last_message?.created_at,
+              Math.floor(Date.now() / 1000),
+            ),
           };
+        }
+        if (!d.last_message && d.last_message_at && !chat.creationDate) {
+          const lastAtSec = isoToUnixSec(d.last_message_at, 0);
+          if (lastAtSec > 0) {
+            chat.creationDate = lastAtSec;
+          }
         }
       }
 
@@ -1510,7 +1534,9 @@ export async function dispatchFdbMethod(
       const about = String(p?.about || '').trim();
       const usersList: ApiUser[] = p?.users || [];
       const memberUids = usersList.map((u) => tgIdToGoUserId(u.id)).filter(Boolean) as string[];
-      const kind = fnName === 'createChannel' ? (p?.isSuperGroup ? 'forum' : 'channel') : 'group';
+      const kind = fnName === 'createChannel'
+        ? ((p?.isMegagroup || p?.isSuperGroup) ? (p?.isForum ? 'forum' : 'group') : 'channel')
+        : 'group';
 
       const res = await fdbClient.apiFetch<{ group: GoGroup }>('/api/v1/groups', {
         method: 'POST',
@@ -1526,7 +1552,9 @@ export async function dispatchFdbMethod(
       const { chat, fullInfo } = mapGoGroupToApiChat(res.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
       fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
       fdbClient.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
-      return { chat, missingUsers: [] };
+      return fnName === 'createChannel'
+        ? { channel: chat, missingUsers: [] }
+        : { chat, missingUsers: [] };
     }
 
     case 'addChatMembers': {
@@ -1545,13 +1573,20 @@ export async function dispatchFdbMethod(
     case 'deleteChatUser':
     case 'deleteChatMember':
     case 'leaveChannel': {
-      const groupId = tgIdToGoGroupId(p?.chat?.id || p?.channelId);
-      const targetUid = p?.user ? tgIdToGoUserId(p.user.id) : (p?.userId ? tgIdToGoUserId(p.userId) : fdbClient.currentUser?.uid);
+      const chatArg = p?.chat || (p?.id ? p : undefined);
+      const userArg = p?.user || (args[1]?.id ? args[1] : undefined);
+      const groupId = tgIdToGoGroupId(chatArg?.id || p?.channelId);
+      const targetUid = fnName === 'leaveChannel'
+        ? fdbClient.currentUser?.uid
+        : (userArg ? tgIdToGoUserId(userArg.id) : (p?.userId ? tgIdToGoUserId(p.userId) : fdbClient.currentUser?.uid));
       if (groupId && targetUid) {
         await fdbClient.apiFetch(
           `/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`,
           { method: 'DELETE' },
         );
+        if (fnName === 'leaveChannel' || targetUid === fdbClient.currentUser?.uid) {
+          fdbClient.groupsById.delete(groupId);
+        }
       }
       return true;
     }
@@ -1689,7 +1724,7 @@ export async function dispatchFdbMethod(
     case 'updateChatDefaultBannedRights': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       if (groupId) {
-        const isMutedAll = Boolean(p?.bannedRights?.sendMessages);
+        const isMutedAll = Boolean(p?.bannedRights?.sendMessages || p?.bannedRights?.sendPlain);
         const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
           method: 'PATCH',
           body: JSON.stringify({ is_muted_all: isMutedAll }),
@@ -1707,7 +1742,7 @@ export async function dispatchFdbMethod(
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       const targetUid = p?.user ? tgIdToGoUserId(p.user.id) : undefined;
       if (groupId && targetUid) {
-        const isMuted = Boolean(p?.bannedRights?.sendMessages);
+        const isMuted = Boolean(p?.bannedRights?.sendMessages || p?.bannedRights?.sendPlain);
         await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`, {
           method: 'PATCH',
           body: JSON.stringify({ is_muted: isMuted }),
@@ -2049,7 +2084,7 @@ export async function dispatchFdbMethod(
         // - LoadMoreDirection.Forwards:  addOffset = -(slice + 1) (<= -(limit - 2)) -> strictly newer messages
         if (addOffsetVal <= -(limit - 2)) {
           isForwardsLoad = true;
-          cursorQuery = `&after_tg_msg_id=${Math.floor(offsetIdNum)}`;
+          cursorQuery = `&after_tg_msg_id=${Math.floor(offsetIdNum)}&include_offset=1`;
           if (anchorMsg?.date) {
             cursorQuery += `&after_ts=${anchorMsg.date}`;
           }
@@ -2058,7 +2093,8 @@ export async function dispatchFdbMethod(
           aroundAnchorDate = anchorMsg?.date || 0;
         } else {
           isBackwardsLoad = true;
-          cursorQuery = `&before_tg_msg_id=${Math.floor(offsetIdNum)}`;
+          const includeOffsetQuery = addOffsetVal === -1 ? '&include_offset=1' : '';
+          cursorQuery = `&before_tg_msg_id=${Math.floor(offsetIdNum)}${includeOffsetQuery}`;
           if (anchorMsg?.date) {
             cursorQuery += `&before_ts=${anchorMsg.date + (addOffsetVal === -1 ? 1 : 0)}`;
           }
@@ -2210,10 +2246,10 @@ export async function dispatchFdbMethod(
         filtered = mapped.filter((m) => m.id < offsetIdNum);
       }
 
-      // CRITICAL: NEVER overwrite threadInfo.lastMessageId during Backwards or Around pagination,
-      // otherwise scrolling down hits `offsetId >= threadInfo.lastMessageId` deadlock!
-      const shouldUpdateLastMessageId = !isBackwardsLoad && !isAroundAnchor && (
-        isInitialLoad || isForwardsLoad || !hasValidOffsetId
+      // CRITICAL: NEVER overwrite threadInfo.lastMessageId during Backwards, Around, or Forwards pagination,
+      // otherwise jumping to older history and scrolling forward locks `offsetId >= threadInfo.lastMessageId`!
+      const shouldUpdateLastMessageId = !isBackwardsLoad && !isAroundAnchor && !isForwardsLoad && (
+        isInitialLoad || !hasValidOffsetId
       );
       const newestIdInBatch = filtered[filtered.length - 1]?.id;
       fdbClient.emit({
@@ -2237,15 +2273,55 @@ export async function dispatchFdbMethod(
 
     case 'fetchMessagesById': {
       const chatId = p?.chat?.id;
-      const ids: number[] = p?.messageIds || [];
-      const chatMap = chatId ? fdbClient.messagesByChatTgId.get(chatId) : undefined;
+      const ids: number[] = Array.isArray(p?.messageIds)
+        ? p.messageIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : [];
+      if (!chatId || !ids.length) return [];
+      const existingMap = fdbClient.messagesByChatTgId.get(chatId);
+      const missingIds = ids.filter((id) => !existingMap?.has(id));
+      if (missingIds.length > 0) {
+        const peer = resolveGoPeer(chatId);
+        if (peer) {
+          const meUid = fdbClient.currentUser?.uid || '';
+          const groupId = peer.channelType === 2 ? peer.channelId : undefined;
+          const baseHistoryUrl = `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}`;
+          for (const targetId of missingIds.slice(0, 10)) {
+            if (fdbClient.messagesByChatTgId.get(chatId)?.has(targetId)) continue;
+            const aroundRes = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
+              `${baseHistoryUrl}&limit=20&around_tg_msg_id=${Math.floor(targetId)}`,
+            ).catch(() => undefined);
+            for (const m of aroundRes?.messages || []) {
+              const apiMsg = mapGoAuditMessageToApiMessage(m, chatId, meUid, groupId);
+              fdbClient.rememberMessage(chatId, apiMsg, m);
+            }
+          }
+        }
+      }
+      const chatMap = fdbClient.messagesByChatTgId.get(chatId);
       if (!chatMap) return [];
       return ids.map((id) => chatMap.get(id)).filter(Boolean);
     }
 
     case 'fetchMessage': {
       const chatId = p?.chat?.id;
-      const msg = chatId ? fdbClient.messagesByChatTgId.get(chatId)?.get(Number(p?.messageId)) : undefined;
+      const targetId = Number(p?.messageId);
+      if (!chatId || !Number.isFinite(targetId) || targetId <= 0) return undefined;
+      let msg = fdbClient.messagesByChatTgId.get(chatId)?.get(targetId);
+      if (!msg) {
+        const peer = resolveGoPeer(chatId);
+        if (peer) {
+          const meUid = fdbClient.currentUser?.uid || '';
+          const groupId = peer.channelType === 2 ? peer.channelId : undefined;
+          const aroundRes = await fdbClient.apiFetch<{ messages?: GoAuditMessage[] }>(
+            `/api/v1/messages/history?channel_id=${encodeURIComponent(peer.channelId)}&channel_type=${peer.channelType}&limit=20&around_tg_msg_id=${Math.floor(targetId)}`,
+          ).catch(() => undefined);
+          for (const m of aroundRes?.messages || []) {
+            const apiMsg = mapGoAuditMessageToApiMessage(m, chatId, meUid, groupId);
+            fdbClient.rememberMessage(chatId, apiMsg, m);
+          }
+          msg = fdbClient.messagesByChatTgId.get(chatId)?.get(targetId);
+        }
+      }
       return msg ? { message: msg, users: [] } : undefined;
     }
 
@@ -2359,7 +2435,7 @@ export async function dispatchFdbMethod(
             id: msgNum,
             chatId: chat.id,
             content: { pollId: pollRes.poll.poll_id },
-            date: isoToUnixSec(createdAt),
+            date: isoToUnixSec(createdAt, Math.floor(Date.now() / 1000)),
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
             sendingState: undefined,
@@ -3452,6 +3528,7 @@ export async function dispatchFdbMethod(
       const baseEntry = mediaUrlRegistry.get(baseKey);
       let targetUrl = exactEntry?.url;
       let mimeType = exactEntry?.mimeType;
+      let retainedFallbackUrl = exactEntry?.fallbackUrl;
 
       if (!targetUrl && baseEntry) {
         const baseMime = String(baseEntry.mimeType || '').toLowerCase();
@@ -3464,6 +3541,7 @@ export async function dispatchFdbMethod(
         }
         targetUrl = baseEntry.url;
         mimeType = baseEntry.mimeType;
+        retainedFallbackUrl = baseEntry.fallbackUrl;
       }
 
       if (!targetUrl) {
@@ -3492,7 +3570,33 @@ export async function dispatchFdbMethod(
         || expectedLowerMime.startsWith('image/')
         || baseKey.startsWith('avatar')
         || baseKey.startsWith('photo');
-      const attemptTimeoutMs = isImageOrThumb ? 12_000 : 25_000;
+      const connectTimeoutMs = isImageOrThumb ? 12_000 : 15_000;
+      const readIdleTimeoutMs = isImageOrThumb ? 15_000 : 20_000;
+      const tauriTimeoutMs = isImageOrThumb ? 15_000 : 60_000;
+
+      const isMediaSignatureExpired = (rawUrl: string, respHeaders?: Headers | null): boolean => {
+        if (respHeaders) {
+          const expiredHint = (
+            respHeaders.get('X-Media-Signature-Expired')
+            || respHeaders.get('X-Fdb-Media-Expired')
+            || respHeaders.get('X-Media-Error')
+            || ''
+          ).trim().toLowerCase();
+          if (expiredHint === '1' || expiredHint === 'true' || expiredHint.includes('expired')) {
+            return true;
+          }
+        }
+        try {
+          const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+          const exp = Number(parsed.searchParams.get('exp') || 0);
+          if (Number.isFinite(exp) && exp > 0 && exp <= Math.floor(Date.now() / 1000)) {
+            return true;
+          }
+        } catch {
+          // ignore URL parse error
+        }
+        return false;
+      };
 
       const isDirtyHtmlPayload = (respContentType: string, dataBuf: ArrayBuffer): boolean => {
         const ct = String(respContentType || '').trim().toLowerCase();
@@ -3607,12 +3711,13 @@ export async function dispatchFdbMethod(
         attempts.push(attempt);
       };
 
-      const isMediaApiPath = targetUrl.includes('/api/v1/media/') || targetUrl.includes('/oss-media/');
+      const isApiMediaPath = targetUrl.includes('/api/v1/media/');
+      const isOssMedia = isOssMediaPath(targetUrl);
       const isSignedQuery = /[?&]sig=/.test(targetUrl);
       const isTargetSameApiOrigin = Boolean(normalizedServerBase && targetUrl.startsWith(normalizedServerBase));
 
-      if (isMediaApiPath && isSignedQuery) {
-        // 1) Try every healthy CDN host from media_cdn_urls[] in priority order
+      if ((isApiMediaPath && isSignedQuery) || isOssMedia) {
+        // 1) Try every healthy CDN host from media_cdn_urls[] in priority order (supports both signed /api/v1/media/ and /oss-media/)
         const healthyCdns = getHealthyMediaCdnUrls();
         if (!isTargetSameApiOrigin && isKnownMediaCdnUrl(targetUrl)) {
           const targetHostHealthy = healthyCdns.some((c) => targetUrl.startsWith(c));
@@ -3637,8 +3742,10 @@ export async function dispatchFdbMethod(
         });
       }
 
-      // 2) Origin fallback (keeps signed path if same-origin, plus authenticated sig-stripped URL for 403/401 or CDN outage)
-      if (isMediaApiPath && normalizedServerBase && targetUrl.includes('/api/v1/media/')) {
+      // 2) Origin fallback:
+      // - /api/v1/media/: prefer authenticated origin URL (sig-stripped) or signed origin URL
+      // - /oss-media/: NEVER rewrite /oss-media/ onto API origin; fall back to retained /api/v1/media/<fid> URL!
+      if (isApiMediaPath && normalizedServerBase) {
         const originAuthUrl = stripExpiredSigToOrigin(targetUrl);
         if (originAuthUrl && fdbClient.token) {
           pushAttempt({ url: originAuthUrl, isCdn: false, attachAuth: true });
@@ -3646,6 +3753,29 @@ export async function dispatchFdbMethod(
           const originSignedUrl = swapUrlOrigin(targetUrl, normalizedServerBase);
           if (originSignedUrl) {
             pushAttempt({ url: originSignedUrl, isCdn: false, attachAuth: Boolean(fdbClient.token) });
+          }
+        }
+      } else if (isOssMedia && normalizedServerBase) {
+        const fallbackCandidate = retainedFallbackUrl || getOssMediaFallback(targetUrl);
+        if (fallbackCandidate && !isOssMediaPath(fallbackCandidate)) {
+          const resolvedOriginFallback = /^https?:\/\//i.test(fallbackCandidate)
+            ? (swapUrlOrigin(fallbackCandidate, normalizedServerBase) || fallbackCandidate)
+            : (fallbackCandidate.startsWith('/')
+              ? `${normalizedServerBase}${fallbackCandidate}`
+              : `${normalizedServerBase}/api/v1/media/${encodeURIComponent(fallbackCandidate)}`);
+          if (resolvedOriginFallback.includes('/api/v1/media/') && fdbClient.token) {
+            const originAuthUrl = stripExpiredSigToOrigin(resolvedOriginFallback);
+            pushAttempt({
+              url: originAuthUrl || resolvedOriginFallback,
+              isCdn: false,
+              attachAuth: true,
+            });
+          } else {
+            pushAttempt({
+              url: resolvedOriginFallback,
+              isCdn: false,
+              attachAuth: Boolean(fdbClient.token),
+            });
           }
         }
       }
@@ -3675,7 +3805,7 @@ export async function dispatchFdbMethod(
             url: attempt.url,
             method: 'GET',
             headers: headerMap,
-            timeoutMs: attemptTimeoutMs,
+            timeoutMs: tauriTimeoutMs,
           }).catch(() => undefined);
           if (nativeRes) {
             const check = validateAndExtractMedia(
@@ -3688,11 +3818,17 @@ export async function dispatchFdbMethod(
             if ('buf' in check) {
               validResult = check;
               if (attempt.isCdn) recordMediaCdnSuccess(attempt.url);
+              onProgress?.(1);
               break;
             }
             if (nativeRes.status === 401 || nativeRes.status === 403) {
               if (attempt.isCdn) {
-                skipRemainingCdnsForExpiredSig = true;
+                if (nativeRes.status === 403 && !isMediaSignatureExpired(attempt.url)) {
+                  recordMediaCdnFailure(attempt.url, 'tauri_http_403_waf');
+                  fdbClient.recordDiagnosticError('media_cdn', 'tauri http_403_waf');
+                } else {
+                  skipRemainingCdnsForExpiredSig = true;
+                }
               }
               continue;
             }
@@ -3705,21 +3841,37 @@ export async function dispatchFdbMethod(
         }
 
         const controller = new AbortController();
-        const timeoutHandle = typeof window !== 'undefined'
-          ? window.setTimeout(() => controller.abort(), attemptTimeoutMs)
-          : setTimeout(() => controller.abort(), attemptTimeoutMs);
+        let activeTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        const resetAttemptTimeout = (ms: number) => {
+          if (activeTimeoutHandle !== undefined) clearTimeout(activeTimeoutHandle);
+          activeTimeoutHandle = typeof window !== 'undefined'
+            ? window.setTimeout(() => controller.abort(), ms)
+            : setTimeout(() => controller.abort(), ms);
+        };
+        const clearAttemptTimeout = () => {
+          if (activeTimeoutHandle !== undefined) {
+            clearTimeout(activeTimeoutHandle);
+            activeTimeoutHandle = undefined;
+          }
+        };
         const onOuterAbort = () => controller.abort();
         onProgress?.abortController?.signal.addEventListener('abort', onOuterAbort, { once: true });
 
         try {
           const headers = new Headers(headerMap);
+          resetAttemptTimeout(connectTimeoutMs);
           const res = await fetch(attempt.url, {
             headers,
             signal: controller.signal,
           });
           if (res.status === 401 || res.status === 403) {
             if (attempt.isCdn) {
-              skipRemainingCdnsForExpiredSig = true;
+              if (res.status === 403 && !isMediaSignatureExpired(attempt.url, res.headers)) {
+                recordMediaCdnFailure(attempt.url, 'http_403_waf');
+                fdbClient.recordDiagnosticError('media_cdn', 'http_403_waf');
+              } else {
+                skipRemainingCdnsForExpiredSig = true;
+              }
             }
             continue;
           }
@@ -3740,17 +3892,78 @@ export async function dispatchFdbMethod(
             }
             continue;
           }
-          const dataBuf = await res.arrayBuffer();
+
+          const contentLengthNum = Number(res.headers.get('Content-Length') || 0);
+          const contentRangeHeader = res.headers.get('Content-Range');
+          let expectedStreamTotal = Number.isFinite(contentLengthNum) && contentLengthNum > 0 ? contentLengthNum : 0;
+          if (!expectedStreamTotal && contentRangeHeader) {
+            const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRangeHeader.trim());
+            if (crMatch) {
+              const s = Number(crMatch[1]);
+              const e = Number(crMatch[2]);
+              if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
+                expectedStreamTotal = e - s + 1;
+              }
+            }
+          }
+
+          let dataBuf: ArrayBuffer;
+          if (res.body && typeof res.body.getReader === 'function') {
+            const reader = res.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let loadedBytes = 0;
+            let lastProgressVal = 0;
+            let lastProgressTs = 0;
+            try {
+              while (true) {
+                if (onProgress?.isCanceled || onProgress?.abortController?.signal.aborted) {
+                  void reader.cancel().catch(() => undefined);
+                  return undefined;
+                }
+                resetAttemptTimeout(readIdleTimeoutMs);
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  chunks.push(value);
+                  loadedBytes += value.byteLength;
+                  if (onProgress && expectedStreamTotal > 0) {
+                    const nextProgress = Math.min(0.99, loadedBytes / expectedStreamTotal);
+                    const nowTs = Date.now();
+                    if (nextProgress - lastProgressVal >= 0.01 || nowTs - lastProgressTs >= 80) {
+                      lastProgressVal = nextProgress;
+                      lastProgressTs = nowTs;
+                      onProgress(nextProgress);
+                    }
+                  }
+                }
+              }
+            } finally {
+              clearAttemptTimeout();
+            }
+            const merged = new Uint8Array(loadedBytes);
+            let offset = 0;
+            for (const chunk of chunks) {
+              merged.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+            dataBuf = merged.buffer;
+          } else {
+            resetAttemptTimeout(readIdleTimeoutMs);
+            dataBuf = await res.arrayBuffer();
+            clearAttemptTimeout();
+          }
+
           const check = validateAndExtractMedia(
             res.status,
             respCt,
-            res.headers.get('Content-Range'),
-            Number(res.headers.get('Content-Length') || 0),
+            contentRangeHeader,
+            contentLengthNum,
             dataBuf,
           );
           if ('buf' in check) {
             validResult = check;
             if (attempt.isCdn) recordMediaCdnSuccess(attempt.url);
+            onProgress?.(1);
             break;
           }
           if (attempt.isCdn) {
@@ -3767,7 +3980,7 @@ export async function dispatchFdbMethod(
             fdbClient.recordDiagnosticError('media_cdn', reason);
           }
         } finally {
-          clearTimeout(timeoutHandle);
+          clearAttemptTimeout();
           onProgress?.abortController?.signal.removeEventListener('abort', onOuterAbort);
         }
       }

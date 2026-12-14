@@ -204,8 +204,36 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 // ==================== 2. Privacy, Notifications, Default TTL, Password, Wallpapers ====================
 
 var defaultPrivacyKeys = []string{
-	"phoneNumber", "lastSeen", "profilePhoto", "forwards",
+	"phoneNumber", "addedByPhone", "lastSeen", "profilePhoto", "forwards",
 	"chatInvite", "phoneCall", "voiceMessages", "bio", "birthday",
+}
+
+func normalizePrivacyKeyAlias(raw string) string {
+	k := strings.TrimSpace(raw)
+	if k == "addByPhone" {
+		return "addedByPhone"
+	}
+	return k
+}
+
+func fillPrivacyRulesWithAliases(rules map[string]models.PrivacyRule) map[string]models.PrivacyRule {
+	if rules == nil {
+		rules = make(map[string]models.PrivacyRule)
+	}
+	// Migrate legacy "addByPhone" into canonical "addedByPhone" if canonical not present
+	if legacy, hasLegacy := rules["addByPhone"]; hasLegacy {
+		if _, hasCanon := rules["addedByPhone"]; !hasCanon {
+			rules["addedByPhone"] = legacy
+		}
+	}
+	for _, k := range defaultPrivacyKeys {
+		if _, ok := rules[k]; !ok {
+			rules[k] = models.PrivacyRule{Visibility: "everybody"}
+		}
+	}
+	// Mirror canonical "addedByPhone" back to legacy "addByPhone" so older Web/clients read consistent state.
+	rules["addByPhone"] = rules["addedByPhone"]
+	return rules
 }
 
 func (s *Server) handleGetPrivacySettings(w http.ResponseWriter, r *http.Request) {
@@ -215,11 +243,7 @@ func (s *Server) handleGetPrivacySettings(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for _, k := range defaultPrivacyKeys {
-		if _, ok := rules[k]; !ok {
-			rules[k] = models.PrivacyRule{Visibility: "everybody"}
-		}
-	}
+	rules = fillPrivacyRulesWithAliases(rules)
 	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
 }
 
@@ -248,11 +272,13 @@ func (s *Server) handleSetPrivacyRule(w http.ResponseWriter, r *http.Request) {
 		AllowChatIDs: req.AllowChatIDs,
 		BlockChatIDs: req.BlockChatIDs,
 	}
-	if err := s.store.SetUserPrivacyRule(r.Context(), claims.UID, strings.TrimSpace(req.Key), rule); err != nil {
+	canonKey := normalizePrivacyKeyAlias(req.Key)
+	if err := s.store.SetUserPrivacyRule(r.Context(), claims.UID, canonKey, rule); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"key": req.Key, "rule": rule})
+	s.notifyPrivacyUpdated(claims.UID)
+	writeJSON(w, http.StatusOK, map[string]any{"key": canonKey, "rule": rule})
 }
 
 func (s *Server) handleGetGlobalPrivacy(w http.ResponseWriter, r *http.Request) {

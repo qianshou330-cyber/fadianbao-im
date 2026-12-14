@@ -158,8 +158,17 @@ func isTelemetrySpikeMilestone(occ int64) bool {
 	return occ == 10 || occ == 50 || occ == 200
 }
 
-// handleTelemetryReport serves POST /api/v1/telemetry/report (public, rate-limited 60/min/IP).
+var telemetryDBSem = make(chan struct{}, 16)
+
+// handleTelemetryReport serves POST /api/v1/telemetry/report (public, rate-limited 60/min/IP + concurrency-bounded).
 func (s *Server) handleTelemetryReport(w http.ResponseWriter, r *http.Request) {
+	select {
+	case telemetryDBSem <- struct{}{}:
+		defer func() { <-telemetryDBSem }()
+	default:
+		writeErr(w, http.StatusTooManyRequests, "telemetry ingestion busy, please retry")
+		return
+	}
 	var req struct {
 		Platform    string `json:"platform"`
 		AppVersion  string `json:"app_version"`

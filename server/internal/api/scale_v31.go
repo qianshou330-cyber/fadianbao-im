@@ -149,6 +149,7 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 	for i := range dialogs {
 		if dialogs[i].Group != nil {
 			s.hydrateGroupMedia(dialogs[i].Group)
+			s.attachGroupViewerRights(r.Context(), dialogs[i].Group, claims.UID)
 		}
 		if dialogs[i].PeerUser != nil {
 			s.sanitizeContactForViewer(r.Context(), viewer, dialogs[i].PeerUser, showPresence)

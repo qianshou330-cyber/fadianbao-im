@@ -62,6 +62,8 @@ type Config struct {
 	RouteSignPublicKey       string
 	MTProtoMaxConns          int
 	MTProtoMaxConnsPerIP     int
+	TrustedCDNHeader         string
+	OriginAuthSecret         string
 }
 
 const DefaultRouteSignPublicKey = "3FVtzCDKphxRWY5Z/KaYuhJFmVjUYxxLTbF+c/FWurQ="
@@ -185,6 +187,8 @@ func Load() Config {
 		RouteSignPublicKey:       strings.TrimSpace(getEnv("ROUTE_SIGN_PUBLIC_KEY", DefaultRouteSignPublicKey)),
 		MTProtoMaxConns:          mtMaxConns,
 		MTProtoMaxConnsPerIP:     mtMaxConnsPerIP,
+		TrustedCDNHeader:         strings.TrimSpace(os.Getenv("TRUSTED_CDN_HEADER")),
+		OriginAuthSecret:         strings.TrimSpace(os.Getenv("ORIGIN_AUTH_SECRET")),
 	}
 }
 

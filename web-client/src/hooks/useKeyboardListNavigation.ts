@@ -2,6 +2,7 @@ import type { ElementRef } from '../lib/teact/teact';
 import { useEffect, useState } from '../lib/teact/teact';
 
 import { requestMeasure, requestMutation } from '../lib/fasterdom/fasterdom';
+import { isImeEvent } from '../util/ime';
 import useLastCallback from './useLastCallback';
 
 const useKeyboardListNavigation = (
@@ -26,6 +27,10 @@ const useKeyboardListNavigation = (
   }, [elementRef, isOpen, noCaptureFocus]);
 
   return useLastCallback((e: React.KeyboardEvent<any>) => {
+    if (isImeEvent(e)) {
+      return;
+    }
+
     const element = elementRef.current;
 
     if (!element || !isOpen) {

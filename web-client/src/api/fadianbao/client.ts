@@ -438,9 +438,13 @@ class FdbClient {
     }
     try { webrtcCallManager.hangUp(); } catch { /* ignore */ }
     try { groupCallMesh.leave(); } catch { /* ignore */ }
-    try { fdbAppUpdater.stopMonitor(true); } catch { /* ignore */ }
+    try { fdbAppUpdater.stopMonitor(false); } catch { /* ignore */ }
     try { clearAllMediaCaches(); } catch { /* ignore */ }
     try { clearMediaRegistries(); } catch { /* ignore */ }
+    this.typingTimers.forEach((timerId) => {
+      window.clearTimeout(timerId);
+    });
+    this.typingTimers.clear();
     this.usersByUid.clear();
     this.groupsById.clear();
     this.messagesByChatTgId.clear();
@@ -1951,9 +1955,11 @@ class FdbClient {
         const timerKey = `${tgChatId}:${peerTgId}`;
         if (this.typingTimers.has(timerKey)) {
           window.clearTimeout(this.typingTimers.get(timerKey));
+          this.typingTimers.delete(timerKey);
         }
         if (!isCancel) {
           const t = window.setTimeout(() => {
+            this.typingTimers.delete(timerKey);
             this.emit({
               '@type': 'updateChatTypingStatus',
               id: tgChatId,

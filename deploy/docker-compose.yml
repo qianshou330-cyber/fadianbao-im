@@ -7,10 +7,12 @@ services:
     volumes:
       - ./wukongim.toml:/etc/wukongim/wukongim.toml:ro
       - wukongim_data:/var/lib/wukongim
+    # P1-D6: Bind ALL reverse-proxied container ports to 127.0.0.1 so Docker's iptables DOCKER chain
+    # NEVER bypasses UFW or exposes backend services directly on the public NIC!
     ports:
       - "127.0.0.1:5001:5001"
-      - "5100:5100"
-      - "5200:5200"
+      - "127.0.0.1:5100:5100"
+      - "127.0.0.1:5200:5200"
       - "127.0.0.1:5301:5301"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/readyz | grep -q ready || exit 1"]
@@ -59,10 +61,14 @@ services:
       MINIAPP_CDN_BASE_URL: "${MINIAPP_CDN_BASE_URL:-}"
       DOWNLOADS_CDN_BASE_URL: "${DOWNLOADS_CDN_BASE_URL:-}"
       OSS_SYNC_ENV_FILE: "${OSS_SYNC_ENV_FILE:-/etc/fadianbao/oss-sync.env}"
+      # P0-D4 / P1-D6 Anti-DDoS origin hardening (only set TRUSTED_CDN_HEADER when origin is locked behind CDN/WAF):
+      TRUSTED_CDN_HEADER: "${TRUSTED_CDN_HEADER:-}"
+      ORIGIN_AUTH_SECRET: "${ORIGIN_AUTH_SECRET:-}"
     volumes:
       - media_data:/data/media
+    # P1-D6: Bind to 127.0.0.1 so external traffic MUST enter through host Nginx/Caddy/Edge proxy.
     ports:
-      - "${API_PORT:-8080}:8080"
+      - "127.0.0.1:${API_PORT:-8080}:8080"
 
 volumes:
   wukongim_data:

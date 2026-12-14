@@ -161,26 +161,44 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			updPrefix = strings.TrimRight(g.cfg.PublicAPIURL, "/") + "/downloads/tdesktop"
 		}
 		thisDC := g.sessionDC(r)
-		dcOptions := []tg.DCOption{
-			{ID: 1, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-			{ID: 2, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-			{ID: 3, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-			{ID: 4, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
-			{ID: 5, IPAddress: g.publicHost, Port: g.publicPort, Static: true},
+		type dcHostPort struct {
+			host string
+			port int
 		}
-		for _, ep := range g.currentRouteEndpoints() {
+		seenAddr := make(map[string]struct{}, 8)
+		ordered := make([]dcHostPort, 0, 8)
+		routeEPs := g.currentRouteEndpoints()
+		sort.SliceStable(routeEPs, func(i, j int) bool {
+			return routeEPs[i].Priority < routeEPs[j].Priority
+		})
+		for _, ep := range routeEPs {
 			host := strings.TrimSpace(ep.MTProtoHost)
 			if host == "" || ep.MTProtoPort <= 0 {
 				continue
 			}
-			if host == g.publicHost && ep.MTProtoPort == g.publicPort {
+			k := fmt.Sprintf("%s:%d", host, ep.MTProtoPort)
+			if _, dup := seenAddr[k]; dup {
 				continue
 			}
-			dcOptions = append(dcOptions, tg.DCOption{
-				ID:        thisDC,
-				IPAddress: host,
-				Port:      ep.MTProtoPort,
-			})
+			seenAddr[k] = struct{}{}
+			ordered = append(ordered, dcHostPort{host: host, port: ep.MTProtoPort})
+		}
+		if strings.TrimSpace(g.publicHost) != "" && g.publicPort > 0 {
+			k := fmt.Sprintf("%s:%d", g.publicHost, g.publicPort)
+			if _, dup := seenAddr[k]; !dup {
+				ordered = append(ordered, dcHostPort{host: g.publicHost, port: g.publicPort})
+			}
+		}
+		dcOptions := make([]tg.DCOption, 0, len(ordered)*5)
+		for _, ep := range ordered {
+			for dc := 1; dc <= 5; dc++ {
+				dcOptions = append(dcOptions, tg.DCOption{
+					ID:        dc,
+					IPAddress: ep.host,
+					Port:      ep.port,
+					Static:    true,
+				})
+			}
 		}
 		revokeLimit := 86400 * 365
 		revokePmLimit := 86400 * 365
@@ -379,10 +397,61 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		return buildLangPackResponse(req.LangPack, req.LangCode), true, nil
 
+	case 0x9ab5c58e: // Android legacy langpack.getLangPack#9ab5c58e lang_code:string
+		if err := r.buf.ConsumeID(0x9ab5c58e); err != nil {
+			return nil, true, err
+		}
+		langCode, err := r.buf.String()
+		if err != nil {
+			return nil, true, err
+		}
+		lp := "android"
+		if r.session != nil {
+			r.session.mu.Lock()
+			if strings.TrimSpace(r.session.LangPack) != "" {
+				lp = r.session.LangPack
+			}
+			r.session.mu.Unlock()
+		}
+		return buildLangPackResponse(lp, langCode), true, nil
+
 	case tg.LangpackGetStringsRequestTypeID:
 		var req tg.LangpackGetStringsRequest
 		_ = req.Decode(r.buf)
 		return &tg.LangPackStringClassVector{Elems: fdbLangStringsForPack(req.LangPack, req.LangCode, req.Keys)}, true, nil
+
+	case 0x2e1ee318: // Android legacy langpack.getStrings#2e1ee318 lang_code:string keys:Vector<string>
+		if err := r.buf.ConsumeID(0x2e1ee318); err != nil {
+			return nil, true, err
+		}
+		langCode, err := r.buf.String()
+		if err != nil {
+			return nil, true, err
+		}
+		n, err := r.buf.VectorHeader()
+		if err != nil {
+			return nil, true, err
+		}
+		if n < 0 || n > 500 {
+			return nil, true, tgerr.New(400, "INPUT_FETCH_ERROR")
+		}
+		keys := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			k, kErr := r.buf.String()
+			if kErr != nil {
+				return nil, true, kErr
+			}
+			keys = append(keys, k)
+		}
+		lp := "android"
+		if r.session != nil {
+			r.session.mu.Lock()
+			if strings.TrimSpace(r.session.LangPack) != "" {
+				lp = r.session.LangPack
+			}
+			r.session.mu.Unlock()
+		}
+		return &tg.LangPackStringClassVector{Elems: fdbLangStringsForPack(lp, langCode, keys)}, true, nil
 
 	case tg.LangpackGetDifferenceRequestTypeID:
 		var req tg.LangpackGetDifferenceRequest
@@ -1739,7 +1808,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
-		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.4"}},
+		{Key: "fdb_version", Value: &tg.JSONString{Value: "4.6.5"}},
 		{Key: "fdb_media_cdn_base_url", Value: &tg.JSONString{Value: cdnBase}},
 		{Key: "fdb_media_cdn_urls", Value: &tg.JSONArray{Value: cdnURLVals}},
 		{Key: "fdb_media_cdn_direct_oss_enabled", Value: &tg.JSONBool{Value: directOSS}},

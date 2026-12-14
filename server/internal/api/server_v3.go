@@ -482,14 +482,28 @@ func (s *Server) handleWSClientFrameConn(cc *wshub.ClientConn, uid, sessionID st
 		if !s.checkFeature(ctx, wsClaims, "allow_online_presence") {
 			return
 		}
-		viewer := s.viewerUser(ctx, wsClaims)
-		isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
-		allowedTargets := make([]string, 0, len(frame.UIDs))
-		for _, targetUID := range frame.UIDs {
-			targetUID = strings.TrimSpace(targetUID)
-			if targetUID == "" {
+		// P0-D5: Deduplicate and hard-truncate BEFORE issuing any DB lookup!
+		const maxPresenceSubscribeUIDs = 100
+		deduped := make([]string, 0, min(len(frame.UIDs), maxPresenceSubscribeUIDs))
+		seenTarget := make(map[string]struct{}, min(len(frame.UIDs), maxPresenceSubscribeUIDs))
+		for _, rawTarget := range frame.UIDs {
+			t := strings.TrimSpace(rawTarget)
+			if t == "" {
 				continue
 			}
+			if _, dup := seenTarget[t]; dup {
+				continue
+			}
+			seenTarget[t] = struct{}{}
+			deduped = append(deduped, t)
+			if len(deduped) >= maxPresenceSubscribeUIDs {
+				break
+			}
+		}
+		viewer := s.viewerUser(ctx, wsClaims)
+		isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+		allowedTargets := make([]string, 0, len(deduped))
+		for _, targetUID := range deduped {
 			if isAdmin || targetUID == uid {
 				allowedTargets = append(allowedTargets, targetUID)
 				continue
@@ -520,6 +534,9 @@ func (s *Server) handleWSClientFrameConn(cc *wshub.ClientConn, uid, sessionID st
 			Timestamp: time.Now().UnixMilli(),
 		})
 	case "typing":
+		if len(raw) > 16<<10 || (cc != nil && !cc.AllowSignalFrame(len(raw))) {
+			return
+		}
 		wsClaims := s.claimsForUID(ctx, uid)
 		if !s.checkFeature(ctx, wsClaims, "allow_typing_indicator") {
 			return
@@ -529,6 +546,9 @@ func (s *Server) handleWSClientFrameConn(cc *wshub.ClientConn, uid, sessionID st
 		}
 		s.broadcastTyping(uid, frame.ChannelID, frame.ChannelType, frame.Action)
 	case "call.signal":
+		if len(raw) > 16<<10 || (cc != nil && !cc.AllowSignalFrame(len(raw))) {
+			return
+		}
 		if frame.TargetUID != "" {
 			wsClaims := s.claimsForUID(ctx, uid)
 			if code, _ := s.validateCallPeerAccess(ctx, wsClaims, frame.TargetUID); code != 0 {
@@ -1382,6 +1402,7 @@ func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request)
 	_ = s.hub.AddSubscribers(r.Context(), g.GroupID, models.ChannelTypeGroup, []string{claims.UID})
 	updated, _ := s.store.GetGroup(r.Context(), g.GroupID)
 	s.hydrateGroupMedia(updated)
+	s.attachGroupViewerRights(r.Context(), updated, claims.UID)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 
@@ -1418,13 +1439,32 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)
-	if claims.UID != targetUID {
+	var newOwnerUID string
+	var dissolved bool
+	if targetUID == grp.OwnerUID {
+		newOwnerUID, dissolved, err = s.store.LeaveGroupWithSuccession(r.Context(), gid, targetUID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		_ = s.store.RemoveGroupMember(r.Context(), gid, targetUID)
+	}
+	if claims.UID != targetUID && !dissolved {
 		_ = s.store.AddGroupBan(r.Context(), gid, targetUID)
 	}
 	s.hub.LeaveGroupOnline(targetUID, gid)
 	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if !dissolved && newOwnerUID != "" {
+		if updated, uErr := s.store.GetGroup(r.Context(), gid); uErr == nil && updated != nil {
+			s.broadcastGroupUpdated(r.Context(), updated)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"dissolved":     dissolved,
+		"new_owner_uid": newOwnerUID,
+	})
 }
 
 func (s *Server) handleListForumTopics(w http.ResponseWriter, r *http.Request) {

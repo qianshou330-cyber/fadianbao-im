@@ -400,7 +400,7 @@ func (s *Server) handlePutPrivacyRules(w http.ResponseWriter, r *http.Request) {
 	updatedCount := 0
 	if len(raw.Rules) > 0 {
 		for k, rule := range raw.Rules {
-			key := strings.TrimSpace(k)
+			key := normalizePrivacyKeyAlias(k)
 			if key == "" {
 				continue
 			}
@@ -412,7 +412,7 @@ func (s *Server) handlePutPrivacyRules(w http.ResponseWriter, r *http.Request) {
 			updatedCount++
 		}
 	}
-	if k := strings.TrimSpace(raw.Key); k != "" {
+	if k := normalizePrivacyKeyAlias(raw.Key); k != "" {
 		rule := models.PrivacyRule{
 			Visibility:   normalizeVis(raw.Visibility),
 			AllowUserIDs: raw.AllowUserIDs,
@@ -430,18 +430,15 @@ func (s *Server) handlePutPrivacyRules(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "key or rules is required")
 		return
 	}
+	s.notifyPrivacyUpdated(claims.UID)
 	rules, err := s.store.GetUserPrivacySettings(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for _, k := range defaultPrivacyKeys {
-		if _, ok := rules[k]; !ok {
-			rules[k] = models.PrivacyRule{Visibility: "everybody"}
-		}
-	}
+	rules = fillPrivacyRulesWithAliases(rules)
 	resp := map[string]any{"ok": true, "rules": rules}
-	if k := strings.TrimSpace(raw.Key); k != "" {
+	if k := normalizePrivacyKeyAlias(raw.Key); k != "" {
 		resp["key"] = k
 		resp["rule"] = rules[k]
 	}

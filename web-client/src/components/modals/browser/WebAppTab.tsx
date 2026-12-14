@@ -426,17 +426,22 @@ const WebAppTab = ({
     );
   });
 
+  const routeConfigRef = useRef(routeConfig);
+  routeConfigRef.current = routeConfig;
+
   // 3.5s Enterprise-First smart health timer + non-blocking reachability check
   useEffect(() => {
-    if (!isOpen || !routeConfig || routeConfig.routeMode !== 'enterprise_first') return undefined;
+    const currentRouteConfig = routeConfigRef.current;
+    if (!isOpen || !currentRouteConfig || currentRouteConfig.routeMode !== 'enterprise_first') return undefined;
     if (activeRouteOption?.id !== 'primary' || failoverTriggeredRef.current) return undefined;
-    const hasBackup = routeConfig.routes.some((r) => r.id === 'fallback' || r.id === 'proxy');
+    const hasBackup = currentRouteConfig.routes.some((r) => r.id === 'fallback' || r.id === 'proxy');
     if (!hasBackup) return undefined;
 
     frameConfirmedLoadedRef.current = false;
     primaryProbeSucceededRef.current = false;
     let cancelled = false;
-    const hasProbe = typeof fetch === 'function' && Boolean(routeConfig.primaryUrl);
+    const primaryUrl = currentRouteConfig.primaryUrl;
+    const hasProbe = typeof fetch === 'function' && Boolean(primaryUrl);
 
     const failoverTimer = window.setTimeout(() => {
       // Note: Chromium fires iframe.onload even for chrome-error://chromewebdata/, so require
@@ -455,7 +460,7 @@ const WebAppTab = ({
     }, ENTERPRISE_PROBE_TIMEOUT_MS);
 
     if (hasProbe) {
-      void fetch(routeConfig.primaryUrl, {
+      void fetch(primaryUrl, {
         mode: 'no-cors',
         cache: 'no-store',
         signal: controller?.signal,
@@ -476,7 +481,7 @@ const WebAppTab = ({
       window.clearTimeout(probeTimer);
       controller?.abort();
     };
-  }, [isOpen, routeConfig, activeRouteOption?.id, triggerEnterpriseFailover]);
+  }, [isOpen, routeConfig?.routeMode, routeConfig?.primaryUrl, activeRouteOption?.id, triggerEnterpriseFailover]);
 
   // Listen for iframe error events & FdbNetworkBridge postMessage requests
   useEffect(() => {
@@ -1392,6 +1397,17 @@ const WebAppTab = ({
         setShouldHideMainButton(true);
       }, MAIN_BUTTON_ANIMATION_TIME);
     }
+
+    return () => {
+      if (mainButtonChangeTimeoutRef.current) {
+        clearTimeout(mainButtonChangeTimeoutRef.current);
+        mainButtonChangeTimeoutRef.current = undefined;
+      }
+      if (mainButtonFastTimeoutRef.current) {
+        clearTimeout(mainButtonFastTimeoutRef.current);
+        mainButtonFastTimeoutRef.current = undefined;
+      }
+    };
   }, [isMainButtonVisible]);
 
   useEffect(() => {
@@ -1414,6 +1430,17 @@ const WebAppTab = ({
         setShouldHideSecondaryButton(true);
       }, MAIN_BUTTON_ANIMATION_TIME);
     }
+
+    return () => {
+      if (secondaryButtonChangeTimeoutRef.current) {
+        clearTimeout(secondaryButtonChangeTimeoutRef.current);
+        secondaryButtonChangeTimeoutRef.current = undefined;
+      }
+      if (secondaryButtonFastTimeoutRef.current) {
+        clearTimeout(secondaryButtonFastTimeoutRef.current);
+        secondaryButtonFastTimeoutRef.current = undefined;
+      }
+    };
   }, [isSecondaryButtonVisible]);
 
   useEffect(() => {

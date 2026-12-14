@@ -144,6 +144,17 @@ func (g *Gateway) maxPerUserUploadBytes(ctx context.Context) int64 {
 	return capBytes
 }
 
+func (g *Gateway) decUserUploadCountLocked(uid string) {
+	if uid == "" || g.userUploadCount == nil {
+		return
+	}
+	if cur := g.userUploadCount[uid]; cur <= 1 {
+		delete(g.userUploadCount, uid)
+	} else {
+		g.userUploadCount[uid] = cur - 1
+	}
+}
+
 func (g *Gateway) cleanupAllUploads() {
 	g.uploadsMu.Lock()
 	defer g.uploadsMu.Unlock()
@@ -156,6 +167,7 @@ func (g *Gateway) cleanupAllUploads() {
 		delete(g.uploads, k)
 	}
 	g.userUploadBytes = make(map[string]int64)
+	g.userUploadCount = make(map[string]int)
 	g.globalUploadBytes.Store(0)
 }
 
@@ -165,6 +177,7 @@ func (g *Gateway) sweepStaleUploads(now time.Time) {
 	for k, v := range g.uploads {
 		if v == nil {
 			delete(g.uploads, k)
+			g.decUserUploadCountLocked(k.UploaderUID)
 			continue
 		}
 		if v.committing != 0 || v.inFlight != 0 {
@@ -180,6 +193,7 @@ func (g *Gateway) sweepStaleUploads(now time.Time) {
 			v.cleanup()
 			v.mu.Unlock()
 			delete(g.uploads, k)
+			g.decUserUploadCountLocked(k.UploaderUID)
 			if freed > 0 {
 				g.globalUploadBytes.Add(-freed)
 				if g.userUploadBytes != nil {
@@ -254,12 +268,21 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	g.uploadsMu.Lock()
 	buf, ok := g.uploads[key]
 	if !ok || buf == nil {
+		// P2-1: Limit concurrent in-flight upload files per user (<= 32) to prevent upload map/FD exhaustion.
+		if g.userUploadCount == nil {
+			g.userUploadCount = make(map[string]int)
+		}
+		if g.userUploadCount[uploaderUID] >= maxConcurrentUploadsPerUser {
+			g.uploadsMu.Unlock()
+			return tgerr.New(420, "FLOOD_WAIT_5")
+		}
 		buf = &uploadBuffer{
 			parts:        make(map[int][]byte),
 			createdAt:    now,
 			lastActiveAt: now,
 		}
 		g.uploads[key] = buf
+		g.userUploadCount[uploaderUID]++
 	}
 	buf.inFlight++
 	curUserBytes := g.userUploadBytes[uploaderUID]
@@ -286,6 +309,7 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 			buf.cleanup()
 			buf.mu.Unlock()
 			delete(g.uploads, key)
+			g.decUserUploadCountLocked(uploaderUID)
 			if freed > 0 {
 				g.globalUploadBytes.Add(-freed)
 				g.userUploadBytes[uploaderUID] -= freed
@@ -638,6 +662,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			buf.cleanup()
 			buf.mu.Unlock()
 			delete(g.uploads, key)
+			g.decUserUploadCountLocked(uploaderUID)
 			if freed > 0 {
 				g.globalUploadBytes.Add(-freed)
 				if g.userUploadBytes != nil {
@@ -677,7 +702,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			loc, exists := buf.partLocs[i]
 			if !exists {
 				buf.mu.Unlock()
-				return nil, 0, 0, fmt.Errorf("missing upload part %d/%d (file_id=%d)", i, partsCount, fileID)
+				return nil, 0, 0, tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
 			}
 			diskLocs[i] = loc
 			totalLen += int64(loc.length)
@@ -688,7 +713,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			chunk, exists := buf.parts[i]
 			if !exists {
 				buf.mu.Unlock()
-				return nil, 0, 0, fmt.Errorf("missing upload part %d/%d (file_id=%d)", i, partsCount, fileID)
+				return nil, 0, 0, tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
 			}
 			memParts[i] = chunk
 			totalLen += int64(len(chunk))
@@ -1013,6 +1038,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			if !existing.OSSSynced && g.apiSrv != nil {
 				g.apiSrv.SyncMediaFileToOSS(ctx, existing)
 			}
+			_ = g.idMap.FileID(existing.FileID)
 			g.setMediaDims(existing.FileID, w, h)
 			g.putMediaFileCache(existing)
 			committed = true
@@ -1145,6 +1171,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		_ = os.Remove(fullPath)
 		return nil, 0, 0, err
 	}
+	_ = g.idMap.FileID(mf.FileID)
 	g.setMediaDims(mf.FileID, w, h)
 	g.putMediaFileCache(mf)
 	if g.apiSrv != nil {
@@ -1690,11 +1717,11 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 			}
 		}
 		if !ok {
-			// OSS fallback for evicted thumbnail/poster variants
+			// OSS fallback for evicted thumbnail/poster variants (PosterKey first, ThumbKey fallback)
 			if g.apiSrv != nil {
-				thumbKey := mf.ThumbKey
+				thumbKey := mf.PosterKey
 				if thumbKey == "" {
-					thumbKey = mf.PosterKey
+					thumbKey = mf.ThumbKey
 				}
 				if thumbKey != "" {
 					if ossChunk, oErr := g.apiSrv.ReadMediaRangeFromOSS(ctx, thumbKey, req.Offset, req.Limit); oErr == nil {

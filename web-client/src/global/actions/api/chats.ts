@@ -862,6 +862,8 @@ addActionHandler('createChannel', async (global, actions, payload): Promise<void
 
   let createdChannel: ApiChat | undefined;
   let missingInvitedUsers: ApiMissingInvitedUser[] | undefined;
+  let hasCreationError = false;
+  const fallbackErrText = isSuperGroup ? '创建群组失败，请稍后重试' : '创建频道失败，请稍后重试';
   try {
     const result = await callApi('createChannel', {
       title,
@@ -873,6 +875,7 @@ addActionHandler('createChannel', async (global, actions, payload): Promise<void
     createdChannel = result?.channel;
     missingInvitedUsers = result?.missingUsers;
   } catch (error) {
+    hasCreationError = true;
     global = getGlobal();
 
     global = updateTabState(global, {
@@ -886,11 +889,23 @@ addActionHandler('createChannel', async (global, actions, payload): Promise<void
     if ((error as ApiError).message === 'CHANNELS_TOO_MUCH') {
       actions.openLimitReachedModal({ limit: 'channels', tabId });
     } else {
-      actions.showDialog({ data: { type: 'error', ...(error as ApiError), hasErrorKey: true }, tabId });
+      const rawMsg = typeof (error as ApiError)?.message === 'string' ? (error as ApiError).message.trim() : '';
+      const friendlyMsg = /[\u4e00-\u9fff]/.test(rawMsg) ? rawMsg : fallbackErrText;
+      actions.showNotification({ message: friendlyMsg, tabId });
     }
   }
 
   if (!createdChannel) {
+    if (!hasCreationError) {
+      global = getGlobal();
+      global = updateTabState(global, {
+        chatCreation: {
+          progress: ChatCreationProgress.Error,
+        },
+      }, tabId);
+      setGlobal(global);
+      actions.showNotification({ message: fallbackErrText, tabId });
+    }
     return;
   }
 
@@ -1207,6 +1222,15 @@ addActionHandler('createGroupChat', async (global, actions, payload): Promise<vo
     }) ?? {};
 
     if (!createdChat) {
+      global = getGlobal();
+      global = updateTabState(global, {
+        chatCreation: {
+          ...selectTabState(global, tabId).chatCreation,
+          progress: ChatCreationProgress.Error,
+        },
+      }, tabId);
+      setGlobal(global);
+      actions.showNotification({ message: '创建群组失败，请稍后重试', tabId });
       return;
     }
 
@@ -1237,8 +1261,8 @@ addActionHandler('createGroupChat', async (global, actions, payload): Promise<vo
       await callApi('editChatPhoto', { chat: createdChat, photo });
     }
   } catch (err) {
+    global = getGlobal();
     if ((err as ApiError).message === 'USERS_TOO_FEW') {
-      global = getGlobal();
       global = updateTabState(global, {
         chatCreation: {
           ...selectTabState(global, tabId).chatCreation,
@@ -1247,6 +1271,17 @@ addActionHandler('createGroupChat', async (global, actions, payload): Promise<vo
         },
       }, tabId);
       setGlobal(global);
+    } else {
+      global = updateTabState(global, {
+        chatCreation: {
+          ...selectTabState(global, tabId).chatCreation,
+          progress: ChatCreationProgress.Error,
+        },
+      }, tabId);
+      setGlobal(global);
+      const rawMsg = typeof (err as ApiError)?.message === 'string' ? (err as ApiError).message.trim() : '';
+      const friendlyMsg = /[\u4e00-\u9fff]/.test(rawMsg) ? rawMsg : '创建群组失败，请稍后重试';
+      actions.showNotification({ message: friendlyMsg, tabId });
     }
   }
 });

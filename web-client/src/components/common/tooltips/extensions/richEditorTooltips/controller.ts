@@ -16,6 +16,7 @@ import type {
 import { requestMeasure, requestMutation } from '../../../../../lib/fasterdom/fasterdom';
 import captureKeyboardListeners from '../../../../../util/captureKeyboardListeners';
 import cycleRestrict from '../../../../../util/cycleRestrict';
+import { isImeEvent } from '../../../../../util/ime';
 import TeactRenderer from '../../../../../util/tiptap/TeactRenderer';
 import { parseInlineBotQuery, PLUGIN_KEYS, TOOLTIP_GAP_PX } from './suggestion';
 
@@ -170,7 +171,7 @@ export class RichEditorTooltipsController {
   }
 
   public handleSuggestionKeyDown(surface: RichEditorTooltipSurface, event: KeyboardEvent) {
-    if (surface !== this.getElectedSurface() || event.isComposing) {
+    if (surface !== this.getElectedSurface() || isImeEvent(event)) {
       return false;
     }
 

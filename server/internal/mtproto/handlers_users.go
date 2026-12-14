@@ -92,9 +92,7 @@ func (g *Gateway) ensureNormalizedVideoAvatar(ctx context.Context, vmf *models.M
 	if err != nil || nav == nil {
 		return
 	}
-	if nav.AbsPath != "" && nav.AbsPath != srcAbs {
-		_ = os.Remove(srcAbs)
-	}
+	oldStorageKey := vmf.StorageKey
 	vmf.StorageKey = nav.StorageKey
 	vmf.MimeType = nav.MimeType
 	if nav.SizeBytes > 0 {
@@ -121,10 +119,19 @@ func (g *Gateway) ensureNormalizedVideoAvatar(ctx context.Context, vmf *models.M
 		vmf.DurationMS = nav.DurationMS
 	}
 	vmf.FastStartReady = true
+	api.PopulateMediaDerivativeSizes(mediaDir, vmf)
 	if g.store != nil {
 		_ = g.store.UpdateMediaFileMetadata(ctx, vmf)
 	}
 	g.putMediaFileCache(vmf)
+	api.BroadcastMediaUpdated(vmf)
+	if nav.AbsPath != "" && nav.AbsPath != srcAbs {
+		if g.store == nil {
+			_ = os.Remove(srcAbs)
+		} else if refs, refErr := g.store.CountMediaStorageKeyRefs(ctx, oldStorageKey, vmf.FileID); refErr == nil && refs == 0 {
+			_ = os.Remove(srcAbs)
+		}
+	}
 	if g.apiSrv != nil {
 		g.apiSrv.SyncMediaFileToOSS(ctx, vmf)
 	}
@@ -202,6 +209,10 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var req tg.UsersGetUsersRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		// P0-D8: Cap users.getUsers batch size to 200 to eliminate DB scan amplification.
+		if len(req.ID) > 200 {
+			req.ID = req.ID[:200]
 		}
 		out := make([]tg.UserClass, 0, len(req.ID))
 		for _, in := range req.ID {
@@ -510,6 +521,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if g.hub != nil {
 			g.hub.BroadcastPresence(me.UID, !req.Offline)
 		}
+		g.broadcastUserStatusToOnlineFriends(r.ctx, me, req.Offline)
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.PhotosUploadProfilePhotoRequestTypeID:
@@ -1022,11 +1034,16 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		// Global user search ONLY when allow_add_contact & allow_global_search are enabled or user is admin
 		if allowGlobalSearch && q != "" {
 			found, _ := g.store.ListUsers(r.ctx, q, limit)
+			isAdminViewer := models.IsAdminRole(me.Role)
 			for i := range found {
 				if found[i].UID == me.UID {
 					continue
 				}
 				if _, dup := seenUsers[found[i].UID]; dup {
+					continue
+				}
+				// v4.6.5: Non-admins cannot reverse-discover hidden phones via global search.
+				if !isAdminViewer && queryMatchedOnlyByPhoneMT(q, &found[i]) && !g.canDiscoverUserByPhone(r.ctx, me, &found[i]) {
 					continue
 				}
 				tu := g.mapUser(r.ctx, &found[i], me.UID, false)
@@ -1405,6 +1422,7 @@ func (g *Gateway) signContactToken(uid string, exp int64) string {
 func (g *Gateway) verifyContactToken(token string) (string, bool) {
 	t := strings.TrimSpace(token)
 	for _, pfx := range []string{
+		"https://aiwl2027.com/contact/", "http://aiwl2027.com/contact/",
 		"https://t.me/contact/", "http://t.me/contact/",
 		"https://telegram.me/contact/", "tg://contact?token=",
 	} {

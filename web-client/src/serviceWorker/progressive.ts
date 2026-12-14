@@ -35,9 +35,9 @@ export async function respondForProgressive(e: FetchEvent) {
   const { url } = e.request;
   const accountSlot = getAccountSlot(url);
   const range = e.request.headers.get('range');
-  const bytes = /^bytes=(\d+)-(\d+)?$/g.exec(range || '')!;
-  const start = Number(bytes[1]);
-  const originalEnd = Number(bytes[2]);
+  const bytes = /^bytes=(\d+)-(\d+)?$/i.exec(range || '');
+  const start = bytes ? Number(bytes[1]) : 0;
+  const originalEnd = bytes ? Number(bytes[2]) : DEFAULT_PART_SIZE - 1;
 
   let end = originalEnd;
   if (!end || (end - start + 1) > DEFAULT_PART_SIZE) {

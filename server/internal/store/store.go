@@ -459,6 +459,10 @@ type Store interface {
 	ListUnsyncedMediaFiles(ctx context.Context, limit int) ([]models.MediaFile, error)
 	GetMediaOSSStats(ctx context.Context) (models.MediaOSSStats, error)
 	ClearChannelMarkedUnread(ctx context.Context, userUID, channelID string, channelType uint8) error
+
+	// v4.6.5 (Round 14): Local media eviction flag (anti-disk-full LRU) & owner-leave automatic succession/dissolution.
+	MarkMediaLocalEvicted(ctx context.Context, fileID string, evicted bool) error
+	LeaveGroupWithSuccession(ctx context.Context, groupID, uid string) (newOwnerUID string, dissolved bool, err error)
 }
 
 func DefaultSettings() models.SystemSettings {

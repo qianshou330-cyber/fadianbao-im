@@ -328,16 +328,22 @@ func TestRound8TelemetryScrubbingDedupAlertsAndWatchdog(t *testing.T) {
 }
 
 func TestRound8RateLimiterAliCDNHeaderAndExemptions(t *testing.T) {
-	rl := NewIPRateLimiter(1, 2, "")
-
-	// From trusted Docker bridge IP (172.18.0.5), Ali-CDN-Real-IP takes top priority.
+	// P0-D4: Without explicit TRUSTED_CDN_HEADER, Ali-CDN-Real-IP MUST NOT override X-Real-IP/XFF!
+	rlDefault := NewIPRateLimiter(1, 2, "")
 	r1 := httptest.NewRequest(http.MethodGet, "/api/v1/config/public", nil)
 	r1.RemoteAddr = "172.18.0.5:51234"
 	r1.Header.Set("Ali-CDN-Real-IP", "198.51.100.10")
 	r1.Header.Set("X-Real-IP", "198.51.100.20")
 	r1.Header.Set("X-Forwarded-For", "198.51.100.30")
-	if got := rl.clientIP(r1); got != "198.51.100.10" {
-		t.Fatalf("expected Ali-CDN-Real-IP 198.51.100.10, got %q", got)
+	if got := rlDefault.clientIP(r1); got != "198.51.100.20" {
+		t.Fatalf("without TRUSTED_CDN_HEADER, expected X-Real-IP 198.51.100.20 (ignoring spoofed Ali-CDN-Real-IP), got %q", got)
+	}
+
+	// With explicit TRUSTED_CDN_HEADER + matching X-Origin-Auth, trusted proxy honors Ali-CDN-Real-IP.
+	rlCDN := NewIPRateLimiterWithCDN(1, 2, "", "Ali-CDN-Real-IP", "origin-secret-123")
+	r1.Header.Set("X-Origin-Auth", "origin-secret-123")
+	if got := rlCDN.clientIP(r1); got != "198.51.100.10" {
+		t.Fatalf("with TRUSTED_CDN_HEADER + valid X-Origin-Auth, expected Ali-CDN-Real-IP 198.51.100.10, got %q", got)
 	}
 
 	// From untrusted public IP, proxy headers must be ignored.
@@ -345,11 +351,11 @@ func TestRound8RateLimiterAliCDNHeaderAndExemptions(t *testing.T) {
 	r2.RemoteAddr = "203.0.113.77:51234"
 	r2.Header.Set("Ali-CDN-Real-IP", "198.51.100.10")
 	r2.Header.Set("X-Real-IP", "198.51.100.20")
-	if got := rl.clientIP(r2); got != "203.0.113.77" {
+	if got := rlCDN.clientIP(r2); got != "203.0.113.77" {
 		t.Fatalf("expected untrusted peer IP 203.0.113.77, got %q", got)
 	}
 
-	// Verify /api/v1/health and /api/v1/media/ are exempted from genLimiter on a RateLimitEnabled server.
+	// Verify /api/v1/health stays exempt while /api/v1/media/ enforces independent 60/s (burst 200) rate limit (P1-D4).
 	st := store.NewMemoryStore()
 	srv := NewServer(config.Config{
 		JWTSecret:         "test-rl-secret",
@@ -365,21 +371,26 @@ func TestRound8RateLimiterAliCDNHeaderAndExemptions(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
 		req.RemoteAddr = "172.18.0.5:40000"
-		req.Header.Set("Ali-CDN-Real-IP", "198.51.100.99")
+		req.Header.Set("X-Real-IP", "198.51.100.99")
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code == http.StatusTooManyRequests {
 			t.Fatalf("/api/v1/health should be exempt from genLimiter, got 429 on request %d", i)
 		}
 	}
-	for i := 0; i < 650; i++ {
+	mediaLimited := false
+	for i := 0; i < 250; i++ {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/media/nonexistent-id", nil)
 		req.RemoteAddr = "172.18.0.5:40001"
-		req.Header.Set("Ali-CDN-Real-IP", "198.51.100.99")
+		req.Header.Set("X-Real-IP", "198.51.100.99")
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code == http.StatusTooManyRequests {
-			t.Fatalf("/api/v1/media/ should be exempt from genLimiter, got 429 on request %d", i)
+			mediaLimited = true
+			break
 		}
+	}
+	if !mediaLimited {
+		t.Fatalf("P1-D4: expected /api/v1/media/ to trigger 429 after burst 200")
 	}
 }
 

@@ -1018,6 +1018,7 @@ const MessageList = ({
       && containerHeight !== prevContainerHeight
       && prevContainerHeight === undefined
     ) {
+      isReplacingHistoryRef.current = false;
       return;
     }
 
@@ -1200,6 +1201,7 @@ const MessageList = ({
 
       const isResized = prevContainerHeight !== undefined && prevContainerHeight !== containerHeight;
       if (isResized && isAnimatingScroll(container)) {
+        isReplacingHistoryRef.current = false;
         return undefined;
       }
 

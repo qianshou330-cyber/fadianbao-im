@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	defaultMTProtoHandshakeTimeout = 10 * time.Second
-	defaultMTProtoIdleReadTimeout  = 90 * time.Second
+	defaultMTProtoHandshakeTimeout = 4 * time.Second
+	defaultMTProtoIdleReadTimeout  = 300 * time.Second
 	defaultMTProtoWriteTimeout     = 45 * time.Second
 	maxMTProtoPacketSize           = 8 << 20 // 8 MiB hard frame ceiling (prevents 64MB OOM DoS before allocation)
 )
@@ -481,8 +481,34 @@ func acceptMTProtoConnWithOptions(raw net.Conn, opts acceptOptions) (*mtConn, st
 		}
 	}
 
-	// 6. Fallback: Plain Full codec (replay all 64 bytes read so far)
-	return wrap(io.MultiReader(bytes.NewReader(init64[:]), stream), raw, &codec.Full{}, 0), "full", nil
+	// 6. Fallback: Plain Full codec bounded to 8 MiB (replay all 64 bytes read so far)
+	return wrap(io.MultiReader(bytes.NewReader(init64[:]), stream), raw, &serverFullCodec{}, 0), "full", nil
+}
+
+// serverFullCodec wraps codec.Full and enforces maxMTProtoPacketSize (8 MiB) BEFORE allocating memory (P0-D7).
+type serverFullCodec struct {
+	inner codec.Full
+}
+
+func (c *serverFullCodec) WriteHeader(w io.Writer) error { return c.inner.WriteHeader(w) }
+func (c *serverFullCodec) ReadHeader(r io.Reader) error  { return c.inner.ReadHeader(r) }
+func (c *serverFullCodec) Write(w io.Writer, b *bin.Buffer) error {
+	if b.Len() > maxMTProtoPacketSize {
+		return fmt.Errorf("full write invalid length: %d", b.Len())
+	}
+	return c.inner.Write(w, b)
+}
+func (c *serverFullCodec) Read(r io.Reader, b *bin.Buffer) error {
+	var lenHdr [4]byte
+	if _, err := io.ReadFull(r, lenHdr[:]); err != nil {
+		return err
+	}
+	totalLen := int(binary.LittleEndian.Uint32(lenHdr[:]))
+	// Full codec frame = 4B length + 4B seqno + payload + 4B crc32 (min 12 bytes, max maxMTProtoPacketSize + 12)
+	if totalLen < 12 || totalLen > maxMTProtoPacketSize+12 {
+		return fmt.Errorf("full read length out of bounds: %d", totalLen)
+	}
+	return c.inner.Read(io.MultiReader(bytes.NewReader(lenHdr[:]), r), b)
 }
 
 type prefixReadWriter struct {

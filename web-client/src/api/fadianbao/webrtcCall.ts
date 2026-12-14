@@ -298,9 +298,18 @@ class FdbWebRTCCallManager {
         audio: true,
         video: isVideo ? { width: 1280, height: 720 } : false,
       });
-      this.emit({ ...this.state!, localStream });
+      if (!this.state || this.state.callId !== callId) {
+        localStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      this.emit({ ...this.state, localStream });
 
       const pc = await this.createPeerConnection(peerUid, callId);
+      if (!this.state || this.state.callId !== callId) {
+        localStream.getTracks().forEach((track) => track.stop());
+        try { pc.close(); } catch { /* ignore */ }
+        return;
+      }
       localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
 
       await pc.setRemoteDescription(this.pendingOffer);

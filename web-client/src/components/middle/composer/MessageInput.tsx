@@ -116,6 +116,7 @@ const TAB_INDEX_PRIORITY_TIMEOUT = 2000;
 const MAX_REMAINING_LENGTH_TO_SHOW = 100;
 const IGNORE_KEYS = [
   'Esc', 'Escape', 'Enter', 'PageUp', 'PageDown', 'Meta', 'Alt', 'Ctrl', 'ArrowDown', 'ArrowUp', 'Control', 'Shift',
+  'Process',
 ];
 
 const MessageInput = ({
@@ -678,6 +679,7 @@ const MessageInput = ({
     }
 
     const handleDocumentKeyDown = (e: KeyboardEvent) => {
+      if (isImeEvent(e)) return;
       const target = e.target as HTMLElement | undefined;
       const input = inputRef.current!;
 

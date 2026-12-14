@@ -42,6 +42,7 @@ const (
 	MsgTypeCall          = 10
 	MsgTypeTodoList      = 11
 	MsgTypeDice          = 12
+	MsgTypeService       = 13
 	MsgTypeEdit          = 101
 	MsgTypeRecall        = 102
 	MsgTypeRead          = 103
@@ -262,7 +263,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowQuickReplies:      true,
 		AllowSharedFolders:     true,
 		AllowChannelStats:      true,
-		AllowStrangerDM:        false,
+		AllowStrangerDM:        true,
 		AllowChangeProfile:     true,
 		AllowChangeAvatar:      true,
 		AllowChangeUsername:    true,
@@ -455,6 +456,8 @@ type Group struct {
 	JoinToSend              bool              `json:"join_to_send"`
 	ViewForumAsMessages     bool              `json:"view_forum_as_messages"`
 	DefaultBannedRightsJSON string            `json:"default_banned_rights_json,omitempty"`
+	MyIsMuted               bool              `json:"my_is_muted,omitempty"`
+	MyBannedRights          string            `json:"my_banned_rights,omitempty"`
 	MemberCount             int               `json:"member_count"`
 	MemberUIDs              []string          `json:"member_uids,omitempty"`
 	BannedUIDs              []string          `json:"banned_uids,omitempty"`
@@ -647,6 +650,7 @@ type MediaFile struct {
 	PreviewSizeBytes int64     `json:"preview_size_bytes,omitempty"`
 	PosterSizeBytes  int64     `json:"poster_size_bytes,omitempty"`
 	OSSSynced        bool      `json:"oss_synced,omitempty"`
+	LocalEvicted     bool      `json:"local_evicted,omitempty"`
 	ThumbDataURI   string    `json:"thumb_data_uri,omitempty"`
 	Width          int       `json:"width,omitempty"`
 	Height         int       `json:"height,omitempty"`

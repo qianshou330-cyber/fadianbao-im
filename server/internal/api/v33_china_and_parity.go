@@ -1091,11 +1091,15 @@ func (s *Server) handleGetUserByPhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "未找到该手机号对应的用户")
 		return
 	}
+	viewer := s.viewerUser(r.Context(), claims)
+	if !s.canDiscoverUserByPhone(r.Context(), viewer, u) {
+		writeErr(w, http.StatusNotFound, "未找到该手机号对应的用户")
+		return
+	}
 	if !s.canInteractWithUser(r.Context(), claims, u.UID) {
 		writeErr(w, http.StatusForbidden, "当前暂不支持通过手机号查找陌生人")
 		return
 	}
-	viewer := s.viewerUser(r.Context(), claims)
 	s.sanitizeUserForViewer(r.Context(), viewer, u)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }

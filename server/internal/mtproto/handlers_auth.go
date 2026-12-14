@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"fadianbao/server/internal/api"
@@ -68,73 +67,30 @@ func pruneTimestamps(list []time.Time, cutoff time.Time) []time.Time {
 	return list[:n]
 }
 
-func pruneRateMapLocked(m map[string][]time.Time, cutoff time.Time) {
-	if len(m) <= 4096 {
-		return
-	}
-	for k, v := range m {
-		kept := pruneTimestamps(v, cutoff)
-		if len(kept) == 0 {
-			delete(m, k)
-		} else {
-			m[k] = kept
-		}
-	}
-}
-
 func (g *Gateway) checkSendCodeAllowed(ip, phone string) bool {
-	now := time.Now()
-	cutoff := now.Add(-authRateWindow)
-	g.authRateMu.Lock()
-	defer g.authRateMu.Unlock()
-	if g.sendCodeHits == nil {
-		g.sendCodeHits = make(map[string][]time.Time)
+	if g.sendCodeLimiter == nil {
+		return true
 	}
-	pruneRateMapLocked(g.sendCodeHits, cutoff)
-
-	ipKey := ""
-	if ip != "" {
-		ipKey = "ip:" + ip
-		hits := pruneTimestamps(g.sendCodeHits[ipKey], cutoff)
-		if len(hits) >= authSendCodeMaxPerIPPerMin {
-			g.sendCodeHits[ipKey] = hits
-			return false
-		}
-		g.sendCodeHits[ipKey] = append(hits, now)
+	if ip != "" && !g.sendCodeLimiter.Allow("ip:"+ip, authRateWindow, authSendCodeMaxPerIPPerMin) {
+		return false
 	}
 	if p := strings.ToLower(strings.TrimSpace(phone)); p != "" {
-		uKey := "user:" + p
-		hits := pruneTimestamps(g.sendCodeHits[uKey], cutoff)
-		if len(hits) >= authSendCodeMaxPerKeyPerMin {
-			g.sendCodeHits[uKey] = hits
+		if !g.sendCodeLimiter.Allow("user:"+p, authRateWindow, authSendCodeMaxPerKeyPerMin) {
 			return false
 		}
-		g.sendCodeHits[uKey] = append(hits, now)
 	}
 	return true
 }
 
 func (g *Gateway) checkSignInAllowed(ip, login string) bool {
-	now := time.Now()
-	cutoff := now.Add(-authRateWindow)
-	g.authRateMu.Lock()
-	defer g.authRateMu.Unlock()
-	if g.authFailures == nil {
+	if g.authFailLimiter == nil {
 		return true
 	}
-	if ip != "" {
-		ipKey := "ip:" + ip
-		hits := pruneTimestamps(g.authFailures[ipKey], cutoff)
-		g.authFailures[ipKey] = hits
-		if len(hits) >= authSignInMaxFailuresPerMin {
-			return false
-		}
+	if ip != "" && g.authFailLimiter.Count("ip:"+ip, authRateWindow) >= authSignInMaxFailuresPerMin {
+		return false
 	}
 	if u := strings.ToLower(strings.TrimSpace(login)); u != "" {
-		uKey := "user:" + u
-		hits := pruneTimestamps(g.authFailures[uKey], cutoff)
-		g.authFailures[uKey] = hits
-		if len(hits) >= authSignInMaxFailuresPerMin {
+		if g.authFailLimiter.Count("user:"+u, authRateWindow) >= authSignInMaxFailuresPerMin {
 			return false
 		}
 	}
@@ -142,22 +98,22 @@ func (g *Gateway) checkSignInAllowed(ip, login string) bool {
 }
 
 func (g *Gateway) recordSignInFailure(ip, login string) {
-	now := time.Now()
-	cutoff := now.Add(-authRateWindow)
-	g.authRateMu.Lock()
-	defer g.authRateMu.Unlock()
-	if g.authFailures == nil {
-		g.authFailures = make(map[string][]time.Time)
+	if g.authFailLimiter == nil {
+		return
 	}
-	pruneRateMapLocked(g.authFailures, cutoff)
 	if ip != "" {
-		ipKey := "ip:" + ip
-		g.authFailures[ipKey] = append(pruneTimestamps(g.authFailures[ipKey], cutoff), now)
+		g.authFailLimiter.Record("ip:"+ip, authRateWindow)
 	}
 	if u := strings.ToLower(strings.TrimSpace(login)); u != "" {
-		uKey := "user:" + u
-		g.authFailures[uKey] = append(pruneTimestamps(g.authFailures[uKey], cutoff), now)
+		g.authFailLimiter.Record("user:"+u, authRateWindow)
 	}
+}
+
+func (g *Gateway) checkSignUpAllowed(ip string) bool {
+	if ip == "" || g.signUpLimiter == nil {
+		return true
+	}
+	return g.signUpLimiter.Allow("signup:"+ip, authRateWindow, 10)
 }
 
 func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error) {
@@ -470,6 +426,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !g.checkSignUpAllowed(g.remoteIP(r)) {
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+		}
 		username := strings.TrimSpace(req.PhoneNumber)
 		phone := ""
 		smsCode := ""
@@ -635,7 +594,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}, true, nil
 		}
 		// P0-6: Enforce per-IP rate limit and 5000-entry memory cap on QR login tokens.
-		if !allowQRTokenForIP(g.remoteIP(r), now) {
+		if !g.allowQRTokenForIP(g.remoteIP(r)) {
 			g.qrLoginMu.Unlock()
 			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
 		}
@@ -1037,38 +996,14 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 
 const maxQRLoginTokens = 5000
 
-var (
-	qrRateMu   sync.Mutex
-	qrRateByIP = map[string][]time.Time{}
-)
-
-func allowQRTokenForIP(ip string, now time.Time) bool {
+func (g *Gateway) allowQRTokenForIP(ip string) bool {
 	if ip == "" {
 		ip = "local"
 	}
-	cutoff := now.Add(-time.Minute)
-	qrRateMu.Lock()
-	defer qrRateMu.Unlock()
-	if len(qrRateByIP) > 4096 {
-		for k, ts := range qrRateByIP {
-			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
-				delete(qrRateByIP, k)
-			}
-		}
+	if g.qrLimiter == nil {
+		return true
 	}
-	hist := qrRateByIP[ip]
-	kept := hist[:0]
-	for _, t := range hist {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) >= 30 {
-		qrRateByIP[ip] = kept
-		return false
-	}
-	qrRateByIP[ip] = append(kept, now)
-	return true
+	return g.qrLimiter.Allow(ip, time.Minute, 30)
 }
 
 // sanitizeDeviceModel normalizes raw Android/mobile/technical Build strings into clean user-facing labels.
@@ -1162,8 +1097,8 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	}
 	_, rawDevModel, sysVer, appVer, rawPlat, _, _ := r.session.getClientMeta()
 	devModel, plat := api.SanitizeDeviceDisplay(rawDevModel, sysVer, rawPlat)
-	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" {
-		appVer = "4.6.4"
+	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" || appVer == "4.6.4" {
+		appVer = "4.6.5"
 	}
 	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 	if permKeyID == 0 {

@@ -54,7 +54,11 @@ const SettingsExperimental = ({
   const handleDownloadLog = useLastCallback(() => {
     const file = new File([getDebugLogs()], DEBUG_LOG_FILENAME, { type: 'text/plain' });
     const url = URL.createObjectURL(file);
-    download(url, DEBUG_LOG_FILENAME);
+    download(url, DEBUG_LOG_FILENAME, () => {
+      window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, 60_000);
+    });
   });
 
   const handleRequestWave = useLastCallback((e: React.MouseEvent<HTMLElement, MouseEvent>) => {

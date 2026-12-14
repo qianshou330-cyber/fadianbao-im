@@ -1,6 +1,7 @@
 // Maps FaDianBao Go v3.4 DTOs into official Telegram Web A Api* types
 import type {
   ApiChat,
+  ApiChatBannedRights,
   ApiChatFullInfo,
   ApiChatMember,
   ApiGroupCall,
@@ -36,7 +37,12 @@ import type {
 import { FDB_CLIENT_VERSION } from './appUpdater';
 import {
   buildMediaCdnFallbackUrls,
+  clearOssMediaFallbacks,
+  getServerBaseUrl,
   isMediaCdnHostTripped,
+  isOssMediaPath,
+  normalizeBaseUrl,
+  registerOssMediaFallback,
   resolveMediaUrl,
 } from './endpointRouter';
 import {
@@ -51,7 +57,7 @@ const MAX_MEDIA_URL_REGISTRY_ENTRIES = 1500;
 const MAX_DIRECT_STREAM_ENTRIES = 500;
 const MAX_WEBPAGE_PREVIEW_ENTRIES = 250;
 
-export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string }>();
+export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string; fallbackUrl?: string }>();
 export const directStreamUrlRegistry = new Map<string, string>();
 export const knownContactUids = new Set<string>();
 const webPagePreviewByUrl = new Map<string, { webPage: ApiWebPageFull; raw: GoLinkPreview }>();
@@ -73,6 +79,7 @@ export function clearMediaRegistries() {
   mediaUrlRegistry.clear();
   directStreamUrlRegistry.clear();
   webPagePreviewByUrl.clear();
+  clearOssMediaFallbacks();
 }
 
 export function setOnWebPageMapped(cb: (webPage: ApiWebPageFull) => void) {
@@ -251,9 +258,12 @@ export function buildAvatarApiPhoto(
   };
 }
 
-export function registerMediaUrl(key: string, url: string, mimeType?: string) {
+export function registerMediaUrl(key: string, url: string, mimeType?: string, fallbackUrl?: string) {
   if (!key || !url) return;
-  setBoundedMapEntry(mediaUrlRegistry, key, { url, mimeType }, MAX_MEDIA_URL_REGISTRY_ENTRIES);
+  if (fallbackUrl && isOssMediaPath(url)) {
+    registerOssMediaFallback(url, fallbackUrl);
+  }
+  setBoundedMapEntry(mediaUrlRegistry, key, { url, mimeType, fallbackUrl }, MAX_MEDIA_URL_REGISTRY_ENTRIES);
 }
 
 export function registerDirectStreamUrl(key: string, url: string) {
@@ -265,7 +275,25 @@ function canDirectStreamUrl(url: string): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
-    if (!parsed.pathname.includes('/api/v1/media/') && !parsed.pathname.includes('/oss-media/')) {
+    const isApiMedia = /^\/api\/v1\/media\//i.test(parsed.pathname);
+    const isOssMedia = /^\/oss-media\//i.test(parsed.pathname);
+    if (!isApiMedia && !isOssMedia) {
+      return true;
+    }
+    if (isOssMedia) {
+      // Never direct-stream /oss-media/ against API origin server (only ESA/CDN edges serve /oss-media/)
+      const serverBase = normalizeBaseUrl(getServerBaseUrl());
+      if (serverBase) {
+        try {
+          if (parsed.origin === new URL(serverBase).origin) return false;
+        } catch {
+          // ignore
+        }
+      }
+      const exp = Number(parsed.searchParams.get('exp') || 0);
+      if (exp > 0) {
+        return exp > Math.floor(Date.now() / 1000) + 30;
+      }
       return true;
     }
     const sig = parsed.searchParams.get('sig');
@@ -295,10 +323,10 @@ export function resolveDirectStreamUrl(mediaHash: string): string | undefined {
   return pickHealthyDirectUrl(fallback);
 }
 
-export function isoToUnixSec(iso?: string): number {
-  if (!iso) return Math.floor(Date.now() / 1000);
+export function isoToUnixSec(iso?: string, fallback = 0): number {
+  if (!iso) return fallback;
   const ms = Date.parse(iso);
-  return Number.isNaN(ms) ? Math.floor(Date.now() / 1000) : Math.floor(ms / 1000);
+  return Number.isNaN(ms) || ms <= 0 ? fallback : Math.floor(ms / 1000);
 }
 
 export interface ServerEntityDTO {
@@ -613,6 +641,90 @@ function parseEnabledReactions(raw?: string): ApiChatFullInfo['enabledReactions'
   return { type: 'all' };
 }
 
+function parseServerBannedRights(
+  raw: unknown,
+  isMutedFallback?: boolean,
+  untilIso?: string,
+): ApiChatBannedRights | undefined {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let obj: Record<string, any> = {};
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        obj = parsed as Record<string, any>;
+      }
+    } catch {
+      // ignore malformed banned rights JSON
+    }
+  } else if (raw && typeof raw === 'object') {
+    obj = raw as Record<string, any>;
+  }
+
+  let untilDate = Number(obj.until_date ?? obj.untilDate ?? 0);
+  if (!Number.isFinite(untilDate) || untilDate < 0) untilDate = 0;
+  if (!untilDate && untilIso) {
+    const parsedUntil = isoToUnixSec(untilIso, 0);
+    if (parsedUntil > 0) untilDate = parsedUntil;
+  }
+  if (untilDate > 0 && untilDate < 2147483600 && untilDate <= nowSec) {
+    return undefined;
+  }
+
+  const pick = (snake: string, camel: string) => Boolean(obj[snake] ?? obj[camel]);
+  const mutedAll = Boolean(isMutedFallback);
+  const sendMessages = mutedAll || pick('send_messages', 'sendMessages');
+  const sendPlain = mutedAll || sendMessages || pick('send_plain', 'sendPlain');
+  const sendMedia = mutedAll || pick('send_media', 'sendMedia');
+  const sendStickers = mutedAll || pick('send_stickers', 'sendStickers');
+  const sendGifs = mutedAll || pick('send_gifs', 'sendGifs');
+  const sendGames = pick('send_games', 'sendGames');
+  const sendInline = pick('send_inline', 'sendInline');
+  const embedLinks = pick('embed_links', 'embedLinks');
+  const sendPolls = mutedAll || pick('send_polls', 'sendPolls');
+  const changeInfo = pick('change_info', 'changeInfo');
+  const inviteUsers = pick('invite_users', 'inviteUsers');
+  const pinMessages = pick('pin_messages', 'pinMessages');
+  const manageTopics = pick('manage_topics', 'manageTopics');
+  const sendPhotos = mutedAll || pick('send_photos', 'sendPhotos');
+  const sendVideos = mutedAll || pick('send_videos', 'sendVideos');
+  const sendRoundvideos = mutedAll || pick('send_roundvideos', 'sendRoundvideos');
+  const sendAudios = mutedAll || pick('send_audios', 'sendAudios');
+  const sendVoices = mutedAll || pick('send_voices', 'sendVoices');
+  const sendDocs = mutedAll || pick('send_docs', 'sendDocs');
+  const viewMessages = pick('view_messages', 'viewMessages');
+
+  const rights: ApiChatBannedRights = {};
+  if (viewMessages) rights.viewMessages = true;
+  if (sendMessages) rights.sendMessages = true;
+  if (sendMedia) rights.sendMedia = true;
+  if (sendStickers) rights.sendStickers = true;
+  if (sendGifs) rights.sendGifs = true;
+  if (sendGames) rights.sendGames = true;
+  if (sendInline) rights.sendInline = true;
+  if (embedLinks) rights.embedLinks = true;
+  if (sendPolls) rights.sendPolls = true;
+  if (changeInfo) rights.changeInfo = true;
+  if (inviteUsers) rights.inviteUsers = true;
+  if (pinMessages) rights.pinMessages = true;
+  if (manageTopics) rights.manageTopics = true;
+  if (sendPhotos) rights.sendPhotos = true;
+  if (sendVideos) rights.sendVideos = true;
+  if (sendRoundvideos) rights.sendRoundvideos = true;
+  if (sendAudios) rights.sendAudios = true;
+  if (sendVoices) rights.sendVoices = true;
+  if (sendDocs) rights.sendDocs = true;
+  if (sendPlain) rights.sendPlain = true;
+
+  if (Object.keys(rights).length === 0) {
+    return undefined;
+  }
+  if (untilDate > 0) {
+    rights.untilDate = untilDate;
+  }
+  return rights;
+}
+
 export function mapGoGroupToApiChat(
   g: GoGroup,
   currentUid?: string,
@@ -638,6 +750,18 @@ export function mapGoGroupToApiChat(
     ? g.member_count
     : (uidLen > 0 ? uidLen : 1);
   const pubUser = (g.public_username || '').trim();
+  const creationDateSec = isoToUnixSec(g.created_at, 0);
+  const defaultBannedRights = parseServerBannedRights(
+    g.default_banned_rights ?? g.default_banned_rights_json,
+    g.is_muted_all,
+  );
+  const currentUserBannedRights = !isOwner
+    ? parseServerBannedRights(
+      g.my_banned_rights ?? g.my_banned_rights_json,
+      g.my_is_muted,
+      g.my_banned_until,
+    )
+    : undefined;
   const chat: ApiChat = {
     id: tgId,
     type: isChannel ? 'chatTypeChannel' : 'chatTypeSuperGroup',
@@ -646,7 +770,7 @@ export function mapGoGroupToApiChat(
     avatarPhotoId,
     color: { type: 'regular', color: groupColorIdx },
     membersCount,
-    creationDate: isoToUnixSec(g.created_at),
+    creationDate: creationDateSec > 0 ? creationDateSec : undefined,
     isForum: isForum || undefined,
     isForumAsMessages: g.view_forum_as_messages || undefined,
     isJoinToSend: g.join_to_send || undefined,
@@ -664,15 +788,8 @@ export function mapGoGroupToApiChat(
       manageTopics: true,
       manageCall: true,
     } : undefined,
-    defaultBannedRights: g.is_muted_all ? {
-      sendMessages: true,
-      sendMedia: true,
-      sendStickers: true,
-      sendPhotos: true,
-      sendVideos: true,
-      sendVoices: true,
-      sendDocs: true,
-    } : undefined,
+    defaultBannedRights,
+    currentUserBannedRights,
     usernames: pubUser ? [{ username: pubUser, isActive: true, isEditable: isAdmin }] : undefined,
     hasUsername: Boolean(pubUser),
   };
@@ -866,8 +983,9 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
   const peerId = goUserIdToTgId(String(st.user_uid || ''));
   const numId = goStoryIdToNum(String(st.story_id || st.id || `st_${Date.now()}`));
   const isOut = Boolean(currentUid && st.user_uid === currentUid);
-  const date = isoToUnixSec(st.created_at);
-  const expireDate = st.expires_at ? isoToUnixSec(st.expires_at) : (date + 86400);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const date = isoToUnixSec(st.created_at, nowSec);
+  const expireDate = st.expires_at ? isoToUnixSec(st.expires_at, date + 86400) : (date + 86400);
   const mediaUrl = resolveMediaUrl(st.media_url || '');
   const thumbUrl = st.thumb_url ? resolveMediaUrl(st.thumb_url) : mediaUrl;
   const content: MediaContent = {};
@@ -987,7 +1105,8 @@ export function mapGoAuditMessageToApiMessage(
   const tgMsgId = goMsgIdToTgNum(tgChatId, msg.message_id, msg.created_at || payload.sent_at, serverTgMsgId);
   const senderTgId = msg.from_uid ? goUserIdToTgId(msg.from_uid) : undefined;
   const isOutgoing = Boolean(currentUid && msg.from_uid === currentUid);
-  const date = isoToUnixSec(msg.created_at || payload.sent_at);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const date = isoToUnixSec(msg.created_at || payload.sent_at, nowSec);
   const msgType = Number(payload.type || msg.msg_type || 1);
 
   const content: MediaContent = {};
@@ -999,15 +1118,26 @@ export function mapGoAuditMessageToApiMessage(
     rawText = rawText ? `${rawText}\n\n${marker}` : marker;
   }
 
-  const mediaFileId = payload.file_id || payload.media_id || '';
-  const mediaUrl = resolveMediaUrl(payload.url || mediaFileId);
+  const mediaFileId = String(payload.file_id || payload.media_id || '').trim();
+  const apiMediaBase = mediaFileId ? `/api/v1/media/${encodeURIComponent(mediaFileId)}` : '';
+  const explicitOriginFallback = String(payload.fallback_url || payload.origin_url || payload.signed_url || '').trim();
+  const origFallbackUrl = (explicitOriginFallback && !isOssMediaPath(explicitOriginFallback))
+    ? explicitOriginFallback
+    : (apiMediaBase ? `${apiMediaBase}/orig` : undefined);
+  const previewFallbackUrl = apiMediaBase ? `${apiMediaBase}/m` : origFallbackUrl;
+  const displayFallbackUrl = apiMediaBase ? `${apiMediaBase}/x` : origFallbackUrl;
+  const posterFallbackUrl = apiMediaBase ? `${apiMediaBase}/poster` : origFallbackUrl;
+
+  const mediaUrl = resolveMediaUrl(payload.url || mediaFileId, undefined, origFallbackUrl);
   const previewUrl = payload.preview_url
-    ? resolveMediaUrl(payload.preview_url)
-    : (payload.thumb_url ? resolveMediaUrl(payload.thumb_url) : mediaUrl);
-  const displayUrl = payload.display_url ? resolveMediaUrl(payload.display_url) : mediaUrl;
+    ? resolveMediaUrl(payload.preview_url, undefined, previewFallbackUrl)
+    : (payload.thumb_url ? resolveMediaUrl(payload.thumb_url, undefined, previewFallbackUrl) : mediaUrl);
+  const displayUrl = payload.display_url
+    ? resolveMediaUrl(payload.display_url, undefined, displayFallbackUrl)
+    : mediaUrl;
   const posterUrl = payload.poster_url
-    ? resolveMediaUrl(payload.poster_url)
-    : (payload.thumb_url ? resolveMediaUrl(payload.thumb_url) : '');
+    ? resolveMediaUrl(payload.poster_url, undefined, posterFallbackUrl)
+    : (payload.thumb_url ? resolveMediaUrl(payload.thumb_url, undefined, posterFallbackUrl) : '');
   const thumbDataUri = typeof payload.thumb_data_uri === 'string' && payload.thumb_data_uri.startsWith('data:image/')
     ? payload.thumb_data_uri
     : undefined;
@@ -1034,7 +1164,32 @@ export function mapGoAuditMessageToApiMessage(
     ),
   );
 
-  if (msgType === 11 && payload.todo) {
+  if (msgType === 13) {
+    // Standard centered group/channel system notification (channel_create / chat_add_user) with text fallback
+    const serviceAction = String(payload.service_action || '').trim();
+    if (serviceAction === 'channel_create') {
+      content.action = {
+        mediaType: 'action',
+        type: 'channelCreate',
+        title: String(payload.title || payload.name || ''),
+      };
+    } else if (serviceAction === 'chat_add_user') {
+      const rawMembers = Array.isArray(payload.member_uids)
+        ? payload.member_uids
+        : (Array.isArray(payload.user_ids) ? payload.user_ids : []);
+      const userIds = rawMembers
+        .map((uid: any) => String(uid || '').trim())
+        .filter(Boolean)
+        .map((uid: string) => goUserIdToTgId(uid));
+      if (userIds.length > 0) {
+        content.action = {
+          mediaType: 'action',
+          type: 'chatAddUser',
+          userIds,
+        };
+      }
+    }
+  } else if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)
     content.todo = mapGoTodoToApiMediaTodo(payload.todo);
   } else if (msgType === 5 && payload.poll?.poll_id) {
@@ -1050,15 +1205,16 @@ export function mapGoAuditMessageToApiMessage(
     const resolvedVideoMime = isLegacyRawGif
       ? 'image/gif'
       : (lowerMime.startsWith('video/') ? mimeType : 'video/mp4');
-    registerMediaUrl(`document${vidId}`, mediaUrl, resolvedVideoMime);
-    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, resolvedVideoMime);
+    registerMediaUrl(`document${vidId}`, mediaUrl, resolvedVideoMime, origFallbackUrl);
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, resolvedVideoMime, origFallbackUrl);
     if (!isLegacyRawGif) {
       registerDirectStreamUrl(`document${vidId}`, mediaUrl);
     }
     const gifPoster = posterUrl || (isLegacyRawGif ? mediaUrl : '');
     if (gifPoster) {
-      registerMediaUrl(`document${vidId}?size=m`, gifPoster, isLegacyRawGif ? 'image/gif' : 'image/jpeg');
-      registerMediaUrl(`document${vidId}?size=x`, gifPoster, isLegacyRawGif ? 'image/gif' : 'image/jpeg');
+      const gifPosterFallback = posterUrl ? posterFallbackUrl : origFallbackUrl;
+      registerMediaUrl(`document${vidId}?size=m`, gifPoster, isLegacyRawGif ? 'image/gif' : 'image/jpeg', gifPosterFallback);
+      registerMediaUrl(`document${vidId}?size=x`, gifPoster, isLegacyRawGif ? 'image/gif' : 'image/jpeg', gifPosterFallback);
     }
     content.video = {
       mediaType: 'video',
@@ -1083,12 +1239,12 @@ export function mapGoAuditMessageToApiMessage(
     const photoId = `fdbp_${uniqueMediaKey}`;
     const width = Number(payload.width || 1280);
     const height = Number(payload.height || 960);
-    registerMediaUrl(`photo${photoId}`, mediaUrl, mimeType || 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=x`, displayUrl, 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=y`, displayUrl, 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=m`, previewUrl, 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=s`, previewUrl, 'image/jpeg');
-    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'image/jpeg');
+    registerMediaUrl(`photo${photoId}`, mediaUrl, mimeType || 'image/jpeg', origFallbackUrl);
+    registerMediaUrl(`photo${photoId}?size=x`, displayUrl, 'image/jpeg', displayFallbackUrl);
+    registerMediaUrl(`photo${photoId}?size=y`, displayUrl, 'image/jpeg', displayFallbackUrl);
+    registerMediaUrl(`photo${photoId}?size=m`, previewUrl, 'image/jpeg', previewFallbackUrl);
+    registerMediaUrl(`photo${photoId}?size=s`, previewUrl, 'image/jpeg', previewFallbackUrl);
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'image/jpeg', origFallbackUrl);
     registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
     const scaleToFit = (w: number, h: number, maxDim: number) => {
       const safeW = Math.max(1, Math.round(w));
@@ -1118,8 +1274,8 @@ export function mapGoAuditMessageToApiMessage(
   } else if (msgType === 3 && (mediaUrl || mediaFileId)) {
     // Uncompressed Original File / Document
     const docId = `fdbd_${uniqueMediaKey}`;
-    registerMediaUrl(`document${docId}`, mediaUrl, mimeType);
-    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType);
+    registerMediaUrl(`document${docId}`, mediaUrl, mimeType, origFallbackUrl);
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType, origFallbackUrl);
     registerDirectStreamUrl(`document${docId}`, mediaUrl);
     content.document = {
       mediaType: 'document',
@@ -1133,8 +1289,8 @@ export function mapGoAuditMessageToApiMessage(
   } else if (msgType === 4 && (mediaUrl || mediaFileId)) {
     // Voice message (direct Range streaming + 1x / 1.5x / 2x speed playback!)
     const voiceId = `fdbv_${uniqueMediaKey}`;
-    registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg');
-    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg');
+    registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
+    registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
     registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
     content.voice = {
       mediaType: 'voice',
@@ -1165,7 +1321,8 @@ export function mapGoAuditMessageToApiMessage(
         isFree: true,
       };
     } else {
-      const stickerMediaUrl = mediaUrl || resolveMediaUrl(String(payload.sticker_url || payload.media_url || ''));
+      const stickerMediaUrl = mediaUrl
+        || resolveMediaUrl(String(payload.sticker_url || payload.media_url || ''), undefined, origFallbackUrl);
       const stickerId = stickerMediaUrl ? `fdbs_${uniqueMediaKey}` : sid;
       const hint = `${payload.mime_type || ''} ${payload.file_name || ''} ${payload.format || ''} ${stickerMediaUrl}`.toLowerCase();
       const isLottie = hint.includes('tgs') || hint.includes('tgsticker') || hint.includes('lottie');
@@ -1174,8 +1331,8 @@ export function mapGoAuditMessageToApiMessage(
         ? 'application/x-tgsticker'
         : (isVideo ? 'video/webm' : (mimeType !== 'application/octet-stream' ? mimeType : 'image/webp'));
       if (stickerMediaUrl) {
-        registerMediaUrl(`document${stickerId}`, stickerMediaUrl, resolvedMime);
-        registerMediaUrl(`sticker${stickerId}`, stickerMediaUrl, resolvedMime);
+        registerMediaUrl(`document${stickerId}`, stickerMediaUrl, resolvedMime, origFallbackUrl);
+        registerMediaUrl(`sticker${stickerId}`, stickerMediaUrl, resolvedMime, origFallbackUrl);
       }
       const sticker: ApiSticker = {
         mediaType: 'sticker',
@@ -1217,7 +1374,8 @@ export function mapGoAuditMessageToApiMessage(
   }
 
   const hasRichMedia = Boolean(
-    content.photo
+    content.action
+    || content.photo
     || content.document
     || content.voice
     || content.sticker
@@ -1258,6 +1416,7 @@ export function mapGoAuditMessageToApiMessage(
       || (msgType === 9 ? (isGifMessage ? '[动图 GIF]' : '[视频]') : '')
       || (msgType === 11 ? '[待办清单]' : '')
       || (msgType === 12 ? (diceEmoticon || '[骰子]') : '')
+      || (msgType === 13 ? '[系统通知]' : '')
       || (fileName && fileName !== 'file' ? `[文件] ${fileName}` : '')
       || '[消息]';
     const finalText = String(fallbackTextCandidate).trim() || '[消息]';

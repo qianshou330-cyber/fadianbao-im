@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.4';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.5';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.4：国内多域名 CDN 加速与 60 秒熔断回源、零脏缓存防护、中文输入法防误发、断线重连零漏消息、全面品牌纯净化与中文错误文案补全、小程序安全票据隔离与一键诊断日志导出',
+          changelog: 'v4.6.5：建群与频道创建全链路修复、媒体 /oss-media/ 多 CDN 容灾与流式下载进度、视频首帧看门狗降级、Safari 语音 WAV 播放修复、回复跳转分页锚点与云端草稿恢复、全站中文输入法防误发与小程序防误切加固',
         }, null, 2),
       });
     },

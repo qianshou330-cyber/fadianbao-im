@@ -27,7 +27,7 @@ import (
 const (
 	miniAppAuthCookieName     = "_fdb_ma_auth"
 	miniAppProxyDefaultUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	miniAppProxyMaxRewriteLen = 16 << 20 // 16 MiB cap for HTML/CSS rewriting
+	miniAppProxyMaxRewriteLen = 4 << 20 // 4 MiB cap for HTML/CSS rewriting (P1-D4)
 	miniAppProxyTimeout       = 30 * time.Second
 )
 

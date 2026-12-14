@@ -85,6 +85,12 @@ export interface GoGroup {
   linked_discussion_group_id?: string;
   join_to_send?: boolean;
   view_forum_as_messages?: boolean;
+  default_banned_rights_json?: string;
+  default_banned_rights?: Record<string, any>;
+  my_is_muted?: boolean;
+  my_banned_rights?: Record<string, any>;
+  my_banned_rights_json?: string;
+  my_banned_until?: string;
   member_count?: number;
   member_uids?: string[];
   member_titles?: Record<string, string>;
@@ -102,6 +108,8 @@ export interface GoGroupMemberInfo {
   title?: string;
   custom_title?: string;
   is_muted?: boolean;
+  banned_rights_json?: string;
+  banned_until?: string;
   online?: boolean;
   joined_at?: string;
 }
@@ -128,7 +136,10 @@ export interface GoDialogSummary {
   peer_user?: GoContact;
   group?: GoGroup;
   last_message?: GoAuditMessage;
+  last_message_at?: string;
   draft?: GoUserDraft;
+  draft_text?: string;
+  draft_reply_to?: string;
   is_pinned?: boolean;
   is_archived?: boolean;
   is_muted?: boolean;

@@ -99,6 +99,58 @@ func (m *SMSManager) now() time.Time {
 	return time.Now()
 }
 
+const smsMaxTrackedKeys = 20000
+
+func (m *SMSManager) enforceMapBoundsLocked(now time.Time) {
+	if len(m.codes) > smsMaxTrackedKeys {
+		for phone, entry := range m.codes {
+			if entry == nil || (!entry.InFlight && now.After(entry.ExpiresAt)) || (entry.InFlight && now.Sub(entry.SentAt) > 2*time.Minute) {
+				delete(m.codes, phone)
+			}
+		}
+		for len(m.codes) > smsMaxTrackedKeys {
+			for k := range m.codes {
+				delete(m.codes, k)
+				break
+			}
+		}
+	}
+	if len(m.phoneDaily) > smsMaxTrackedKeys {
+		dayCutoff := now.Add(-24 * time.Hour)
+		for phone, hits := range m.phoneDaily {
+			kept := pruneTimeWindow(hits, dayCutoff)
+			if len(kept) == 0 {
+				delete(m.phoneDaily, phone)
+			} else {
+				m.phoneDaily[phone] = kept
+			}
+		}
+		for len(m.phoneDaily) > smsMaxTrackedKeys {
+			for k := range m.phoneDaily {
+				delete(m.phoneDaily, k)
+				break
+			}
+		}
+	}
+	if len(m.ipHourly) > smsMaxTrackedKeys {
+		hourCutoff := now.Add(-time.Hour)
+		for ip, hits := range m.ipHourly {
+			kept := pruneTimeWindow(hits, hourCutoff)
+			if len(kept) == 0 {
+				delete(m.ipHourly, ip)
+			} else {
+				m.ipHourly[ip] = kept
+			}
+		}
+		for len(m.ipHourly) > smsMaxTrackedKeys {
+			for k := range m.ipHourly {
+				delete(m.ipHourly, k)
+				break
+			}
+		}
+	}
+}
+
 // Prune removes expired verification codes and stale rate-limit windows so memory remains bounded.
 func (m *SMSManager) Prune() {
 	now := m.now()
@@ -547,6 +599,7 @@ func (s *Server) sendInApp777000OTP(ctx context.Context, clientIP, phone, uid st
 	}
 
 	s.sms.mu.Lock()
+	s.sms.enforceMapBoundsLocked(now)
 	newEntry.InFlight = false
 	s.sms.codes[phone] = newEntry
 	s.sms.phoneDaily[phone] = append(s.sms.phoneDaily[phone], now)
@@ -649,6 +702,7 @@ func (s *Server) sendSMSCodeInternal(ctx context.Context, clientIP, phone, scene
 	}
 
 	s.sms.mu.Lock()
+	s.sms.enforceMapBoundsLocked(now)
 	s.sms.codes[phone] = &smsCodeEntry{
 		Code:      code,
 		Scene:     scene,

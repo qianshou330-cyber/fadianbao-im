@@ -373,16 +373,21 @@ export async function dispatchFdbV34Method(
 
     // ==================== 3. Privacy, Global Privacy, Notifications, TTL, Password, Wallpapers ====================
     case 'fetchPrivacySettings': {
-      const key = String(args[0] || p?.privacyKey || 'lastSeen');
+      const rawKey = String(args[0] || p?.privacyKey || 'lastSeen');
+      const canonicalKey = rawKey === 'addByPhone' ? 'addedByPhone' : rawKey;
       const allRules = await fetchAllPrivacyRulesCoalesced();
+      const rule = allRules[canonicalKey]
+        || (canonicalKey === 'addedByPhone' ? allRules.addByPhone : undefined)
+        || allRules[rawKey];
       return {
         handled: true,
-        value: { rules: mapGoPrivacyRuleToApi(allRules[key]) },
+        value: { rules: mapGoPrivacyRuleToApi(rule) },
       };
     }
 
     case 'setPrivacySettings': {
-      const key = String(args[0] || p?.privacyKey || 'lastSeen');
+      const rawKey = String(args[0] || p?.privacyKey || 'lastSeen');
+      const key = rawKey === 'addByPhone' ? 'addedByPhone' : rawKey;
       const inputRules = args[1] || p?.rules || {};
       const vis = inputRules.visibility === 'nobody'
         ? 'nobody'

@@ -2,6 +2,7 @@ package api
 
 import (
 	"container/list"
+	"crypto/subtle"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -36,11 +37,13 @@ type rateLimitShard struct {
 // IPRateLimiter provides bounded, sharded LRU token-bucket rate limiting (max 50k entries)
 // per client IP with strict TRUSTED_PROXY_CIDRS awareness to prevent CC/botnet memory exhaustion.
 type IPRateLimiter struct {
-	ratePerSec   float64
-	burst        float64
-	trustedCIDRs []*net.IPNet
-	strictCIDRs  bool
-	shards       [rateLimitShardCount]rateLimitShard
+	ratePerSec       float64
+	burst            float64
+	trustedCIDRs     []*net.IPNet
+	strictCIDRs      bool
+	trustedCDNHeader string
+	originAuthSecret string
+	shards           [rateLimitShardCount]rateLimitShard
 }
 
 func parseTrustedProxyCIDRs(trustedCIDRsRaw string) []*net.IPNet {
@@ -80,7 +83,26 @@ func isTrustedProxyIP(remoteIP net.IP, trustedCIDRs []*net.IPNet, strictCIDRs bo
 	return remoteIP.IsLoopback() || remoteIP.IsPrivate()
 }
 
+func originAuthMatches(r *http.Request, secret string) bool {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	got := strings.TrimSpace(r.Header.Get("X-Origin-Auth"))
+	return len(got) == len(secret) && subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
+}
+
+// extractClientIP extracts client IP using trusted proxy rules WITHOUT trusting unconfigured CDN headers (P0-D4).
 func extractClientIP(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs bool) string {
+	return extractClientIPWithCDN(r, trustedCIDRs, strictCIDRs, "", "")
+}
+
+// extractClientIPWithCDN only honors CDN headers (Ali-CDN-Real-IP / CF-Connecting-IP / custom) when
+// TRUSTED_CDN_HEADER is explicitly configured AND (if ORIGIN_AUTH_SECRET is configured) X-Origin-Auth matches.
+func extractClientIPWithCDN(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs bool, trustedCDNHeader, originAuthSecret string) string {
 	if r == nil {
 		return ""
 	}
@@ -90,16 +112,25 @@ func extractClientIP(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs boo
 	}
 	remoteIP := net.ParseIP(strings.TrimSpace(host))
 	if isTrustedProxyIP(remoteIP, trustedCIDRs, strictCIDRs) {
-		if ali := strings.TrimSpace(r.Header.Get("Ali-CDN-Real-IP")); ali != "" {
-			if first := strings.TrimSpace(strings.Split(ali, ",")[0]); first != "" {
-				return first
+		cdnHdr := strings.TrimSpace(trustedCDNHeader)
+		if cdnHdr != "" && originAuthMatches(r, originAuthSecret) {
+			for _, hdrName := range strings.Split(cdnHdr, ",") {
+				hdrName = strings.TrimSpace(hdrName)
+				if hdrName == "" {
+					continue
+				}
+				if rawVal := strings.TrimSpace(r.Header.Get(hdrName)); rawVal != "" {
+					first := strings.TrimSpace(strings.Split(rawVal, ",")[0])
+					if ip := net.ParseIP(first); ip != nil {
+						return ip.String()
+					}
+				}
 			}
 		}
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-			return cf
-		}
 		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-			return realIP
+			if ip := net.ParseIP(realIP); ip != nil {
+				return ip.String()
+			}
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
@@ -115,10 +146,11 @@ func extractClientIP(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs boo
 					}
 					return ip.String()
 				}
-				return cand
 			}
 			if first := strings.TrimSpace(parts[0]); first != "" {
-				return first
+				if ip := net.ParseIP(first); ip != nil {
+					return ip.String()
+				}
 			}
 		}
 	}
@@ -129,12 +161,18 @@ func extractClientIP(r *http.Request, trustedCIDRs []*net.IPNet, strictCIDRs boo
 }
 
 func NewIPRateLimiter(ratePerSec, burst float64, trustedCIDRsRaw string) *IPRateLimiter {
+	return NewIPRateLimiterWithCDN(ratePerSec, burst, trustedCIDRsRaw, "", "")
+}
+
+func NewIPRateLimiterWithCDN(ratePerSec, burst float64, trustedCIDRsRaw, trustedCDNHeader, originAuthSecret string) *IPRateLimiter {
 	cidrs := parseTrustedProxyCIDRs(trustedCIDRsRaw)
 	rl := &IPRateLimiter{
-		ratePerSec:   ratePerSec,
-		burst:        burst,
-		trustedCIDRs: cidrs,
-		strictCIDRs:  len(cidrs) > 0,
+		ratePerSec:       ratePerSec,
+		burst:            burst,
+		trustedCIDRs:     cidrs,
+		strictCIDRs:      len(cidrs) > 0,
+		trustedCDNHeader: strings.TrimSpace(trustedCDNHeader),
+		originAuthSecret: strings.TrimSpace(originAuthSecret),
 	}
 	for i := range rl.shards {
 		rl.shards[i].buckets = make(map[string]*tokenBucket, 64)
@@ -148,7 +186,7 @@ func (rl *IPRateLimiter) isTrustedProxy(remoteIP net.IP) bool {
 }
 
 func (rl *IPRateLimiter) clientIP(r *http.Request) string {
-	return extractClientIP(r, rl.trustedCIDRs, rl.strictCIDRs)
+	return extractClientIPWithCDN(r, rl.trustedCIDRs, rl.strictCIDRs, rl.trustedCDNHeader, rl.originAuthSecret)
 }
 
 func (rl *IPRateLimiter) shardFor(key string) *rateLimitShard {
@@ -262,13 +300,48 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func maxBodyBytesMiddleware(limitBytes int64) func(http.Handler) http.Handler {
+func originAuthMiddleware(secret string) func(http.Handler) http.Handler {
+	sec := strings.TrimSpace(secret)
+	return func(next http.Handler) http.Handler {
+		if sec == "" {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/health" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if !originAuthMatches(r, sec) {
+				writeErr(w, http.StatusForbidden, "origin authentication required")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func isLargeUploadRoute(p string) bool {
+	return p == "/api/v1/media/upload" ||
+		strings.HasPrefix(p, "/api/v1/media/upload/") ||
+		strings.HasSuffix(p, "/upload-package") ||
+		p == "/api/v1/admin/branding/login-logo"
+}
+
+func maxBodyBytesMiddleware(defaultLimit, uploadLimit int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil &&
-				!strings.HasPrefix(r.URL.Path, "/api/v1/media/upload") &&
-				!strings.HasSuffix(r.URL.Path, "/upload-package") {
-				r.Body = http.MaxBytesReader(w, r.Body, limitBytes)
+			if r.Body != nil {
+				limit := defaultLimit
+				if isLargeUploadRoute(r.URL.Path) {
+					limit = uploadLimit
+				}
+				if limit > 0 {
+					if r.ContentLength > limit {
+						writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+						return
+					}
+					r.Body = http.MaxBytesReader(w, r.Body, limit)
+				}
 			}
 			next.ServeHTTP(w, r)
 		})

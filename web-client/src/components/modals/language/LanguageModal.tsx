@@ -2,6 +2,7 @@ import { memo } from '../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../global';
 
 import type { TabState } from '../../../global/types';
+import { SettingsScreens } from '../../../types';
 
 import { selectSharedSettings } from '../../../global/selectors/sharedState';
 
@@ -29,7 +30,12 @@ type StateProps = {
 const PERCENTAGE_SCALE = 100;
 
 const LanguageModal = ({ modal, currentLanguage }: OwnProps & StateProps) => {
-  const { closeLanguageModal, openLanguageModal, applyLanguage } = getActions();
+  const {
+    closeLanguageModal,
+    openLanguageModal,
+    applyLanguage,
+    openSettingsScreen,
+  } = getActions();
   const lang = useLang();
 
   const language = modal?.language;
@@ -44,6 +50,10 @@ const LanguageModal = ({ modal, currentLanguage }: OwnProps & StateProps) => {
     if (modal) openLanguageModal({ langCode: modal.langCode });
   });
   const handleClose = useLastCallback(() => closeLanguageModal());
+  const handleOpenLanguageSettings = useLastCallback(() => {
+    closeLanguageModal();
+    openSettingsScreen({ screen: SettingsScreens.Language });
+  });
 
   function renderDescription() {
     if (!language) {
@@ -51,7 +61,7 @@ const LanguageModal = ({ modal, currentLanguage }: OwnProps & StateProps) => {
       return lang(modal?.error === 'unsupported' ? 'LanguageNotFound' : 'LanguageLoadFailed');
     }
     const settings = (
-      <Link isPrimary href="tg://settings/language" onClick={handleClose}>
+      <Link isPrimary onClick={handleOpenLanguageSettings}>
         {lang('Settings')}
       </Link>
     );

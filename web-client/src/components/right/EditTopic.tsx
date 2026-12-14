@@ -8,9 +8,10 @@ import type { TabState } from '../../global/types';
 
 import { DEFAULT_TOPIC_ICON_STICKER_ID, GENERAL_TOPIC_ID } from '../../config';
 import {
-  selectChat, selectIsCurrentUserPremium, selectTabState, selectTopic,
+  selectChat, selectTabState, selectTopic,
 } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
+import { isImeEvent } from '../../util/ime';
 import { REM } from '../common/helpers/mediaDimensions';
 
 import useHistoryBack from '../../hooks/useHistoryBack';
@@ -38,7 +39,6 @@ type StateProps = {
   chat?: ApiChat;
   topic?: ApiTopic;
   editTopicPanel?: TabState['editTopicPanel'];
-  isCurrentUserPremium?: boolean;
 };
 
 const EditTopic = ({
@@ -46,10 +46,9 @@ const EditTopic = ({
   chat,
   topic,
   editTopicPanel,
-  isCurrentUserPremium,
   onClose,
 }: OwnProps & StateProps) => {
-  const { editTopic, openPremiumModal } = getActions();
+  const { editTopic } = getActions();
   const [title, setTitle] = useState('');
   const [iconEmojiId, setIconEmojiId] = useState<string | undefined>(undefined);
   const lang = useLang();
@@ -95,7 +94,7 @@ const EditTopic = ({
   }, [chat, editTopic, iconEmojiId, title, topic]);
 
   const handleTitleKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter' || e.isComposing || isLoading || !isTouched) {
+    if (isImeEvent(e) || e.key !== 'Enter' || isLoading || !isTouched) {
       return;
     }
 
@@ -104,18 +103,13 @@ const EditTopic = ({
   }, [handleEditTopic, isLoading, isTouched]);
 
   const handleCustomEmojiSelect = useCallback((emoji: ApiSticker) => {
-    if (!emoji.isFree && !isCurrentUserPremium && emoji.id !== DEFAULT_TOPIC_ICON_STICKER_ID) {
-      openPremiumModal({ initialSection: 'animated_emoji' });
-      return;
-    }
-
     if (emoji.id === DEFAULT_TOPIC_ICON_STICKER_ID) {
       setIconEmojiId(RESET_ICON_ID);
       return;
     }
 
     setIconEmojiId(emoji.id);
-  }, [isCurrentUserPremium, openPremiumModal]);
+  }, []);
 
   const dummyTopic = useMemo(() => {
     return {
@@ -199,7 +193,6 @@ export default memo(withGlobal(
       chat,
       topic,
       editTopicPanel,
-      isCurrentUserPremium: selectIsCurrentUserPremium(global),
     };
   },
 )(EditTopic));

@@ -73,8 +73,9 @@ type Server struct {
 	sessionLastTouch              map[string]time.Time
 	slowModeMu                    sync.Mutex
 	slowModeLastSent              map[string]time.Time
-	phoneRegMu                    sync.Mutex
-	phoneRegLocks                 map[string]*sync.Mutex
+	phoneRegLocks                 [256]sync.Mutex
+	privacyHookMu                 sync.RWMutex
+	onPrivacyUpdatedFn            func(uid string)
 	builtinStickersFS             fs.FS
 	builtinStickerPacksFn         func() []models.StickerPack
 	miniAppProxyOnce              sync.Once
@@ -133,7 +134,6 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		apnsSender:          NewAPNSSender(cfg),
 		sessionLastTouch:    make(map[string]time.Time),
 		slowModeLastSent:    make(map[string]time.Time),
-		phoneRegLocks:       make(map[string]*sync.Mutex),
 		watchdogLastAlert:   make(map[string]time.Time),
 		miniAppWSConns:      make(map[int64]*atomic.Int64),
 		miniAppQuotaAlerted: make(map[string]bool),
@@ -176,7 +176,7 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 }
 
 func (s *Server) clientIP(r *http.Request) string {
-	return extractClientIP(r, s.trustedProxyCIDRs, s.strictProxyCIDRs)
+	return extractClientIPWithCDN(r, s.trustedProxyCIDRs, s.strictProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 }
 
 // ClientIPFromRequest returns the trusted-proxy-aware client IP for HTTP/WebSocket handlers (e.g. /mtproto-ws).
@@ -198,16 +198,7 @@ func (s *Server) isUserOnline(uid string) bool {
 }
 
 func (s *Server) lockPhoneReg(phone string) func() {
-	s.phoneRegMu.Lock()
-	if s.phoneRegLocks == nil {
-		s.phoneRegLocks = make(map[string]*sync.Mutex)
-	}
-	mu, ok := s.phoneRegLocks[phone]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.phoneRegLocks[phone] = mu
-	}
-	s.phoneRegMu.Unlock()
+	mu := &s.phoneRegLocks[phoneLockShardIndex(phone)]
 	mu.Lock()
 	return mu.Unlock
 }
@@ -271,12 +262,26 @@ func (s *Server) clusterID() string {
 	return "fdb-cluster-main"
 }
 
+func isExactWebSocketRoute(p string) bool {
+	if p == "/ws" || p == "/mtproto-ws" {
+		return true
+	}
+	if strings.HasPrefix(p, "/api/v1/mini-apps/") {
+		rest := strings.TrimPrefix(p, "/api/v1/mini-apps/")
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			tail := rest[slash:]
+			return tail == "/ws" || strings.HasPrefix(tail, "/ws/")
+		}
+	}
+	return false
+}
+
 func perRouteDeadlineMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc := http.NewResponseController(w)
 		p := r.URL.Path
 		switch {
-		case p == "/ws" || p == "/mtproto-ws" || strings.Contains(p, "/ws"):
+		case isExactWebSocketRoute(p) && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket"):
 			_ = rc.SetReadDeadline(time.Time{})
 			_ = rc.SetWriteDeadline(time.Time{})
 		case p == "/api/v1/media/upload":
@@ -298,23 +303,28 @@ func (s *Server) routes() chi.Router {
 	r.Use(middleware.Recoverer)
 	r.Use(perRouteDeadlineMiddleware)
 	r.Use(securityHeadersMiddleware)
+	r.Use(originAuthMiddleware(s.cfg.OriginAuthSecret))
 	r.Use(s.corsMiddleware)
-	maxBody := int64(512 << 20)
+	maxUploadBody := int64(512 << 20)
 	if s.cfg.MaxUploadMB > 500 {
-		maxBody = (s.cfg.MaxUploadMB + 32) << 20
+		maxUploadBody = (s.cfg.MaxUploadMB + 32) << 20
 	}
-	r.Use(maxBodyBytesMiddleware(maxBody))
+	r.Use(maxBodyBytesMiddleware(2<<20, maxUploadBody))
 
 	var authLimiter *IPRateLimiter
 	var telemetryLimiter *IPRateLimiter
+	var mediaLimiter *IPRateLimiter
+	var miniAppProxyLimiter *IPRateLimiter
 	if s.cfg.RateLimitEnabled {
-		genLimiter := NewIPRateLimiter(200, 600, s.cfg.TrustedProxyCIDRs)
+		genLimiter := NewIPRateLimiterWithCDN(200, 600, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 		r.Use(genLimiter.MiddlewareWithExempt("api", func(req *http.Request) bool {
 			p := req.URL.Path
 			return p == "/api/v1/health" || strings.HasPrefix(p, "/api/v1/media/") || p == "/mtproto-ws"
 		}))
-		authLimiter = NewIPRateLimiter(0.5, 20, s.cfg.TrustedProxyCIDRs)
-		telemetryLimiter = NewIPRateLimiter(1, 60, s.cfg.TrustedProxyCIDRs)
+		authLimiter = NewIPRateLimiterWithCDN(0.5, 20, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
+		telemetryLimiter = NewIPRateLimiterWithCDN(1, 60, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
+		mediaLimiter = NewIPRateLimiterWithCDN(60, 200, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
+		miniAppProxyLimiter = NewIPRateLimiterWithCDN(15, 45, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 	}
 	r.Use(s.miniAppProxyRefererMiddleware)
 
@@ -346,18 +356,28 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/config/public", s.handlePublicConfig)
 	r.Get("/api/v1/mini-apps", s.handleListMiniApps)
 	r.Get("/api/v1/mini-apps/{id}/launch", s.handleLaunchMiniApp)
-	r.HandleFunc("/api/v1/mini-apps/{id}/proxy", s.handleMiniAppProxy)
-	r.HandleFunc("/api/v1/mini-apps/{id}/proxy/*", s.handleMiniAppProxy)
+	r.Group(func(mr chi.Router) {
+		if miniAppProxyLimiter != nil {
+			mr.Use(miniAppProxyLimiter.Middleware("miniapp_proxy"))
+		}
+		mr.HandleFunc("/api/v1/mini-apps/{id}/proxy", s.handleMiniAppProxy)
+		mr.HandleFunc("/api/v1/mini-apps/{id}/proxy/*", s.handleMiniAppProxy)
+	})
 	r.Get("/api/v1/mini-apps/{id}/hosted/*", s.handleServeHostedMiniApp)
 	r.Head("/api/v1/mini-apps/{id}/hosted/*", s.handleServeHostedMiniApp)
 	r.Get("/api/v1/mini-apps/{id}/ws", s.handleMiniAppWSRelay)
 	r.Get("/api/v1/mini-apps/{id}/ws/*", s.handleMiniAppWSRelay)
 	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
-	r.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
-	r.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
-	r.Get("/api/v1/media/{fileID}/{variant}", s.handleMediaDownload)
-	r.Head("/api/v1/media/{fileID}/{variant}", s.handleMediaDownload)
+	r.Group(func(medR chi.Router) {
+		if mediaLimiter != nil {
+			medR.Use(mediaLimiter.Middleware("media"))
+		}
+		medR.Get("/api/v1/media/{fileID}", s.handleMediaDownload)
+		medR.Head("/api/v1/media/{fileID}", s.handleMediaDownload)
+		medR.Get("/api/v1/media/{fileID}/{variant}", s.handleMediaDownload)
+		medR.Head("/api/v1/media/{fileID}/{variant}", s.handleMediaDownload)
+	})
 	r.Get("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Head("/uploads/branding/{filename}", s.handleServeBrandingFile)
 	r.Get("/api/v1/stickers/builtin/{file}", s.handleBuiltinStickerFile)
@@ -729,7 +749,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"brand":           "发电报",
-		"version":         "4.6.4",
+		"version":         "4.6.5",
 		"mtproto_enabled": s.cfg.MTProtoListenAddr != "",
 		"cluster_id":      s.clusterID(),
 		"engine_mode":     engineMode,
@@ -776,7 +796,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                          "发电报",
-		"version":                        "4.6.4",
+		"version":                        "4.6.5",
 		"cluster_id":                     s.clusterID(),
 		"ws_url":                         s.cfg.PublicWSURL,
 		"api_url":                        s.cfg.PublicAPIURL,
@@ -1121,20 +1141,20 @@ func (s *Server) handleSearchUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !isAdmin && !s.checkFeature(r.Context(), claims, "allow_add_contact") {
-		filtered := make([]models.User, 0, len(users))
-		for _, u := range users {
-			if s.canInteractWithUser(r.Context(), claims, u.UID) {
-				filtered = append(filtered, u)
-			}
-		}
-		users = filtered
-	}
 	viewer := s.viewerUser(r.Context(), claims)
-	for i := range users {
-		s.sanitizeUserForViewer(r.Context(), viewer, &users[i])
+	allowAddContact := isAdmin || s.checkFeature(r.Context(), claims, "allow_add_contact")
+	filtered := make([]models.User, 0, len(users))
+	for _, u := range users {
+		if !allowAddContact && !s.canInteractWithUser(r.Context(), claims, u.UID) {
+			continue
+		}
+		if !isAdmin && queryMatchedOnlyByPhone(q, &u) && !s.canDiscoverUserByPhone(r.Context(), viewer, &u) {
+			continue
+		}
+		s.sanitizeUserForViewer(r.Context(), viewer, &u)
+		filtered = append(filtered, u)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+	writeJSON(w, http.StatusOK, map[string]any{"users": filtered})
 }
 
 func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
@@ -1265,6 +1285,7 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range groups {
 		s.hydrateGroupMedia(&groups[i])
+		s.attachGroupViewerRights(r.Context(), &groups[i], claims.UID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
 }
@@ -1310,6 +1331,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	members := append([]string{claims.UID}, req.MemberUIDs...)
 	unique := dedupStrings(members)
+	now := time.Now()
 	g := &models.Group{
 		GroupID:      "g_" + randomHex(6),
 		Name:         req.Name,
@@ -1320,6 +1342,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		InviteSlug:   slug,
 		MemberUIDs:   unique,
 		MemberCount:  len(unique),
+		CreatedAt:    now,
 	}
 	if err := s.store.CreateGroup(r.Context(), g); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1344,7 +1367,46 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	for _, uid := range unique {
 		s.hub.JoinGroupOnline(uid, g.GroupID)
 	}
+	// Round 14 (P0): Persist & broadcast canonical initial channel_create service message so
+	// REST-created groups also render cleanly with preview & timestamp across iOS/Android/Windows/Web.
+	svcMsgID := "svc_grp_" + randomHex(8)
+	svcText := fmt.Sprintf("创建了群聊「%s」", g.Name)
+	if kind == models.GroupKindChannel {
+		svcText = fmt.Sprintf("创建了频道「%s」", g.Name)
+	}
+	creatorName := claims.Username
+	if creator, uErr := s.store.GetUserByUID(r.Context(), claims.UID); uErr == nil && creator != nil && creator.Nickname != "" {
+		creatorName = creator.Nickname
+	}
+	tgMsgID, _ := s.store.GetOrCreateMTProtoMsgID(r.Context(), svcMsgID)
+	svcPayloadMap := map[string]any{
+		"type":           models.MsgTypeService,
+		"message_id":     svcMsgID,
+		"tg_msg_id":      tgMsgID,
+		"from_uid":       claims.UID,
+		"from_name":      creatorName,
+		"service_action": "channel_create",
+		"title":          g.Name,
+		"member_uids":    unique,
+		"text":           svcText,
+		"sent_at":        now.UTC().Format(time.RFC3339),
+	}
+	svcPayloadBytes, _ := json.Marshal(svcPayloadMap)
+	_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+		MessageID:   svcMsgID,
+		ChannelID:   g.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     claims.UID,
+		MsgType:     models.MsgTypeService,
+		PayloadJSON: string(svcPayloadBytes),
+		TGMsgID:     tgMsgID,
+		CreatedAt:   now,
+	})
+	if s.messenger != nil {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, g.GroupID, models.ChannelTypeGroup, svcPayloadBytes)
+	}
 	s.hydrateGroupMedia(g)
+	s.attachGroupViewerRights(r.Context(), g, claims.UID)
 	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
 }
 
@@ -2246,16 +2308,28 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 			q.TopicAliases = normalizeTopicAliasesREST(topicID)
 			q.IncludeUntagged = isGeneralTopicIDREST(topicID)
 		}
+		includeOffset := r.URL.Query().Get("include_offset") == "1" || strings.EqualFold(r.URL.Query().Get("include_offset"), "true")
 		switch {
 		case aroundTGID > 0:
 			q.OffsetID = aroundTGID
 			q.AddOffset = -(limit / 2)
 		case afterTGID > 0:
-			q.MinID = afterTGID
-			q.OffsetID = afterTGID + 1
+			if includeOffset {
+				if afterTGID > 1 {
+					q.MinID = afterTGID - 1
+				}
+				q.OffsetID = afterTGID
+			} else {
+				q.MinID = afterTGID
+				q.OffsetID = afterTGID + 1
+			}
 			q.AddOffset = -limit
 		default:
-			q.OffsetID = beforeTGID
+			if includeOffset {
+				q.OffsetID = beforeTGID + 1
+			} else {
+				q.OffsetID = beforeTGID
+			}
 		}
 		var descMsgs []models.AuditMessage
 		descMsgs, _, err = s.store.ListChannelMessagesByTGID(r.Context(), q)
@@ -2696,6 +2770,9 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid or oversized multipart form")
 		return
 	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "missing file field")
@@ -2997,7 +3074,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px).
 		// Original file at dstPath is NEVER modified; only derivatives (_m.jpg/_x.jpg) are created.
 		isVideo := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
-		isImage := !isVideo && (strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar")
+		isImage := !isVideo && kindLower != "sticker" && (strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar")
 		if isImage && mimeLower != "image/svg+xml" {
 			tk, pk, uri, wPx, hPx, ok := GenerateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
 			if ok {
@@ -3377,7 +3454,14 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 							// Opportunistically warm local SSD hot cache via singleflight + 8-slot semaphore for <=20MB objects.
 							if mf.SizeBytes <= 20<<20 {
 								absCopy := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(relKey))
-								ossStore.TriggerLocalCacheBackfill(relKey, absCopy)
+								backfillFID := mf.FileID
+								ossStore.TriggerLocalCacheBackfillWithCallback(relKey, absCopy, func() {
+									if s.store != nil && backfillFID != "" {
+										bctx, bcancel := context.WithTimeout(context.Background(), 3*time.Second)
+										_ = s.store.MarkMediaLocalEvicted(bctx, backfillFID, false)
+										bcancel()
+									}
+								})
 							}
 						} else if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 							ossRange416 = true

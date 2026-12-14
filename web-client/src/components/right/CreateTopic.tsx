@@ -7,7 +7,7 @@ import type { ApiChat, ApiSticker } from '../../api/types';
 import type { TabState } from '../../global/types';
 
 import { DEFAULT_TOPIC_ICON_STICKER_ID } from '../../config';
-import { selectChat, selectIsCurrentUserPremium, selectTabState } from '../../global/selectors';
+import { selectChat, selectTabState } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
 import cycleRestrict from '../../util/cycleRestrict';
 import { getTopicColors } from '../../util/forumColors';
@@ -35,17 +35,15 @@ export type OwnProps = {
 type StateProps = {
   chat?: ApiChat;
   createTopicPanel?: TabState['createTopicPanel'];
-  isCurrentUserPremium?: boolean;
 };
 
 const CreateTopic = ({
   isActive,
   chat,
   createTopicPanel,
-  isCurrentUserPremium,
   onClose,
 }: OwnProps & StateProps) => {
-  const { createTopic, openPremiumModal } = getActions();
+  const { createTopic } = getActions();
   const [title, setTitle] = useState('');
   const [iconColorIndex, setIconColorIndex] = useState(0);
   const [iconEmojiId, setIconEmojiId] = useState<string | undefined>(undefined);
@@ -84,18 +82,13 @@ const CreateTopic = ({
   }, [chat, createTopic, iconColorIndex, iconEmojiId, title]);
 
   const handleCustomEmojiSelect = useCallback((emoji: ApiSticker) => {
-    if (!emoji.isFree && !isCurrentUserPremium && emoji.id !== DEFAULT_TOPIC_ICON_STICKER_ID) {
-      openPremiumModal({ initialSection: 'animated_emoji' });
-      return;
-    }
-
     if (emoji.id === DEFAULT_TOPIC_ICON_STICKER_ID) {
       setIconEmojiId(undefined);
       return;
     }
 
     setIconEmojiId(emoji.id);
-  }, [isCurrentUserPremium, openPremiumModal]);
+  }, []);
 
   const dummyTopic = useMemo(() => {
     return {
@@ -168,7 +161,6 @@ export default memo(withGlobal(
     return {
       chat: createTopicPanel?.chatId ? selectChat(global, createTopicPanel.chatId) : undefined,
       createTopicPanel,
-      isCurrentUserPremium: selectIsCurrentUserPremium(global),
     };
   },
 )(CreateTopic));

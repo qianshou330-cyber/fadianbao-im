@@ -1,6 +1,8 @@
 package mtproto
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -38,6 +40,28 @@ import (
 	"github.com/gotd/td/transport"
 )
 
+const (
+	defaultInitialPts                 = int64(1000)
+	maxUnknownAuthKeyHitsPerConn      = 3
+	maxUnknownAuthKeyLookupsPerIPSec  = 10
+	unknownAuthKeyNegCacheMax         = 20000
+	unknownAuthKeyNegCacheTTL         = 30 * time.Second
+	unboundAuthKeyCacheMax            = 20000
+	unboundAuthKeyCacheTTL            = 10 * time.Minute
+	maxSessionsPerConn                = 8
+	maxLiveSessionsPerAuthKey         = 16
+	maxEnvelopeRecursionDepth         = 6
+	maxContainerMessages              = 64
+	maxInvokeAfterMsgs                = 64
+	maxFrameDecompressedBytes         = 12 << 20 // 12 MiB per frame cumulative decompression cap
+	maxMediaDimsEntries               = 10000
+	maxSlowModeEntries                = 10000
+	maxConcurrentUploadsPerUser       = 32
+	shardedRateLimiterMaxEntries      = 20000
+)
+
+var errEnvelopeLimitExceeded = errors.New("mtproto envelope limit exceeded")
+
 // Gateway is the unified Layer 236 MTProto 2.0 server running inside im-api.
 // It shares the exact PostgreSQL store, /data/media filesystem, RegisterUserWithInvite domain
 // service, and real-time wshub.Hub with Web Client and Admin Console.
@@ -56,23 +80,33 @@ type Gateway struct {
 	publicHost string
 	publicPort int
 
-	mu             sync.RWMutex
-	authKeys       map[int64]*authKeyEntry              // authKeyID -> entry
-	liveSessions   map[sessionKey]*liveSession          // (authKeyID, sessionID) -> active connection
-	sessionsByUser map[string]map[sessionKey]*liveSession // uid -> sessionKey -> liveSession
-	authExports    map[string]authExportEntry           // hex token -> exported user auth
+	mu                sync.RWMutex
+	authKeys          map[int64]*authKeyEntry                // bound authKeyID -> entry
+	userAuthKeys      map[string]map[int64]struct{}          // P0-D6: uid -> set of bound authKeyIDs (O(1) lookup)
+	permAuthKeys      map[int64]map[int64]struct{}           // P0-D6: permAuthKeyID -> set of sibling temp authKeyIDs
+	unboundAuthKeys   *unboundAuthKeyCache                   // P0-D6: pre-login DH keys (20k / 10m LRU, no DB write until login)
+	liveSessions      map[sessionKey]*liveSession            // (authKeyID, sessionID) -> active connection
+	sessionsByUser    map[string]map[sessionKey]*liveSession // uid -> sessionKey -> liveSession
+	sessionsByAuthKey map[int64]map[sessionKey]*liveSession  // P0-D6: authKeyID -> active sessions (capped at 16)
+	authExports       map[string]authExportEntry             // hex token -> exported user auth
 
 	uploadsMu         sync.Mutex
 	uploads           map[uploadKey]*uploadBuffer
 	userUploadBytes   map[string]int64
+	userUploadCount   map[string]int // P2-1: concurrent active upload files per user (<= 32)
 	globalUploadBytes atomic.Int64
 	lastUploadSweep   atomic.Int64
-	mediaDims         map[string][2]int // goFileID -> [width, height]
+	mediaDims         map[string][2]int // goFileID -> [width, height] (capped at 10k)
 	mediaMetaCache    *mtMediaMetaCache
 
-	authRateMu   sync.Mutex
-	authFailures map[string][]time.Time // per-IP / per-username failed auth.signIn timestamps
-	sendCodeHits map[string][]time.Time // per-IP / per-username auth.sendCode timestamps
+	// P1-D3 / P0-D3: sharded bounded rate limiters & negative caches
+	dhLimiter          *shardedRateLimiter
+	sendCodeLimiter    *shardedRateLimiter
+	authFailLimiter    *shardedRateLimiter
+	signUpLimiter      *shardedRateLimiter
+	qrLimiter          *shardedRateLimiter
+	unknownAuthKeyRate *shardedRateLimiter
+	unknownAuthKeyNeg  *unknownAuthKeyNegCache
 
 	ptsMu      sync.Mutex
 	userPts    map[string]*atomic.Int64 // uid -> monotonic personal pts
@@ -90,7 +124,7 @@ type Gateway struct {
 	qrLoginTokens map[string]*qrLoginEntry
 
 	slowModeMu       sync.Mutex
-	slowModeLastSent map[string]time.Time // "groupID:uid" -> last message time
+	slowModeLastSent map[string]time.Time // "groupID:uid" -> last message time (capped at 10k)
 
 	// v4.5 (Round 9): cached absMediaDir, PROXY/conn/DH hardening, revocation, throttled touch, routes & voice calls
 	absMediaDir      string
@@ -104,7 +138,6 @@ type Gateway struct {
 	connGuardMu     sync.Mutex
 	activeConns     int
 	activeConnsByIP map[string]int
-	dhRateByIP      map[string][]time.Time
 
 	revokedMu       sync.RWMutex
 	revokedPermKeys map[int64]time.Time
@@ -133,6 +166,13 @@ type Gateway struct {
 	// v4.6.3 (Round 12): short-TTL per-user privacy map cache avoiding 14x redundant SQL queries on startup
 	privacyCacheMu sync.RWMutex
 	privacyCache   map[string]cachedPrivacyEntry
+
+	// v4.6.5 (Round 14): 64-shard per-viewer DM push lock, 10s group create dedup, 10s status push throttle
+	userPushMu         [userPushShardCount]sync.Mutex
+	groupCreateDedupMu sync.Mutex
+	groupCreateDedup   map[string]groupCreateDedupEntry
+	statusPushMu       sync.Mutex
+	statusLastPush     map[string]statusThrottleEntry
 
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
@@ -202,12 +242,14 @@ type liveSession struct {
 	CreatedAt     time.Time
 	DBSessionID   string
 
-	withoutUpdates atomic.Bool
-	mu             sync.Mutex
-	sendMu         sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
-	seqNo          int32
-	sentCreated    bool
-	msgStates      map[int64]byte // msgID -> mt.MsgsStateInfo status byte (3=received, 4=answered)
+	withoutUpdates          atomic.Bool
+	seenUpdatesRPC          atomic.Bool
+	seenWithoutUpdatesMedia atomic.Bool
+	mu                      sync.Mutex
+	sendMu                  sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
+	seqNo                   int32
+	sentCreated             bool
+	msgStates               map[int64]byte // msgID -> mt.MsgsStateInfo status byte (3=received, 4=answered)
 }
 
 func (s *liveSession) setClientMeta(apiID int, deviceModel, systemVersion, appVersion, langPack string) {
@@ -391,14 +433,16 @@ func (p *connMediaPool) wait() {
 }
 
 type reqCtx struct {
-	ctx            context.Context
-	session        *liveSession
-	reqConn        *mtConn
-	msgID          int64
-	buf            *bin.Buffer
-	mediaPool      *connMediaPool
-	sendMediaPool  *connMediaPool
-	withoutUpdates bool
+	ctx               context.Context
+	session           *liveSession
+	reqConn           *mtConn
+	msgID             int64
+	buf               *bin.Buffer
+	mediaPool         *connMediaPool
+	sendMediaPool     *connMediaPool
+	withoutUpdates    bool
+	depth             int
+	decompressedBytes *atomic.Int64
 }
 
 // uploadKey scopes in-flight upload.saveFilePart chunks by authenticated UploaderUID + FileID
@@ -502,51 +546,62 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	}
 
 	g := &Gateway{
-		cfg:              cfg,
-		store:            st,
-		hub:              hub,
-		apiSrv:           apiSrv,
-		rsaKey:           priv,
-		cipher:           crypto.NewServerCipher(rand.Reader),
-		msgIDGen:         proto.NewMessageIDGen(clock.System.Now),
-		idMap:            NewIDMapper(cfg.JWTSecret),
-		typesMap:         tg.TypesMap(),
-		dcID:             dcID,
-		publicHost:       pubHost,
-		publicPort:       pubPort,
-		authKeys:         make(map[int64]*authKeyEntry),
-		liveSessions:     make(map[sessionKey]*liveSession),
-		sessionsByUser:   make(map[string]map[sessionKey]*liveSession),
-		authExports:      make(map[string]authExportEntry),
-		uploads:          make(map[uploadKey]*uploadBuffer),
-		userUploadBytes:  make(map[string]int64),
-		mediaDims:        make(map[string][2]int),
-		mediaMetaCache:   newMTMediaMetaCache(mtMediaCacheCapacity),
-		authFailures:     make(map[string][]time.Time),
-		sendCodeHits:     make(map[string][]time.Time),
-		userPts:          make(map[string]*atomic.Int64),
-		channelPts:       make(map[string]*atomic.Int64),
-		recentSentBySess: make(map[string]recentOrigin),
-		dbStickerByDocID: make(map[int64]dbStickerRef),
-		dbStickerBySetID: make(map[int64]models.StickerPack),
-		dbStickerByShort: make(map[string]models.StickerPack),
-		qrLoginTokens:    make(map[string]*qrLoginEntry),
-		slowModeLastSent: make(map[string]time.Time),
-		absMediaDir:      absMediaDir,
-		trustedProxyNets: parseTrustedCIDRs(cfg.TrustedProxyCIDRs),
-		maxConns:         maxConns,
-		maxConnsPerIP:    maxConnsPerIP,
-		handshakeTimeout: defaultMTProtoHandshakeTimeout,
-		idleReadTimeout:  defaultMTProtoIdleReadTimeout,
-		kickFlushDelay:   defaultKickFlushDelay,
-		activeConnsByIP:  make(map[string]int),
-		dhRateByIP:       make(map[string][]time.Time),
-		revokedPermKeys:  make(map[int64]time.Time),
-		revokedSessions:  make(map[string]time.Time),
-		sessionLastTouch: make(map[string]time.Time),
-		activeCalls:      make(map[int64]*mtPhoneCall),
-		callByUser:       make(map[string]int64),
-		randIDCache:      make(map[string]randIDCacheEntry),
+		cfg:                cfg,
+		store:              st,
+		hub:                hub,
+		apiSrv:             apiSrv,
+		rsaKey:             priv,
+		cipher:             crypto.NewServerCipher(rand.Reader),
+		msgIDGen:           proto.NewMessageIDGen(clock.System.Now),
+		idMap:              NewIDMapper(cfg.JWTSecret),
+		typesMap:           tg.TypesMap(),
+		dcID:               dcID,
+		publicHost:         pubHost,
+		publicPort:         pubPort,
+		authKeys:           make(map[int64]*authKeyEntry),
+		userAuthKeys:       make(map[string]map[int64]struct{}),
+		permAuthKeys:       make(map[int64]map[int64]struct{}),
+		unboundAuthKeys:    newUnboundAuthKeyCache(unboundAuthKeyCacheMax, unboundAuthKeyCacheTTL),
+		liveSessions:       make(map[sessionKey]*liveSession),
+		sessionsByUser:     make(map[string]map[sessionKey]*liveSession),
+		sessionsByAuthKey:  make(map[int64]map[sessionKey]*liveSession),
+		authExports:        make(map[string]authExportEntry),
+		uploads:            make(map[uploadKey]*uploadBuffer),
+		userUploadBytes:    make(map[string]int64),
+		userUploadCount:    make(map[string]int),
+		mediaDims:          make(map[string][2]int),
+		mediaMetaCache:     newMTMediaMetaCache(mtMediaCacheCapacity),
+		dhLimiter:          newShardedRateLimiter(shardedRateLimiterMaxEntries),
+		sendCodeLimiter:    newShardedRateLimiter(shardedRateLimiterMaxEntries),
+		authFailLimiter:    newShardedRateLimiter(shardedRateLimiterMaxEntries),
+		signUpLimiter:      newShardedRateLimiter(shardedRateLimiterMaxEntries),
+		qrLimiter:          newShardedRateLimiter(shardedRateLimiterMaxEntries),
+		unknownAuthKeyRate: newShardedRateLimiter(shardedRateLimiterMaxEntries),
+		unknownAuthKeyNeg:  newUnknownAuthKeyNegCache(unknownAuthKeyNegCacheMax, unknownAuthKeyNegCacheTTL),
+		userPts:            make(map[string]*atomic.Int64),
+		channelPts:         make(map[string]*atomic.Int64),
+		recentSentBySess:   make(map[string]recentOrigin),
+		dbStickerByDocID:   make(map[int64]dbStickerRef),
+		dbStickerBySetID:   make(map[int64]models.StickerPack),
+		dbStickerByShort:   make(map[string]models.StickerPack),
+		qrLoginTokens:      make(map[string]*qrLoginEntry),
+		slowModeLastSent:   make(map[string]time.Time),
+		absMediaDir:        absMediaDir,
+		trustedProxyNets:   parseTrustedCIDRs(cfg.TrustedProxyCIDRs),
+		maxConns:           maxConns,
+		maxConnsPerIP:      maxConnsPerIP,
+		handshakeTimeout:   defaultMTProtoHandshakeTimeout,
+		idleReadTimeout:    defaultMTProtoIdleReadTimeout,
+		kickFlushDelay:     defaultKickFlushDelay,
+		activeConnsByIP:    make(map[string]int),
+		revokedPermKeys:    make(map[int64]time.Time),
+		revokedSessions:    make(map[string]time.Time),
+		sessionLastTouch:   make(map[string]time.Time),
+		activeCalls:        make(map[int64]*mtPhoneCall),
+		callByUser:         make(map[string]int64),
+		randIDCache:        make(map[string]randIDCacheEntry),
+		groupCreateDedup:   make(map[string]groupCreateDedupEntry),
+		statusLastPush:     make(map[string]statusThrottleEntry),
 	}
 	g.startBridgeWorkers()
 	g.lastUploadSweep.Store(time.Now().Unix())
@@ -563,6 +618,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	if apiSrv != nil {
 		apiSrv.SetMTProtoOnlineChecker(g.IsUserOnline)
 		apiSrv.SetMTProtoCallBridge(g)
+		apiSrv.SetPrivacyUpdatedHook(g.InvalidatePrivacyCache)
 	}
 	api.RegisterMediaUpdatedHook(g.InvalidateOrUpdateMediaCache)
 	return g, nil
@@ -620,17 +676,11 @@ func (g *Gateway) sessionDC(r *reqCtx) int {
 	return g.dcID
 }
 
+// ptsBaseline returns the fixed initial PTS baseline (1000) for newly created scopes.
+// v4.6.5: NEVER couple PTS baseline to globally growing MaxMTProtoMsgID — doing so caused
+// cold restarts to jump persisted scope PTS forward and create permanent sync holes!
 func (g *Gateway) ptsBaseline() int64 {
-	base := int64(1000)
-	if g.store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		maxID, err := g.store.MaxMTProtoMsgID(ctx)
-		cancel()
-		if err == nil && int64(maxID) > base {
-			base = int64(maxID)
-		}
-	}
-	return base
+	return defaultInitialPts
 }
 
 func (g *Gateway) isFeatureAllowed(ctx context.Context, me *models.User, key string) bool {
@@ -772,6 +822,17 @@ func (g *Gateway) setMediaDims(goFileID string, w, h int) {
 		return
 	}
 	g.uploadsMu.Lock()
+	if _, exists := g.mediaDims[goFileID]; !exists && len(g.mediaDims) >= maxMediaDimsEntries {
+		// Evict a quarter of cached dimensions to maintain bounded memory
+		drop := maxMediaDimsEntries / 4
+		for k := range g.mediaDims {
+			delete(g.mediaDims, k)
+			drop--
+			if drop <= 0 {
+				break
+			}
+		}
+	}
 	g.mediaDims[goFileID] = [2]int{w, h}
 	g.uploadsMu.Unlock()
 }
@@ -878,17 +939,36 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 			_ = tc.SetKeepAlivePeriod(30 * time.Second)
 			_ = tc.SetNoDelay(true)
 		}
-		go g.handleRawConn(ctx, raw)
+		// P0-D2: Acquire global (and non-proxy per-IP) slot immediately on Accept BEFORE handshake/goroutine spawn!
+		rawIP := remoteIPFromAddr(raw.RemoteAddr())
+		trackedIP, ok := g.acquirePreHandshakeSlot(rawIP, g.isTrustedProxyAddr(raw.RemoteAddr()))
+		if !ok {
+			log.Printf("[mtproto] pre-handshake connection cap exceeded remote=%s", rawIP)
+			_ = raw.Close()
+			continue
+		}
+		go g.handleRawConn(ctx, raw, trackedIP)
 	}
 }
 
 // HandleRawConn accepts an incoming raw TCP or WebSocket-wrapped net.Conn into the MTProto 2.0 gateway.
 func (g *Gateway) HandleRawConn(ctx context.Context, raw net.Conn) {
-	g.handleRawConn(ctx, raw)
+	rawIP := remoteIPFromAddr(raw.RemoteAddr())
+	trackedIP, ok := g.acquirePreHandshakeSlot(rawIP, g.isTrustedProxyAddr(raw.RemoteAddr()))
+	if !ok {
+		log.Printf("[mtproto] pre-handshake connection cap exceeded remote=%s", rawIP)
+		_ = raw.Close()
+		return
+	}
+	g.handleRawConn(ctx, raw, trackedIP)
 }
 
-func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
-	defer raw.Close()
+func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP string) {
+	slotIP := trackedIP
+	defer func() {
+		g.releaseConnSlot(slotIP)
+		_ = raw.Close()
+	}()
 
 	conn, protoName, err := acceptMTProtoConnWithOptions(raw, acceptOptions{
 		handshakeTimeout: g.handshakeTimeout,
@@ -902,12 +982,14 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 		return
 	}
 	clientIP := remoteIPFromAddr(conn.RemoteAddr())
-	if !g.acquireConnSlot(clientIP) {
-		log.Printf("[mtproto] connection cap exceeded remote=%s", clientIP)
-		_ = conn.Close()
-		return
+	if clientIP != slotIP {
+		if !g.migrateConnSlot(slotIP, clientIP) {
+			log.Printf("[mtproto] connection cap exceeded remote=%s", clientIP)
+			_ = conn.Close()
+			return
+		}
+		slotIP = clientIP
 	}
-	defer g.releaseConnSlot(clientIP)
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	mediaPool := newConnMediaPool(connMediaWorkerPoolSize)
@@ -925,6 +1007,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 
 	buffered := newBufferedConn(conn)
 	b := new(bin.Buffer)
+	unknownKeyHits := 0
 	for {
 		b.Reset()
 		if err := buffered.Recv(connCtx, b); err != nil {
@@ -952,13 +1035,13 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 				log.Printf("[mtproto] dh rate limit exceeded remote=%s", clientIP)
 				return
 			}
-			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange
+			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange (P0-D1 bounded retries & 15s timeout)
 			connDC := conn.dcID
 			if connDC <= 0 {
 				connDC = g.dcID
 			}
 			buffered.push(b.Copy())
-			res, err := g.runServerDHExchange(connCtx, buffered, connDC)
+			res, err := g.runServerDHExchangeForIP(connCtx, buffered, connDC, clientIP)
 			if err != nil {
 				var unexp *exchange.UnexpectedEncryptedError
 				if errors.As(err, &unexp) {
@@ -968,9 +1051,15 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || connCtx.Err() != nil {
 					return
 				}
+				// P0-D1: Never continue on DH timeout — disconnect stalled/malicious DH peers immediately.
 				var netErr net.Error
 				if errors.As(err, &netErr) && netErr.Timeout() {
-					continue
+					log.Printf("[mtproto] dh exchange timeout remote=%s proto=%s dc=%d", conn.RemoteAddr(), protoName, connDC)
+					return
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					log.Printf("[mtproto] dh exchange deadline exceeded remote=%s proto=%s dc=%d", conn.RemoteAddr(), protoName, connDC)
+					return
 				}
 				log.Printf("[mtproto] dh exchange failed remote=%s proto=%s dc=%d err=%v", conn.RemoteAddr(), protoName, connDC, err)
 				var exErr *exchange.ServerExchangeError
@@ -988,14 +1077,20 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			continue
 		}
 
-		entry, ok, lookupErr := g.lookupAuthKey(connCtx, authKeyID64)
+		entry, ok, lookupErr := g.lookupAuthKeyForIP(connCtx, authKeyID64, clientIP)
 		if lookupErr != nil {
 			// Transient DB/context error: close TCP cleanly so client reconnects instead of wiping auth key via -404!
 			log.Printf("[mtproto] lookupAuthKey transient error key=%d err=%v", authKeyID64, lookupErr)
 			return
 		}
 		if !ok {
+			unknownKeyHits++
 			_ = g.sendProtoError(connCtx, conn, codec.CodeAuthKeyNotFound)
+			// P0-D3: Disconnect after 3 unknown authKeyIDs on the same TCP connection.
+			if unknownKeyHits >= maxUnknownAuthKeyHitsPerConn {
+				log.Printf("[mtproto] disconnecting after %d unknown authKeyIDs remote=%s", unknownKeyHits, clientIP)
+				return
+			}
 			continue
 		}
 
@@ -1010,7 +1105,17 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			return
 		}
 
+		// P0-D6: Enforce max 8 distinct SessionIDs per TCP connection and max 16 liveSessions per authKey.
+		sk := sessionKey{authKeyID: uint64(entry.KeyID64), sessionID: plain.SessionID}
+		if _, known := connSessions[sk]; !known && len(connSessions) >= maxSessionsPerConn {
+			log.Printf("[mtproto] max sessions per conn (%d) exceeded remote=%s key=%d", maxSessionsPerConn, clientIP, authKeyID64)
+			return
+		}
 		sess, _, migrated := g.ensureLiveSessionWithMigration(plain.SessionID, entry, conn)
+		if sess == nil {
+			log.Printf("[mtproto] max live sessions per authKey (%d) exceeded remote=%s key=%d", maxLiveSessionsPerAuthKey, clientIP, authKeyID64)
+			return
+		}
 		connSessions[sess.key()] = struct{}{}
 
 		if plain.Salt == 0 && sess.Salt != 0 {
@@ -1042,13 +1147,14 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 
 		reqData := append([]byte(nil), plain.Data()...)
 		rc := &reqCtx{
-			ctx:           withSessionDC(connCtx, g.connDC(sess)),
-			session:       sess,
-			reqConn:       conn,
-			msgID:         plain.MessageID,
-			buf:           &bin.Buffer{Buf: reqData},
-			mediaPool:     mediaPool,
-			sendMediaPool: sendMediaPool,
+			ctx:               withSessionDC(connCtx, g.connDC(sess)),
+			session:           sess,
+			reqConn:           conn,
+			msgID:             plain.MessageID,
+			buf:               &bin.Buffer{Buf: reqData},
+			mediaPool:         mediaPool,
+			sendMediaPool:     sendMediaPool,
+			decompressedBytes: &atomic.Int64{},
 		}
 		if isIdempotentMediaPayload(reqData) {
 			mediaPool.submit(func() {
@@ -1069,16 +1175,132 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn) {
 			// Never block unrelated non-media RPCs (chat/pings/sync) behind in-flight media downloads!
 			if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
 				log.Printf("[mtproto] dispatch err uid=%s: %v", sess.getUserUID(), err)
+				if errors.Is(err, errEnvelopeLimitExceeded) {
+					return
+				}
 			}
 		}
 	}
+}
+
+func (g *Gateway) getAuthKeyReadLocked(id64 int64) *authKeyEntry {
+	if e, ok := g.authKeys[id64]; ok && e != nil {
+		return e
+	}
+	if g.unboundAuthKeys != nil {
+		if e, ok := g.unboundAuthKeys.GetReadLocked(id64); ok && e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) promoteAuthKeyLocked(id64 int64) *authKeyEntry {
+	if e, ok := g.authKeys[id64]; ok && e != nil {
+		return e
+	}
+	if g.unboundAuthKeys != nil {
+		if e, ok := g.unboundAuthKeys.PopLocked(id64); ok && e != nil {
+			g.authKeys[id64] = e
+			return e
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) indexAuthKeyLocked(entry *authKeyEntry) {
+	if entry == nil || entry.KeyID64 == 0 {
+		return
+	}
+	g.authKeys[entry.KeyID64] = entry
+	if entry.UserUID != "" {
+		if g.userAuthKeys == nil {
+			g.userAuthKeys = make(map[string]map[int64]struct{})
+		}
+		if g.userAuthKeys[entry.UserUID] == nil {
+			g.userAuthKeys[entry.UserUID] = make(map[int64]struct{})
+		}
+		g.userAuthKeys[entry.UserUID][entry.KeyID64] = struct{}{}
+	}
+	if entry.PermAuthKeyID != 0 {
+		if g.permAuthKeys == nil {
+			g.permAuthKeys = make(map[int64]map[int64]struct{})
+		}
+		if g.permAuthKeys[entry.PermAuthKeyID] == nil {
+			g.permAuthKeys[entry.PermAuthKeyID] = make(map[int64]struct{})
+		}
+		g.permAuthKeys[entry.PermAuthKeyID][entry.KeyID64] = struct{}{}
+	}
+}
+
+func (g *Gateway) unindexAuthKeyUserLocked(kid int64, oldUID string) {
+	if oldUID == "" || g.userAuthKeys == nil {
+		return
+	}
+	if set := g.userAuthKeys[oldUID]; set != nil {
+		delete(set, kid)
+		if len(set) == 0 {
+			delete(g.userAuthKeys, oldUID)
+		}
+	}
+}
+
+func (g *Gateway) deleteAuthKeyLocked(kid int64) {
+	if kid == 0 {
+		return
+	}
+	if g.unboundAuthKeys != nil {
+		g.unboundAuthKeys.DeleteLocked(kid)
+	}
+	if e, ok := g.authKeys[kid]; ok {
+		if e != nil {
+			if e.UserUID != "" {
+				g.unindexAuthKeyUserLocked(kid, e.UserUID)
+			}
+			if e.PermAuthKeyID != 0 && g.permAuthKeys != nil {
+				if pset := g.permAuthKeys[e.PermAuthKeyID]; pset != nil {
+					delete(pset, kid)
+					if len(pset) == 0 {
+						delete(g.permAuthKeys, e.PermAuthKeyID)
+					}
+				}
+			}
+		}
+		delete(g.authKeys, kid)
+	}
+	if g.permAuthKeys != nil {
+		delete(g.permAuthKeys, kid)
+	}
+}
+
+func (g *Gateway) persistBoundAuthKey(ctx context.Context, entry *authKeyEntry) {
+	if g.store == nil || entry == nil || entry.KeyID64 == 0 {
+		return
+	}
+	layer := entry.Layer
+	if layer <= 0 {
+		layer = tg.Layer
+	}
+	rec := &models.MTProtoAuthKey{
+		AuthKeyID:     entry.KeyID64,
+		AuthKey:       append([]byte(nil), entry.Key.Value[:]...),
+		PermAuthKeyID: entry.PermAuthKeyID,
+		IsTemp:        entry.IsTemp,
+		UserUID:       entry.UserUID,
+		Layer:         layer,
+	}
+	retryDBOnce("UpsertMTProtoAuthKey", func() error {
+		return g.store.UpsertMTProtoAuthKey(ctx, rec)
+	})
 }
 
 func (g *Gateway) saveAuthKey(ctx context.Context, k crypto.AuthKey, salt int64) *authKeyEntry {
 	return g.saveAuthKeyWithMeta(ctx, k, salt, false, 0)
 }
 
-func (g *Gateway) saveAuthKeyWithMeta(ctx context.Context, k crypto.AuthKey, salt int64, isTemp bool, expiresIn int) *authKeyEntry {
+// saveAuthKeyWithMeta stores freshly negotiated pre-login DH auth keys in a bounded 20k/10m LRU
+// WITHOUT writing to PostgreSQL until the key actually binds to an authenticated user (P0-D6).
+func (g *Gateway) saveAuthKeyWithMeta(_ context.Context, k crypto.AuthKey, salt int64, isTemp bool, expiresIn int) *authKeyEntry {
 	id64 := int64(binary.LittleEndian.Uint64(k.ID[:]))
 	if salt == 0 {
 		salt = id64
@@ -1092,41 +1314,55 @@ func (g *Gateway) saveAuthKeyWithMeta(ctx context.Context, k crypto.AuthKey, sal
 		Salt:      salt,
 	}
 	g.mu.Lock()
-	g.authKeys[id64] = entry
+	if g.unboundAuthKeys == nil {
+		g.unboundAuthKeys = newUnboundAuthKeyCache(unboundAuthKeyCacheMax, unboundAuthKeyCacheTTL)
+	}
+	g.unboundAuthKeys.PutLocked(entry)
 	g.mu.Unlock()
-
-	if g.store != nil {
-		retryDBOnce("saveAuthKey", func() error {
-			return g.store.UpsertMTProtoAuthKey(ctx, &models.MTProtoAuthKey{
-				AuthKeyID: id64,
-				AuthKey:   k.Value[:],
-				IsTemp:    isTemp,
-				Layer:     tg.Layer,
-			})
-		})
+	if g.unknownAuthKeyNeg != nil {
+		g.unknownAuthKeyNeg.Delete(id64)
 	}
 	return entry
 }
 
 func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry, bool, error) {
+	return g.lookupAuthKeyForIP(ctx, id64, "")
+}
+
+// lookupAuthKeyForIP resolves an authKeyID from bound memory -> unbound LRU -> negative cache
+// -> per-IP DB-lookup rate limit (10/s) -> PostgreSQL (P0-D3).
+func (g *Gateway) lookupAuthKeyForIP(ctx context.Context, id64 int64, clientIP string) (*authKeyEntry, bool, error) {
 	g.mu.RLock()
-	if e, ok := g.authKeys[id64]; ok {
+	if e := g.getAuthKeyReadLocked(id64); e != nil {
 		g.mu.RUnlock()
 		return e, true, nil
 	}
 	g.mu.RUnlock()
 
+	if g.unknownAuthKeyNeg != nil && g.unknownAuthKeyNeg.Has(id64) {
+		return nil, false, nil
+	}
 	if g.store == nil {
+		return nil, false, nil
+	}
+	// P0-D3: Per-IP unknown authKey DB lookup rate limit (10/s) to prevent PostgreSQL flood.
+	if clientIP != "" && g.unknownAuthKeyRate != nil && !g.unknownAuthKeyRate.Allow(clientIP, time.Second, maxUnknownAuthKeyLookupsPerIPSec) {
 		return nil, false, nil
 	}
 	rec, err := g.store.GetMTProtoAuthKey(ctx, id64)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if g.unknownAuthKeyNeg != nil {
+				g.unknownAuthKeyNeg.Put(id64)
+			}
 			return nil, false, nil
 		}
 		return nil, false, err
 	}
 	if rec == nil || len(rec.AuthKey) != 256 {
+		if g.unknownAuthKeyNeg != nil {
+			g.unknownAuthKeyNeg.Put(id64)
+		}
 		return nil, false, nil
 	}
 	var rawKey crypto.Key
@@ -1159,7 +1395,7 @@ func (g *Gateway) lookupAuthKey(ctx context.Context, id64 int64) (*authKeyEntry,
 		g.mu.Unlock()
 		return existing, true, nil
 	}
-	g.authKeys[id64] = entry
+	g.indexAuthKeyLocked(entry)
 	g.mu.Unlock()
 	return entry, true, nil
 }
@@ -1173,13 +1409,19 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 
 	var inheritedUID string
 	var propagateToPermUID string
-	var layer int
+	var persistList []*authKeyEntry
 
 	g.mu.Lock()
-	tempEntry := g.authKeys[tempKeyID]
+	tempEntry := g.getAuthKeyReadLocked(tempKeyID)
 	if tempEntry != nil {
 		tempEntry.PermAuthKeyID = permKeyID
-		layer = tempEntry.Layer
+		if g.permAuthKeys == nil {
+			g.permAuthKeys = make(map[int64]map[int64]struct{})
+		}
+		if g.permAuthKeys[permKeyID] == nil {
+			g.permAuthKeys[permKeyID] = make(map[int64]struct{})
+		}
+		g.permAuthKeys[permKeyID][tempKeyID] = struct{}{}
 	}
 	curUID := sess.getUserUID()
 	if permEntry != nil {
@@ -1187,34 +1429,42 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 			inheritedUID = permEntry.UserUID
 		} else if curUID != "" && permEntry.UserUID == "" {
 			propagateToPermUID = curUID
-			permEntry.UserUID = curUID
 		}
 	}
 	if inheritedUID != "" {
 		sess.setUserUID(inheritedUID)
-		if tempEntry != nil {
-			tempEntry.UserUID = inheritedUID
+		if promotedTemp := g.promoteAuthKeyLocked(tempKeyID); promotedTemp != nil {
+			promotedTemp.PermAuthKeyID = permKeyID
+			promotedTemp.UserUID = inheritedUID
+			g.indexAuthKeyLocked(promotedTemp)
+			persistList = append(persistList, promotedTemp)
+		}
+		if promotedPerm := g.promoteAuthKeyLocked(permKeyID); promotedPerm != nil {
+			promotedPerm.UserUID = inheritedUID
+			g.indexAuthKeyLocked(promotedPerm)
 		}
 		if g.sessionsByUser[inheritedUID] == nil {
 			g.sessionsByUser[inheritedUID] = make(map[sessionKey]*liveSession)
 		}
 		g.sessionsByUser[inheritedUID][sess.key()] = sess
+	} else if propagateToPermUID != "" {
+		if promotedPerm := g.promoteAuthKeyLocked(permKeyID); promotedPerm != nil {
+			promotedPerm.UserUID = propagateToPermUID
+			g.indexAuthKeyLocked(promotedPerm)
+			persistList = append(persistList, promotedPerm)
+		}
+		if promotedTemp := g.promoteAuthKeyLocked(tempKeyID); promotedTemp != nil {
+			promotedTemp.PermAuthKeyID = permKeyID
+			promotedTemp.UserUID = propagateToPermUID
+			g.indexAuthKeyLocked(promotedTemp)
+			persistList = append(persistList, promotedTemp)
+		}
 	}
 	g.mu.Unlock()
 
 	if g.store != nil {
-		retryDBOnce("BindMTProtoTempKey", func() error {
-			return g.store.BindMTProtoTempKey(ctx, tempKeyID, permKeyID)
-		})
-		if inheritedUID != "" {
-			retryDBOnce("BindMTProtoAuthKeyUser(temp)", func() error {
-				return g.store.BindMTProtoAuthKeyUser(ctx, tempKeyID, inheritedUID, layer)
-			})
-		}
-		if propagateToPermUID != "" {
-			retryDBOnce("BindMTProtoAuthKeyUser(perm)", func() error {
-				return g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, propagateToPermUID, layer)
-			})
+		for _, pe := range persistList {
+			g.persistBoundAuthKey(ctx, pe)
 		}
 	}
 	// Restore canonical DB session ID for this permanent auth key if it exists in store.
@@ -1230,7 +1480,7 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 		return
 	}
 	var permKeyID int64
-	var siblingTempIDs []int64
+	var persistEntries []*authKeyEntry
 	sessKey := sess.key()
 	layer := sess.getLayer()
 
@@ -1245,34 +1495,105 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 		}
 	}
 	sess.setUserUID(uid)
-	if entry, ok := g.authKeys[sess.AuthKeyID64]; ok {
+
+	var entry *authKeyEntry
+	if uid != "" {
+		entry = g.promoteAuthKeyLocked(sess.AuthKeyID64)
+	} else {
+		entry = g.getAuthKeyReadLocked(sess.AuthKeyID64)
+	}
+	if entry != nil {
+		prevEntryUID := entry.UserUID
+		if prevEntryUID != "" && prevEntryUID != uid {
+			g.unindexAuthKeyUserLocked(entry.KeyID64, prevEntryUID)
+		}
 		entry.UserUID = uid
+		if layer > 0 {
+			entry.Layer = layer
+		}
 		permKeyID = entry.PermAuthKeyID
+		if uid != "" {
+			g.indexAuthKeyLocked(entry)
+			persistEntries = append(persistEntries, entry)
+		}
 	}
 	effectivePermLocked := permKeyID
 	if effectivePermLocked == 0 {
 		effectivePermLocked = sess.AuthKeyID64
 	}
 	if effectivePermLocked != 0 {
-		if permEntry, ok := g.authKeys[effectivePermLocked]; ok && effectivePermLocked != sess.AuthKeyID64 {
-			permEntry.UserUID = uid
+		if effectivePermLocked != sess.AuthKeyID64 {
+			var permEntry *authKeyEntry
+			if uid != "" {
+				permEntry = g.promoteAuthKeyLocked(effectivePermLocked)
+			} else {
+				permEntry = g.getAuthKeyReadLocked(effectivePermLocked)
+			}
+			if permEntry != nil {
+				if permEntry.UserUID != "" && permEntry.UserUID != uid {
+					g.unindexAuthKeyUserLocked(permEntry.KeyID64, permEntry.UserUID)
+				}
+				permEntry.UserUID = uid
+				if layer > 0 {
+					permEntry.Layer = layer
+				}
+				if uid != "" {
+					g.indexAuthKeyLocked(permEntry)
+					persistEntries = append(persistEntries, permEntry)
+				}
+			}
 		}
-		// Propagate login/logout across ALL sibling temporary keys bound to the same permanent key
-		for kid, ke := range g.authKeys {
-			if ke.PermAuthKeyID == effectivePermLocked && kid != sess.AuthKeyID64 {
+		// P0-D6: Propagate login/logout across ALL sibling temporary keys via O(1) permAuthKeys index (no O(N) authKeys scan).
+		if siblings := g.permAuthKeys[effectivePermLocked]; siblings != nil {
+			for kid := range siblings {
+				if kid == sess.AuthKeyID64 {
+					continue
+				}
+				var ke *authKeyEntry
+				if uid != "" {
+					ke = g.promoteAuthKeyLocked(kid)
+				} else {
+					ke = g.getAuthKeyReadLocked(kid)
+				}
+				if ke == nil {
+					delete(siblings, kid)
+					continue
+				}
+				if ke.UserUID != "" && ke.UserUID != uid {
+					g.unindexAuthKeyUserLocked(kid, ke.UserUID)
+				}
 				ke.UserUID = uid
-				siblingTempIDs = append(siblingTempIDs, kid)
+				if layer > 0 {
+					ke.Layer = layer
+				}
+				if uid != "" {
+					g.indexAuthKeyLocked(ke)
+					persistEntries = append(persistEntries, ke)
+				}
 			}
 		}
 	}
+
+	// Collect all live sessions belonging to effectivePermLocked + its sibling temp keys in O(sibling count).
+	relatedKeyIDs := []int64{effectivePermLocked}
+	if sess.AuthKeyID64 != effectivePermLocked {
+		relatedKeyIDs = append(relatedKeyIDs, sess.AuthKeyID64)
+	}
+	if siblings := g.permAuthKeys[effectivePermLocked]; siblings != nil {
+		for kid := range siblings {
+			relatedKeyIDs = append(relatedKeyIDs, kid)
+		}
+	}
 	if uid == "" {
-		for lsKey, ls := range g.liveSessions {
-			prev := ls.getUserUID()
-			if ls == sess || prev == "" {
-				continue
-			}
-			ke := g.authKeys[ls.AuthKeyID64]
-			if ls.AuthKeyID64 == effectivePermLocked || (ke != nil && ke.PermAuthKeyID == effectivePermLocked) {
+		for _, kid := range relatedKeyIDs {
+			for lsKey, ls := range g.sessionsByAuthKey[kid] {
+				if ls == nil || ls == sess {
+					continue
+				}
+				prev := ls.getUserUID()
+				if prev == "" {
+					continue
+				}
 				ls.setUserUID("")
 				if m := g.sessionsByUser[prev]; m != nil {
 					delete(m, lsKey)
@@ -1287,12 +1608,11 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 			g.sessionsByUser[uid] = make(map[sessionKey]*liveSession)
 		}
 		g.sessionsByUser[uid][sessKey] = sess
-		for lsKey, ls := range g.liveSessions {
-			if ls == nil || ls == sess {
-				continue
-			}
-			ke := g.authKeys[ls.AuthKeyID64]
-			if ls.AuthKeyID64 == effectivePermLocked || (ke != nil && ke.PermAuthKeyID == effectivePermLocked) {
+		for _, kid := range relatedKeyIDs {
+			for lsKey, ls := range g.sessionsByAuthKey[kid] {
+				if ls == nil || ls == sess {
+					continue
+				}
 				prev := ls.getUserUID()
 				if prev != "" && prev != uid {
 					if m := g.sessionsByUser[prev]; m != nil {
@@ -1326,19 +1646,9 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 				return g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, "", layer)
 			})
 		} else {
-			retryDBOnce("BindMTProtoAuthKeyUser(self)", func() error {
-				return g.store.BindMTProtoAuthKeyUser(ctx, sess.AuthKeyID64, uid, layer)
-			})
-			if permKeyID != 0 {
-				retryDBOnce("BindMTProtoAuthKeyUser(perm)", func() error {
-					return g.store.BindMTProtoAuthKeyUser(ctx, permKeyID, uid, layer)
-				})
-			}
-			for _, kid := range siblingTempIDs {
-				k := kid
-				retryDBOnce("BindMTProtoAuthKeyUser(sibling)", func() error {
-					return g.store.BindMTProtoAuthKeyUser(ctx, k, uid, layer)
-				})
+			// P0-D6: First time bound to user -> upsert full 256-byte key(s) + UserUID + PermAuthKeyID to PostgreSQL.
+			for _, pe := range persistEntries {
+				g.persistBoundAuthKey(ctx, pe)
 			}
 		}
 	}
@@ -1365,7 +1675,7 @@ func (g *Gateway) finalizeMTProtoKick(toClose []*liveSession, keyIDsToDelete []i
 	cleanupRAMAndSockets := func() {
 		g.mu.Lock()
 		for _, kid := range keyIDsToDelete {
-			delete(g.authKeys, kid)
+			g.deleteAuthKeyLocked(kid)
 		}
 		for _, sess := range toClose {
 			if sess == nil {
@@ -1374,6 +1684,12 @@ func (g *Gateway) finalizeMTProtoKick(toClose []*liveSession, keyIDsToDelete []i
 			sk := sess.key()
 			if cur, ok := g.liveSessions[sk]; ok && cur == sess {
 				delete(g.liveSessions, sk)
+			}
+			if am := g.sessionsByAuthKey[sess.AuthKeyID64]; am != nil {
+				delete(am, sk)
+				if len(am) == 0 {
+					delete(g.sessionsByAuthKey, sess.AuthKeyID64)
+				}
 			}
 			sess.setUserUID("")
 		}
@@ -1408,19 +1724,24 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 	seenKeys := make(map[int64]struct{})
 
 	g.mu.Lock()
-	for kid, ke := range g.authKeys {
-		if ke.UserUID == uid {
-			ke.UserUID = ""
+	// P0-D6: O(1) lookup via userAuthKeys secondary index instead of scanning full g.authKeys map.
+	if uKeys := g.userAuthKeys[uid]; uKeys != nil {
+		for kid := range uKeys {
+			ke := g.authKeys[kid]
+			if ke != nil {
+				ke.UserUID = ""
+				pk := ke.PermAuthKeyID
+				if pk == 0 {
+					pk = kid
+				}
+				permIDs = append(permIDs, pk)
+			}
 			if _, dup := seenKeys[kid]; !dup {
 				seenKeys[kid] = struct{}{}
 				keyIDs = append(keyIDs, kid)
 			}
-			pk := ke.PermAuthKeyID
-			if pk == 0 {
-				pk = kid
-			}
-			permIDs = append(permIDs, pk)
 		}
+		delete(g.userAuthKeys, uid)
 	}
 	if m := g.sessionsByUser[uid]; m != nil {
 		for _, sess := range m {
@@ -1435,12 +1756,19 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 			pk := g.permKeyForAuthKeyLocked(sess.AuthKeyID64)
 			if pk != 0 {
 				permIDs = append(permIDs, pk)
+				if _, dup := seenKeys[sess.AuthKeyID64]; !dup {
+					seenKeys[sess.AuthKeyID64] = struct{}{}
+					keyIDs = append(keyIDs, sess.AuthKeyID64)
+				}
 			}
 		}
 		delete(g.sessionsByUser, uid)
 	}
-	for _, ls := range g.liveSessions {
-		if ls.getUserUID() == uid {
+	for _, kid := range keyIDs {
+		for _, ls := range g.sessionsByAuthKey[kid] {
+			if ls == nil {
+				continue
+			}
 			if _, ok := seen[ls]; !ok {
 				seen[ls] = struct{}{}
 				toClose = append(toClose, ls)
@@ -1448,10 +1776,6 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 			_, _, _, _, _, _, sid := ls.getClientMeta()
 			if sid != "" {
 				dbSessIDs = append(dbSessIDs, sid)
-			}
-			pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
-			if pk != 0 {
-				permIDs = append(permIDs, pk)
 			}
 		}
 	}
@@ -1468,7 +1792,7 @@ func (g *Gateway) permKeyForAuthKeyLocked(authKeyID int64) int64 {
 	if authKeyID == 0 {
 		return 0
 	}
-	if ke := g.authKeys[authKeyID]; ke != nil && ke.PermAuthKeyID != 0 {
+	if ke := g.getAuthKeyReadLocked(authKeyID); ke != nil && ke.PermAuthKeyID != 0 {
 		return ke.PermAuthKeyID
 	}
 	return authKeyID
@@ -1499,15 +1823,29 @@ func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string,
 	seenKeys := make(map[int64]struct{})
 
 	g.mu.Lock()
-	for kid, ke := range g.authKeys {
-		match := permAuthKeyID != 0 && (kid == permAuthKeyID || ke.PermAuthKeyID == permAuthKeyID)
-		if !match {
-			continue
+	// P0-D6: O(1) lookup via permAuthKeys secondary index instead of full g.authKeys scan.
+	if permAuthKeyID != 0 {
+		if ke := g.getAuthKeyReadLocked(permAuthKeyID); ke != nil {
+			if ke.UserUID != "" {
+				g.unindexAuthKeyUserLocked(permAuthKeyID, ke.UserUID)
+			}
+			ke.UserUID = ""
+			seenKeys[permAuthKeyID] = struct{}{}
+			keyIDs = append(keyIDs, permAuthKeyID)
 		}
-		ke.UserUID = ""
-		if _, dup := seenKeys[kid]; !dup {
-			seenKeys[kid] = struct{}{}
-			keyIDs = append(keyIDs, kid)
+		if siblings := g.permAuthKeys[permAuthKeyID]; siblings != nil {
+			for kid := range siblings {
+				if ke := g.getAuthKeyReadLocked(kid); ke != nil {
+					if ke.UserUID != "" {
+						g.unindexAuthKeyUserLocked(kid, ke.UserUID)
+					}
+					ke.UserUID = ""
+				}
+				if _, dup := seenKeys[kid]; !dup {
+					seenKeys[kid] = struct{}{}
+					keyIDs = append(keyIDs, kid)
+				}
+			}
 		}
 	}
 	matchSession := func(ls *liveSession) bool {
@@ -1526,43 +1864,74 @@ func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string,
 		}
 		return false
 	}
-	for u, m := range g.sessionsByUser {
-		if uid != "" && u != uid {
-			continue
+	if uid != "" {
+		if m := g.sessionsByUser[uid]; m != nil {
+			for sk, ls := range m {
+				if matchSession(ls) {
+					delete(m, sk)
+					if _, ok := seen[ls]; !ok {
+						seen[ls] = struct{}{}
+						toClose = append(toClose, ls)
+					}
+					pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
+					if pk != 0 {
+						permIDs = append(permIDs, pk)
+						if _, dup := seenKeys[ls.AuthKeyID64]; !dup {
+							seenKeys[ls.AuthKeyID64] = struct{}{}
+							keyIDs = append(keyIDs, ls.AuthKeyID64)
+						}
+						if _, dup := seenKeys[pk]; !dup {
+							seenKeys[pk] = struct{}{}
+							keyIDs = append(keyIDs, pk)
+						}
+					}
+				}
+			}
+			if len(m) == 0 {
+				delete(g.sessionsByUser, uid)
+			}
 		}
-		for sk, ls := range m {
+	} else {
+		for u, m := range g.sessionsByUser {
+			for sk, ls := range m {
+				if matchSession(ls) {
+					delete(m, sk)
+					if _, ok := seen[ls]; !ok {
+						seen[ls] = struct{}{}
+						toClose = append(toClose, ls)
+					}
+					pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
+					if pk != 0 {
+						permIDs = append(permIDs, pk)
+						if _, dup := seenKeys[ls.AuthKeyID64]; !dup {
+							seenKeys[ls.AuthKeyID64] = struct{}{}
+							keyIDs = append(keyIDs, ls.AuthKeyID64)
+						}
+						if _, dup := seenKeys[pk]; !dup {
+							seenKeys[pk] = struct{}{}
+							keyIDs = append(keyIDs, pk)
+						}
+					}
+				}
+			}
+			if len(m) == 0 {
+				delete(g.sessionsByUser, u)
+			}
+		}
+	}
+	for _, kid := range keyIDs {
+		for _, ls := range g.sessionsByAuthKey[kid] {
+			if ls == nil {
+				continue
+			}
+			if uid != "" && ls.getUserUID() != "" && ls.getUserUID() != uid {
+				continue
+			}
 			if matchSession(ls) {
-				delete(m, sk)
 				if _, ok := seen[ls]; !ok {
 					seen[ls] = struct{}{}
 					toClose = append(toClose, ls)
 				}
-				pk := g.permKeyForAuthKeyLocked(ls.AuthKeyID64)
-				if pk != 0 {
-					permIDs = append(permIDs, pk)
-					if _, dup := seenKeys[ls.AuthKeyID64]; !dup {
-						seenKeys[ls.AuthKeyID64] = struct{}{}
-						keyIDs = append(keyIDs, ls.AuthKeyID64)
-					}
-					if _, dup := seenKeys[pk]; !dup {
-						seenKeys[pk] = struct{}{}
-						keyIDs = append(keyIDs, pk)
-					}
-				}
-			}
-		}
-		if len(m) == 0 {
-			delete(g.sessionsByUser, u)
-		}
-	}
-	for _, ls := range g.liveSessions {
-		if uid != "" && ls.getUserUID() != "" && ls.getUserUID() != uid {
-			continue
-		}
-		if matchSession(ls) {
-			if _, ok := seen[ls]; !ok {
-				seen[ls] = struct{}{}
-				toClose = append(toClose, ls)
 			}
 		}
 	}
@@ -1614,24 +1983,34 @@ func (g *Gateway) kickOtherUserSessionsByPermKey(ctx context.Context, uid string
 		if (keepAuthID != 0 && authID == keepAuthID) || (keepPerm != 0 && authID == keepPerm) {
 			return true
 		}
-		if ke := g.authKeys[authID]; ke != nil && keepPerm != 0 && ke.PermAuthKeyID == keepPerm {
+		if ke := g.getAuthKeyReadLocked(authID); ke != nil && keepPerm != 0 && ke.PermAuthKeyID == keepPerm {
 			return true
 		}
 		return false
 	}
 
-	for kid, ke := range g.authKeys {
-		if ke.UserUID == uid && !isKeptKey(kid) {
-			ke.UserUID = ""
+	// P0-D6: O(1) lookup via userAuthKeys secondary index.
+	if uKeys := g.userAuthKeys[uid]; uKeys != nil {
+		for kid := range uKeys {
+			if isKeptKey(kid) {
+				continue
+			}
+			delete(uKeys, kid)
+			if ke := g.authKeys[kid]; ke != nil {
+				ke.UserUID = ""
+				pk := ke.PermAuthKeyID
+				if pk == 0 {
+					pk = kid
+				}
+				permIDs = append(permIDs, pk)
+			}
 			if _, dup := seenKeys[kid]; !dup {
 				seenKeys[kid] = struct{}{}
 				keyIDs = append(keyIDs, kid)
 			}
-			pk := ke.PermAuthKeyID
-			if pk == 0 {
-				pk = kid
-			}
-			permIDs = append(permIDs, pk)
+		}
+		if len(uKeys) == 0 {
+			delete(g.userAuthKeys, uid)
 		}
 	}
 	if m := g.sessionsByUser[uid]; m != nil {
@@ -1656,11 +2035,11 @@ func (g *Gateway) kickOtherUserSessionsByPermKey(ctx context.Context, uid string
 			delete(g.sessionsByUser, uid)
 		}
 	}
-	for _, ls := range g.liveSessions {
-		if (keepSess != nil && ls == keepSess) || isKeptKey(ls.AuthKeyID64) {
-			continue
-		}
-		if ls.getUserUID() == uid {
+	for _, kid := range keyIDs {
+		for _, ls := range g.sessionsByAuthKey[kid] {
+			if ls == nil || (keepSess != nil && ls == keepSess) || isKeptKey(ls.AuthKeyID64) {
+				continue
+			}
 			if _, ok := seen[ls]; !ok {
 				seen[ls] = struct{}{}
 				toClose = append(toClose, ls)
@@ -1695,16 +2074,20 @@ func (g *Gateway) dropTempAuthKeys(ctx context.Context, sess *liveSession, excep
 	}
 	var toDelete []int64
 	g.mu.Lock()
-	cur := g.authKeys[sess.AuthKeyID64]
+	cur := g.getAuthKeyReadLocked(sess.AuthKeyID64)
 	permID := int64(0)
 	if cur != nil {
 		permID = cur.PermAuthKeyID
 	}
-	if permID != 0 {
-		for kid, ke := range g.authKeys {
-			if ke.PermAuthKeyID == permID && !keep[kid] {
-				delete(g.authKeys, kid)
-				toDelete = append(toDelete, kid)
+	if permID != 0 && g.permAuthKeys != nil {
+		if siblings := g.permAuthKeys[permID]; siblings != nil {
+			for kid := range siblings {
+				if !keep[kid] {
+					toDelete = append(toDelete, kid)
+				}
+			}
+			for _, kid := range toDelete {
+				g.deleteAuthKeyLocked(kid)
 			}
 		}
 	}
@@ -1781,7 +2164,7 @@ func (g *Gateway) ensureLiveSessionWithMigration(sessionID int64, entry *authKey
 	defer g.mu.Unlock()
 
 	// Merge cached metadata across temp entry, perm entry, and DB row.
-	permEntry := g.authKeys[effectivePerm]
+	permEntry := g.getAuthKeyReadLocked(effectivePerm)
 	mergedAPIID := entry.APIID
 	mergedDev := entry.DeviceModel
 	mergedSys := entry.SystemVersion
@@ -1870,6 +2253,33 @@ func (g *Gateway) ensureLiveSessionWithMigration(sessionID int64, entry *authKey
 		}
 		return existing, false, migrated
 	}
+
+	// P0-D6: Enforce max 16 live sessions per authKey (prune detached nil-conn sessions first).
+	if g.sessionsByAuthKey == nil {
+		g.sessionsByAuthKey = make(map[int64]map[sessionKey]*liveSession)
+	}
+	if am := g.sessionsByAuthKey[entry.KeyID64]; len(am) >= maxLiveSessionsPerAuthKey {
+		for oldSK, oldSess := range am {
+			if oldSess == nil || oldSess.getConn() == nil {
+				delete(am, oldSK)
+				delete(g.liveSessions, oldSK)
+				if oldSess != nil {
+					if u := oldSess.getUserUID(); u != "" {
+						if um := g.sessionsByUser[u]; um != nil {
+							delete(um, oldSK)
+							if len(um) == 0 {
+								delete(g.sessionsByUser, u)
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(am) >= maxLiveSessionsPerAuthKey {
+			return nil, false, false
+		}
+	}
+
 	sess := &liveSession{
 		SessionID:     sessionID,
 		AuthKeyID64:   entry.KeyID64,
@@ -1890,6 +2300,10 @@ func (g *Gateway) ensureLiveSessionWithMigration(sessionID int64, entry *authKey
 		sess.CreatedAt = restoredDBSess.CreatedAt
 	}
 	g.liveSessions[sk] = sess
+	if g.sessionsByAuthKey[entry.KeyID64] == nil {
+		g.sessionsByAuthKey[entry.KeyID64] = make(map[sessionKey]*liveSession)
+	}
+	g.sessionsByAuthKey[entry.KeyID64][sk] = sess
 	if entry.UserUID != "" {
 		if g.sessionsByUser[entry.UserUID] == nil {
 			g.sessionsByUser[entry.UserUID] = make(map[sessionKey]*liveSession)
@@ -1951,10 +2365,10 @@ func (g *Gateway) cacheAuthKeyClientMeta(authKeyID int64, apiID int, deviceModel
 			e.Platform = platform
 		}
 	}
-	if e := g.authKeys[authKeyID]; e != nil {
+	if e := g.getAuthKeyReadLocked(authKeyID); e != nil {
 		apply(e)
 		if e.PermAuthKeyID != 0 {
-			apply(g.authKeys[e.PermAuthKeyID])
+			apply(g.getAuthKeyReadLocked(e.PermAuthKeyID))
 		}
 	}
 }
@@ -2007,6 +2421,12 @@ func (g *Gateway) unregisterLiveSession(sk sessionKey, conn *mtConn) {
 		return
 	}
 	delete(g.liveSessions, sk)
+	if am := g.sessionsByAuthKey[sess.AuthKeyID64]; am != nil {
+		delete(am, sk)
+		if len(am) == 0 {
+			delete(g.sessionsByAuthKey, sess.AuthKeyID64)
+		}
+	}
 	if uid := sess.getUserUID(); uid != "" {
 		if m := g.sessionsByUser[uid]; m != nil {
 			delete(m, sk)
@@ -2111,9 +2531,29 @@ func (g *Gateway) sendBool(r *reqCtx, v bool) error {
 	return g.sendResult(r, &tg.BoolFalse{})
 }
 
+func isPureMediaRPC(id uint32) bool {
+	switch id {
+	case tg.UploadGetFileRequestTypeID,
+		tg.UploadSaveFilePartRequestTypeID,
+		tg.UploadSaveBigFilePartRequestTypeID,
+		tg.UploadGetWebFileRequestTypeID,
+		tg.UploadGetCDNFileRequestTypeID,
+		tg.UploadGetFileHashesRequestTypeID:
+		return true
+	default:
+		return false
+	}
+}
+
 func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 	if r.ctx != nil && r.ctx.Err() != nil {
 		return errRequestCanceled
+	}
+	if r.depth > maxEnvelopeRecursionDepth {
+		return fmt.Errorf("%w: recursion depth %d > %d", errEnvelopeLimitExceeded, r.depth, maxEnvelopeRecursionDepth)
+	}
+	if r.decompressedBytes == nil {
+		r.decompressedBytes = &atomic.Int64{}
 	}
 	if r.buf.Len() < 4 {
 		return nil
@@ -2125,9 +2565,20 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 
 	switch id {
 	case proto.MessageContainerTypeID:
+		// P0-D7: Validate container item count BEFORE proto.MessageContainer.Decode allocates slices.
+		if len(r.buf.Buf) < 8 {
+			return io.ErrUnexpectedEOF
+		}
+		cnt := int32(binary.LittleEndian.Uint32(r.buf.Buf[4:8]))
+		if cnt < 0 || cnt > maxContainerMessages {
+			return fmt.Errorf("%w: container messages %d > %d", errEnvelopeLimitExceeded, cnt, maxContainerMessages)
+		}
 		var container proto.MessageContainer
 		if err := container.Decode(r.buf); err != nil {
 			return err
+		}
+		if len(container.Messages) > maxContainerMessages {
+			return fmt.Errorf("%w: container messages %d > %d", errEnvelopeLimitExceeded, len(container.Messages), maxContainerMessages)
 		}
 		for _, m := range container.Messages {
 			if r.ctx != nil && r.ctx.Err() != nil {
@@ -2135,13 +2586,15 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			}
 			bodyCopy := append([]byte(nil), m.Body...)
 			child := &reqCtx{
-				ctx:           r.ctx,
-				session:       r.session,
-				reqConn:       r.reqConn,
-				msgID:         m.ID,
-				buf:           &bin.Buffer{Buf: bodyCopy},
-				mediaPool:     r.mediaPool,
-				sendMediaPool: r.sendMediaPool,
+				ctx:               r.ctx,
+				session:           r.session,
+				reqConn:           r.reqConn,
+				msgID:             m.ID,
+				buf:               &bin.Buffer{Buf: bodyCopy},
+				mediaPool:         r.mediaPool,
+				sendMediaPool:     r.sendMediaPool,
+				depth:             r.depth + 1,
+				decompressedBytes: r.decompressedBytes,
 			}
 			if r.mediaPool != nil && isIdempotentMediaPayload(bodyCopy) {
 				r.mediaPool.submit(func() {
@@ -2155,17 +2608,40 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 					_ = g.dispatchEnvelope(child)
 				})
 			} else {
-				_ = g.dispatchEnvelope(child)
+				if err := g.dispatchEnvelope(child); errors.Is(err, errEnvelopeLimitExceeded) {
+					return err
+				}
 			}
 		}
 		return nil
 
 	case proto.GZIPTypeID:
-		var gz proto.GZIP
-		if err := gz.Decode(r.buf); err != nil {
+		// P0-D7: Bounded GZIP decompression (<= 12 MiB cumulative per frame) to neutralize zip bombs.
+		if err := r.buf.ConsumeID(proto.GZIPTypeID); err != nil {
 			return err
 		}
-		r.buf = &bin.Buffer{Buf: gz.Data}
+		packed, err := r.buf.Bytes()
+		if err != nil {
+			return err
+		}
+		rem := int64(maxFrameDecompressedBytes) - r.decompressedBytes.Load()
+		if rem <= 0 {
+			return fmt.Errorf("%w: decompressed byte budget exceeded", errEnvelopeLimitExceeded)
+		}
+		gzr, err := gzip.NewReader(bytes.NewReader(packed))
+		if err != nil {
+			return err
+		}
+		unpacked, readErr := io.ReadAll(io.LimitReader(gzr, rem+1))
+		_ = gzr.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if int64(len(unpacked)) > rem || r.decompressedBytes.Add(int64(len(unpacked))) > maxFrameDecompressedBytes {
+			return fmt.Errorf("%w: decompressed payload exceeds %d bytes", errEnvelopeLimitExceeded, maxFrameDecompressedBytes)
+		}
+		r.depth++
+		r.buf = &bin.Buffer{Buf: unpacked}
 		return g.dispatchEnvelope(r)
 
 	case mt.MsgsAckTypeID:
@@ -2241,7 +2717,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		_ = req.Decode(r.buf)
 		return nil
 
-	// Unwrap Layer / InitConnection / InvokeAfter / InvokeWithoutUpdates wrappers recursively
+	// Unwrap Layer / InitConnection / InvokeAfter / InvokeWithoutUpdates wrappers recursively (bounded by maxEnvelopeRecursionDepth)
 	case tg.InvokeWithLayerRequestTypeID:
 		if _, err := r.buf.ID(); err != nil {
 			return err
@@ -2253,6 +2729,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if layer > 0 {
 			r.session.setLayer(layer)
 		}
+		r.depth++
 		return g.dispatchEnvelope(r)
 
 	case tg.InitConnectionRequestTypeID:
@@ -2265,6 +2742,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 			apiID, devModel, sysVer, appVer, plat, _, _ := r.session.getClientMeta()
 			g.cacheAuthKeyClientMeta(r.session.AuthKeyID64, apiID, devModel, sysVer, appVer, rawInit.langPack, plat)
 		}
+		r.depth++
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeWithoutUpdatesRequestTypeID:
@@ -2274,6 +2752,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		// v4.6.4: Scope invokeWithoutUpdates strictly to this single RPC request;
 		// NEVER permanently mute updates for the entire session!
 		r.withoutUpdates = true
+		r.depth++
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeAfterMsgRequestTypeID:
@@ -2283,6 +2762,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.Long(); err != nil {
 			return err
 		}
+		r.depth++
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeAfterMsgsRequestTypeID:
@@ -2293,11 +2773,15 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err != nil {
 			return err
 		}
+		if n < 0 || n > maxInvokeAfterMsgs {
+			return fmt.Errorf("%w: invokeAfterMsgs count %d > %d", errEnvelopeLimitExceeded, n, maxInvokeAfterMsgs)
+		}
 		for i := 0; i < n; i++ {
 			if _, err := r.buf.Long(); err != nil {
 				return err
 			}
 		}
+		r.depth++
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeWithMessagesRangeRequestTypeID:
@@ -2308,6 +2792,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err := mr.Decode(r.buf); err != nil {
 			return err
 		}
+		r.depth++
 		return g.dispatchEnvelope(r)
 
 	case tg.InvokeWithTakeoutRequestTypeID:
@@ -2317,11 +2802,19 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if _, err := r.buf.Long(); err != nil {
 			return err
 		}
+		r.depth++
 		return g.dispatchEnvelope(r)
 	}
 
-	if r.session != nil && r.msgID != 0 {
-		r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
+	if r.session != nil {
+		if r.withoutUpdates && isPureMediaRPC(id) {
+			r.session.seenWithoutUpdatesMedia.Store(true)
+		} else if !r.withoutUpdates && !isPureMediaRPC(id) {
+			r.session.seenUpdatesRPC.Store(true)
+		}
+		if r.msgID != 0 {
+			r.session.setMsgState(r.msgID, 3) // 3 = received / in-flight
+		}
 	}
 
 	// Acknowledge receipt of client RPC cleanly on originating socket
@@ -2425,7 +2918,7 @@ func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
 	uid := r.session.getUserUID()
 	if uid == "" {
 		g.mu.RLock()
-		entry := g.authKeys[r.session.AuthKeyID64]
+		entry := g.getAuthKeyReadLocked(r.session.AuthKeyID64)
 		g.mu.RUnlock()
 		if entry != nil && entry.IsTemp && entry.PermAuthKeyID == 0 {
 			return nil, tgerr.New(401, "AUTH_KEY_PERM_EMPTY")

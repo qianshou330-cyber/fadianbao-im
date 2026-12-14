@@ -15,10 +15,19 @@ import (
 )
 
 const (
-	clientSendBufSize      = 256
-	maxPresenceSubscribe   = 100
-	fanoutShards           = 16
-	parallelFanoutMinCount = 64
+	clientSendBufSize           = 256
+	maxPresenceSubscribe        = 100
+	fanoutShards                = 16
+	parallelFanoutMinCount      = 64
+	wsMaxReadFrameBytes         = 64 << 10 // 64 KiB max inbound WS frame (P0-D5)
+	wsMaxSignalFrameBytes       = 16 << 10 // 16 KiB max typing/call.signal frame (P1-D2)
+	wsInboundFramesPerSec       = 30.0
+	wsInboundBurst              = 60.0
+	wsSignalFramesPerSec        = 10.0
+	wsSignalBurst               = 10.0
+	defaultWSMaxGlobalConns     = 20000
+	defaultWSMaxConnsPerUID     = 32
+	defaultWSMaxConnsPerSession = 8
 
 	CloseCodeSessionRevoked websocket.StatusCode = 4001
 	CloseCodeAccountBanned  websocket.StatusCode = 4003
@@ -56,6 +65,41 @@ type ClientConn struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	cancel    context.CancelFunc
+
+	signalMu     sync.Mutex
+	signalTokens float64
+	signalLast   time.Time
+}
+
+// AllowSignalFrame enforces P1-D2 typing / call.signal bounds (<= 16 KiB, <= 10 frames/sec).
+func (c *ClientConn) AllowSignalFrame(rawLen int) bool {
+	if rawLen > wsMaxSignalFrameBytes {
+		return false
+	}
+	if c == nil {
+		return true
+	}
+	now := time.Now()
+	c.signalMu.Lock()
+	defer c.signalMu.Unlock()
+	if c.signalLast.IsZero() {
+		c.signalTokens = wsSignalBurst
+		c.signalLast = now
+	} else {
+		elapsed := now.Sub(c.signalLast).Seconds()
+		if elapsed > 0 {
+			c.signalTokens += elapsed * wsSignalFramesPerSec
+			if c.signalTokens > wsSignalBurst {
+				c.signalTokens = wsSignalBurst
+			}
+			c.signalLast = now
+		}
+	}
+	if c.signalTokens < 1.0 {
+		return false
+	}
+	c.signalTokens -= 1.0
+	return true
 }
 
 // SendEvent queues a JSON Event directly onto this specific WebSocket connection only.
@@ -143,12 +187,16 @@ func (c *ClientConn) CloseWithEvent(evtRaw []byte, code websocket.StatusCode, re
 type Hub struct {
 	mu                 sync.RWMutex
 	byUID              map[string]map[string]map[*ClientConn]struct{} // uid -> sessionID -> concurrent tab conns
-	channelSubs        map[string]map[string]struct{}                 // legacy fallback "type:channelID" -> uids
-	onlineGroupMembers map[string]map[string]struct{}                 // groupID -> online uids
-	userGroups         map[string]map[string]struct{}                 // online uid -> groupIDs
-	presenceSubs       map[string]map[string]struct{}                 // targetUID -> subscriberUIDs
-	subTargets         map[string]map[string]struct{}                 // subscriberUID -> targetUIDs
-	external           wukong.Messenger                               // optional WuKongIM cluster bridge
+	totalConns         int
+	maxGlobalConns     int
+	maxConnsPerUID     int
+	maxConnsPerSession int
+	channelSubs        map[string]map[string]struct{} // legacy fallback "type:channelID" -> uids
+	onlineGroupMembers map[string]map[string]struct{} // groupID -> online uids
+	userGroups         map[string]map[string]struct{} // online uid -> groupIDs
+	presenceSubs       map[string]map[string]struct{} // targetUID -> subscriberUIDs
+	subTargets         map[string]map[string]struct{} // subscriberUID -> targetUIDs
+	external           wukong.Messenger               // optional WuKongIM cluster bridge
 	onPresence         func(uid string, online bool)
 	presenceFilter     func(viewerUID, targetUID string) bool
 	eventListeners     []func(uids []string, evt Event)
@@ -157,12 +205,30 @@ type Hub struct {
 func NewHub(external wukong.Messenger) *Hub {
 	return &Hub{
 		byUID:              make(map[string]map[string]map[*ClientConn]struct{}),
+		maxGlobalConns:     defaultWSMaxGlobalConns,
+		maxConnsPerUID:     defaultWSMaxConnsPerUID,
+		maxConnsPerSession: defaultWSMaxConnsPerSession,
 		channelSubs:        make(map[string]map[string]struct{}),
 		onlineGroupMembers: make(map[string]map[string]struct{}),
 		userGroups:         make(map[string]map[string]struct{}),
 		presenceSubs:       make(map[string]map[string]struct{}),
 		subTargets:         make(map[string]map[string]struct{}),
 		external:           external,
+	}
+}
+
+// SetConnLimits overrides default WebSocket connection caps (primarily for tests/tuning).
+func (h *Hub) SetConnLimits(global, perUID, perSession int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if global > 0 {
+		h.maxGlobalConns = global
+	}
+	if perUID > 0 {
+		h.maxConnsPerUID = perUID
+	}
+	if perSession > 0 {
+		h.maxConnsPerSession = perSession
 	}
 }
 
@@ -446,6 +512,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, uid, sessionID, pl
 // ServeWSConn serves a live WebSocket client and passes the exact *ClientConn to onClientEvent
 // so connection-scoped frames (such as "ping" -> "pong") reply ONLY to the requesting connection.
 func (h *Hub) ServeWSConn(w http.ResponseWriter, r *http.Request, uid, sessionID, platform string, groupIDs []string, onClientEvent func(cc *ClientConn, uid, sessionID string, raw []byte)) {
+	if !h.canAcceptConn(uid, sessionID) {
+		http.Error(w, "too many websocket connections", http.StatusTooManyRequests)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Auth validated via signed JWT bearer/query token
 		CompressionMode:    websocket.CompressionNoContextTakeover,
@@ -453,7 +523,7 @@ func (h *Hub) ServeWSConn(w http.ResponseWriter, r *http.Request, uid, sessionID
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(1 << 20)
+	conn.SetReadLimit(wsMaxReadFrameBytes)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	cc := &ClientConn{
@@ -466,7 +536,12 @@ func (h *Hub) ServeWSConn(w http.ResponseWriter, r *http.Request, uid, sessionID
 		cancel:    cancel,
 	}
 
-	becameOnline := h.registerConn(cc, groupIDs)
+	becameOnline, accepted := h.registerConn(cc, groupIDs, true)
+	if !accepted {
+		cancel()
+		_ = conn.Close(websocket.StatusPolicyViolation, "connection_limit_exceeded")
+		return
+	}
 	if becameOnline {
 		h.broadcastPresence(uid, true)
 	}
@@ -529,11 +604,33 @@ func (h *Hub) ServeWSConn(w http.ResponseWriter, r *http.Request, uid, sessionID
 		}
 	}()
 
+	// P0-D5: Per-connection inbound token bucket (30 frames/s, burst 60).
+	tokens := wsInboundBurst
+	lastRefill := time.Now()
+	consecutiveDrops := 0
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
+		now := time.Now()
+		if elapsed := now.Sub(lastRefill).Seconds(); elapsed > 0 {
+			tokens += elapsed * wsInboundFramesPerSec
+			if tokens > wsInboundBurst {
+				tokens = wsInboundBurst
+			}
+			lastRefill = now
+		}
+		if tokens < 1.0 {
+			consecutiveDrops++
+			if consecutiveDrops >= 120 {
+				_ = conn.Close(websocket.StatusPolicyViolation, "rate_limit_exceeded")
+				return
+			}
+			continue
+		}
+		tokens -= 1.0
+		consecutiveDrops = 0
 		if onClientEvent != nil {
 			onClientEvent(cc, uid, sessionID, data)
 		}
@@ -549,7 +646,7 @@ func (h *Hub) RegisterMockOnlineForTest(uid, sessionID string, groupIDs []string
 		sendCh:    make(chan []byte, clientSendBufSize),
 		done:      make(chan struct{}),
 	}
-	h.registerConn(cc, groupIDs)
+	h.registerConn(cc, groupIDs, false)
 	return cc.sendCh
 }
 
@@ -572,9 +669,39 @@ func (c *ClientConn) trySend(raw []byte) {
 	}
 }
 
-func (h *Hub) registerConn(cc *ClientConn, groupIDs []string) bool {
+func (h *Hub) canAcceptConnLocked(uid, sessionID string) bool {
+	if h.maxGlobalConns > 0 && h.totalConns >= h.maxGlobalConns {
+		return false
+	}
+	if sessMap := h.byUID[uid]; sessMap != nil {
+		if h.maxConnsPerUID > 0 {
+			uidCount := 0
+			for _, tabs := range sessMap {
+				uidCount += len(tabs)
+			}
+			if uidCount >= h.maxConnsPerUID {
+				return false
+			}
+		}
+		if h.maxConnsPerSession > 0 && len(sessMap[sessionID]) >= h.maxConnsPerSession {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) canAcceptConn(uid, sessionID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.canAcceptConnLocked(uid, sessionID)
+}
+
+func (h *Hub) registerConn(cc *ClientConn, groupIDs []string, enforceLimits bool) (bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if enforceLimits && !h.canAcceptConnLocked(cc.UID, cc.SessionID) {
+		return false, false
+	}
 	wasEmpty := len(h.byUID[cc.UID]) == 0
 	if h.byUID[cc.UID] == nil {
 		h.byUID[cc.UID] = make(map[string]map[*ClientConn]struct{})
@@ -584,7 +711,10 @@ func (h *Hub) registerConn(cc *ClientConn, groupIDs []string) bool {
 	}
 	// Round 10: Allow multiple concurrent browser tabs sharing the same SessionID
 	// without closing earlier tabs with "replaced".
-	h.byUID[cc.UID][cc.SessionID][cc] = struct{}{}
+	if _, exists := h.byUID[cc.UID][cc.SessionID][cc]; !exists {
+		h.byUID[cc.UID][cc.SessionID][cc] = struct{}{}
+		h.totalConns++
+	}
 
 	if len(groupIDs) > 0 {
 		ug := h.userGroups[cc.UID]
@@ -603,7 +733,7 @@ func (h *Hub) registerConn(cc *ClientConn, groupIDs []string) bool {
 			h.onlineGroupMembers[gid][cc.UID] = struct{}{}
 		}
 	}
-	return wasEmpty
+	return wasEmpty, true
 }
 
 func (h *Hub) unregisterConn(cc *ClientConn) bool {
@@ -614,7 +744,12 @@ func (h *Hub) unregisterConn(cc *ClientConn) bool {
 		return false
 	}
 	if tabSet, ok := m[cc.SessionID]; ok {
-		delete(tabSet, cc)
+		if _, exists := tabSet[cc]; exists {
+			delete(tabSet, cc)
+			if h.totalConns > 0 {
+				h.totalConns--
+			}
+		}
 		if len(tabSet) == 0 {
 			delete(m, cc.SessionID)
 		}

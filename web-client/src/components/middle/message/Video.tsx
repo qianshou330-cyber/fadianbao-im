@@ -11,6 +11,7 @@ import buildClassName from '../../../util/buildClassName';
 import buildStyle from '../../../util/buildStyle';
 import { formatMediaDuration } from '../../../util/dates/duration';
 import * as mediaLoader from '../../../util/mediaLoader';
+import { buildMediaCdnFallbackUrls } from '../../../api/fadianbao/endpointRouter';
 import { REM } from '../../common/helpers/mediaDimensions';
 
 import useUnsupportedMedia from '../../../hooks/media/useUnsupportedMedia';
@@ -138,6 +139,21 @@ const Video = <T,>({
     !isPaidPreview ? getMediaFormat(video, 'inline') : undefined,
   );
   const fullMediaData = localBlobUrl || mediaData;
+  const [effectiveVideoSrc, setEffectiveVideoSrc] = useState<string | undefined>(fullMediaData);
+  const triedVideoUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setEffectiveVideoSrc(fullMediaData);
+    triedVideoUrlsRef.current = new Set(fullMediaData ? [fullMediaData] : []);
+  }, [fullMediaData]);
+
+  const handleEffectiveSrcChange = useLastCallback((nextSrc?: string) => {
+    if (nextSrc) {
+      triedVideoUrlsRef.current.add(nextSrc);
+    }
+    setEffectiveVideoSrc(nextSrc || fullMediaData);
+  });
+
   const [isPlayerReady, markPlayerReady] = useFlag();
   const [isEditPreviewReady, markEditPreviewReady] = useFlag();
   const isMediaReady = isPlayerReady || Boolean(editPreview && isEditPreviewReady);
@@ -148,7 +164,20 @@ const Video = <T,>({
 
   const isInline = fullMediaData && wasIntersectedRef.current;
 
-  const isUnsupported = useUnsupportedMedia(videoRef, true, !isInline);
+  const canReportUnsupported = useLastCallback(() => {
+    const currentUrl = videoRef.current?.currentSrc || effectiveVideoSrc || fullMediaData || '';
+    if (!currentUrl || !/^https?:\/\//i.test(currentUrl)) return true;
+    const candidates = buildMediaCdnFallbackUrls(fullMediaData || currentUrl);
+    return !candidates.some((cand) => cand !== currentUrl && !triedVideoUrlsRef.current.has(cand));
+  });
+
+  const isUnsupported = useUnsupportedMedia(
+    videoRef,
+    true,
+    !isInline,
+    effectiveVideoSrc || fullMediaData,
+    canReportUnsupported,
+  );
 
   const previewMediaHash = isPaidPreview ? undefined
     : cover ? getPhotoMediaHash(cover, 'preview') : getVideoMediaHash(video, 'preview');
@@ -313,6 +342,7 @@ const Video = <T,>({
             playsInline
             disablePictureInPicture
             draggable={!isProtected}
+            onEffectiveSrcChange={handleEffectiveSrcChange}
             onTimeUpdate={handleTimeUpdate}
             onReady={markPlayerReady}
           />

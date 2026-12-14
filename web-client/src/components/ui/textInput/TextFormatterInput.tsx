@@ -8,6 +8,7 @@ import { requestMutation } from '../../../lib/fasterdom/fasterdom';
 import { IS_TAURI } from '../../../util/browser/globalEnvironment';
 import buildClassName from '../../../util/buildClassName';
 import captureEscKeyListener from '../../../util/captureEscKeyListener';
+import { isImeEvent } from '../../../util/ime';
 
 import useLang from '../../../hooks/useLang';
 import useScrollableHint from '../../../hooks/useScrollableHint';
@@ -84,6 +85,10 @@ const TextFormatterInput = ({
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (isImeEvent(e)) {
+      return;
+    }
+
     if (!value && onDeleteEmpty && (e.key === 'Backspace' || e.key === 'Delete')) {
       e.preventDefault();
       e.stopPropagation();
