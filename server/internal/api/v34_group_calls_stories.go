@@ -19,7 +19,10 @@ func (s *Server) mountV34StoriesAndCallsRoutes(pr chi.Router) {
 	pr.Get("/api/v1/stories/feed", s.handleListStoriesFeed)
 	pr.Get("/api/v1/stories/peer/{peerID}", s.handleListPeerStories)
 	pr.Get("/api/v1/stories/archive", s.handleListMyStoriesArchive)
+	pr.Get("/api/v1/stories/views", s.handleGetStoriesViews)
+	pr.Get("/api/v1/stories/max-ids", s.handleGetStoriesMaxIDs)
 	pr.Post("/api/v1/stories", s.handleCreateStory)
+	pr.Patch("/api/v1/stories/{storyID}", s.handleUpdateStory)
 	pr.Delete("/api/v1/stories/{storyID}", s.handleDeleteStory)
 	pr.Post("/api/v1/stories/{storyID}/view", s.handleViewStory)
 	pr.Post("/api/v1/stories/{storyID}/react", s.handleReactStory)
@@ -38,12 +41,90 @@ func (s *Server) mountV34StoriesAndCallsRoutes(pr chi.Router) {
 
 // ==================== 24h Dynamic Stories (Moments) ====================
 
+// extractOSSStorageKeyFromURL parses a direct-OSS /oss-media/<storageKey> URL path.
+func extractOSSStorageKeyFromURL(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	idx := strings.Index(u, "/oss-media/")
+	if idx < 0 {
+		return ""
+	}
+	rest := u[idx+len("/oss-media/"):]
+	if q := strings.IndexAny(rest, "?#"); q >= 0 {
+		rest = rest[:q]
+	}
+	return strings.TrimPrefix(strings.TrimSpace(rest), "/")
+}
+
+func (s *Server) resolveStoryMediaFile(ctx context.Context, mediaFileID, mediaURL string) *models.MediaFile {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	fid := strings.TrimSpace(mediaFileID)
+	if fid == "" {
+		fid = extractMediaFileIDFromURLAPI(mediaURL)
+	}
+	if fid != "" {
+		if mf, err := s.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+			return mf
+		}
+	}
+	if key := extractOSSStorageKeyFromURL(mediaURL); key != "" {
+		if mf, err := s.store.GetMediaFileByStorageKey(ctx, key); err == nil && mf != nil {
+			return mf
+		}
+	}
+	return nil
+}
+
+func (s *Server) hydrateStoryForAPI(ctx context.Context, st *models.UserStory, settings models.SystemSettings) {
+	if s == nil || st == nil {
+		return
+	}
+	if st.StoryIntID <= 0 && st.StoryID != "" && s.store != nil {
+		if sid, err := s.store.GetOrCreateMTProtoMsgID(ctx, st.StoryID); err == nil && sid > 0 {
+			st.StoryIntID = sid
+		}
+	}
+	if st.MediaFileID == "" || st.PosterURL == "" || st.DurationMS == 0 || st.Width == 0 || st.Height == 0 {
+		if mf := s.resolveStoryMediaFile(ctx, st.MediaFileID, st.MediaURL); mf != nil {
+			if st.MediaFileID == "" {
+				st.MediaFileID = mf.FileID
+			}
+			if st.DurationMS <= 0 && mf.DurationMS > 0 {
+				st.DurationMS = mf.DurationMS
+			}
+			if st.Width <= 0 && mf.Width > 0 {
+				st.Width = mf.Width
+			}
+			if st.Height <= 0 && mf.Height > 0 {
+				st.Height = mf.Height
+			}
+			if st.PosterURL == "" {
+				if mf.PosterKey != "" {
+					st.PosterURL = "/api/v1/media/" + mf.FileID + "/poster"
+				} else if mf.ThumbKey != "" {
+					st.PosterURL = "/api/v1/media/" + mf.FileID + "/m"
+				}
+			}
+		}
+	}
+	if st.PosterURL == "" && st.ThumbURL != "" {
+		st.PosterURL = st.ThumbURL
+	}
+	if settings.Features.GlobalProtectContent || !settings.Features.AllowMediaDownload {
+		st.NoForwards = true
+	}
+	st.IsExpired = !st.ExpiresAt.After(time.Now().UTC())
+	s.signStoryMedia(st)
+}
+
 func (s *Server) signStoryMedia(st *models.UserStory) {
 	if s == nil || st == nil {
 		return
 	}
 	st.MediaURL = s.SignMediaURLIfLocal(st.MediaURL)
 	st.ThumbURL = s.SignMediaURLIfLocal(st.ThumbURL)
+	st.PosterURL = s.SignMediaURLIfLocal(st.PosterURL)
 	st.AvatarURL = s.SignMediaURLIfLocal(st.AvatarURL)
 }
 
@@ -52,13 +133,14 @@ func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := getClaims(r.Context())
+	settings, _ := s.store.GetSettings(r.Context())
 	stories, err := s.store.ListActiveStories(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	for i := range stories {
-		s.signStoryMedia(&stories[i])
+		s.hydrateStoryForAPI(r.Context(), &stories[i], settings)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
@@ -69,13 +151,15 @@ func (s *Server) handleListPeerStories(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	peerID := chi.URLParam(r, "peerID")
-	stories, err := s.store.ListUserStories(r.Context(), peerID, claims.UID, peerID == claims.UID)
+	settings, _ := s.store.GetSettings(r.Context())
+	includeExpired := peerID == claims.UID || models.IsAdminRole(claims.Role)
+	stories, err := s.store.ListUserStories(r.Context(), peerID, claims.UID, includeExpired)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	for i := range stories {
-		s.signStoryMedia(&stories[i])
+		s.hydrateStoryForAPI(r.Context(), &stories[i], settings)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
@@ -85,31 +169,111 @@ func (s *Server) handleListMyStoriesArchive(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	claims := getClaims(r.Context())
+	settings, _ := s.store.GetSettings(r.Context())
 	stories, err := s.store.ListUserStories(r.Context(), claims.UID, claims.UID, true)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	for i := range stories {
-		s.signStoryMedia(&stories[i])
+		s.hydrateStoryForAPI(r.Context(), &stories[i], settings)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
 
-func (s *Server) broadcastStoryUpdate(ctx context.Context, ownerUID string, action string, story *models.UserStory) {
-	if story != nil {
-		cp := *story
-		s.signStoryMedia(&cp)
-		story = &cp
+func (s *Server) canViewerUIDSeeStory(ctx context.Context, st *models.UserStory, viewerUID string) bool {
+	if st == nil || viewerUID == "" {
+		return false
 	}
+	if st.UserUID == viewerUID {
+		return true
+	}
+	if u, err := s.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil && models.IsAdminRole(u.Role) {
+		return true
+	}
+	if !st.IsPinned && !st.ExpiresAt.After(time.Now().UTC()) {
+		return false
+	}
+	if s.store.IsBlocked(ctx, st.UserUID, viewerUID) {
+		return false
+	}
+	for _, b := range st.BlockUserIDs {
+		if b == viewerUID {
+			return false
+		}
+	}
+	inAllow := false
+	for _, a := range st.AllowUserIDs {
+		if a == viewerUID {
+			inAllow = true
+			break
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(st.Privacy)) {
+	case "", "everybody":
+		return true
+	case "contacts":
+		return s.store.HasContact(ctx, st.UserUID, viewerUID) || inAllow
+	case "close_friends", "selected":
+		return inAllow
+	default:
+		return false
+	}
+}
+
+func (s *Server) broadcastStoryUpdate(ctx context.Context, ownerUID string, action string, story *models.UserStory, extraActorUID ...string) {
+	if s.hub == nil {
+		return
+	}
+	var storyID string
+	var storyIntID int
+	if story != nil {
+		storyID = story.StoryID
+		storyIntID = story.StoryIntID
+		if storyIntID <= 0 && storyID != "" && s.store != nil {
+			if sid, err := s.store.GetOrCreateMTProtoMsgID(ctx, storyID); err == nil && sid > 0 {
+				storyIntID = sid
+			}
+		}
+	}
+	// Privacy-safe lightweight WS signal: NEVER embed raw story or pre-signed media URLs
+	// in shared fanout; Web clients pull privacy-checked stories via /api/v1/stories/peer/{ownerUID}.
 	payload, _ := json.Marshal(map[string]any{
-		"action":    action,
-		"owner_uid": ownerUID,
-		"story":     story,
+		"action":       action,
+		"owner_uid":    ownerUID,
+		"story_id":     storyID,
+		"story_int_id": storyIntID,
+		"origin":       "rest",
 	})
 	ev := wshub.Event{Type: "story.updated", Payload: payload, Timestamp: time.Now().UnixMilli()}
-	uids := append([]string{ownerUID}, s.userFriendUIDs(ctx, ownerUID)...)
-	s.hub.PushToUIDs(uids, ev)
+	if action == "reacted" {
+		targets := []string{ownerUID}
+		for _, a := range extraActorUID {
+			if a = strings.TrimSpace(a); a != "" {
+				targets = append(targets, a)
+			}
+		}
+		s.hub.PushToUIDs(dedupStrings(targets), ev)
+		return
+	}
+	candidates := append([]string{ownerUID}, s.userFriendUIDs(ctx, ownerUID)...)
+	if story != nil && len(story.AllowUserIDs) > 0 {
+		candidates = append(candidates, story.AllowUserIDs...)
+	}
+	candidates = dedupStrings(candidates)
+	if action == "deleted" || story == nil {
+		s.hub.PushToUIDs(candidates, ev)
+		return
+	}
+	allowed := make([]string, 0, len(candidates))
+	for _, uid := range candidates {
+		if s.canViewerUIDSeeStory(ctx, story, uid) {
+			allowed = append(allowed, uid)
+		}
+	}
+	if len(allowed) > 0 {
+		s.hub.PushToUIDs(allowed, ev)
+	}
 }
 
 func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
@@ -117,40 +281,147 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := getClaims(r.Context())
+	settings, _ := s.store.GetSettings(r.Context())
+
 	var req struct {
-		MediaURL  string `json:"media_url"`
-		MediaType string `json:"media_type"` // photo | video
-		ThumbURL  string `json:"thumb_url"`
-		Caption   string `json:"caption"`
-		Privacy   string `json:"privacy"` // everybody | contacts | close_friends
-		TTLHours  int    `json:"ttl_hours"`
-		IsPinned  bool   `json:"is_pinned"`
+		MediaURL     string   `json:"media_url"`
+		MediaFileID  string   `json:"media_file_id"`
+		MediaType    string   `json:"media_type"` // photo | video
+		ThumbURL     string   `json:"thumb_url"`
+		ThumbFileID  string   `json:"thumb_file_id"`
+		DurationMS   int      `json:"duration_ms"`
+		Width        int      `json:"width"`
+		Height       int      `json:"height"`
+		NoForwards   *bool    `json:"noforwards"`
+		Caption      string   `json:"caption"`
+		EntitiesJSON string   `json:"entities_json"`
+		Privacy      string   `json:"privacy"` // everybody | contacts | close_friends | selected
+		AllowUserIDs []string `json:"allow_user_ids"`
+		BlockUserIDs []string `json:"block_user_ids"`
+		TTLHours     int      `json:"ttl_hours"`
+		Period       int      `json:"period"`
+		IsPinned     bool     `json:"is_pinned"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || strings.TrimSpace(req.MediaURL) == "" {
-		writeErr(w, http.StatusBadRequest, "media_url is required")
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.MediaURL = strings.TrimSpace(req.MediaURL)
+	req.MediaFileID = strings.TrimSpace(req.MediaFileID)
+	if req.MediaURL == "" && req.MediaFileID != "" {
+		req.MediaURL = "/api/v1/media/" + req.MediaFileID
+	}
+	if req.MediaURL == "" {
+		writeErr(w, http.StatusBadRequest, "media_url or media_file_id is required")
+		return
+	}
+	caption := strings.TrimSpace(req.Caption)
+	if len([]rune(caption)) > models.MaxStoryCaptionRunes {
+		writeErr(w, http.StatusBadRequest, "动态文案不能超过 2048 字")
+		return
+	}
+
+	// D6: Daily story quota enforcement (last 24h UTC; honors AdminBypassFlags matching MTProto)
+	dailyLimit := models.EffectiveStoryDailyLimit(settings)
+	isAdminBypass := models.IsAdminRole(claims.Role) && settings.AdminBypassFlags
+	if !isAdminBypass {
+		if cnt, cErr := s.store.CountUserStoriesSince(r.Context(), claims.UID, time.Now().UTC().Add(-24*time.Hour)); cErr == nil && cnt >= dailyLimit {
+			writeErr(w, http.StatusTooManyRequests, "今日发布动态已达上限（每日最多 "+strconv.Itoa(dailyLimit)+" 条）")
+			return
+		}
+	}
+
+	// Resolve MediaFile for direct-OSS interop & real metadata backfill
+	mf := s.resolveStoryMediaFile(r.Context(), req.MediaFileID, req.MediaURL)
+	mediaFileID := req.MediaFileID
+	thumbFileID := strings.TrimSpace(req.ThumbFileID)
+	thumbURL := strings.TrimSpace(req.ThumbURL)
+	durationMS := req.DurationMS
+	width := req.Width
+	height := req.Height
 	mt := strings.ToLower(strings.TrimSpace(req.MediaType))
+	if mf != nil {
+		if mediaFileID == "" {
+			mediaFileID = mf.FileID
+		}
+		if mt == "" {
+			if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") || strings.EqualFold(mf.Kind, "video") {
+				mt = "video"
+			} else {
+				mt = "photo"
+			}
+		}
+		if durationMS <= 0 && mf.DurationMS > 0 {
+			durationMS = mf.DurationMS
+		}
+		if width <= 0 && mf.Width > 0 {
+			width = mf.Width
+		}
+		if height <= 0 && mf.Height > 0 {
+			height = mf.Height
+		}
+		if thumbURL == "" {
+			if mf.PosterKey != "" {
+				thumbURL = "/api/v1/media/" + mf.FileID + "/poster"
+			} else if mf.ThumbKey != "" {
+				thumbURL = "/api/v1/media/" + mf.FileID + "/m"
+			}
+		}
+	}
+	if thumbFileID == "" && thumbURL != "" {
+		thumbFileID = extractMediaFileIDFromURLAPI(thumbURL)
+	}
 	if mt != "video" {
 		mt = "photo"
 	}
-	ttl := req.TTLHours
-	if ttl <= 0 || ttl > 168 {
-		ttl = 24
+
+	// D6: Video duration enforcement (default 30s, clamped 5..120s, +999ms rounding tolerance)
+	maxVideoSec := models.EffectiveStoryMaxVideoSec(settings)
+	if mt == "video" && durationMS > maxVideoSec*1000+999 {
+		writeErr(w, http.StatusBadRequest, "动态视频时长不能超过 "+strconv.Itoa(maxVideoSec)+" 秒")
+		return
 	}
-	privacy := strings.TrimSpace(req.Privacy)
-	if privacy != "contacts" && privacy != "close_friends" {
+
+	ttlSec := 86400
+	if req.Period > 0 && req.Period <= 168*3600 {
+		ttlSec = req.Period
+	} else if req.TTLHours > 0 && req.TTLHours <= 168 {
+		ttlSec = req.TTLHours * 3600
+	}
+	privacy := strings.ToLower(strings.TrimSpace(req.Privacy))
+	switch privacy {
+	case "contacts", "close_friends", "selected":
+	default:
 		privacy = "everybody"
 	}
+
+	// D5: Default noforwards = true (unless explicitly set false AND global protection/download allows)
+	noForwards := settings.StoryDefaultNoForwards
+	if req.NoForwards != nil {
+		noForwards = *req.NoForwards
+	}
+	if settings.Features.GlobalProtectContent || !settings.Features.AllowMediaDownload {
+		noForwards = true
+	}
+
 	st := &models.UserStory{
-		UserUID:   claims.UID,
-		MediaURL:  strings.TrimSpace(req.MediaURL),
-		MediaType: mt,
-		ThumbURL:  strings.TrimSpace(req.ThumbURL),
-		Caption:   strings.TrimSpace(req.Caption),
-		Privacy:   privacy,
-		IsPinned:  req.IsPinned,
-		ExpiresAt: time.Now().UTC().Add(time.Duration(ttl) * time.Hour),
+		UserUID:      claims.UID,
+		MediaURL:     req.MediaURL,
+		MediaFileID:  mediaFileID,
+		MediaType:    mt,
+		ThumbURL:     thumbURL,
+		ThumbFileID:  thumbFileID,
+		DurationMS:   durationMS,
+		Width:        width,
+		Height:       height,
+		NoForwards:   noForwards,
+		Caption:      caption,
+		EntitiesJSON: strings.TrimSpace(req.EntitiesJSON),
+		Privacy:      privacy,
+		AllowUserIDs: req.AllowUserIDs,
+		BlockUserIDs: req.BlockUserIDs,
+		IsPinned:     req.IsPinned,
+		ExpiresAt:    time.Now().UTC().Add(time.Duration(ttlSec) * time.Second),
 	}
 	if err := s.store.CreateStory(r.Context(), st); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -161,9 +432,107 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		st.Nickname = u.Nickname
 		st.AvatarURL = u.AvatarURL
 	}
-	s.signStoryMedia(st)
+	s.hydrateStoryForAPI(r.Context(), st, settings)
 	s.broadcastStoryUpdate(r.Context(), claims.UID, "created", st)
 	writeJSON(w, http.StatusCreated, map[string]any{"story": st})
+}
+
+func (s *Server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
+	claims := getClaims(r.Context())
+	storyID := chi.URLParam(r, "storyID")
+	st, err := s.store.GetStory(r.Context(), storyID)
+	if err != nil || st == nil {
+		writeErr(w, http.StatusNotFound, "动态不存在")
+		return
+	}
+	if st.UserUID != claims.UID && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅发布者可编辑动态")
+		return
+	}
+	prevStory := *st
+	var req struct {
+		Caption      *string   `json:"caption"`
+		EntitiesJSON *string   `json:"entities_json"`
+		Privacy      *string   `json:"privacy"`
+		AllowUserIDs *[]string `json:"allow_user_ids"`
+		BlockUserIDs *[]string `json:"block_user_ids"`
+		IsPinned     *bool     `json:"is_pinned"`
+		NoForwards   *bool     `json:"noforwards"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	if req.Caption != nil {
+		capTrim := strings.TrimSpace(*req.Caption)
+		if len([]rune(capTrim)) > models.MaxStoryCaptionRunes {
+			writeErr(w, http.StatusBadRequest, "动态文案不能超过 2048 字")
+			return
+		}
+		st.Caption = capTrim
+	}
+	if req.EntitiesJSON != nil {
+		st.EntitiesJSON = strings.TrimSpace(*req.EntitiesJSON)
+	}
+	if req.Privacy != nil {
+		p := strings.ToLower(strings.TrimSpace(*req.Privacy))
+		switch p {
+		case "contacts", "close_friends", "selected":
+			st.Privacy = p
+		default:
+			st.Privacy = "everybody"
+		}
+	}
+	if req.AllowUserIDs != nil {
+		st.AllowUserIDs = *req.AllowUserIDs
+	}
+	if req.BlockUserIDs != nil {
+		st.BlockUserIDs = *req.BlockUserIDs
+	}
+	if req.IsPinned != nil {
+		st.IsPinned = *req.IsPinned
+	}
+	if req.NoForwards != nil {
+		st.NoForwards = *req.NoForwards
+	}
+	if settings.Features.GlobalProtectContent || !settings.Features.AllowMediaDownload {
+		st.NoForwards = true
+	}
+	updated, err := s.store.UpdateStory(r.Context(), st)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hydrateStoryForAPI(r.Context(), updated, settings)
+	s.broadcastStoryUpdate(r.Context(), updated.UserUID, "updated", updated)
+	// If privacy narrowed, instruct newly excluded viewers to drop the story from UI immediately.
+	if s.hub != nil {
+		prevCandidates := dedupStrings(append(s.userFriendUIDs(r.Context(), updated.UserUID), prevStory.AllowUserIDs...))
+		revoked := make([]string, 0)
+		for _, uid := range prevCandidates {
+			if uid == updated.UserUID {
+				continue
+			}
+			if s.canViewerUIDSeeStory(r.Context(), &prevStory, uid) && !s.canViewerUIDSeeStory(r.Context(), updated, uid) {
+				revoked = append(revoked, uid)
+			}
+		}
+		if len(revoked) > 0 {
+			delPayload, _ := json.Marshal(map[string]any{
+				"action":       "deleted",
+				"owner_uid":    updated.UserUID,
+				"story_id":     updated.StoryID,
+				"story_int_id": updated.StoryIntID,
+				"origin":       "rest",
+			})
+			s.hub.PushToUIDs(revoked, wshub.Event{Type: "story.updated", Payload: delPayload, Timestamp: time.Now().UnixMilli()})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"story": updated})
 }
 
 func (s *Server) handleDeleteStory(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +547,9 @@ func (s *Server) handleDeleteStory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "仅发布者可删除动态")
 		return
 	}
+	if sid, idErr := s.store.GetOrCreateMTProtoMsgID(r.Context(), st.StoryID); idErr == nil && sid > 0 {
+		st.StoryIntID = sid
+	}
 	owner := claims.UID
 	if models.IsAdminRole(claims.Role) {
 		owner = ""
@@ -187,9 +559,56 @@ func (s *Server) handleDeleteStory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "story_id": storyID})
 }
 
+func (s *Server) canViewerSeeStoryREST(ctx context.Context, st *models.UserStory, claims *Claims) bool {
+	if st == nil || claims == nil {
+		return false
+	}
+	if st.UserUID == claims.UID || models.IsAdminRole(claims.Role) {
+		return true
+	}
+	if !st.IsPinned && !st.ExpiresAt.After(time.Now().UTC()) {
+		return false
+	}
+	isBlocked := s.store.IsBlocked(ctx, st.UserUID, claims.UID)
+	if isBlocked {
+		return false
+	}
+	for _, b := range st.BlockUserIDs {
+		if b == claims.UID {
+			return false
+		}
+	}
+	inAllow := false
+	for _, a := range st.AllowUserIDs {
+		if a == claims.UID {
+			inAllow = true
+			break
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(st.Privacy)) {
+	case "", "everybody":
+		return true
+	case "contacts":
+		return s.store.HasContact(ctx, st.UserUID, claims.UID) || inAllow
+	case "close_friends", "selected":
+		return inAllow
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleViewStory(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	storyID := chi.URLParam(r, "storyID")
+	st, err := s.store.GetStory(r.Context(), storyID)
+	if err != nil || st == nil {
+		writeErr(w, http.StatusNotFound, "动态不存在")
+		return
+	}
+	if !s.canViewerSeeStoryREST(r.Context(), st, claims) {
+		writeErr(w, http.StatusForbidden, "无权查看该动态")
+		return
+	}
 	if err := s.store.MarkStoryViewed(r.Context(), storyID, claims.UID); err != nil {
 		writeErr(w, http.StatusNotFound, "动态不存在")
 		return
@@ -198,20 +617,42 @@ func (s *Server) handleViewStory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReactStory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_reactions") {
+		return
+	}
 	claims := getClaims(r.Context())
 	storyID := chi.URLParam(r, "storyID")
+	st, err := s.store.GetStory(r.Context(), storyID)
+	if err != nil || st == nil {
+		writeErr(w, http.StatusNotFound, "动态不存在")
+		return
+	}
+	if !s.canViewerSeeStoryREST(r.Context(), st, claims) {
+		writeErr(w, http.StatusForbidden, "无权回应该动态")
+		return
+	}
 	var req struct {
 		Reaction string `json:"reaction"`
+		Emoji    string `json:"emoji"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.ReactStory(r.Context(), storyID, claims.UID, strings.TrimSpace(req.Reaction)); err != nil {
+	reaction := strings.TrimSpace(req.Reaction)
+	if reaction == "" {
+		reaction = strings.TrimSpace(req.Emoji)
+	}
+	if err := s.store.ReactStory(r.Context(), storyID, claims.UID, reaction); err != nil {
 		writeErr(w, http.StatusNotFound, "动态不存在")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reaction": strings.TrimSpace(req.Reaction)})
+	if updated, uErr := s.store.GetStory(r.Context(), storyID); uErr == nil && updated != nil {
+		settings, _ := s.store.GetSettings(r.Context())
+		s.hydrateStoryForAPI(r.Context(), updated, settings)
+		s.broadcastStoryUpdate(r.Context(), updated.UserUID, "reacted", updated, claims.UID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reaction": reaction})
 }
 
 func (s *Server) handleListStoryViewers(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +677,184 @@ func (s *Server) handleListStoryViewers(w http.ResponseWriter, r *http.Request) 
 		viewers[i].AvatarURL = s.SignMediaURLIfLocal(viewers[i].AvatarURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"viewers": viewers, "count": len(viewers)})
+}
+
+func (s *Server) handleGetStoriesViews(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
+	claims := getClaims(r.Context())
+	rawIDs := strings.TrimSpace(r.URL.Query().Get("ids"))
+	if rawIDs == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"views": []any{}})
+		return
+	}
+	parts := strings.Split(rawIDs, ",")
+	if len(parts) > 200 {
+		parts = parts[:200]
+	}
+	type storyViewSummary struct {
+		StoryID        string               `json:"story_id"`
+		StoryIntID     int                  `json:"story_int_id,omitempty"`
+		ViewsCount     int                  `json:"views_count"`
+		ReactionsCount int                  `json:"reactions_count"`
+		RecentViewers  []models.StoryViewer `json:"recent_viewers,omitempty"`
+	}
+	out := make([]storyViewSummary, 0, len(parts))
+	for _, raw := range parts {
+		idStr := strings.TrimSpace(raw)
+		if idStr == "" {
+			continue
+		}
+		goID := idStr
+		if numID, err := strconv.Atoi(idStr); err == nil && numID > 0 {
+			if resolved, rErr := s.store.ResolveMTProtoMsgID(r.Context(), numID); rErr == nil && resolved != "" {
+				goID = resolved
+			}
+		}
+		st, err := s.store.GetStory(r.Context(), goID)
+		if err != nil || st == nil {
+			continue
+		}
+		if !s.canViewerSeeStoryREST(r.Context(), st, claims) {
+			continue
+		}
+		intID, _ := s.store.GetOrCreateMTProtoMsgID(r.Context(), st.StoryID)
+		item := storyViewSummary{
+			StoryID:        st.StoryID,
+			StoryIntID:     intID,
+			ViewsCount:     st.ViewsCount,
+			ReactionsCount: st.ReactionsCount,
+		}
+		if st.UserUID == claims.UID || models.IsAdminRole(claims.Role) {
+			if viewers, vErr := s.store.ListStoryViewers(r.Context(), st.StoryID, 3); vErr == nil {
+				for i := range viewers {
+					viewers[i].AvatarURL = s.SignMediaURLIfLocal(viewers[i].AvatarURL)
+				}
+				item.RecentViewers = viewers
+			}
+		}
+		out = append(out, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"views": out})
+}
+
+func (s *Server) handleGetStoriesMaxIDs(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
+	claims := getClaims(r.Context())
+	rawPeers := strings.TrimSpace(r.URL.Query().Get("peer_ids"))
+	var peerUIDs []string
+	if rawPeers != "" {
+		for _, p := range strings.Split(rawPeers, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				peerUIDs = append(peerUIDs, p)
+				if len(peerUIDs) >= 200 {
+					break
+				}
+			}
+		}
+	}
+	activeMap, err := s.store.ListUsersWithActiveStories(r.Context(), claims.UID, peerUIDs)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	maxIDs := make(map[string]int, len(activeMap))
+	for uid, st := range activeMap {
+		if sid, idErr := s.store.GetOrCreateMTProtoMsgID(r.Context(), st.StoryID); idErr == nil && sid > 0 {
+			maxIDs[uid] = sid
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"max_ids": maxIDs})
+}
+
+// ==================== Admin Story Content Moderation (D8) ====================
+
+func (s *Server) handleAdminListStories(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	settings, _ := s.store.GetSettings(r.Context())
+	stories, total, err := s.store.ListAllStoriesAdmin(r.Context(), q, status, limit, offset)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for i := range stories {
+		s.hydrateStoryForAPI(r.Context(), &stories[i], settings)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stories": stories,
+		"total":   total,
+		"limit":   limit,
+		"offset":  offset,
+	})
+}
+
+func (s *Server) handleAdminDeleteStory(w http.ResponseWriter, r *http.Request) {
+	storyID := chi.URLParam(r, "storyID")
+	st, err := s.store.GetStory(r.Context(), storyID)
+	if err != nil || st == nil {
+		writeErr(w, http.StatusNotFound, "动态不存在")
+		return
+	}
+	if sid, idErr := s.store.GetOrCreateMTProtoMsgID(r.Context(), st.StoryID); idErr == nil && sid > 0 {
+		st.StoryIntID = sid
+	}
+	if err := s.store.DeleteStory(r.Context(), "", storyID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Trigger unreferenced media cleanup for removed story media
+	var cand []string
+	if st.MediaFileID != "" {
+		cand = append(cand, st.MediaFileID)
+	}
+	if st.ThumbFileID != "" {
+		cand = append(cand, st.ThumbFileID)
+	}
+	if fid := extractMediaFileIDFromURLAPI(st.MediaURL); fid != "" {
+		cand = append(cand, fid)
+	}
+	if fid := extractMediaFileIDFromURLAPI(st.ThumbURL); fid != "" {
+		cand = append(cand, fid)
+	}
+	if len(cand) > 0 {
+		s.cleanupUnreferencedMediaFileIDs(r.Context(), cand)
+	}
+	s.recordAdminAction(r, "delete_story", "story", storyID, map[string]any{
+		"owner_uid": st.UserUID,
+		"username":  st.Username,
+		"caption":   st.Caption,
+	})
+	// Broadcast deletion to owner, contacts, and all online sessions so MTProto emits StoryItemDeleted immediately!
+	if s.hub != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"action":         "deleted",
+			"owner_uid":      st.UserUID,
+			"story_id":       st.StoryID,
+			"story_int_id":   st.StoryIntID,
+			"story":          st,
+			"admin_takedown": true,
+			"origin":         "admin",
+		})
+		s.hub.BroadcastAll(wshub.Event{
+			Type:      "story.updated",
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "story_id": storyID})
 }
 
 // ==================== Multi-Person Group Voice/Video Calls ====================

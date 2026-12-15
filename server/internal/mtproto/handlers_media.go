@@ -453,6 +453,7 @@ func (g *Gateway) readUploadedFileBytes(uploaderUID string, in tg.InputFileClass
 			buf.cleanup()
 			buf.mu.Unlock()
 			delete(g.uploads, key)
+			g.decUserUploadCountLocked(uploaderUID)
 			if freed > 0 {
 				g.globalUploadBytes.Add(-freed)
 				if g.userUploadBytes != nil {
@@ -1558,6 +1559,15 @@ func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
 	return raw[offset:end]
 }
 
+func isPublicMTProtoMediaKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "avatar", "sticker", "wallpaper", "gif", "miniapp", "brand", "branding":
+		return true
+	default:
+		return false
+	}
+}
+
 func (g *Gateway) serveUploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (*tg.UploadFile, bool, error) {
 	return g.serveUploadGetFileForViewer(ctx, "", req)
 }
@@ -1668,6 +1678,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 	var docThumbRequested bool
 	var photoThumbSize string
 	var isPhotoOrPeerAvatar bool
+	var requireMediaAuthCheck bool
 	switch loc := req.Location.(type) {
 	case *tg.InputDocumentFileLocation:
 		if loc.AccessHash != g.idMap.AccessHash("doc", loc.ID) {
@@ -1675,6 +1686,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		}
 		goFileID = g.idMap.ResolveGoFileID(loc.ID)
 		docThumbRequested = strings.TrimSpace(loc.ThumbSize) != ""
+		requireMediaAuthCheck = true
 	case *tg.InputPhotoFileLocation:
 		if loc.AccessHash != g.idMap.AccessHash("photo", loc.ID) {
 			return nil, true, tgerr.New(400, "FILE_ID_INVALID")
@@ -1682,6 +1694,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		goFileID = g.idMap.ResolveGoFileID(loc.ID)
 		photoThumbSize = strings.ToLower(strings.TrimSpace(loc.ThumbSize))
 		isPhotoOrPeerAvatar = true
+		requireMediaAuthCheck = true
 	case *tg.InputPeerPhotoFileLocation:
 		// P0-4: Strictly verify caller authorization to view loc.Peer AND verify loc.PhotoID belongs to loc.Peer!
 		resolvedFID, authErr := g.authorizePeerPhotoLocation(ctx, viewerUID, loc.Peer, loc.PhotoID)
@@ -1703,6 +1716,21 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 	mf, err := g.getMediaFileCached(ctx, goFileID)
 	if err != nil || mf == nil {
 		return nil, true, tgerr.New(404, "FILE_ID_INVALID")
+	}
+	if requireMediaAuthCheck && !isPublicMTProtoMediaKind(mf.Kind) {
+		allowed := false
+		if viewerUID != "" {
+			if mf.UploaderUID != "" && mf.UploaderUID == viewerUID {
+				allowed = true
+			} else if u, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
+				allowed = true
+			} else if canAccess, cErr := g.store.CanUserAccessMediaFile(ctx, viewerUID, goFileID); cErr == nil && canAccess {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return nil, true, tgerr.New(403, "CHAT_FORBIDDEN")
+		}
 	}
 
 	// Honor InputDocumentFileLocation.ThumbSize != "" strictly: NEVER fall through to full video/MP4 bytes!

@@ -549,7 +549,7 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 		   OR EXISTS(SELECT 1 FROM groups WHERE avatar_url LIKE '%' || c.fid || '%' OR video_file_id = c.fid LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM user_profile_photos WHERE url LIKE '%' || c.fid || '%' OR video_file_id = c.fid LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM user_saved_gifs WHERE gif_id = c.fid OR url LIKE '%' || c.fid || '%' OR thumb_url LIKE '%' || c.fid || '%' LIMIT 1)
-		   OR EXISTS(SELECT 1 FROM user_stories WHERE media_url LIKE '%' || c.fid || '%' OR thumb_url LIKE '%' || c.fid || '%' LIMIT 1)
+		   OR EXISTS(SELECT 1 FROM user_stories WHERE media_file_id = c.fid OR thumb_file_id = c.fid OR media_url LIKE '%' || c.fid || '%' OR thumb_url LIKE '%' || c.fid || '%' LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM scheduled_messages WHERE status IN ('pending', 'sending') AND payload_json LIKE '%' || c.fid || '%' LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM sticker_packs WHERE items_json LIKE '%' || c.fid || '%' LIMIT 1)
 		   OR EXISTS(SELECT 1 FROM user_stickers WHERE sticker_id = c.fid LIMIT 1)

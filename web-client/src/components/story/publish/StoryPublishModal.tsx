@@ -16,11 +16,11 @@ import { STORY_DEFAULT_PERIOD } from '../../../config';
 import { isChatChannel } from '../../../global/helpers';
 import { isApiPeerChat } from '../../../global/helpers/peers';
 import { getStoryPostingBlocker, getStoryPostingCheck } from '../../../global/helpers/stories';
-import { selectIsCurrentUserPremium } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
 import { getHours } from '../../../util/dates/units';
 import stopEvent from '../../../util/stopEvent';
 import { showStoryPostingRefusal } from '../../../util/storyPosting';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getHiddenStoryMentions } from '../helpers/hiddenMentions';
 import { getStoryPrivacySubtitle } from '../helpers/privacySubtitle';
 
@@ -123,12 +123,16 @@ const StoryPublishModal = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const forceNoForwards = fdbFlags.isAllowed('global_protect_content') || !fdbFlags.isAllowed('allow_media_download');
   const screenRef = useRef<HTMLDivElement>();
   const [privacy, setPrivacy] = useState<StoryPrivacyChoice>(
     () => (storyPostSettings ? getKnownPrivacy(storyPostSettings.privacy, usersById) : DEFAULT_PRIVACY),
   );
   const [isPinned, setIsPinned] = useState(storyPostSettings?.isPinned ?? true);
-  const [isNoForwards, setIsNoForwards] = useState(storyPostSettings?.isNoForwards ?? false);
+  const [isNoForwards, setIsNoForwards] = useState(
+    forceNoForwards ? true : (storyPostSettings?.isNoForwards ?? fdbFlags.storyDefaultNoForwards ?? true),
+  );
   const [isSubmitted, markSubmitted, unmarkSubmitted] = useFlag();
   const [activeScreen, setActiveScreen] = useState(Screens.Privacy);
   const [excludedVisibility, setExcludedVisibility] = useState<'everybody' | 'contacts'>('everybody');
@@ -271,7 +275,13 @@ const StoryPublishModal = ({
   });
 
   const handlePinnedToggle = useLastCallback(() => setIsPinned((current) => !current));
-  const handleScreenshotsToggle = useLastCallback(() => setIsNoForwards((current) => !current));
+  const handleScreenshotsToggle = useLastCallback(() => {
+    if (forceNoForwards) {
+      showNotification({ message: '管理员已开启全站防保存保护，当前动态禁止保存与转发' });
+      return;
+    }
+    setIsNoForwards((current) => !current);
+  });
 
   const albums = albumsByPeerId[postAsId];
 
@@ -315,7 +325,7 @@ const StoryPublishModal = ({
       peerId: postAsId,
       privacy,
       isPinned,
-      isNoForwards,
+      isNoForwards: forceNoForwards ? true : isNoForwards,
       period,
       albumIds: isPinned && albumIds.length ? albumIds : undefined,
     });
@@ -541,9 +551,9 @@ const StoryPublishModal = ({
             </>
           )}
           <Island>
-            <ListItem ripple onClick={handleScreenshotsToggle}>
+            <ListItem ripple disabled={forceNoForwards} onClick={handleScreenshotsToggle}>
               <span>{lang('StoryAllowScreenshots')}</span>
-              <Switch checked={!isNoForwards} />
+              <Switch checked={!(forceNoForwards || isNoForwards)} disabled={forceNoForwards} />
             </ListItem>
             <ListItem ripple onClick={handlePinnedToggle}>
               <span>{lang(keepKey)}</span>
@@ -664,7 +674,7 @@ export default memo(withGlobal<OwnProps>((global): Complete<StateProps> => ({
   usersById: global.users.byId,
   chatsById: global.chats.byId,
   currentUserId: global.currentUserId!,
-  isFormattingLocked: global.appConfig.storiesEntities === 'premium' && !selectIsCurrentUserPremium(global),
+  isFormattingLocked: global.appConfig.storiesEntities === 'disabled',
 }))(StoryPublishModal));
 
 // Remembered people may be gone from the account by now

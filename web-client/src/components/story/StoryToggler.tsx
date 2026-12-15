@@ -8,8 +8,11 @@ import type { GlobalState } from '../../global/types';
 import type { StoryUpload } from '../../types';
 
 import { ANIMATION_END_DELAY, PREVIEW_AVATAR_COUNT } from '../../config';
-import { selectIsForumPanelOpen, selectPerformanceSettingsValue, selectTabState } from '../../global/selectors';
+import {
+  selectCanPostOwnStories, selectIsForumPanelOpen, selectPerformanceSettingsValue, selectTabState,
+} from '../../global/selectors';
 import { compact } from '../../util/iteratees';
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { animateClosing, animateOpening, ANIMATION_DURATION } from './helpers/ribbonAnimation';
 import { getLastStoryUploadByPeerId, mergeStoryUploadPeerIds } from './helpers/storyUploads';
 
@@ -32,6 +35,7 @@ interface OwnProps {
 interface StateProps {
   currentUserId: string;
   orderedPeerIds: string[];
+  canPostOwnStories?: boolean;
   isShown: boolean;
   isForumPanelOpen?: boolean;
   withAnimation?: boolean;
@@ -51,6 +55,7 @@ const PRELOAD_PEERS = 5;
 function StoryToggler({
   currentUserId,
   orderedPeerIds,
+  canPostOwnStories,
   usersById,
   chatsById,
   canShow,
@@ -64,6 +69,8 @@ function StoryToggler({
   const { toggleStoryRibbon } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowStories = fdbFlags.isAllowed('allow_stories');
 
   const forceUpdate = useForceUpdate();
 
@@ -73,13 +80,16 @@ function StoryToggler({
   const isSelfInStack = Boolean(uploadByPeerId[currentUserId] || usersById[currentUserId]?.hasUnreadStories)
     || peerIds.length <= PREVIEW_AVATAR_COUNT;
 
-  const stackPeerIds = useMemo(() => (
-    peerIds
+  const stackPeerIds = useMemo(() => {
+    const basePeerIds = canPostOwnStories && !peerIds.includes(currentUserId) && !peerIds.length
+      ? [currentUserId]
+      : peerIds;
+    return basePeerIds
       .filter((id) => (usersById[id] || chatsById[id]) && (id !== currentUserId || isSelfInStack))
-      .slice(0, PREVIEW_AVATAR_COUNT)
-  ), [peerIds, usersById, chatsById, currentUserId, isSelfInStack]);
+      .slice(0, PREVIEW_AVATAR_COUNT);
+  }, [peerIds, canPostOwnStories, usersById, chatsById, currentUserId, isSelfInStack]);
 
-  const isVisible = canShow && isShown;
+  const isVisible = allowStories && canShow && isShown;
   // For some reason, setting 'slow' here also fixes scroll freezes on iOS when collapsing Story Ribbon
   const { ref, shouldRender } = useShowTransition<HTMLButtonElement>({
     isOpen: isVisible,
@@ -137,7 +147,7 @@ function StoryToggler({
   useStoryPreloader(preloadPeerIds);
 
   useEffect(() => {
-    if (!withAnimation || isForumPanelOpen) return;
+    if (!allowStories || !withAnimation || isForumPanelOpen) return;
     if (isVisible) {
       beginHeavyAnimation(ANIMATION_DURATION + ANIMATION_END_DELAY);
       animateClosing(isArchived);
@@ -145,9 +155,9 @@ function StoryToggler({
       beginHeavyAnimation(ANIMATION_DURATION + ANIMATION_END_DELAY);
       animateOpening(isArchived);
     }
-  }, [isArchived, isVisible, withAnimation, isForumPanelOpen]);
+  }, [allowStories, isArchived, isVisible, withAnimation, isForumPanelOpen]);
 
-  if (!shouldRender) {
+  if (!allowStories || !shouldRender) {
     return undefined;
   }
 
@@ -194,6 +204,7 @@ export default memo(withGlobal<OwnProps>((global, { isArchived }): Complete<Stat
   return {
     currentUserId: global.currentUserId!,
     orderedPeerIds: isArchived ? archived : active,
+    canPostOwnStories: !isArchived && selectCanPostOwnStories(global),
     isShown: isArchived ? !isArchivedRibbonShown : !isRibbonShown,
     isForumPanelOpen,
     withAnimation,

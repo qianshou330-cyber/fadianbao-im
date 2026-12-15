@@ -53,6 +53,12 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	viewer := m.users[uid]
+	viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+	if viewerIsAdmin {
+		return true, nil
+	}
+
 	if mf, ok := m.mediaFiles[fileID]; ok && mf != nil && mf.UploaderUID == uid {
 		return true, nil
 	}
@@ -78,21 +84,78 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 			return true, nil
 		}
 	}
-	// Check active stories (public or contacts)
-	now := time.Now()
+	// Check active OR pinned stories with strict D4 privacy enforcement
+	now := time.Now().UTC()
 	for _, st := range m.stories {
-		if st == nil || st.ExpiresAt.Before(now) {
+		if st == nil {
 			continue
 		}
-		if strings.Contains(st.MediaURL, fileID) || strings.Contains(st.ThumbURL, fileID) {
-			if st.UserUID == uid || st.Privacy == "" || st.Privacy == "everybody" {
+		if st.ExpiresAt.Before(now) && !st.IsPinned && st.UserUID != uid {
+			continue
+		}
+		if st.MediaFileID == fileID || st.ThumbFileID == fileID || strings.Contains(st.MediaURL, fileID) || strings.Contains(st.ThumbURL, fileID) {
+			if m.canViewerSeeStoryLocked(st, uid, viewerIsAdmin) {
 				return true, nil
 			}
-			if m.friends[st.UserUID] != nil {
-				if _, ok := m.friends[st.UserUID][uid]; ok {
+		}
+	}
+	// Check user avatars & profile photos (allowed unless blocked by target)
+	for _, u := range m.users {
+		if u == nil {
+			continue
+		}
+		if strings.Contains(u.AvatarURL, fileID) || u.VideoFileID == fileID {
+			if u.UID == uid || !m.isBlockedLocked(u.UID, uid) {
+				return true, nil
+			}
+		}
+	}
+	for ownerUID, photos := range m.userProfilePhotos {
+		for _, ph := range photos {
+			if strings.Contains(ph.URL, fileID) || ph.VideoFileID == fileID {
+				if ownerUID == uid || !m.isBlockedLocked(ownerUID, uid) {
 					return true, nil
 				}
 			}
+		}
+	}
+	// Check group avatars (allowed for members or public groups)
+	for gid, grp := range m.groups {
+		if grp == nil {
+			continue
+		}
+		if strings.Contains(grp.AvatarURL, fileID) || grp.VideoFileID == fileID {
+			if grp.PublicUsername != "" {
+				return true, nil
+			}
+			if mems := m.groupMemberSet[gid]; mems != nil {
+				if _, ok := mems[uid]; ok {
+					return true, nil
+				}
+			}
+		}
+	}
+	// Check public or owned sticker packs, saved GIFs, wallpapers
+	for _, sp := range m.stickerPacks {
+		if sp == nil || (!sp.IsPublic && sp.OwnerUID != uid) {
+			continue
+		}
+		for _, it := range sp.Items {
+			if it.ID == fileID || strings.Contains(it.MediaURL, fileID) {
+				return true, nil
+			}
+		}
+	}
+	if gifs := m.userSavedGIFs[uid]; gifs != nil {
+		for _, g := range gifs {
+			if g.GifID == fileID || strings.Contains(g.URL, fileID) || strings.Contains(g.ThumbURL, fileID) {
+				return true, nil
+			}
+		}
+	}
+	for _, wp := range m.userWallpapers[uid] {
+		if strings.Contains(wp.URL, fileID) {
+			return true, nil
 		}
 	}
 	// Check contact custom photos for this user
@@ -245,6 +308,9 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	if uid == "" || fileID == "" {
 		return false, nil
 	}
+	if s.isUserAdminPG(ctx, uid) {
+		return true, nil
+	}
 	like := "%" + fileID + "%"
 	dmPrefix := "p:" + uid + ":%"
 	dmSuffix := "%:" + uid
@@ -263,11 +329,33 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 			  )
 			LIMIT 1
 		) OR EXISTS(
-			SELECT 1 FROM user_stories st
-			WHERE st.expires_at > NOW()
-			  AND (st.media_url LIKE $3 OR st.thumb_url LIKE $3)
-			  AND (st.user_uid = $2 OR st.privacy IN ('', 'everybody')
-			       OR EXISTS (SELECT 1 FROM friendships f WHERE f.user_uid = st.user_uid AND f.peer_uid = $2))
+			SELECT 1 FROM users u
+			WHERE (u.avatar_url LIKE $3)
+			  AND (u.uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.blocked_uid = $2))
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM user_profile_photos pp
+			WHERE (pp.url LIKE $3 OR pp.video_file_id = $1)
+			  AND (pp.user_uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.blocked_uid = $2))
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM groups g
+			WHERE (g.avatar_url LIKE $3 OR g.video_file_id = $1)
+			  AND (COALESCE(g.public_username, '') <> '' OR EXISTS (
+					SELECT 1 FROM group_members gm WHERE gm.group_id = g.group_id AND gm.user_uid = $2
+			  ))
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM sticker_packs sp
+			WHERE (sp.is_public = TRUE OR sp.owner_uid = $2) AND sp.items_json LIKE $3
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM user_saved_gifs sg
+			WHERE sg.user_uid = $2 AND (sg.gif_id = $1 OR sg.url LIKE $3 OR sg.thumb_url LIKE $3)
+			LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM user_wallpapers wp
+			WHERE wp.user_uid = $2 AND wp.url LIKE $3
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_contact_photos cp
@@ -275,7 +363,34 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 			LIMIT 1
 		)
 	`, fileID, uid, like, dmPrefix, dmSuffix).Scan(&allowed)
-	return allowed, err
+	if err != nil || allowed {
+		return allowed, err
+	}
+	// Check active OR pinned stories referencing this media file with strict D4 privacy rules.
+	rows, qErr := s.pool.Query(ctx, `
+		SELECT story_id, user_uid, privacy, COALESCE(allow_user_ids_json,'[]'), COALESCE(block_user_ids_json,'[]'), is_pinned, expires_at
+		FROM user_stories
+		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 OR thumb_url LIKE $2)
+		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $3)
+		LIMIT 20
+	`, fileID, like, uid)
+	if qErr != nil {
+		return false, qErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st models.UserStory
+		var allowJSON, blockJSON string
+		if sErr := rows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt); sErr != nil {
+			return false, sErr
+		}
+		st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
+		st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
+		if s.canViewerSeeStoryPG(ctx, &st, uid, false) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *PostgresStore) HasMTProtoFileID(ctx context.Context, fileID string) (bool, error) {

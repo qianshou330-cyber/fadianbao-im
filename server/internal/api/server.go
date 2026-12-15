@@ -793,6 +793,10 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.LoginLogoTgsURL = resolvedLogoURL
 	pubSettings.MediaCDNURLs = cdnURLs
 	pubSettings.MediaCDNDirectOSSEnabled = directOSS
+	pubSettings.StoryDailyLimit = models.EffectiveStoryDailyLimit(settings)
+	pubSettings.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(settings)
+	pubSettings.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(settings)
+	pubSettings.StoryDefaultNoForwards = settings.StoryDefaultNoForwards
 
 	viewerRole := models.RoleMember
 	if optClaims, ok := s.parseOptionalMediaClaims(r); ok && optClaims != nil {
@@ -826,6 +830,10 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"sms_register_required":          IsSMSRegisterRequired(settings, s.cfg),
 		"group_message_retention_days":   settings.GroupMessageRetentionDays,
 		"private_message_retention_days": settings.PrivateMessageRetentionDays,
+		"story_daily_limit":              pubSettings.StoryDailyLimit,
+		"story_max_video_sec":            pubSettings.StoryMaxVideoSec,
+		"story_archive_retention_days":   pubSettings.StoryArchiveRetentionDays,
+		"story_default_noforwards":       pubSettings.StoryDefaultNoForwards,
 		"translate_api_configured":       strings.TrimSpace(settings.TranslateAPIURL) != "",
 		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
 		"login_logo_tgs_url":             resolvedLogoURL,
@@ -4010,6 +4018,10 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		VoiceCallPolicy             *string         `json:"voice_call_policy"`
 		MediaCDNURLs                *[]string       `json:"media_cdn_urls"`
 		MediaCDNDirectOSSEnabled    *bool           `json:"media_cdn_direct_oss_enabled"`
+		StoryDailyLimit             *int            `json:"story_daily_limit"`
+		StoryMaxVideoSec            *int            `json:"story_max_video_sec"`
+		StoryArchiveRetentionDays   *int            `json:"story_archive_retention_days"`
+		StoryDefaultNoForwards      *bool           `json:"story_default_noforwards"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -4115,6 +4127,18 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if patch.MediaCDNDirectOSSEnabled != nil {
 		cur.MediaCDNDirectOSSEnabled = *patch.MediaCDNDirectOSSEnabled
 	}
+	if patch.StoryDailyLimit != nil {
+		cur.StoryDailyLimit = models.ClampStoryDailyLimit(*patch.StoryDailyLimit)
+	}
+	if patch.StoryMaxVideoSec != nil {
+		cur.StoryMaxVideoSec = models.ClampStoryMaxVideoSec(*patch.StoryMaxVideoSec)
+	}
+	if patch.StoryArchiveRetentionDays != nil {
+		cur.StoryArchiveRetentionDays = models.ClampStoryArchiveRetentionDays(*patch.StoryArchiveRetentionDays)
+	}
+	if patch.StoryDefaultNoForwards != nil {
+		cur.StoryDefaultNoForwards = *patch.StoryDefaultNoForwards
+	}
 	policyExplicit := false
 	if patch.VoiceCallPolicy != nil && strings.TrimSpace(*patch.VoiceCallPolicy) != "" {
 		norm := models.NormalizeVoiceCallPolicy(*patch.VoiceCallPolicy)
@@ -4192,12 +4216,28 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAdminRecalledAudit(w http.ResponseWriter, r *http.Request) {
-	msgs, err := s.store.ListRecalledMessages(r.Context(), 100)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 30
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	channelID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	msgs, total, err := s.store.ListRecalledMessagesPaginated(r.Context(), q, channelID, limit, offset)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"recalled_messages": msgs})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":          msgs,
+		"recalled_messages": msgs,
+		"total":             total,
+		"limit":             limit,
+		"offset":            offset,
+	})
 }
 
 func (s *Server) handleAdminCreateRelease(w http.ResponseWriter, r *http.Request) {

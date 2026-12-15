@@ -1152,8 +1152,7 @@ addActionHandler('shareStoryFromWebApp', async (global, actions, payload): Promi
     return;
   }
 
-  // A link widget is a Premium feature and takes only https links
-  const widget: StoryWidget | undefined = widgetLink && selectIsCurrentUserPremium(global)
+  const widget: StoryWidget | undefined = widgetLink
     && isValidProtocol(widgetLink.url, ['https'])
     ? { type: 'link', url: widgetLink.url, name: widgetLink.name }
     : undefined;

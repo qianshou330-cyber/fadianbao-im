@@ -2,12 +2,14 @@ import type { ApiTypeStory } from '../../../api/types';
 import { ApiMediaFormat } from '../../../api/types';
 
 import { getStoryMediaHash, hasMessageText } from '../../../global/helpers';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 
 import useMedia from '../../../hooks/useMedia';
 
 export default function useStoryProps(
-  story?: ApiTypeStory, isCurrentUserPremium = false, isDropdownMenuOpen = false,
+  story?: ApiTypeStory, _isCurrentUserPremium = false, isDropdownMenuOpen = false,
 ) {
+  const fdbFlags = useFdbFeatureFlags();
   const isLoadedStory = story && 'content' in story;
   const isDeletedStory = story && 'isDeleted' in story;
   const hasText = isLoadedStory ? hasMessageText(story) : false;
@@ -36,7 +38,9 @@ export default function useStoryProps(
   const bestImageData = isVideo ? previewBlobUrl : fullMediaData || previewBlobUrl;
   const hasThumb = !previewBlobUrl && !hasFullData;
 
-  const canDownload = isCurrentUserPremium && isLoadedStory && !story.noForwards;
+  const allowMediaDownload = fdbFlags.isAllowed('allow_media_download');
+  const globalProtectContent = fdbFlags.isAllowed('global_protect_content');
+  const canDownload = Boolean(isLoadedStory && !story.noForwards && allowMediaDownload && !globalProtectContent);
   const downloadHash = isLoadedStory ? getStoryMediaHash(story, 'download') : undefined;
   const downloadMediaData = useMedia(downloadHash, !canDownload && !isDropdownMenuOpen);
 

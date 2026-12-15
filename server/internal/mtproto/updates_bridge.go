@@ -598,6 +598,90 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		}
 		return
 
+	case "story.updated":
+		var p struct {
+			Action        string `json:"action"`
+			OwnerUID      string `json:"owner_uid"`
+			StoryID       string `json:"story_id"`
+			StoryIntID    int    `json:"story_int_id"`
+			Origin        string `json:"origin"`
+			AdminTakedown bool   `json:"admin_takedown"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Origin == "mtproto" {
+			return
+		}
+		if p.OwnerUID == "" || p.StoryID == "" {
+			return
+		}
+		ownerTGID := g.idMap.UserID(ctx, g.store, p.OwnerUID)
+		if ownerTGID == 0 {
+			return
+		}
+		storyIntID := p.StoryIntID
+		if storyIntID <= 0 {
+			storyIntID = g.idMap.MsgID(p.StoryID)
+		}
+		if storyIntID <= 0 {
+			return
+		}
+		now := int(time.Now().Unix())
+		ownerPeer := &tg.PeerUser{UserID: ownerTGID}
+		if p.Action == "deleted" {
+			targetUIDs := uids
+			if p.AdminTakedown || len(targetUIDs) == 0 {
+				targetUIDs = nil // broadcast to all online sessions so everyone clears the taken-down story immediately
+			}
+			g.pushUpdatesToUsers(targetUIDs, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdateStory{
+							Peer:  ownerPeer,
+							Story: &tg.StoryItemDeleted{ID: storyIntID},
+						},
+					},
+					Date: now,
+				}
+			})
+			return
+		}
+		st, err := g.store.GetStory(ctx, p.StoryID)
+		if err != nil || st == nil {
+			return
+		}
+		ownerUser, _ := g.store.GetUserByUID(ctx, st.UserUID)
+		targetUIDs := uids
+		if len(targetUIDs) == 0 {
+			targetUIDs = []string{st.UserUID}
+			if contacts, cErr := g.store.ListContacts(ctx, st.UserUID); cErr == nil {
+				for _, c := range contacts {
+					if c.UID != "" {
+						targetUIDs = append(targetUIDs, c.UID)
+					}
+				}
+			}
+		}
+		g.pushUpdatesToUsers(targetUIDs, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			if viewerUID != st.UserUID && !g.canViewerSeeStory(sessCtx, st, viewerUID) {
+				return nil
+			}
+			stCopy := *st
+			var users []tg.UserClass
+			if ownerUser != nil {
+				users = []tg.UserClass{g.mapUser(sessCtx, ownerUser, viewerUID, viewerUID == st.UserUID)}
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateStory{
+						Peer:  ownerPeer,
+						Story: g.mapStoryItem(sessCtx, stCopy, viewerUID),
+					},
+				},
+				Users: users,
+				Date:  now,
+			}
+		})
+		return
+
 	case "recent_stickers.updated":
 		now := int(time.Now().Unix())
 		if len(uids) > 0 {
@@ -646,8 +730,9 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			Scope          string   `json:"scope"`
 			MessageIDs     []string `json:"message_ids"`
 			ClearAll       bool     `json:"clear_all"`
+			Origin         string   `json:"origin"`
 		}
-		if err := json.Unmarshal(evt.Payload, &p); err != nil {
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Origin == "mtproto" {
 			return
 		}
 		tgIDs := make([]int, 0, len(p.MessageIDs))
@@ -679,22 +764,8 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			})
 			return
 		}
-		// Pre-log 1 PTS per target user (including offline devices) before fanout.
-		userPtsMap := make(map[string]int, len(uids))
-		for _, u := range uids {
-			if u == "" {
-				continue
-			}
-			if _, done := userPtsMap[u]; done {
-				continue
-			}
-			userPtsMap[u] = g.logUserPtsDelete(ctx, u, tgIDs, len(tgIDs))
-		}
-		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, viewerUID string) tg.UpdatesClass {
-			pts := userPtsMap[viewerUID]
-			if pts == 0 {
-				pts = g.logUserPtsDelete(ctx, viewerUID, tgIDs, len(tgIDs))
-			}
+		g.pushDMUpdatesSerialized(ctx, uids, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+			pts := g.logUserPtsDelete(sessCtx, viewerUID, tgIDs, len(tgIDs))
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateDeleteMessages{
@@ -1316,31 +1387,20 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 				targets = append(append([]string(nil), targets...), readerUID)
 			}
 			if evt.ChannelType == models.ChannelTypeGroup {
-				// v4.6.5: Reading a group NEVER advances shared channel PTS!
-				// Only pass the current channel PTS as informational metadata in UpdateReadChannelInbox.
+				// v4.6.5 + SRV-5: Reading a supergroup NEVER advances shared channel PTS and NEVER
+				// fans out UpdateReadChannelOutbox to all N members (prevents O(N^2) read-receipt storm).
+				// Only sync UpdateReadChannelInbox to the reader's own other devices.
 				groupReadPts := g.currentChannelPts(evt.ChannelID)
-				g.pushUpdatesToUsers(targets, readOrig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				g.pushUpdatesToUsers([]string{readerUID}, readOrig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 					gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
-					if viewerUID == readerUID {
-						stillUnread := g.computeStillUnreadCount(sessCtx, viewerUID, evt.ChannelID, models.ChannelTypeGroup, maxID)
-						return &tg.Updates{
-							Updates: []tg.UpdateClass{
-								&tg.UpdateReadChannelInbox{
-									ChannelID:        gid,
-									MaxID:            maxID,
-									StillUnreadCount: stillUnread,
-									Pts:              groupReadPts,
-								},
-							},
-							Date: int(time.Now().Unix()),
-							Seq:  0,
-						}
-					}
+					stillUnread := g.computeStillUnreadCount(sessCtx, viewerUID, evt.ChannelID, models.ChannelTypeGroup, maxID)
 					return &tg.Updates{
 						Updates: []tg.UpdateClass{
-							&tg.UpdateReadChannelOutbox{
-								ChannelID: gid,
-								MaxID:     maxID,
+							&tg.UpdateReadChannelInbox{
+								ChannelID:        gid,
+								MaxID:            maxID,
+								StillUnreadCount: stillUnread,
+								Pts:              groupReadPts,
 							},
 						},
 						Date: int(time.Now().Unix()),

@@ -16,7 +16,6 @@ import {
   selectUserFullInfo,
 } from '../../../global/selectors';
 import { selectCurrentLimit } from '../../../global/selectors/limits';
-import renderText from '../../common/helpers/renderText';
 
 import useFlag from '../../../hooks/useFlag';
 import useHistoryBack from '../../../hooks/useHistoryBack';
@@ -221,7 +220,7 @@ const ManageBot = ({
               onClick={handleChangeSettings}
             />
             <IslandDescription>
-              {renderText(lang('BotManageInfo'), ['links'])}
+              请在发电报管理后台或机器人设置中管理此机器人。
             </IslandDescription>
           </div>
         </Island>

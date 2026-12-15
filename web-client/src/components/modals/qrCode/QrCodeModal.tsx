@@ -36,6 +36,7 @@ import { CLIPBOARD_ITEM_SUPPORTED, copyTextToClipboard } from '../../../util/cli
 import { isUserId } from '../../../util/entities/ids';
 import { createStyledQrCode } from '../../../util/qrCode/buildStyledQrCode';
 import { computeQrThemeColors } from '../../../util/qrCode/shareThemeColors';
+import { openLocalQrImagePicker } from '../../../util/qrImageDecoder';
 import formatUsername from '../../common/helpers/formatUsername';
 import { getGiftAttributes } from '../../common/helpers/gifts';
 import { REM } from '../../common/helpers/mediaDimensions';
@@ -575,7 +576,11 @@ const QrCodeModal = ({
                   <div
                     className={buildClassName(styles.qrPlane, !isQrMounted && styles.qrPlaneHidden)}
                     aria-hidden="true"
-                    style={`width:${QR_PLANE_SIZE}px;height:${QR_PLANE_SIZE}px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,0.12);`}
+                    style={
+                      `width:${QR_PLANE_SIZE}px;height:${QR_PLANE_SIZE}px;display:flex;`
+                      + 'align-items:center;justify-content:center;border-radius:50%;'
+                      + 'background:#fff;box-shadow:0 1px 4px rgba(0,0,0,0.12);'
+                    }
                   >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
@@ -638,6 +643,14 @@ const QrCodeModal = ({
           onClick={handleCopyQr}
         >
           {lang('QrCodeCopy')}
+        </button>
+        <button
+          type="button"
+          className={styles.scanButton}
+          inert={Boolean(activePanel)}
+          onClick={() => openLocalQrImagePicker({ onBeforeNavigate: closeModal })}
+        >
+          识别图片二维码
         </button>
       </div>
     </Modal>

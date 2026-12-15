@@ -318,6 +318,29 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 	if phone != "" {
 		resp["phone"] = phone
 	}
+	if !blockedByTarget && s.checkFeature(r.Context(), claims, "allow_stories") {
+		if userStories, sErr := s.store.ListUserStories(r.Context(), target.UID, claims.UID, false); sErr == nil && len(userStories) > 0 {
+			now := time.Now().UTC()
+			hasPinned := false
+			maxActiveID := 0
+			for _, st := range userStories {
+				if st.IsPinned {
+					hasPinned = true
+				}
+				if st.ExpiresAt.After(now) {
+					if sid, idErr := s.store.GetOrCreateMTProtoMsgID(r.Context(), st.StoryID); idErr == nil && sid > maxActiveID {
+						maxActiveID = sid
+					}
+				}
+			}
+			resp["has_pinned_stories"] = hasPinned
+			if maxActiveID > 0 {
+				resp["stories_max_id"] = maxActiveID
+			}
+		} else {
+			resp["has_pinned_stories"] = false
+		}
+	}
 
 	showPresence := isAdmin || isSelf || (s.checkFeature(r.Context(), claims, "allow_online_presence") && s.canViewUserLastSeen(r.Context(), viewer, target))
 	if showPresence {

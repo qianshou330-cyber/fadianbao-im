@@ -72,6 +72,7 @@ import * as mediaLoader from '../../../util/mediaLoader';
 import { resolveTransitionName } from '../../../util/resolveTransitionName';
 import { formatFileSize, getUtf8Length } from '../../../util/text/textFormat';
 import { exportEditedMedia } from '../../../util/videoProcessingQueue';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { REM } from '../../common/helpers/mediaDimensions';
 import {
   discardMediaEditorGhost,
@@ -395,6 +396,8 @@ const MediaEditor = ({
   const layoutSourceSize = sourceSize
     ?? (editorSourceUrl ? getKnownMediaSize(editorSourceUrl) : undefined) ?? sourceSizeHint;
   const videoSource = source?.kind === 'video' ? source : undefined;
+  const fdbFlags = useFdbFeatureFlags();
+  const storyMaxVideoSec = Math.max(1, fdbFlags.storyMaxVideoSec || STORY_VIDEO_MAX_DURATION);
   const probe = videoSource?.probe;
   const duration = probe?.duration ?? videoSource?.frame.duration ?? 0;
   const frameRate = probe?.frameRate || DEFAULT_FRAME_RATE;
@@ -1128,7 +1131,10 @@ const MediaEditor = ({
       restore(initialEditState);
     } else if (isStory) {
       const storyDoc = createStoryEditDocument(
-        source.size, getStoryBackground(source.frame, source.size), source.kind === 'video' ? duration : undefined,
+        source.size,
+        getStoryBackground(source.frame, source.size),
+        source.kind === 'video' ? duration : undefined,
+        storyMaxVideoSec,
       );
       reset(story.initialWidget ? {
         ...storyDoc,
@@ -1881,6 +1887,13 @@ const MediaEditor = ({
   }
 
   const saveStory = useLastCallback(async () => {
+    if (videoSource && outputDuration > storyMaxVideoSec + 0.5) {
+      showNotification({
+        message: `动态视频时长不能超过 ${storyMaxVideoSec} 秒，请先裁剪后再发布`,
+      });
+      return;
+    }
+
     const caption = captionEditor.getAsFormatted();
     const extraLength = caption
       ? getUtf8Length(caption.text) - selectCurrentLimit(getGlobal(), 'storyCaptionLength') : 0;
@@ -2346,7 +2359,7 @@ const MediaEditor = ({
               trim={doc.trim}
               isPlaying={!isPausedByUser}
               canTrim={canProcessVideo && duration >= MIN_TRIMMABLE_VIDEO_DURATION}
-              maxTrimDuration={isAvatar ? AVATAR_VIDEO_MAX_DURATION : isStory ? STORY_VIDEO_MAX_DURATION : undefined}
+              maxTrimDuration={isAvatar ? AVATAR_VIDEO_MAX_DURATION : isStory ? storyMaxVideoSec : undefined}
               canMute={canMute}
               isMuted={doc.isMuted}
               isGif={isGif}

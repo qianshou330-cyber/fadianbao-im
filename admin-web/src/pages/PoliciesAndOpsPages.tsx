@@ -33,6 +33,8 @@ import {
   Globe,
   HardDrive,
   Activity,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -51,6 +53,9 @@ import {
   SystemSettings,
   TranslateTestResponse,
 } from '../api';
+import { isImeEvent } from '../ime';
+import ConfirmActionModal from '../components/ConfirmActionModal';
+import AuthorizedMedia, { AuthorizedDownloadButton } from '../components/AuthorizedMedia';
 
 const ANTI_RECALL_MODE_OPTIONS: {
   value: AntiRecallMode;
@@ -128,6 +133,12 @@ function normalizeRetentionDays(val: unknown, fallback: number): number {
   return Math.floor(num);
 }
 
+function clampPolicyInt(val: unknown, fallback: number, min: number, max: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
 function normalizeSettings(raw: SystemSettings): SystemSettings {
   const rawKey = (raw.translate_api_key || '').trim();
   const translateKeyConfigured = Boolean(raw.translate_api_key_configured || rawKey.length > 0);
@@ -153,6 +164,10 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
       typeof raw.private_message_retention_days === 'number'
         ? normalizeRetentionDays(raw.private_message_retention_days, 30)
         : 30,
+    story_daily_limit: clampPolicyInt(raw.story_daily_limit, 5, 1, 50),
+    story_max_video_sec: clampPolicyInt(raw.story_max_video_sec, 30, 5, 120),
+    story_archive_retention_days: clampPolicyInt(raw.story_archive_retention_days, 30, 1, 365),
+    story_default_noforwards: raw.story_default_noforwards !== false,
     sms_enabled: Boolean(raw.sms_enabled),
     sms_gateway_url: raw.sms_gateway_url || '',
     sms_status_url: raw.sms_status_url || '',
@@ -218,6 +233,10 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     translate_model: DEFAULT_TRANSLATE_MODEL,
     group_message_retention_days: 3,
     private_message_retention_days: 30,
+    story_daily_limit: 5,
+    story_max_video_sec: 30,
+    story_archive_retention_days: 30,
+    story_default_noforwards: true,
     sms_enabled: false,
     sms_gateway_url: '',
     sms_status_url: '',
@@ -241,9 +260,10 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [customCode, setCustomCode] = useState('');
   const [maxUses, setMaxUses] = useState(999999);
   const [creatingInvite, setCreatingInvite] = useState(false);
-  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'sms' | 'translate' | 'media_cdn' | null>(null);
+  const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'media_cdn' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
   const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
+  const [storiesSavedMsg, setStoriesSavedMsg] = useState('');
   const [smsSavedMsg, setSmsSavedMsg] = useState('');
   const [translateSavedMsg, setTranslateSavedMsg] = useState('');
   const [mediaCdnSavedMsg, setMediaCdnSavedMsg] = useState('');
@@ -282,6 +302,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [loginLogoBusy, setLoginLogoBusy] = useState(false);
   const [loginLogoMsg, setLoginLogoMsg] = useState('');
   const [loginLogoErr, setLoginLogoErr] = useState('');
+  const [resetLogoConfirmOpen, setResetLogoConfirmOpen] = useState(false);
 
   const handleUploadLoginLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -314,13 +335,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     }
   };
 
-  const handleResetLoginLogo = async () => {
-    if (!window.confirm('确认恢复为内置「凌空掠影」默认动态 Logo？')) return;
+  const confirmResetLoginLogo = async () => {
     setLoginLogoBusy(true);
     setLoginLogoErr('');
     setLoginLogoMsg('');
     try {
       const res = await client.resetLoginLogo();
+      setResetLogoConfirmOpen(false);
       if (res.settings) {
         setSettings(normalizeSettings(res.settings));
       } else {
@@ -329,6 +350,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       setLoginLogoMsg('已恢复内置「凌空掠影」默认动态 Logo');
       setTimeout(() => setLoginLogoMsg(''), 4000);
     } catch (err) {
+      setResetLogoConfirmOpen(false);
       setLoginLogoErr(err instanceof Error ? err.message : '恢复默认 Logo 失败');
     } finally {
       setLoginLogoBusy(false);
@@ -474,7 +496,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   }, [client]);
 
   const persistSettings = async (
-    section: 'policy' | 'retention' | 'sms' | 'translate' | 'media_cdn',
+    section: 'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'media_cdn',
     successText: string,
   ) => {
     setSavingSection(section);
@@ -501,6 +523,10 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
         group_message_retention_days: normalizeRetentionDays(settings.group_message_retention_days, 3),
         private_message_retention_days: normalizeRetentionDays(settings.private_message_retention_days, 30),
+        story_daily_limit: clampPolicyInt(settings.story_daily_limit, 5, 1, 50),
+        story_max_video_sec: clampPolicyInt(settings.story_max_video_sec, 30, 5, 120),
+        story_archive_retention_days: clampPolicyInt(settings.story_archive_retention_days, 30, 1, 365),
+        story_default_noforwards: settings.story_default_noforwards !== false,
         sms_gateway_url: (settings.sms_gateway_url || '').trim(),
         sms_status_url: (settings.sms_status_url || '').trim(),
         sms_call_url: (settings.sms_call_url || '').trim(),
@@ -544,6 +570,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       } else if (section === 'retention') {
         setRetentionSavedMsg(successText);
         setTimeout(() => setRetentionSavedMsg(''), 3000);
+      } else if (section === 'stories') {
+        setStoriesSavedMsg(successText);
+        setTimeout(() => setStoriesSavedMsg(''), 3500);
       } else if (section === 'translate') {
         setTranslateSavedMsg(successText);
         setTimeout(() => setTranslateSavedMsg(''), 3500);
@@ -1018,6 +1047,207 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           </button>
           {retentionSavedMsg && (
             <span className="text-xs text-emerald-400">{retentionSavedMsg}</span>
+          )}
+        </div>
+      </div>
+
+      {/* Stories Quota, Video Duration & Auto-Cleanup Retention Policy Card (D6/D8) */}
+      <div
+        data-testid="policies-stories-quota-card"
+        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Film className="w-4 h-4 text-emerald-400" />
+            动态（Stories）发布配额与归档自动清理策略
+          </div>
+          <span className="text-xs text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-full">
+            当前生效：每日 {settings.story_daily_limit ?? 5} 条 · 视频上限 {settings.story_max_video_sec ?? 30} 秒 · 保留 {settings.story_archive_retention_days ?? 30} 天
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="policy-story-daily-limit" className="text-xs font-semibold text-slate-200">
+                每日发布上限
+              </label>
+              <span className="text-[11px] text-slate-500">默认 5 条 · 1–50</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="policy-story-daily-limit"
+                type="number"
+                min={1}
+                max={50}
+                value={settings.story_daily_limit ?? 5}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    story_daily_limit: clampPolicyInt(e.target.value, 5, 1, 50),
+                  })
+                }
+                className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">条 / 人 / 天</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[3, 5, 10, 20].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setSettings({ ...settings, story_daily_limit: v })}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
+                    (settings.story_daily_limit ?? 5) === v
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 font-semibold'
+                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {v}条{v === 5 ? '(默认)' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="policy-story-max-video-sec" className="text-xs font-semibold text-slate-200">
+                单条视频最大时长
+              </label>
+              <span className="text-[11px] text-slate-500">默认 30 秒 · 5–120</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="policy-story-max-video-sec"
+                type="number"
+                min={5}
+                max={120}
+                value={settings.story_max_video_sec ?? 30}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    story_max_video_sec: clampPolicyInt(e.target.value, 30, 5, 120),
+                  })
+                }
+                className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">秒（四端拍摄与服务端联动校验）</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[15, 30, 60, 120].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setSettings({ ...settings, story_max_video_sec: v })}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
+                    (settings.story_max_video_sec ?? 30) === v
+                      ? 'bg-sky-500/20 border-sky-500/40 text-sky-300 font-semibold'
+                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {v}秒{v === 30 ? '(默认)' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="policy-story-archive-days" className="text-xs font-semibold text-slate-200">
+                过期未置顶动态自动清理保留天数
+              </label>
+              <span className="text-[11px] text-slate-500">默认 30 天 · 1–365</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="policy-story-archive-days"
+                type="number"
+                min={1}
+                max={365}
+                value={settings.story_archive_retention_days ?? 30}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    story_archive_retention_days: clampPolicyInt(e.target.value, 30, 1, 365),
+                  })
+                }
+                className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
+              />
+              <span className="text-xs text-slate-400">天后自动清理并回收 OSS 媒体</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[7, 15, 30, 90].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setSettings({ ...settings, story_archive_retention_days: v })}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
+                    (settings.story_archive_retention_days ?? 30) === v
+                      ? 'bg-amber-500/20 border-amber-500/40 text-amber-300 font-semibold'
+                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {v}天{v === 30 ? '(默认)' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+          <div className="space-y-0.5">
+            <div className="text-xs font-semibold text-white flex items-center gap-2">
+              <span>发布动态默认开启防保存 / 防截屏（story_default_noforwards）</span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                {settings.story_default_noforwards !== false ? '默认强保护' : '默认允许保存'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              开启后四端发布新动态默认勾选禁止他人保存/截屏/转发；叠加全局防泄密或禁止媒体下载时强制锁死。
+              <span className="text-amber-300 font-medium ml-1">提示：已置顶资料页动态不受自动清理影响。</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="发布动态默认开启防保存/防截屏"
+            aria-checked={settings.story_default_noforwards !== false}
+            onClick={() =>
+              setSettings({
+                ...settings,
+                story_default_noforwards: settings.story_default_noforwards === false,
+              })
+            }
+            className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+              settings.story_default_noforwards !== false ? 'bg-emerald-500' : 'bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-1 ${
+                settings.story_default_noforwards !== false ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            data-testid="policies-save-stories-btn"
+            disabled={savingSection !== null}
+            onClick={() =>
+              void persistSettings(
+                'stories',
+                '动态（Stories）发布配额与自动清理策略已保存并实时同步至全四端！',
+              )
+            }
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {savingSection === 'stories' ? '保存中…' : '保存动态策略'}
+          </button>
+          {storiesSavedMsg && (
+            <span className="text-xs text-emerald-400">{storiesSavedMsg}</span>
           )}
         </div>
       </div>
@@ -1769,8 +1999,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             </button>
             <button
               type="button"
+              data-testid="reset-login-logo-btn"
               disabled={loginLogoBusy || !settings.login_logo_tgs_url}
-              onClick={() => void handleResetLoginLogo()}
+              onClick={() => setResetLogoConfirmOpen(true)}
               className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -1796,15 +2027,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             </div>
           </div>
           {settings.login_logo_tgs_url && (
-            <a
-              href={client.resolveAssetUrl(settings.login_logo_tgs_url)}
-              target="_blank"
-              rel="noreferrer"
-              className="text-sky-400 hover:text-sky-300 inline-flex items-center gap-1 shrink-0"
-            >
-              <Link2 className="w-3.5 h-3.5" />
-              下载当前 .tgs
-            </a>
+            <AuthorizedDownloadButton
+              client={client}
+              url={settings.login_logo_tgs_url}
+              fileName="login-logo.tgs"
+              label="下载当前 .tgs"
+              onError={(msg) => setLoginLogoErr(msg)}
+            />
           )}
         </div>
 
@@ -1820,6 +2049,19 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             <span>{loginLogoErr}</span>
           </div>
         )}
+
+        <ConfirmActionModal
+          open={resetLogoConfirmOpen}
+          testId="reset-login-logo-confirm-modal"
+          title="确认恢复内置默认动态 Logo"
+          danger={true}
+          loading={loginLogoBusy}
+          confirmText="确认恢复默认"
+          description="确定要清除当前云端自定义 .tgs 动态 Logo，并恢复为内置「凌空掠影」默认动态 Logo 吗？"
+          impactSummary="影响范围：全站所有客户端（Web / Windows / Android / iOS）登录页刷新后将同步切回内置默认动效"
+          onConfirm={confirmResetLoginLogo}
+          onCancel={() => !loginLogoBusy && setResetLogoConfirmOpen(false)}
+        />
       </div>
 
       {/* Media Acceleration & Multi-Domain CDN + Aliyun OSS Card */}
@@ -2121,7 +2363,6 @@ function StickerItemPreview({
     (SUPPORTED_STICKER_FORMATS.includes((item.format || '').toLowerCase() as StickerFileFormat)
       ? ((item.format || '').toLowerCase() as StickerFileFormat)
       : detectStickerFileFormat(rawUrl)) || 'webp';
-  const src = item.previewUrl || client.resolveAssetUrl(rawUrl);
 
   if (fmt === 'tgs') {
     return (
@@ -2134,38 +2375,51 @@ function StickerItemPreview({
       </div>
     );
   }
-  if (fmt === 'webm' && src) {
-    return (
-      <div
-        className={`${sizeClass} rounded-xl bg-slate-950 border border-sky-500/30 overflow-hidden flex items-center justify-center shrink-0 relative`}
-      >
-        <video
-          src={src}
-          autoPlay
-          loop
-          muted
-          playsInline
-          className="w-full h-full object-contain"
-        />
-      </div>
-    );
-  }
-  if (src) {
-    return (
-      <div
-        className={`${sizeClass} rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center shrink-0`}
-      >
-        <img src={src} alt={item.emoji || 'sticker'} className="w-full h-full object-contain" />
-      </div>
-    );
-  }
-  return (
+  const fallbackEmoji = (
     <div
       className={`${sizeClass} rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-lg shrink-0`}
     >
       {item.emoji || '✨'}
     </div>
   );
+  if (fmt === 'webm' && rawUrl) {
+    return (
+      <div
+        className={`${sizeClass} rounded-xl bg-slate-950 border border-sky-500/30 overflow-hidden flex items-center justify-center shrink-0 relative`}
+      >
+        <AuthorizedMedia
+          client={client}
+          src={rawUrl}
+          kind="video"
+          videoControls={false}
+          autoPlay={true}
+          loop={true}
+          muted={true}
+          playsInline={true}
+          className="w-full h-full object-contain"
+          containerClassName="w-full h-full"
+          fallback={fallbackEmoji}
+        />
+      </div>
+    );
+  }
+  if (rawUrl) {
+    return (
+      <div
+        className={`${sizeClass} rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center shrink-0`}
+      >
+        <AuthorizedMedia
+          client={client}
+          src={rawUrl}
+          kind="image"
+          alt={item.emoji || 'sticker'}
+          className="w-full h-full object-contain"
+          fallback={fallbackEmoji}
+        />
+      </div>
+    );
+  }
+  return fallbackEmoji;
 }
 
 export function StickersPage({ client }: { client: AdminApiClient }) {
@@ -2191,6 +2445,7 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
   // Feedback & mutation states
   const [submitting, setSubmitting] = useState(false);
   const [deletingPackId, setDeletingPackId] = useState<string | null>(null);
+  const [deletePackTarget, setDeletePackTarget] = useState<StickerPack | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
@@ -2393,17 +2648,24 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
     }
   };
 
-  const handleDeletePack = async (pack: StickerPack) => {
+  const handleDeletePack = (pack: StickerPack) => {
     if (pack.is_builtin) return;
-    if (!window.confirm(`确定要删除公共贴纸包「${pack.title}」吗？删除后客户端将不再拉取此包。`)) {
-      return;
-    }
+    setDeletePackTarget(pack);
+  };
+
+  const confirmDeletePack = async () => {
+    if (!deletePackTarget || deletePackTarget.is_builtin) return;
+    const pack = deletePackTarget;
     setDeletingPackId(pack.pack_id);
     setErrorMsg('');
     try {
       await client.deleteStickerPack(pack.pack_id);
+      setDeletePackTarget(null);
+      setSuccessMsg(`已删除公共贴纸包「${pack.title}」`);
+      setTimeout(() => setSuccessMsg(''), 3500);
       await load();
     } catch (err) {
+      setDeletePackTarget(null);
       setErrorMsg(err instanceof Error ? err.message : '删除贴纸包失败');
     } finally {
       setDeletingPackId(null);
@@ -2875,6 +3137,34 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
           )}
         </div>
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(deletePackTarget)}
+        testId="delete-sticker-pack-confirm-modal"
+        title="确认删除公共贴纸包"
+        danger={true}
+        loading={Boolean(deletePackTarget && deletingPackId === deletePackTarget.pack_id)}
+        confirmText="确认删除贴纸包"
+        description={
+          deletePackTarget ? (
+            <div>
+              确定要永久删除公共贴纸包「<span className="text-white font-semibold">{deletePackTarget.title}</span>」（
+              <code className="text-xs text-slate-400">{deletePackTarget.pack_id}</code>）吗？
+            </div>
+          ) : null
+        }
+        impactSummary={
+          deletePackTarget
+            ? `影响范围：全站所有客户端将停止拉取该贴纸包（共 ${
+                deletePackTarget.items?.length || deletePackTarget.count || 0
+              } 枚贴纸），操作不可恢复`
+            : undefined
+        }
+        onConfirm={confirmDeletePack}
+        onCancel={() => {
+          if (!deletingPackId) setDeletePackTarget(null);
+        }}
+      />
     </div>
   );
 }
@@ -3171,43 +3461,87 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
   );
 }
 
+const AUDIT_LOG_ACTION_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: '全部操作动作' },
+  { value: 'update_settings', label: '修改系统策略/开关 (update_settings)' },
+  { value: 'delete_story', label: '强制下架动态 (delete_story)' },
+  { value: 'create_user', label: '创建用户 (create_user)' },
+  { value: 'update_user', label: '更新用户资料 (update_user)' },
+  { value: 'delete_user', label: '永久删除用户 (delete_user)' },
+  { value: 'kick_user', label: '强制踢下线 (kick_user)' },
+  { value: 'batch_freeze', label: '批量冻结 (batch_freeze)' },
+  { value: 'batch_mute', label: '批量禁言 (batch_mute)' },
+  { value: 'batch_kick', label: '批量下线 (batch_kick)' },
+  { value: 'batch_clear_history', label: '批量清屏 (batch_clear_history)' },
+  { value: 'update_group', label: '修改群组 (update_group)' },
+  { value: 'delete_group', label: '解散群组 (delete_group)' },
+  { value: 'send_announcement', label: '下发系统公告 (send_announcement)' },
+  { value: 'send_official_notification', label: '发送 777000 官方通知' },
+  { value: 'delete_sticker_pack', label: '删除贴纸包 (delete_sticker_pack)' },
+  { value: 'reset_login_logo', label: '重置登录 Logo (reset_login_logo)' },
+  { value: 'publish_release', label: '发布客户端版本 (publish_release)' },
+];
+
 export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
+  const PAGE_SIZE = 30;
   const [routes, setRoutes] = useState<Record<string, unknown> | null>(null);
   const [logs, setLogs] = useState<AdminAuditLog[]>([]);
-  const [logQuery, setLogQuery] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [logsTotal, setLogsTotal] = useState(0);
+  const [logPage, setLogPage] = useState(1);
+  const [logQueryInput, setLogQueryInput] = useState('');
+  const [appliedLogQuery, setAppliedLogQuery] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [loadingRoutes, setLoadingRoutes] = useState(true);
+  const [loadingLogs, setLoadingLogs] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const load = async () => {
-    setLoading(true);
+  const loadRoutes = async () => {
+    setLoadingRoutes(true);
     setErrorMsg('');
     try {
-      const [r, l] = await Promise.all([client.getClusterRoutes(), client.listAuditLogs(100)]);
+      const r = await client.getClusterRoutes();
       setRoutes(r && typeof r === 'object' ? r : null);
-      setLogs(l.logs || []);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '加载高可用线路与审计日志失败，请稍后重试');
+      setErrorMsg(err instanceof Error ? err.message : '加载高可用线路失败，请稍后重试');
     } finally {
-      setLoading(false);
+      setLoadingRoutes(false);
+    }
+  };
+
+  const loadLogs = async (page = logPage, q = appliedLogQuery, action = actionFilter) => {
+    setLoadingLogs(true);
+    setErrorMsg('');
+    try {
+      const offset = (page - 1) * PAGE_SIZE;
+      const res = await client.listAuditLogs({
+        limit: PAGE_SIZE,
+        offset,
+        q,
+        action,
+      });
+      setLogs(res.logs || []);
+      setLogsTotal(res.total);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载管理员操作日志失败，请稍后重试');
+    } finally {
+      setLoadingLogs(false);
     }
   };
 
   useEffect(() => {
-    void load();
+    void loadRoutes();
   }, [client]);
 
-  const filteredLogs = logQuery.trim()
-    ? logs.filter((l) => {
-        const q = logQuery.trim().toLowerCase();
-        return (
-          (l.admin_username || '').toLowerCase().includes(q) ||
-          (l.action || '').toLowerCase().includes(q) ||
-          (l.target_type || '').toLowerCase().includes(q) ||
-          (l.target_id || '').toLowerCase().includes(q) ||
-          (l.ip_addr || '').toLowerCase().includes(q)
-        );
-      })
-    : logs;
+  useEffect(() => {
+    void loadLogs(logPage, appliedLogQuery, actionFilter);
+  }, [client, logPage, appliedLogQuery, actionFilter]);
+
+  const applyLogSearch = () => {
+    setLogPage(1);
+    setAppliedLogQuery(logQueryInput.trim());
+  };
+
+  const totalLogPages = Math.max(1, Math.ceil(logsTotal / PAGE_SIZE));
 
   return (
     <div className="space-y-6">
@@ -3226,15 +3560,15 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
           </h2>
           <button
             type="button"
-            disabled={loading}
-            onClick={() => void load()}
+            disabled={loadingRoutes}
+            onClick={() => void loadRoutes()}
             className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingRoutes ? 'animate-spin' : ''}`} />
             刷新
           </button>
         </div>
-        {loading && !routes ? (
+        {loadingRoutes && !routes ? (
           <div className="p-6 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 text-center">
             正在加载集群边缘路由清单…
           </div>
@@ -3254,32 +3588,70 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
           <div className="flex items-center gap-2 text-base font-bold text-white">
             <ScrollText className="w-4 h-4 text-sky-400" />
             管理员操作审计日志
-            <span className="text-xs font-normal text-slate-500">
-              （{filteredLogs.length} / {logs.length} 条）
+            <span className="text-xs font-normal text-slate-400">
+              （共 {logsTotal} 条 · 第 {logPage}/{totalLogPages} 页）
             </span>
           </div>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              value={logQuery}
-              onChange={(e) => setLogQuery(e.target.value)}
-              placeholder="筛选操作人 / 动作 / 目标 / IP..."
-              className="w-full pl-8 pr-7 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-sky-500"
-            />
-            {logQuery && (
-              <button
-                type="button"
-                aria-label="清空日志搜索"
-                onClick={() => setLogQuery('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-500 hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={actionFilter}
+              onChange={(e) => {
+                setActionFilter(e.target.value);
+                setLogPage(1);
+              }}
+              aria-label="按动作筛选"
+              className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+            >
+              {AUDIT_LOG_ACTION_OPTIONS.map((opt) => (
+                <option key={opt.value || 'all'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <div className="relative w-60">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={logQueryInput}
+                onChange={(e) => setLogQueryInput(e.target.value)}
+                onKeyDown={(e) => !isImeEvent(e) && e.key === 'Enter' && applyLogSearch()}
+                placeholder="搜索操作人 / 目标 / 详情 / IP..."
+                className="w-full pl-8 pr-7 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-sky-500"
+              />
+              {logQueryInput && (
+                <button
+                  type="button"
+                  aria-label="清空日志搜索"
+                  onClick={() => {
+                    setLogQueryInput('');
+                    setAppliedLogQuery('');
+                    setLogPage(1);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-500 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={loadingLogs}
+              onClick={applyLogSearch}
+              className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              查询
+            </button>
+            <button
+              type="button"
+              disabled={loadingLogs}
+              onClick={() => void loadLogs(logPage, appliedLogQuery, actionFilter)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+            </button>
           </div>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm min-w-[680px]">
+          <table className="w-full text-left text-sm min-w-[760px]">
             <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
               <tr>
                 <th className="px-4 py-3">操作人</th>
@@ -3290,26 +3662,82 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {filteredLogs.map((l) => (
-                <tr key={l.id}>
-                  <td className="px-4 py-3 text-white font-medium">{l.admin_username}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-emerald-400">{l.action}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-300">
-                    {l.target_type}:{l.target_id}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-400">{l.ip_addr}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{new Date(l.created_at).toLocaleString('zh-CN')}</td>
-                </tr>
-              ))}
-              {filteredLogs.length === 0 && (
+              {logs.map((l) => {
+                const actorName = l.actor_nickname || l.admin_username || l.admin_uid;
+                const actorHandle = l.actor_username || l.admin_username;
+                const targetDisplay = l.target_nickname || l.target_name || '';
+                return (
+                  <tr key={l.id} className="hover:bg-slate-800/30">
+                    <td className="px-4 py-3">
+                      <div className="text-white font-medium text-xs">{actorName}</div>
+                      {actorHandle && (
+                        <div className="text-[11px] text-sky-400/90 font-mono">@{actorHandle}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-emerald-400">{l.action}</td>
+                    <td className="px-4 py-3 text-xs">
+                      {targetDisplay ? (
+                        <div>
+                          <div className="text-slate-100 font-medium">
+                            {targetDisplay}
+                            {l.target_username ? (
+                              <span className="text-sky-400/80 ml-1 font-normal">@{l.target_username}</span>
+                            ) : null}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {l.target_type}:{l.target_id}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="font-mono text-slate-300">
+                          {l.target_type}:{l.target_id || '—'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-400">{l.ip_addr}</td>
+                    <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">
+                      {new Date(l.created_at).toLocaleString('zh-CN')}
+                    </td>
+                  </tr>
+                );
+              })}
+              {logs.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-slate-500 text-sm">
-                    {logs.length === 0 ? '暂无管理员操作日志' : '没有符合当前筛选条件的操作日志'}
+                    {loadingLogs ? '正在加载管理员操作日志…' : '暂无符合条件的管理员操作日志'}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
+        </div>
+        <div className="px-4 py-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+          <div>
+            共 <span className="text-white font-semibold">{logsTotal}</span> 条记录（每页 {PAGE_SIZE} 条）
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={logPage <= 1 || loadingLogs}
+              onClick={() => setLogPage((p) => Math.max(1, p - 1))}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              上一页
+            </button>
+            <span className="text-slate-300">
+              第 {logPage} / {totalLogPages} 页
+            </span>
+            <button
+              type="button"
+              disabled={logPage >= totalLogPages || loadingLogs}
+              onClick={() => setLogPage((p) => Math.min(totalLogPages, p + 1))}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              下一页
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

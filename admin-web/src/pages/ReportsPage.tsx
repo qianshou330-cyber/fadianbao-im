@@ -10,9 +10,9 @@ import {
   MessageSquareWarning,
   UserX,
   AlertCircle,
-  AlertTriangle,
 } from 'lucide-react';
 import { AdminApiClient, ModerationReport } from '../api';
+import ConfirmActionModal from '../components/ConfirmActionModal';
 
 type StatusFilter = 'pending' | 'resolved' | 'dismissed' | 'all';
 type ResolveAction = 'dismiss' | 'delete_message' | 'ban_user' | 'delete_and_ban';
@@ -336,49 +336,45 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
         </div>
       )}
 
-      {/* Destructive Report Action Confirmation Modal */}
-      {confirmTarget && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#111318] border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center gap-2 text-rose-400 font-semibold text-sm">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              {ACTION_CONFIRM_META[confirmTarget.action].title}
+      {/* Destructive Report Action Confirmation Modal (D10) */}
+      <ConfirmActionModal
+        open={Boolean(confirmTarget)}
+        testId="report-action-confirm-modal"
+        title={confirmTarget ? ACTION_CONFIRM_META[confirmTarget.action].title : ''}
+        description={
+          confirmTarget ? ACTION_CONFIRM_META[confirmTarget.action].desc(confirmTarget.rep) : ''
+        }
+        impactSummary={
+          confirmTarget
+            ? `影响范围：${
+                confirmTarget.action === 'delete_message'
+                  ? '全端实时清除该违规消息，不可撤销'
+                  : confirmTarget.action === 'ban_user'
+                    ? `立即封禁账号「${confirmTarget.rep.target_name || confirmTarget.rep.target_uid || '—'}」并踢出全部在线设备`
+                    : `全端删除违规消息并立即封禁账号「${confirmTarget.rep.target_name || confirmTarget.rep.target_uid || '—'}」且踢下线`
+              }`
+            : undefined
+        }
+        details={
+          confirmTarget?.rep.message_snippet ? (
+            <div className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 break-words">
+              涉事快照：{confirmTarget.rep.message_snippet}
             </div>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              {ACTION_CONFIRM_META[confirmTarget.action].desc(confirmTarget.rep)}
-            </p>
-            {confirmTarget.rep.message_snippet && (
-              <div className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 break-words">
-                涉事快照：{confirmTarget.rep.message_snippet}
-              </div>
-            )}
-            <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={busyId === confirmTarget.rep.report_id}
-                onClick={() => setConfirmTarget(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer disabled:opacity-50"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busyId === confirmTarget.rep.report_id}
-                onClick={() => void handleResolve(confirmTarget.rep, confirmTarget.action)}
-                className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-50 ${
-                  ACTION_CONFIRM_META[confirmTarget.action].danger
-                    ? 'bg-rose-600 hover:bg-rose-500'
-                    : 'bg-amber-600 hover:bg-amber-500'
-                }`}
-              >
-                {busyId === confirmTarget.rep.report_id
-                  ? '执行中…'
-                  : ACTION_CONFIRM_META[confirmTarget.action].confirmLabel}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          ) : undefined
+        }
+        confirmText={confirmTarget ? ACTION_CONFIRM_META[confirmTarget.action].confirmLabel : '确认执行'}
+        danger={confirmTarget ? ACTION_CONFIRM_META[confirmTarget.action].danger : true}
+        loading={Boolean(confirmTarget && busyId === confirmTarget.rep.report_id)}
+        onConfirm={() => {
+          if (confirmTarget) {
+            return handleResolve(confirmTarget.rep, confirmTarget.action);
+          }
+          return undefined;
+        }}
+        onCancel={() => {
+          if (!busyId) setConfirmTarget(null);
+        }}
+      />
     </div>
   );
 }

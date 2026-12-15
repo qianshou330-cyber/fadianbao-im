@@ -7,7 +7,7 @@ import type { StoryPublisherState, StoryPublishSettings } from '../../../types';
 import type { MediaEditorStoryDraft, MediaEditorStoryResult } from '../../../types/mediaEditor';
 import type { MediaEditorResult } from '../../ui/mediaEditor/MediaEditor';
 
-import { selectIsCurrentUserPremium, selectTabState } from '../../../global/selectors';
+import { selectTabState } from '../../../global/selectors';
 import captureEscKeyListener from '../../../util/captureEscKeyListener';
 import { enterDarkModalScope } from '../../../util/darkModalScope';
 import { fetchBlob } from '../../../util/files';
@@ -28,12 +28,11 @@ import styles from './StoryPublisher.module.scss';
 type StateProps = {
   publisher?: StoryPublisherState;
   rememberedPeriod?: number;
-  isPremium?: boolean;
   currentUserId?: string;
 };
 
 const StoryPublisher = ({
-  publisher, rememberedPeriod, isPremium, currentUserId,
+  publisher, rememberedPeriod, currentUserId,
 }: StateProps) => {
   const {
     setStoryPublisherStep, closeStoryPublisher, postStory, editStory, repostStory, showNotification,
@@ -74,7 +73,7 @@ const StoryPublisher = ({
   const edit = renderingPublisher?.edit;
   const draft = renderingPublisher?.draft;
   const repost = renderingPublisher?.repost;
-  const initialPeriod = isPremium ? draft?.period ?? rememberedPeriod : undefined;
+  const initialPeriod = draft?.period ?? rememberedPeriod;
   const editorStory = useMemo(() => (peerId ? {
     peerId,
     period: initialPeriod,
@@ -186,6 +185,5 @@ const StoryPublisher = ({
 export default memo(withGlobal((global): Complete<StateProps> => ({
   publisher: selectTabState(global).storyPublisher,
   rememberedPeriod: global.settings.storyPostSettings?.period,
-  isPremium: selectIsCurrentUserPremium(global),
   currentUserId: global.currentUserId,
 }))(StoryPublisher));

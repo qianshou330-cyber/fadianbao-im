@@ -16,6 +16,7 @@ import {
   selectTabState,
 } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
+import { dispatchFdbMethod } from '../../../api/fadianbao/methods';
 
 import useFlag from '../../../hooks/useFlag';
 import useHistoryBack from '../../../hooks/useHistoryBack';
@@ -31,6 +32,24 @@ import Switch from '../../gili/primitives/Switch';
 import PermissionCheckboxList, { MEDIA_DROPDOWN_ROW_COUNT } from '../../main/PermissionCheckboxList';
 import FloatingActionButton from '../../ui/FloatingActionButton';
 import ListItem from '../../ui/ListItem';
+import RangeSlider from '../../ui/RangeSlider';
+
+const SLOW_MODE_STEPS = [0, 10, 30, 60, 300, 900, 3600];
+const SLOW_MODE_LABELS = ['关闭', '10秒', '30秒', '1分', '5分', '15分', '1时'];
+
+function slowModeSecondsToIndex(seconds?: number): number {
+  if (!seconds || seconds <= 0) return 0;
+  let bestIdx = 0;
+  let bestDiff = Infinity;
+  SLOW_MODE_STEPS.forEach((step, idx) => {
+    const diff = Math.abs(step - seconds);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = idx;
+    }
+  });
+  return bestIdx;
+}
 
 type OwnProps = {
   chatId: string;
@@ -49,6 +68,7 @@ type StateProps = {
   arePaidMessagesAvailable?: boolean;
   groupPeersPaidStars: number;
   canChargeForMessages?: boolean;
+  slowModeSeconds?: number;
 };
 
 const ITEM_HEIGHT = 48;
@@ -105,6 +125,7 @@ const ManageGroupPermissions = ({
   arePaidMessagesAvailable,
   canChargeForMessages,
   groupPeersPaidStars,
+  slowModeSeconds,
 }: OwnProps & StateProps) => {
   const { updateChatDefaultBannedRights, updatePaidMessagesPrice } = getActions();
 
@@ -137,6 +158,13 @@ const ManageGroupPermissions = ({
   const [isPriceForMessagesChanged, markPriceForMessagesChanged, unmarkPriceForMessagesChanged] = useFlag();
   const [isPriceForMessagesOpen, setIsPriceForMessagesOpen] = useState(canChargeForMessages);
   const [chargeForMessages, setChargeForMessages] = useState<number>(groupPeersPaidStars);
+  const [slowModeIndex, setSlowModeIndex] = useState<number>(() => slowModeSecondsToIndex(slowModeSeconds));
+  const [isSlowModeChanged, markSlowModeChanged, unmarkSlowModeChanged] = useFlag();
+
+  useEffect(() => {
+    setSlowModeIndex(slowModeSecondsToIndex(slowModeSeconds));
+    unmarkSlowModeChanged();
+  }, [chat?.id, slowModeSeconds, unmarkSlowModeChanged]);
 
   useEffect(() => {
     if (progress === ManagementProgress.Complete) {
@@ -161,12 +189,26 @@ const ManageGroupPermissions = ({
     });
   });
 
-  const handleUpdatePermissions = useLastCallback(() => {
+  const handleSlowModeChange = useLastCallback((nextIndex: number) => {
+    setSlowModeIndex(nextIndex);
+    markSlowModeChanged();
+  });
+
+  const handleUpdatePermissions = useLastCallback(async () => {
     if (isPriceForMessagesChanged) {
       handleUpdatePaidMessagesPrice();
     }
     if (havePermissionChanged) {
       handleSavePermissions();
+    }
+    if (isSlowModeChanged && chat) {
+      setIsLoading(true);
+      try {
+        await dispatchFdbMethod('toggleSlowMode', [{ chat, seconds: SLOW_MODE_STEPS[slowModeIndex] ?? 0 }]);
+        unmarkSlowModeChanged();
+      } finally {
+        setIsLoading(false);
+      }
     }
   });
 
@@ -205,7 +247,7 @@ const ManageGroupPermissions = ({
     markPriceForMessagesChanged();
   });
 
-  const arePermissionsChanged = isPriceForMessagesChanged || havePermissionChanged;
+  const arePermissionsChanged = isPriceForMessagesChanged || havePermissionChanged || isSlowModeChanged;
   const arePermissionsLoading = progress === ManagementProgress.InProgress || isLoading;
   return (
     <div
@@ -229,6 +271,20 @@ const ManageGroupPermissions = ({
             shiftedClassName="part"
           />
         </Island>
+
+        <IslandTitle dir="auto">慢速模式</IslandTitle>
+        <Island>
+          <div style="padding: 0.5rem 1rem 0.75rem;">
+            <RangeSlider
+              options={SLOW_MODE_LABELS}
+              value={slowModeIndex}
+              onChange={handleSlowModeChange}
+            />
+          </div>
+        </Island>
+        <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
+          开启后，普通群成员需等待所选间隔时间才能发送下一条消息。
+        </IslandDescription>
 
         {arePaidMessagesAvailable && (
           <Island>
@@ -328,6 +384,7 @@ export default memo(withGlobal<OwnProps>(
       arePaidMessagesAvailable: Boolean(fullInfo?.arePaidMessagesAvailable && configStarsPaidMessageCommissionPermille),
       canChargeForMessages: Boolean(paidMessagesStars && configStarsPaidMessageCommissionPermille),
       groupPeersPaidStars: paidMessagesStars || DEFAULT_CHARGE_FOR_MESSAGES,
+      slowModeSeconds: fullInfo?.slowMode?.seconds,
     };
   },
 )(ManageGroupPermissions));

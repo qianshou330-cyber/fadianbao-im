@@ -62,4 +62,7 @@ var V464MediaDerivativeSizesSQL string
 //go:embed 020_v465_local_evicted.sql
 var V465LocalEvictedSQL string
 
+//go:embed 021_round16_stories_full_parity.sql
+var V467StoriesFullParitySQL string
+
 

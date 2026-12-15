@@ -39,12 +39,16 @@ export function createEditDocument(sourceSize: Size, lockedAspectRatio?: number)
 }
 
 export function createStoryEditDocument(
-  sourceSize: Size, background: MediaEditorBackground, duration?: number,
+  sourceSize: Size,
+  background: MediaEditorBackground,
+  duration?: number,
+  maxDuration = STORY_VIDEO_MAX_DURATION,
 ): MediaEditDocument {
+  const effectiveMax = maxDuration > 0 ? maxDuration : STORY_VIDEO_MAX_DURATION;
   return {
     crop: createStoryCrop(sourceSize),
     paint: [],
-    trim: duration && duration > STORY_VIDEO_MAX_DURATION ? { start: 0, end: STORY_VIDEO_MAX_DURATION } : undefined,
+    trim: duration && duration > effectiveMax ? { start: 0, end: effectiveMax } : undefined,
     background,
   };
 }

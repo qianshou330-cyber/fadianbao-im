@@ -1,13 +1,10 @@
 import type { FC } from '@teact';
 import { memo, useMemo } from '@teact';
-import { getActions } from '../../../../global';
 
-import { STORY_DEFAULT_PERIOD, STORY_PERIODS } from '../../../../config';
-import { selectIsCurrentUserPremium } from '../../../../global/selectors';
+import { STORY_PERIODS } from '../../../../config';
 import buildClassName from '../../../../util/buildClassName';
 import { getHours } from '../../../../util/dates/units';
 
-import useSelector from '../../../../hooks/data/useSelector';
 import useLang from '../../../../hooks/useLang';
 import useLastCallback from '../../../../hooks/useLastCallback';
 
@@ -32,28 +29,11 @@ const GAP_WEIGHT = 1.5;
 const RING_PATH = buildRingPath();
 
 const StoryPeriodButton = ({ period, onChange }: OwnProps) => {
-  const { showNotification } = getActions();
-
   const lang = useLang();
-  const isPremium = useSelector(selectIsCurrentUserPremium);
   const hours = getHours(period);
 
   const handleSelect = useLastCallback((value: number) => {
-    if (isPremium || value === STORY_DEFAULT_PERIOD) {
-      onChange(value);
-      return;
-    }
-
-    const valueHours = getHours(value);
-    showNotification({
-      message: {
-        key: 'StoryPeriodPremium',
-        variables: { count: valueHours },
-        options: { pluralValue: valueHours, withNodes: true, withMarkdown: true },
-      },
-      action: { action: 'openPremiumModal', payload: { initialSection: 'stories' } },
-      actionText: { key: 'PremiumMore' },
-    });
+    onChange(value);
   });
 
   const trigger: FC<{ onTrigger: () => void; isOpen?: boolean }> = useMemo(() => {

@@ -88,9 +88,9 @@ export async function fetchStoryShareMedia(url: string) {
   return new File(chunks, filename, { type });
 }
 
-export function showStoryPostingRefusal(refusal: StoryPostingRefusal, peerId: string, tabId?: number) {
+export function showStoryPostingRefusal(refusal: StoryPostingRefusal, _peerId: string, tabId?: number) {
   const {
-    openFrozenAccountModal, openPremiumModal, openLimitReachedModal, openBoostModal, showNotification,
+    openFrozenAccountModal, showNotification,
   } = getActions();
 
   switch (refusal.type) {
@@ -98,20 +98,19 @@ export function showStoryPostingRefusal(refusal: StoryPostingRefusal, peerId: st
       openFrozenAccountModal({ tabId });
       break;
     case 'premiumRequired':
-      openPremiumModal({ initialSection: 'stories', tabId });
+      showNotification({ message: '当前暂不支持发布动态，请稍后再试', tabId });
       break;
     case 'countLimit':
-      openLimitReachedModal({ limit: 'storiesExpiring', tabId });
+      showNotification({ message: '今日或当前活跃动态数量已达上限，请稍后再试', tabId });
       break;
     case 'weeklyLimit':
-      openLimitReachedModal({ limit: 'storiesWeekly', tabId });
+      showNotification({ message: '本周发布动态数量已达上限，请稍后再试', tabId });
       break;
     case 'monthlyLimit':
-      openLimitReachedModal({ limit: 'storiesMonthly', tabId });
+      showNotification({ message: '本月发布动态数量已达上限，请稍后再试', tabId });
       break;
     case 'boostsRequired':
-      showNotification({ message: { key: 'StoryBoostsRequired' }, tabId });
-      openBoostModal({ chatId: peerId, tabId });
+      showNotification({ message: '当前群组或频道暂不支持发布动态', tabId });
       break;
     case 'liveAlready':
       showNotification({ message: { key: 'StoryLiveAlready' }, tabId });

@@ -12,9 +12,11 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("not found")
-	ErrConflict       = errors.New("already exists")
-	ErrUsernameLocked = errors.New("username change locked")
+	ErrNotFound             = errors.New("not found")
+	ErrConflict             = errors.New("already exists")
+	ErrUsernameLocked       = errors.New("username change locked")
+	ErrPollClosed           = errors.New("poll closed")
+	ErrPollRevoteNotAllowed = errors.New("revote not allowed")
 )
 
 type Store interface {
@@ -472,6 +474,19 @@ type Store interface {
 	IsMutualContact(ctx context.Context, uidA, uidB string) bool
 	HasConversationHistory(ctx context.Context, uidA, uidB string) bool
 	ListPushDeviceTokensByUsers(ctx context.Context, uids []string) (map[string][]models.PushDeviceToken, error)
+
+	// v4.6.7 (Round 16): Stories full parity, quotas, 30-day archive cleanup, OSS storage_key lookup,
+	// unbounded group pagination, and paginated/enriched admin audit queries.
+	GetMediaFileByStorageKey(ctx context.Context, storageKey string) (*models.MediaFile, error)
+	CountUserStoriesSince(ctx context.Context, userUID string, since time.Time) (int, error)
+	UpdateStory(ctx context.Context, st *models.UserStory) (*models.UserStory, error)
+	ListAllStoriesAdmin(ctx context.Context, query, status string, limit, offset int) ([]models.UserStory, int, error)
+	DeleteExpiredNonPinnedStories(ctx context.Context, cutoff time.Time, limit int) ([]models.UserStory, error)
+	ListUsersWithActiveStories(ctx context.Context, viewerUID string, targetUIDs []string) (map[string]models.UserStory, error)
+	ListReadPeerStories(ctx context.Context, viewerUID string) (map[string]string, error)
+	ListAllGroupsPaginated(ctx context.Context, limit, offset int) ([]models.Group, error)
+	ListRecalledMessagesPaginated(ctx context.Context, query, channelID string, limit, offset int) ([]models.AuditMessage, int, error)
+	ListAdminAuditLogsPaginated(ctx context.Context, query, action string, limit, offset int) ([]models.AdminAuditLog, int, error)
 }
 
 func DefaultSettings() models.SystemSettings {
@@ -486,6 +501,10 @@ func DefaultSettings() models.SystemSettings {
 		GroupMessageRetentionDays:   3,
 		PrivateMessageRetentionDays: 30,
 		VoiceCallPolicy:             models.VoiceCallPolicyAdminToMember,
+		StoryDailyLimit:             models.DefaultStoryDailyLimit,
+		StoryMaxVideoSec:            models.DefaultStoryMaxVideoSec,
+		StoryArchiveRetentionDays:   models.DefaultStoryArchiveRetentionDays,
+		StoryDefaultNoForwards:      true,
 	}
 }
 

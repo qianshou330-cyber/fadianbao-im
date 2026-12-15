@@ -36,10 +36,68 @@ class FdbWebRTCCallManager {
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private sendSignal?: SignalSender;
   private fetchIce?: IceFetcher;
+  private iceGraceTimer: number | undefined;
+  private iceRestartAttempted = false;
 
   configure(sendSignal: SignalSender, fetchIce: IceFetcher) {
     this.sendSignal = sendSignal;
     this.fetchIce = fetchIce;
+  }
+
+  private clearIceGraceTimer() {
+    if (this.iceGraceTimer !== undefined) {
+      window.clearTimeout(this.iceGraceTimer);
+      this.iceGraceTimer = undefined;
+    }
+  }
+
+  private triggerIceGracePeriod(pc: RTCPeerConnection, peerUid: string, callId: string) {
+    if (!this.state || this.state.callId !== callId || this.pc !== pc) return;
+    if (this.iceGraceTimer !== undefined) return;
+
+    if (!this.iceRestartAttempted) {
+      this.iceRestartAttempted = true;
+      try {
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+      } catch {
+        // ignore restartIce error
+      }
+      if (pc.signalingState === 'stable' && this.sendSignal) {
+        void (async () => {
+          try {
+            const offer = await pc.createOffer({ iceRestart: true });
+            if (this.pc !== pc || this.state?.callId !== callId) return;
+            await pc.setLocalDescription(offer);
+            await this.sendSignal?.(peerUid, {
+              call_id: callId,
+              signal_type: 'offer',
+              renegotiate: true,
+              ice_restart: true,
+              is_video: this.state.isVideo || this.state.isScreenSharing,
+              screen: this.state.isScreenSharing,
+              sdp: offer.sdp,
+              type: offer.type,
+            });
+          } catch {
+            // ignore transient ice restart offer failure
+          }
+        })();
+      }
+    }
+
+    this.iceGraceTimer = window.setTimeout(() => {
+      this.iceGraceTimer = undefined;
+      if (this.pc !== pc || !this.state || this.state.callId !== callId) return;
+      const stillBroken = pc.iceConnectionState === 'disconnected'
+        || pc.iceConnectionState === 'failed'
+        || pc.connectionState === 'disconnected'
+        || pc.connectionState === 'failed';
+      if (stillBroken) {
+        this.cleanup('通话连接已断开');
+      }
+    }, 5000);
   }
 
   subscribe(fn: Listener): () => void {
@@ -79,6 +137,8 @@ class FdbWebRTCCallManager {
   }
 
   private async createPeerConnection(peerUid: string, callId: string): Promise<RTCPeerConnection> {
+    this.clearIceGraceTimer();
+    this.iceRestartAttempted = false;
     let iceServers: RTCIceServer[] = [
       { urls: 'stun:stun.miwifi.com:3478' },
       { urls: 'stun:stun.qq.com:3478' },
@@ -120,16 +180,45 @@ class FdbWebRTCCallManager {
       }
     };
 
-    pc.onconnectionstatechange = () => {
-      if (!this.state || this.state.callId !== callId) return;
-      if (pc.connectionState === 'connected') {
+    pc.oniceconnectionstatechange = () => {
+      if (!this.state || this.state.callId !== callId || this.pc !== pc) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        this.clearIceGraceTimer();
+        this.iceRestartAttempted = false;
         this.emit({
           ...this.state,
           phase: 'connected',
           startedAt: this.state.startedAt || Date.now(),
         });
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        this.cleanup('通话连接已断开');
+      } else if (pc.iceConnectionState === 'disconnected') {
+        this.triggerIceGracePeriod(pc, peerUid, callId);
+      } else if (pc.iceConnectionState === 'failed') {
+        if (!this.iceRestartAttempted) {
+          this.triggerIceGracePeriod(pc, peerUid, callId);
+        } else {
+          this.cleanup('通话连接已断开');
+        }
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!this.state || this.state.callId !== callId || this.pc !== pc) return;
+      if (pc.connectionState === 'connected') {
+        this.clearIceGraceTimer();
+        this.iceRestartAttempted = false;
+        this.emit({
+          ...this.state,
+          phase: 'connected',
+          startedAt: this.state.startedAt || Date.now(),
+        });
+      } else if (pc.connectionState === 'disconnected') {
+        this.triggerIceGracePeriod(pc, peerUid, callId);
+      } else if (pc.connectionState === 'failed') {
+        if (!this.iceRestartAttempted) {
+          this.triggerIceGracePeriod(pc, peerUid, callId);
+        } else {
+          this.cleanup('通话连接已断开');
+        }
       }
     };
 
@@ -455,6 +544,8 @@ class FdbWebRTCCallManager {
   }
 
   private cleanup(error?: string) {
+    this.clearIceGraceTimer();
+    this.iceRestartAttempted = false;
     if (this.screenStream) {
       this.screenStream.getTracks().forEach((t) => {
         t.onended = null;

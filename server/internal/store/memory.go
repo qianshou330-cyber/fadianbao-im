@@ -475,14 +475,14 @@ func (m *MemoryStore) ConsumeInviteCode(_ context.Context, code string) error {
 func (m *MemoryStore) GetSettings(_ context.Context) (models.SystemSettings, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := m.settings
-	if len(m.settings.MediaCDNURLs) > 0 {
-		out.MediaCDNURLs = append([]string(nil), m.settings.MediaCDNURLs...)
-	}
+	out := deepCopySystemSettings(m.settings)
 	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
 	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
 	out.AntiRecallMode = models.EffectiveAntiRecallMode(out)
 	out.Features.AntiRecallMode = out.AntiRecallMode
+	out.StoryDailyLimit = models.EffectiveStoryDailyLimit(out)
+	out.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(out)
+	out.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(out)
 	return out, nil
 }
 
@@ -532,6 +532,16 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 		m.settings.MediaCDNURLs = nil
 	}
 	m.settings.MediaCDNDirectOSSEnabled = s.MediaCDNDirectOSSEnabled
+	if s.StoryDailyLimit > 0 {
+		m.settings.StoryDailyLimit = models.ClampStoryDailyLimit(s.StoryDailyLimit)
+	}
+	if s.StoryMaxVideoSec > 0 {
+		m.settings.StoryMaxVideoSec = models.ClampStoryMaxVideoSec(s.StoryMaxVideoSec)
+	}
+	if s.StoryArchiveRetentionDays > 0 {
+		m.settings.StoryArchiveRetentionDays = models.ClampStoryArchiveRetentionDays(s.StoryArchiveRetentionDays)
+	}
+	m.settings.StoryDefaultNoForwards = s.StoryDefaultNoForwards
 	return nil
 }
 

@@ -6,7 +6,7 @@ import { getActions, getGlobal, withGlobal } from '../../global';
 import type {
   ApiChat,
   ApiMediaAreaChannelPost,
-  ApiPeer, ApiStealthMode, ApiStory, ApiTypeStory,
+  ApiPeer, ApiStory, ApiTypeStory,
 } from '../../api/types';
 import type { IDimensions } from '../../types';
 import type { IconName } from '../../types/icons';
@@ -34,7 +34,6 @@ import {
 import { IS_SAFARI } from '../../util/browser/windowEnvironment';
 import buildClassName from '../../util/buildClassName';
 import captureKeyboardListeners from '../../util/captureKeyboardListeners';
-import { formatMediaDuration } from '../../util/dates/duration';
 import download from '../../util/download';
 import { isUserId } from '../../util/entities/ids';
 import { getIsKeyboardShortcut } from '../../util/keyboardShortcuts';
@@ -42,6 +41,7 @@ import { formatRecentTimestamp, secondsToDate } from '../../util/localization/da
 import { formatStarsAsIcon } from '../../util/localization/format';
 import { round } from '../../util/math';
 import { getServerTime } from '../../util/serverTime';
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import renderText from '../common/helpers/renderText';
 import { BASE_STORY_HEIGHT, BASE_STORY_WIDTH } from './helpers/dimensions';
 import { PRIMARY_VIDEO_MIME, SECONDARY_VIDEO_MIME } from './helpers/videoFormats';
@@ -109,7 +109,6 @@ interface StateProps {
   isChatExist?: boolean;
   arePeerSettingsLoaded?: boolean;
   isCurrentUserPremium?: boolean;
-  stealthMode: ApiStealthMode;
   withHeaderAnimation?: boolean;
   paidMessagesStars?: number;
   isAccountFrozen?: boolean;
@@ -119,7 +118,6 @@ interface StateProps {
 
 const VIDEO_MIN_READY_STATE = IS_SAFARI ? 4 : 3;
 
-const STEALTH_MODE_NOTIFICATION_DURATION = 4000;
 const NOTIFICATION_OPTIONS = {
   withNodes: true,
   withMarkdown: true,
@@ -147,7 +145,6 @@ function Story({
   arePeerSettingsLoaded,
   getIsAnimating,
   isCurrentUserPremium,
-  stealthMode,
   withHeaderAnimation,
   paidMessagesStars,
   isAccountFrozen,
@@ -175,7 +172,6 @@ function Story({
     loadPeerSettings,
     fetchChat,
     loadStoryViews,
-    openStealthModal,
   } = getActions();
   const serverTime = getServerTime();
 
@@ -243,12 +239,15 @@ function Story({
     && peer?.hasUsername,
   );
 
+  const fdbFlags = useFdbFeatureFlags();
   const canShare = Boolean(
     isLoadedStory
     && story.isPublic
     && !story.noForwards
     && !isChangelog
-    && !isCaptionExpanded,
+    && !isCaptionExpanded
+    && fdbFlags.isAllowed('allow_forward_messages')
+    && !fdbFlags.isAllowed('global_protect_content'),
   );
 
   const canPlayStory = Boolean(
@@ -576,24 +575,6 @@ function Story({
     setStoryViewerMuted({ isMuted: !isMuted });
   });
 
-  const handleOpenStealthModal = useLastCallback(() => {
-    if (stealthMode.activeUntil && getServerTime() < stealthMode.activeUntil) {
-      const diff = stealthMode.activeUntil - getServerTime();
-      showNotification({
-        title: { key: 'StealthModeOnTitle' },
-        message: {
-          key: 'StealthModeOnHint',
-          variables: { time: formatMediaDuration(diff) },
-          options: NOTIFICATION_OPTIONS,
-        },
-        duration: STEALTH_MODE_NOTIFICATION_DURATION,
-      });
-      return;
-    }
-
-    openStealthModal({});
-  });
-
   const handleDownload = useLastCallback(() => {
     if (!downloadMediaData) return;
     download(downloadMediaData, `story-${peerId}-${storyId}.${isVideo ? 'mp4' : 'jpg'}`);
@@ -794,11 +775,6 @@ function Story({
             {canDownload && (
               <MenuItem icon="download" disabled={!downloadMediaData} onClick={handleDownload}>
                 {lang('MediaDownload')}
-              </MenuItem>
-            )}
-            {!isOut && isUserStory && (
-              <MenuItem icon="eye-crossed-outline" onClick={handleOpenStealthModal}>
-                {lang('StealthModeTitle')}
               </MenuItem>
             )}
             {!isOut && <MenuItem icon="flag" onClick={handleReportStoryClick}>{lang('ReportStory')}</MenuItem>}
@@ -1058,7 +1034,6 @@ export default memo(withGlobal<OwnProps>((global, {
     viewersExpirePeriod: appConfig.storyViewersExpirePeriod,
     isChatExist: Boolean(chat),
     arePeerSettingsLoaded: Boolean(userFullInfo?.settings),
-    stealthMode: global.stories.stealthMode,
     withHeaderAnimation,
     paidMessagesStars,
     isAccountFrozen,

@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -586,7 +587,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		title := strings.TrimSpace(req.Title)
@@ -604,6 +605,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			PrevValue: grp.Name,
 			NewValue:  title,
 		})
+		g.broadcastChannelUpdate(r.ctx, updated)
 		ch := g.mapChannel(r.ctx, updated, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
@@ -629,11 +631,12 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		about := strings.TrimSpace(req.About)
-		if _, err := g.store.UpdateGroupSettings(r.ctx, grp.GroupID, nil, &about, nil, nil, nil, nil); err != nil {
+		updated, err := g.store.UpdateGroupSettings(r.ctx, grp.GroupID, nil, &about, nil, nil, nil, nil)
+		if err != nil {
 			return nil, true, tgerr.New(500, "CHAT_ABOUT_FAILED")
 		}
 		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
@@ -643,6 +646,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			PrevValue: grp.Description,
 			NewValue:  about,
 		})
+		if updated != nil {
+			g.broadcastChannelUpdate(r.ctx, updated)
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesEditChatDefaultBannedRightsRequestTypeID:
@@ -953,7 +959,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		sec := req.Seconds
@@ -967,6 +973,14 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "SLOWMODE_UPDATE_FAILED")
 		}
+		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
+			GroupID:   gid,
+			ActorUID:  me.UID,
+			Action:    "slow_mode",
+			PrevValue: strconv.Itoa(grp.SlowModeSec),
+			NewValue:  strconv.Itoa(sec),
+		})
+		g.broadcastChannelUpdate(r.ctx, updated)
 		ch := g.mapChannel(r.ctx, updated, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
@@ -997,6 +1011,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if g.hub != nil {
 			g.hub.LeaveGroupOnline(me.UID, gid)
 			g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, me.UID)
+			if dissolved {
+				g.hub.RemoveGroup(gid)
+			}
 		}
 		var chats []tg.ChatClass
 		var leftCh *tg.Channel
@@ -1055,12 +1072,34 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if grp.OwnerUID != me.UID && !models.IsAdminRole(me.Role) {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
+		memberUIDs := g.groupMemberUIDs(r.ctx, gid, grp.MemberUIDs)
 		if err := g.store.DeleteGroup(r.ctx, gid); err != nil {
 			return nil, true, tgerr.New(500, "CHANNEL_DELETE_FAILED")
 		}
+		if g.hub != nil {
+			g.hub.RemoveGroup(gid)
+		}
+		leftCh := g.mapChannel(r.ctx, grp, me.UID)
+		leftCh.Left = true
+		leftCh.Creator = false
+		now := int(time.Now().Unix())
+		if len(memberUIDs) > 0 {
+			g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				vch := g.mapChannel(sessCtx, grp, viewerUID)
+				vch.Left = true
+				vch.Creator = false
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}},
+					Chats:   []tg.ChatClass{vch},
+					Date:    now,
+					Seq:     0,
+				}
+			})
+		}
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}},
-			Date:    int(time.Now().Unix()),
+			Chats:   []tg.ChatClass{leftCh},
+			Date:    now,
 			Seq:     0,
 		}, true, nil
 
@@ -1461,17 +1500,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		existingMsgs, _ := g.store.ListChannelMessagesForViewer(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType, 200)
-		delTGIDs := make([]int, 0, len(existingMsgs))
-		for _, em := range existingMsgs {
-			tid := em.TGMsgID
-			if tid <= 0 {
-				tid = g.idMap.LookupMsgID(em.MessageID)
-			}
-			if tid > 0 {
-				delTGIDs = append(delTGIDs, tid)
-			}
-		}
+		delTGIDs := g.collectChannelTGMsgIDsForDelete(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType, 5000)
 		if rp.ChannelType == models.ChannelTypeGroup {
 			grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
 			if err != nil || grp == nil {
@@ -1494,7 +1523,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				}
 			}
 			if g.hub != nil {
-				evPayload, _ := json.Marshal(map[string]any{"channel_id": grp.GroupID, "channel_type": models.ChannelTypeGroup, "actor_uid": me.UID})
+				evPayload, _ := json.Marshal(map[string]any{"channel_id": grp.GroupID, "channel_type": models.ChannelTypeGroup, "actor_uid": me.UID, "origin": "mtproto"})
 				g.hub.PushToGroupOnline(grp.GroupID, "", wshub.Event{
 					Type:        "history.cleared",
 					ChannelID:   grp.GroupID,
@@ -1524,17 +1553,18 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
 			peerUID := rp.TargetID
 			if peerUID != "" && peerUID != me.UID {
-				pPts := g.logUserPtsDelete(r.ctx, peerUID, delTGIDs, 1)
-				if len(delTGIDs) > 0 {
-					g.pushUpdatesToUsers([]string{peerUID}, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
-						return &tg.Updates{
-							Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: pPts, PtsCount: 1}},
-							Date:    int(time.Now().Unix()),
-						}
-					})
-				}
+				g.pushDMUpdatesSerialized(r.ctx, []string{peerUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+					pPts := g.logUserPtsDelete(sessCtx, viewerUID, delTGIDs, 1)
+					if len(delTGIDs) == 0 {
+						return nil
+					}
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: pPts, PtsCount: 1}},
+						Date:    int(time.Now().Unix()),
+					}
+				})
 				if g.hub != nil {
-					evPayload, _ := json.Marshal(map[string]any{"channel_id": rp.ChannelKey, "channel_type": models.ChannelTypePerson, "actor_uid": me.UID, "revoke": true})
+					evPayload, _ := json.Marshal(map[string]any{"channel_id": rp.ChannelKey, "channel_type": models.ChannelTypePerson, "actor_uid": me.UID, "revoke": true, "origin": "mtproto"})
 					g.hub.PushToUIDs([]string{peerUID, me.UID}, wshub.Event{
 						Type:        "history.cleared",
 						ChannelID:   rp.ChannelKey,
@@ -1548,15 +1578,17 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		} else {
 			_ = g.store.SetUserChannelClearWatermark(r.ctx, me.UID, rp.ChannelKey, time.Now())
 		}
-		myPts := g.logUserPtsDelete(r.ctx, me.UID, delTGIDs, 1)
-		if len(delTGIDs) > 0 {
-			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
-				return &tg.Updates{
-					Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: myPts, PtsCount: 1}},
-					Date:    int(time.Now().Unix()),
-				}
-			})
-		}
+		var myPts int
+		g.pushDMUpdatesSerialized(r.ctx, []string{me.UID}, r.session.key(), func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+			myPts = g.logUserPtsDelete(sessCtx, viewerUID, delTGIDs, 1)
+			if len(delTGIDs) == 0 {
+				return nil
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: delTGIDs, Pts: myPts, PtsCount: 1}},
+				Date:    int(time.Now().Unix()),
+			}
+		})
 		return &tg.MessagesAffectedHistory{
 			Pts:      myPts,
 			PtsCount: 1,
@@ -1590,17 +1622,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.hasGroupAdminRight(r.ctx, grp, me, "delete_messages") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
-		existingMsgs, _ := g.store.ListChannelMessages(r.ctx, gid, models.ChannelTypeGroup, 200)
-		delTGIDs := make([]int, 0, len(existingMsgs))
-		for _, em := range existingMsgs {
-			tid := em.TGMsgID
-			if tid <= 0 {
-				tid = g.idMap.LookupMsgID(em.MessageID)
-			}
-			if tid > 0 {
-				delTGIDs = append(delTGIDs, tid)
-			}
-		}
+		delTGIDs := g.collectChannelTGMsgIDsForDelete(r.ctx, "", gid, models.ChannelTypeGroup, 5000)
 		_ = g.store.ClearChannelHistory(r.ctx, gid, models.ChannelTypeGroup)
 		chPts := g.logChannelPtsDelete(r.ctx, gid, delTGIDs, 1)
 		upds := []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}}
@@ -1621,7 +1643,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 		}
 		if g.hub != nil {
-			evPayload, _ := json.Marshal(map[string]any{"channel_id": gid, "channel_type": models.ChannelTypeGroup, "actor_uid": me.UID})
+			evPayload, _ := json.Marshal(map[string]any{"channel_id": gid, "channel_type": models.ChannelTypeGroup, "actor_uid": me.UID, "origin": "mtproto"})
 			g.hub.PushToGroupOnline(gid, "", wshub.Event{
 				Type:        "history.cleared",
 				ChannelID:   gid,
@@ -1878,3 +1900,55 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	}
 	return nil, false, nil
 }
+
+func (g *Gateway) collectChannelTGMsgIDsForDelete(ctx context.Context, viewerUID, channelKey string, channelType uint8, maxTotal int) []int {
+	if maxTotal <= 0 {
+		maxTotal = 5000
+	}
+	const pageSize = 200
+	seen := make(map[int]struct{}, 256)
+	delTGIDs := make([]int, 0, 256)
+	var beforeTS *time.Time
+	for len(delTGIDs) < maxTotal {
+		var batch []models.AuditMessage
+		var err error
+		if viewerUID != "" {
+			batch, err = g.store.ListChannelMessagesKeysetForViewer(ctx, viewerUID, channelKey, channelType, beforeTS, nil, pageSize)
+		} else {
+			batch, err = g.store.ListChannelMessagesKeyset(ctx, channelKey, channelType, beforeTS, nil, pageSize)
+		}
+		if err != nil || len(batch) == 0 {
+			break
+		}
+		var oldest time.Time
+		for i := range batch {
+			em := &batch[i]
+			if oldest.IsZero() || em.CreatedAt.Before(oldest) {
+				oldest = em.CreatedAt
+			}
+			tid := em.TGMsgID
+			if tid <= 0 {
+				tid = g.idMap.LookupMsgID(em.MessageID)
+			}
+			if tid > 0 {
+				if _, dup := seen[tid]; !dup {
+					seen[tid] = struct{}{}
+					delTGIDs = append(delTGIDs, tid)
+					if len(delTGIDs) >= maxTotal {
+						break
+					}
+				}
+			}
+		}
+		if len(batch) < pageSize || oldest.IsZero() {
+			break
+		}
+		if beforeTS != nil && !oldest.Before(*beforeTS) {
+			break
+		}
+		tsCopy := oldest
+		beforeTS = &tsCopy
+	}
+	return delTGIDs
+}
+

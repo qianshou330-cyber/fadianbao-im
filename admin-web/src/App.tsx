@@ -18,6 +18,7 @@ import {
   Wrench,
   Menu,
   X,
+  Film,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -35,6 +36,7 @@ import FeatureFlagsPage from './pages/FeatureFlagsPage';
 import UsersPage from './pages/UsersPage';
 import GroupsPage from './pages/GroupsPage';
 import AuditPage from './pages/AuditPage';
+import StoriesModerationPage from './pages/StoriesModerationPage';
 import ReportsPage from './pages/ReportsPage';
 import MiniAppsPage from './pages/MiniAppsPage';
 import {
@@ -52,6 +54,7 @@ type TabKey =
   | 'users'
   | 'groups'
   | 'audit'
+  | 'stories'
   | 'reports'
   | 'policies'
   | 'stickers'
@@ -67,6 +70,7 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'users', label: '用户账号管理', icon: <Users className="w-4 h-4" /> },
   { key: 'groups', label: '群组与频道', icon: <MessagesSquare className="w-4 h-4" /> },
   { key: 'audit', label: '消息与防撤回审计', icon: <ShieldAlert className="w-4 h-4" /> },
+  { key: 'stories', label: '动态审核', icon: <Film className="w-4 h-4" /> },
   { key: 'reports', label: '举报审核中心', icon: <Flag className="w-4 h-4" /> },
   { key: 'policies', label: '安全策略与邀请码', icon: <Sliders className="w-4 h-4" /> },
   { key: 'stickers', label: '公共贴纸包', icon: <Smile className="w-4 h-4" /> },
@@ -392,6 +396,7 @@ export default function App() {
           )}
           {tab === 'groups' && <GroupsPage client={client} />}
           {tab === 'audit' && <AuditPage client={client} />}
+          {tab === 'stories' && <StoriesModerationPage client={client} />}
           {tab === 'reports' && <ReportsPage client={client} />}
           {tab === 'policies' && <PoliciesPage client={client} />}
           {tab === 'stickers' && <StickersPage client={client} />}

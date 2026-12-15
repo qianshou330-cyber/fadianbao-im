@@ -46,6 +46,7 @@ import {
   clearKnownContacts,
   clearMediaRegistries,
   decodeBase64OrBytes,
+  goStoryIdToNum,
   isoToUnixSec,
   knownContactUids,
   mapGoAuditMessageToApiMessage,
@@ -1015,8 +1016,12 @@ class FdbClient {
       return fd;
     };
 
-    const isLargeFile = file.size > 5 * 1024 * 1024;
-    const base = getServerBaseUrl();
+    const MAX_ATTEMPTS = 3;
+    const BACKOFF_MS = [1000, 2000, 4000];
+    const isTransientStatus = (status: number) => (
+      status === 0 || status === 408 || status === 429 || status === 502 || status === 503 || status === 504
+    );
+    let currentBase = getServerBaseUrl();
     const uploadPath = '/api/v1/media/upload';
 
     if (typeof XMLHttpRequest === 'undefined') {
@@ -1028,20 +1033,59 @@ class FdbClient {
       return res.file;
     }
 
-    let rawResp: { status: number; ok: boolean; text: string; refreshToken?: string; bytesSent: number };
-    try {
-      rawResp = await this.uploadViaXhr(`${base}${uploadPath}`, buildFd(), file.size, onProgress, abortSignal);
-    } catch (firstErr) {
-      // Never blindly retry large >5MB uploads in 3x loops; only allow a single failover retry for small files if aborted wasn't requested
-      if (isLargeFile || abortSignal?.aborted) {
-        throw firstErr;
+    const waitWithAbort = (ms: number) => new Promise<void>((resolve, reject) => {
+      if (abortSignal?.aborted) {
+        reject(new Error('上传已取消'));
+        return;
       }
-      const best = await discoverHealthyEndpoint().catch(() => undefined);
-      if (!best?.ok || best.url === base) {
-        throw firstErr;
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        reject(new Error('上传已取消'));
+      };
+      const timer = window.setTimeout(() => {
+        abortSignal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+    });
+
+    let rawResp: { status: number; ok: boolean; text: string; refreshToken?: string; bytesSent: number } | undefined;
+    let lastTransientErr: Error | undefined;
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      if (abortSignal?.aborted) {
+        throw new Error('上传已取消');
       }
-      rawResp = await this.uploadViaXhr(`${best.url}${uploadPath}`, buildFd(), file.size, onProgress, abortSignal);
-      setServerBaseUrl(best.url);
+      if (attempt > 0) {
+        onProgress?.(0);
+        const delayMs = BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)];
+        await waitWithAbort(delayMs);
+        const best = await discoverHealthyEndpoint().catch(() => undefined);
+        if (best?.ok && best.url) {
+          currentBase = best.url;
+          setServerBaseUrl(best.url);
+        }
+      }
+      try {
+        const resp = await this.uploadViaXhr(`${currentBase}${uploadPath}`, buildFd(), file.size, onProgress, abortSignal);
+        if (resp.ok || !isTransientStatus(resp.status) || attempt === MAX_ATTEMPTS - 1) {
+          rawResp = resp;
+          break;
+        }
+        lastTransientErr = new Error(`服务器繁忙 (${resp.status})`);
+      } catch (err: any) {
+        if (abortSignal?.aborted || String(err?.message || '').includes('已取消')) {
+          throw err;
+        }
+        lastTransientErr = err instanceof Error ? err : new Error(String(err || '网络错误，上传失败'));
+        if (attempt === MAX_ATTEMPTS - 1) {
+          throw new Error('网络波动导致上传失败，已自动重试 3 次，请检查网络后重试');
+        }
+      }
+    }
+
+    if (!rawResp) {
+      throw lastTransientErr || new Error('网络波动导致上传失败，请检查网络后重试');
     }
 
     const nextToken = rawResp.refreshToken?.trim();
@@ -1072,7 +1116,10 @@ class FdbClient {
     }
 
     if (!rawResp.ok) {
-      throw new FdbApiError(data.error || data.message || `上传失败 (${rawResp.status})`, rawResp.status, errCode, data);
+      const fallbackMsg = isTransientStatus(rawResp.status)
+        ? `服务器繁忙 (${rawResp.status})，已自动重试 3 次，请稍后再试`
+        : `上传失败 (${rawResp.status})`;
+      throw new FdbApiError(data.error || data.message || fallbackMsg, rawResp.status, errCode, data);
     }
 
     const res = data as { file?: GoUploadedMedia };
@@ -1579,12 +1626,20 @@ class FdbClient {
     try {
       const existing = this.messagesByChatTgId.get(active.tgChatId);
       const res = await this.apiFetch<{ messages?: GoAuditMessage[] }>(
-        `/api/v1/messages/history?channel_id=${encodeURIComponent(active.channelId)}&channel_type=${active.channelType}&limit=30`,
+        `/api/v1/messages/history?channel_id=${encodeURIComponent(active.channelId)}&channel_type=${active.channelType}&limit=100`,
       );
+      if (!res || !Array.isArray(res.messages)) return;
       const groupId = active.channelType === 2 ? active.channelId : undefined;
       let latestMsg: ApiMessage | undefined;
-      for (const m of res?.messages || []) {
+      const serverMsgIds = new Set<number>();
+      let minServerId = Number.POSITIVE_INFINITY;
+      let minServerDate = Number.POSITIVE_INFINITY;
+
+      for (const m of res.messages) {
         const apiMsg = mapGoAuditMessageToApiMessage(m, active.tgChatId, this.currentUser.uid, groupId);
+        serverMsgIds.add(apiMsg.id);
+        if (apiMsg.id > 0 && apiMsg.id < minServerId) minServerId = apiMsg.id;
+        if (apiMsg.date > 0 && apiMsg.date < minServerDate) minServerDate = apiMsg.date;
         if (
           !latestMsg
           || apiMsg.id > latestMsg.id
@@ -1622,6 +1677,39 @@ class FdbClient {
           }
         }
       }
+
+      // Prune locally cached messages within the synced window that were hard-deleted on server while offline
+      if (existing && existing.size > 0) {
+        const prunedIds: number[] = [];
+        if (res.messages.length === 0) {
+          existing.forEach((msg, msgId) => {
+            if (msgId > 0 && !msg.sendingState) {
+              prunedIds.push(msgId);
+            }
+          });
+        } else if (Number.isFinite(minServerId)) {
+          existing.forEach((msg, msgId) => {
+            if (msgId > 0 && !msg.sendingState && !serverMsgIds.has(msgId)) {
+              const withinWindow = msgId >= minServerId
+                || (Number.isFinite(minServerDate) && msg.date >= minServerDate);
+              if (withinWindow) {
+                prunedIds.push(msgId);
+              }
+            }
+          });
+        }
+        if (prunedIds.length > 0) {
+          for (const id of prunedIds) {
+            existing.delete(id);
+          }
+          this.enqueueEmit({
+            '@type': 'deleteMessages',
+            ids: prunedIds,
+            chatId: active.tgChatId,
+          });
+        }
+      }
+
       if (latestMsg) {
         this.ensureChatListedInActive(active.tgChatId);
         this.enqueueEmit({
@@ -1947,6 +2035,7 @@ class FdbClient {
               chat: { isProtected: Boolean(g.protect_content || globalProtect) },
             });
           });
+          this.enqueueEmit({ '@type': 'updateConfig' });
         }
         this.scheduleMeRefresh();
         break;
@@ -2627,23 +2716,64 @@ class FdbClient {
 
       case 'story.updated': {
         const st = evt.payload?.story;
-        const action = String(evt.payload?.action || 'created');
-        if (st && st.user_uid) {
-          const peerId = goUserIdToTgId(st.user_uid);
-          const apiStory = mapGoStoryToApiStory(st, this.currentUser?.uid);
-          if (action === 'deleted') {
+        const action = String(evt.payload?.action || 'created').toLowerCase();
+        const ownerUid = String(st?.user_uid || evt.payload?.owner_uid || '').trim();
+        const storyIdStr = String(st?.story_id || st?.id || evt.payload?.story_id || '').trim();
+        const storyIntId = Number(st?.story_int_id || evt.payload?.story_int_id || 0);
+        if (!ownerUid) break;
+        const peerId = goUserIdToTgId(ownerUid);
+        if (action === 'deleted') {
+          if (storyIdStr || storyIntId > 0) {
+            const numId = storyIdStr
+              ? goStoryIdToNum(storyIdStr, storyIntId > 0 ? storyIntId : undefined)
+              : storyIntId;
             this.emit({
               '@type': 'deleteStory',
               peerId,
-              storyId: apiStory.id,
-            } as any);
-          } else {
-            this.emit({
-              '@type': 'updateStory',
-              peerId,
-              story: apiStory,
+              storyId: numId,
             } as any);
           }
+          break;
+        }
+        if (!fdbFeatureFlags.isAllowed('allow_stories')) break;
+        const emitSingleStory = (rawStory: any) => {
+          if (!rawStory) return;
+          if (!this.usersByUid.has(ownerUid)) {
+            const stub: GoUser = {
+              uid: ownerUid,
+              username: rawStory.username || ownerUid,
+              nickname: rawStory.nickname || rawStory.username || ownerUid,
+              avatar_url: rawStory.avatar_url,
+              role: 'member',
+            };
+            this.usersByUid.set(ownerUid, stub);
+            const mappedU = mapGoUserToApiUser(stub, this.currentUser?.uid);
+            this.emit({
+              '@type': 'updateUser',
+              id: mappedU.user.id,
+              user: mappedU.user,
+              fullInfo: mappedU.fullInfo,
+            });
+          }
+          const apiStory = mapGoStoryToApiStory({ ...rawStory, user_uid: ownerUid }, this.currentUser?.uid);
+          this.emit({
+            '@type': 'updateStory',
+            peerId: apiStory.peerId,
+            story: apiStory,
+          } as any);
+        };
+        if (st) {
+          emitSingleStory(st);
+        } else {
+          // Lightweight WS event (from MTProto or privacy-safe REST fanout): pull privacy-checked peer stories.
+          void this.apiFetch<{ stories?: any[] }>(`/api/v1/stories/peer/${encodeURIComponent(ownerUid)}`)
+            .then((res) => {
+              const list = Array.isArray(res?.stories) ? res.stories : [];
+              for (const item of list) {
+                emitSingleStory(item);
+              }
+            })
+            .catch(() => undefined);
         }
         break;
       }

@@ -428,11 +428,19 @@ func (m *IDMapper) ResolveGroupID(ctx context.Context, st store.Store, tgChannel
 		m.mu.RUnlock()
 
 		m.groupSyncGate.run(func() {
-			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			syncCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if groups, err := st.ListAllGroups(syncCtx, "", 5000); err == nil {
+			const pageSize = 2000
+			for offset := 0; ; offset += pageSize {
+				groups, err := st.ListAllGroupsPaginated(syncCtx, pageSize, offset)
+				if err != nil {
+					break
+				}
 				for i := range groups {
 					m.RegisterGroup(&groups[i])
+				}
+				if len(groups) < pageSize {
+					break
 				}
 			}
 		})
@@ -802,9 +810,17 @@ func (m *IDMapper) SeedFromStore(ctx context.Context, st store.Store) {
 			m.RegisterUser(&users[i])
 		}
 	}
-	if groups, err := st.ListAllGroups(ctx, "", 5000); err == nil {
+	const groupPageSize = 2000
+	for offset := 0; ; offset += groupPageSize {
+		groups, err := st.ListAllGroupsPaginated(ctx, groupPageSize, offset)
+		if err != nil {
+			break
+		}
 		for i := range groups {
 			m.RegisterGroup(&groups[i])
+		}
+		if len(groups) < groupPageSize {
+			break
 		}
 	}
 	if msgMap, fileMap, mediaFileIDs, err := st.ListMTProtoIDMappings(ctx); err == nil {

@@ -160,6 +160,10 @@ export interface FdbFeatureSnapshot {
   antiRecallMode: AntiRecallMode;
   mediaCdnBaseUrl: string;
   mediaCdnUrls: string[];
+  storyDailyLimit: number;
+  storyMaxVideoSec: number;
+  storyArchiveRetentionDays: number;
+  storyDefaultNoForwards: boolean;
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
@@ -180,6 +184,10 @@ class FdbFeatureFlagStore {
   private antiRecallMode: AntiRecallMode = 'hide_member_revoke';
   private mediaCdnBaseUrl = '';
   private mediaCdnUrls: string[] = [];
+  private storyDailyLimit = 5;
+  private storyMaxVideoSec = 30;
+  private storyArchiveRetentionDays = 30;
+  private storyDefaultNoForwards = true;
   private listeners = new Set<Listener>();
 
   public getSnapshot(): FdbFeatureSnapshot {
@@ -198,7 +206,27 @@ class FdbFeatureFlagStore {
       antiRecallMode: this.antiRecallMode,
       mediaCdnBaseUrl: this.mediaCdnBaseUrl,
       mediaCdnUrls: this.mediaCdnUrls,
+      storyDailyLimit: this.storyDailyLimit,
+      storyMaxVideoSec: this.storyMaxVideoSec,
+      storyArchiveRetentionDays: this.storyArchiveRetentionDays,
+      storyDefaultNoForwards: this.storyDefaultNoForwards,
     };
+  }
+
+  public getStoryDailyLimit(): number {
+    return this.storyDailyLimit;
+  }
+
+  public getStoryMaxVideoSec(): number {
+    return this.storyMaxVideoSec;
+  }
+
+  public getStoryArchiveRetentionDays(): number {
+    return this.storyArchiveRetentionDays;
+  }
+
+  public getStoryDefaultNoForwards(): boolean {
+    return this.storyDefaultNoForwards;
   }
 
   public isCurrentUserAdmin(): boolean {
@@ -274,6 +302,10 @@ class FdbFeatureFlagStore {
     media_cdn_base_url?: string;
     media_cdn_urls?: string[] | string;
     cdn_base_url?: string;
+    story_daily_limit?: number;
+    story_max_video_sec?: number;
+    story_archive_retention_days?: number;
+    story_default_noforwards?: boolean;
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -299,6 +331,18 @@ class FdbFeatureFlagStore {
     }
     if (typeof settings.login_logo_tgs_url === 'string') {
       this.loginLogoTgsUrl = settings.login_logo_tgs_url.trim();
+    }
+    if (typeof settings.story_daily_limit === 'number' && settings.story_daily_limit > 0) {
+      this.storyDailyLimit = Math.round(settings.story_daily_limit);
+    }
+    if (typeof settings.story_max_video_sec === 'number' && settings.story_max_video_sec > 0) {
+      this.storyMaxVideoSec = Math.round(settings.story_max_video_sec);
+    }
+    if (typeof settings.story_archive_retention_days === 'number' && settings.story_archive_retention_days >= 0) {
+      this.storyArchiveRetentionDays = Math.round(settings.story_archive_retention_days);
+    }
+    if (typeof settings.story_default_noforwards === 'boolean') {
+      this.storyDefaultNoForwards = settings.story_default_noforwards;
     }
     const parsedPolicy = normalizeVoiceCallPolicy(settings.voice_call_policy ?? settings.features?.voice_call_policy);
     if (parsedPolicy) {
@@ -389,6 +433,10 @@ class FdbFeatureFlagStore {
         media_cdn_base_url?: string;
         media_cdn_urls?: string[] | string;
         cdn_base_url?: string;
+        story_daily_limit?: number;
+        story_max_video_sec?: number;
+        story_archive_retention_days?: number;
+        story_default_noforwards?: boolean;
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
       };
@@ -415,6 +463,18 @@ class FdbFeatureFlagStore {
       }
       if (typeof data?.login_logo_tgs_url === 'string') {
         merged.login_logo_tgs_url = data.login_logo_tgs_url;
+      }
+      if (typeof data?.story_daily_limit === 'number') {
+        merged.story_daily_limit = data.story_daily_limit;
+      }
+      if (typeof data?.story_max_video_sec === 'number') {
+        merged.story_max_video_sec = data.story_max_video_sec;
+      }
+      if (typeof data?.story_archive_retention_days === 'number') {
+        merged.story_archive_retention_days = data.story_archive_retention_days;
+      }
+      if (typeof data?.story_default_noforwards === 'boolean') {
+        merged.story_default_noforwards = data.story_default_noforwards;
       }
       if (typeof data?.voice_call_policy === 'string') {
         merged.voice_call_policy = data.voice_call_policy;
@@ -493,6 +553,10 @@ export function useFdbFeatureFlags() {
     antiRecallMode: snap.antiRecallMode,
     mediaCdnBaseUrl: snap.mediaCdnBaseUrl,
     mediaCdnUrls: snap.mediaCdnUrls,
+    storyDailyLimit: snap.storyDailyLimit,
+    storyMaxVideoSec: snap.storyMaxVideoSec,
+    storyArchiveRetentionDays: snap.storyArchiveRetentionDays,
+    storyDefaultNoForwards: snap.storyDefaultNoForwards,
     isAllowed,
     isEnabled: isAllowed,
     canAcceptIncomingVoiceCall,

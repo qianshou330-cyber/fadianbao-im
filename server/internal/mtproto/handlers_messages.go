@@ -17,6 +17,7 @@ import (
 
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wshub"
 
 	"github.com/google/uuid"
@@ -25,6 +26,25 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
+
+func capDedupIntIDs(ids []int, limit int) []int {
+	if limit <= 0 {
+		limit = maxMTProtoBatchIDs
+	}
+	out := make([]int, 0, min(len(ids), limit))
+	seen := make(map[int]struct{}, min(len(ids), limit))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
 
 type resolvedPeer struct {
 	ChannelType uint8  // 1 = person, 2 = group
@@ -1195,18 +1215,26 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil || audit == nil || audit.ChannelID != rp.ChannelKey || audit.ChannelType != rp.ChannelType {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
-		if req.Unpin {
-			_ = g.store.RemoveChannelPin(r.ctx, rp.ChannelKey, rp.ChannelType, goMsgID)
-			_ = g.store.ClearPinnedMessage(r.ctx, rp.ChannelKey, rp.ChannelType)
-		} else {
-			pin := &models.PinnedMessage{
-				ChannelID:   rp.ChannelKey,
-				ChannelType: rp.ChannelType,
-				MessageID:   goMsgID,
-				PinnedBy:    me.UID,
+		isOneSideDM := rp.ChannelType == models.ChannelTypePerson && req.PmOneside && rp.TargetID != me.UID
+		if !isOneSideDM {
+			if req.Unpin {
+				_ = g.store.RemoveChannelPin(r.ctx, rp.ChannelKey, rp.ChannelType, goMsgID)
+				if remaining, pErr := g.store.ListChannelPins(r.ctx, rp.ChannelKey, rp.ChannelType); pErr == nil && len(remaining) > 0 {
+					latest := remaining[0]
+					_ = g.store.SetPinnedMessage(r.ctx, &latest)
+				} else {
+					_ = g.store.ClearPinnedMessage(r.ctx, rp.ChannelKey, rp.ChannelType)
+				}
+			} else {
+				pin := &models.PinnedMessage{
+					ChannelID:   rp.ChannelKey,
+					ChannelType: rp.ChannelType,
+					MessageID:   goMsgID,
+					PinnedBy:    me.UID,
+				}
+				_ = g.store.AddChannelPin(r.ctx, pin)
+				_ = g.store.SetPinnedMessage(r.ctx, pin)
 			}
-			_ = g.store.AddChannelPin(r.ctx, pin)
-			_ = g.store.SetPinnedMessage(r.ctx, pin)
 		}
 		var upd tg.UpdateClass
 		if rp.ChannelType == models.ChannelTypeGroup {
@@ -1230,17 +1258,38 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				PtsCount:  1,
 			}
 		} else {
-			pts := g.logUserPtsPin(r.ctx, me.UID, rp.TargetID, []int{req.ID}, !req.Unpin)
-			g.markOriginSession("pin:"+goMsgID, r.session.key(), pts)
-			upd = &tg.UpdatePinnedMessages{
-				Pinned:   !req.Unpin,
-				Peer:     rp.TGPeer,
-				Messages: []int{req.ID},
-				Pts:      pts,
-				PtsCount: 1,
+			if isOneSideDM {
+				g.pushDMUpdatesSerialized(r.ctx, []string{me.UID}, r.session.key(), func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+					pts := g.logUserPtsPin(sessCtx, viewerUID, rp.TargetID, []int{req.ID}, !req.Unpin)
+					g.markOriginSession("pin:"+goMsgID, r.session.key(), pts)
+					upd = &tg.UpdatePinnedMessages{
+						Pinned:   !req.Unpin,
+						Peer:     rp.TGPeer,
+						Messages: []int{req.ID},
+						Pts:      pts,
+						PtsCount: 1,
+					}
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{upd},
+						Date:    int(time.Now().Unix()),
+						Seq:     0,
+					}
+				})
+			} else {
+				unlock := g.lockUserPush(me.UID)
+				pts := g.logUserPtsPin(r.ctx, me.UID, rp.TargetID, []int{req.ID}, !req.Unpin)
+				g.markOriginSession("pin:"+goMsgID, r.session.key(), pts)
+				unlock()
+				upd = &tg.UpdatePinnedMessages{
+					Pinned:   !req.Unpin,
+					Peer:     rp.TGPeer,
+					Messages: []int{req.ID},
+					Pts:      pts,
+					PtsCount: 1,
+				}
 			}
 		}
-		if g.hub != nil {
+		if g.hub != nil && !isOneSideDM {
 			action := "pin"
 			if req.Unpin {
 				action = "unpin"
@@ -2656,6 +2705,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if s.UID == "" || s.UID == audit.FromUID {
 				continue
 			}
+			if s.UID != me.UID {
+				if gp, gpErr := g.store.GetUserGlobalPrivacy(r.ctx, s.UID); gpErr == nil && gp.ShouldHideReadMarks {
+					continue
+				}
+			}
 			elems = append(elems, tg.ReadParticipantDate{
 				UserID: g.idMap.UserID(r.ctx, g.store, s.UID),
 				Date:   int(s.ReadAt.Unix()),
@@ -2679,8 +2733,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		counters := make([]tg.MessagesSearchCounter, 0, len(req.Filters))
-		for _, flt := range req.Filters {
+		filters := req.Filters
+		if len(filters) > maxMTProtoBatchIDs {
+			filters = filters[:maxMTProtoBatchIDs]
+		}
+		counters := make([]tg.MessagesSearchCounter, 0, len(filters))
+		for _, flt := range filters {
 			mf, isPinned, unsupported := messagesFilterToMediaFilter(flt)
 			cnt := 0
 			if isPinned {
@@ -2720,8 +2778,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		views := make([]tg.MessageViews, 0, len(req.ID))
-		for _, mid := range req.ID {
+		cappedIDs := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		views := make([]tg.MessageViews, 0, len(cappedIDs))
+		for _, mid := range cappedIDs {
 			mv := tg.MessageViews{}
 			if goID := g.idMap.ResolveGoMsgID(mid); goID != "" {
 				if audit, err := g.store.GetAuditMessage(r.ctx, goID); err == nil && audit != nil &&
@@ -2898,6 +2957,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		var items []api.TranslateItem
 		if texts, ok := req.GetText(); ok && len(texts) > 0 {
+			if len(texts) > maxMTProtoBatchIDs {
+				texts = texts[:maxMTProtoBatchIDs]
+			}
 			items = make([]api.TranslateItem, len(texts))
 			for i, tw := range texts {
 				items[i] = api.TranslateItem{
@@ -2906,6 +2968,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				}
 			}
 		} else if ids, ok := req.GetID(); ok && len(ids) > 0 {
+			ids = capDedupIntIDs(ids, maxMTProtoBatchIDs)
 			var expectedRP *resolvedPeer
 			if peerIn, hasPeer := req.GetPeer(); hasPeer && peerIn != nil {
 				rp, err := g.resolveInputPeer(r.ctx, me, peerIn)
@@ -3106,6 +3169,12 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		updatedPoll, err := g.store.VotePoll(r.ctx, pollID, me.UID, indices)
 		if err != nil {
+			if errors.Is(err, store.ErrPollClosed) {
+				return nil, true, tgerr.New(400, "MESSAGE_POLL_CLOSED")
+			}
+			if errors.Is(err, store.ErrPollRevoteNotAllowed) {
+				return nil, true, tgerr.New(400, "REVOTE_NOT_ALLOWED")
+			}
 			return nil, true, tgerr.New(400, "POLL_VOTE_FAILED")
 		}
 		g.markOriginSession("poll:"+pollID, r.session.key(), 0)
@@ -5255,7 +5324,29 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 	chatMap := map[int64]*tg.Channel{}
 	denied := 0
 
+	type fwdItem struct {
+		srcTGMsgID int
+		randID     int64
+	}
+	fwdItems := make([]fwdItem, 0, min(len(req.ID), maxMTProtoBatchIDs))
+	seenFwd := make(map[int]struct{}, min(len(req.ID), maxMTProtoBatchIDs))
 	for i, srcTGMsgID := range req.ID {
+		if _, dup := seenFwd[srcTGMsgID]; dup {
+			continue
+		}
+		seenFwd[srcTGMsgID] = struct{}{}
+		var rid int64
+		if i < len(req.RandomID) {
+			rid = req.RandomID[i]
+		}
+		fwdItems = append(fwdItems, fwdItem{srcTGMsgID: srcTGMsgID, randID: rid})
+		if len(fwdItems) >= maxMTProtoBatchIDs {
+			break
+		}
+	}
+
+	for _, item := range fwdItems {
+		srcTGMsgID := item.srcTGMsgID
 		goSrcID := g.idMap.ResolveGoMsgID(srcTGMsgID)
 		if goSrcID == "" {
 			continue
@@ -5324,10 +5415,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			delete(fwdPayload, "fwd_date")
 		}
 
-		var randID int64
-		if i < len(req.RandomID) {
-			randID = req.RandomID[i]
-		}
+		randID := item.randID
 		rawBytes, _ := json.Marshal(fwdPayload)
 		newAudit := &models.AuditMessage{
 			MessageID:   newMsgID,
@@ -5358,6 +5446,32 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		}
 
 		tgMsg, us, cs := g.mapAuditMessage(ctx, newAudit, me.UID)
+		if g.apiSrv != nil && !req.Silent {
+			preview, _ := fwdPayload["text"].(string)
+			preview = strings.TrimSpace(preview)
+			if preview == "" {
+				switch srcAudit.MsgType {
+				case models.MsgTypeImage:
+					preview = "[图片]"
+				case models.MsgTypeVoice:
+					preview = "[语音消息]"
+				case models.MsgTypeVideoNote:
+					preview = "[视频消息]"
+				case models.MsgTypeSticker:
+					preview = "[贴纸]"
+				case models.MsgTypeFile:
+					preview = "[文件]"
+				default:
+					preview = "转发了一条消息"
+				}
+			}
+			pushMsgID := newAudit.TGMsgID
+			if pushMsgID <= 0 && tgMsg != nil {
+				pushMsgID = tgMsg.ID
+			}
+			g.apiSrv.NotifyWebPushMessage(ctx, me.UID, toRP.TargetID, toRP.ChannelType, me.Nickname, preview)
+			g.apiSrv.NotifyMessageAPNs(ctx, me.UID, toRP.TargetID, toRP.ChannelType, pushMsgID, me.Nickname, preview)
+		}
 		collectUsersAndChats(userMap, chatMap, us, cs)
 		if randID != 0 {
 			allUpdates = append(allUpdates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: randID})
@@ -5383,6 +5497,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 }
 
 func (g *Gateway) handleBatchDelete(ctx context.Context, originSessionKey sessionKey, me *models.User, groupID string, channelType uint8, tgIDs []int, revoke bool) (*tg.MessagesAffectedMessages, bool, error) {
+	tgIDs = capDedupIntIDs(tgIDs, maxMTProtoBatchIDs)
 	settings, _ := g.store.GetSettings(ctx)
 	mode := models.EffectiveAntiRecallMode(settings)
 	adminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
@@ -6934,7 +7049,8 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 			}
 		}
 	}
-	revealQuiz := p.IsQuiz && (viewerVoted || p.IsClosed)
+	isClosed := p.IsClosed || (p.CloseDate != nil && !time.Now().Before(*p.CloseDate))
+	revealQuiz := p.IsQuiz && (viewerVoted || isClosed)
 	for _, opt := range p.Options {
 		optBytes := []byte(strconv.Itoa(opt.Index))
 		answers = append(answers, &tg.PollAnswer{
@@ -6968,7 +7084,7 @@ func (g *Gateway) mapPoll(ctx context.Context, p *models.Poll, viewerUID string)
 	}
 	tgPoll := &tg.Poll{
 		ID:             tgPollID,
-		Closed:         p.IsClosed,
+		Closed:         isClosed,
 		PublicVoters:   !p.IsAnonymous,
 		MultipleChoice: p.AllowMultiple,
 		Quiz:           p.IsQuiz,

@@ -669,6 +669,9 @@ func (s *Server) handleOwnerDeleteGroup(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.hub != nil {
+		s.hub.RemoveGroup(gid)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "group_id": gid})
 }
 

@@ -187,6 +187,10 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 	}
 	resolvedLogo := s.resolveBrandingURL(ctx, updated.LoginLogoTgsURL)
 	pubSettings.LoginLogoTgsURL = resolvedLogo
+	pubSettings.StoryDailyLimit = models.EffectiveStoryDailyLimit(updated)
+	pubSettings.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(updated)
+	pubSettings.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(updated)
+	pubSettings.StoryDefaultNoForwards = updated.StoryDefaultNoForwards
 	payload, _ := json.Marshal(map[string]any{
 		"settings":                       pubSettings,
 		"features":                       updated.Features,
@@ -196,6 +200,10 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 		"sms_register_required":          IsSMSRegisterRequired(updated, s.cfg),
 		"group_message_retention_days":   updated.GroupMessageRetentionDays,
 		"private_message_retention_days": updated.PrivateMessageRetentionDays,
+		"story_daily_limit":              pubSettings.StoryDailyLimit,
+		"story_max_video_sec":            pubSettings.StoryMaxVideoSec,
+		"story_archive_retention_days":   pubSettings.StoryArchiveRetentionDays,
+		"story_default_noforwards":       pubSettings.StoryDefaultNoForwards,
 		"login_logo_tgs_url":             resolvedLogo,
 		"media_cdn_base_url":             cdnBase,
 		"media_cdn_urls":                 cdnURLs,

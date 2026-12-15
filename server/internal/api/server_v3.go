@@ -47,6 +47,7 @@ func (s *Server) mountV3Routes(pr chi.Router) {
 
 	// Groups, Channels, Invite Links & Forum Topics
 	pr.Patch("/api/v1/groups/{groupID}/settings", s.handleUpdateGroupSettings)
+	pr.Get("/api/v1/groups/{groupID}/admin-log", s.handleGetGroupAdminLog)
 	pr.Post("/api/v1/groups/join/{inviteSlug}", s.handleJoinGroupByInvite)
 	pr.Delete("/api/v1/groups/{groupID}/members/{uid}", s.handleRemoveGroupMember)
 	pr.Get("/api/v1/groups/{groupID}/topics", s.handleListForumTopics)
@@ -163,6 +164,7 @@ func (s *Server) StartExpirySweeper(ctx context.Context) {
 	nowInit := time.Now()
 	s.runRetentionSweep(ctx, nowInit)
 	_, _ = s.store.RevokeStaleSessions(ctx, nowInit.Add(-jwtSessionTTL))
+	s.CleanupExpiredArchiveStories(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -183,8 +185,57 @@ func (s *Server) StartExpirySweeper(ctx context.Context) {
 					s.sms.Prune()
 				}
 			}
+			// D6: Clean up expired non-pinned archive stories (>30d) + OSS media once per hour.
+			if tickCount%360 == 0 {
+				s.CleanupExpiredArchiveStories(ctx)
+			}
 		}
 	}
+}
+
+// CleanupExpiredArchiveStories deletes non-pinned stories whose expires_at is older than
+// story_archive_retention_days (default 30) and reclaims any unreferenced local + OSS media objects.
+// Pinned profile stories (is_pinned = TRUE) are NEVER deleted.
+func (s *Server) CleanupExpiredArchiveStories(ctx context.Context) int {
+	if s == nil || s.store == nil {
+		return 0
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return 0
+	}
+	retentionDays := models.EffectiveStoryArchiveRetentionDays(settings)
+	cutoff := time.Now().UTC().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	totalDeleted := 0
+	for i := 0; i < 5; i++ {
+		removed, delErr := s.store.DeleteExpiredNonPinnedStories(ctx, cutoff, 500)
+		if delErr != nil || len(removed) == 0 {
+			break
+		}
+		totalDeleted += len(removed)
+		var cand []string
+		for _, st := range removed {
+			if st.MediaFileID != "" {
+				cand = append(cand, st.MediaFileID)
+			}
+			if st.ThumbFileID != "" {
+				cand = append(cand, st.ThumbFileID)
+			}
+			if fid := extractMediaFileIDFromURLAPI(st.MediaURL); fid != "" {
+				cand = append(cand, fid)
+			}
+			if fid := extractMediaFileIDFromURLAPI(st.ThumbURL); fid != "" {
+				cand = append(cand, fid)
+			}
+		}
+		if len(cand) > 0 {
+			s.cleanupUnreferencedMediaFileIDs(ctx, cand)
+		}
+		if len(removed) < 500 {
+			break
+		}
+	}
+	return totalDeleted
 }
 
 func (s *Server) runRetentionSweep(ctx context.Context, now time.Time) {
@@ -261,6 +312,10 @@ func (s *Server) cleanupUnreferencedMediaForMessages(ctx context.Context, expire
 	for _, m := range expired {
 		candidateIDs = append(candidateIDs, extractMediaFileIDsFromPayload(m.PayloadJSON)...)
 	}
+	s.cleanupUnreferencedMediaFileIDs(ctx, candidateIDs)
+}
+
+func (s *Server) cleanupUnreferencedMediaFileIDs(ctx context.Context, candidateIDs []string) {
 	if len(candidateIDs) == 0 {
 		return
 	}
@@ -1235,40 +1290,158 @@ func (s *Server) handleLinkPreview(w http.ResponseWriter, r *http.Request) {
 
 // --- Groups, Invite Slugs, Slow Mode, Forum Topics & Channel Comments ---
 
+type apiGranularBannedRights struct {
+	ViewMessages    bool `json:"view_messages,omitempty"`
+	SendMessages    bool `json:"send_messages,omitempty"`
+	SendMedia       bool `json:"send_media,omitempty"`
+	SendStickers    bool `json:"send_stickers,omitempty"`
+	SendGifs        bool `json:"send_gifs,omitempty"`
+	SendGames       bool `json:"send_games,omitempty"`
+	SendInline      bool `json:"send_inline,omitempty"`
+	EmbedLinks      bool `json:"embed_links,omitempty"`
+	SendPolls       bool `json:"send_polls,omitempty"`
+	ChangeInfo      bool `json:"change_info,omitempty"`
+	InviteUsers     bool `json:"invite_users,omitempty"`
+	PinMessages     bool `json:"pin_messages,omitempty"`
+	ManageTopics    bool `json:"manage_topics,omitempty"`
+	SendPhotos      bool `json:"send_photos,omitempty"`
+	SendVideos      bool `json:"send_videos,omitempty"`
+	SendRoundvideos bool `json:"send_roundvideos,omitempty"`
+	SendAudios      bool `json:"send_audios,omitempty"`
+	SendVoices      bool `json:"send_voices,omitempty"`
+	SendDocs        bool `json:"send_docs,omitempty"`
+	SendPlain       bool `json:"send_plain,omitempty"`
+	UntilDate       int  `json:"until_date,omitempty"`
+}
+
+func normalizeGranularBannedRights(raw json.RawMessage, rawStr *string, untilUnix *int64) (string, bool, *time.Time) {
+	var m map[string]any
+	if len(raw) > 0 && string(raw) != "null" {
+		_ = json.Unmarshal(raw, &m)
+	}
+	if m == nil && rawStr != nil && strings.TrimSpace(*rawStr) != "" {
+		_ = json.Unmarshal([]byte(*rawStr), &m)
+	}
+	boolKey := func(keys ...string) bool {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				if b, ok := v.(bool); ok && b {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	s := apiGranularBannedRights{
+		ViewMessages:    boolKey("view_messages", "viewMessages"),
+		SendMessages:    boolKey("send_messages", "sendMessages"),
+		SendMedia:       boolKey("send_media", "sendMedia"),
+		SendStickers:    boolKey("send_stickers", "sendStickers"),
+		SendGifs:        boolKey("send_gifs", "sendGifs"),
+		SendGames:       boolKey("send_games", "sendGames"),
+		SendInline:      boolKey("send_inline", "sendInline"),
+		EmbedLinks:      boolKey("embed_links", "embedLinks"),
+		SendPolls:       boolKey("send_polls", "sendPolls"),
+		ChangeInfo:      boolKey("change_info", "changeInfo"),
+		InviteUsers:     boolKey("invite_users", "inviteUsers"),
+		PinMessages:     boolKey("pin_messages", "pinMessages"),
+		ManageTopics:    boolKey("manage_topics", "manageTopics"),
+		SendPhotos:      boolKey("send_photos", "sendPhotos"),
+		SendVideos:      boolKey("send_videos", "sendVideos"),
+		SendRoundvideos: boolKey("send_roundvideos", "sendRoundvideos"),
+		SendAudios:      boolKey("send_audios", "sendAudios"),
+		SendVoices:      boolKey("send_voices", "sendVoices"),
+		SendDocs:        boolKey("send_docs", "sendDocs"),
+		SendPlain:       boolKey("send_plain", "sendPlain"),
+	}
+	var untilVal int64
+	if untilUnix != nil && *untilUnix > 0 {
+		untilVal = *untilUnix
+	} else if m != nil {
+		for _, k := range []string{"until_date", "untilDate"} {
+			if v, ok := m[k]; ok {
+				if f, ok := v.(float64); ok && f > 0 {
+					untilVal = int64(f)
+					break
+				}
+			}
+		}
+	}
+	var untilTime *time.Time
+	if untilVal > 0 && untilVal < 2147483600 {
+		t := time.Unix(untilVal, 0)
+		untilTime = &t
+		s.UntilDate = int(untilVal)
+	}
+	hasAny := s.ViewMessages || s.SendMessages || s.SendMedia || s.SendStickers ||
+		s.SendGifs || s.SendGames || s.SendInline || s.EmbedLinks || s.SendPolls ||
+		s.ChangeInfo || s.InviteUsers || s.PinMessages || s.ManageTopics ||
+		s.SendPhotos || s.SendVideos || s.SendRoundvideos || s.SendAudios ||
+		s.SendVoices || s.SendDocs || s.SendPlain
+	if !hasAny {
+		return "", false, nil
+	}
+	b, _ := json.Marshal(s)
+	return string(b), s.SendMessages, untilTime
+}
+
 func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	_, err := s.store.GetGroup(r.Context(), gid)
+	grp, err := s.store.GetGroup(r.Context(), gid)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
-		return
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	isOwner := grp.OwnerUID == claims.UID
+	if !isOwner && !isSysAdmin {
+		if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
+			writeErr(w, http.StatusForbidden, "only owner or admin can update group settings")
+			return
+		}
+		if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil && len(mi.AdminRights) > 0 && !mi.AdminRights["change_info"] {
+			writeErr(w, http.StatusForbidden, "您没有修改群组信息的管理员权限")
+			return
+		}
 	}
 	var req struct {
-		Name                *string  `json:"name"`
-		Description         *string  `json:"description"`
-		Announcement        *string  `json:"announcement"`
-		InviteSlug          *string  `json:"invite_slug"`
-		SlowModeSec         *int     `json:"slow_mode_sec"`
-		IsMutedAll          *bool    `json:"is_muted_all"`
-		AvatarURL           *string  `json:"avatar_url"`
-		VideoFileID         *string  `json:"video_file_id"`
-		AvatarVideoURL      *string  `json:"avatar_video_url"`
-		VideoStartTS        *float64 `json:"video_start_ts"`
-		AvatarVideoStartTS  *float64 `json:"avatar_video_start_ts"`
-		VideoEmojiMarkup    *string  `json:"video_emoji_markup"`
-		Kind                *string  `json:"kind"`
-		ProtectContent      *bool    `json:"protect_content"`
-		ParticipantsHidden  *bool    `json:"participants_hidden"`
-		SignaturesEnabled   *bool    `json:"signatures_enabled"`
-		JoinRequestRequired *bool    `json:"join_request_required"`
+		Name                    *string         `json:"name"`
+		Description             *string         `json:"description"`
+		Announcement            *string         `json:"announcement"`
+		InviteSlug              *string         `json:"invite_slug"`
+		SlowModeSec             *int            `json:"slow_mode_sec"`
+		SlowModeSeconds         *int            `json:"slow_mode_seconds"`
+		IsMutedAll              *bool           `json:"is_muted_all"`
+		DefaultBannedRights     json.RawMessage `json:"default_banned_rights"`
+		DefaultBannedRightsJSON *string         `json:"default_banned_rights_json"`
+		AvatarURL               *string         `json:"avatar_url"`
+		VideoFileID             *string         `json:"video_file_id"`
+		AvatarVideoURL          *string         `json:"avatar_video_url"`
+		VideoStartTS            *float64        `json:"video_start_ts"`
+		AvatarVideoStartTS      *float64        `json:"avatar_video_start_ts"`
+		VideoEmojiMarkup        *string         `json:"video_emoji_markup"`
+		Kind                    *string         `json:"kind"`
+		ProtectContent          *bool           `json:"protect_content"`
+		ParticipantsHidden      *bool           `json:"participants_hidden"`
+		SignaturesEnabled       *bool           `json:"signatures_enabled"`
+		JoinRequestRequired     *bool           `json:"join_request_required"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if req.SlowModeSec == nil && req.SlowModeSeconds != nil {
+		req.SlowModeSec = req.SlowModeSeconds
+	}
+	if req.SlowModeSec != nil {
+		v := *req.SlowModeSec
+		if v < 0 {
+			v = 0
+		} else if v > 3600 {
+			v = 3600
+		}
+		req.SlowModeSec = &v
 	}
 	if req.VideoStartTS == nil && req.AvatarVideoStartTS != nil {
 		req.VideoStartTS = req.AvatarVideoStartTS
@@ -1282,6 +1455,51 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	hasDefaultBannedPatch := (len(req.DefaultBannedRights) > 0 && string(req.DefaultBannedRights) != "null") || req.DefaultBannedRightsJSON != nil
+	if hasDefaultBannedPatch {
+		brJSON, mutedFromRights, _ := normalizeGranularBannedRights(req.DefaultBannedRights, req.DefaultBannedRightsJSON, nil)
+		isMutedAll := mutedFromRights
+		if req.IsMutedAll != nil {
+			isMutedAll = *req.IsMutedAll || mutedFromRights
+		}
+		if ex, bErr := s.store.UpdateGroupDefaultBannedRights(r.Context(), gid, isMutedAll, brJSON); bErr == nil && ex != nil {
+			updated = ex
+		}
+		_ = s.store.AppendChannelAdminLog(r.Context(), &models.ChannelAdminLog{
+			GroupID:  gid,
+			ActorUID: claims.UID,
+			Action:   "default_banned_rights",
+			PrevValue: grp.DefaultBannedRightsJSON,
+			NewValue: brJSON,
+		})
+	}
+	if req.SlowModeSec != nil && *req.SlowModeSec != grp.SlowModeSec {
+		_ = s.store.AppendChannelAdminLog(r.Context(), &models.ChannelAdminLog{
+			GroupID:  gid,
+			ActorUID: claims.UID,
+			Action:   "slow_mode",
+			PrevValue: strconv.Itoa(grp.SlowModeSec),
+			NewValue: strconv.Itoa(*req.SlowModeSec),
+		})
+	}
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" && strings.TrimSpace(*req.Name) != grp.Name {
+		_ = s.store.AppendChannelAdminLog(r.Context(), &models.ChannelAdminLog{
+			GroupID:  gid,
+			ActorUID: claims.UID,
+			Action:   "change_title",
+			PrevValue: grp.Name,
+			NewValue: strings.TrimSpace(*req.Name),
+		})
+	}
+	if req.Description != nil && strings.TrimSpace(*req.Description) != grp.Description {
+		_ = s.store.AppendChannelAdminLog(r.Context(), &models.ChannelAdminLog{
+			GroupID:  gid,
+			ActorUID: claims.UID,
+			Action:   "change_about",
+			PrevValue: grp.Description,
+			NewValue: strings.TrimSpace(*req.Description),
+		})
 	}
 	if req.AvatarURL != nil || req.Kind != nil || req.ProtectContent != nil {
 		if ex, err := s.store.UpdateGroupExtra(r.Context(), gid, req.AvatarURL, req.Kind, req.ProtectContent); err == nil {
@@ -1325,8 +1543,77 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	s.hydrateGroupMedia(updated)
+	s.attachGroupViewerRights(r.Context(), updated, claims.UID)
 	s.broadcastGroupUpdated(r.Context(), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
+}
+
+func (s *Server) handleGetGroupAdminLog(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := chi.URLParam(r, "groupID")
+	if _, err := s.store.GetGroup(r.Context(), gid); err != nil {
+		writeErr(w, http.StatusNotFound, "group not found")
+		return
+	}
+	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "仅群主或群管理员可查看管理日志")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 200 {
+		limit = 200
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	allEvents, err := s.store.ListChannelAdminLogs(r.Context(), gid, q, 0, 0, offset+limit+500)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	total := len(allEvents)
+	var paged []models.ChannelAdminLog
+	if offset < len(allEvents) {
+		end := offset + limit
+		if end > len(allEvents) {
+			end = len(allEvents)
+		}
+		paged = allEvents[offset:end]
+	} else {
+		paged = []models.ChannelAdminLog{}
+	}
+	userCache := make(map[string]*models.User)
+	lookupUser := func(uid string) *models.User {
+		if uid == "" {
+			return nil
+		}
+		if u, ok := userCache[uid]; ok {
+			return u
+		}
+		u, _ := s.store.GetUserByUID(r.Context(), uid)
+		userCache[uid] = u
+		return u
+	}
+	for i := range paged {
+		if u := lookupUser(paged[i].ActorUID); u != nil {
+			paged[i].ActorNickname = u.Nickname
+			paged[i].ActorUsername = u.Username
+		}
+		if u := lookupUser(paged[i].TargetUID); u != nil {
+			paged[i].TargetNickname = u.Nickname
+			paged[i].TargetUsername = u.Username
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": paged,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	})
 }
 
 func (s *Server) handleJoinGroupByInvite(w http.ResponseWriter, r *http.Request) {

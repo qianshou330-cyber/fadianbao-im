@@ -31,6 +31,7 @@ import { IS_MULTIACCOUNT_SUPPORTED, IS_TAURI } from '../../../util/browser/globa
 import { getAdminConsoleUrl } from '../../../api/fadianbao/endpointRouter';
 import { getPromptInstall } from '../../../util/installPrompt';
 import { switchPermanentWebVersion } from '../../../util/permanentWebVersion';
+import { openLocalQrImagePicker } from '../../../util/qrImageDecoder';
 import { getSystemTheme } from '../../../util/systemTheme';
 
 import useFlag from '../../../hooks/useFlag';
@@ -123,6 +124,10 @@ const LeftSideMenuItems = ({
 
   const handleSelectSaved = useLastCallback(() => {
     openChat({ id: currentUserId, shouldReplaceHistory: true });
+  });
+
+  const handleScanQrImage = useLastCallback(() => {
+    openLocalQrImagePicker();
   });
 
   const handleDarkModeToggle = useLastCallback((e: React.SyntheticEvent<HTMLElement>) => {
@@ -218,6 +223,13 @@ const LeftSideMenuItems = ({
         onClick={onSelectContacts}
       >
         {lang('MenuContacts')}
+      </MenuItem>
+      <MenuItem
+        icon="camera"
+        onClick={handleScanQrImage}
+        testId="main-menu-scan-qr"
+      >
+        扫图加好友
       </MenuItem>
       {false && isWalletAvailable && (
         <MenuItem

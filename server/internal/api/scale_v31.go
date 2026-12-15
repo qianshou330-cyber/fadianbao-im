@@ -313,21 +313,56 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	if g.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群主或管理员可操作")
+	canManage := g.OwnerUID == claims.UID || models.IsAdminRole(claims.Role)
+	if !canManage {
+		if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil {
+			if mi.Role == "owner" || (mi.Role == "admin" && (len(mi.AdminRights) == 0 || mi.AdminRights["ban_users"])) {
+				canManage = true
+			}
+		}
+	}
+	if !canManage {
+		writeErr(w, http.StatusForbidden, "仅群主或具封禁权限的管理员可操作")
 		return
 	}
 	var req struct {
-		CustomTitle *string `json:"custom_title"`
-		IsMuted     *bool   `json:"is_muted"`
+		CustomTitle      *string         `json:"custom_title"`
+		IsMuted          *bool           `json:"is_muted"`
+		BannedRights     json.RawMessage `json:"banned_rights"`
+		BannedRightsJSON *string         `json:"banned_rights_json"`
+		UntilDate        *int64          `json:"until_date"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.UpdateGroupMember(r.Context(), gid, targetUID, req.CustomTitle, req.IsMuted); err != nil {
-		writeErr(w, http.StatusNotFound, "成员不存在")
-		return
+	if req.CustomTitle != nil || req.IsMuted != nil {
+		if err := s.store.UpdateGroupMember(r.Context(), gid, targetUID, req.CustomTitle, req.IsMuted); err != nil {
+			writeErr(w, http.StatusNotFound, "成员不存在")
+			return
+		}
+	}
+	hasBannedPatch := (len(req.BannedRights) > 0 && string(req.BannedRights) != "null") || req.BannedRightsJSON != nil || req.UntilDate != nil
+	if hasBannedPatch {
+		brJSON, mutedFromRights, untilTime := normalizeGranularBannedRights(req.BannedRights, req.BannedRightsJSON, req.UntilDate)
+		isMuted := mutedFromRights
+		if req.IsMuted != nil {
+			isMuted = *req.IsMuted || mutedFromRights
+		}
+		if err := s.store.UpdateGroupMemberBannedRights(r.Context(), gid, targetUID, isMuted, brJSON, untilTime); err != nil {
+			writeErr(w, http.StatusNotFound, "成员不存在")
+			return
+		}
+		_ = s.store.AppendChannelAdminLog(r.Context(), &models.ChannelAdminLog{
+			GroupID:   gid,
+			ActorUID:  claims.UID,
+			Action:    "ban",
+			TargetUID: targetUID,
+			NewValue:  brJSON,
+		})
+	}
+	if updated, gErr := s.store.GetGroup(r.Context(), gid); gErr == nil && updated != nil {
+		s.broadcastGroupUpdated(r.Context(), updated)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -347,6 +382,9 @@ func (s *Server) handleDeleteGroupByOwner(w http.ResponseWriter, r *http.Request
 	if err := s.store.DeleteGroup(r.Context(), gid); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.hub != nil {
+		s.hub.RemoveGroup(gid)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group_id": gid})
 }

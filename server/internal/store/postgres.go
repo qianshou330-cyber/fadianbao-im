@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fadianbao/server/internal/models"
@@ -17,8 +18,51 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const defaultSettingsCacheTTL = 5 * time.Second
+const defaultStoryOwnersCacheTTL = 3 * time.Second
+
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	pool             *pgxpool.Pool
+	settingsMu       sync.RWMutex
+	settingsCached   models.SystemSettings
+	settingsCachedAt time.Time
+	settingsCacheTTL time.Duration
+	settingsCacheHit bool
+	settingsLoader   func(ctx context.Context) (models.SystemSettings, error) // optional test seam
+
+	storyOwnersMu  sync.RWMutex
+	storyOwnersSet map[string]struct{}
+	storyOwnersAt  time.Time
+}
+
+func (s *PostgresStore) invalidateActiveStoryOwnersCache() {
+	if s == nil {
+		return
+	}
+	s.storyOwnersMu.Lock()
+	s.storyOwnersSet = nil
+	s.storyOwnersAt = time.Time{}
+	s.storyOwnersMu.Unlock()
+}
+
+func deepCopySystemSettings(in models.SystemSettings) models.SystemSettings {
+	out := in
+	if len(in.MediaCDNURLs) > 0 {
+		out.MediaCDNURLs = append([]string(nil), in.MediaCDNURLs...)
+	} else if in.MediaCDNURLs != nil {
+		out.MediaCDNURLs = []string{}
+	}
+	return out
+}
+
+func (s *PostgresStore) invalidateSettingsCache() {
+	if s == nil {
+		return
+	}
+	s.settingsMu.Lock()
+	s.settingsCacheHit = false
+	s.settingsCachedAt = time.Time{}
+	s.settingsMu.Unlock()
 }
 
 func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, error) {
@@ -42,7 +86,10 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 		pool.Close()
 		return nil, err
 	}
-	return &PostgresStore{pool: pool}, nil
+	return &PostgresStore{
+		pool:             pool,
+		settingsCacheTTL: defaultSettingsCacheTTL,
+	}, nil
 }
 
 func (s *PostgresStore) Close() {
@@ -174,6 +221,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V465LocalEvictedSQL); err != nil {
 		return fmt.Errorf("init v4.6.5 media local evicted schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V467StoriesFullParitySQL); err != nil {
+		return fmt.Errorf("init v4.6.7 stories full parity schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -188,6 +238,10 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		"private_message_retention_days": strconv.Itoa(defaults.PrivateMessageRetentionDays),
 		"login_logo_tgs_url":             defaults.LoginLogoTgsURL,
 		"voice_call_policy":              defaults.VoiceCallPolicy,
+		"story_daily_limit":              strconv.Itoa(defaults.StoryDailyLimit),
+		"story_max_video_sec":            strconv.Itoa(defaults.StoryMaxVideoSec),
+		"story_archive_retention_days":   strconv.Itoa(defaults.StoryArchiveRetentionDays),
+		"story_default_noforwards":       strconv.FormatBool(defaults.StoryDefaultNoForwards),
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -196,6 +250,7 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 			return err
 		}
 	}
+	s.invalidateSettingsCache()
 	return nil
 }
 
@@ -478,6 +533,45 @@ func (s *PostgresStore) ConsumeInviteCode(ctx context.Context, code string) erro
 }
 
 func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings, error) {
+	ttl := s.settingsCacheTTL
+	if ttl <= 0 {
+		ttl = defaultSettingsCacheTTL
+	}
+	s.settingsMu.RLock()
+	if s.settingsCacheHit && time.Since(s.settingsCachedAt) < ttl {
+		cached := deepCopySystemSettings(s.settingsCached)
+		s.settingsMu.RUnlock()
+		return cached, nil
+	}
+	s.settingsMu.RUnlock()
+
+	var out models.SystemSettings
+	var err error
+	if s.settingsLoader != nil {
+		out, err = s.settingsLoader(ctx)
+	} else {
+		out, err = s.loadSettingsFromDB(ctx)
+	}
+	if err != nil {
+		return out, err
+	}
+	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
+	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
+	out.AntiRecallMode = models.EffectiveAntiRecallMode(out)
+	out.Features.AntiRecallMode = out.AntiRecallMode
+	out.StoryDailyLimit = models.EffectiveStoryDailyLimit(out)
+	out.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(out)
+	out.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(out)
+
+	s.settingsMu.Lock()
+	s.settingsCached = deepCopySystemSettings(out)
+	s.settingsCachedAt = time.Now()
+	s.settingsCacheHit = true
+	s.settingsMu.Unlock()
+	return deepCopySystemSettings(out), nil
+}
+
+func (s *PostgresStore) loadSettingsFromDB(ctx context.Context) (models.SystemSettings, error) {
 	out := DefaultSettings()
 	rows, err := s.pool.Query(ctx, `SELECT key, value FROM system_settings`)
 	if err != nil {
@@ -558,12 +652,22 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 			}
 		case "media_cdn_direct_oss_enabled":
 			out.MediaCDNDirectOSSEnabled = v == "true" || v == "1"
+		case "story_daily_limit":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				out.StoryDailyLimit = models.ClampStoryDailyLimit(n)
+			}
+		case "story_max_video_sec":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				out.StoryMaxVideoSec = models.ClampStoryMaxVideoSec(n)
+			}
+		case "story_archive_retention_days":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				out.StoryArchiveRetentionDays = models.ClampStoryArchiveRetentionDays(n)
+			}
+		case "story_default_noforwards":
+			out.StoryDefaultNoForwards = v == "true" || v == "1"
 		}
 	}
-	out.VoiceCallPolicy = models.EffectiveVoiceCallPolicy(out)
-	out.Features.VoiceCallPolicy = out.VoiceCallPolicy
-	out.AntiRecallMode = models.EffectiveAntiRecallMode(out)
-	out.Features.AntiRecallMode = out.AntiRecallMode
 	return out, rows.Err()
 }
 
@@ -572,6 +676,9 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 	set.Features.VoiceCallPolicy = set.VoiceCallPolicy
 	set.AntiRecallMode = models.EffectiveAntiRecallMode(set)
 	set.Features.AntiRecallMode = set.AntiRecallMode
+	set.StoryDailyLimit = models.EffectiveStoryDailyLimit(set)
+	set.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(set)
+	set.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(set)
 	featBytes, _ := json.Marshal(set.Features)
 	cdnURLsBytes, _ := json.Marshal(set.MediaCDNURLs)
 	if len(set.MediaCDNURLs) == 0 {
@@ -611,6 +718,10 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"voice_call_policy":              set.VoiceCallPolicy,
 		"media_cdn_urls_json":            string(cdnURLsBytes),
 		"media_cdn_direct_oss_enabled":   strconv.FormatBool(set.MediaCDNDirectOSSEnabled),
+		"story_daily_limit":              strconv.Itoa(set.StoryDailyLimit),
+		"story_max_video_sec":            strconv.Itoa(set.StoryMaxVideoSec),
+		"story_archive_retention_days":   strconv.Itoa(set.StoryArchiveRetentionDays),
+		"story_default_noforwards":       strconv.FormatBool(set.StoryDefaultNoForwards),
 	}
 	allowEmpty := map[string]bool{
 		"features_json":       true,
@@ -628,6 +739,10 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"login_logo_tgs_url":  true,
 		"media_cdn_urls_json": true,
 	}
+	if s.pool == nil {
+		s.invalidateSettingsCache()
+		return nil
+	}
 	for k, v := range pairs {
 		if v == "" && !allowEmpty[k] {
 			continue
@@ -638,9 +753,11 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
 		`, k, v)
 		if err != nil {
+			s.invalidateSettingsCache()
 			return err
 		}
 	}
+	s.invalidateSettingsCache()
 	return nil
 }
 

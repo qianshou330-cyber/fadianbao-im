@@ -324,6 +324,24 @@ func (h *Hub) LeaveGroupOnline(uid, groupID string) {
 	}
 }
 
+// RemoveGroup purges all in-memory membership and channel subscription entries for a deleted group.
+func (h *Hub) RemoveGroup(groupID string) {
+	if h == nil || groupID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if gm := h.onlineGroupMembers[groupID]; gm != nil {
+		for uid := range gm {
+			if ug := h.userGroups[uid]; ug != nil {
+				delete(ug, groupID)
+			}
+		}
+		delete(h.onlineGroupMembers, groupID)
+	}
+	delete(h.channelSubs, subKey(groupID, 2))
+}
+
 // SubscribePresence replaces a subscriber's viewport target list (capped at 100 UIDs)
 // and returns the immediate online status map of those targets.
 func (h *Hub) SubscribePresence(subscriberUID string, targetUIDs []string) map[string]bool {

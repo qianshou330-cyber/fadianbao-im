@@ -710,16 +710,22 @@ func (s *MemoryStore) CreateStory(_ context.Context, st *models.UserStory) error
 	if st.ExpiresAt.IsZero() {
 		st.ExpiresAt = now.Add(24 * time.Hour)
 	}
-	if st.Privacy == "" {
-		st.Privacy = "everybody"
-	}
+	st.Privacy = normalizeStoryPrivacy(st.Privacy)
 	cp := *st
+	cp.AllowUserIDs = append([]string(nil), st.AllowUserIDs...)
+	cp.BlockUserIDs = append([]string(nil), st.BlockUserIDs...)
 	s.stories[st.StoryID] = &cp
 	return nil
 }
 
 func (s *MemoryStore) hydrateStoryLocked(st *models.UserStory, viewerUID string) models.UserStory {
 	cp := *st
+	cp.AllowUserIDs = append([]string(nil), st.AllowUserIDs...)
+	cp.BlockUserIDs = append([]string(nil), st.BlockUserIDs...)
+	cp.IsExpired = !st.ExpiresAt.After(time.Now().UTC())
+	if cp.PosterURL == "" && cp.ThumbURL != "" {
+		cp.PosterURL = cp.ThumbURL
+	}
 	if u := s.users[st.UserUID]; u != nil {
 		cp.Username = u.Username
 		cp.Nickname = u.Nickname
@@ -727,9 +733,18 @@ func (s *MemoryStore) hydrateStoryLocked(st *models.UserStory, viewerUID string)
 	}
 	if vm := s.storyViews[st.StoryID]; vm != nil {
 		cp.ViewsCount = len(vm)
-		if v, seen := vm[viewerUID]; seen {
-			cp.ViewedByMe = true
-			cp.MyReaction = v.Reaction
+		reacts := 0
+		for _, v := range vm {
+			if strings.TrimSpace(v.Reaction) != "" {
+				reacts++
+			}
+		}
+		cp.ReactionsCount = reacts
+		if viewerUID != "" {
+			if v, seen := vm[viewerUID]; seen {
+				cp.ViewedByMe = true
+				cp.MyReaction = v.Reaction
+			}
 		}
 	}
 	return cp
@@ -739,15 +754,19 @@ func (s *MemoryStore) ListActiveStories(_ context.Context, viewerUID string) ([]
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := time.Now().UTC()
+	viewer := s.users[viewerUID]
+	viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 	out := make([]models.UserStory, 0)
 	for _, st := range s.stories {
-		if st.ExpiresAt.Before(now) {
+		if st == nil || !st.ExpiresAt.After(now) {
 			continue
 		}
-		if st.UserUID != viewerUID && st.Privacy == "contacts" {
-			if _, isFriend := s.friends[st.UserUID][viewerUID]; !isFriend {
-				continue
-			}
+		// D4 Home Top Ribbon: strictly self + viewer's friends/contacts ONLY (never strangers).
+		if st.UserUID != viewerUID && !s.hasContactLocked(viewerUID, st.UserUID) {
+			continue
+		}
+		if !s.canViewerSeeStoryLocked(st, viewerUID, viewerIsAdmin) {
+			continue
 		}
 		out = append(out, s.hydrateStoryLocked(st, viewerUID))
 	}
@@ -759,12 +778,23 @@ func (s *MemoryStore) ListUserStories(_ context.Context, targetUID, viewerUID st
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := time.Now().UTC()
+	viewer := s.users[viewerUID]
+	viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+	isOwnerOrAdmin := viewerUID != "" && (viewerUID == targetUID || viewerIsAdmin)
 	out := make([]models.UserStory, 0)
 	for _, st := range s.stories {
-		if st.UserUID != targetUID {
+		if st == nil || st.UserUID != targetUID {
 			continue
 		}
-		if !includeExpired && st.ExpiresAt.Before(now) && !st.IsPinned {
+		if !isOwnerOrAdmin {
+			// Non-owners can never see expired non-pinned stories or stories failing D4 privacy.
+			if !st.ExpiresAt.After(now) && !st.IsPinned {
+				continue
+			}
+			if !s.canViewerSeeStoryLocked(st, viewerUID, viewerIsAdmin) {
+				continue
+			}
+		} else if !includeExpired && !st.ExpiresAt.After(now) && !st.IsPinned {
 			continue
 		}
 		out = append(out, s.hydrateStoryLocked(st, viewerUID))
@@ -777,10 +807,10 @@ func (s *MemoryStore) GetStory(_ context.Context, storyID string) (*models.UserS
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st, ok := s.stories[storyID]
-	if !ok {
+	if !ok || st == nil {
 		return nil, ErrNotFound
 	}
-	cp := *st
+	cp := s.hydrateStoryLocked(st, "")
 	return &cp, nil
 }
 
@@ -1861,28 +1891,45 @@ func (s *PostgresStore) CreateStory(ctx context.Context, st *models.UserStory) e
 	if st.ExpiresAt.IsZero() {
 		st.ExpiresAt = time.Now().UTC().Add(24 * time.Hour)
 	}
-	if st.Privacy == "" {
-		st.Privacy = "everybody"
-	}
-	return s.pool.QueryRow(ctx, `
-		INSERT INTO user_stories (story_id, user_uid, media_url, media_type, thumb_url, caption, privacy, is_pinned, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	st.Privacy = normalizeStoryPrivacy(st.Privacy)
+	allowJSON := marshalStringSliceJSON(st.AllowUserIDs)
+	blockJSON := marshalStringSliceJSON(st.BlockUserIDs)
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO user_stories (
+			story_id, user_uid, media_url, media_file_id, media_type, thumb_url, thumb_file_id,
+			duration_ms, width, height, noforwards, caption, entities_json,
+			privacy, allow_user_ids_json, block_user_ids_json, is_pinned, expires_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING created_at
-	`, st.StoryID, st.UserUID, st.MediaURL, st.MediaType, st.ThumbURL, st.Caption, st.Privacy, st.IsPinned, st.ExpiresAt).Scan(&st.CreatedAt)
+	`, st.StoryID, st.UserUID, st.MediaURL, st.MediaFileID, st.MediaType, st.ThumbURL, st.ThumbFileID,
+		st.DurationMS, st.Width, st.Height, st.NoForwards, st.Caption, st.EntitiesJSON,
+		st.Privacy, allowJSON, blockJSON, st.IsPinned, st.ExpiresAt).Scan(&st.CreatedAt)
+	if err == nil {
+		s.invalidateActiveStoryOwnersCache()
+	}
+	return err
 }
 
 func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string) ([]models.UserStory, error) {
+	viewerIsAdmin := s.isUserAdminPG(ctx, viewerUID)
+	// D4 Home Top Ribbon: strictly active stories belonging to viewerUID itself OR viewerUID's contacts/friends.
 	rows, err := s.pool.Query(ctx, `
 		SELECT s.story_id, s.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
-		       s.media_url, s.media_type, s.thumb_url, s.caption, s.privacy, s.is_pinned, s.views_count,
+		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
+		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
+		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
+		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.views_count,
+		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
 		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),
 		       s.created_at, s.expires_at
 		FROM user_stories s
 		LEFT JOIN users u ON u.uid = s.user_uid
 		LEFT JOIN story_views sv ON sv.story_id = s.story_id AND sv.viewer_uid = $1
 		WHERE s.expires_at > NOW()
-		  AND (s.user_uid = $1 OR s.privacy = 'everybody' OR EXISTS (
-		      SELECT 1 FROM friendships f WHERE f.user_uid = s.user_uid AND f.peer_uid = $1
+		  AND (s.user_uid = $1 OR EXISTS (
+		      SELECT 1 FROM friendships f WHERE f.user_uid = $1 AND f.peer_uid = s.user_uid
 		  ))
 		ORDER BY s.created_at DESC
 		LIMIT 200
@@ -1891,13 +1938,15 @@ func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string)
 		return nil, err
 	}
 	defer rows.Close()
+	now := time.Now().UTC()
 	out := make([]models.UserStory, 0)
 	for rows.Next() {
-		var st models.UserStory
-		if err := rows.Scan(&st.StoryID, &st.UserUID, &st.Username, &st.Nickname, &st.AvatarURL,
-			&st.MediaURL, &st.MediaType, &st.ThumbURL, &st.Caption, &st.Privacy, &st.IsPinned, &st.ViewsCount,
-			&st.ViewedByMe, &st.MyReaction, &st.CreatedAt, &st.ExpiresAt); err != nil {
+		st, err := scanStoryRow(rows, now)
+		if err != nil {
 			return nil, err
+		}
+		if !s.canViewerSeeStoryPG(ctx, &st, viewerUID, viewerIsAdmin) {
+			continue
 		}
 		out = append(out, st)
 	}
@@ -1905,13 +1954,20 @@ func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string)
 }
 
 func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUID string, includeExpired bool) ([]models.UserStory, error) {
+	viewerIsAdmin := s.isUserAdminPG(ctx, viewerUID)
+	isOwnerOrAdmin := viewerUID != "" && (viewerUID == targetUID || viewerIsAdmin)
 	filter := "AND (s.expires_at > NOW() OR s.is_pinned = TRUE)"
-	if includeExpired {
+	if includeExpired && isOwnerOrAdmin {
 		filter = ""
 	}
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		SELECT s.story_id, s.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
-		       s.media_url, s.media_type, s.thumb_url, s.caption, s.privacy, s.is_pinned, s.views_count,
+		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
+		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
+		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
+		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.views_count,
+		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
 		       (sv.viewer_uid IS NOT NULL) AS viewed_by_me, COALESCE(sv.reaction, ''),
 		       s.created_at, s.expires_at
 		FROM user_stories s
@@ -1925,13 +1981,15 @@ func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUI
 		return nil, err
 	}
 	defer rows.Close()
+	now := time.Now().UTC()
 	out := make([]models.UserStory, 0)
 	for rows.Next() {
-		var st models.UserStory
-		if err := rows.Scan(&st.StoryID, &st.UserUID, &st.Username, &st.Nickname, &st.AvatarURL,
-			&st.MediaURL, &st.MediaType, &st.ThumbURL, &st.Caption, &st.Privacy, &st.IsPinned, &st.ViewsCount,
-			&st.ViewedByMe, &st.MyReaction, &st.CreatedAt, &st.ExpiresAt); err != nil {
+		st, err := scanStoryRow(rows, now)
+		if err != nil {
 			return nil, err
+		}
+		if !isOwnerOrAdmin && !s.canViewerSeeStoryPG(ctx, &st, viewerUID, viewerIsAdmin) {
+			continue
 		}
 		out = append(out, st)
 	}
@@ -1940,22 +1998,53 @@ func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUI
 
 func (s *PostgresStore) GetStory(ctx context.Context, storyID string) (*models.UserStory, error) {
 	var st models.UserStory
+	var allowJSON, blockJSON string
 	err := s.pool.QueryRow(ctx, `
-		SELECT story_id, user_uid, media_url, media_type, thumb_url, caption, privacy, is_pinned, views_count, created_at, expires_at
-		FROM user_stories WHERE story_id = $1
-	`, storyID).Scan(&st.StoryID, &st.UserUID, &st.MediaURL, &st.MediaType, &st.ThumbURL, &st.Caption, &st.Privacy, &st.IsPinned, &st.ViewsCount, &st.CreatedAt, &st.ExpiresAt)
+		SELECT s.story_id, s.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''),
+		       s.media_url, COALESCE(s.media_file_id,''), s.media_type, s.thumb_url, COALESCE(s.thumb_file_id,''),
+		       COALESCE(s.duration_ms,0), COALESCE(s.width,0), COALESCE(s.height,0), COALESCE(s.noforwards,TRUE),
+		       s.caption, COALESCE(s.entities_json,''), s.privacy, COALESCE(s.allow_user_ids_json,'[]'), COALESCE(s.block_user_ids_json,'[]'),
+		       s.is_pinned, COALESCE(s.is_edited,FALSE), s.edited_at,
+		       s.views_count,
+		       (SELECT COUNT(*) FROM story_views sv2 WHERE sv2.story_id = s.story_id AND sv2.reaction <> '') AS reactions_count,
+		       s.created_at, s.expires_at
+		FROM user_stories s
+		LEFT JOIN users u ON u.uid = s.user_uid
+		WHERE s.story_id = $1
+	`, storyID).Scan(
+		&st.StoryID, &st.UserUID, &st.Username, &st.Nickname, &st.AvatarURL,
+		&st.MediaURL, &st.MediaFileID, &st.MediaType, &st.ThumbURL, &st.ThumbFileID,
+		&st.DurationMS, &st.Width, &st.Height, &st.NoForwards,
+		&st.Caption, &st.EntitiesJSON, &st.Privacy, &allowJSON, &blockJSON,
+		&st.IsPinned, &st.IsEdited, &st.EditedAt,
+		&st.ViewsCount, &st.ReactionsCount,
+		&st.CreatedAt, &st.ExpiresAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &st, err
+	if err != nil {
+		return nil, err
+	}
+	st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
+	st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
+	st.IsExpired = !st.ExpiresAt.After(time.Now().UTC())
+	if st.PosterURL == "" && st.ThumbURL != "" {
+		st.PosterURL = st.ThumbURL
+	}
+	return &st, nil
 }
 
 func (s *PostgresStore) DeleteStory(ctx context.Context, userUID, storyID string) error {
+	var err error
 	if userUID == "" {
-		_, err := s.pool.Exec(ctx, `DELETE FROM user_stories WHERE story_id = $1`, storyID)
-		return err
+		_, err = s.pool.Exec(ctx, `DELETE FROM user_stories WHERE story_id = $1`, storyID)
+	} else {
+		_, err = s.pool.Exec(ctx, `DELETE FROM user_stories WHERE story_id = $1 AND user_uid = $2`, storyID, userUID)
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM user_stories WHERE story_id = $1 AND user_uid = $2`, storyID, userUID)
+	if err == nil {
+		s.invalidateActiveStoryOwnersCache()
+	}
 	return err
 }
 
@@ -2284,5 +2373,6 @@ func (s *PostgresStore) SetSystemKV(ctx context.Context, key, val string) error 
 		INSERT INTO system_settings (key, value) VALUES ($1, $2)
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
 	`, key, val)
+	s.invalidateSettingsCache()
 	return err
 }

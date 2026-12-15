@@ -32,6 +32,8 @@ func (s *Server) mountAdminV3Routes(ar chi.Router) {
 
 	ar.Get("/api/v1/admin/messages/search", s.handleAdminSearchMessages)
 	ar.Get("/api/v1/admin/audit/logs", s.handleAdminAuditLogs)
+	ar.Get("/api/v1/admin/stories", s.handleAdminListStories)
+	ar.Delete("/api/v1/admin/stories/{storyID}", s.handleAdminDeleteStory)
 	ar.Get("/api/v1/admin/releases", s.handleAdminListReleases)
 	ar.Get("/api/v1/admin/stickers", s.handleAdminListStickers)
 	ar.Post("/api/v1/admin/stickers", s.handleAdminUpsertSticker)
@@ -561,6 +563,9 @@ func (s *Server) handleAdminDeleteGroup(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
+	if s.hub != nil {
+		s.hub.RemoveGroup(gid)
+	}
 	s.recordAdminAction(r, "delete_group", "group", gid, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -709,15 +714,26 @@ func (s *Server) handleAdminSearchMessages(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 100
+	if limit <= 0 || limit > 200 {
+		limit = 30
 	}
-	logs, err := s.store.ListAdminAuditLogs(r.Context(), limit)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	action := strings.TrimSpace(r.URL.Query().Get("action"))
+	logs, total, err := s.store.ListAdminAuditLogsPaginated(r.Context(), q, action, limit, offset)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"logs":   logs,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	})
 }
 
 func (s *Server) handleAdminListReleases(w http.ResponseWriter, r *http.Request) {

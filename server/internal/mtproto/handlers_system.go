@@ -1449,8 +1449,47 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 
 	case tg.StoriesGetPeerMaxIDsRequestTypeID:
 		var req tg.StoriesGetPeerMaxIDsRequest
-		_ = req.Decode(r.buf)
-		elems := make([]tg.RecentStory, len(req.ID))
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		peers := req.ID
+		if len(peers) > maxMTProtoBatchIDs {
+			peers = peers[:maxMTProtoBatchIDs]
+		}
+		elems := make([]tg.RecentStory, len(peers))
+		uid := r.session.getUserUID()
+		if uid != "" && g.store != nil {
+			me, _ := g.store.GetUserByUID(r.ctx, uid)
+			if me != nil && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+				peerUIDs := make([]string, len(peers))
+				uniq := make([]string, 0, len(peers))
+				seen := make(map[string]struct{}, len(peers))
+				for i, p := range peers {
+					rp, err := g.resolveInputPeer(r.ctx, me, p)
+					if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+						continue
+					}
+					peerUIDs[i] = rp.TargetID
+					if _, dup := seen[rp.TargetID]; !dup {
+						seen[rp.TargetID] = struct{}{}
+						uniq = append(uniq, rp.TargetID)
+					}
+				}
+				if len(uniq) > 0 {
+					activeMap, _ := g.store.ListUsersWithActiveStories(r.ctx, me.UID, uniq)
+					for i, targetUID := range peerUIDs {
+						if targetUID == "" {
+							continue
+						}
+						if st, ok := activeMap[targetUID]; ok && st.StoryID != "" {
+							if maxID := g.idMap.MsgID(st.StoryID); maxID > 0 {
+								elems[i].SetMaxID(maxID)
+							}
+						}
+					}
+				}
+			}
+		}
 		return &tg.RecentStoryVector{Elems: elems}, true, nil
 
 	case tg.UsersGetRequirementsToContactRequestTypeID:
@@ -1537,7 +1576,28 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.StoriesGetAllReadPeerStoriesRequestTypeID:
 		var req tg.StoriesGetAllReadPeerStoriesRequest
 		_ = req.Decode(r.buf)
-		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		now := int(time.Now().Unix())
+		uid := r.session.getUserUID()
+		var upds []tg.UpdateClass
+		if uid != "" && g.store != nil {
+			if me, err := g.store.GetUserByUID(r.ctx, uid); err == nil && me != nil && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+				readMap, _ := g.store.ListReadPeerStories(r.ctx, me.UID)
+				for ownerUID, maxStoryID := range readMap {
+					if ownerUID == "" || maxStoryID == "" {
+						continue
+					}
+					maxID := g.idMap.MsgID(maxStoryID)
+					if maxID <= 0 {
+						continue
+					}
+					upds = append(upds, &tg.UpdateReadStories{
+						Peer:  &tg.PeerUser{UserID: g.idMap.UserID(r.ctx, g.store, ownerUID)},
+						MaxID: maxID,
+					})
+				}
+			}
+		}
+		return &tg.Updates{Updates: upds, Date: now}, true, nil
 
 	case tg.StoriesGetAlbumsRequestTypeID:
 		var req tg.StoriesGetAlbumsRequest
@@ -1814,6 +1874,31 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "chatlists_joined_limit_premium", Value: &tg.JSONNumber{Value: 20}},
 		{Key: "channels_limit_default", Value: &tg.JSONNumber{Value: 500}},
 		{Key: "channels_limit_premium", Value: &tg.JSONNumber{Value: 500}},
+		// Round 16: Stories Native Activation & Commercial Controls
+		{Key: "stories_posting", Value: &tg.JSONString{Value: func() string {
+			if flagBool(f.AllowStories) {
+				return "enabled"
+			}
+			return "disabled"
+		}()}},
+		{Key: "stories_entities", Value: &tg.JSONString{Value: "enabled"}},
+		{Key: "story_caption_length_limit_default", Value: &tg.JSONNumber{Value: models.MaxStoryCaptionRunes}},
+		{Key: "story_caption_length_limit_premium", Value: &tg.JSONNumber{Value: models.MaxStoryCaptionRunes}},
+		{Key: "story_expiring_limit_default", Value: &tg.JSONNumber{Value: 50}},
+		{Key: "story_expiring_limit_premium", Value: &tg.JSONNumber{Value: 50}},
+		{Key: "stories_sent_weekly_limit_default", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryDailyLimit(settings) * 7)}},
+		{Key: "stories_sent_weekly_limit_premium", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryDailyLimit(settings) * 7)}},
+		{Key: "stories_sent_monthly_limit_default", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryDailyLimit(settings) * 30)}},
+		{Key: "stories_sent_monthly_limit_premium", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryDailyLimit(settings) * 30)}},
+		{Key: "stories_suggested_reactions_limit_default", Value: &tg.JSONNumber{Value: 5}},
+		{Key: "stories_suggested_reactions_limit_premium", Value: &tg.JSONNumber{Value: 5}},
+		{Key: "stories_stealth_cooldown_period", Value: &tg.JSONNumber{Value: 0}},
+		{Key: "stories_stealth_past_period", Value: &tg.JSONNumber{Value: 0}},
+		{Key: "stories_stealth_future_period", Value: &tg.JSONNumber{Value: 0}},
+		{Key: "fdb_story_daily_limit", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryDailyLimit(settings))}},
+		{Key: "fdb_story_max_video_sec", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryMaxVideoSec(settings))}},
+		{Key: "fdb_story_archive_retention_days", Value: &tg.JSONNumber{Value: float64(models.EffectiveStoryArchiveRetentionDays(settings))}},
+		{Key: "fdb_story_default_noforwards", Value: &tg.JSONBool{Value: settings.StoryDefaultNoForwards}},
 
 		{Key: "fdb_brand", Value: &tg.JSONString{Value: "发电报"}},
 		{Key: "fdb_version", Value: &tg.JSONString{Value: models.ServerVersion}},

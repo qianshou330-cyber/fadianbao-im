@@ -7,6 +7,7 @@ import { getCurrentTabId } from '../../../util/establishMultitabRole';
 import { omit } from '../../../util/iteratees';
 import { clamp } from '../../../util/math';
 import { showStoryPostingRefusal } from '../../../util/storyPosting';
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { callApi } from '../../../api/gramjs';
 import { addTabStateResetterAction } from '../../helpers/meta';
 import { getStoryPostingBlocker, getStoryPostingCheck } from '../../helpers/stories';
@@ -14,6 +15,7 @@ import { addActionHandler, getGlobal, setGlobal } from '../../index';
 import { addStoriesForPeer, removeStoryFromViewerList } from '../../reducers';
 import { updateTabState } from '../../reducers/tabs';
 import {
+  selectCanPostOwnStories,
   selectCurrentViewedStory,
   selectPeer,
   selectPeerFirstStoryId,
@@ -129,7 +131,10 @@ addActionHandler('toggleStoryRibbon', (global, actions, payload): ActionReturnTy
 
   const orderedIds = global.stories.orderedPeerIds[isArchived ? 'archived' : 'active'];
   const hasUploads = !isArchived && Boolean(selectTabState(global, tabId).storyUploads?.length);
-  if (!orderedIds?.length && !hasUploads) {
+  const canPostOwn = !isArchived
+    && selectCanPostOwnStories(global)
+    && fdbFeatureFlags.isAllowed('allow_stories');
+  if (!orderedIds?.length && !hasUploads && !canPostOwn) {
     return global;
   }
 
@@ -408,14 +413,8 @@ addActionHandler('closeStoryPrivacyEditor', (global, actions, payload): ActionRe
   }, tabId);
 });
 
-addActionHandler('openStealthModal', (global, actions, payload): ActionReturnType => {
-  const { targetPeerId, tabId = getCurrentTabId() } = payload;
-
-  return updateTabState(global, {
-    storyStealthModal: {
-      targetPeerId,
-    },
-  }, tabId);
+addActionHandler('openStealthModal', (global): ActionReturnType => {
+  return global;
 });
 
 addTabStateResetterAction('closeStealthModal', 'storyStealthModal');

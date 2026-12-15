@@ -16,6 +16,8 @@ import {
   Radio,
   Languages,
   AlertCircle,
+  Film,
+  Save,
 } from 'lucide-react';
 import {
   AdminApiClient,
@@ -25,6 +27,7 @@ import {
   SystemSettings,
   VoiceCallPolicy,
 } from '../api';
+import ConfirmActionModal from '../components/ConfirmActionModal';
 
 type FlagKey = Exclude<keyof FeatureFlags, 'voice_call_policy' | 'anti_recall_mode'>;
 type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
@@ -157,7 +160,7 @@ const FLAG_CATALOG: FlagMeta[] = [
 
   // 3. Social, Groups & Anti-Poaching (13)
   { key: 'allow_add_contact', label: '主动搜索与添加好友', desc: '默认开启：普通成员默认可互加好友，管理后台可一键关闭（关闭后仅管理员可添加成员或由邀请码自动加好友）', category: 'social', defaultBadge: '默认开启' },
-  { key: 'allow_stranger_dm', label: '非好友 / 群内陌生人私聊', desc: '默认关闭（防挖人核心）：普通成员禁止私聊非好友，仍可与已有好友及系统管理员客服正常私聊', category: 'social' },
+  { key: 'allow_stranger_dm', label: '非好友 / 群内陌生人私聊', desc: '默认开启；关闭后普通成员禁止私聊非好友，仍可与已有好友及系统管理员客服正常私聊（防挖人可关闭）', category: 'social', defaultBadge: '默认开启' },
   { key: 'allow_view_group_members', label: '普通成员查看群成员列表', desc: '关闭后普通成员无法在群资料页查看群友名单，从根源阻断群内私加挖人', category: 'social' },
   { key: 'allow_group_invite_link', label: '普通成员查看/分享群邀请链接', desc: '关闭后普通成员无法导出或转发群组邀请链接，防私下拉人进群', category: 'social' },
   { key: 'allow_create_group', label: '创建普通群组', desc: '关闭后隐藏新建群聊入口，全端与后端禁止建群', category: 'social' },
@@ -210,6 +213,25 @@ const CATEGORIES: {
   { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
+interface PendingPresetConfirm {
+  title: string;
+  description: string;
+  confirmText: string;
+  danger: boolean;
+  keyTag: string;
+  toastLabel: string;
+  nextFlags: FeatureFlags;
+  nextVoicePolicy?: VoiceCallPolicy;
+  nextAntiRecall?: AntiRecallMode;
+  changes: { key: string; label: string; from: string; to: string }[];
+}
+
+function clampStoryInt(val: unknown, fallback: number, min: number, max: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
 export default function FeatureFlagsPage({
   client,
   onJumpToPolicies,
@@ -225,6 +247,13 @@ export default function FeatureFlagsPage({
   const [translateUrl, setTranslateUrl] = useState('');
   const [translateKey, setTranslateKey] = useState('');
   const [translateModel, setTranslateModel] = useState('');
+  const [storyDailyLimit, setStoryDailyLimit] = useState(5);
+  const [storyMaxVideoSec, setStoryMaxVideoSec] = useState(30);
+  const [storyArchiveRetentionDays, setStoryArchiveRetentionDays] = useState(30);
+  const [storyDefaultNoforwards, setStoryDefaultNoforwards] = useState(true);
+  const [savingStoryPolicy, setSavingStoryPolicy] = useState(false);
+  const [activeUserCount, setActiveUserCount] = useState<number | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingPresetConfirm | null>(null);
   const [query, setQuery] = useState('');
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -233,7 +262,7 @@ export default function FeatureFlagsPage({
   const toastTimerRef = useRef<number | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const isBusy = loading || savingKey !== null;
+  const isBusy = loading || savingKey !== null || savingStoryPolicy;
 
   const showToast = (text: string, type: 'ok' | 'err' = 'ok') => {
     if (toastTimerRef.current !== null) {
@@ -252,11 +281,21 @@ export default function FeatureFlagsPage({
     }
   }, []);
 
+  const syncStoryPolicyFromSettings = (s?: SystemSettings | null) => {
+    setStoryDailyLimit(clampStoryInt(s?.story_daily_limit, 5, 1, 50));
+    setStoryMaxVideoSec(clampStoryInt(s?.story_max_video_sec, 30, 5, 120));
+    setStoryArchiveRetentionDays(clampStoryInt(s?.story_archive_retention_days, 30, 1, 365));
+    setStoryDefaultNoforwards(s?.story_default_noforwards !== false);
+  };
+
   const load = async () => {
     setLoading(true);
     setLoadError('');
     try {
-      const res = await client.getSettings();
+      const [res, dashRes] = await Promise.all([
+        client.getSettings(),
+        client.getDashboard().catch(() => null),
+      ]);
       const resolvedPolicy = resolveVoiceCallPolicy(res.settings);
       const resolvedAntiRecall = resolveAntiRecallMode(res.settings);
       setSettings(res.settings);
@@ -272,6 +311,10 @@ export default function FeatureFlagsPage({
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
+      syncStoryPolicyFromSettings(res.settings);
+      if (dashRes?.stats) {
+        setActiveUserCount(dashRes.stats.active_users ?? dashRes.stats.total_users ?? null);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '加载功能总控配置失败，请稍后重试');
     } finally {
@@ -346,6 +389,7 @@ export default function FeatureFlagsPage({
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
+      syncStoryPolicyFromSettings(res.settings);
       showToast(`${label} — 已实时推送至 Web / EXE / Android / iOS 全部在线客户端`, 'ok');
     } catch (err) {
       showToast(`保存失败：${err instanceof Error ? err.message : '未知错误'}`, 'err');
@@ -354,6 +398,63 @@ export default function FeatureFlagsPage({
       savingRef.current = false;
       setSavingKey(null);
     }
+  };
+
+  const saveStoryQuotaPolicy = async () => {
+    if (isBusy) return;
+    const dailyLimit = clampStoryInt(storyDailyLimit, 5, 1, 50);
+    const maxVideoSec = clampStoryInt(storyMaxVideoSec, 30, 5, 120);
+    const retentionDays = clampStoryInt(storyArchiveRetentionDays, 30, 1, 365);
+    setSavingStoryPolicy(true);
+    try {
+      const res = await client.updateSettings({
+        story_daily_limit: dailyLimit,
+        story_max_video_sec: maxVideoSec,
+        story_archive_retention_days: retentionDays,
+        story_default_noforwards: storyDefaultNoforwards,
+      });
+      setSettings(res.settings);
+      syncStoryPolicyFromSettings(res.settings);
+      showToast('动态（Stories）发布配额与存储治理策略已保存并实时同步至全四端', 'ok');
+    } catch (err) {
+      showToast(`保存动态策略失败：${err instanceof Error ? err.message : '未知错误'}`, 'err');
+    } finally {
+      setSavingStoryPolicy(false);
+    }
+  };
+
+  const buildDiffItems = (
+    nextFlags: FeatureFlags,
+    nextVoicePolicy?: VoiceCallPolicy,
+    nextAntiRecall?: AntiRecallMode,
+  ): { key: string; label: string; from: string; to: string }[] => {
+    const out: { key: string; label: string; from: string; to: string }[] = [];
+    const targetVoice = nextVoicePolicy ?? voiceCallPolicy;
+    const targetAntiRecall = nextAntiRecall ?? antiRecallMode;
+    if (targetVoice !== voiceCallPolicy) {
+      const fromLabel = VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === voiceCallPolicy)?.shortLabel || voiceCallPolicy;
+      const toLabel = VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === targetVoice)?.shortLabel || targetVoice;
+      out.push({ key: 'voice_call_policy', label: '1v1 语音通话策略', from: fromLabel, to: toLabel });
+    }
+    if (targetAntiRecall !== antiRecallMode) {
+      const fromLabel = ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === antiRecallMode)?.shortLabel || antiRecallMode;
+      const toLabel = ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === targetAntiRecall)?.shortLabel || targetAntiRecall;
+      out.push({ key: 'anti_recall_mode', label: '消息防撤回模式', from: fromLabel, to: toLabel });
+    }
+    for (const meta of FLAG_CATALOG) {
+      if (meta.key === 'allow_voice_call' || meta.key === 'allow_message_recall') continue;
+      const cur = Boolean(flags[meta.key]);
+      const nxt = Boolean(nextFlags[meta.key]);
+      if (cur !== nxt) {
+        out.push({
+          key: meta.key,
+          label: meta.label,
+          from: cur ? '开启' : '关闭',
+          to: nxt ? '开启' : '关闭',
+        });
+      }
+    }
+    return out;
   };
 
   const changeVoiceCallPolicy = (nextPolicy: VoiceCallPolicy) => {
@@ -396,6 +497,7 @@ export default function FeatureFlagsPage({
   };
 
   const toggleCategory = (catId: CategoryId, enable: boolean) => {
+    if (isBusy) return;
     const next: FeatureFlags = { ...flags };
     for (const item of FLAG_CATALOG) {
       if (item.category !== catId) continue;
@@ -414,28 +516,46 @@ export default function FeatureFlagsPage({
     const nextAntiRecall: AntiRecallMode | undefined =
       catId === 'security' ? (enable ? 'allow_normal' : 'hide_member_revoke') : undefined;
     const cat = CATEGORIES.find((c) => c.id === catId);
-    void persist(
-      next,
-      adminBypass,
-      `cat_${catId}_${enable}`,
-      `${cat?.title || catId}已一键${enable ? '全开' : '全关'}`,
-      undefined,
+    const changes = buildDiffItems(next, nextVoicePolicy, nextAntiRecall);
+    setPendingConfirm({
+      title: `确认将「${cat?.title || catId}」一键${enable ? '全开' : '全关'}`,
+      description: `即将批量修改「${cat?.title || catId}」下的所有功能开关并实时推送至全四端在线客户端。`,
+      confirmText: `确认本组${enable ? '全开' : '全关'}`,
+      danger: !enable,
+      keyTag: `cat_${catId}_${enable}`,
+      toastLabel: `${cat?.title || catId}已一键${enable ? '全开' : '全关'}`,
+      nextFlags: next,
       nextVoicePolicy,
       nextAntiRecall,
-    );
+      changes,
+    });
   };
 
   const applyPresetAllOn = () => {
+    if (isBusy) return;
     const allOn: FeatureFlags = {
       ...DEFAULT_FEATURE_FLAGS,
       allow_add_contact: true,
       allow_stranger_dm: true,
       global_protect_content: false,
     };
-    void persist(allOn, adminBypass, 'preset_all', '已恢复全功能标准全开模式', undefined, 'admin_to_member', 'hide_member_revoke');
+    const changes = buildDiffItems(allOn, 'admin_to_member', 'hide_member_revoke');
+    setPendingConfirm({
+      title: '确认应用「恢复标准全开」预设',
+      description: '将全站功能开关恢复为标准运营配置（保留管理员呼叫与默认防撤回保护），变更立即生效。',
+      confirmText: '确认恢复标准全开',
+      danger: false,
+      keyTag: 'preset_all',
+      toastLabel: '已恢复全功能标准全开模式',
+      nextFlags: allOn,
+      nextVoicePolicy: 'admin_to_member',
+      nextAntiRecall: 'hide_member_revoke',
+      changes,
+    });
   };
 
   const applyPresetAntiPoach = () => {
+    if (isBusy) return;
     const antiPoach: FeatureFlags = {
       ...DEFAULT_FEATURE_FLAGS,
       allow_add_contact: false,
@@ -450,10 +570,23 @@ export default function FeatureFlagsPage({
       allow_global_search: false,
       global_protect_content: false,
     };
-    void persist(antiPoach, adminBypass, 'preset_antipoach', '已切换商业防挖人运营模式', undefined, 'admin_to_member', 'hide_member_revoke');
+    const changes = buildDiffItems(antiPoach, 'admin_to_member', 'hide_member_revoke');
+    setPendingConfirm({
+      title: '确认切换「商业防挖人运营模式」',
+      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、建群/频道、改资料及全局搜索等防挖人相关开关。',
+      confirmText: '确认应用防挖人模式',
+      danger: false,
+      keyTag: 'preset_antipoach',
+      toastLabel: '已切换商业防挖人运营模式',
+      nextFlags: antiPoach,
+      nextVoicePolicy: 'admin_to_member',
+      nextAntiRecall: 'hide_member_revoke',
+      changes,
+    });
   };
 
   const applyPresetStrict = () => {
+    if (isBusy) return;
     const strict: FeatureFlags = {
       ...DEFAULT_FEATURE_FLAGS,
       allow_send_original_image: false,
@@ -480,7 +613,34 @@ export default function FeatureFlagsPage({
       allow_multi_account: false,
       global_protect_content: true,
     };
-    void persist(strict, adminBypass, 'preset_strict', '已切换一键高安全防泄密模式', undefined, 'disabled', 'hide_member_revoke');
+    const changes = buildDiffItems(strict, 'disabled', 'hide_member_revoke');
+    setPendingConfirm({
+      title: '确认切换「一键高安全防泄密模式」',
+      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、注册、多账号与防挖人相关能力！',
+      confirmText: '确认开启高安全防泄密',
+      danger: true,
+      keyTag: 'preset_strict',
+      toastLabel: '已切换一键高安全防泄密模式',
+      nextFlags: strict,
+      nextVoicePolicy: 'disabled',
+      nextAntiRecall: 'hide_member_revoke',
+      changes,
+    });
+  };
+
+  const executePendingConfirm = async () => {
+    if (!pendingConfirm) return;
+    const target = pendingConfirm;
+    setPendingConfirm(null);
+    await persist(
+      target.nextFlags,
+      adminBypass,
+      target.keyTag,
+      target.toastLabel,
+      undefined,
+      target.nextVoicePolicy,
+      target.nextAntiRecall,
+    );
   };
 
   const enabledCount = useMemo(
@@ -853,6 +1013,117 @@ export default function FeatureFlagsPage({
         )}
       </div>
 
+      {/* Stories Quota & Retention Policy Card */}
+      <div
+        data-testid="stories-quota-policy-card"
+        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+          <div className="flex items-start gap-2.5">
+            <Film className="w-5 h-5 text-emerald-400 mt-0.5 shrink-0" />
+            <div>
+              <div className="text-sm font-semibold text-white flex items-center gap-2 flex-wrap">
+                <span>动态（Stories）发布配额与防保存策略</span>
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  每日 {storyDailyLimit} 条 · 视频上限 {storyMaxVideoSec}s · 归档留存 {storyArchiveRetentionDays} 天
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                保存后即时写入服务端并同步下发至全四端 <code className="text-sky-400">help.getAppConfig</code> 与发布校验器。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="save-stories-quota-btn"
+            disabled={isBusy}
+            onClick={() => void saveStoryQuotaPolicy()}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {savingStoryPolicy ? '保存中…' : '保存动态配额策略'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+          <div className="p-3.5 rounded-xl bg-slate-950/75 border border-slate-800 space-y-2">
+            <label htmlFor="ff-story-daily-limit" className="block text-xs font-semibold text-slate-200">
+              每日发布上限（条/人/天）
+            </label>
+            <input
+              id="ff-story-daily-limit"
+              type="number"
+              min={1}
+              max={50}
+              value={storyDailyLimit}
+              onChange={(e) => setStoryDailyLimit(clampStoryInt(e.target.value, 5, 1, 50))}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
+            />
+            <div className="text-[11px] text-slate-500">默认 5 条/人/天，可调范围 1–50</div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-950/75 border border-slate-800 space-y-2">
+            <label htmlFor="ff-story-max-video-sec" className="block text-xs font-semibold text-slate-200">
+              单条视频最大时长（秒）
+            </label>
+            <input
+              id="ff-story-max-video-sec"
+              type="number"
+              min={5}
+              max={120}
+              value={storyMaxVideoSec}
+              onChange={(e) => setStoryMaxVideoSec(clampStoryInt(e.target.value, 30, 5, 120))}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
+            />
+            <div className="text-[11px] text-slate-500">默认 30 秒，可调范围 5–120 秒</div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-950/75 border border-slate-800 space-y-2">
+            <label htmlFor="ff-story-archive-days" className="block text-xs font-semibold text-slate-200">
+              过期未置顶动态保留天数
+            </label>
+            <input
+              id="ff-story-archive-days"
+              type="number"
+              min={1}
+              max={365}
+              value={storyArchiveRetentionDays}
+              onChange={(e) => setStoryArchiveRetentionDays(clampStoryInt(e.target.value, 30, 1, 365))}
+              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
+            />
+            <div className="text-[11px] text-amber-300/90">默认 30 天（1–365）；已置顶资料页动态不受自动清理影响</div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-950/75 border border-slate-800 flex flex-col justify-between gap-2">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-200">默认开启防保存/防截屏</div>
+                <code className="text-[10px] text-slate-500">story_default_noforwards</code>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="发布动态默认开启防保存/防截屏"
+                aria-checked={storyDefaultNoforwards}
+                onClick={() => setStoryDefaultNoforwards((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                  storyDefaultNoforwards ? 'bg-emerald-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-1 ${
+                    storyDefaultNoforwards ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+            <div className="text-[11px] text-slate-500 leading-relaxed">
+              默认开启：四端发布新动态默认勾选禁止他人保存/截屏/转发。
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Translation Engine Summary Card (full editor + live tester lives in 安全策略与邀请码) */}
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
@@ -894,6 +1165,59 @@ export default function FeatureFlagsPage({
           </button>
         )}
       </div>
+
+      {/* Unified Preset / Bulk Toggle Confirmation Modal (D10) */}
+      <ConfirmActionModal
+        open={Boolean(pendingConfirm)}
+        testId="feature-flags-preset-confirm-modal"
+        title={pendingConfirm?.title || '确认批量修改开关'}
+        description={pendingConfirm?.description || ''}
+        confirmText={pendingConfirm?.confirmText || '确认应用'}
+        danger={Boolean(pendingConfirm?.danger)}
+        loading={savingKey !== null}
+        impactSummary={
+          pendingConfirm
+            ? `影响范围：${
+                adminBypass
+                  ? '全站所有普通用户（管理员豁免已开启）'
+                  : '全站所有用户（含管理员）'
+              }${activeUserCount !== null ? ` · 当前活跃用户约 ${activeUserCount} 人` : ''} · 本次将变更 ${pendingConfirm.changes.length} 项配置`
+            : undefined
+        }
+        details={
+          pendingConfirm ? (
+            pendingConfirm.changes.length > 0 ? (
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 max-h-52 overflow-y-auto">
+                <div className="text-[11px] font-semibold text-slate-400">
+                  即将变更的具体开关（共 {pendingConfirm.changes.length} 项）：
+                </div>
+                {pendingConfirm.changes.map((ch) => (
+                  <div
+                    key={ch.key}
+                    className="flex items-center justify-between gap-2 text-xs py-1 border-b border-slate-800/70 last:border-0"
+                  >
+                    <span className="text-slate-200 truncate">{ch.label}</span>
+                    <span className="font-mono text-[11px] shrink-0">
+                      <span className="text-slate-500">{ch.from}</span>
+                      <span className="mx-1 text-slate-600">→</span>
+                      <span className={ch.to === '关闭' ? 'text-rose-300 font-semibold' : 'text-emerald-300 font-semibold'}>
+                        {ch.to}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2.5 text-xs text-slate-400">
+                当前配置已与该预设完全一致，确认后将重新广播同步给全部在线客户端。
+              </div>
+            )
+          ) : undefined
+        }
+        onConfirm={executePendingConfirm}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </div>
   );
 }
+

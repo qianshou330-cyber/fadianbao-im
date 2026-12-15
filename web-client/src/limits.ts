@@ -39,11 +39,11 @@ export const DEFAULT_LIMITS: Record<ApiLimitType, readonly [number, number]> = {
   moreAccounts: [3, MULTIACCOUNT_MAX_SLOTS],
   aiComposeToneSaved: [5, 20],
   botsCreate: [20, 40],
-  storyCaptionLength: [200, 2048],
+  storyCaptionLength: [2048, 2048],
   storiesExpiring: [50, 100],
-  storiesWeekly: [7, 70],
-  storiesMonthly: [30, 300],
-  storySuggestedReactions: [1, 5],
+  storiesWeekly: [35, 70],
+  storiesMonthly: [150, 300],
+  storySuggestedReactions: [5, 5],
 };
 
 export const DEFAULT_MAX_NOTE_LENGTH = 256;
@@ -86,8 +86,8 @@ export const DEFAULT_APP_CONFIG: ApiAppConfig = {
   ],
   channelLevelMax: 100,
   storiesPosting: 'enabled',
-  storiesEntities: 'premium',
-  storyLinksLimit: 3,
+  storiesEntities: 'enabled',
+  storyLinksLimit: 5,
   weatherSearchUsername: '',
   boostsPerSentGift: 3,
   channelRestrictAdsLevelMin: 50,

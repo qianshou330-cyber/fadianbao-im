@@ -650,7 +650,8 @@ func mapCallErrToTG(err error) error {
 func (g *Gateway) requestCallCore(ctx context.Context, callerUID, callerRole, calleeUID string, gAHash []byte, isVideo bool, proto tg.PhoneCallProtocol) (*mtPhoneCall, error) {
 	settings, _ := g.store.GetSettings(ctx)
 	if isVideo {
-		if !settings.Features.AllowVideoCall {
+		callerStub := &models.User{UID: callerUID, Role: callerRole}
+		if !g.isFeatureAllowed(ctx, callerStub, "allow_video_call") {
 			return nil, api.ErrCallPolicyDenied
 		}
 	} else if !models.CanInitiateVoiceCall(settings, callerRole) {

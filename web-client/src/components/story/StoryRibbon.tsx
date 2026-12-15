@@ -4,10 +4,10 @@ import { withGlobal } from '../../global';
 import type { ApiChat, ApiUser } from '../../api/types';
 import type { StoryUpload } from '../../types';
 
-import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { selectCanPostOwnStories, selectTabState } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
 import { compact } from '../../util/iteratees';
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { getLastStoryUploadByPeerId, mergeStoryUploadPeerIds } from './helpers/storyUploads';
 
 import { getIsMobile } from '../../hooks/useAppLayout';
@@ -28,7 +28,6 @@ interface StateProps {
   currentUserId: string;
   orderedPeerIds: string[];
   canPostOwnStories?: boolean;
-  stealthModeActiveUntil?: number;
   usersById: Record<string, ApiUser>;
   chatsById: Record<string, ApiChat>;
   storyUploads?: StoryUpload[];
@@ -40,7 +39,6 @@ function StoryRibbon({
   currentUserId,
   orderedPeerIds,
   canPostOwnStories,
-  stealthModeActiveUntil,
   usersById,
   chatsById,
   storyUploads,
@@ -57,7 +55,7 @@ function StoryRibbon({
   }, [currentUserId, peerIds, canPostOwnStories, usersById, chatsById]);
   const fullClassName = buildClassName(
     styles.root,
-    !peerIds.length && styles.hidden,
+    !peers.length && styles.hidden,
     isClosing && styles.closing,
     className,
     'no-scrollbar',
@@ -84,7 +82,6 @@ function StoryRibbon({
           key={peer.id}
           peer={peer}
           isArchived={isArchived}
-          stealthModeActiveUntil={stealthModeActiveUntil}
           upload={uploadByPeerId[peer.id]}
         />
       ))}
@@ -98,13 +95,10 @@ export default memo(withGlobal<OwnProps>(
     const usersById = global.users.byId;
     const chatsById = global.chats.byId;
 
-    const stealthMode = global.stories.stealthMode;
-
     return {
       currentUserId: global.currentUserId!,
       orderedPeerIds: isArchived ? archived : active,
       canPostOwnStories: !isArchived && selectCanPostOwnStories(global),
-      stealthModeActiveUntil: stealthMode.activeUntil,
       usersById,
       chatsById,
       storyUploads: isArchived ? undefined : selectTabState(global).storyUploads,

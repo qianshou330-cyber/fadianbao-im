@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -360,6 +361,28 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				}
 				full.SetProfilePhoto(photo)
 			}
+			if !isTargetSys && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+				if activeStories, sErr := g.store.ListUserStories(r.ctx, target.UID, me.UID, false); sErr == nil && len(activeStories) > 0 {
+					sort.Slice(activeStories, func(i, j int) bool { return activeStories[i].CreatedAt.Before(activeStories[j].CreatedAt) })
+					items := make([]tg.StoryItemClass, 0, len(activeStories))
+					maxRead := 0
+					for _, st := range activeStories {
+						it := g.mapStoryItem(r.ctx, st, me.UID)
+						items = append(items, it)
+						if st.ViewedByMe && it.ID > maxRead {
+							maxRead = it.ID
+						}
+					}
+					ps := tg.PeerStories{
+						Peer:    &tg.PeerUser{UserID: tgUser.ID},
+						Stories: items,
+					}
+					if maxRead > 0 {
+						ps.SetMaxReadID(maxRead)
+					}
+					full.SetStories(ps)
+				}
+			}
 		}
 		if target.UID != me.UID {
 			if customPhotos, err := g.store.ListContactCustomPhotos(r.ctx, me.UID); err == nil {
@@ -440,7 +463,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		if !models.IsAdminRole(me.Role) && me.UsernameLocked {
+		if isEffectiveUsernameLocked(me) {
 			return nil, true, tgerr.New(400, "USERNAME_CHANGE_LOCKED")
 		}
 		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")

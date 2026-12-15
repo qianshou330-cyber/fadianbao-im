@@ -15,6 +15,7 @@ import buildClassName from '../../../util/buildClassName';
 import captureEscKeyListener from '../../../util/captureEscKeyListener';
 import { captureEvents, SwipeDirection } from '../../../util/captureEvents';
 import { resolveTransitionName } from '../../../util/resolveTransitionName';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 
 import useFolderTabs from '../../../hooks/useFolderTabs';
 import useHistoryBack from '../../../hooks/useHistoryBack';
@@ -82,6 +83,9 @@ const ChatFolders = ({
   const transitionRef = useRef<HTMLDivElement>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowStories = fdbFlags.isAllowed('allow_stories');
+  const effectiveStoryRibbonShown = Boolean(isStoryRibbonShown && allowStories);
 
   const { isAtBeginning, handleScroll, updateScrollState } = useScrolledState();
 
@@ -95,11 +99,11 @@ const ChatFolders = ({
   }, [activeChatFolder, updateScrollState]);
 
   const { ref, shouldRender: shouldRenderStoryRibbon } = useShowTransition({
-    isOpen: isStoryRibbonShown,
+    isOpen: effectiveStoryRibbonShown,
     className: false,
     withShouldRender: true,
   });
-  const isStoryRibbonClosing = !isStoryRibbonShown && shouldRenderStoryRibbon;
+  const isStoryRibbonClosing = !effectiveStoryRibbonShown && shouldRenderStoryRibbon;
 
   const { observe: observeIntersectionForPlaying } = useIntersectionObserver({ rootRef: ref });
 
@@ -227,10 +231,10 @@ const ChatFolders = ({
         isForumPanelOpen={isForumPanelOpen}
         foldersDispatch={foldersDispatch}
         isMainList
-        canDisplayArchive={(hasArchivedChats || hasArchivedStories) && !archiveSettings.isHidden}
+        canDisplayArchive={(hasArchivedChats || (allowStories && hasArchivedStories)) && !archiveSettings.isHidden}
         archiveSettings={archiveSettings}
         isFoldersSidebarShown={isFoldersSidebarShown}
-        isStoryRibbonShown={isStoryRibbonShown}
+        isStoryRibbonShown={effectiveStoryRibbonShown}
         withTags
         onScroll={handleScroll}
       />

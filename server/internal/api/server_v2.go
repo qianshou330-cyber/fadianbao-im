@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wshub"
 
 	"github.com/go-chi/chi/v5"
@@ -171,6 +173,7 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		}
 		pushPreview, _ := payload["text"].(string)
 		s.NotifyWebPushMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sender.Nickname, pushPreview)
+		s.NotifyMessageAPNs(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, audit.TGMsgID, sender.Nickname, pushPreview)
 		dispatched++
 	}
 	return dispatched
@@ -794,7 +797,14 @@ func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	poll, err := s.store.VotePoll(r.Context(), pollID, claims.UID, req.OptionIndices)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		switch {
+		case errors.Is(err, store.ErrPollClosed):
+			writeErr(w, http.StatusBadRequest, "该投票已截止")
+		case errors.Is(err, store.ErrPollRevoteNotAllowed):
+			writeErr(w, http.StatusBadRequest, "测验模式下提交后不可修改答案")
+		default:
+			writeErr(w, http.StatusNotFound, err.Error())
+		}
 		return
 	}
 	cmd, _ := json.Marshal(map[string]any{

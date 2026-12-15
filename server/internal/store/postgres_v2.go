@@ -171,8 +171,11 @@ func (s *PostgresStore) VotePoll(ctx context.Context, pollID, userUID string, op
 	if err != nil {
 		return nil, err
 	}
-	if p.IsClosed {
-		return p, nil
+	if p.IsClosed || (p.CloseDate != nil && !p.CloseDate.IsZero() && time.Now().After(*p.CloseDate)) {
+		return p, ErrPollClosed
+	}
+	if p.IsQuiz && len(p.UserVotes[userUID]) > 0 {
+		return p, ErrPollRevoteNotAllowed
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

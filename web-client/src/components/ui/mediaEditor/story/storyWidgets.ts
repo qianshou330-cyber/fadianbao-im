@@ -4,7 +4,6 @@ import type { ApiMediaArea } from '../../../../api/types';
 import type { EditorLayer, StoryWidget } from '../../../../types/mediaEditor';
 
 import { JPEG_MIME_TYPE } from '../../../../config';
-import { selectIsCurrentUserPremium } from '../../../../global/selectors';
 import { selectCurrentLimit } from '../../../../global/selectors/limits';
 import { blobToDataUri } from '../../../../util/files';
 import generateUniqueId from '../../../../util/generateUniqueId';
@@ -77,7 +76,9 @@ export function countWidgets(layers: EditorLayer[] | undefined, type: StoryWidge
 
 export function getStoryWidgetLimit(type: LimitedWidgetType) {
   const global = getGlobal();
-  return type === 'link' ? global.appConfig.storyLinksLimit : selectCurrentLimit(global, 'storySuggestedReactions');
+  return type === 'link'
+    ? (global.appConfig.storyLinksLimit || 5)
+    : Math.max(5, selectCurrentLimit(global, 'storySuggestedReactions'));
 }
 
 export function showStoryWidgetLimitNotification(type: LimitedWidgetType, limit: number) {
@@ -89,12 +90,8 @@ export function showStoryWidgetLimitNotification(type: LimitedWidgetType, limit:
     return;
   }
 
-  showNotification(selectIsCurrentUserPremium(getGlobal()) ? {
+  showNotification({
     message: { key: 'StoryReactionsLimit', variables: { count: limit }, options: { pluralValue: limit } },
-  } : {
-    message: { key: 'StoryReactionsLimitPremium', options: MARKDOWN_OPTIONS },
-    action: { action: 'openPremiumModal', payload: { initialSection: 'stories' } },
-    actionText: { key: 'PremiumMore' },
   });
 }
 

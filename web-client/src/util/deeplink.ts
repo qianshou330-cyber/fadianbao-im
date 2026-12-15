@@ -55,8 +55,29 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
           return true;
         }
       } else if (lowerFirst === 'u' && segments[1]) {
+        if (segments[2]?.toLowerCase() === 's' && segments[3]) {
+          const numStoryId = Number(segments[3]);
+          if (Number.isSafeInteger(numStoryId) && numStoryId > 0) {
+            actions.openStoryViewerByUsername({
+              username: segments[1].replace(/^@+/, ''),
+              storyId: numStoryId,
+            });
+            return true;
+          }
+        }
         actions.openChatByUsername({ username: segments[1].replace(/^@+/, '') });
         return true;
+      } else if (lowerFirst === 'resolve') {
+        const domain = parsed.searchParams.get('domain');
+        const phone = parsed.searchParams.get('phone');
+        if (domain) {
+          actions.openChatByUsername({ username: domain.replace(/^@+/, '') });
+          return true;
+        }
+        if (phone) {
+          actions.openChatByPhoneNumber({ phoneNumber: phone.replace(/[^\d]/g, '') });
+          return true;
+        }
       } else if (first.startsWith('+') && first.length > 1) {
         const rawRest = first.slice(1);
         if (/^[0-9]{6,16}$/.test(rawRest)) {
@@ -71,9 +92,25 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
     }
   }
 
-  const brandedHttpMatch = url.match(
-    /^https?:\/\/(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)\/(?:join\/([^/\s?#]+)|contact\/([^/\s?#]+)|u\/([^/\s?#]+)|\+([^/\s?#]+))/i,
+  const brandedStoryMatch = url.match(
+    /^https?:\/\/(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)\/u\/([^/\s?#]+)\/s\/(\d+)/i,
   );
+  if (brandedStoryMatch?.[1] && brandedStoryMatch?.[2]) {
+    const storyId = Number(brandedStoryMatch[2]);
+    if (Number.isSafeInteger(storyId) && storyId > 0) {
+      actions.openStoryViewerByUsername({
+        username: decodeURIComponent(brandedStoryMatch[1]).replace(/^@+/, ''),
+        storyId,
+      });
+      return true;
+    }
+  }
+
+  const brandedHttpMatch = url.match(new RegExp(
+    '^https?:\\/\\/(?:www\\.)?(?:aiwl2027\\.com|fdb\\.im|fadianbao\\.im)\\/'
+    + '(?:join\\/([^/\\s?#]+)|contact\\/([^/\\s?#]+)|u\\/([^/\\s?#]+)|\\+([^/\\s?#]+))',
+    'i',
+  ));
   if (brandedHttpMatch) {
     if (brandedHttpMatch[1]) {
       actions.checkChatInvite({ hash: decodeURIComponent(brandedHttpMatch[1]) });
@@ -94,6 +131,22 @@ export const processDeepLink = (url: string, linkContext?: LinkContext): boolean
       } else {
         actions.checkChatInvite({ hash: slugOrPhone });
       }
+      return true;
+    }
+  }
+
+  const brandedRootUsernameMatch = url.match(
+    /^https?:\/\/(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)\/([a-zA-Z][a-zA-Z0-9_]{3,31})\/?(?:[?#].*)?$/i,
+  );
+  if (brandedRootUsernameMatch?.[1]) {
+    const candidate = brandedRootUsernameMatch[1];
+    const lower = candidate.toLowerCase();
+    const reserved = new Set([
+      'api', 'assets', 'dl', 'downloads', 'get', 'admin', 'privacy', 'terms',
+      'join', 'joinchat', 'contact', 'addlist', 'addstickers', 'addemoji', 'addtheme', 'login', 'auth', 'media',
+    ]);
+    if (!reserved.has(lower)) {
+      actions.openChatByUsername({ username: candidate });
       return true;
     }
   }

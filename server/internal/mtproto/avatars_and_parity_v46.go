@@ -1568,6 +1568,7 @@ func (g *Gateway) SweepStaleUploadsNow() int {
 	for fid, u := range g.uploads {
 		if u == nil {
 			delete(g.uploads, fid)
+			g.decUserUploadCountLocked(fid.UploaderUID)
 			continue
 		}
 		if u.committing > 0 || u.inFlight > 0 {
@@ -1593,6 +1594,7 @@ func (g *Gateway) SweepStaleUploadsNow() int {
 			}
 			u.cleanup()
 			delete(g.uploads, fid)
+			g.decUserUploadCountLocked(fid.UploaderUID)
 			removed++
 		}
 	}

@@ -9,17 +9,15 @@ import type { Size } from '../render/transform';
 
 import { SUPPORTED_PHOTO_CONTENT_TYPES } from '../../../../config';
 import { isSameReaction } from '../../../../global/helpers';
-import { selectIsCurrentUserPremium, selectTabState } from '../../../../global/selectors';
+import { selectTabState } from '../../../../global/selectors';
 import { isValidProtocol } from '../../../../util/browser/url';
-import { getGeolocationStatus } from '../../../../util/browser/windowEnvironment';
 import { openSystemFilesDialog } from '../../../../util/systemFilesDialog';
-import { callApi } from '../../../../api/gramjs';
 import { REM } from '../../../common/helpers/mediaDimensions';
 import { buildRetainedAreasTransform } from '../editDocument';
 import { transformRetainedAreas } from './mediaAreas';
 import {
-  cacheWeather, countRetainedAreas, countWidgets, createPhotoLayer, createWidgetLayer, getCachedWeather,
-  getStoryWidgetLimit, MARKDOWN_OPTIONS, showStoryWidgetLimitNotification,
+  countRetainedAreas, countWidgets, createPhotoLayer, createWidgetLayer,
+  getStoryWidgetLimit, showStoryWidgetLimitNotification,
 } from './storyWidgets';
 
 import useSelector from '../../../../hooks/data/useSelector';
@@ -56,18 +54,16 @@ const PREVIEW_REACTIONS_COUNT = 8;
 const PHOTO_CONTENT_TYPES = Array.from(SUPPORTED_PHOTO_CONTENT_TYPES).join(',');
 const PREVIEW_REACTION_INTERVAL = 3000;
 const URL_PROTOCOL_REGEX = /^[a-z][a-z\d+.-]*:\/\//i;
-const LINK_PROTOCOLS = ['http', 'https', 'tg', 'ton'];
+const LINK_PROTOCOLS = ['http', 'https', 'fdb', 'tg', 'ton'];
 
 const StoryWidgetsRow = ({ doc, sourceSize, onLayerAdd }: OwnProps) => {
   const { showNotification, openMusicPicker, setStoryPublisherMusic } = getActions();
 
   const lang = useLang();
-  const isPremium = useSelector(selectIsCurrentUserPremium);
   const availableReactions = useSelector(selectAvailableReactions);
   const music = useSelector(selectStoryMusic);
   const canAddMusic = useSelector(selectCanAddStoryMusic);
   const [linkUrl, setLinkUrl] = useState<string | undefined>();
-  const [isWeatherLoading, setIsWeatherLoading] = useState(false);
   const [previewIndex, setPreviewIndex] = useState(0);
 
   const previewReactions = useMemo(() => {
@@ -99,15 +95,6 @@ const StoryWidgetsRow = ({ doc, sourceSize, onLayerAdd }: OwnProps) => {
   }
 
   const handleLinkClick = useLastCallback(() => {
-    if (!isPremium) {
-      showNotification({
-        message: { key: 'StoryLinkPremium', options: MARKDOWN_OPTIONS },
-        action: { action: 'openPremiumModal', payload: { initialSection: 'stories' } },
-        actionText: { key: 'PremiumMore' },
-      });
-      return;
-    }
-
     const limit = getStoryWidgetLimit('link');
     if (countWidgets(doc.layers, 'link') + countRetainedAreas(getRetainedAreas(), 'url') >= limit) {
       showStoryWidgetLimitNotification('link', limit);
@@ -159,41 +146,6 @@ const StoryWidgetsRow = ({ doc, sourceSize, onLayerAdd }: OwnProps) => {
     }, true);
   });
 
-  const handleWeatherClick = useLastCallback(async () => {
-    if (isWeatherLoading || countWidgets(doc.layers, 'weather')) return;
-
-    setIsWeatherLoading(true);
-    const { accessGranted, geolocation } = await getGeolocationStatus();
-    const { latitude, longitude } = geolocation ?? {};
-    const weather = latitude !== undefined && longitude !== undefined ? (
-      getCachedWeather(latitude, longitude) ?? await callApi('fetchStoryWeather', {
-        botUsername: getGlobal().appConfig.weatherSearchUsername, latitude, longitude,
-      })
-    ) : undefined;
-    // The editor may have moved on to another story meanwhile
-    if (isUnmountedRef.current) return;
-
-    setIsWeatherLoading(false);
-
-    if (!accessGranted) {
-      showNotification({ message: { key: 'PermissionNoLocationPosition' } });
-      return;
-    }
-
-    if (!geolocation) {
-      showNotification({ message: { key: 'ShareYouLocationUnable' } });
-      return;
-    }
-
-    if (!weather) {
-      showNotification({ message: { key: 'StoryWeatherFailed' } });
-      return;
-    }
-
-    cacheWeather(latitude!, longitude!, weather);
-    addWidget({ type: 'weather', emoji: weather.emoji, temperatureC: weather.temperatureC });
-  });
-
   const handleLinkChange = useLastCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     setLinkUrl(e.target.value);
   });
@@ -206,20 +158,6 @@ const StoryWidgetsRow = ({ doc, sourceSize, onLayerAdd }: OwnProps) => {
         <Icon name="link" />
         {lang('StoryWidgetLink')}
       </Button>
-      {!countWidgets(doc.layers, 'weather') && (
-        <Button
-          className={styles.widget}
-          size="smaller"
-          color="translucent"
-          pill
-          fluid
-          isLoading={isWeatherLoading}
-          onClick={handleWeatherClick}
-        >
-          <Icon name="weather" />
-          {lang('StoryWidgetWeather')}
-        </Button>
-      )}
       {canAddMusic && (
         <Button className={styles.widget} size="smaller" color="translucent" pill fluid onClick={handleMusicClick}>
           <Icon name="music-note" />

@@ -1406,47 +1406,131 @@ export async function dispatchFdbV34Method(
       }
       const media = p?.media;
       let mediaUrl = '';
+      let mediaFileId = '';
       let thumbUrl = '';
+      let thumbFileId = '';
       let mediaType = 'photo';
+      let durationMs = 0;
+      let width = 0;
+      let height = 0;
       if (media?.type === 'upload' && media.attachment?.blobUrl) {
         const blob = await fetch(media.attachment.blobUrl).then((r) => r.blob());
         const isVideo = (media.attachment.mimeType || blob.type || '').startsWith('video/');
         mediaType = isVideo ? 'video' : 'photo';
+        width = Number(media.attachment.quick?.width || 0);
+        height = Number(media.attachment.quick?.height || 0);
+        if (isVideo) {
+          const rawDurSec = Number(media.attachment.quick?.duration || 0);
+          if (rawDurSec > 0) {
+            durationMs = Math.round(rawDurSec * 1000);
+          }
+          const maxVideoSec = fdbFeatureFlags.getStoryMaxVideoSec();
+          if (durationMs > 0 && durationMs > (maxVideoSec + 0.5) * 1000) {
+            return { handled: true, value: { error: `动态视频时长不能超过 ${maxVideoSec} 秒` } };
+          }
+        }
+        let posterBlob: Blob | undefined;
+        if (isVideo && media.attachment.previewBlobUrl) {
+          posterBlob = await fetch(media.attachment.previewBlobUrl).then((r) => r.blob()).catch(() => undefined);
+        }
         if (onProgress) onProgress(0.3);
         const uploaded = await fdbClient.uploadFile(
           blob,
           media.attachment.filename || (isVideo ? 'story.mp4' : 'story.jpg'),
           isVideo ? 'video' : 'image',
+          durationMs,
+          posterBlob,
+          (fraction) => {
+            if (onProgress) onProgress(0.3 + fraction * 0.6);
+          },
         );
-        if (onProgress) onProgress(0.9);
+        if (onProgress) onProgress(0.92);
         mediaUrl = uploaded.url;
-        thumbUrl = uploaded.poster_url || uploaded.preview_url || uploaded.url;
+        mediaFileId = uploaded.file_id || '';
+        thumbFileId = String((uploaded as any).thumb_file_id || (uploaded as any).poster_file_id || '');
+        thumbUrl = isVideo
+          ? (uploaded.poster_url || uploaded.thumb_url || uploaded.preview_url || '')
+          : (uploaded.thumb_url || uploaded.preview_url || uploaded.poster_url || uploaded.url);
+        if (!width && uploaded.width) width = Number(uploaded.width);
+        if (!height && uploaded.height) height = Number(uploaded.height);
       }
       if (!mediaUrl) {
         return { handled: true, value: { error: '请先选择要发布的图片或视频' } };
       }
-      const privacyVis = p?.privacy?.visibility === 'contacts'
+
+      const privVis = p?.privacy?.visibility;
+      const privacyStr = privVis === 'contacts'
         ? 'contacts'
-        : p?.privacy?.visibility === 'nobody'
+        : privVis === 'closeFriends'
           ? 'close_friends'
-          : 'everybody';
+          : privVis === 'nobody'
+            ? 'selected'
+            : 'everybody';
+      const allowUserIds: string[] = Array.isArray(p?.privacy?.allowedUsers)
+        ? p.privacy.allowedUsers
+          .map((u: any) => tgIdToGoUserId(String(u?.id || u || '')))
+          .filter((x: string | undefined): x is string => Boolean(x))
+        : [];
+      const blockUserIds: string[] = Array.isArray(p?.privacy?.blockedUsers)
+        ? p.privacy.blockedUsers
+          .map((u: any) => tgIdToGoUserId(String(u?.id || u || '')))
+          .filter((x: string | undefined): x is string => Boolean(x))
+        : [];
       const ttlHours = p?.period ? Math.max(6, Math.round(Number(p.period) / 3600)) : 24;
-      const res = await fdbClient.apiFetch<{ story?: any }>('/api/v1/stories', {
-        method: 'POST',
-        body: JSON.stringify({
-          media_url: mediaUrl,
-          media_type: mediaType,
-          thumb_url: thumbUrl,
-          caption: p?.caption?.text || '',
-          privacy: privacyVis,
-          ttl_hours: ttlHours,
-          is_pinned: Boolean(p?.isPinned),
-        }),
-      });
-      if (!res?.story) return { handled: true, value: { error: '发布动态失败' } };
-      const apiStory = mapGoStoryToApiStory(res.story, meUid);
-      if (onProgress) onProgress(1);
-      return { handled: true, value: { storyId: apiStory.id, story: apiStory } };
+      const forceNoForwards = fdbFeatureFlags.isAllowed('global_protect_content')
+        || !fdbFeatureFlags.isAllowed('allow_media_download');
+      const noForwards = forceNoForwards
+        ? true
+        : (p?.isNoForwards !== undefined ? Boolean(p.isNoForwards) : fdbFeatureFlags.getStoryDefaultNoForwards());
+      const entitiesJson = Array.isArray(p?.caption?.entities) && p.caption.entities.length > 0
+        ? JSON.stringify(p.caption.entities)
+        : undefined;
+
+      try {
+        const res = await fdbClient.apiFetch<{ story?: any }>('/api/v1/stories', {
+          method: 'POST',
+          body: JSON.stringify({
+            media_url: mediaUrl,
+            ...(mediaFileId ? { media_file_id: mediaFileId } : {}),
+            media_type: mediaType,
+            ...(thumbUrl ? { thumb_url: thumbUrl } : {}),
+            ...(thumbFileId ? { thumb_file_id: thumbFileId } : {}),
+            ...(durationMs > 0 ? { duration_ms: durationMs } : {}),
+            ...(width > 0 ? { width } : {}),
+            ...(height > 0 ? { height } : {}),
+            caption: p?.caption?.text || '',
+            ...(entitiesJson ? { entities_json: entitiesJson } : {}),
+            privacy: privacyStr,
+            ...(allowUserIds.length ? { allow_user_ids: allowUserIds } : {}),
+            ...(blockUserIds.length ? { block_user_ids: blockUserIds } : {}),
+            ttl_hours: ttlHours,
+            is_pinned: Boolean(p?.isPinned),
+            noforwards: noForwards,
+          }),
+        });
+        if (!res?.story) return { handled: true, value: { error: '发布动态失败' } };
+        const apiStory = mapGoStoryToApiStory(res.story, meUid);
+        if (onProgress) onProgress(1);
+        return { handled: true, value: { storyId: apiStory.id, story: apiStory } };
+      } catch (err: any) {
+        const status = Number(err?.status || 0);
+        const rawMsg = String(err?.message || '');
+        if (status === 429 || rawMsg.includes('STORIES_TOO_MUCH') || rawMsg.includes('limit')) {
+          const dailyLimit = fdbFeatureFlags.getStoryDailyLimit();
+          return {
+            handled: true,
+            value: {
+              error: rawMsg && /[\u4e00-\u9fa5]/.test(rawMsg)
+                ? rawMsg
+                : `今日发布动态已达上限（每日最多 ${dailyLimit} 条），请明天再试`,
+            },
+          };
+        }
+        return {
+          handled: true,
+          value: { error: rawMsg || '发布动态失败，请稍后重试' },
+        };
+      }
     }
 
     case 'deleteStory': {
@@ -1455,6 +1539,129 @@ export async function dispatchFdbV34Method(
         await fdbClient.apiFetch(`/api/v1/stories/${encodeURIComponent(goStoryId)}`, { method: 'DELETE' }).catch(() => undefined);
       }
       return { handled: true, value: true };
+    }
+
+    case 'deleteCanceledStory': {
+      const goStoryId = numStoryIdToGo(Number(p?.storyId || 0));
+      if (goStoryId) {
+        await fdbClient.apiFetch(`/api/v1/stories/${encodeURIComponent(goStoryId)}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+      return { handled: true, value: { isDeleted: true } };
+    }
+
+    case 'toggleStoryInProfile': {
+      const numId = Number(p?.storyId || 0);
+      const goStoryId = numStoryIdToGo(numId);
+      if (!goStoryId) return { handled: true, value: [] };
+      const res = await fdbClient.apiFetch<{ story?: any }>(`/api/v1/stories/${encodeURIComponent(goStoryId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_pinned: Boolean(p?.isInProfile) }),
+      }).catch(() => undefined);
+      if (!res) return { handled: true, value: [] };
+      if (res.story) {
+        const mapped = mapGoStoryToApiStory(res.story, meUid);
+        fdbClient.emit({ '@type': 'updateStory', peerId: mapped.peerId, story: mapped } as any);
+      }
+      return { handled: true, value: [numId] };
+    }
+
+    case 'toggleStoryPinnedToTop': {
+      return { handled: true, value: true };
+    }
+
+    case 'editStory': {
+      const numId = Number(p?.storyId || 0);
+      const goStoryId = numStoryIdToGo(numId);
+      if (!goStoryId) return { handled: true, value: { error: '动态不存在或已过期' } };
+      const body: Record<string, any> = {};
+      if (p?.caption !== undefined) {
+        body.caption = p.caption?.text ?? '';
+        body.entities_json = Array.isArray(p.caption?.entities) && p.caption.entities.length > 0
+          ? JSON.stringify(p.caption.entities)
+          : '';
+      }
+      if (p?.isPinned !== undefined) body.is_pinned = Boolean(p.isPinned);
+      if (p?.isNoForwards !== undefined) body.noforwards = Boolean(p.isNoForwards);
+      try {
+        const res = await fdbClient.apiFetch<{ story?: any }>(`/api/v1/stories/${encodeURIComponent(goStoryId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        });
+        if (res?.story) {
+          const mapped = mapGoStoryToApiStory(res.story, meUid);
+          fdbClient.emit({ '@type': 'updateStory', peerId: mapped.peerId, story: mapped } as any);
+        }
+        return { handled: true, value: { mediaId: res?.story?.media_file_id || String(numId) } };
+      } catch (err: any) {
+        return { handled: true, value: { error: err?.message || '更新动态失败' } };
+      }
+    }
+
+    case 'editStoryPrivacy': {
+      const numId = Number(p?.id || p?.storyId || 0);
+      const goStoryId = numStoryIdToGo(numId);
+      if (!goStoryId) return { handled: true, value: false };
+      const privVis = p?.privacy?.visibility;
+      const privacyStr = privVis === 'contacts'
+        ? 'contacts'
+        : privVis === 'closeFriends'
+          ? 'close_friends'
+          : privVis === 'nobody'
+            ? 'selected'
+            : 'everybody';
+      const allowUserIds: string[] = Array.isArray(p?.privacy?.allowedUsers)
+        ? p.privacy.allowedUsers
+          .map((u: any) => tgIdToGoUserId(String(u?.id || u || '')))
+          .filter((x: string | undefined): x is string => Boolean(x))
+        : [];
+      const blockUserIds: string[] = Array.isArray(p?.privacy?.blockedUsers)
+        ? p.privacy.blockedUsers
+          .map((u: any) => tgIdToGoUserId(String(u?.id || u || '')))
+          .filter((x: string | undefined): x is string => Boolean(x))
+        : [];
+      const res = await fdbClient.apiFetch<{ story?: any }>(`/api/v1/stories/${encodeURIComponent(goStoryId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          privacy: privacyStr,
+          allow_user_ids: allowUserIds,
+          block_user_ids: blockUserIds,
+        }),
+      }).catch(() => undefined);
+      if (res?.story) {
+        const mapped = mapGoStoryToApiStory(res.story, meUid);
+        fdbClient.emit({ '@type': 'updateStory', peerId: mapped.peerId, story: mapped } as any);
+      }
+      return { handled: true, value: Boolean(res) };
+    }
+
+    case 'fetchStoriesMaxIds': {
+      if (!fdbFeatureFlags.isAllowed('allow_stories')) {
+        return { handled: true, value: [] };
+      }
+      const peers: any[] = Array.isArray(p?.peers) ? p.peers : [];
+      const uidByIndex = peers.map((peer) => (peer?.id ? tgIdToGoUserId(String(peer.id)) : undefined));
+      const uniqueUids = Array.from(new Set(uidByIndex.filter((u): u is string => Boolean(u))));
+      if (!uniqueUids.length) {
+        return { handled: true, value: peers.map(() => ({ maxId: 0 })) };
+      }
+      const res = await fdbClient.apiFetch<{ max_ids?: Record<string, number | string> }>(
+        `/api/v1/stories/max-ids?peer_ids=${encodeURIComponent(uniqueUids.join(','))}`,
+      ).catch(() => ({ max_ids: {} as Record<string, number | string> }));
+      const maxMap = res?.max_ids || {};
+      const out = uidByIndex.map((uid) => {
+        const rawVal = uid ? maxMap[uid] : 0;
+        const maxId = typeof rawVal === 'number' ? rawVal : Number(rawVal || 0);
+        return { maxId: Number.isFinite(maxId) && maxId > 0 ? maxId : 0 };
+      });
+      return { handled: true, value: out };
+    }
+
+    case 'fetchStoryLink': {
+      const peer = p?.peer;
+      const numId = Number(p?.storyId || 0);
+      const username = peer?.usernames?.find((u: any) => u.isActive)?.username || peer?.username || '';
+      if (!username || !Number.isFinite(numId) || numId <= 0) return { handled: true, value: undefined };
+      return { handled: true, value: `https://aiwl2027.com/u/${encodeURIComponent(username)}/s/${Math.trunc(numId)}` };
     }
 
     case 'viewStory':
@@ -1480,31 +1687,156 @@ export async function dispatchFdbV34Method(
 
     case 'fetchStoryViewList': {
       const goStoryId = numStoryIdToGo(Number(p?.storyId || 0));
-      if (!goStoryId) return { handled: true, value: { views: [], nextOffset: '' } };
-      const res = await fdbClient.apiFetch<{ viewers?: any[] }>(`/api/v1/stories/${encodeURIComponent(goStoryId)}/viewers`).catch(() => ({ viewers: [] }));
-      const views = (res?.viewers || []).map((v: any) => {
-        const u: GoUser = {
-          uid: v.viewer_uid,
-          username: v.username || v.viewer_uid,
-          nickname: v.nickname || v.username || v.viewer_uid,
-          avatar_url: v.avatar_url,
-          role: 'member',
-        };
-        fdbClient.usersByUid.set(u.uid, u);
-        const mappedU = mapGoUserToApiUser(u, meUid);
-        fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
+      if (!goStoryId) {
         return {
-          type: 'user',
-          peerId: mappedU.user.id,
-          date: isoToUnixSec(v.viewed_at),
-          ...(v.reaction ? { reaction: { type: 'emoji', emoticon: String(v.reaction) } } : {}),
+          handled: true,
+          value: { views: [], nextOffset: undefined, viewsCount: 0, reactionsCount: 0 },
         };
-      });
-      return { handled: true, value: { views, nextOffset: '' } };
+      }
+      const res = await fdbClient.apiFetch<{
+        viewers?: any[];
+        count?: number;
+        views_count?: number;
+        reactions_count?: number;
+      }>(`/api/v1/stories/${encodeURIComponent(goStoryId)}/viewers`).catch(() => ({
+        viewers: [],
+        count: 0,
+        views_count: 0,
+        reactions_count: 0,
+      }));
+      const views = (res?.viewers || [])
+        .map((v: any) => {
+          const viewerUid = String(v.uid || v.viewer_uid || '').trim();
+          if (!viewerUid) return undefined;
+          const existing = fdbClient.usersByUid.get(viewerUid);
+          const u: GoUser = {
+            ...(existing || {}),
+            uid: viewerUid,
+            username: v.username || existing?.username || viewerUid,
+            nickname: v.nickname || v.username || existing?.nickname || viewerUid,
+            avatar_url: v.avatar_url || existing?.avatar_url,
+            role: existing?.role || 'member',
+          };
+          fdbClient.usersByUid.set(u.uid, u);
+          const mappedU = mapGoUserToApiUser(u, meUid);
+          fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
+          return {
+            type: 'user' as const,
+            peerId: mappedU.user.id,
+            date: isoToUnixSec(v.viewed_at),
+            ...(v.reaction ? { reaction: { type: 'emoji' as const, emoticon: String(v.reaction) } } : {}),
+          };
+        })
+        .filter(Boolean);
+      const viewsCount = Number(res?.views_count ?? res?.count ?? views.length);
+      const reactionsCount = Number(res?.reactions_count ?? views.filter((v: any) => Boolean(v.reaction)).length);
+      return {
+        handled: true,
+        value: {
+          views,
+          nextOffset: undefined,
+          viewsCount,
+          reactionsCount,
+        },
+      };
     }
 
     case 'fetchStoriesViews': {
-      return { handled: true, value: { views: { hasViewers: true, viewsCount: 0, reactionsCount: 0, forwardsCount: 0 } } };
+      const reqIds: number[] = Array.isArray(p?.storyIds) ? p.storyIds : [];
+      const goIds = reqIds
+        .map((id) => numStoryIdToGo(Number(id)))
+        .filter((id): id is string => Boolean(id));
+      if (!goIds.length) {
+        return { handled: true, value: undefined };
+      }
+      const primaryGoId = goIds[0];
+      let viewsCount = 0;
+      let reactionsCount = 0;
+      let recentViewerIds: string[] = [];
+
+      const batchRes = await fdbClient.apiFetch<{
+        views?: Array<{
+          story_id?: string;
+          views_count?: number;
+          reactions_count?: number;
+          recent_viewers?: any[];
+        }>;
+      }>(`/api/v1/stories/views?ids=${encodeURIComponent(goIds.join(','))}`).catch(() => undefined);
+
+      const matched = batchRes?.views?.find((item) => item.story_id === primaryGoId) || batchRes?.views?.[0];
+      if (matched) {
+        viewsCount = Number(matched.views_count || 0);
+        reactionsCount = Number(matched.reactions_count || 0);
+        const recent = Array.isArray(matched.recent_viewers) ? matched.recent_viewers : [];
+        for (const rv of recent) {
+          const uid = typeof rv === 'string' ? rv : String(rv?.uid || rv?.viewer_uid || '').trim();
+          if (!uid) continue;
+          if (typeof rv === 'object' && rv) {
+            const existing = fdbClient.usersByUid.get(uid);
+            const u: GoUser = {
+              ...(existing || {}),
+              uid,
+              username: rv.username || existing?.username || uid,
+              nickname: rv.nickname || rv.username || existing?.nickname || uid,
+              avatar_url: rv.avatar_url || existing?.avatar_url,
+              role: existing?.role || 'member',
+            };
+            fdbClient.usersByUid.set(uid, u);
+            const mappedU = mapGoUserToApiUser(u, meUid);
+            fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
+            recentViewerIds.push(mappedU.user.id);
+          } else {
+            recentViewerIds.push(goUserIdToTgId(uid));
+          }
+        }
+      } else {
+        // Fallback to single-story viewers endpoint if batch endpoint is unavailable
+        const singleRes = await fdbClient.apiFetch<{
+          viewers?: any[];
+          count?: number;
+          views_count?: number;
+          reactions_count?: number;
+        }>(`/api/v1/stories/${encodeURIComponent(primaryGoId)}/viewers`).catch(() => undefined);
+        if (!singleRes) {
+          return { handled: true, value: undefined };
+        }
+        const viewers = Array.isArray(singleRes.viewers) ? singleRes.viewers : [];
+        viewsCount = Number(singleRes.views_count ?? singleRes.count ?? viewers.length);
+        reactionsCount = Number(singleRes.reactions_count ?? viewers.filter((v) => Boolean(v?.reaction)).length);
+        recentViewerIds = viewers
+          .slice(0, 3)
+          .map((v) => {
+            const uid = String(v?.uid || v?.viewer_uid || '').trim();
+            if (!uid) return '';
+            const existing = fdbClient.usersByUid.get(uid);
+            const u: GoUser = {
+              ...(existing || {}),
+              uid,
+              username: v.username || existing?.username || uid,
+              nickname: v.nickname || v.username || existing?.nickname || uid,
+              avatar_url: v.avatar_url || existing?.avatar_url,
+              role: existing?.role || 'member',
+            };
+            fdbClient.usersByUid.set(uid, u);
+            const mappedU = mapGoUserToApiUser(u, meUid);
+            fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
+            return mappedU.user.id;
+          })
+          .filter(Boolean);
+      }
+
+      return {
+        handled: true,
+        value: {
+          views: {
+            hasViewers: true as const,
+            viewsCount,
+            reactionsCount,
+            forwardsCount: 0,
+            ...(recentViewerIds.length ? { recentViewerIds } : {}),
+          },
+        },
+      };
     }
 
     // ==================== 11. Multi-Person Group Voice/Video Calls (WebRTC Mesh) ====================

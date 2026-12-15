@@ -2037,7 +2037,8 @@ func TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins(t *testing.T) {
 				t.Fatalf("P1-1 REGRESSION: expected test02 DM UnreadCount=2 before reading, got %d", dmUnreadBefore)
 			}
 
-			// test02 reads DM & group -> test01 MUST receive UpdateReadHistoryOutbox & UpdateReadChannelOutbox!
+			// test02 reads DM & group -> test01 MUST receive UpdateReadHistoryOutbox for DM,
+			// and MUST NOT receive supergroup UpdateReadChannelOutbox (SRV-5 prevents O(N^2) read-receipt storm).
 			if _, err := api2.MessagesReadHistory(ctx, &tg.MessagesReadHistoryRequest{Peer: dmPeer21, MaxID: dmMsg2ID}); err != nil {
 				t.Fatalf("MessagesReadHistory: %v", err)
 			}
@@ -2049,16 +2050,17 @@ func TestMTProto20Wave4UnreadReceiptsReactionsEntitiesAndPins(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
 				u1Mu.Lock()
-				ok := gotDMReadOutbox == dmMsg2ID && gotChReadOutbox == grpMsgID
+				ok := gotDMReadOutbox == dmMsg2ID
 				u1Mu.Unlock()
 				if ok {
 					break
 				}
 				time.Sleep(30 * time.Millisecond)
 			}
+			time.Sleep(150 * time.Millisecond)
 			u1Mu.Lock()
-			if gotDMReadOutbox != dmMsg2ID || gotChReadOutbox != grpMsgID {
-				t.Fatalf("P1-1 REGRESSION: read outbox pushes dm=%d(want %d) ch=%d(want %d)", gotDMReadOutbox, dmMsg2ID, gotChReadOutbox, grpMsgID)
+			if gotDMReadOutbox != dmMsg2ID || gotChReadOutbox != 0 {
+				t.Fatalf("P1-1/SRV-5 REGRESSION: read outbox pushes dm=%d(want %d) ch=%d(want 0)", gotDMReadOutbox, dmMsg2ID, gotChReadOutbox)
 			}
 			u1Mu.Unlock()
 

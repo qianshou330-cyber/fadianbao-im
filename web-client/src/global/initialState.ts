@@ -431,7 +431,7 @@ export const INITIAL_TAB_STATE: TabState = {
 
   storyViewer: {
     isMuted: true,
-    isRibbonShown: false,
+    isRibbonShown: true,
   },
 
   mediaViewer: {

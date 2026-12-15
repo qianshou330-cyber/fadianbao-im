@@ -107,12 +107,17 @@ export interface AuditMessage {
   message_id: string;
   channel_id: string;
   channel_type: number;
+  channel_name?: string;
   from_uid: string;
+  from_nickname?: string;
+  from_username?: string;
   msg_type: number;
   payload_json: string;
   is_edited: boolean;
   is_recalled: boolean;
   recalled_by?: string;
+  recalled_by_nickname?: string;
+  recalled_by_username?: string;
   recalled_at?: string;
   created_at: string;
 }
@@ -227,7 +232,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_quick_replies: true,
   allow_shared_folders: true,
   allow_channel_stats: true,
-  allow_stranger_dm: false,
+  allow_stranger_dm: true,
   allow_change_profile: true,
   allow_change_avatar: true,
   allow_change_username: true,
@@ -255,6 +260,10 @@ export interface SystemSettings {
   translate_model?: string;
   group_message_retention_days?: number;
   private_message_retention_days?: number;
+  story_daily_limit?: number;
+  story_max_video_sec?: number;
+  story_archive_retention_days?: number;
+  story_default_noforwards?: boolean;
   sms_enabled?: boolean;
   sms_gateway_url?: string;
   sms_status_url?: string;
@@ -769,12 +778,64 @@ export interface AdminAuditLog {
   id: number;
   admin_uid: string;
   admin_username: string;
+  actor_nickname?: string;
+  actor_username?: string;
   action: string;
   target_type: string;
   target_id: string;
+  target_nickname?: string;
+  target_username?: string;
+  target_name?: string;
   detail: string;
   ip_addr: string;
   created_at: string;
+}
+
+export interface AuditRecalledResponse {
+  messages: AuditMessage[];
+  recalled_messages: AuditMessage[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AuditLogsResponse {
+  logs: AdminAuditLog[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export type AdminStoryStatusFilter = 'all' | 'active' | 'pinned' | 'expired';
+
+export interface AdminStoryItem {
+  story_id: string;
+  user_uid: string;
+  username: string;
+  nickname: string;
+  avatar_url?: string;
+  media_url?: string;
+  media_file_id?: string;
+  thumb_url?: string;
+  poster_url?: string;
+  media_type: 'photo' | 'video' | string;
+  duration_ms?: number;
+  caption?: string;
+  privacy?: string;
+  is_pinned: boolean;
+  noforwards: boolean;
+  views_count: number;
+  reactions_count: number;
+  is_expired: boolean;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface AdminStoriesListResponse {
+  stories: AdminStoryItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface BatchCreatedAccount {
@@ -1203,20 +1264,58 @@ export class AdminApiClient {
     return this.req<AnnouncementResponse>('POST', '/api/v1/admin/announcements', payload);
   }
 
-  async listRecalledAudit(limit = 200): Promise<{ messages: AuditMessage[]; recalled_messages: AuditMessage[] }> {
-    const res = await this.req<{ recalled_messages?: AuditMessage[]; messages?: AuditMessage[] }>(
-      'GET',
-      `/api/v1/admin/audit/recalled?limit=${limit}`,
-    );
-    const list = res.recalled_messages || res.messages || [];
-    return { messages: list, recalled_messages: list };
+  async listRecalledAudit(
+    params: number | { limit?: number; offset?: number; q?: string; channel_id?: string } = 30,
+  ): Promise<AuditRecalledResponse> {
+    const opts = typeof params === 'number' ? { limit: params } : params;
+    const limit = opts.limit ?? 30;
+    const offset = opts.offset ?? 0;
+    const qs = new URLSearchParams();
+    qs.set('limit', String(limit));
+    qs.set('offset', String(offset));
+    if (opts.q && opts.q.trim()) qs.set('q', opts.q.trim());
+    if (opts.channel_id && opts.channel_id.trim()) qs.set('channel_id', opts.channel_id.trim());
+    const res = await this.req<{
+      recalled_messages?: AuditMessage[];
+      messages?: AuditMessage[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>('GET', `/api/v1/admin/audit/recalled?${qs.toString()}`);
+    const list = res.messages || res.recalled_messages || [];
+    return {
+      messages: list,
+      recalled_messages: list,
+      total: typeof res.total === 'number' ? res.total : list.length,
+      limit: typeof res.limit === 'number' ? res.limit : limit,
+      offset: typeof res.offset === 'number' ? res.offset : offset,
+    };
   }
 
-  searchMessages(q = '', fromUid = '') {
-    return this.req<{ messages: AuditMessage[] }>(
-      'GET',
-      `/api/v1/admin/messages/search?q=${encodeURIComponent(q)}&from_uid=${encodeURIComponent(fromUid)}&limit=200`,
-    );
+  async searchMessages(
+    q = '',
+    fromUid = '',
+    limit = 30,
+    offset = 0,
+  ): Promise<{ messages: AuditMessage[]; total: number; limit: number; offset: number }> {
+    const qs = new URLSearchParams();
+    if (q.trim()) qs.set('q', q.trim());
+    if (fromUid.trim()) qs.set('from_uid', fromUid.trim());
+    qs.set('limit', String(limit));
+    qs.set('offset', String(offset));
+    const res = await this.req<{
+      messages?: AuditMessage[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>('GET', `/api/v1/admin/messages/search?${qs.toString()}`);
+    const list = res.messages || [];
+    return {
+      messages: list,
+      total: typeof res.total === 'number' ? res.total : list.length,
+      limit: typeof res.limit === 'number' ? res.limit : limit,
+      offset: typeof res.offset === 'number' ? res.offset : offset,
+    };
   }
 
   listInvites() {
@@ -1273,6 +1372,11 @@ export class AdminApiClient {
     return this.req<{ logs: SmsLogItem[] }>('GET', '/api/v1/admin/sms/logs');
   }
 
+  /**
+   * Resolves a media/asset path or file ID to a clean URL WITHOUT any query token.
+   * Protected /api/v1/media/* URLs must be fetched via Authorization: Bearer header
+   * (see AuthorizedMedia component and fetchAuthorizedBlob).
+   */
   resolveAssetUrl(rawUrl?: string): string {
     const trimmed = (rawUrl || '').trim();
     if (!trimmed) return '';
@@ -1283,16 +1387,90 @@ export class AdminApiClient {
     } else if (!/^https?:\/\//i.test(trimmed)) {
       resolved = this.url(`/api/v1/media/${encodeURIComponent(trimmed)}`);
     }
-    if (
-      this.token &&
-      resolved.includes('/api/v1/media/') &&
-      !resolved.includes('sig=') &&
-      !resolved.includes('token=')
-    ) {
-      const sep = resolved.includes('?') ? '&' : '?';
-      return `${resolved}${sep}token=${encodeURIComponent(this.token)}`;
+    try {
+      const parsed = new URL(resolved, window.location.origin);
+      if (parsed.searchParams.has('token')) {
+        parsed.searchParams.delete('token');
+      }
+      return parsed.toString();
+    } catch {
+      return resolved;
     }
-    return resolved;
+  }
+
+  /**
+   * Returns true if the resolved URL points to a JWT-protected media endpoint
+   * that should be fetched with an Authorization: Bearer header instead of a direct img/video src.
+   */
+  requiresBearerAuth(rawUrl?: string): boolean {
+    const resolved = this.resolveAssetUrl(rawUrl);
+    if (!resolved || resolved.startsWith('blob:') || resolved.startsWith('data:')) return false;
+    try {
+      const parsed = new URL(resolved, window.location.origin);
+      if (parsed.searchParams.has('sig')) {
+        return false;
+      }
+      const apiOrigin = this.apiBase
+        ? new URL(this.apiBase, window.location.origin).origin
+        : window.location.origin;
+      const isApiPath = parsed.pathname.startsWith('/api/v1/media/') || parsed.pathname.startsWith('/api/v1/admin/');
+      return isApiPath && (parsed.origin === apiOrigin || parsed.origin === window.location.origin);
+    } catch {
+      return resolved.includes('/api/v1/media/');
+    }
+  }
+
+  /**
+   * Fetches protected media bytes via Authorization: Bearer header and returns the Blob.
+   */
+  async fetchAuthorizedBlob(
+    rawUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; contentType: string; fileName?: string }> {
+    const resolved = this.resolveAssetUrl(rawUrl);
+    if (!resolved) {
+      throw new Error('媒体地址为空');
+    }
+    const headers: Record<string, string> = {};
+    if (this.token && this.requiresBearerAuth(resolved)) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+    const res = await fetch(resolved, { method: 'GET', headers, signal });
+    this.handleRefreshHeader(res);
+    if (res.status === 401) {
+      this.triggerUnauthorized();
+      throw new Error('管理员会话已失效，请重新登录');
+    }
+    if (!res.ok) {
+      throw new Error(`媒体加载失败（HTTP ${res.status}）`);
+    }
+    const blob = await res.blob();
+    const contentType = res.headers.get('Content-Type') || blob.type || '';
+    const disposition = res.headers.get('Content-Disposition') || '';
+    let fileName: string | undefined;
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+    if (utf8Match) fileName = decodeURIComponent(utf8Match[1]);
+    else if (plainMatch) fileName = plainMatch[1];
+    return { blob, contentType, fileName };
+  }
+
+  /**
+   * Downloads a protected media asset via Bearer auth into a temporary Blob URL and revokes it cleanly.
+   */
+  async downloadAuthorizedMedia(rawUrl: string, fallbackFileName = 'media'): Promise<void> {
+    const { blob, fileName } = await this.fetchAuthorizedBlob(rawUrl);
+    const href = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = fileName || fallbackFileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(href), 4000);
+    }
   }
 
   async uploadMedia(file: File, kind = 'sticker'): Promise<UploadedMediaFile> {
@@ -1422,8 +1600,70 @@ export class AdminApiClient {
     return this.req<Record<string, unknown>>('GET', '/api/v1/cluster/routes');
   }
 
-  listAuditLogs(limit = 150) {
-    return this.req<{ logs: AdminAuditLog[] }>('GET', `/api/v1/admin/audit/logs?limit=${limit}`);
+  async listAuditLogs(
+    params: number | { limit?: number; offset?: number; q?: string; action?: string } = 30,
+  ): Promise<AuditLogsResponse> {
+    const opts = typeof params === 'number' ? { limit: params } : params;
+    const limit = opts.limit ?? 30;
+    const offset = opts.offset ?? 0;
+    const qs = new URLSearchParams();
+    qs.set('limit', String(limit));
+    qs.set('offset', String(offset));
+    if (opts.q && opts.q.trim()) qs.set('q', opts.q.trim());
+    if (opts.action && opts.action.trim()) qs.set('action', opts.action.trim());
+    const res = await this.req<{
+      logs?: AdminAuditLog[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>('GET', `/api/v1/admin/audit/logs?${qs.toString()}`);
+    const list = res.logs || [];
+    return {
+      logs: list,
+      total: typeof res.total === 'number' ? res.total : list.length,
+      limit: typeof res.limit === 'number' ? res.limit : limit,
+      offset: typeof res.offset === 'number' ? res.offset : offset,
+    };
+  }
+
+  async listAdminStories(params?: {
+    q?: string;
+    status?: AdminStoryStatusFilter;
+    limit?: number;
+    offset?: number;
+  }): Promise<AdminStoriesListResponse> {
+    const limit = params?.limit ?? 50;
+    const offset = params?.offset ?? 0;
+    const qs = new URLSearchParams();
+    if (params?.q && params.q.trim()) qs.set('q', params.q.trim());
+    qs.set('status', params?.status || 'all');
+    qs.set('limit', String(limit));
+    qs.set('offset', String(offset));
+    const res = await this.req<{
+      stories?: AdminStoryItem[];
+      items?: AdminStoryItem[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>('GET', `/api/v1/admin/stories?${qs.toString()}`);
+    const list = Array.isArray(res.stories)
+      ? res.stories
+      : Array.isArray(res.items)
+        ? res.items
+        : [];
+    return {
+      stories: list,
+      total: typeof res.total === 'number' ? res.total : list.length,
+      limit: typeof res.limit === 'number' ? res.limit : limit,
+      offset: typeof res.offset === 'number' ? res.offset : offset,
+    };
+  }
+
+  deleteAdminStory(storyId: string) {
+    return this.req<{ deleted: boolean; story_id: string }>(
+      'DELETE',
+      `/api/v1/admin/stories/${encodeURIComponent(storyId)}`,
+    );
   }
 
   listReports(status = 'pending') {

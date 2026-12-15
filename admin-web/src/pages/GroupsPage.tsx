@@ -10,16 +10,17 @@ import {
   MessagesSquare,
   Layers,
   AlertCircle,
-  AlertTriangle,
   Search,
   X,
 } from 'lucide-react';
 import { AdminApiClient, AdminGroup, AnnouncementChannel } from '../api';
+import ConfirmActionModal from '../components/ConfirmActionModal';
 
 type GroupKindFilter = 'all' | 'group' | 'forum' | 'channel';
 
 export default function GroupsPage({ client }: { client: AdminApiClient }) {
   const [groups, setGroups] = useState<AdminGroup[]>([]);
+  const [activeUserCount, setActiveUserCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -29,6 +30,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
   const [targetGroup, setTargetGroup] = useState('');
   const [deliveryChannel, setDeliveryChannel] = useState<AnnouncementChannel>('service_777000');
   const [showBanner, setShowBanner] = useState(false);
+  const [announceConfirmOpen, setAnnounceConfirmOpen] = useState(false);
   const [sendingAnnounce, setSendingAnnounce] = useState(false);
   const [msg, setMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
@@ -37,8 +39,14 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     setLoading(true);
     setErrMsg('');
     try {
-      const res = await client.listGroups(qStr);
+      const [res, dashRes] = await Promise.all([
+        client.listGroups(qStr),
+        client.getDashboard().catch(() => null),
+      ]);
       setGroups(res.groups || []);
+      if (dashRes?.stats) {
+        setActiveUserCount(dashRes.stats.active_users ?? dashRes.stats.total_users ?? null);
+      }
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '加载群组列表失败，请稍后重试');
     } finally {
@@ -116,8 +124,14 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     }
   };
 
-  const sendAnnouncement = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const openAnnounceConfirm = () => {
+    const text = announceText.trim();
+    if (!text || sendingAnnounce) return;
+    setErrMsg('');
+    setAnnounceConfirmOpen(true);
+  };
+
+  const executeSendAnnouncement = async () => {
     const text = announceText.trim();
     if (!text || sendingAnnounce) return;
     setSendingAnnounce(true);
@@ -133,6 +147,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
         send_to_groups: deliveryChannel === 'groups' || deliveryChannel === 'both',
         show_banner: showBanner,
       });
+      setAnnounceConfirmOpen(false);
       setAnnounceText('');
       const parts: string[] = [];
       const userCount = res.sent_users ?? res.sent_service_users;
@@ -145,11 +160,41 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       setMsg(parts.length > 0 ? `已成功下发系统公告至 ${parts.join(' 及 ')}` : '系统公告已下发');
       setTimeout(() => setMsg(''), 4000);
     } catch (err) {
+      setAnnounceConfirmOpen(false);
       setErrMsg(err instanceof Error ? err.message : '公告下发失败');
     } finally {
       setSendingAnnounce(false);
     }
   };
+
+  const selectedGroupObj = useMemo(
+    () => groups.find((g) => g.group_id === targetGroup) || null,
+    [groups, targetGroup],
+  );
+
+  const announceImpactSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (deliveryChannel === 'service_777000' || deliveryChannel === 'both') {
+      parts.push(
+        activeUserCount !== null
+          ? `全站约 ${activeUserCount} 名活跃用户的「777000 官方服务通知」`
+          : '全站所有活跃用户的「777000 官方服务通知」',
+      );
+    }
+    if (deliveryChannel === 'groups' || deliveryChannel === 'both') {
+      if (selectedGroupObj) {
+        const mc = selectedGroupObj.member_count ?? selectedGroupObj.member_uids?.length ?? 0;
+        parts.push(`指定群组「${selectedGroupObj.name}」（约 ${mc} 名成员）`);
+      } else {
+        const totalMembers = groups.reduce((acc, g) => acc + (g.member_count ?? g.member_uids?.length ?? 0), 0);
+        parts.push(`全站 ${groups.length} 个群组与频道（累计 ${totalMembers} 成员人次）`);
+      }
+    }
+    if (showBanner) {
+      parts.push('并同步弹出全端顶部公告横幅');
+    }
+    return `影响范围：${parts.join(' + ')}`;
+  }, [deliveryChannel, activeUserCount, selectedGroupObj, groups, showBanner]);
 
   const kindTabs: { key: GroupKindFilter; label: string }[] = [
     { key: 'all', label: `全部 (${groups.length})` },
@@ -187,15 +232,16 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
         </div>
       )}
 
-      {/* System announcement broadcaster */}
-      <form
-        onSubmit={sendAnnouncement}
+      {/* System announcement broadcaster (Enter key blocked from auto-sending per D10) */}
+      <div
+        data-testid="system-announcement-card"
         className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Megaphone className="w-4 h-4 text-sky-400" />
             下发官方系统公告
+            <span className="text-[11px] font-normal text-slate-500">（需点击按钮并二次确认后下发，回车不会直发）</span>
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
             <input
@@ -268,8 +314,14 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
             </select>
           )}
           <input
+            data-testid="announcement-text-input"
             value={announceText}
             onChange={(e) => setAnnounceText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+              }
+            }}
             placeholder={
               deliveryChannel === 'service_777000'
                 ? '输入官方服务通知内容，将推送至所有用户的「发电报 服务通知 (777000)」...'
@@ -278,14 +330,16 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
             className="flex-1 min-w-[240px] px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white"
           />
           <button
-            type="submit"
+            type="button"
+            data-testid="announcement-send-btn"
             disabled={sendingAnnounce || !announceText.trim()}
+            onClick={openAnnounceConfirm}
             className="px-4 py-2 rounded-xl bg-[#3390ec] hover:bg-[#2a80d8] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
           >
-            {sendingAnnounce ? '发送中...' : '立即发送公告'}
+            {sendingAnnounce ? '发送中...' : '下发公告'}
           </button>
         </div>
-      </form>
+      </div>
 
       {/* Search & Type Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -426,39 +480,68 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
         </div>
       </div>
 
-      {/* Dissolve Confirmation Modal */}
-      {dissolveTarget && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#111318] border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center gap-2 text-rose-400 font-semibold text-sm">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              确认解散{dissolveTarget.kind === 'channel' ? '广播频道' : '群组'}
+      {/* System Announcement Confirmation Modal (D10) */}
+      <ConfirmActionModal
+        open={announceConfirmOpen}
+        testId="announcement-confirm-modal"
+        title="确认下发官方系统公告"
+        description="公告下发后将立即推送至目标受众，无法撤回，请核对下方推送范围与正文预览。"
+        impactSummary={announceImpactSummary}
+        danger={deliveryChannel === 'both' || !targetGroup}
+        loading={sendingAnnounce}
+        confirmText="确认下发公告"
+        details={
+          <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between text-slate-400">
+              <span>公告正文预览</span>
+              <span className="text-sky-300">
+                {deliveryChannel === 'service_777000'
+                  ? '777000 官方服务通知'
+                  : deliveryChannel === 'groups'
+                    ? '群聊广播'
+                    : '777000 + 群聊双通道'}
+              </span>
             </div>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              确定要永久解散「<span className="text-white font-semibold">{dissolveTarget.name}</span>」（
-              <code className="text-xs text-slate-400">{dissolveTarget.group_id}</code>）吗？解散后全部成员将被移出且无法恢复！
-            </p>
-            <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={busyGroupId === dissolveTarget.group_id}
-                onClick={() => setDissolveTarget(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer disabled:opacity-50"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busyGroupId === dissolveTarget.group_id}
-                onClick={() => void confirmDissolveGroup()}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {busyGroupId === dissolveTarget.group_id ? '解散中…' : '确认解散'}
-              </button>
+            <div className="text-sm text-white whitespace-pre-wrap break-words leading-relaxed bg-slate-900/80 border border-slate-800/80 rounded-lg p-3">
+              {announceText.trim()}
             </div>
           </div>
-        </div>
-      )}
+        }
+        onConfirm={executeSendAnnouncement}
+        onCancel={() => {
+          if (!sendingAnnounce) setAnnounceConfirmOpen(false);
+        }}
+      />
+
+      {/* Dissolve Confirmation Modal (D10) */}
+      <ConfirmActionModal
+        open={Boolean(dissolveTarget)}
+        testId="group-dissolve-confirm-modal"
+        title={`确认解散${dissolveTarget?.kind === 'channel' ? '广播频道' : '群组'}`}
+        danger={true}
+        loading={Boolean(dissolveTarget && busyGroupId === dissolveTarget.group_id)}
+        confirmText="确认永久解散"
+        description={
+          dissolveTarget ? (
+            <div>
+              确定要永久解散「<span className="text-white font-semibold">{dissolveTarget.name}</span>」（
+              <code className="text-xs text-slate-400">{dissolveTarget.group_id}</code>）吗？
+            </div>
+          ) : null
+        }
+        impactSummary={
+          dissolveTarget
+            ? `影响范围：将立即移出该${dissolveTarget.kind === 'channel' ? '频道' : '群组'}全部 ${
+                dissolveTarget.member_count ?? dissolveTarget.member_uids?.length ?? 0
+              } 名成员并清除会话入口，操作不可恢复`
+            : undefined
+        }
+        onConfirm={confirmDissolveGroup}
+        onCancel={() => {
+          if (!busyGroupId) setDissolveTarget(null);
+        }}
+      />
     </div>
   );
 }
+

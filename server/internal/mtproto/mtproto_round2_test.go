@@ -208,7 +208,7 @@ func TestRound2SecurityIDORsAndAccessControl(t *testing.T) {
 			}
 		}
 
-		// Upload a tiny PNG photo for AccessHash check
+		// Send a tiny PNG photo in-chat to test02 so Decision #3 verifies authorized in-chat rendering when allow_media_download=false (SRV-4)
 		pngData := makeTinyTestPNG(t, 4, 4)
 		if _, err := api1.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{
 			FileID:   555102,
@@ -217,18 +217,27 @@ func TestRound2SecurityIDORsAndAccessControl(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("save photo part: %v", err)
 		}
-		phRes, err := api1.MessagesUploadMedia(ctx, &tg.MessagesUploadMediaRequest{
-			Peer: &tg.InputPeerSelf{},
+		phUpd, err := api1.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+			Peer: &tg.InputPeerUser{UserID: test02TGID, AccessHash: test02Hash},
 			Media: &tg.InputMediaUploadedPhoto{
 				File: &tg.InputFile{ID: 555102, Parts: 1, Name: "tiny.png"},
 			},
+			RandomID: 10003,
 		})
 		if err != nil {
-			t.Fatalf("upload photo media: %v", err)
+			t.Fatalf("send photo media: %v", err)
 		}
-		if mp, ok := phRes.(*tg.MessageMediaPhoto); ok {
-			if ph, ok := mp.Photo.(*tg.Photo); ok {
-				uploadedPhotoID = ph.ID
+		if us, ok := phUpd.(*tg.Updates); ok {
+			for _, u := range us.Updates {
+				if unm, ok := u.(*tg.UpdateNewMessage); ok {
+					if m, ok := unm.Message.(*tg.Message); ok {
+						if mp, ok := m.Media.(*tg.MessageMediaPhoto); ok {
+							if ph, ok := mp.Photo.(*tg.Photo); ok {
+								uploadedPhotoID = ph.ID
+							}
+						}
+					}
+				}
 			}
 		}
 		return nil
@@ -549,14 +558,22 @@ func TestRound2LiveHKAndLayer236RPCs(t *testing.T) {
 			t.Fatalf("unexpected EmojiKeywordsDifference: %+v", ekd)
 		}
 
-		// High-impact: account.checkUsername
-		avail, err := api1.AccountCheckUsername(ctx, "fresh_unique_99")
-		if err != nil || !avail {
-			t.Fatalf("expected fresh_unique_99 available=true, got avail=%v err=%v", avail, err)
+		// High-impact: account.checkUsername (SRV-6: non-auto user test01 is effectively username-locked -> USERNAME_CHANGE_LOCKED)
+		if _, err := api1.AccountCheckUsername(ctx, "fresh_unique_99"); !tgerr.Is(err, "USERNAME_CHANGE_LOCKED") {
+			t.Fatalf("expected USERNAME_CHANGE_LOCKED for locked test01, got err=%v", err)
 		}
-		taken, err := api1.AccountCheckUsername(ctx, "test02")
-		if err != nil || taken {
-			t.Fatalf("expected test02 available=false, got taken=%v err=%v", taken, err)
+		// Admin session can still check username availability for free/taken usernames.
+		adminU, _ := st.GetUserByUsername(ctx, "admin")
+		adminSess := newTestLiveSession(adminU.UID, 99155, 99155)
+		if availObj, err := callRPC(t, gw, adminSess, &tg.AccountCheckUsernameRequest{Username: "fresh_unique_99"}); err != nil {
+			t.Fatalf("admin checkUsername fresh_unique_99 failed: %v", err)
+		} else if _, ok := availObj.(*tg.BoolTrue); !ok {
+			t.Fatalf("expected fresh_unique_99 available=true for admin, got %T", availObj)
+		}
+		if takenObj, err := callRPC(t, gw, adminSess, &tg.AccountCheckUsernameRequest{Username: "test02"}); err != nil {
+			t.Fatalf("admin checkUsername test02 failed: %v", err)
+		} else if _, ok := takenObj.(*tg.BoolFalse); !ok {
+			t.Fatalf("expected test02 available=false for admin, got %T", takenObj)
 		}
 
 		// High-impact: photos.deletePhotos

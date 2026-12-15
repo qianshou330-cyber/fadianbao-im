@@ -22,7 +22,6 @@ import {
   RefreshCw,
   SearchX,
   CheckCircle2,
-  AlertTriangle,
   StickyNote,
   UserCog,
   Copy,
@@ -41,6 +40,7 @@ import type {
   CRMStatusFilter,
   StaffRemark,
 } from '../api';
+import ConfirmActionModal from '../components/ConfirmActionModal';
 
 interface Props {
   client: AdminApiClient;
@@ -479,10 +479,9 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
   const [reason, setReason] = useState('');
   const [clearScope, setClearScope] = useState<'private' | 'group' | 'all'>('all');
   const [keepAudit, setKeepAudit] = useState(true);
-  const [clearConfirmText, setClearConfirmText] = useState('');
   const [batchResult, setBatchResult] = useState<BatchResult | null>(null);
 
-  // rename modal
+  // rename / delete / confirm modals
   const [renameRow, setRenameRow] = useState<AdminUserCRMRow | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renameLock, setRenameLock] = useState(true);
@@ -492,6 +491,8 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
   const [resetPwdVisible, setResetPwdVisible] = useState(false);
   const [resetPwdError, setResetPwdError] = useState('');
   const [roleConfirmRow, setRoleConfirmRow] = useState<AdminUserCRMRow | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AdminUserCRMRow | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
 
   // edit drawer
   const [editRow, setEditRow] = useState<AdminUserCRMRow | null>(null);
@@ -603,7 +604,6 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
     setMuteKey('1440');
     setClearScope('all');
     setKeepAudit(true);
-    setClearConfirmText('');
     setModal(kind);
   };
 
@@ -792,45 +792,66 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
     }
   };
 
-  const deleteUser = async (u: AdminUserCRMRow) => {
+  const deleteUser = (u: AdminUserCRMRow) => {
     if (u.role === 'super_admin') return;
-    const confirmed = window.confirm(
-      `确认永久删除账号「${u.nickname || u.username} (@${u.username})」？\n将立即踢出其所有在线会话，该操作不可撤销。`,
-    );
-    if (!confirmed) return;
+    setDeleteTarget(u);
+  };
+
+  const confirmDeleteUser = async () => {
+    if (!deleteTarget || deleteTarget.role === 'super_admin' || deletingUser) return;
+    const u = deleteTarget;
+    setDeletingUser(true);
     try {
       await client.deleteUser(u.uid);
+      setDeleteTarget(null);
       showToast(`已永久删除账号 @${u.username}`);
       await refreshAll();
     } catch (err) {
+      setDeleteTarget(null);
       showToast(err instanceof Error ? err.message : '删除账号失败', 'err');
+    } finally {
+      setDeletingUser(false);
     }
   };
 
   const scopeText = scope === 'selected' ? `已勾选的 ${selected.size} 位用户` : `当前搜索命中的全部 ${total} 位用户`;
 
+  const activeFilterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (filter.status) {
+      const tabLabel = STATUS_TABS.find((t) => t.key === filter.status)?.label || filter.status;
+      parts.push(`状态=${tabLabel}`);
+    }
+    if (filter.role) {
+      const roleFilterLabel = ROLE_FILTERS.find((r) => r.key === filter.role)?.label || filter.role;
+      parts.push(`角色=${roleFilterLabel}`);
+    }
+    if (keywords.length > 0) {
+      parts.push(`关键词=${keywords.join('、')}`);
+    }
+    if (filter.remark_only) parts.push('仅看有备注');
+    return parts.join(' · ');
+  }, [filter.status, filter.role, filter.remark_only, keywords]);
+
+  const batchImpactSummary = useMemo(() => {
+    if (scope === 'selected') {
+      const sample = Array.from(selected.values())
+        .slice(0, 4)
+        .map((u) => `@${u.username}`)
+        .join('、');
+      const more = selected.size > 4 ? ` 等 ${selected.size} 人` : '';
+      return `影响范围：即将影响已勾选的 ${selected.size} 名成员${sample ? `（${sample}${more}）` : ''}；超级管理员与本人账号将自动跳过`;
+    }
+    const sample = rows
+      .slice(0, 3)
+      .map((u) => `@${u.username}`)
+      .join('、');
+    const filterDesc = activeFilterSummary ? `筛选条件：${activeFilterSummary}` : '当前未设筛选，覆盖全站符合条件账号';
+    return `影响范围：即将影响 ${total} 名符合筛选条件的成员（${filterDesc}${sample ? `；示例：${sample}${total > 3 ? ' 等' : ''}` : ''}）；超级管理员与本人账号将自动跳过`;
+  }, [scope, selected, rows, total, activeFilterSummary]);
+
   const renderModal = () => {
     if (!modal) return null;
-    const footerButtons = (confirmText: string, tone: string, disabled = false) => (
-      <>
-        <button
-          type="button"
-          onClick={() => setModal(null)}
-          className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
-        >
-          取消
-        </button>
-        <button
-          type="button"
-          data-testid="crm-modal-confirm"
-          disabled={busy || disabled}
-          onClick={confirmModal}
-          className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${tone}`}
-        >
-          {busy ? '正在处理…' : confirmText}
-        </button>
-      </>
-    );
     const targetLine = (
       <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 text-sm">
         作用对象：<span className="text-white font-semibold">{scopeText}</span>
@@ -839,7 +860,6 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
         )}
       </div>
     );
-    const skipNote = <div className="text-xs text-slate-500">超级管理员账号和您自己的账号会被自动跳过。</div>;
 
     switch (modal) {
       case 'export_csv':
@@ -851,7 +871,26 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
             title={isCsv ? '导出 CSV 表格' : '导出 Excel 表格'}
             icon={isCsv ? <Download className="w-5 h-5 text-sky-400" /> : <FileSpreadsheet className="w-5 h-5 text-emerald-400" />}
             onClose={() => setModal(null)}
-            footer={footerButtons(`导出 ${targetCount} 位用户`, 'bg-sky-600 hover:bg-sky-500')}
+            footer={
+              <>
+                <button
+                  type="button"
+                  onClick={() => setModal(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="crm-modal-confirm"
+                  disabled={busy}
+                  onClick={confirmModal}
+                  className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  {busy ? '正在处理…' : `导出 ${targetCount} 位用户`}
+                </button>
+              </>
+            }
           >
             {targetLine}
             <div className="text-xs text-slate-400 leading-relaxed">
@@ -863,196 +902,204 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
       }
       case 'mute':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-mute"
-            title="批量禁言"
-            icon={<VolumeX className="w-5 h-5 text-amber-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认禁言 ${targetCount} 人`, 'bg-amber-600 hover:bg-amber-500')}
-          >
-            {targetLine}
-            <div>
-              <div className="text-xs text-slate-400 mb-2">禁言时长</div>
-              <div className="grid grid-cols-5 gap-2">
-                {MUTE_OPTIONS.map((o) => (
-                  <button
-                    key={o.key}
-                    type="button"
-                    data-testid={`mute-opt-${o.key}`}
-                    onClick={() => setMuteKey(o.key)}
-                    className={`py-2 rounded-xl text-sm border cursor-pointer ${
-                      muteKey === o.key
-                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 font-semibold'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-600'
-                    }`}
-                  >
-                    {o.label}
-                  </button>
-                ))}
+            confirmTestId="crm-modal-confirm"
+            title="确认批量禁言"
+            description="禁言期间用户仍可登录和查看消息，但不能在任何私聊或群聊中发言。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认禁言 ${targetCount} 人`}
+            danger={true}
+            loading={busy}
+            details={
+              <div className="space-y-3">
+                <div>
+                  <div className="text-xs text-slate-400 mb-2">禁言时长</div>
+                  <div className="grid grid-cols-5 gap-2">
+                    {MUTE_OPTIONS.map((o) => (
+                      <button
+                        key={o.key}
+                        type="button"
+                        data-testid={`mute-opt-${o.key}`}
+                        onClick={() => setMuteKey(o.key)}
+                        className={`py-2 rounded-xl text-xs sm:text-sm border cursor-pointer ${
+                          muteKey === o.key
+                            ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 font-semibold'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        {o.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-400 mb-1.5">禁言原因（用户发消息时会看到）</div>
+                  <textarea
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                    rows={2}
+                    maxLength={200}
+                    placeholder="例如：多次发布广告"
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-amber-500"
+                  />
+                </div>
               </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-400 mb-1.5">禁言原因（用户发消息时会看到）</div>
-              <textarea
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                rows={2}
-                maxLength={200}
-                placeholder="例如：多次发布广告"
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-amber-500"
-              />
-            </div>
-            <div className="text-xs text-slate-500">禁言期间用户仍可登录和查看消息，但不能在任何私聊或群聊中发言。</div>
-            {skipNote}
-          </ModalShell>
+            }
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
       case 'unmute':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-unmute"
-            title="批量解除禁言"
-            icon={<Volume2 className="w-5 h-5 text-emerald-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认解禁 ${targetCount} 人`, 'bg-emerald-600 hover:bg-emerald-500')}
-          >
-            {targetLine}
-            <div className="text-xs text-slate-400">解除后，这些用户可立即恢复正常发言。</div>
-          </ModalShell>
+            confirmTestId="crm-modal-confirm"
+            title="确认批量解除禁言"
+            description="解除后，目标成员可立即恢复正常发言。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认解禁 ${targetCount} 人`}
+            danger={false}
+            loading={busy}
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
       case 'freeze':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-freeze"
-            title="批量冻结账号"
-            icon={<Snowflake className="w-5 h-5 text-cyan-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认冻结 ${targetCount} 人`, 'bg-cyan-600 hover:bg-cyan-500')}
-          >
-            {targetLine}
-            <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/25 px-3.5 py-2.5 text-xs text-cyan-100 leading-relaxed flex gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 text-cyan-300 mt-0.5" />
-              <span>
-                冻结后将立即强制下线全部设备，再次登录时提示「账号已冻结，请联系客服解冻」。资料、好友、备注与聊天记录全部保留，解冻后可原样恢复。
-              </span>
-            </div>
-            <div>
-              <div className="text-xs text-slate-400 mb-1.5">冻结原因（仅后台可见）</div>
-              <input
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                maxLength={200}
-                placeholder="例如：涉嫌诈骗，待核实"
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
-              />
-            </div>
-            {skipNote}
-          </ModalShell>
+            confirmTestId="crm-modal-confirm"
+            title="确认批量冻结账号"
+            description="冻结后将立即强制下线全部设备，再次登录时提示「账号已冻结，请联系客服解冻」。资料、好友、备注与聊天记录全部保留，解冻后可原样恢复。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认冻结 ${targetCount} 人`}
+            danger={true}
+            loading={busy}
+            details={
+              <div>
+                <div className="text-xs text-slate-400 mb-1.5">冻结原因（仅后台可见）</div>
+                <input
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  maxLength={200}
+                  placeholder="例如：涉嫌诈骗，待核实"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+            }
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
       case 'unfreeze':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-unfreeze"
-            title="批量解冻账号"
-            icon={<Flame className="w-5 h-5 text-orange-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认解冻 ${targetCount} 人`, 'bg-orange-600 hover:bg-orange-500')}
-          >
-            {targetLine}
-            <div className="text-xs text-slate-400">解冻后，这些用户可立即重新登录，原有资料与聊天记录不受影响。</div>
-          </ModalShell>
+            confirmTestId="crm-modal-confirm"
+            title="确认批量解冻账号"
+            description="解冻后，目标成员可立即重新登录，原有资料与聊天记录不受影响。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认解冻 ${targetCount} 人`}
+            danger={false}
+            loading={busy}
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
-      case 'clear_history': {
-        const confirmOk = clearConfirmText.trim() === '清空';
+      case 'clear_history':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-clear"
-            title="批量清空聊天记录"
-            icon={<Eraser className="w-5 h-5 text-rose-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认清空 ${targetCount} 人的记录`, 'bg-rose-600 hover:bg-rose-500', !confirmOk)}
-          >
-            {targetLine}
-            <div>
-              <div className="text-xs text-slate-400 mb-2">清空范围</div>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { key: 'private', label: '仅私聊记录' },
-                    { key: 'group', label: '仅群聊中的发言' },
-                    { key: 'all', label: '全部聊天记录' },
-                  ] as const
-                ).map((o) => (
-                  <button
-                    key={o.key}
-                    type="button"
-                    data-testid={`clear-scope-${o.key}`}
-                    onClick={() => setClearScope(o.key)}
-                    className={`py-2 rounded-xl text-sm border cursor-pointer ${
-                      clearScope === o.key
-                        ? 'bg-rose-500/20 border-rose-500/50 text-rose-200 font-semibold'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-600'
-                    }`}
-                  >
-                    {o.label}
-                  </button>
-                ))}
+            confirmTestId="crm-modal-confirm"
+            title="确认批量清空聊天记录"
+            description="清空后在线的网页、电脑、手机端会立即同步清屏，此操作无法撤销。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认清空 ${targetCount} 人的记录`}
+            danger={true}
+            loading={busy}
+            details={
+              <div className="space-y-3">
+                <div>
+                  <div className="text-xs text-slate-400 mb-2">清空范围</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { key: 'private', label: '仅私聊记录' },
+                        { key: 'group', label: '仅群聊中的发言' },
+                        { key: 'all', label: '全部聊天记录' },
+                      ] as const
+                    ).map((o) => (
+                      <button
+                        key={o.key}
+                        type="button"
+                        data-testid={`clear-scope-${o.key}`}
+                        onClick={() => setClearScope(o.key)}
+                        className={`py-2 rounded-xl text-xs sm:text-sm border cursor-pointer ${
+                          clearScope === o.key
+                            ? 'bg-rose-500/20 border-rose-500/50 text-rose-200 font-semibold'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        {o.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label className="flex items-start gap-2 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={keepAudit}
+                    onChange={(e) => setKeepAudit(e.target.checked)}
+                    className="accent-sky-500 mt-0.5"
+                  />
+                  <span>
+                    保留后台审计留存
+                    <span className="block text-[11px] text-slate-500">用户端看不到，但管理员仍可在「消息与防撤回审计」中查阅</span>
+                  </span>
+                </label>
               </div>
-            </div>
-            <label className="flex items-start gap-2 text-sm text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={keepAudit}
-                onChange={(e) => setKeepAudit(e.target.checked)}
-                className="accent-sky-500 mt-1"
-              />
-              <span>
-                保留后台审计留存
-                <span className="block text-xs text-slate-500">用户端看不到，但管理员仍可在「消息与防撤回审计」中查阅</span>
-              </span>
-            </label>
-            <div className="text-xs text-rose-300/90">清空后在线的网页、电脑、手机端会立即同步清屏，此操作无法撤销。</div>
-            <div>
-              <div className="text-xs text-slate-400 mb-1.5">
-                请输入 <span className="text-white font-semibold">清空</span> 两个字以确认
-              </div>
-              <input
-                data-testid="clear-confirm-input"
-                value={clearConfirmText}
-                onChange={(e) => setClearConfirmText(e.target.value)}
-                placeholder="清空"
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-rose-500"
-              />
-            </div>
-            {skipNote}
-          </ModalShell>
+            }
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
-      }
       case 'unlock_username':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-unlock"
-            title="批量解锁改名"
-            icon={<Unlock className="w-5 h-5 text-emerald-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认解锁 ${targetCount} 人`, 'bg-emerald-600 hover:bg-emerald-500')}
-          >
-            {targetLine}
-            <div className="text-xs text-slate-400">解锁后，这些用户可以再自主修改 1 次用户名，改完后会自动重新锁定。</div>
-          </ModalShell>
+            confirmTestId="crm-modal-confirm"
+            title="确认批量解锁改名"
+            description="解锁后，这些用户可以再自主修改 1 次用户名，改完后会自动重新锁定。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认解锁 ${targetCount} 人`}
+            danger={false}
+            loading={busy}
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
       case 'kick':
         return (
-          <ModalShell
+          <ConfirmActionModal
+            open={true}
             testId="crm-modal-kick"
-            title="批量强制下线"
-            icon={<LogOut className="w-5 h-5 text-amber-400" />}
-            onClose={() => setModal(null)}
-            footer={footerButtons(`确认下线 ${targetCount} 人`, 'bg-amber-600 hover:bg-amber-500')}
-          >
-            {targetLine}
-            <div className="text-xs text-slate-400">这些用户的所有设备会立即退出登录，需要重新输入账号密码才能使用。</div>
-            {skipNote}
-          </ModalShell>
+            confirmTestId="crm-modal-confirm"
+            title="确认批量强制下线"
+            description="目标成员的所有在线设备将立即退出登录，需要重新输入账号密码才能使用。"
+            impactSummary={batchImpactSummary}
+            confirmText={`确认强制下线 ${targetCount} 人`}
+            danger={true}
+            loading={busy}
+            onConfirm={confirmModal}
+            onCancel={() => !busy && setModal(null)}
+          />
         );
       default:
         return null;
@@ -1634,39 +1681,29 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
         </ModalShell>
       )}
 
-      {unlockRow && (
-        <ModalShell
-          testId="crm-modal-unlock-one"
-          title="解锁改名"
-          icon={<Unlock className="w-5 h-5 text-emerald-400" />}
-          onClose={() => setUnlockRow(null)}
-          footer={
-            <>
-              <button
-                type="button"
-                onClick={() => setUnlockRow(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                data-testid="unlock-one-confirm"
-                disabled={busy}
-                onClick={() => void submitUnlock()}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold cursor-pointer disabled:opacity-40"
-              >
-                确认解锁
-              </button>
-            </>
-          }
-        >
-          <div>
-            确定为 <span className="text-white font-semibold">{unlockRow.nickname || unlockRow.username}（@{unlockRow.username}）</span>{' '}
-            解锁吗？解锁后对方可以再自主修改 1 次用户名，改完后会自动重新锁定。
-          </div>
-        </ModalShell>
-      )}
+      <ConfirmActionModal
+        open={Boolean(unlockRow)}
+        testId="crm-modal-unlock-one"
+        confirmTestId="unlock-one-confirm"
+        title="确认解锁改名"
+        danger={false}
+        loading={busy}
+        confirmText="确认解锁"
+        description={
+          unlockRow ? (
+            <div>
+              确定为{' '}
+              <span className="text-white font-semibold">
+                {unlockRow.nickname || unlockRow.username}（@{unlockRow.username}）
+              </span>{' '}
+              解锁用户名修改限制吗？
+            </div>
+          ) : null
+        }
+        impactSummary="影响范围：解锁后该用户可再自主修改 1 次用户名，改完后系统将自动重新锁定"
+        onConfirm={submitUnlock}
+        onCancel={() => !busy && setUnlockRow(null)}
+      />
 
       {resetPwdRow && (
         <ModalShell
@@ -1733,48 +1770,57 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
         </ModalShell>
       )}
 
-      {roleConfirmRow && (
-        <ModalShell
-          testId="crm-modal-toggle-admin"
-          title={roleConfirmRow.role === 'admin' ? '确认降级为普通成员' : '确认升级为管理员'}
-          icon={<Shield className="w-5 h-5 text-amber-400" />}
-          onClose={() => setRoleConfirmRow(null)}
-          footer={
-            <>
-              <button
-                type="button"
-                onClick={() => setRoleConfirmRow(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                data-testid="toggle-admin-confirm"
-                disabled={busy}
-                onClick={() => void submitToggleAdmin()}
-                className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-40 ${
-                  roleConfirmRow.role === 'admin'
-                    ? 'bg-rose-600 hover:bg-rose-500'
-                    : 'bg-indigo-600 hover:bg-indigo-500'
-                }`}
-              >
-                {busy ? '处理中…' : roleConfirmRow.role === 'admin' ? '确认降级' : '确认升级为管理员'}
-              </button>
-            </>
-          }
-        >
-          <div>
-            确定要将{' '}
-            <span className="text-white font-semibold">
-              {roleConfirmRow.nickname || roleConfirmRow.username}（@{roleConfirmRow.username}）
-            </span>{' '}
-            {roleConfirmRow.role === 'admin'
-              ? '降级为普通成员吗？降级后将立即失去管理后台权限与管理员豁免标识。'
-              : '升级为管理员吗？升级后将拥有管理权限并自动豁免普通成员限制。'}
-          </div>
-        </ModalShell>
-      )}
+      <ConfirmActionModal
+        open={Boolean(roleConfirmRow)}
+        testId="crm-modal-toggle-admin"
+        confirmTestId="toggle-admin-confirm"
+        title={roleConfirmRow?.role === 'admin' ? '确认降级为普通成员' : '确认升级为管理员'}
+        danger={roleConfirmRow?.role === 'admin'}
+        loading={busy}
+        confirmText={roleConfirmRow?.role === 'admin' ? '确认降级' : '确认升级为管理员'}
+        description={
+          roleConfirmRow ? (
+            <div>
+              确定要将{' '}
+              <span className="text-white font-semibold">
+                {roleConfirmRow.nickname || roleConfirmRow.username}（@{roleConfirmRow.username}）
+              </span>{' '}
+              {roleConfirmRow.role === 'admin' ? '降级为普通成员吗？' : '升级为管理员吗？'}
+            </div>
+          ) : null
+        }
+        impactSummary={
+          roleConfirmRow?.role === 'admin'
+            ? '影响范围：降级后将立即失去管理后台权限与管理员豁免标识，受全站功能开关管控'
+            : '影响范围：升级后将获得管理后台操作权限，并自动豁免普通成员功能限制'
+        }
+        onConfirm={submitToggleAdmin}
+        onCancel={() => !busy && setRoleConfirmRow(null)}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(deleteTarget)}
+        testId="crm-modal-delete"
+        confirmTestId="delete-user-confirm"
+        title="确认永久删除账号"
+        danger={true}
+        loading={deletingUser}
+        confirmText="确认永久删除"
+        description={
+          deleteTarget ? (
+            <div>
+              确定要永久删除账号「
+              <span className="text-white font-semibold">
+                {deleteTarget.nickname || deleteTarget.username} (@{deleteTarget.username})
+              </span>
+              」（<code className="text-xs text-slate-400">{deleteTarget.uid}</code>）吗？
+            </div>
+          ) : null
+        }
+        impactSummary="影响范围：将永久删除该用户及所有会话数据，并立即踢出其全部在线设备，该操作不可撤销"
+        onConfirm={confirmDeleteUser}
+        onCancel={() => !deletingUser && setDeleteTarget(null)}
+      />
 
       {editRow && (
         <UserEditDrawer

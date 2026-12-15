@@ -1449,6 +1449,21 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		}
 		res.Photo = up
 	}
+	if !blockedByTarget && viewerUID != "" && g.store != nil && !models.IsSystemUser(u.UID, u.Role) {
+		settings, sErr := g.store.GetSettings(ctx)
+		allowStories := sErr != nil || settings.Features.AllowStories || (isAdminViewer && settings.AdminBypassFlags)
+		if allowStories {
+			if activeMap, aErr := g.store.ListUsersWithActiveStories(ctx, viewerUID, []string{u.UID}); aErr == nil {
+				if st, ok := activeMap[u.UID]; ok && st.StoryID != "" {
+					if maxID := g.idMap.MsgID(st.StoryID); maxID > 0 {
+						rs := tg.RecentStory{}
+						rs.SetMaxID(maxID)
+						res.SetStoriesMaxID(rs)
+					}
+				}
+			}
+		}
+	}
 	return res
 }
 

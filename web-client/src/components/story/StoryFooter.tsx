@@ -9,6 +9,7 @@ import {
 } from '../../global/helpers';
 import buildClassName from '../../util/buildClassName';
 import { isUserId } from '../../util/entities/ids';
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 
 import useLang from '../../hooks/useLang';
 import useLastCallback from '../../hooks/useLastCallback';
@@ -31,6 +32,7 @@ const StoryFooter = ({
 }: OwnProps) => {
   const { openStoryViewModal, openForwardMenu, sendStoryReaction } = getActions();
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
 
   const {
     views, isOut, peerId, id: storyId, sentReaction,
@@ -43,7 +45,9 @@ const StoryFooter = ({
   const canForward = Boolean(
     (isOut || isChannel)
     && story.isPublic
-    && !story.noForwards,
+    && !story.noForwards
+    && fdbFlags.isAllowed('allow_forward_messages')
+    && !fdbFlags.isAllowed('global_protect_content'),
   );
 
   const containerId = getStoryKey(peerId, storyId);

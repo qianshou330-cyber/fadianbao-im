@@ -571,7 +571,7 @@ export function mapGoUserToApiUser(
 
   const fullInfo: ApiUserFullInfo = {
     bio: isServiceNotice ? (u.bio || '发电报官方服务通知与安全提醒') : (u.bio || ''),
-    hasPinnedStories: false,
+    hasPinnedStories: Boolean((u as any).has_pinned_stories),
     ...(profilePhoto ? { profilePhoto } : {}),
     ...(birthday ? { birthday } : {}),
     ...(trimmedNote !== undefined
@@ -648,7 +648,7 @@ function parseEnabledReactions(raw?: string): ApiChatFullInfo['enabledReactions'
   return { type: 'all' };
 }
 
-function parseServerBannedRights(
+export function parseServerBannedRights(
   raw: unknown,
   isMutedFallback?: boolean,
   untilIso?: string,
@@ -973,9 +973,22 @@ const storyGoToNum = new Map<string, number>();
 const storyNumToGo = new Map<number, string>();
 let storyNumSeq = 10000;
 
-export function goStoryIdToNum(storyId: string): number {
+export function goStoryIdToNum(storyId: string, preferredIntId?: number): number {
+  const pref = Number(preferredIntId || 0);
+  if (Number.isSafeInteger(pref) && pref > 0) {
+    const prevNum = storyGoToNum.get(storyId);
+    if (prevNum && prevNum !== pref) {
+      storyNumToGo.delete(prevNum);
+    }
+    storyGoToNum.set(storyId, pref);
+    storyNumToGo.set(pref, storyId);
+    return pref;
+  }
   const existing = storyGoToNum.get(storyId);
   if (existing) return existing;
+  while (storyNumToGo.has(storyNumSeq + 1)) {
+    storyNumSeq += 1;
+  }
   storyNumSeq += 1;
   storyGoToNum.set(storyId, storyNumSeq);
   storyNumToGo.set(storyNumSeq, storyId);
@@ -988,52 +1001,99 @@ export function numStoryIdToGo(numId: number): string | undefined {
 
 export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
   const peerId = goUserIdToTgId(String(st.user_uid || ''));
-  const numId = goStoryIdToNum(String(st.story_id || st.id || `st_${Date.now()}`));
+  const rawStoryId = String(st.story_id || st.id || `st_${Date.now()}`);
+  const preferredIntId = Number(st.story_int_id || 0);
+  const numId = goStoryIdToNum(rawStoryId, preferredIntId > 0 ? preferredIntId : undefined);
   const isOut = Boolean(currentUid && st.user_uid === currentUid);
   const nowSec = Math.floor(Date.now() / 1000);
   const date = isoToUnixSec(st.created_at, nowSec);
   const expireDate = st.expires_at ? isoToUnixSec(st.expires_at, date + 86400) : (date + 86400);
   const mediaUrl = resolveMediaUrl(st.media_url || '');
-  const thumbUrl = st.thumb_url ? resolveMediaUrl(st.thumb_url) : mediaUrl;
+  const posterRaw = st.poster_url || st.thumb_url || '';
+  const posterUrl = posterRaw ? resolveMediaUrl(posterRaw) : '';
+  const photoThumbUrl = posterUrl || mediaUrl;
   const content: MediaContent = {};
 
   if (st.media_type === 'video' && mediaUrl) {
     const vidId = `fdbstvid_${numId}`;
+    const durationMs = Number(st.duration_ms || 0);
+    const durationSec = durationMs > 0 ? Math.max(1, Math.round(durationMs / 1000)) : 15;
+    const width = Number(st.width || 0) || 720;
+    const height = Number(st.height || 0) || 1280;
     registerMediaUrl(`document${vidId}`, mediaUrl, 'video/mp4');
-    registerMediaUrl(`document${vidId}?size=m`, thumbUrl, 'image/jpeg');
-    registerMediaUrl(`document${vidId}?size=x`, thumbUrl, 'image/jpeg');
+    if (posterUrl) {
+      registerMediaUrl(`document${vidId}?size=m`, posterUrl, 'image/jpeg');
+      registerMediaUrl(`document${vidId}?size=x`, posterUrl, 'image/jpeg');
+    }
     registerDirectStreamUrl(`document${vidId}`, mediaUrl);
     content.video = {
       mediaType: 'video',
       id: vidId,
       mimeType: 'video/mp4',
-      duration: 15,
+      duration: durationSec,
       fileName: `story_${numId}.mp4`,
-      width: 720,
-      height: 1280,
-      size: 512000,
+      width,
+      height,
+      size: Number(st.size_bytes || 0) || 512000,
       supportsStreaming: true,
     };
   } else if (mediaUrl) {
     const photoId = `fdbstph_${numId}`;
+    const width = Number(st.width || 0) || 1080;
+    const height = Number(st.height || 0) || 1920;
     registerMediaUrl(`photo${photoId}`, mediaUrl, 'image/jpeg');
     registerMediaUrl(`photo${photoId}?size=x`, mediaUrl, 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=m`, thumbUrl, 'image/jpeg');
-    registerMediaUrl(`photo${photoId}?size=s`, thumbUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=m`, photoThumbUrl, 'image/jpeg');
+    registerMediaUrl(`photo${photoId}?size=s`, photoThumbUrl, 'image/jpeg');
     registerDirectStreamUrl(`photo${photoId}`, mediaUrl);
     content.photo = {
       mediaType: 'photo',
       id: photoId,
       date,
       sizes: [
-        { type: 'm', width: 480, height: 854 },
-        { type: 'x', width: 1080, height: 1920 },
+        { type: 'm', width: Math.min(480, width), height: Math.min(854, height) },
+        { type: 'x', width, height },
       ],
     };
   }
   if (st.caption) {
-    content.text = { text: String(st.caption) };
+    let entities: any[] | undefined;
+    if (typeof st.entities_json === 'string' && st.entities_json.trim()) {
+      try {
+        const parsed = JSON.parse(st.entities_json);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          entities = parsed;
+        }
+      } catch {
+        // ignore invalid entities json
+      }
+    }
+    content.text = entities ? { text: String(st.caption), entities } : { text: String(st.caption) };
   }
+
+  const allowUserIds = Array.isArray(st.allow_user_ids)
+    ? st.allow_user_ids.map((u: any) => goUserIdToTgId(String(u))).filter(Boolean)
+    : [];
+  const blockUserIds = Array.isArray(st.block_user_ids)
+    ? st.block_user_ids.map((u: any) => goUserIdToTgId(String(u))).filter(Boolean)
+    : [];
+  const privacyRaw = String(st.privacy || 'everybody');
+  const visibilityMode = privacyRaw === 'contacts'
+    ? 'contacts'
+    : privacyRaw === 'close_friends'
+      ? 'closeFriends'
+      : privacyRaw === 'selected'
+        ? 'nobody'
+        : 'everybody';
+
+  const recentViewerIds = Array.isArray(st.recent_viewers)
+    ? st.recent_viewers
+      .map((rv: any) => {
+        const uid = typeof rv === 'string' ? rv : String(rv?.uid || rv?.viewer_uid || '');
+        return uid ? goUserIdToTgId(uid) : '';
+      })
+      .filter(Boolean)
+    : undefined;
 
   return {
     '@type': 'story',
@@ -1044,15 +1104,27 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
     content,
     isOut: isOut ? true : undefined,
     isInProfile: Boolean(st.is_pinned),
-    isPublic: st.privacy === 'everybody' || !st.privacy,
-    isForContacts: st.privacy === 'contacts',
-    isForCloseFriends: st.privacy === 'close_friends',
+    isEdited: Boolean(st.is_edited) || undefined,
+    noForwards: Boolean(st.noforwards) || undefined,
+    isPublic: privacyRaw === 'everybody' || !st.privacy,
+    isForContacts: privacyRaw === 'contacts' || undefined,
+    isForCloseFriends: privacyRaw === 'close_friends' || undefined,
+    isForSelectedContacts: privacyRaw === 'selected' || undefined,
+    visibility: {
+      visibility: visibilityMode,
+      allowUserIds,
+      allowChatIds: [],
+      blockUserIds,
+      blockChatIds: [],
+      botsPrivacy: 'none',
+    },
     sentReaction: st.my_reaction ? { type: 'emoji', emoticon: String(st.my_reaction) } : undefined,
     views: {
       hasViewers: isOut ? true : undefined,
       viewsCount: Number(st.views_count || 0),
       reactionsCount: Number(st.reactions_count || 0),
       forwardsCount: 0,
+      ...(recentViewerIds?.length ? { recentViewerIds } : {}),
     },
   };
 }

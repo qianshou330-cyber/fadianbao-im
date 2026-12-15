@@ -413,6 +413,74 @@ type SystemSettings struct {
 	AntiRecallMode              string       `json:"anti_recall_mode"`
 	MediaCDNURLs                []string     `json:"media_cdn_urls,omitempty"`
 	MediaCDNDirectOSSEnabled    bool         `json:"media_cdn_direct_oss_enabled"`
+	StoryDailyLimit             int          `json:"story_daily_limit"`
+	StoryMaxVideoSec            int          `json:"story_max_video_sec"`
+	StoryArchiveRetentionDays   int          `json:"story_archive_retention_days"`
+	StoryDefaultNoForwards      bool         `json:"story_default_noforwards"`
+}
+
+const (
+	DefaultStoryDailyLimit           = 5
+	MinStoryDailyLimit               = 1
+	MaxStoryDailyLimit               = 50
+	DefaultStoryMaxVideoSec          = 30
+	MinStoryMaxVideoSec              = 5
+	MaxStoryMaxVideoSec              = 120
+	DefaultStoryArchiveRetentionDays = 30
+	MinStoryArchiveRetentionDays     = 1
+	MaxStoryArchiveRetentionDays     = 365
+	MaxStoryCaptionRunes             = 2048
+)
+
+func ClampStoryDailyLimit(v int) int {
+	if v <= 0 {
+		return DefaultStoryDailyLimit
+	}
+	if v < MinStoryDailyLimit {
+		return MinStoryDailyLimit
+	}
+	if v > MaxStoryDailyLimit {
+		return MaxStoryDailyLimit
+	}
+	return v
+}
+
+func ClampStoryMaxVideoSec(v int) int {
+	if v <= 0 {
+		return DefaultStoryMaxVideoSec
+	}
+	if v < MinStoryMaxVideoSec {
+		return MinStoryMaxVideoSec
+	}
+	if v > MaxStoryMaxVideoSec {
+		return MaxStoryMaxVideoSec
+	}
+	return v
+}
+
+func ClampStoryArchiveRetentionDays(v int) int {
+	if v <= 0 {
+		return DefaultStoryArchiveRetentionDays
+	}
+	if v < MinStoryArchiveRetentionDays {
+		return MinStoryArchiveRetentionDays
+	}
+	if v > MaxStoryArchiveRetentionDays {
+		return MaxStoryArchiveRetentionDays
+	}
+	return v
+}
+
+func EffectiveStoryDailyLimit(s SystemSettings) int {
+	return ClampStoryDailyLimit(s.StoryDailyLimit)
+}
+
+func EffectiveStoryMaxVideoSec(s SystemSettings) int {
+	return ClampStoryMaxVideoSec(s.StoryMaxVideoSec)
+}
+
+func EffectiveStoryArchiveRetentionDays(s SystemSettings) int {
+	return ClampStoryArchiveRetentionDays(s.StoryArchiveRetentionDays)
 }
 
 type Contact struct {
@@ -554,24 +622,29 @@ type ForumTopic struct {
 }
 
 type AuditMessage struct {
-	MessageID       string     `json:"message_id"`
-	ChannelID       string     `json:"channel_id"`
-	ChannelType     uint8      `json:"channel_type"`
-	TopicID         string     `json:"topic_id,omitempty"`
-	FromUID         string     `json:"from_uid"`
-	MsgType         int        `json:"msg_type"`
-	PayloadJSON     string     `json:"payload_json"`
-	IsEdited        bool       `json:"is_edited"`
-	EditHistoryJSON string     `json:"edit_history_json"`
-	IsRecalled      bool       `json:"is_recalled"`
-	RecalledBy      string     `json:"recalled_by,omitempty"`
-	RecalledAt      *time.Time `json:"recalled_at,omitempty"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	ViewsCount      int        `json:"views_count"`
-	CommentCount    int        `json:"comment_count"`
-	LinkPreviewJSON string     `json:"link_preview_json,omitempty"`
-	TGMsgID         int        `json:"tg_msg_id,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
+	MessageID          string     `json:"message_id"`
+	ChannelID          string     `json:"channel_id"`
+	ChannelType        uint8      `json:"channel_type"`
+	ChannelName        string     `json:"channel_name,omitempty"`
+	TopicID            string     `json:"topic_id,omitempty"`
+	FromUID            string     `json:"from_uid"`
+	FromNickname       string     `json:"from_nickname,omitempty"`
+	FromUsername       string     `json:"from_username,omitempty"`
+	MsgType            int        `json:"msg_type"`
+	PayloadJSON        string     `json:"payload_json"`
+	IsEdited           bool       `json:"is_edited"`
+	EditHistoryJSON    string     `json:"edit_history_json"`
+	IsRecalled         bool       `json:"is_recalled"`
+	RecalledBy         string     `json:"recalled_by,omitempty"`
+	RecalledByNickname string     `json:"recalled_by_nickname,omitempty"`
+	RecalledByUsername string     `json:"recalled_by_username,omitempty"`
+	RecalledAt         *time.Time `json:"recalled_at,omitempty"`
+	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
+	ViewsCount         int        `json:"views_count"`
+	CommentCount       int        `json:"comment_count"`
+	LinkPreviewJSON    string     `json:"link_preview_json,omitempty"`
+	TGMsgID            int        `json:"tg_msg_id,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
 }
 
 type ChannelComment struct {
@@ -777,15 +850,20 @@ type LinkPreview struct {
 }
 
 type AdminAuditLog struct {
-	ID            int64     `json:"id"`
-	AdminUID      string    `json:"admin_uid"`
-	AdminUsername string    `json:"admin_username"`
-	Action        string    `json:"action"`
-	TargetType    string    `json:"target_type"`
-	TargetID      string    `json:"target_id"`
-	Detail        string    `json:"detail"`
-	IPAddr        string    `json:"ip_addr"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID             int64     `json:"id"`
+	AdminUID       string    `json:"admin_uid"`
+	AdminUsername  string    `json:"admin_username"`
+	ActorNickname  string    `json:"actor_nickname,omitempty"`
+	ActorUsername  string    `json:"actor_username,omitempty"`
+	Action         string    `json:"action"`
+	TargetType     string    `json:"target_type"`
+	TargetID       string    `json:"target_id"`
+	TargetNickname string    `json:"target_nickname,omitempty"`
+	TargetUsername string    `json:"target_username,omitempty"`
+	TargetName     string    `json:"target_name,omitempty"`
+	Detail         string    `json:"detail"`
+	IPAddr         string    `json:"ip_addr"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type DailyMetric struct {
@@ -1001,22 +1079,37 @@ type ChatlistInvite struct {
 }
 
 type UserStory struct {
-	StoryID    string    `json:"story_id"`
-	UserUID    string    `json:"user_uid"`
-	Username   string    `json:"username,omitempty"`
-	Nickname   string    `json:"nickname,omitempty"`
-	AvatarURL  string    `json:"avatar_url,omitempty"`
-	MediaURL   string    `json:"media_url"`
-	MediaType  string    `json:"media_type"` // photo | video
-	ThumbURL   string    `json:"thumb_url,omitempty"`
-	Caption    string    `json:"caption,omitempty"`
-	Privacy    string    `json:"privacy"` // everybody | contacts | close_friends
-	IsPinned   bool      `json:"is_pinned"`
-	ViewsCount int       `json:"views_count"`
-	ViewedByMe bool      `json:"viewed_by_me,omitempty"`
-	MyReaction string    `json:"my_reaction,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	StoryID        string     `json:"story_id"`
+	StoryIntID     int        `json:"story_int_id,omitempty"`
+	UserUID        string     `json:"user_uid"`
+	Username       string     `json:"username,omitempty"`
+	Nickname       string     `json:"nickname,omitempty"`
+	AvatarURL      string     `json:"avatar_url,omitempty"`
+	MediaURL       string     `json:"media_url"`
+	MediaFileID    string     `json:"media_file_id,omitempty"`
+	MediaType      string     `json:"media_type"` // photo | video
+	ThumbURL       string     `json:"thumb_url,omitempty"`
+	ThumbFileID    string     `json:"thumb_file_id,omitempty"`
+	PosterURL      string     `json:"poster_url,omitempty"`
+	DurationMS     int        `json:"duration_ms,omitempty"`
+	Width          int        `json:"width,omitempty"`
+	Height         int        `json:"height,omitempty"`
+	NoForwards     bool       `json:"noforwards"`
+	Caption        string     `json:"caption,omitempty"`
+	EntitiesJSON   string     `json:"entities_json,omitempty"`
+	Privacy        string     `json:"privacy"` // everybody | contacts | close_friends | selected
+	AllowUserIDs   []string   `json:"allow_user_ids,omitempty"`
+	BlockUserIDs   []string   `json:"block_user_ids,omitempty"`
+	IsPinned       bool       `json:"is_pinned"`
+	IsEdited       bool       `json:"is_edited,omitempty"`
+	EditedAt       *time.Time `json:"edited_at,omitempty"`
+	ViewsCount     int        `json:"views_count"`
+	ReactionsCount int        `json:"reactions_count"`
+	ViewedByMe     bool       `json:"viewed_by_me,omitempty"`
+	MyReaction     string     `json:"my_reaction,omitempty"`
+	IsExpired      bool       `json:"is_expired"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
 }
 
 type StoryViewer struct {
@@ -1110,16 +1203,20 @@ type MTProtoAuthKey struct {
 
 // ChannelAdminLog records group/channel administrative actions served via channels.getAdminLog.
 type ChannelAdminLog struct {
-	ID          int64     `json:"id"`
-	GroupID     string    `json:"group_id"`
-	ActorUID    string    `json:"actor_uid"`
-	Action      string    `json:"action"` // delete_message | edit_message | kick | ban | pin | unpin | change_title | change_about | change_photo | toggle_forum | edit_admin
-	TargetUID   string    `json:"target_uid,omitempty"`
-	MessageID   string    `json:"message_id,omitempty"`
-	PrevValue   string    `json:"prev_value,omitempty"`
-	NewValue    string    `json:"new_value,omitempty"`
-	PayloadJSON string    `json:"payload_json,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID             int64     `json:"id"`
+	GroupID        string    `json:"group_id"`
+	ActorUID       string    `json:"actor_uid"`
+	ActorNickname  string    `json:"actor_nickname,omitempty"`
+	ActorUsername  string    `json:"actor_username,omitempty"`
+	Action         string    `json:"action"` // delete_message | edit_message | kick | ban | pin | unpin | change_title | change_about | change_photo | toggle_forum | edit_admin
+	TargetUID      string    `json:"target_uid,omitempty"`
+	TargetNickname string    `json:"target_nickname,omitempty"`
+	TargetUsername string    `json:"target_username,omitempty"`
+	MessageID      string    `json:"message_id,omitempty"`
+	PrevValue      string    `json:"prev_value,omitempty"`
+	NewValue       string    `json:"new_value,omitempty"`
+	PayloadJSON    string    `json:"payload_json,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // MiniAppPkgVersion records an immutable uploaded static bundle version for a hosted Mini App.

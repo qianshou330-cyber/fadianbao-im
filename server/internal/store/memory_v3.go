@@ -930,7 +930,7 @@ func (m *MemoryStore) DeleteUnreferencedMediaFiles(_ context.Context, fileIDs []
 		}
 		if !stillUsed {
 			for _, st := range m.stories {
-				if st != nil && (strings.Contains(st.MediaURL, fid) || strings.Contains(st.ThumbURL, fid)) {
+				if st != nil && (st.MediaFileID == fid || st.ThumbFileID == fid || strings.Contains(st.MediaURL, fid) || strings.Contains(st.ThumbURL, fid)) {
 					stillUsed = true
 					break
 				}

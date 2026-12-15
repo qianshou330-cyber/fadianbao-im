@@ -80,6 +80,7 @@ import {
   mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
   mediaUrlRegistry,
+  parseServerBannedRights,
   registerDirectStreamUrl,
   registerMediaUrl,
   resolveVideoAvatarUrl,
@@ -155,8 +156,39 @@ function buildPeerSettingsForUid(uid: string | undefined) {
   return fdbClient.buildPeerSettings(uid);
 }
 
+function serializeBannedRights(rights?: Record<string, any>): Record<string, any> {
+  if (!rights || typeof rights !== 'object') return {};
+  const out: Record<string, any> = {
+    view_messages: Boolean(rights.viewMessages),
+    send_messages: Boolean(rights.sendMessages),
+    send_plain: Boolean(rights.sendPlain),
+    send_media: Boolean(rights.sendMedia),
+    send_photos: Boolean(rights.sendPhotos),
+    send_videos: Boolean(rights.sendVideos),
+    send_roundvideos: Boolean(rights.sendRoundvideos),
+    send_audios: Boolean(rights.sendAudios),
+    send_voices: Boolean(rights.sendVoices),
+    send_docs: Boolean(rights.sendDocs),
+    send_stickers: Boolean(rights.sendStickers),
+    send_gifs: Boolean(rights.sendGifs),
+    send_games: Boolean(rights.sendGames),
+    send_inline: Boolean(rights.sendInline),
+    embed_links: Boolean(rights.embedLinks),
+    send_polls: Boolean(rights.sendPolls),
+    change_info: Boolean(rights.changeInfo),
+    invite_users: Boolean(rights.inviteUsers),
+    pin_messages: Boolean(rights.pinMessages),
+    manage_topics: Boolean(rights.manageTopics),
+  };
+  if (typeof rights.untilDate === 'number' && Number.isFinite(rights.untilDate) && rights.untilDate > 0) {
+    out.until_date = Math.floor(rights.untilDate);
+  }
+  return out;
+}
+
 function buildDefaultAppConfig() {
   const allowStories = fdbFeatureFlags.isAllowed('allow_stories');
+  const storyDailyLimit = Math.max(1, fdbFeatureFlags.getStoryDailyLimit());
   return {
     hash: 2,
     emojiSounds: {},
@@ -247,6 +279,11 @@ function buildDefaultAppConfig() {
       recommendedChannels: [100, 100],
       savedDialogsPinned: [100, 100],
       moreAccounts: [6, 6],
+      storyCaptionLength: [2048, 2048],
+      storiesExpiring: [50, 100],
+      storiesWeekly: [storyDailyLimit * 7, storyDailyLimit * 7],
+      storiesMonthly: [storyDailyLimit * 30, storyDailyLimit * 30],
+      storySuggestedReactions: [5, 5],
     },
   };
 }
@@ -557,7 +594,7 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: 0,
-        version: 464,
+        version: 467,
         strings: langCode === 'en' ? {} : ZH_HANS_STRINGS,
         keysToRemove: [],
       };
@@ -568,8 +605,8 @@ export async function dispatchFdbMethod(
       return {
         langCode,
         fromVersion: fromV,
-        version: 464,
-        strings: (langCode !== 'en' && fromV < 464) ? ZH_HANS_STRINGS : {},
+        version: 467,
+        strings: (langCode !== 'en' && fromV < 467) ? ZH_HANS_STRINGS : {},
         keysToRemove: [],
       };
     }
@@ -980,11 +1017,17 @@ export async function dispatchFdbMethod(
               user: mapped.user,
               fullInfo: mapped.fullInfo,
             });
+            const memberBannedRights = parseServerBannedRights(
+              (m as any).banned_rights ?? m.banned_rights_json,
+              m.is_muted,
+              m.banned_until,
+            );
             return {
               userId: mapped.user.id,
               isOwner: (m.role === 'owner' || m.uid === g.owner_uid ? true : undefined) as true | undefined,
               isAdmin: (m.role === 'owner' || m.role === 'admin' ? true : undefined) as true | undefined,
               rank: m.title || g.member_titles?.[m.uid],
+              ...(memberBannedRights ? { bannedRights: memberBannedRights } : {}),
             };
           });
           if (allowViewMembers && pageMembers.length > 0) {
@@ -1095,11 +1138,17 @@ export async function dispatchFdbMethod(
         const mapped = mapGoUserToApiUser(goU, fdbClient.currentUser?.uid);
         users.push(mapped.user);
         userStatusesById[mapped.user.id] = mapped.status;
+        const memberBannedRights = parseServerBannedRights(
+          (m as any).banned_rights ?? m.banned_rights_json,
+          m.is_muted,
+          m.banned_until,
+        );
         return {
           userId: mapped.user.id,
           isOwner: m.role === 'owner' ? true : undefined,
           isAdmin: m.role === 'owner' || m.role === 'admin' ? true : undefined,
           rank: m.title,
+          ...(memberBannedRights ? { bannedRights: memberBannedRights } : {}),
         };
       });
       return { members, users, userStatusesById };
@@ -1196,6 +1245,19 @@ export async function dispatchFdbMethod(
 
       const mapped = mapGoUserToApiUser(merged, fdbClient.currentUser?.uid);
       mapped.fullInfo.settings = buildPeerSettingsForUid(uid);
+      if (typeof remote?.has_pinned_stories === 'boolean') {
+        mapped.fullInfo.hasPinnedStories = remote.has_pinned_stories;
+      } else if (fdbFeatureFlags.isAllowed('allow_stories')) {
+        const peerStoriesRes = await fdbClient.apiFetch<{ stories?: any[] }>(
+          `/api/v1/stories/peer/${encodeURIComponent(uid)}`,
+        ).catch(() => undefined);
+        if (Array.isArray(peerStoriesRes?.stories)) {
+          mapped.fullInfo.hasPinnedStories = peerStoriesRes.stories.some((st) => Boolean(st?.is_pinned));
+          if (peerStoriesRes.stories.length > 0) {
+            mapped.user.hasStories = true;
+          }
+        }
+      }
       const chat = mapGoUserToPrivateChat(merged, fdbClient.currentUser?.uid);
       fdbClient.emit({
         '@type': 'updateUser',
@@ -1942,15 +2004,33 @@ export async function dispatchFdbMethod(
     case 'updateChatDefaultBannedRights': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       if (groupId) {
-        const isMutedAll = Boolean(p?.bannedRights?.sendMessages || p?.bannedRights?.sendPlain);
+        const serializedRights = serializeBannedRights(p?.bannedRights);
+        const isMutedAll = Boolean(serializedRights.send_messages || serializedRights.send_plain);
         const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
           method: 'PATCH',
-          body: JSON.stringify({ is_muted_all: isMutedAll }),
+          body: JSON.stringify({
+            is_muted_all: isMutedAll,
+            default_banned_rights: serializedRights,
+          }),
         });
         if (res?.group) {
-          fdbClient.groupsById.set(groupId, res.group);
-          const { chat } = mapGoGroupToApiChat(res.group, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+          const mergedGroup: GoGroup = {
+            ...res.group,
+            default_banned_rights: res.group.default_banned_rights ?? serializedRights,
+          };
+          fdbClient.groupsById.set(groupId, mergedGroup);
+          const { chat, fullInfo } = mapGoGroupToApiChat(mergedGroup, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
           fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+          fdbClient.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+        } else {
+          const cached = fdbClient.groupsById.get(groupId);
+          if (cached) {
+            cached.is_muted_all = isMutedAll;
+            cached.default_banned_rights = serializedRights;
+            cached.default_banned_rights_json = JSON.stringify(serializedRights);
+            const { chat } = mapGoGroupToApiChat(cached, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+            fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+          }
         }
       }
       return true;
@@ -1958,15 +2038,60 @@ export async function dispatchFdbMethod(
 
     case 'updateChatMemberBannedRights': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
-      const targetUid = p?.user ? tgIdToGoUserId(p.user.id) : undefined;
+      const targetPeer = p?.peer || p?.user;
+      const targetUid = targetPeer?.id ? tgIdToGoUserId(targetPeer.id) : undefined;
       if (groupId && targetUid) {
-        const isMuted = Boolean(p?.bannedRights?.sendMessages || p?.bannedRights?.sendPlain);
+        const serializedRights = serializeBannedRights(p?.bannedRights);
+        const isMuted = Boolean(serializedRights.send_messages || serializedRights.send_plain);
+        const untilDateRaw = p?.untilDate ?? p?.bannedRights?.untilDate;
+        const untilDate = typeof untilDateRaw === 'number' && Number.isFinite(untilDateRaw) && untilDateRaw > 0
+          ? Math.floor(untilDateRaw)
+          : 0;
         await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(targetUid)}`, {
           method: 'PATCH',
-          body: JSON.stringify({ is_muted: isMuted }),
+          body: JSON.stringify({
+            is_muted: isMuted,
+            banned_rights: serializedRights,
+            until_date: untilDate,
+          }),
         });
       }
       return true;
+    }
+
+    case 'toggleSlowMode': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id);
+      if (!groupId) return false;
+      const rawSeconds = Number(p?.seconds ?? 0);
+      const seconds = Number.isFinite(rawSeconds) ? Math.max(0, Math.min(3600, Math.round(rawSeconds))) : 0;
+      const res = await fdbClient.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(groupId)}/settings`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          slow_mode_seconds: seconds,
+          slow_mode_sec: seconds,
+        }),
+      });
+      const baseGroup = res?.group || fdbClient.groupsById.get(groupId);
+      if (baseGroup) {
+        const nextGroup: GoGroup = { ...baseGroup, slow_mode_sec: seconds };
+        fdbClient.groupsById.set(groupId, nextGroup);
+        const { chat, fullInfo } = mapGoGroupToApiChat(nextGroup, fdbClient.currentUser?.uid, fdbClient.currentUser?.role);
+        fdbClient.emit({ '@type': 'updateChat', id: chat.id, chat });
+        fdbClient.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+      }
+      return true;
+    }
+
+    case 'fetchChannelAdminLog': {
+      const groupId = tgIdToGoGroupId(p?.chat?.id || p?.chatId);
+      if (!groupId) return { events: [] };
+      const limit = Math.max(1, Math.min(100, Number(p?.limit || 50)));
+      const offset = Math.max(0, Number(p?.offset || 0));
+      const q = String(p?.q || p?.query || '').trim();
+      const url = `/api/v1/groups/${encodeURIComponent(groupId)}/admin-log?limit=${limit}&offset=${offset}`
+        + (q ? `&q=${encodeURIComponent(q)}` : '');
+      const res = await fdbClient.apiFetch<{ events?: any[] }>(url).catch(() => ({ events: [] }));
+      return { events: Array.isArray(res?.events) ? res.events : [] };
     }
 
     case 'editChatParticipantRank': {

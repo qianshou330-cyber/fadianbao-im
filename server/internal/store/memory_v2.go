@@ -142,11 +142,16 @@ func (m *MemoryStore) VotePoll(_ context.Context, pollID, userUID string, option
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if p.IsClosed {
-		return m.computePollLocked(pollID)
+	if p.IsClosed || (p.CloseDate != nil && !p.CloseDate.IsZero() && time.Now().After(*p.CloseDate)) {
+		out, _ := m.computePollLocked(pollID)
+		return out, ErrPollClosed
 	}
 	if m.pollVotes[pollID] == nil {
 		m.pollVotes[pollID] = make(map[string][]int)
+	}
+	if p.IsQuiz && len(m.pollVotes[pollID][userUID]) > 0 {
+		out, _ := m.computePollLocked(pollID)
+		return out, ErrPollRevoteNotAllowed
 	}
 	if len(optionIndices) == 0 {
 		delete(m.pollVotes[pollID], userUID)

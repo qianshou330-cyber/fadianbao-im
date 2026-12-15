@@ -152,8 +152,8 @@ func TestRound13CDNHeadersRawFaststartAndPreTranscodeCache(t *testing.T) {
 	}
 	var pub map[string]any
 	_ = json.Unmarshal(pubRec.Body.Bytes(), &pub)
-	if pub["version"] != "4.6.6" {
-		t.Fatalf("expected version 4.6.6, got %v", pub["version"])
+	if pub["version"] != "4.6.7" {
+		t.Fatalf("expected version 4.6.7, got %v", pub["version"])
 	}
 }
 

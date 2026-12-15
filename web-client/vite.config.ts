@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.6';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.7';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.6：统一跨端自有数字 ID、修复全局搜索陌生人渲染空白与精确用户名解析、修复首聊上榜置顶与单向联系人加删同步刷新、macOS Safari/WKWebView 中文 IME 防误发、语音波形兼容解码、编辑媒体说明防丢附件、断网重连补洞及名片二维码隐私加固',
+          changelog: 'v4.6.7：商用激活「我的动态」全链路（顶部 0 动态可见、默认防保存、30s 视频裁剪与每日配额、真实访客与浏览统计、置顶与实时同步）、双入口本地选图识别二维码加好友、补齐高频中文汉化与动画性能页面、群 13 项细粒度权限与慢速模式、大文件断点重试退避、WebRTC 5 秒 ICE 重连宽限及断网补洞硬删除清理',
         }, null, 2),
       });
     },

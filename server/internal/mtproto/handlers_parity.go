@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
@@ -354,66 +358,566 @@ func (g *Gateway) mapForumTopic(ctx context.Context, t models.ForumTopic, grp *m
 	return ft
 }
 
-func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerUID string) *tg.StoryItem {
-	storyIntID := g.idMap.MsgID(st.StoryID)
-	dcID := g.dcFromCtx(ctx)
-	var media tg.MessageMediaClass = &tg.MessageMediaEmpty{}
+func (g *Gateway) resolveStoryMediaFile(ctx context.Context, st models.UserStory) *models.MediaFile {
+	if g.store == nil {
+		return nil
+	}
+	if fid := strings.TrimSpace(st.MediaFileID); fid != "" {
+		if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+			return mf
+		}
+	}
 	if fid := extractMediaFileIDFromURL(st.MediaURL); fid != "" {
 		if mf, err := g.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
-			if st.MediaType == "video" || strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
-				did := g.idMap.FileID(mf.FileID)
-				w, h := mf.Width, mf.Height
-				if w <= 0 || h <= 0 {
-					w, h = 720, 1280
+			return mf
+		}
+	}
+	if idx := strings.Index(st.MediaURL, "/oss-media/"); idx >= 0 {
+		key := st.MediaURL[idx+len("/oss-media/"):]
+		if q := strings.IndexAny(key, "?#"); q >= 0 {
+			key = key[:q]
+		}
+		key = strings.TrimLeft(strings.TrimSpace(key), "/")
+		if key != "" {
+			if mf, err := g.store.GetMediaFileByStorageKey(ctx, key); err == nil && mf != nil {
+				return mf
+			}
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) effectiveStoryNoForwards(ctx context.Context, st models.UserStory, viewerUID string) bool {
+	if st.NoForwards {
+		return true
+	}
+	if g.store == nil {
+		return false
+	}
+	settings, err := g.store.GetSettings(ctx)
+	if err != nil {
+		return false
+	}
+	if !settings.Features.GlobalProtectContent && settings.Features.AllowMediaDownload {
+		return false
+	}
+	if viewerUID != "" && settings.AdminBypassFlags {
+		if u, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Gateway) canViewerSeeStory(ctx context.Context, st *models.UserStory, viewerUID string) bool {
+	if st == nil || viewerUID == "" || g.store == nil {
+		return false
+	}
+	if st.UserUID == viewerUID {
+		return true
+	}
+	viewerIsAdmin := false
+	if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil && models.IsAdminRole(u.Role) {
+		viewerIsAdmin = true
+	}
+	if !viewerIsAdmin && !st.IsPinned && !st.ExpiresAt.After(time.Now()) {
+		return false
+	}
+	ownerHasViewer := g.store.HasContact(ctx, st.UserUID, viewerUID)
+	isBlocked := g.store.IsBlocked(ctx, st.UserUID, viewerUID)
+	return store.CanViewerSeeStory(st, viewerUID, viewerIsAdmin, ownerHasViewer, isBlocked)
+}
+
+func (g *Gateway) parseStoryPrivacyRules(ctx context.Context, me *models.User, rules []tg.InputPrivacyRuleClass) (string, []string, []string) {
+	privacy := "everybody"
+	hasExplicitBase := false
+	allowSet := make(map[string]struct{})
+	blockSet := make(map[string]struct{})
+	allowUIDs := make([]string, 0)
+	blockUIDs := make([]string, 0)
+	addUID := func(dst *[]string, seen map[string]struct{}, uid string) {
+		if uid == "" || uid == me.UID {
+			return
+		}
+		if _, dup := seen[uid]; dup {
+			return
+		}
+		seen[uid] = struct{}{}
+		*dst = append(*dst, uid)
+	}
+	resolveInputUsers := func(users []tg.InputUserClass) []string {
+		out := make([]string, 0, len(users))
+		for _, iu := range users {
+			switch v := iu.(type) {
+			case *tg.InputUser:
+				if uid := g.idMap.ResolveUserUID(ctx, g.store, v.UserID); uid != "" {
+					out = append(out, uid)
 				}
-				mDoc := &tg.MessageMediaDocument{
-					Document: &tg.Document{
-						ID:            did,
-						AccessHash:    g.idMap.AccessHash("doc", did),
-						FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
-						Date:          int(mf.CreatedAt.Unix()),
-						MimeType:      mf.MimeType,
-						Size:          mf.SizeBytes,
-						DCID:          dcID,
-						Attributes: []tg.DocumentAttributeClass{
-							&tg.DocumentAttributeFilename{FileName: mf.FileName},
-							&tg.DocumentAttributeVideo{SupportsStreaming: true, Duration: 10, W: w, H: h},
-						},
-					},
+			case *tg.InputUserSelf:
+				out = append(out, me.UID)
+			}
+		}
+		return out
+	}
+	for _, pr := range rules {
+		switch v := pr.(type) {
+		case *tg.InputPrivacyValueAllowAll:
+			privacy = "everybody"
+			hasExplicitBase = true
+		case *tg.InputPrivacyValueAllowContacts:
+			privacy = "contacts"
+			hasExplicitBase = true
+		case *tg.InputPrivacyValueAllowCloseFriends:
+			privacy = "close_friends"
+			hasExplicitBase = true
+		case *tg.InputPrivacyValueAllowUsers:
+			for _, uid := range resolveInputUsers(v.Users) {
+				addUID(&allowUIDs, allowSet, uid)
+			}
+			if !hasExplicitBase {
+				privacy = "selected"
+			}
+		case *tg.InputPrivacyValueDisallowUsers:
+			for _, uid := range resolveInputUsers(v.Users) {
+				addUID(&blockUIDs, blockSet, uid)
+			}
+		case *tg.InputPrivacyValueDisallowAll:
+			if !hasExplicitBase {
+				privacy = "selected"
+			}
+		}
+	}
+	return privacy, allowUIDs, blockUIDs
+}
+
+type committedStoryMedia struct {
+	MediaFileID string
+	ThumbFileID string
+	MediaURL    string
+	ThumbURL    string
+	MediaType   string
+	DurationMS  int
+	Width       int
+	Height      int
+}
+
+func (g *Gateway) commitStoryMediaInput(ctx context.Context, me *models.User, mediaIn tg.InputMediaClass, maxVideoSec int) (*committedStoryMedia, error) {
+	res := &committedStoryMedia{MediaType: "photo"}
+	switch m := mediaIn.(type) {
+	case *tg.InputMediaUploadedPhoto:
+		mf, w, h, err := g.commitInputFile(ctx, me.UID, m.File, "image", "image/jpeg")
+		if err != nil || mf == nil {
+			return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+		}
+		_ = g.idMap.FileID(mf.FileID)
+		res.MediaFileID = mf.FileID
+		res.MediaURL = "/api/v1/media/" + mf.FileID
+		res.MediaType = "photo"
+		if w > 0 {
+			res.Width = w
+		} else {
+			res.Width = mf.Width
+		}
+		if h > 0 {
+			res.Height = h
+		} else {
+			res.Height = mf.Height
+		}
+	case *tg.InputMediaUploadedDocument:
+		kind := "image"
+		if strings.HasPrefix(strings.ToLower(m.MimeType), "video/") {
+			kind = "video"
+			res.MediaType = "video"
+		}
+		for _, a := range m.Attributes {
+			if va, ok := a.(*tg.DocumentAttributeVideo); ok {
+				kind = "video"
+				res.MediaType = "video"
+				if va.Duration > 0 {
+					res.DurationMS = int(math.Round(va.Duration * 1000))
 				}
-				mDoc.SetVideo(true)
-				media = mDoc
+				if va.W > 0 {
+					res.Width = va.W
+				}
+				if va.H > 0 {
+					res.Height = va.H
+				}
+			}
+		}
+		if res.MediaType == "video" && maxVideoSec > 0 && res.DurationMS > maxVideoSec*1000+999 {
+			return nil, tgerr.New(400, "VIDEO_TOO_LONG")
+		}
+		thumbIn, _ := m.GetThumb()
+		mf, w, h, err := g.commitInputFileWithThumb(ctx, me.UID, m.File, thumbIn, kind, m.MimeType)
+		if err != nil || mf == nil {
+			return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+		}
+		_ = g.idMap.FileID(mf.FileID)
+		res.MediaFileID = mf.FileID
+		res.MediaURL = "/api/v1/media/" + mf.FileID
+		if res.DurationMS <= 0 && mf.DurationMS > 0 {
+			res.DurationMS = mf.DurationMS
+		}
+		if res.MediaType == "video" && maxVideoSec > 0 && res.DurationMS > maxVideoSec*1000+999 {
+			return nil, tgerr.New(400, "VIDEO_TOO_LONG")
+		}
+		if res.Width <= 0 {
+			if w > 0 {
+				res.Width = w
 			} else {
-				pid := g.idMap.FileID(mf.FileID)
-				w, h := mf.Width, mf.Height
-				if w <= 0 || h <= 0 {
-					w, h = g.getMediaDims(mf.FileID)
+				res.Width = mf.Width
+			}
+		}
+		if res.Height <= 0 {
+			if h > 0 {
+				res.Height = h
+			} else {
+				res.Height = mf.Height
+			}
+		}
+		if mf.PosterKey != "" || mf.ThumbKey != "" {
+			res.ThumbFileID = mf.FileID
+			res.ThumbURL = "/api/v1/media/" + mf.FileID + "/poster"
+		}
+	case *tg.InputMediaPhoto:
+		ip, ok := m.ID.(*tg.InputPhoto)
+		if !ok || ip.ID == 0 || ip.AccessHash != g.idMap.AccessHash("photo", ip.ID) {
+			return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+		}
+		goFID := g.idMap.ResolveGoFileID(ip.ID)
+		if goFID == "" {
+			return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+		}
+		mf, err := g.store.GetMediaFile(ctx, goFID)
+		if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
+			return nil, tgerr.New(403, "STORY_MEDIA_INVALID")
+		}
+		res.MediaFileID = goFID
+		res.MediaURL = "/api/v1/media/" + goFID
+		res.MediaType = "photo"
+		res.Width = mf.Width
+		res.Height = mf.Height
+	case *tg.InputMediaDocument:
+		idoc, ok := m.ID.(*tg.InputDocument)
+		if !ok || idoc.ID == 0 || idoc.AccessHash != g.idMap.AccessHash("doc", idoc.ID) {
+			return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+		}
+		goFID := g.idMap.ResolveGoFileID(idoc.ID)
+		if goFID == "" {
+			return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+		}
+		mf, err := g.store.GetMediaFile(ctx, goFID)
+		if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
+			return nil, tgerr.New(403, "STORY_MEDIA_INVALID")
+		}
+		res.MediaFileID = goFID
+		res.MediaURL = "/api/v1/media/" + goFID
+		if strings.HasPrefix(strings.ToLower(mf.MimeType), "image/") {
+			res.MediaType = "photo"
+		} else {
+			res.MediaType = "video"
+		}
+		res.DurationMS = mf.DurationMS
+		if res.MediaType == "video" && maxVideoSec > 0 && res.DurationMS > maxVideoSec*1000+999 {
+			return nil, tgerr.New(400, "VIDEO_TOO_LONG")
+		}
+		res.Width = mf.Width
+		res.Height = mf.Height
+		if mf.PosterKey != "" || mf.ThumbKey != "" {
+			res.ThumbFileID = mf.FileID
+			res.ThumbURL = "/api/v1/media/" + mf.FileID + "/poster"
+		}
+	default:
+		return nil, tgerr.New(400, "STORY_MEDIA_INVALID")
+	}
+	return res, nil
+}
+
+func (g *Gateway) buildStoryViews(ctx context.Context, st models.UserStory, viewerUID string, userMap map[int64]*tg.User) (tg.StoryViews, bool) {
+	isOwnerOrAdmin := st.UserUID == viewerUID
+	if !isOwnerOrAdmin && viewerUID != "" && g.store != nil {
+		if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil && models.IsAdminRole(u.Role) {
+			isOwnerOrAdmin = true
+		}
+	}
+	viewsCount := st.ViewsCount
+	reactCount := st.ReactionsCount
+	var recentViewers []int64
+	var rxCounts []tg.ReactionCount
+	if isOwnerOrAdmin && g.store != nil {
+		if viewers, err := g.store.ListStoryViewers(ctx, st.StoryID, 100); err == nil {
+			if len(viewers) > viewsCount {
+				viewsCount = len(viewers)
+			}
+			rxMap := make(map[string]int)
+			rxOrder := make([]string, 0)
+			countedReactions := 0
+			for _, v := range viewers {
+				if v.UID == "" {
+					continue
 				}
-				media = &tg.MessageMediaPhoto{
-					Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
+				tgUID := g.idMap.UserID(ctx, g.store, v.UID)
+				if len(recentViewers) < 3 && tgUID > 0 {
+					recentViewers = append(recentViewers, tgUID)
+					if userMap != nil {
+						if u, uErr := g.store.GetUserByUID(ctx, v.UID); uErr == nil && u != nil {
+							tu := g.mapUser(ctx, u, viewerUID, v.UID == viewerUID)
+							userMap[tu.ID] = tu
+						}
+					}
+				}
+				if em := strings.TrimSpace(v.Reaction); em != "" {
+					countedReactions++
+					if _, exists := rxMap[em]; !exists {
+						rxOrder = append(rxOrder, em)
+					}
+					rxMap[em]++
+				}
+			}
+			if countedReactions > reactCount {
+				reactCount = countedReactions
+			}
+			for _, em := range rxOrder {
+				rxCounts = append(rxCounts, tg.ReactionCount{
+					Reaction: &tg.ReactionEmoji{Emoticon: em},
+					Count:    rxMap[em],
+				})
+			}
+		}
+	}
+	if !isOwnerOrAdmin && viewsCount <= 0 && reactCount <= 0 {
+		return tg.StoryViews{}, false
+	}
+	sv := tg.StoryViews{
+		HasViewers: isOwnerOrAdmin && viewsCount > 0,
+		ViewsCount: viewsCount,
+	}
+	if reactCount > 0 {
+		sv.SetReactionsCount(reactCount)
+	}
+	if len(recentViewers) > 0 {
+		sv.SetRecentViewers(recentViewers)
+	}
+	if len(rxCounts) > 0 {
+		sv.SetReactions(rxCounts)
+	}
+	return sv, true
+}
+
+func (g *Gateway) fanoutStoryUpdate(ctx context.Context, exclude sessionKey, st *models.UserStory, action string, adminTakedown bool) {
+	if st == nil || g.store == nil {
+		return
+	}
+	storyIntID := g.idMap.MsgID(st.StoryID)
+	ownerTGID := g.idMap.UserID(ctx, g.store, st.UserUID)
+	ownerPeer := &tg.PeerUser{UserID: ownerTGID}
+	ownerUser, _ := g.store.GetUserByUID(ctx, st.UserUID)
+	now := int(time.Now().Unix())
+
+	targetSet := map[string]struct{}{st.UserUID: {}}
+	targets := []string{st.UserUID}
+	if contacts, err := g.store.ListContacts(ctx, st.UserUID); err == nil {
+		for _, c := range contacts {
+			if c.UID != "" {
+				if _, dup := targetSet[c.UID]; !dup {
+					targetSet[c.UID] = struct{}{}
+					targets = append(targets, c.UID)
 				}
 			}
 		}
 	}
+
+	if action == "deleted" {
+		mtTargets := targets
+		if adminTakedown {
+			mtTargets = nil
+		}
+		g.pushUpdatesToUsers(mtTargets, exclude, func(_ context.Context, _ string) tg.UpdatesClass {
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateStory{
+						Peer:  ownerPeer,
+						Story: &tg.StoryItemDeleted{ID: storyIntID},
+					},
+				},
+				Date: now,
+			}
+		})
+	} else {
+		g.pushUpdatesToUsers(targets, exclude, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			if viewerUID != st.UserUID && !g.canViewerSeeStory(sessCtx, st, viewerUID) {
+				return nil
+			}
+			var users []tg.UserClass
+			if ownerUser != nil {
+				users = []tg.UserClass{g.mapUser(sessCtx, ownerUser, viewerUID, viewerUID == st.UserUID)}
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateStory{
+						Peer:  ownerPeer,
+						Story: g.mapStoryItem(sessCtx, *st, viewerUID),
+					},
+				},
+				Users: users,
+				Date:  now,
+			}
+		})
+	}
+
+	if g.hub != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"action":         action,
+			"owner_uid":      st.UserUID,
+			"story_id":       st.StoryID,
+			"story_int_id":   storyIntID,
+			"origin":         "mtproto",
+			"admin_takedown": adminTakedown,
+		})
+		evt := wshub.Event{
+			Type:      "story.updated",
+			FromUID:   st.UserUID,
+			Payload:   payload,
+			Timestamp: time.Now().UnixMilli(),
+		}
+		if adminTakedown {
+			g.hub.BroadcastAll(evt)
+		} else {
+			wsTargets := make([]string, 0, len(targets))
+			for _, u := range targets {
+				if action == "deleted" || u == st.UserUID || g.canViewerSeeStory(ctx, st, u) {
+					wsTargets = append(wsTargets, u)
+				}
+			}
+			g.hub.PushToUIDs(wsTargets, evt)
+		}
+	}
+}
+
+func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerUID string) *tg.StoryItem {
+	storyIntID := g.idMap.MsgID(st.StoryID)
+	dcID := g.dcFromCtx(ctx)
+	var media tg.MessageMediaClass = &tg.MessageMediaEmpty{}
+	if mf := g.resolveStoryMediaFile(ctx, st); mf != nil {
+		if st.MediaType == "video" || strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+			did := g.idMap.FileID(mf.FileID)
+			w, h := st.Width, st.Height
+			if w <= 0 || h <= 0 {
+				w, h = mf.Width, mf.Height
+			}
+			if w <= 0 || h <= 0 {
+				w, h = 720, 1280
+			}
+			durSec := float64(st.DurationMS) / 1000.0
+			if durSec <= 0 && mf.DurationMS > 0 {
+				durSec = float64(mf.DurationMS) / 1000.0
+			}
+			if durSec <= 0 {
+				durSec = 10
+			}
+			fileRefVariant := "raw"
+			if mf.FastStartReady {
+				fileRefVariant = "faststart"
+			}
+			mimeType := strings.TrimSpace(mf.MimeType)
+			if mimeType == "" {
+				mimeType = "video/mp4"
+			}
+			doc := &tg.Document{
+				ID:            did,
+				AccessHash:    g.idMap.AccessHash("doc", did),
+				FileReference: g.buildCDNFileReference(mf.FileID, fileRefVariant),
+				Date:          int(mf.CreatedAt.Unix()),
+				MimeType:      mimeType,
+				Size:          mf.SizeBytes,
+				DCID:          dcID,
+				Attributes: []tg.DocumentAttributeClass{
+					&tg.DocumentAttributeFilename{FileName: mf.FileName},
+					&tg.DocumentAttributeVideo{
+						SupportsStreaming: mf.FastStartReady,
+						Duration:          durSec,
+						W:                 w,
+						H:                 h,
+					},
+				},
+			}
+			thumbs := g.buildThumbPhotoSizes(mf, w, h)
+			if len(thumbs) == 0 && st.ThumbFileID != "" && st.ThumbFileID != mf.FileID {
+				if tmf, tErr := g.store.GetMediaFile(ctx, st.ThumbFileID); tErr == nil && tmf != nil {
+					thumbs = g.buildThumbPhotoSizes(tmf, w, h)
+				}
+			}
+			if len(thumbs) > 0 {
+				doc.SetThumbs(thumbs)
+			}
+			mDoc := &tg.MessageMediaDocument{Document: doc}
+			mDoc.SetVideo(true)
+			media = mDoc
+		} else {
+			pid := g.idMap.FileID(mf.FileID)
+			w, h := st.Width, st.Height
+			if w <= 0 || h <= 0 {
+				w, h = mf.Width, mf.Height
+			}
+			if w <= 0 || h <= 0 {
+				w, h = g.getMediaDims(mf.FileID)
+			}
+			photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID)
+			if string(photo.FileReference) == "fdb" {
+				if ref := g.buildCDNFileReference(mf.FileID, "raw"); len(ref) > 3 {
+					photo.FileReference = ref
+				}
+			}
+			media = &tg.MessageMediaPhoto{Photo: photo}
+		}
+	}
+
 	var privacy []tg.PrivacyRuleClass
 	switch st.Privacy {
 	case "contacts":
-		privacy = []tg.PrivacyRuleClass{&tg.PrivacyValueAllowContacts{}}
+		privacy = append(privacy, &tg.PrivacyValueAllowContacts{})
 	case "close_friends":
-		privacy = []tg.PrivacyRuleClass{&tg.PrivacyValueAllowCloseFriends{}}
+		privacy = append(privacy, &tg.PrivacyValueAllowCloseFriends{})
+	case "selected":
+		allowTG := make([]int64, 0, len(st.AllowUserIDs))
+		for _, uid := range st.AllowUserIDs {
+			if id := g.idMap.UserID(ctx, g.store, uid); id > 0 {
+				allowTG = append(allowTG, id)
+			}
+		}
+		if len(allowTG) > 0 {
+			privacy = append(privacy, &tg.PrivacyValueAllowUsers{Users: allowTG})
+		} else {
+			privacy = append(privacy, &tg.PrivacyValueDisallowAll{})
+		}
 	default:
-		privacy = []tg.PrivacyRuleClass{&tg.PrivacyValueAllowAll{}}
+		privacy = append(privacy, &tg.PrivacyValueAllowAll{})
 	}
+	if len(st.BlockUserIDs) > 0 {
+		blockTG := make([]int64, 0, len(st.BlockUserIDs))
+		for _, uid := range st.BlockUserIDs {
+			if id := g.idMap.UserID(ctx, g.store, uid); id > 0 {
+				blockTG = append(blockTG, id)
+			}
+		}
+		if len(blockTG) > 0 {
+			privacy = append(privacy, &tg.PrivacyValueDisallowUsers{Users: blockTG})
+		}
+	}
+
 	item := &tg.StoryItem{
-		Pinned:        st.IsPinned,
-		Public:        st.Privacy == "everybody" || st.Privacy == "",
-		Contacts:      st.Privacy == "contacts",
-		CloseFriends:  st.Privacy == "close_friends",
-		Out:           st.UserUID == viewerUID,
-		ID:            storyIntID,
-		Date:          int(st.CreatedAt.Unix()),
-		ExpireDate:    int(st.ExpiresAt.Unix()),
-		Media:         media,
+		Pinned:           st.IsPinned,
+		Public:           st.Privacy == "everybody" || st.Privacy == "",
+		Contacts:         st.Privacy == "contacts",
+		CloseFriends:     st.Privacy == "close_friends",
+		SelectedContacts: st.Privacy == "selected",
+		Noforwards:       g.effectiveStoryNoForwards(ctx, st, viewerUID),
+		Edited:           st.IsEdited,
+		Out:              st.UserUID == viewerUID,
+		ID:               storyIntID,
+		Date:             int(st.CreatedAt.Unix()),
+		ExpireDate:       int(st.ExpiresAt.Unix()),
+		Media:            media,
 	}
 	if st.UserUID != "" {
 		item.SetFromID(&tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, st.UserUID)})
@@ -421,18 +925,22 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 	if strings.TrimSpace(st.Caption) != "" {
 		item.SetCaption(st.Caption)
 	}
+	if strings.TrimSpace(st.EntitiesJSON) != "" {
+		var rawEnts []any
+		if json.Unmarshal([]byte(st.EntitiesJSON), &rawEnts) == nil {
+			if ents := decodeMessageEntities(rawEnts); len(ents) > 0 {
+				item.SetEntities(ents)
+			}
+		}
+	}
 	if len(privacy) > 0 {
 		item.SetPrivacy(privacy)
 	}
-	if st.ViewsCount > 0 || st.UserUID == viewerUID {
-		sv := tg.StoryViews{
-			HasViewers: st.ViewsCount > 0,
-			ViewsCount: st.ViewsCount,
-		}
+	if sv, ok := g.buildStoryViews(ctx, st, viewerUID, nil); ok {
 		item.SetViews(sv)
 	}
-	if st.MyReaction != "" {
-		item.SetSentReaction(&tg.ReactionEmoji{Emoticon: st.MyReaction})
+	if strings.TrimSpace(st.MyReaction) != "" {
+		item.SetSentReaction(&tg.ReactionEmoji{Emoticon: strings.TrimSpace(st.MyReaction)})
 	}
 	return item
 }
@@ -1198,7 +1706,17 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
 			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
 		}
-		return &tg.StoriesCanSendStoryCount{CountRemains: 100}, true, nil
+		settings, _ := g.store.GetSettings(r.ctx)
+		dailyLimit := models.EffectiveStoryDailyLimit(settings)
+		if models.IsAdminRole(me.Role) && settings.AdminBypassFlags {
+			return &tg.StoriesCanSendStoryCount{CountRemains: dailyLimit}, true, nil
+		}
+		used, _ := g.store.CountUserStoriesSince(r.ctx, me.UID, time.Now().UTC().Add(-24*time.Hour))
+		remaining := dailyLimit - used
+		if remaining <= 0 {
+			return nil, true, tgerr.New(420, "STORIES_TOO_MUCH")
+		}
+		return &tg.StoriesCanSendStoryCount{CountRemains: remaining}, true, nil
 
 	case tg.StoriesSendStoryRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1212,95 +1730,69 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		mediaURL := ""
-		mediaType := "photo"
-		switch m := req.Media.(type) {
-		case *tg.InputMediaUploadedPhoto:
-			mf, _, _, err := g.commitInputFile(r.ctx, me.UID, m.File, "image", "image/jpeg")
-			if err != nil {
-				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
+		settings, _ := g.store.GetSettings(r.ctx)
+		isAdminBypass := models.IsAdminRole(me.Role) && settings.AdminBypassFlags
+		dailyLimit := models.EffectiveStoryDailyLimit(settings)
+		if !isAdminBypass {
+			used, _ := g.store.CountUserStoriesSince(r.ctx, me.UID, time.Now().UTC().Add(-24*time.Hour))
+			if used >= dailyLimit {
+				return nil, true, tgerr.New(420, "STORIES_TOO_MUCH")
 			}
-			_ = g.idMap.FileID(mf.FileID)
-			mediaURL = "/api/v1/media/" + mf.FileID
-			mediaType = "photo"
-		case *tg.InputMediaUploadedDocument:
-			kind := "image"
-			if strings.HasPrefix(strings.ToLower(m.MimeType), "video/") {
-				kind = "video"
-				mediaType = "video"
-			} else {
-				for _, a := range m.Attributes {
-					if _, ok := a.(*tg.DocumentAttributeVideo); ok {
-						kind = "video"
-						mediaType = "video"
-						break
-					}
-				}
-			}
-			mf, _, _, err := g.commitInputFile(r.ctx, me.UID, m.File, kind, m.MimeType)
-			if err != nil {
-				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
-			}
-			_ = g.idMap.FileID(mf.FileID)
-			mediaURL = "/api/v1/media/" + mf.FileID
-		case *tg.InputMediaPhoto:
-			ip, ok := m.ID.(*tg.InputPhoto)
-			if !ok || ip.ID == 0 || ip.AccessHash != g.idMap.AccessHash("photo", ip.ID) {
-				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
-			}
-			goFID := g.idMap.ResolveGoFileID(ip.ID)
-			if goFID == "" {
-				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
-			}
-			mf, err := g.store.GetMediaFile(r.ctx, goFID)
-			if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
-				return nil, true, tgerr.New(403, "STORY_MEDIA_INVALID")
-			}
-			mediaURL = "/api/v1/media/" + goFID
-		case *tg.InputMediaDocument:
-			idoc, ok := m.ID.(*tg.InputDocument)
-			if !ok || idoc.ID == 0 || idoc.AccessHash != g.idMap.AccessHash("doc", idoc.ID) {
-				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
-			}
-			goFID := g.idMap.ResolveGoFileID(idoc.ID)
-			if goFID == "" {
-				return nil, true, tgerr.New(400, "STORY_MEDIA_INVALID")
-			}
-			mf, err := g.store.GetMediaFile(r.ctx, goFID)
-			if err != nil || mf == nil || (mf.UploaderUID != me.UID && !models.IsAdminRole(me.Role)) {
-				return nil, true, tgerr.New(403, "STORY_MEDIA_INVALID")
-			}
-			mediaURL = "/api/v1/media/" + goFID
-			mediaType = "video"
 		}
-		privacy := "everybody"
-		for _, pr := range req.PrivacyRules {
-			switch pr.(type) {
-			case *tg.InputPrivacyValueAllowContacts:
-				privacy = "contacts"
-			case *tg.InputPrivacyValueAllowCloseFriends:
-				privacy = "close_friends"
+		caption := strings.TrimSpace(req.Caption)
+		if utf8.RuneCountInString(caption) > models.MaxStoryCaptionRunes {
+			return nil, true, tgerr.New(400, "STORY_CAPTION_TOO_LONG")
+		}
+		maxVideoSec := models.EffectiveStoryMaxVideoSec(settings)
+		committed, mediaErr := g.commitStoryMediaInput(r.ctx, me, req.Media, maxVideoSec)
+		if mediaErr != nil {
+			return nil, true, mediaErr
+		}
+		privacy, allowUIDs, blockUIDs := g.parseStoryPrivacyRules(r.ctx, me, req.PrivacyRules)
+		var entitiesJSON string
+		if ents, ok := req.GetEntities(); ok && len(ents) > 0 {
+			if raw, mErr := json.Marshal(encodeMessageEntities(ents)); mErr == nil {
+				entitiesJSON = string(raw)
 			}
 		}
 		periodSec := 86400
 		if p, ok := req.GetPeriod(); ok && p > 0 {
+			if p < 3600 {
+				p = 86400
+			} else if p > 48*3600 {
+				p = 48 * 3600
+			}
 			periodSec = p
 		}
+		forceNoForwards := !isAdminBypass && (settings.Features.GlobalProtectContent || !settings.Features.AllowMediaDownload)
+		noForwards := req.Noforwards || forceNoForwards
 		now := time.Now().UTC()
 		st := &models.UserStory{
-			StoryID:   "st_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
-			UserUID:   me.UID,
-			MediaURL:  mediaURL,
-			MediaType: mediaType,
-			Caption:   strings.TrimSpace(req.Caption),
-			Privacy:   privacy,
-			IsPinned:  req.Pinned,
-			CreatedAt: now,
-			ExpiresAt: now.Add(time.Duration(periodSec) * time.Second),
+			StoryID:      "st_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+			UserUID:      me.UID,
+			MediaURL:     committed.MediaURL,
+			MediaFileID:  committed.MediaFileID,
+			ThumbURL:     committed.ThumbURL,
+			ThumbFileID:  committed.ThumbFileID,
+			MediaType:    committed.MediaType,
+			DurationMS:   committed.DurationMS,
+			Width:        committed.Width,
+			Height:       committed.Height,
+			Caption:      caption,
+			Privacy:      privacy,
+			NoForwards:   noForwards,
+			EntitiesJSON: entitiesJSON,
+			AllowUserIDs: allowUIDs,
+			BlockUserIDs: blockUIDs,
+			IsPinned:     req.Pinned,
+			CreatedAt:    now,
+			ExpiresAt:    now.Add(time.Duration(periodSec) * time.Second),
 		}
 		if err := g.store.CreateStory(r.ctx, st); err != nil {
 			return nil, true, tgerr.New(500, "STORY_SEND_FAILED")
 		}
+		st.StoryIntID = g.idMap.MsgID(st.StoryID)
+		g.fanoutStoryUpdate(r.ctx, r.session.key(), st, "created", false)
 		meTG := g.mapUser(r.ctx, me, me.UID, true)
 		item := g.mapStoryItem(r.ctx, *st, me.UID)
 		return &tg.Updates{
@@ -1314,6 +1806,319 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Date:  int(now.Unix()),
 		}, true, nil
 
+	case tg.StoriesEditStoryRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
+		var req tg.StoriesEditStoryRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		goID := g.idMap.ResolveGoMsgID(req.ID)
+		if goID == "" {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		st, err := g.store.GetStory(r.ctx, goID)
+		if err != nil || st == nil {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		if st.UserUID != me.UID && !models.IsAdminRole(me.Role) {
+			return nil, true, tgerr.New(403, "STORY_NOT_FOUND")
+		}
+		settings, _ := g.store.GetSettings(r.ctx)
+		if capVal, ok := req.GetCaption(); ok {
+			trimmed := strings.TrimSpace(capVal)
+			if utf8.RuneCountInString(trimmed) > models.MaxStoryCaptionRunes {
+				return nil, true, tgerr.New(400, "STORY_CAPTION_TOO_LONG")
+			}
+			st.Caption = trimmed
+		}
+		if ents, ok := req.GetEntities(); ok {
+			if len(ents) == 0 {
+				st.EntitiesJSON = ""
+			} else if raw, mErr := json.Marshal(encodeMessageEntities(ents)); mErr == nil {
+				st.EntitiesJSON = string(raw)
+			}
+		}
+		if rules, ok := req.GetPrivacyRules(); ok {
+			privacy, allowUIDs, blockUIDs := g.parseStoryPrivacyRules(r.ctx, me, rules)
+			st.Privacy = privacy
+			st.AllowUserIDs = allowUIDs
+			st.BlockUserIDs = blockUIDs
+		}
+		if mediaIn, ok := req.GetMedia(); ok && mediaIn != nil {
+			committed, mediaErr := g.commitStoryMediaInput(r.ctx, me, mediaIn, models.EffectiveStoryMaxVideoSec(settings))
+			if mediaErr != nil {
+				return nil, true, mediaErr
+			}
+			st.MediaURL = committed.MediaURL
+			st.MediaFileID = committed.MediaFileID
+			st.ThumbURL = committed.ThumbURL
+			st.ThumbFileID = committed.ThumbFileID
+			st.MediaType = committed.MediaType
+			st.DurationMS = committed.DurationMS
+			st.Width = committed.Width
+			st.Height = committed.Height
+		}
+		now := time.Now().UTC()
+		st.IsEdited = true
+		st.EditedAt = &now
+		updated, err := g.store.UpdateStory(r.ctx, st)
+		if err != nil {
+			return nil, true, tgerr.New(500, "STORY_EDIT_FAILED")
+		}
+		if updated != nil {
+			st = updated
+		}
+		g.fanoutStoryUpdate(r.ctx, r.session.key(), st, "updated", false)
+		ownerUser := me
+		if st.UserUID != me.UID {
+			if ou, uErr := g.store.GetUserByUID(r.ctx, st.UserUID); uErr == nil && ou != nil {
+				ownerUser = ou
+			}
+		}
+		ownerTG := g.mapUser(r.ctx, ownerUser, me.UID, ownerUser.UID == me.UID)
+		item := g.mapStoryItem(r.ctx, *st, me.UID)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateStory{
+					Peer:  &tg.PeerUser{UserID: ownerTG.ID},
+					Story: item,
+				},
+			},
+			Users: []tg.UserClass{ownerTG},
+			Date:  int(now.Unix()),
+		}, true, nil
+
+	case tg.StoriesSendReactionRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_reactions") {
+			return nil, true, tgerr.New(403, "REACTIONS_DISABLED_BY_ADMIN")
+		}
+		var req tg.StoriesSendReactionRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		goID := g.idMap.ResolveGoMsgID(req.StoryID)
+		if goID == "" {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		st, err := g.store.GetStory(r.ctx, goID)
+		if err != nil || st == nil || st.UserUID != rp.TargetID {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		if !g.canViewerSeeStory(r.ctx, st, me.UID) {
+			return nil, true, tgerr.New(403, "STORY_NOT_FOUND")
+		}
+		emoji := ""
+		switch rx := req.Reaction.(type) {
+		case *tg.ReactionEmoji:
+			emoji = strings.TrimSpace(rx.Emoticon)
+		case *tg.ReactionCustomEmoji:
+			emoji = strconv.FormatInt(rx.DocumentID, 10)
+		case *tg.ReactionEmpty, nil:
+			emoji = ""
+		}
+		if err := g.store.ReactStory(r.ctx, goID, me.UID, emoji); err != nil {
+			return nil, true, tgerr.New(500, "STORY_REACT_FAILED")
+		}
+		fresh, fErr := g.store.GetStory(r.ctx, goID)
+		if fErr != nil || fresh == nil {
+			fresh = st
+		}
+		fresh.MyReaction = emoji
+		ownerTGID := g.idMap.UserID(r.ctx, g.store, fresh.UserUID)
+		ownerPeer := &tg.PeerUser{UserID: ownerTGID}
+		now := int(time.Now().Unix())
+		// Notify story owner & actor's other sessions + WS
+		notifyUIDs := []string{fresh.UserUID}
+		if me.UID != fresh.UserUID {
+			notifyUIDs = append(notifyUIDs, me.UID)
+		}
+		g.pushUpdatesToUsers(notifyUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			stCopy := *fresh
+			if viewerUID == me.UID {
+				stCopy.MyReaction = emoji
+			} else {
+				stCopy.MyReaction = ""
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateStory{
+						Peer:  ownerPeer,
+						Story: g.mapStoryItem(sessCtx, stCopy, viewerUID),
+					},
+				},
+				Date: now,
+			}
+		})
+		if g.hub != nil {
+			payload, _ := json.Marshal(map[string]any{
+				"action":       "reacted",
+				"owner_uid":    fresh.UserUID,
+				"story_id":     fresh.StoryID,
+				"story_int_id": g.idMap.MsgID(fresh.StoryID),
+				"origin":       "mtproto",
+			})
+			g.hub.PushToUIDs(notifyUIDs, wshub.Event{
+				Type:      "story.updated",
+				FromUID:   me.UID,
+				Payload:   payload,
+				Timestamp: time.Now().UnixMilli(),
+			})
+		}
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateStory{
+					Peer:  ownerPeer,
+					Story: g.mapStoryItem(r.ctx, *fresh, me.UID),
+				},
+			},
+			Date: now,
+		}, true, nil
+
+	case tg.StoriesGetStoriesByIDRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}, Users: []tg.UserClass{}}, true, nil
+		}
+		var req tg.StoriesGetStoriesByIDRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		targetUID := rp.TargetID
+		ids := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		items := make([]tg.StoryItemClass, 0, len(ids))
+		for _, sid := range ids {
+			goID := g.idMap.ResolveGoMsgID(sid)
+			if goID == "" {
+				continue
+			}
+			st, sErr := g.store.GetStory(r.ctx, goID)
+			if sErr != nil || st == nil || st.UserUID != targetUID {
+				continue
+			}
+			if !g.canViewerSeeStory(r.ctx, st, me.UID) {
+				continue
+			}
+			if viewers, vErr := g.store.ListStoryViewers(r.ctx, goID, 500); vErr == nil {
+				for _, v := range viewers {
+					if v.UID == me.UID {
+						st.ViewedByMe = true
+						st.MyReaction = v.Reaction
+						break
+					}
+				}
+			}
+			items = append(items, g.mapStoryItem(r.ctx, *st, me.UID))
+		}
+		var users []tg.UserClass
+		if u, uErr := g.store.GetUserByUID(r.ctx, targetUID); uErr == nil && u != nil {
+			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
+		}
+		return &tg.StoriesStories{
+			Count:   len(items),
+			Stories: items,
+			Users:   users,
+		}, true, nil
+
+	case tg.StoriesGetStoriesViewsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetStoriesViewsRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		targetUID := rp.TargetID
+		ids := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		views := make([]tg.StoryViews, 0, len(ids))
+		userMap := make(map[int64]*tg.User)
+		for _, sid := range ids {
+			goID := g.idMap.ResolveGoMsgID(sid)
+			if goID == "" {
+				views = append(views, tg.StoryViews{})
+				continue
+			}
+			st, sErr := g.store.GetStory(r.ctx, goID)
+			if sErr != nil || st == nil || st.UserUID != targetUID {
+				views = append(views, tg.StoryViews{})
+				continue
+			}
+			if st.UserUID != me.UID && !models.IsAdminRole(me.Role) {
+				views = append(views, tg.StoryViews{})
+				continue
+			}
+			sv, _ := g.buildStoryViews(r.ctx, *st, me.UID, userMap)
+			views = append(views, sv)
+		}
+		return &tg.StoriesStoryViews{
+			Views: views,
+			Users: mapValuesUsers(userMap),
+		}, true, nil
+
+	case tg.StoriesExportStoryLinkRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return nil, true, tgerr.New(403, "STORIES_DISABLED_BY_ADMIN")
+		}
+		var req tg.StoriesExportStoryLinkRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		goID := g.idMap.ResolveGoMsgID(req.ID)
+		if goID == "" {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		st, err := g.store.GetStory(r.ctx, goID)
+		if err != nil || st == nil || st.UserUID != rp.TargetID {
+			return nil, true, tgerr.New(400, "STORY_ID_INVALID")
+		}
+		if !g.canViewerSeeStory(r.ctx, st, me.UID) {
+			return nil, true, tgerr.New(403, "STORY_NOT_FOUND")
+		}
+		handle := st.UserUID
+		if owner, uErr := g.store.GetUserByUID(r.ctx, st.UserUID); uErr == nil && owner != nil && strings.TrimSpace(owner.Username) != "" {
+			handle = strings.TrimSpace(owner.Username)
+		}
+		storyIntID := g.idMap.MsgID(st.StoryID)
+		return &tg.ExportedStoryLink{
+			Link: fmt.Sprintf("https://aiwl2027.com/u/%s/s/%d", handle, storyIntID),
+		}, true, nil
+
 	case tg.StoriesDeleteStoriesRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
@@ -1323,12 +2128,25 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		deleted := make([]int, 0, len(req.ID))
-		for _, sid := range req.ID {
-			if goID := g.idMap.ResolveGoMsgID(sid); goID != "" {
-				if err := g.store.DeleteStory(r.ctx, me.UID, goID); err == nil {
-					deleted = append(deleted, sid)
-				}
+		ids := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		deleted := make([]int, 0, len(ids))
+		isAdmin := models.IsAdminRole(me.Role)
+		for _, sid := range ids {
+			goID := g.idMap.ResolveGoMsgID(sid)
+			if goID == "" {
+				continue
+			}
+			st, _ := g.store.GetStory(r.ctx, goID)
+			if st == nil {
+				continue
+			}
+			ownerUID := st.UserUID
+			if ownerUID != me.UID && !isAdmin {
+				continue
+			}
+			if err := g.store.DeleteStory(r.ctx, ownerUID, goID); err == nil {
+				deleted = append(deleted, sid)
+				g.fanoutStoryUpdate(r.ctx, r.session.key(), st, "deleted", isAdmin && ownerUID != me.UID)
 			}
 		}
 		return &tg.IntVector{Elems: deleted}, true, nil
@@ -1342,11 +2160,15 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		toggled := make([]int, 0, len(req.ID))
-		for _, sid := range req.ID {
+		ids := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		toggled := make([]int, 0, len(ids))
+		for _, sid := range ids {
 			if goID := g.idMap.ResolveGoMsgID(sid); goID != "" {
 				if err := g.store.SetStoryPinned(r.ctx, me.UID, goID, req.Pinned); err == nil {
 					toggled = append(toggled, sid)
+					if fresh, fErr := g.store.GetStory(r.ctx, goID); fErr == nil && fresh != nil {
+						g.fanoutStoryUpdate(r.ctx, r.session.key(), fresh, "updated", false)
+					}
 				}
 			}
 		}
@@ -1357,6 +2179,10 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		_ = req.Decode(r.buf)
 		uid := r.session.getUserUID()
 		if uid == "" || g.store == nil {
+			return &tg.StoriesAllStories{State: "0"}, true, nil
+		}
+		me, _ := g.store.GetUserByUID(r.ctx, uid)
+		if me == nil || !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
 			return &tg.StoriesAllStories{State: "0"}, true, nil
 		}
 		list, _ := g.store.ListActiveStories(r.ctx, uid)
@@ -1421,6 +2247,19 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if targetUID == "" {
 			targetUID = me.UID
 		}
+		tgUID := g.idMap.UserID(r.ctx, g.store, targetUID)
+		var users []tg.UserClass
+		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
+			tu := g.mapUser(r.ctx, u, me.UID, targetUID == me.UID)
+			tgUID = tu.ID
+			users = append(users, tu)
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return &tg.StoriesPeerStories{
+				Stories: tg.PeerStories{Peer: &tg.PeerUser{UserID: tgUID}, Stories: []tg.StoryItemClass{}},
+				Users:   users,
+			}, true, nil
+		}
 		list, _ := g.store.ListUserStories(r.ctx, targetUID, me.UID, false)
 		sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt.Before(list[j].CreatedAt) })
 		items := make([]tg.StoryItemClass, 0, len(list))
@@ -1431,13 +2270,6 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if st.ViewedByMe && it.ID > maxRead {
 				maxRead = it.ID
 			}
-		}
-		tgUID := g.idMap.UserID(r.ctx, g.store, targetUID)
-		var users []tg.UserClass
-		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
-			tu := g.mapUser(r.ctx, u, me.UID, targetUID == me.UID)
-			tgUID = tu.ID
-			users = append(users, tu)
 		}
 		ps := tg.PeerStories{
 			Peer:    &tg.PeerUser{UserID: tgUID},
@@ -1464,16 +2296,19 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if rp, err := g.resolveInputPeer(r.ctx, me, req.Peer); err == nil && rp.TargetID != "" {
 			targetUID = rp.TargetID
 		}
+		var users []tg.UserClass
+		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
+			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}, Users: users}, true, nil
+		}
 		list, _ := g.store.ListUserStories(r.ctx, targetUID, me.UID, true)
 		var items []tg.StoryItemClass
 		for _, st := range list {
 			if st.IsPinned {
 				items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
 			}
-		}
-		var users []tg.UserClass
-		if u, err := g.store.GetUserByUID(r.ctx, targetUID); err == nil && u != nil {
-			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
 		}
 		return &tg.StoriesStories{
 			Count:   len(items),
@@ -1514,12 +2349,26 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		list, _ := g.store.ListUserStories(r.ctx, rp.TargetID, me.UID, false)
 		readIDs := make([]int, 0)
+		maxRead := 0
 		for _, st := range list {
 			sid := g.idMap.MsgID(st.StoryID)
 			if req.MaxID == 0 || sid <= req.MaxID {
 				_ = g.store.MarkStoryViewed(r.ctx, st.StoryID, me.UID)
 				readIDs = append(readIDs, sid)
+				if sid > maxRead {
+					maxRead = sid
+				}
 			}
+		}
+		if maxRead > 0 {
+			ownerPeer := &tg.PeerUser{UserID: g.idMap.UserID(r.ctx, g.store, rp.TargetID)}
+			now := int(time.Now().Unix())
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateReadStories{Peer: ownerPeer, MaxID: maxRead}},
+					Date:    now,
+				}
+			})
 		}
 		return &tg.IntVector{Elems: readIDs}, true, nil
 
@@ -1532,9 +2381,12 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		for _, sid := range req.ID {
+		ids := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
+		for _, sid := range ids {
 			if goID := g.idMap.ResolveGoMsgID(sid); goID != "" {
-				_ = g.store.MarkStoryViewed(r.ctx, goID, me.UID)
+				if st, sErr := g.store.GetStory(r.ctx, goID); sErr == nil && st != nil && g.canViewerSeeStory(r.ctx, st, me.UID) {
+					_ = g.store.MarkStoryViewed(r.ctx, goID, me.UID)
+				}
 			}
 		}
 		return &tg.BoolTrue{}, true, nil
@@ -1591,6 +2443,51 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Views:          views,
 			Users:          mapValuesUsers(userMap),
 		}, true, nil
+
+	case tg.StoriesGetChatsToSendRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetChatsToSendRequest
+		_ = req.Decode(r.buf)
+		return &tg.MessagesChats{Chats: []tg.ChatClass{}}, true, nil
+
+	case tg.StoriesTogglePeerStoriesHiddenRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesTogglePeerStoriesHiddenRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.StoriesTogglePinnedToTopRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesTogglePinnedToTopRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.StoriesGetStoryReactionsListRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetStoryReactionsListRequest
+		_ = req.Decode(r.buf)
+		return &tg.StoriesStoryReactionsList{
+			Count:     0,
+			Reactions: []tg.StoryReactionClass{},
+			Chats:     []tg.ChatClass{},
+			Users:     []tg.UserClass{},
+		}, true, nil
+
+	case tg.StoriesReportRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesReportRequest
+		_ = req.Decode(r.buf)
+		return &tg.ReportResultReported{}, true, nil
 
 	// ==================== 4. Wallpapers, Chat Themes & Birthday ====================
 

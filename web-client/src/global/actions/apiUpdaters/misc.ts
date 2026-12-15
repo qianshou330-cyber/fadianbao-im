@@ -90,6 +90,7 @@ addActionHandler('apiUpdate', (global, actions, update): ActionReturnType => {
 
     case 'updateConfig':
       actions.loadConfig();
+      actions.loadAppConfig();
       break;
 
     case 'updateAiComposeTones':

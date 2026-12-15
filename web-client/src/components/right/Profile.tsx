@@ -88,6 +88,7 @@ import { buildCollectionByKey } from '../../util/iteratees.ts';
 import { MEMO_EMPTY_ARRAY } from '../../util/memo';
 import { resolveTransitionName } from '../../util/resolveTransitionName.ts';
 import { openStoryMediaPicker } from '../../util/storyPosting';
+import { fdbFeatureFlags, useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { LOCAL_TGS_URLS } from '../common/helpers/animatedAssets';
 import renderText from '../common/helpers/renderText';
 import { getSenderName } from '../left/search/helpers/getSenderName';
@@ -304,7 +305,7 @@ const Profile = ({
   giftsFilter,
   mediaSearchType,
   hasCommonChatsTab,
-  hasStoriesTab,
+  hasStoriesTab: rawHasStoriesTab,
   hasMembersTab,
   hasPreviewMediaTab,
   hasGiftsTab,
@@ -315,7 +316,7 @@ const Profile = ({
   botPreviewMedia,
   areMembersHidden,
   canAddMembers,
-  canPostStories,
+  canPostStories: rawCanPostStories,
   canDeleteMembers,
   commonChatIds,
   members,
@@ -376,6 +377,10 @@ const Profile = ({
   const shouldSkipTransitionRef = useRef(false);
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowStories = fdbFlags.isAllowed('allow_stories');
+  const hasStoriesTab = Boolean(rawHasStoriesTab && allowStories);
+  const canPostStories = Boolean(rawCanPostStories && allowStories);
 
   const [isGiftTransitionEnabled, enableGiftTransition, disableGiftTransition] = useFlag();
 
@@ -1570,7 +1575,8 @@ export default memo(withGlobal<OwnProps>(
     const hasPreviewMediaTab = userFullInfo?.botInfo?.hasPreviewMedia;
     const botPreviewMedia = global.users.previewMediaByBotId[chatId];
 
-    const hasStoriesTab = peer && (user?.isSelf || (!peer.areStoriesHidden && peerFullInfo?.hasPinnedStories))
+    const hasStoriesTab = fdbFeatureFlags.isAllowed('allow_stories')
+      && peer && (user?.isSelf || (!peer.areStoriesHidden && peerFullInfo?.hasPinnedStories))
       && !isSavedMessages;
     const peerStories = hasStoriesTab ? selectPeerStories(global, peer.id) : undefined;
     const selectedStoryAlbumId = selectActiveStoriesCollectionId(global);
