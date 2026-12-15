@@ -1469,6 +1469,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				"no_forwards_my_enabled":   req.Enabled,
 				"no_forwards_peer_enabled": peerPref.ProtectContent,
 				"from_mtproto":             true,
+				"perspective":              "actor",
 			})
 			g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
 				Type:        "noforwards.updated",
@@ -1489,6 +1490,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				"no_forwards_my_enabled":   peerPref.ProtectContent,
 				"no_forwards_peer_enabled": req.Enabled,
 				"from_mtproto":             true,
+				"perspective":              "peer",
 				"skip_mtproto_bridge":      true,
 			})
 			g.hub.PushToUIDs([]string{rp.TargetID}, wshub.Event{
@@ -1561,18 +1563,43 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				Offset:   0,
 			}, true, nil
 		}
-		// P1-5 + Round 12: In 1v1 DM, enforce anti-recall policy on Revoke==true (hide_member_revoke prevents non-admin from wiping peer's history!).
+		// P1-5 + Round 12 + R17-D3: In 1v1 DM, enforce anti-recall policy on Revoke==true AND preserve screenshot_taken evidence for non-admins.
 		revokeAllowed := req.Revoke
+		isAdmin := models.IsAdminRole(me.Role)
 		if revokeAllowed {
 			settings, _ := g.store.GetSettings(r.ctx)
 			mode := models.EffectiveAntiRecallMode(settings)
-			isAdmin := models.IsAdminRole(me.Role)
 			if !isAdmin && mode != models.AntiRecallModeAllowNormal {
 				revokeAllowed = false
 			}
 		}
 		if revokeAllowed {
-			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+			if isAdmin {
+				_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+			} else {
+				msgs, _ := g.store.ListChannelMessages(r.ctx, rp.ChannelKey, rp.ChannelType, 5000)
+				hasScreenshot := false
+				filteredDelIDs := make([]int, 0, len(delTGIDs))
+				for i := range msgs {
+					if models.IsScreenshotTakenServiceMessage(&msgs[i]) {
+						hasScreenshot = true
+						continue
+					}
+					if tgID, err := g.store.GetOrCreateMTProtoMsgID(r.ctx, msgs[i].MessageID); err == nil && tgID > 0 {
+						filteredDelIDs = append(filteredDelIDs, tgID)
+					}
+				}
+				if !hasScreenshot {
+					_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+				} else {
+					for i := range msgs {
+						if !models.IsScreenshotTakenServiceMessage(&msgs[i]) && !msgs[i].IsRecalled {
+							_ = g.store.MarkMessageRecalled(r.ctx, msgs[i].MessageID, me.UID)
+						}
+					}
+					delTGIDs = filteredDelIDs
+				}
+			}
 			peerUID := rp.TargetID
 			if peerUID != "" && peerUID != me.UID {
 				g.pushDMUpdatesSerialized(r.ctx, []string{peerUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {

@@ -478,6 +478,9 @@ func TestRound16GatekeeperFixesStoryWSPrivacyAndExpiry(t *testing.T) {
 	})
 
 	// 1. P1-1: Alice posts a restricted "close_friends" story allowing ONLY Bob (excluding friend Carol).
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: "fid_gk_priv", UploaderUID: alice.UID, Kind: "image", MimeType: "image/jpeg", SizeBytes: 100, CreatedAt: time.Now(),
+	})
 	createRec := doReq(t, h, http.MethodPost, "/api/v1/stories", aliceTok, map[string]any{
 		"media_url":      "/api/v1/media/fid_gk_priv",
 		"media_type":     "photo",

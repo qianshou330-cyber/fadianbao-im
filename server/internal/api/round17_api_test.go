@@ -691,3 +691,122 @@ func TestRound17UpdaterHTTPSPrefsMergeP1AndStoriesREST(t *testing.T) {
 		}
 	}
 }
+
+func TestRound17GatekeeperRemediation(t *testing.T) {
+	srv, st, _, aliceTok, bobTok := newRound6APITestServer(t)
+	h := srv.Handler()
+	ctx := context.Background()
+
+	alice, _ := st.GetUserByUsername(ctx, "r6_alice")
+	bob, _ := st.GetUserByUsername(ctx, "r6_bob")
+	stranger := &models.User{UID: "u_r17_gk_str", Username: "r17_gk_str", Nickname: "GKStranger", Role: models.RoleMember, Status: "active"}
+	_ = st.CreateUser(ctx, stranger)
+	_ = st.CreateSession(ctx, &models.UserSession{SessionID: "sess_r17_gk_str", UID: stranger.UID, Platform: "web", DeviceName: "Test", LastActiveAt: time.Now()})
+	strangerTok, _ := srv.signJWTWithSession(stranger, "sess_r17_gk_str")
+
+	// ==================== P0-GATE-1: Story REST Media Signing Oracle & Protect Content ====================
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: "fid_gk_alice_secret", UploaderUID: alice.UID, Kind: "image", MimeType: "image/jpeg", SizeBytes: 123, CreatedAt: time.Now(),
+	})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: "fid_gk_stranger_own", UploaderUID: stranger.UID, Kind: "image", MimeType: "image/jpeg", SizeBytes: 123, CreatedAt: time.Now(),
+	})
+	// 1. Stranger tries POST /api/v1/stories using Alice's private media via media_url, media_file_id, thumb_url, or mismatched pair -> ALL 403!
+	for name, payload := range map[string]map[string]any{
+		"media_url_oracle":   {"media_url": "/api/v1/media/fid_gk_alice_secret", "media_type": "photo"},
+		"media_fid_oracle":   {"media_file_id": "fid_gk_alice_secret", "media_type": "photo"},
+		"thumb_url_oracle":   {"media_file_id": "fid_gk_stranger_own", "thumb_url": "/api/v1/media/fid_gk_alice_secret/m", "media_type": "photo"},
+		"mismatch_fid_url":   {"media_file_id": "fid_gk_stranger_own", "media_url": "/api/v1/media/fid_gk_alice_secret", "media_type": "photo"},
+		"unknown_local_fid":  {"media_url": "/api/v1/media/fid_nonexistent_probe", "media_type": "photo"},
+	} {
+		rec := doReq(t, h, http.MethodPost, "/api/v1/stories", strangerTok, payload)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-GATE-1 POST (%s): expected 403, got %d %s", name, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "sig=") {
+			t.Fatalf("P0-GATE-1 POST (%s): leaked signed URL in response: %s", name, rec.Body.String())
+		}
+	}
+
+	// 2. Stranger creates own valid story, then attempts PATCH with Alice's media_url or thumb_url -> 403!
+	ownRec := doReq(t, h, http.MethodPost, "/api/v1/stories", strangerTok, map[string]any{
+		"media_file_id": "fid_gk_stranger_own", "media_type": "photo", "caption": "own",
+	})
+	if ownRec.Code != http.StatusCreated {
+		t.Fatalf("stranger own story create failed: %d %s", ownRec.Code, ownRec.Body.String())
+	}
+	var ownSt struct {
+		Story models.UserStory `json:"story"`
+	}
+	_ = json.Unmarshal(ownRec.Body.Bytes(), &ownSt)
+	for name, payload := range map[string]map[string]any{
+		"patch_media_url": {"media_url": "/api/v1/media/fid_gk_alice_secret"},
+		"patch_thumb_url": {"thumb_url": "/api/v1/media/fid_gk_alice_secret/poster"},
+		"patch_mismatch":  {"media_file_id": "fid_gk_stranger_own", "media_url": "/api/v1/media/fid_gk_alice_secret"},
+	} {
+		rec := doReq(t, h, http.MethodPatch, "/api/v1/stories/"+ownSt.Story.StoryID, strangerTok, payload)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-GATE-1 PATCH (%s): expected 403, got %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Alice posts noforwards=true story visible to Bob -> Bob CANNOT reuse its media_file_id to mint an unprotected story!
+	_ = st.AddFriend(ctx, alice.UID, bob.UID, "")
+	_ = st.AddFriend(ctx, bob.UID, alice.UID, "")
+	protStoryRec := doReq(t, h, http.MethodPost, "/api/v1/stories", aliceTok, map[string]any{
+		"media_file_id": "fid_gk_alice_secret", "media_type": "photo", "caption": "protected", "noforwards": true,
+	})
+	if protStoryRec.Code != http.StatusCreated {
+		t.Fatalf("alice protected story create failed: %d %s", protStoryRec.Code, protStoryRec.Body.String())
+	}
+	var protSt struct {
+		Story models.UserStory `json:"story"`
+	}
+	_ = json.Unmarshal(protStoryRec.Body.Bytes(), &protSt)
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/stories", bobTok, map[string]any{
+		"media_file_id": "fid_gk_alice_secret", "media_type": "photo", "noforwards": false,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P0-GATE-1 protected story media reuse: expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ==================== P1-GATE-1: REST POST /api/v1/messages/edit Blocks screenshot_taken ====================
+	dmKey := auditChannelKey(alice.UID, bob.UID, models.ChannelTypePerson)
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   "msg_r17_gk_sn_edit",
+		ChannelID:   dmKey,
+		ChannelType: models.ChannelTypePerson,
+		FromUID:     alice.UID,
+		MsgType:     models.MsgTypeService,
+		PayloadJSON: `{"type":13,"service_action":"screenshot_taken","actor_uid":"` + alice.UID + `"}`,
+		CreatedAt:   time.Now(),
+	})
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/messages/edit", aliceTok, map[string]any{
+		"message_id": "msg_r17_gk_sn_edit", "channel_id": bob.UID, "channel_type": 1, "new_text": "tampered",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-GATE-1: expected 403 editing screenshot_taken via REST, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ==================== P1-GATE-3: Stories Feed Returns Both hidden_owner_uids & hidden_peer_uids ====================
+	_ = doReq(t, h, http.MethodPost, "/api/v1/stories/peers/"+alice.UID+"/hidden", bobTok, map[string]any{"hidden": true})
+	feedRec := doReq(t, h, http.MethodGet, "/api/v1/stories/feed?hidden=true", bobTok, nil)
+	var feedJSON map[string]any
+	_ = json.Unmarshal(feedRec.Body.Bytes(), &feedJSON)
+	if !strings.Contains(feedRec.Body.String(), `"hidden_owner_uids"`) || !strings.Contains(feedRec.Body.String(), `"hidden_peer_uids"`) {
+		t.Fatalf("P1-GATE-3: expected both hidden_owner_uids and hidden_peer_uids, got %s", feedRec.Body.String())
+	}
+
+	// ==================== P2-GATE-1: reportStory Preserves target_id & snippet ====================
+	repRec := doReq(t, h, http.MethodPost, "/api/v1/reports", bobTok, map[string]any{
+		"target_type": "story",
+		"target_id":   protSt.Story.StoryID,
+		"reason":      "spam",
+		"comment":     "story report test",
+	})
+	if repRec.Code != http.StatusCreated && repRec.Code != http.StatusOK {
+		t.Fatalf("P2-GATE-1 story report failed: %d %s", repRec.Code, repRec.Body.String())
+	}
+	if !strings.Contains(repRec.Body.String(), "story:"+protSt.Story.StoryID) || !strings.Contains(repRec.Body.String(), "[动态]") {
+		t.Fatalf("P2-GATE-1: expected story:<id> and snippet in report, got %s", repRec.Body.String())
+	}
+}
+

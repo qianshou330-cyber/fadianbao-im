@@ -632,11 +632,11 @@ func TestRound17P1MTProtoStoriesHiddenPrivacyAnd1v1NoForwards(t *testing.T) {
 	}
 	aPay := readNF(aliceWSCh, "alice")
 	bPay := readNF(bobWSCh, "bob")
-	if aPay["no_forwards_my_enabled"] != true || aPay["no_forwards_peer_enabled"] != false || aPay["channel_id"] != bob.UID {
+	if aPay["no_forwards_my_enabled"] != true || aPay["no_forwards_peer_enabled"] != false || aPay["channel_id"] != bob.UID || aPay["perspective"] != "actor" {
 		t.Fatalf("unexpected actorPayload for Alice: %#v", aPay)
 	}
-	if bPay["no_forwards_my_enabled"] != false || bPay["no_forwards_peer_enabled"] != true || bPay["channel_id"] != alice.UID {
-		t.Fatalf("P1-WEB-1 REGRESSION: unexpected swapped peerPayload for Bob: %#v", bPay)
+	if bPay["no_forwards_my_enabled"] != false || bPay["no_forwards_peer_enabled"] != true || bPay["channel_id"] != alice.UID || bPay["perspective"] != "peer" {
+		t.Fatalf("P1-WEB-1/P1-GATE-2 REGRESSION: unexpected swapped peerPayload for Bob: %#v", bPay)
 	}
 
 	// Verify P1-SRV-6: self-peer / skip_mtproto_bridge event does NOT advance PTS!

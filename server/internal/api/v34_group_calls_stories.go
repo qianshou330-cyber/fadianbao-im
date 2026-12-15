@@ -145,6 +145,90 @@ func (s *Server) signStoryMedia(st *models.UserStory) {
 	st.AvatarURL = s.SignMediaURLIfLocal(st.AvatarURL)
 }
 
+func extractSignedPathMediaFileID(rawURL string) (string, string) {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return "", ""
+	}
+	idx := strings.Index(u, "/api/v1/media/")
+	if idx < 0 {
+		return "", ""
+	}
+	rest := u[idx+len("/api/v1/media/"):]
+	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+		rest = rest[:qIdx]
+	}
+	if hIdx := strings.IndexByte(rest, '#'); hIdx >= 0 {
+		rest = rest[:hIdx]
+	}
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+		return "", ""
+	}
+	fid := strings.TrimSpace(parts[0])
+	variant := ""
+	if len(parts) >= 2 {
+		variant = normalizeMediaVariant(parts[1])
+	}
+	return fid, variant
+}
+
+// authorizeStoryMediaRef closes the Story REST HMAC media signing oracle (P0-GATE-1):
+// any caller-supplied media_file_id, thumb_file_id, or local /api/v1/media/... & /oss-media/... URL
+// MUST resolve to a media_file the caller uploaded or is authorized to access AND is not protected
+// by protect_content / noforwards.
+func (s *Server) authorizeStoryMediaRef(
+	ctx context.Context,
+	claims *Claims,
+	settings models.SystemSettings,
+	explicitFileID, rawURL string,
+	isThumb bool,
+) (*models.MediaFile, string, string, int, string) {
+	fidExplicit := strings.TrimSpace(explicitFileID)
+	uTrim := strings.TrimSpace(rawURL)
+	fidFromURL, variant := extractSignedPathMediaFileID(uTrim)
+	ossKey := extractOSSStorageKeyFromURL(uTrim)
+	hasLocalPath := strings.Contains(uTrim, "/api/v1/media/") || ossKey != ""
+
+	if fidExplicit != "" && fidFromURL != "" && fidExplicit != fidFromURL {
+		return nil, "", "", http.StatusForbidden, "媒体文件标识与链接不一致"
+	}
+	isLocalRef := fidExplicit != "" || fidFromURL != "" || hasLocalPath
+	if !isLocalRef {
+		return nil, "", uTrim, 0, ""
+	}
+
+	mf := s.resolveStoryMediaFile(ctx, fidExplicit, uTrim)
+	isAdmin := models.IsAdminRole(claims.Role)
+	if mf == nil {
+		if !isAdmin {
+			return nil, "", "", http.StatusForbidden, "无权使用未知或无权限的媒体文件"
+		}
+		fid := fidExplicit
+		if fid == "" {
+			fid = fidFromURL
+		}
+		return nil, fid, uTrim, 0, ""
+	}
+	if mf.UploaderUID != claims.UID && !isAdmin {
+		okAccess, _ := s.store.CanUserAccessMediaFile(ctx, claims.UID, mf.FileID)
+		if !okAccess {
+			return nil, "", "", http.StatusForbidden, "无权使用该媒体文件"
+		}
+		if settings.Features.GlobalProtectContent {
+			return nil, "", "", http.StatusForbidden, "全局防转发模式下禁止复用他人媒体"
+		}
+		if protected, _ := s.store.IsMediaFileProtectedForUser(ctx, claims.UID, mf.FileID); protected {
+			return nil, "", "", http.StatusForbidden, "受保护会话或禁止转发动态的媒体不可复用"
+		}
+	}
+	canonURL := "/api/v1/media/" + mf.FileID
+	if isThumb && variant != "" && variant != "orig" {
+		canonURL = "/api/v1/media/" + mf.FileID + "/" + variant
+	}
+	return mf, mf.FileID, canonURL, 0, ""
+}
+
 func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_stories") {
 		return
@@ -188,6 +272,7 @@ func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stories":           filtered,
 		"hidden_owner_uids": hiddenOwnerUIDs,
+		"hidden_peer_uids":  hiddenOwnerUIDs,
 	})
 }
 
@@ -396,21 +481,12 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if req.MediaURL == "" {
-			req.MediaURL = src.MediaURL
-		}
-		if req.MediaFileID == "" {
-			req.MediaFileID = src.MediaFileID
-		}
-		if req.MediaType == "" {
-			req.MediaType = src.MediaType
-		}
-		if req.ThumbURL == "" {
-			req.ThumbURL = src.ThumbURL
-		}
-		if req.ThumbFileID == "" {
-			req.ThumbFileID = src.ThumbFileID
-		}
+		// Always bind repost media & thumb strictly to the authorized source story (prevent smuggling arbitrary URLs).
+		req.MediaURL = src.MediaURL
+		req.MediaFileID = src.MediaFileID
+		req.MediaType = src.MediaType
+		req.ThumbURL = src.ThumbURL
+		req.ThumbFileID = src.ThumbFileID
 		if req.DurationMS <= 0 {
 			req.DurationMS = src.DurationMS
 		}
@@ -444,11 +520,35 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Resolve MediaFile for direct-OSS interop & real metadata backfill
-	mf := s.resolveStoryMediaFile(r.Context(), req.MediaFileID, req.MediaURL)
+	// Resolve & authorize MediaFile / Thumb (P0-GATE-1: closes Story REST media signing oracle & protect_content bypass)
+	var mf *models.MediaFile
 	mediaFileID := req.MediaFileID
 	thumbFileID := strings.TrimSpace(req.ThumbFileID)
 	thumbURL := strings.TrimSpace(req.ThumbURL)
+	if req.RepostStoryID != "" {
+		mf = s.resolveStoryMediaFile(r.Context(), req.MediaFileID, req.MediaURL)
+	} else {
+		var canonMediaURL string
+		var httpCode int
+		var errMsg string
+		mf, mediaFileID, canonMediaURL, httpCode, errMsg = s.authorizeStoryMediaRef(r.Context(), claims, settings, req.MediaFileID, req.MediaURL, false)
+		if httpCode != 0 {
+			writeErr(w, httpCode, errMsg)
+			return
+		}
+		if canonMediaURL != "" {
+			req.MediaURL = canonMediaURL
+		}
+		if thumbFileID != "" || thumbURL != "" {
+			_, canonThumbFID, canonThumbURL, tCode, tErr := s.authorizeStoryMediaRef(r.Context(), claims, settings, thumbFileID, thumbURL, true)
+			if tCode != 0 {
+				writeErr(w, tCode, tErr)
+				return
+			}
+			thumbFileID = canonThumbFID
+			thumbURL = canonThumbURL
+		}
+	}
 	durationMS := req.DurationMS
 	width := req.Width
 	height := req.Height
@@ -625,52 +725,55 @@ func (s *Server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 		st.NoForwards = true
 	}
 
-	// Round 17 (P1-WEB-3): Optional media replacement on PATCH /api/v1/stories/{storyID}.
+	// Round 17 (P1-WEB-3 + P0-GATE-1): Optional media & thumb replacement with full authorization & protect_content checks.
 	mediaEdited := false
-	if req.MediaFileID != nil && strings.TrimSpace(*req.MediaFileID) != "" {
-		fid := strings.TrimSpace(*req.MediaFileID)
-		mf, mfErr := s.store.GetMediaFile(r.Context(), fid)
-		if mfErr != nil || mf == nil {
-			writeErr(w, http.StatusBadRequest, "媒体文件不存在")
+	reqMediaFID := ""
+	if req.MediaFileID != nil {
+		reqMediaFID = strings.TrimSpace(*req.MediaFileID)
+	}
+	reqMediaURL := ""
+	if req.MediaURL != nil {
+		reqMediaURL = strings.TrimSpace(*req.MediaURL)
+	}
+	if reqMediaFID != "" || reqMediaURL != "" {
+		mf, canonFID, canonURL, httpCode, errMsg := s.authorizeStoryMediaRef(r.Context(), claims, settings, reqMediaFID, reqMediaURL, false)
+		if httpCode != 0 {
+			writeErr(w, httpCode, errMsg)
 			return
 		}
-		if mf.UploaderUID != claims.UID && !models.IsAdminRole(claims.Role) {
-			if okAccess, _ := s.store.CanUserAccessMediaFile(r.Context(), claims.UID, fid); !okAccess {
-				writeErr(w, http.StatusForbidden, "无权使用该媒体文件")
-				return
+		if canonFID != "" {
+			st.MediaFileID = canonFID
+		}
+		if canonURL != "" {
+			st.MediaURL = canonURL
+		}
+		if mf != nil {
+			if req.MediaType == nil || strings.TrimSpace(*req.MediaType) == "" {
+				if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") || strings.EqualFold(mf.Kind, "video") {
+					st.MediaType = "video"
+				} else {
+					st.MediaType = "photo"
+				}
+			}
+			if mf.Width > 0 {
+				st.Width = mf.Width
+			}
+			if mf.Height > 0 {
+				st.Height = mf.Height
+			}
+			if mf.DurationMS > 0 {
+				st.DurationMS = mf.DurationMS
+			} else if st.MediaType == "photo" {
+				st.DurationMS = 0
+			}
+			if mf.PosterKey != "" {
+				st.ThumbFileID = mf.FileID
+				st.ThumbURL = "/api/v1/media/" + mf.FileID + "/poster"
+			} else if mf.ThumbKey != "" {
+				st.ThumbFileID = mf.FileID
+				st.ThumbURL = "/api/v1/media/" + mf.FileID + "/m"
 			}
 		}
-		st.MediaFileID = mf.FileID
-		st.MediaURL = "/api/v1/media/" + mf.FileID
-		if req.MediaType == nil || strings.TrimSpace(*req.MediaType) == "" {
-			if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") || strings.EqualFold(mf.Kind, "video") {
-				st.MediaType = "video"
-			} else {
-				st.MediaType = "photo"
-			}
-		}
-		if mf.Width > 0 {
-			st.Width = mf.Width
-		}
-		if mf.Height > 0 {
-			st.Height = mf.Height
-		}
-		if mf.DurationMS > 0 {
-			st.DurationMS = mf.DurationMS
-		} else if st.MediaType == "photo" {
-			st.DurationMS = 0
-		}
-		if mf.PosterKey != "" {
-			st.ThumbFileID = mf.FileID
-			st.ThumbURL = "/api/v1/media/" + mf.FileID + "/poster"
-		} else if mf.ThumbKey != "" {
-			st.ThumbFileID = mf.FileID
-			st.ThumbURL = "/api/v1/media/" + mf.FileID + "/m"
-		}
-		mediaEdited = true
-	}
-	if req.MediaURL != nil && strings.TrimSpace(*req.MediaURL) != "" {
-		st.MediaURL = strings.TrimSpace(*req.MediaURL)
 		mediaEdited = true
 	}
 	if req.MediaType != nil && strings.TrimSpace(*req.MediaType) != "" {
@@ -685,11 +788,26 @@ func (s *Server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 		}
 		mediaEdited = true
 	}
-	if req.ThumbFileID != nil && strings.TrimSpace(*req.ThumbFileID) != "" {
-		st.ThumbFileID = strings.TrimSpace(*req.ThumbFileID)
+	reqThumbFID := ""
+	if req.ThumbFileID != nil {
+		reqThumbFID = strings.TrimSpace(*req.ThumbFileID)
 	}
-	if req.ThumbURL != nil && strings.TrimSpace(*req.ThumbURL) != "" {
-		st.ThumbURL = strings.TrimSpace(*req.ThumbURL)
+	reqThumbURL := ""
+	if req.ThumbURL != nil {
+		reqThumbURL = strings.TrimSpace(*req.ThumbURL)
+	}
+	if reqThumbFID != "" || reqThumbURL != "" {
+		_, canonThumbFID, canonThumbURL, tCode, tErr := s.authorizeStoryMediaRef(r.Context(), claims, settings, reqThumbFID, reqThumbURL, true)
+		if tCode != 0 {
+			writeErr(w, tCode, tErr)
+			return
+		}
+		if canonThumbFID != "" {
+			st.ThumbFileID = canonThumbFID
+		}
+		if canonThumbURL != "" {
+			st.ThumbURL = canonThumbURL
+		}
 	}
 	if req.DurationMS != nil {
 		if *req.DurationMS >= 0 {

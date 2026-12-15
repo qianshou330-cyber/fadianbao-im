@@ -1958,6 +1958,10 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "已撤回的消息无法编辑")
 		return
 	}
+	if orig.MsgType == models.MsgTypeService || models.IsScreenshotTakenServiceMessage(orig) {
+		writeErr(w, http.StatusForbidden, "系统提醒消息禁止编辑")
+		return
+	}
 	if orig.FromUID != claims.UID && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅可编辑自己的消息")
 		return

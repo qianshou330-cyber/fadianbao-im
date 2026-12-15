@@ -359,12 +359,13 @@ func (s *PostgresStore) UpsertStickerPack(ctx context.Context, pack *models.Stic
 		INSERT INTO sticker_packs (pack_id, owner_uid, title, short_name, is_public, is_custom_emoji, items_json, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (pack_id) DO UPDATE
-		SET title = EXCLUDED.title,
+		SET owner_uid = CASE WHEN sticker_packs.owner_uid = '' THEN EXCLUDED.owner_uid ELSE sticker_packs.owner_uid END,
+		    title = EXCLUDED.title,
 		    short_name = EXCLUDED.short_name,
 		    is_public = EXCLUDED.is_public,
 		    is_custom_emoji = EXCLUDED.is_custom_emoji,
 		    items_json = EXCLUDED.items_json
-		WHERE sticker_packs.owner_uid = EXCLUDED.owner_uid
+		WHERE sticker_packs.owner_uid = '' OR sticker_packs.owner_uid = EXCLUDED.owner_uid
 	`, pack.PackID, pack.OwnerUID, pack.Title, pack.ShortName, pack.IsPublic, pack.IsCustomEmoji, string(raw), pack.CreatedAt)
 	if err != nil {
 		return err

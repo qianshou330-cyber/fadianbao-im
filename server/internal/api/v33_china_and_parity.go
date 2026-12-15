@@ -1182,6 +1182,8 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
+		TargetType  string `json:"target_type"`
+		TargetID    string `json:"target_id"`
 		TargetUID   string `json:"target_uid"`
 		ChannelID   string `json:"channel_id"`
 		ChannelType uint8  `json:"channel_type"`
@@ -1201,8 +1203,30 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 	}
 	snippet := ""
 	targetUID := strings.TrimSpace(req.TargetUID)
-	if req.MessageID != "" {
-		if msg, err := s.store.GetMessageByID(r.Context(), req.MessageID); err == nil && msg != nil {
+	msgID := strings.TrimSpace(req.MessageID)
+	if strings.EqualFold(strings.TrimSpace(req.TargetType), "story") && strings.TrimSpace(req.TargetID) != "" {
+		sid := strings.TrimSpace(req.TargetID)
+		if msgID == "" {
+			msgID = "story:" + sid
+		}
+		if st, sErr := s.store.GetStory(r.Context(), sid); sErr == nil && st != nil && s.canViewerSeeStoryREST(r.Context(), st, claims) {
+			if targetUID == "" {
+				targetUID = st.UserUID
+			}
+			if st.Caption != "" {
+				snippet = "[动态] " + st.Caption
+			} else {
+				snippet = "[动态] " + sid
+			}
+			if len([]rune(snippet)) > 200 {
+				snippet = string([]rune(snippet)[:200]) + "..."
+			}
+		} else if snippet == "" {
+			snippet = "[动态] " + sid
+		}
+	}
+	if msgID != "" && !strings.HasPrefix(msgID, "story:") {
+		if msg, err := s.store.GetMessageByID(r.Context(), msgID); err == nil && msg != nil {
 			if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) {
 				writeErr(w, http.StatusForbidden, "无权举报非本会话消息")
 				return
@@ -1230,7 +1254,7 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 		TargetUID:      targetUID,
 		ChannelID:      strings.TrimSpace(req.ChannelID),
 		ChannelType:    req.ChannelType,
-		MessageID:      strings.TrimSpace(req.MessageID),
+		MessageID:      msgID,
 		Reason:         strings.TrimSpace(req.Reason),
 		Comment:        strings.TrimSpace(req.Comment),
 		MessageSnippet: snippet,

@@ -1397,21 +1397,30 @@ export async function dispatchFdbV34Method(
       const [res] = await Promise.all([
         fdbClient.apiFetch<{
           stories?: any[];
+          hidden_owner_uids?: string[];
           hidden_peer_uids?: string[];
           close_friend_uids?: string[];
-        }>(feedPath).catch(() => ({ stories: [] as any[], hidden_peer_uids: undefined, close_friend_uids: undefined })),
+        }>(feedPath).catch(() => ({
+          stories: [] as any[],
+          hidden_owner_uids: undefined,
+          hidden_peer_uids: undefined,
+          close_friend_uids: undefined,
+        })),
         !isHiddenReq ? syncStoryCloseFriendsCache(meUid) : Promise.resolve(),
       ]);
 
       if (!isHiddenReq && Array.isArray(res?.close_friend_uids)) {
         setKnownCloseFriends(res.close_friend_uids);
       }
+      const rawHiddenUids = Array.isArray(res?.hidden_owner_uids)
+        ? res.hidden_owner_uids
+        : (Array.isArray(res?.hidden_peer_uids) ? res.hidden_peer_uids : undefined);
       const hiddenUidSet = new Set<string>(
-        Array.isArray(res?.hidden_peer_uids)
-          ? res.hidden_peer_uids.map((u) => String(u || '').trim()).filter(Boolean)
+        rawHiddenUids
+          ? rawHiddenUids.map((u) => String(u || '').trim()).filter(Boolean)
           : [],
       );
-      if (!isHiddenReq && Array.isArray(res?.hidden_peer_uids)) {
+      if (!isHiddenReq && rawHiddenUids) {
         setKnownStoriesHiddenUids(Array.from(hiddenUidSet));
       }
 

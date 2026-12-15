@@ -236,6 +236,10 @@ func TestV34FullOfficialParityP0AndP1(t *testing.T) {
 	}
 
 	// 8. 24h Dynamic Stories (Create -> Feed -> View -> React -> Viewers -> Delete)
+	u1UID := u1Login["user"].(map[string]any)["uid"].(string)
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: "story1", UploaderUID: u1UID, Kind: "image", MimeType: "image/jpeg", SizeBytes: 100,
+	})
 	stCode, storyRes := reqJSON("POST", "/api/v1/stories", tok1, map[string]any{
 		"media_url": "/api/v1/media/story1", "media_type": "photo", "caption": "发电报 v3.4 动态首发",
 	})
