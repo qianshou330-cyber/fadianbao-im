@@ -450,6 +450,11 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 			otherUID = audit.FromUID
 		}
 		peerID = &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, otherUID)}
+		if otherUID != "" && otherUID != audit.FromUID {
+			if u, err := g.store.GetUserByUID(ctx, otherUID); err == nil && u != nil {
+				users = append(users, g.mapUser(ctx, u, viewerUID, u.UID == viewerUID))
+			}
+		}
 	}
 
 	actionName, _ := payload["service_action"].(string)
@@ -479,6 +484,8 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 			}
 		}
 		action = &tg.MessageActionChatAddUser{Users: addedIDs}
+	case "screenshot_taken":
+		action = &tg.MessageActionScreenshotTaken{}
 	default:
 		text := firstNonEmptyString(payload["text"], payload["title"])
 		if text == "" {
@@ -496,6 +503,11 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 	}
 	if fromID > 0 {
 		svc.SetFromID(&tg.PeerUser{UserID: fromID})
+	}
+	if replyTGID := int(asFloat(payload["reply_to_msg_id"])); replyTGID > 0 {
+		rh := &tg.MessageReplyHeader{}
+		rh.SetReplyToMsgID(replyTGID)
+		svc.SetReplyTo(rh)
 	}
 	return svc, users, chats
 }

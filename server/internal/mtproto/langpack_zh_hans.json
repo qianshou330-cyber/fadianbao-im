@@ -1169,7 +1169,7 @@
   },
   "lng_action_took_screenshot": {
     "plural": false,
-    "zh": "{from} 截屏了！"
+    "zh": "{from} 截取了屏幕截图"
   },
   "lng_action_topic_bot_thread": {
     "plural": false,
@@ -1333,7 +1333,7 @@
   },
   "lng_action_you_took_screenshot": {
     "plural": false,
-    "zh": "您截屏了！"
+    "zh": "您截取了屏幕截图"
   },
   "lng_add_contact": {
     "plural": false,

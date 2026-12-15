@@ -30,10 +30,11 @@ import {
 import ConfirmActionModal from '../components/ConfirmActionModal';
 
 type FlagKey = Exclude<keyof FeatureFlags, 'voice_call_policy' | 'anti_recall_mode'>;
+type CatalogFlagKey = FlagKey | 'enable_screenshot_notify';
 type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
 
 interface FlagMeta {
-  key: FlagKey;
+  key: CatalogFlagKey;
   label: string;
   desc: string;
   category: CategoryId;
@@ -182,7 +183,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_saved_messages', label: '个人收藏夹（自聊存储）', desc: '关闭后禁用「收藏夹 (Saved Messages)」自聊消息存储', category: 'profile' },
   { key: 'allow_global_search', label: '全局搜索消息与公开对象', desc: '关闭后禁止全局检索用户、公开群组与跨会话历史消息', category: 'profile' },
 
-  // 5. Security & Compliance (9)
+  // 5. Security & Compliance (10)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
   {
     key: 'allow_message_recall',
@@ -193,6 +194,13 @@ const FLAG_CATALOG: FlagMeta[] = [
   },
   { key: 'allow_forward_messages', label: '转发消息到其他会话', desc: '关闭后隐藏单选/多选转发按钮，全端与后端禁止转发', category: 'security' },
   { key: 'allow_media_download', label: '本地保存/导出媒体与文件', desc: '关闭后禁止另存图片/视频/文件，安卓端自动启用防截屏 FLAG_SECURE', category: 'security' },
+  {
+    key: 'enable_screenshot_notify',
+    label: '移动端私聊截屏提醒',
+    desc: '普通用户在移动端（iOS / Android）1v1 私聊中截屏时，向对话双方发送不可删除的系统提醒；管理员截屏全程静默豁免，不留痕。',
+    category: 'security',
+    defaultBadge: '默认开启',
+  },
   { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
   { key: 'allow_user_reports', label: '用户违规举报入口', desc: '关闭后禁止普通用户提交消息/群组举报，后端返回 403', category: 'security' },
   { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后客户端与网页登录页立即隐藏注册入口，后端拒绝自助注册', category: 'security' },
@@ -210,7 +218,7 @@ const CATEGORIES: {
   { id: 'calls', title: '音视频通话与实时状态', subtitle: '1v1 语音通话三档策略、视频/群通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
   { id: 'social', title: '社交关系与群防挖人', subtitle: '加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
   { id: 'profile', title: '个人资料与留痕审计', subtitle: '改昵称、改头像、改用户名、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
-  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、截屏提醒、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
 interface PendingPresetConfirm {
@@ -223,6 +231,7 @@ interface PendingPresetConfirm {
   nextFlags: FeatureFlags;
   nextVoicePolicy?: VoiceCallPolicy;
   nextAntiRecall?: AntiRecallMode;
+  nextEnableScreenshotNotify?: boolean;
   changes: { key: string; label: string; from: string; to: string }[];
 }
 
@@ -244,6 +253,7 @@ export default function FeatureFlagsPage({
   const [voiceCallPolicy, setVoiceCallPolicy] = useState<VoiceCallPolicy>('admin_to_member');
   const [antiRecallMode, setAntiRecallMode] = useState<AntiRecallMode>('hide_member_revoke');
   const [adminBypass, setAdminBypass] = useState(true);
+  const [enableScreenshotNotify, setEnableScreenshotNotify] = useState(true);
   const [translateUrl, setTranslateUrl] = useState('');
   const [translateKey, setTranslateKey] = useState('');
   const [translateModel, setTranslateModel] = useState('');
@@ -308,6 +318,7 @@ export default function FeatureFlagsPage({
       setVoiceCallPolicy(resolvedPolicy);
       setAntiRecallMode(resolvedAntiRecall);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
+      setEnableScreenshotNotify(res.settings.enable_screenshot_notify !== false);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
@@ -334,11 +345,13 @@ export default function FeatureFlagsPage({
     translateOverride?: { translate_api_url: string; translate_api_key: string; translate_model: string },
     voicePolicyOverride?: VoiceCallPolicy,
     antiRecallModeOverride?: AntiRecallMode,
+    enableScreenshotNotifyOverride?: boolean,
   ) => {
     if (savingRef.current || loading) return;
     savingRef.current = true;
     const effectiveVoicePolicy = voicePolicyOverride ?? voiceCallPolicy;
     const effectiveAntiRecallMode = antiRecallModeOverride ?? antiRecallMode;
+    const effectiveScreenshotNotify = enableScreenshotNotifyOverride ?? enableScreenshotNotify;
     const syncedFlags: FeatureFlags = {
       ...nextFlags,
       voice_call_policy: effectiveVoicePolicy,
@@ -350,6 +363,7 @@ export default function FeatureFlagsPage({
     setVoiceCallPolicy(effectiveVoicePolicy);
     setAntiRecallMode(effectiveAntiRecallMode);
     setAdminBypass(nextBypass);
+    setEnableScreenshotNotify(effectiveScreenshotNotify);
     try {
       const currentAntiRecallPolicy = settings?.anti_recall_policy;
       // Normalize anti_recall_policy when anti-recall protection is active so backend does not ignore it
@@ -363,6 +377,7 @@ export default function FeatureFlagsPage({
         voice_call_policy: effectiveVoicePolicy,
         anti_recall_mode: effectiveAntiRecallMode,
         admin_bypass_flags: nextBypass,
+        enable_screenshot_notify: effectiveScreenshotNotify,
         features: syncedFlags,
       };
       if (normalizedAntiRecallPolicy) {
@@ -386,6 +401,7 @@ export default function FeatureFlagsPage({
       setVoiceCallPolicy(returnedPolicy);
       setAntiRecallMode(returnedAntiRecall);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
+      setEnableScreenshotNotify(res.settings.enable_screenshot_notify !== false);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
@@ -427,10 +443,12 @@ export default function FeatureFlagsPage({
     nextFlags: FeatureFlags,
     nextVoicePolicy?: VoiceCallPolicy,
     nextAntiRecall?: AntiRecallMode,
+    nextEnableScreenshotNotify?: boolean,
   ): { key: string; label: string; from: string; to: string }[] => {
     const out: { key: string; label: string; from: string; to: string }[] = [];
     const targetVoice = nextVoicePolicy ?? voiceCallPolicy;
     const targetAntiRecall = nextAntiRecall ?? antiRecallMode;
+    const targetScreenshotNotify = nextEnableScreenshotNotify ?? enableScreenshotNotify;
     if (targetVoice !== voiceCallPolicy) {
       const fromLabel = VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === voiceCallPolicy)?.shortLabel || voiceCallPolicy;
       const toLabel = VOICE_CALL_POLICY_OPTIONS.find((o) => o.value === targetVoice)?.shortLabel || targetVoice;
@@ -443,6 +461,17 @@ export default function FeatureFlagsPage({
     }
     for (const meta of FLAG_CATALOG) {
       if (meta.key === 'allow_voice_call' || meta.key === 'allow_message_recall') continue;
+      if (meta.key === 'enable_screenshot_notify') {
+        if (enableScreenshotNotify !== targetScreenshotNotify) {
+          out.push({
+            key: meta.key,
+            label: meta.label,
+            from: enableScreenshotNotify ? '开启' : '关闭',
+            to: targetScreenshotNotify ? '开启' : '关闭',
+          });
+        }
+        continue;
+      }
       const cur = Boolean(flags[meta.key]);
       const nxt = Boolean(nextFlags[meta.key]);
       if (cur !== nxt) {
@@ -491,6 +520,20 @@ export default function FeatureFlagsPage({
 
   const toggleFlag = (item: FlagMeta) => {
     if (isBusy) return;
+    if (item.key === 'enable_screenshot_notify') {
+      const nextVal = !enableScreenshotNotify;
+      void persist(
+        flags,
+        adminBypass,
+        'enable_screenshot_notify',
+        `${item.label}已${nextVal ? '开启' : '关闭'}`,
+        undefined,
+        undefined,
+        undefined,
+        nextVal,
+      );
+      return;
+    }
     const nextVal = !flags[item.key];
     const next = { ...flags, [item.key]: nextVal };
     void persist(next, adminBypass, item.key, `${item.label}已${nextVal ? '开启' : '关闭'}`);
@@ -501,7 +544,13 @@ export default function FeatureFlagsPage({
     const next: FeatureFlags = { ...flags };
     for (const item of FLAG_CATALOG) {
       if (item.category !== catId) continue;
-      if (item.key === 'allow_voice_call' || item.key === 'allow_message_recall') continue;
+      if (
+        item.key === 'allow_voice_call' ||
+        item.key === 'allow_message_recall' ||
+        item.key === 'enable_screenshot_notify'
+      ) {
+        continue;
+      }
       if (item.dangerWhenOn) {
         next[item.key] = !enable;
       } else {
@@ -515,8 +564,10 @@ export default function FeatureFlagsPage({
       catId === 'calls' ? (enable ? 'all_users' : 'disabled') : undefined;
     const nextAntiRecall: AntiRecallMode | undefined =
       catId === 'security' ? (enable ? 'allow_normal' : 'hide_member_revoke') : undefined;
+    const nextEnableScreenshotNotify: boolean | undefined =
+      catId === 'security' ? enable : undefined;
     const cat = CATEGORIES.find((c) => c.id === catId);
-    const changes = buildDiffItems(next, nextVoicePolicy, nextAntiRecall);
+    const changes = buildDiffItems(next, nextVoicePolicy, nextAntiRecall, nextEnableScreenshotNotify);
     setPendingConfirm({
       title: `确认将「${cat?.title || catId}」一键${enable ? '全开' : '全关'}`,
       description: `即将批量修改「${cat?.title || catId}」下的所有功能开关并实时推送至全四端在线客户端。`,
@@ -527,6 +578,7 @@ export default function FeatureFlagsPage({
       nextFlags: next,
       nextVoicePolicy,
       nextAntiRecall,
+      nextEnableScreenshotNotify,
       changes,
     });
   };
@@ -539,7 +591,7 @@ export default function FeatureFlagsPage({
       allow_stranger_dm: true,
       global_protect_content: false,
     };
-    const changes = buildDiffItems(allOn, 'admin_to_member', 'hide_member_revoke');
+    const changes = buildDiffItems(allOn, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认应用「恢复标准全开」预设',
       description: '将全站功能开关恢复为标准运营配置（保留管理员呼叫与默认防撤回保护），变更立即生效。',
@@ -550,6 +602,7 @@ export default function FeatureFlagsPage({
       nextFlags: allOn,
       nextVoicePolicy: 'admin_to_member',
       nextAntiRecall: 'hide_member_revoke',
+      nextEnableScreenshotNotify: true,
       changes,
     });
   };
@@ -570,7 +623,7 @@ export default function FeatureFlagsPage({
       allow_global_search: false,
       global_protect_content: false,
     };
-    const changes = buildDiffItems(antiPoach, 'admin_to_member', 'hide_member_revoke');
+    const changes = buildDiffItems(antiPoach, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「商业防挖人运营模式」',
       description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、建群/频道、改资料及全局搜索等防挖人相关开关。',
@@ -581,6 +634,7 @@ export default function FeatureFlagsPage({
       nextFlags: antiPoach,
       nextVoicePolicy: 'admin_to_member',
       nextAntiRecall: 'hide_member_revoke',
+      nextEnableScreenshotNotify: true,
       changes,
     });
   };
@@ -613,7 +667,7 @@ export default function FeatureFlagsPage({
       allow_multi_account: false,
       global_protect_content: true,
     };
-    const changes = buildDiffItems(strict, 'disabled', 'hide_member_revoke');
+    const changes = buildDiffItems(strict, 'disabled', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「一键高安全防泄密模式」',
       description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、注册、多账号与防挖人相关能力！',
@@ -624,6 +678,7 @@ export default function FeatureFlagsPage({
       nextFlags: strict,
       nextVoicePolicy: 'disabled',
       nextAntiRecall: 'hide_member_revoke',
+      nextEnableScreenshotNotify: true,
       changes,
     });
   };
@@ -640,6 +695,7 @@ export default function FeatureFlagsPage({
       undefined,
       target.nextVoicePolicy,
       target.nextAntiRecall,
+      target.nextEnableScreenshotNotify,
     );
   };
 
@@ -648,9 +704,10 @@ export default function FeatureFlagsPage({
       FLAG_CATALOG.filter((f) => {
         if (f.key === 'allow_voice_call') return voiceCallPolicy !== 'disabled';
         if (f.key === 'allow_message_recall') return antiRecallMode !== 'hide_member_revoke';
+        if (f.key === 'enable_screenshot_notify') return enableScreenshotNotify;
         return f.dangerWhenOn ? !flags[f.key] : flags[f.key];
       }).length,
-    [flags, voiceCallPolicy, antiRecallMode],
+    [flags, voiceCallPolicy, antiRecallMode, enableScreenshotNotify],
   );
 
   const filteredByCategory = useMemo(() => {
@@ -953,7 +1010,10 @@ export default function FeatureFlagsPage({
                   );
                 }
 
-                const checked = Boolean(flags[item.key]);
+                const checked =
+                  item.key === 'enable_screenshot_notify'
+                    ? enableScreenshotNotify
+                    : Boolean(flags[item.key]);
                 const activeColor = item.dangerWhenOn ? 'bg-amber-500' : 'bg-sky-500';
                 return (
                   <div

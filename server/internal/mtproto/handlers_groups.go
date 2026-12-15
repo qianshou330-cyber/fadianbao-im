@@ -1456,9 +1456,10 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		pref.ProtectContent = req.Enabled
 		_ = g.store.UpsertChannelPref(r.ctx, pref)
 		callerUpdates, _ := g.push1v1NoForwardsUpdates(r.ctx, r.session.key(), me.UID, rp.TargetID, prevValue, req.Enabled)
-		if g.hub != nil {
+		if g.hub != nil && rp.TargetID != "" && rp.TargetID != me.UID {
 			peerPref := g.loadChannelPref(r.ctx, rp.TargetID, me.UID, models.ChannelTypePerson)
-			nfPayload, _ := json.Marshal(map[string]any{
+			nowMS := time.Now().UnixMilli()
+			actorPayload, _ := json.Marshal(map[string]any{
 				"channel_id":               rp.TargetID,
 				"channel_type":             models.ChannelTypePerson,
 				"actor_uid":                me.UID,
@@ -1469,14 +1470,35 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				"no_forwards_peer_enabled": peerPref.ProtectContent,
 				"from_mtproto":             true,
 			})
-			g.hub.PushToUIDs([]string{me.UID, rp.TargetID}, wshub.Event{
+			g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
 				Type:        "noforwards.updated",
 				ChannelID:   rp.TargetID,
 				ChannelType: models.ChannelTypePerson,
 				FromUID:     me.UID,
 				TargetUID:   rp.TargetID,
-				Payload:     nfPayload,
-				Timestamp:   time.Now().UnixMilli(),
+				Payload:     actorPayload,
+				Timestamp:   nowMS,
+			})
+			peerPayload, _ := json.Marshal(map[string]any{
+				"channel_id":               me.UID,
+				"channel_type":             models.ChannelTypePerson,
+				"actor_uid":                me.UID,
+				"peer_uid":                 rp.TargetID,
+				"prev_value":               prevValue,
+				"enabled":                  req.Enabled,
+				"no_forwards_my_enabled":   peerPref.ProtectContent,
+				"no_forwards_peer_enabled": req.Enabled,
+				"from_mtproto":             true,
+				"skip_mtproto_bridge":      true,
+			})
+			g.hub.PushToUIDs([]string{rp.TargetID}, wshub.Event{
+				Type:        "noforwards.updated",
+				ChannelID:   me.UID,
+				ChannelType: models.ChannelTypePerson,
+				FromUID:     me.UID,
+				TargetUID:   rp.TargetID,
+				Payload:     peerPayload,
+				Timestamp:   nowMS,
 			})
 		}
 		return callerUpdates, true, nil

@@ -252,6 +252,7 @@ export interface SystemSettings {
   broadcast_policy: string;
   voice_call_policy?: VoiceCallPolicy;
   admin_bypass_flags?: boolean;
+  enable_screenshot_notify?: boolean;
   invite_greeting_template?: string;
   features?: FeatureFlags;
   translate_api_url?: string;

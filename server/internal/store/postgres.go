@@ -52,6 +52,9 @@ func deepCopySystemSettings(in models.SystemSettings) models.SystemSettings {
 	} else if in.MediaCDNURLs != nil {
 		out.MediaCDNURLs = []string{}
 	}
+	effSN := models.EffectiveEnableScreenshotNotify(in)
+	out.EnableScreenshotNotify = &effSN
+	out.Features.EnableScreenshotNotify = effSN
 	return out
 }
 
@@ -224,6 +227,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V467StoriesFullParitySQL); err != nil {
 		return fmt.Errorf("init v4.6.7 stories full parity schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V468Round17ScreenshotAndStoryPrefsSQL); err != nil {
+		return fmt.Errorf("init v4.6.8 screenshot & story prefs schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -242,6 +248,7 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		"story_max_video_sec":            strconv.Itoa(defaults.StoryMaxVideoSec),
 		"story_archive_retention_days":   strconv.Itoa(defaults.StoryArchiveRetentionDays),
 		"story_default_noforwards":       strconv.FormatBool(defaults.StoryDefaultNoForwards),
+		"enable_screenshot_notify":       strconv.FormatBool(models.EffectiveEnableScreenshotNotify(defaults)),
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -666,8 +673,14 @@ func (s *PostgresStore) loadSettingsFromDB(ctx context.Context) (models.SystemSe
 			}
 		case "story_default_noforwards":
 			out.StoryDefaultNoForwards = v == "true" || v == "1"
+		case "enable_screenshot_notify":
+			b := v == "true" || v == "1"
+			out.EnableScreenshotNotify = &b
 		}
 	}
+	effSN := models.EffectiveEnableScreenshotNotify(out)
+	out.EnableScreenshotNotify = &effSN
+	out.Features.EnableScreenshotNotify = effSN
 	return out, rows.Err()
 }
 
@@ -679,6 +692,9 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 	set.StoryDailyLimit = models.EffectiveStoryDailyLimit(set)
 	set.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(set)
 	set.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(set)
+	effSN := models.EffectiveEnableScreenshotNotify(set)
+	set.EnableScreenshotNotify = &effSN
+	set.Features.EnableScreenshotNotify = effSN
 	featBytes, _ := json.Marshal(set.Features)
 	cdnURLsBytes, _ := json.Marshal(set.MediaCDNURLs)
 	if len(set.MediaCDNURLs) == 0 {
@@ -722,6 +738,7 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"story_max_video_sec":            strconv.Itoa(set.StoryMaxVideoSec),
 		"story_archive_retention_days":   strconv.Itoa(set.StoryArchiveRetentionDays),
 		"story_default_noforwards":       strconv.FormatBool(set.StoryDefaultNoForwards),
+		"enable_screenshot_notify":       strconv.FormatBool(effSN),
 	}
 	allowEmpty := map[string]bool{
 		"features_json":       true,

@@ -1973,6 +1973,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_saved_messages", Value: &tg.JSONBool{Value: flagBool(f.AllowSavedMessages)}},
 		{Key: "fdb_allow_global_search", Value: &tg.JSONBool{Value: flagBool(f.AllowGlobalSearch)}},
 		{Key: "fdb_allow_media_download", Value: &tg.JSONBool{Value: flagBool(f.AllowMediaDownload)}},
+		{Key: "fdb_enable_screenshot_notify", Value: &tg.JSONBool{Value: models.EffectiveEnableScreenshotNotify(settings)}},
 	}
 	return &tg.HelpAppConfig{
 		Hash:   int(time.Now().Unix()),

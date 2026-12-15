@@ -35,6 +35,8 @@ export interface GoUser {
   note?: string;
   no_forwards_my_enabled?: boolean;
   no_forwards_peer_enabled?: boolean;
+  is_close_friend?: boolean;
+  are_stories_hidden?: boolean;
 }
 
 export interface GoContact {
@@ -61,6 +63,8 @@ export interface GoContact {
   contact_note?: string;
   no_forwards_my_enabled?: boolean;
   no_forwards_peer_enabled?: boolean;
+  is_close_friend?: boolean;
+  are_stories_hidden?: boolean;
   online?: boolean;
   last_seen_at?: string;
 }

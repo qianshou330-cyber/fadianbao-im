@@ -43,7 +43,9 @@ import {
   tgMsgNumToGoId,
 } from './idMap';
 import {
+  clearKnownCloseFriends,
   clearKnownContacts,
+  clearKnownStoriesHiddenUids,
   clearMediaRegistries,
   decodeBase64OrBytes,
   goStoryIdToNum,
@@ -60,6 +62,7 @@ import {
   mapServerPhoneCallToApiPhoneCall,
   markKnownContact,
   serverEntitiesToApiEntities,
+  setKnownCloseFriends,
   setOnWebPageMapped,
 } from './mappers';
 import { FDB_CLIENT_VERSION, fdbAppUpdater } from './appUpdater';
@@ -534,6 +537,9 @@ class FdbClient {
     this.rawMessagesByGoId.clear();
     this.pendingClientMsgs.clear();
     clearKnownContacts();
+    clearKnownCloseFriends();
+    clearKnownStoriesHiddenUids();
+    fdbFeatureFlags.setCurrentRole('member');
     clearIdMappings();
     resetRemoteStickerPacks();
     void clearAllLocalCache();
@@ -882,6 +888,8 @@ class FdbClient {
         friendlyMsg = data.error || '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员';
       } else if (errCode === 'CHAT_FORWARDS_RESTRICTED') {
         friendlyMsg = '对方已开启禁止转发';
+      } else if (errCode === 'STORY_FORWARDS_RESTRICTED') {
+        friendlyMsg = '该动态已禁止转发';
       } else if (errCode === 'USER_MUTED') {
         friendlyMsg = data.error || '您已被禁言，暂时无法发送消息';
       }
@@ -1478,6 +1486,7 @@ class FdbClient {
 
     this.connectWS();
     fdbAppUpdater.startMonitor();
+    void fdbFeatureFlags.fetchPublicConfig();
     void this.refreshContactsCache();
     void loadRemoteStickerPacks({
       force: true,
@@ -1488,7 +1497,26 @@ class FdbClient {
 
   public async refreshContactsCache() {
     try {
-      const res = await this.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=200');
+      const [res, cfRes] = await Promise.all([
+        this.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=200'),
+        fdbFeatureFlags.isAllowed('allow_stories')
+          ? this.apiFetch<{ user_ids?: any[]; close_friends?: any[]; users?: any[] }>('/api/v1/stories/close-friends')
+            .catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+      const closeFriendSet = new Set<string>();
+      if (cfRes) {
+        const rawCf = Array.isArray(cfRes.user_ids)
+          ? cfRes.user_ids
+          : (Array.isArray(cfRes.close_friends)
+            ? cfRes.close_friends
+            : (Array.isArray(cfRes.users) ? cfRes.users : []));
+        for (const item of rawCf) {
+          const uid = typeof item === 'string' ? item.trim() : String(item?.uid || item?.user_uid || '').trim();
+          if (uid) closeFriendSet.add(uid);
+        }
+        setKnownCloseFriends(Array.from(closeFriendSet));
+      }
       for (const c of res?.contacts || []) {
         markKnownContact(c.uid, true);
         const existing = this.usersByUid.get(c.uid) as (GoUser & GoContact) | undefined;
@@ -1498,6 +1526,9 @@ class FdbClient {
           fdb_id: c.fdb_id ?? existing?.fdb_id,
           is_contact: true,
           is_mutual_contact: c.is_mutual_contact ?? existing?.is_mutual_contact,
+          is_close_friend: cfRes
+            ? closeFriendSet.has(c.uid)
+            : (c.is_close_friend ?? existing?.is_close_friend),
           remark: c.remark ?? c.contact_remark ?? existing?.remark,
           contact_remark: c.contact_remark ?? c.remark ?? existing?.contact_remark,
         };
@@ -2591,14 +2622,23 @@ class FdbClient {
           const uid = resolvedPeerUid || tgIdToGoUserId(tgId);
           const cached = uid ? (this.usersByUid.get(uid) as GoUser | undefined) : undefined;
           const isFromSelf = Boolean(evt.from_uid && myUid && evt.from_uid === myUid);
+          const shouldSwapMtprotoPerspective = Boolean(
+            payload.from_mtproto && !isFromSelf && payload.perspective !== 'peer',
+          );
+          const rawMyEnabled = shouldSwapMtprotoPerspective
+            ? payload.no_forwards_peer_enabled
+            : payload.no_forwards_my_enabled;
+          const rawPeerEnabled = shouldSwapMtprotoPerspective
+            ? payload.no_forwards_my_enabled
+            : payload.no_forwards_peer_enabled;
 
-          const myEnabled = payload.no_forwards_my_enabled !== undefined
-            ? Boolean(payload.no_forwards_my_enabled)
+          const myEnabled = rawMyEnabled !== undefined
+            ? Boolean(rawMyEnabled)
             : (isFromSelf && payload.enabled !== undefined
               ? Boolean(payload.enabled)
               : cached?.no_forwards_my_enabled);
-          const peerEnabled = payload.no_forwards_peer_enabled !== undefined
-            ? Boolean(payload.no_forwards_peer_enabled)
+          const peerEnabled = rawPeerEnabled !== undefined
+            ? Boolean(rawPeerEnabled)
             : (!isFromSelf && evt.from_uid && payload.enabled !== undefined
               ? Boolean(payload.enabled)
               : cached?.no_forwards_peer_enabled);

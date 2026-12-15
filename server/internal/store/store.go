@@ -14,6 +14,7 @@ import (
 var (
 	ErrNotFound             = errors.New("not found")
 	ErrConflict             = errors.New("already exists")
+	ErrForbidden            = errors.New("forbidden")
 	ErrUsernameLocked       = errors.New("username change locked")
 	ErrPollClosed           = errors.New("poll closed")
 	ErrPollRevoteNotAllowed = errors.New("revote not allowed")
@@ -487,9 +488,20 @@ type Store interface {
 	ListAllGroupsPaginated(ctx context.Context, limit, offset int) ([]models.Group, error)
 	ListRecalledMessagesPaginated(ctx context.Context, query, channelID string, limit, offset int) ([]models.AuditMessage, int, error)
 	ListAdminAuditLogsPaginated(ctx context.Context, query, action string, limit, offset int) ([]models.AdminAuditLog, int, error)
+
+	// v4.6.8 (Round 17): Sticker pack lookup, single channel pref lookup, protected-source media check,
+	// and unified user_story_preferences (close friends, story blocklist, hidden story owners).
+	GetStickerPackByID(ctx context.Context, packID string) (*models.StickerPack, error)
+	GetChannelPref(ctx context.Context, userUID, channelID string, channelType uint8) (models.ChannelPref, bool, error)
+	IsMediaFileProtectedForUser(ctx context.Context, uid, fileID string) (bool, error)
+	GetUserStoryPreferences(ctx context.Context, uid string) (models.UserStoryPreferences, error)
+	SetUserStoryCloseFriends(ctx context.Context, uid string, friendUIDs []string) (models.UserStoryPreferences, error)
+	SetUserStoryBlocklist(ctx context.Context, uid string, blockedUIDs []string) (models.UserStoryPreferences, error)
+	SetUserStoryPeerHidden(ctx context.Context, uid, ownerUID string, hidden bool) (models.UserStoryPreferences, error)
 }
 
 func DefaultSettings() models.SystemSettings {
+	defaultScreenshotNotify := true
 	return models.SystemSettings{
 		RegistrationMode:            models.RegModeInviteOnly,
 		AntiRecallPolicy:            models.PolicyAllUsers,
@@ -505,6 +517,7 @@ func DefaultSettings() models.SystemSettings {
 		StoryMaxVideoSec:            models.DefaultStoryMaxVideoSec,
 		StoryArchiveRetentionDays:   models.DefaultStoryArchiveRetentionDays,
 		StoryDefaultNoForwards:      true,
+		EnableScreenshotNotify:      &defaultScreenshotNotify,
 	}
 }
 

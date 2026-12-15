@@ -396,20 +396,19 @@ func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, acto
 // push1v1NoForwardsUpdates broadcasts 1v1 protect_content toggle updates to both sides,
 // persisting 1 PTS log entry per participant (even if offline) inside lockUserPush via pushDMUpdatesSerialized.
 func (g *Gateway) push1v1NoForwardsUpdates(ctx context.Context, exclude sessionKey, actorUID, peerUID string, prevValue, enabled bool) (*tg.Updates, int) {
+	if actorUID == "" || peerUID == "" || actorUID == peerUID {
+		return &tg.Updates{Date: int(time.Now().Unix())}, 0
+	}
 	svcMsgID := g.idMap.MsgID("nf_" + uuid.NewString())
 	var callerUpdates *tg.Updates
-	if actorUID != "" {
-		g.pushDMUpdatesSerialized(ctx, []string{actorUID}, exclude, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
-			pts := g.logUserPtsNoForwards(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
-			callerUpdates = g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, pts, prevValue, enabled)
-			return callerUpdates
-		})
-	}
-	if peerUID != "" && peerUID != actorUID {
-		g.pushDMUpdatesSerialized(ctx, []string{peerUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
-			pts := g.logUserPtsNoForwards(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
-			return g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, pts, prevValue, enabled)
-		})
-	}
+	g.pushDMUpdatesSerialized(ctx, []string{actorUID}, exclude, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+		pts := g.logUserPtsNoForwards(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+		callerUpdates = g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, pts, prevValue, enabled)
+		return callerUpdates
+	})
+	g.pushDMUpdatesSerialized(ctx, []string{peerUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+		pts := g.logUserPtsNoForwards(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, prevValue, enabled)
+		return g.build1v1NoForwardsUpdates(sessCtx, viewerUID, actorUID, peerUID, svcMsgID, pts, prevValue, enabled)
+	})
 	return callerUpdates, svcMsgID
 }

@@ -65,4 +65,7 @@ var V465LocalEvictedSQL string
 //go:embed 021_round16_stories_full_parity.sql
 var V467StoriesFullParitySQL string
 
+//go:embed 022_round17_screenshot_and_story_prefs.sql
+var V468Round17ScreenshotAndStoryPrefsSQL string
+
 

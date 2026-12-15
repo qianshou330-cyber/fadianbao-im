@@ -60,6 +60,8 @@ const MAX_WEBPAGE_PREVIEW_ENTRIES = 250;
 export const mediaUrlRegistry = new Map<string, { url: string; mimeType?: string; fallbackUrl?: string }>();
 export const directStreamUrlRegistry = new Map<string, string>();
 export const knownContactUids = new Set<string>();
+export const knownCloseFriendUids = new Set<string>();
+export const knownStoriesHiddenUids = new Set<string>();
 const webPagePreviewByUrl = new Map<string, { webPage: ApiWebPageFull; raw: GoLinkPreview }>();
 let onWebPageMappedCallback: ((webPage: ApiWebPageFull) => void) | undefined;
 
@@ -157,6 +159,37 @@ export function markKnownContact(uid: string, isContact = true) {
 
 export function clearKnownContacts() {
   knownContactUids.clear();
+}
+
+export function setKnownCloseFriends(uids: string[]) {
+  knownCloseFriendUids.clear();
+  for (const uid of uids) {
+    const clean = String(uid || '').trim();
+    if (clean) knownCloseFriendUids.add(clean);
+  }
+}
+
+export function clearKnownCloseFriends() {
+  knownCloseFriendUids.clear();
+}
+
+export function markStoriesHiddenUid(uid: string, hidden: boolean) {
+  const clean = String(uid || '').trim();
+  if (!clean) return;
+  if (hidden) knownStoriesHiddenUids.add(clean);
+  else knownStoriesHiddenUids.delete(clean);
+}
+
+export function setKnownStoriesHiddenUids(uids: string[]) {
+  knownStoriesHiddenUids.clear();
+  for (const uid of uids) {
+    const clean = String(uid || '').trim();
+    if (clean) knownStoriesHiddenUids.add(clean);
+  }
+}
+
+export function clearKnownStoriesHiddenUids() {
+  knownStoriesHiddenUids.clear();
 }
 
 function extractAvatarVersionToken(url?: string): string {
@@ -504,6 +537,18 @@ export function mapGoUserToApiUser(
       : knownContactUids.has(u.uid)
   );
   const isMutualFriend = isFriend && Boolean((u as GoUser).is_mutual_contact);
+  const explicitIsCloseFriend = (u as GoUser).is_close_friend;
+  const isCloseFriend = !isSelf && !isServiceNotice && (
+    explicitIsCloseFriend !== undefined
+      ? Boolean(explicitIsCloseFriend)
+      : knownCloseFriendUids.has(u.uid)
+  );
+  const explicitStoriesHidden = (u as GoUser).are_stories_hidden;
+  const areStoriesHidden = !isSelf && !isServiceNotice && (
+    explicitStoriesHidden !== undefined
+      ? Boolean(explicitStoriesHidden)
+      : knownStoriesHiddenUids.has(u.uid)
+  );
   const role = (u as GoUser).role || '';
   const isAdmin = role === 'super_admin' || role === 'admin';
   const phoneVisible = (u as GoUser).phone_visible;
@@ -515,6 +560,8 @@ export function mapGoUserToApiUser(
     isSelf: isSelf ? true : undefined,
     isContact: isFriend ? true : undefined,
     isMutualContact: isMutualFriend ? true : undefined,
+    isCloseFriend: isCloseFriend ? true : undefined,
+    areStoriesHidden: areStoriesHidden ? true : undefined,
     isVerified: isServiceNotice || isAdmin ? true : undefined,
     isSupport: isServiceNotice ? true : undefined,
     isPremium: undefined,
@@ -1012,10 +1059,13 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
   const posterRaw = st.poster_url || st.thumb_url || '';
   const posterUrl = posterRaw ? resolveMediaUrl(posterRaw) : '';
   const photoThumbUrl = posterUrl || mediaUrl;
+  const mediaVer = String(st.media_file_id || extractAvatarVersionToken(mediaUrl) || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 24);
   const content: MediaContent = {};
 
   if (st.media_type === 'video' && mediaUrl) {
-    const vidId = `fdbstvid_${numId}`;
+    const vidId = mediaVer ? `fdbstvid_${numId}_${mediaVer}` : `fdbstvid_${numId}`;
     const durationMs = Number(st.duration_ms || 0);
     const durationSec = durationMs > 0 ? Math.max(1, Math.round(durationMs / 1000)) : 15;
     const width = Number(st.width || 0) || 720;
@@ -1038,7 +1088,7 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
       supportsStreaming: true,
     };
   } else if (mediaUrl) {
-    const photoId = `fdbstph_${numId}`;
+    const photoId = mediaVer ? `fdbstph_${numId}_${mediaVer}` : `fdbstph_${numId}`;
     const width = Number(st.width || 0) || 1080;
     const height = Number(st.height || 0) || 1920;
     registerMediaUrl(`photo${photoId}`, mediaUrl, 'image/jpeg');
@@ -1095,6 +1145,17 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
       .filter(Boolean)
     : undefined;
 
+  const repostFromUid = String(st.repost_from_uid || st.fwd_from_uid || '').trim();
+  const repostStoryStr = String(st.repost_story_id || st.fwd_from_story_id || '').trim();
+  const repostFromName = String(st.repost_from_name || st.fwd_from_name || '').trim();
+  const forwardInfo = (repostFromUid || repostStoryStr || repostFromName)
+    ? {
+      ...(repostFromUid ? { fromPeerId: goUserIdToTgId(repostFromUid) } : {}),
+      ...(repostFromName ? { fromName: repostFromName } : {}),
+      ...(repostStoryStr ? { storyId: goStoryIdToNum(repostStoryStr) } : {}),
+    }
+    : undefined;
+
   return {
     '@type': 'story',
     id: numId,
@@ -1102,6 +1163,7 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
     date,
     expireDate,
     content,
+    ...(forwardInfo ? { forwardInfo } : {}),
     isOut: isOut ? true : undefined,
     isInProfile: Boolean(st.is_pinned),
     isEdited: Boolean(st.is_edited) || undefined,
@@ -1244,7 +1306,7 @@ export function mapGoAuditMessageToApiMessage(
   );
 
   if (msgType === 13) {
-    // Standard centered group/channel system notification (channel_create / chat_add_user) with text fallback
+    // Standard centered group/channel/DM system notification (channel_create / chat_add_user / screenshot_taken)
     const serviceAction = String(payload.service_action || '').trim();
     if (serviceAction === 'channel_create') {
       content.action = {
@@ -1253,10 +1315,10 @@ export function mapGoAuditMessageToApiMessage(
         title: String(payload.title || payload.name || ''),
       };
     } else if (serviceAction === 'chat_add_user') {
-      const rawMembers = Array.isArray(payload.member_uids)
-        ? payload.member_uids
-        : (Array.isArray(payload.user_ids) ? payload.user_ids : []);
-      const userIds = rawMembers
+      const rawUids = (Array.isArray(payload.added_uids) && payload.added_uids.length > 0 ? payload.added_uids : undefined)
+        || (Array.isArray(payload.member_uids) && payload.member_uids.length > 0 ? payload.member_uids : undefined)
+        || (Array.isArray(payload.user_ids) ? payload.user_ids : []);
+      const userIds = rawUids
         .map((uid: any) => String(uid || '').trim())
         .filter(Boolean)
         .map((uid: string) => goUserIdToTgId(uid));
@@ -1267,6 +1329,11 @@ export function mapGoAuditMessageToApiMessage(
           userIds,
         };
       }
+    } else if (serviceAction === 'screenshot_taken') {
+      content.action = {
+        mediaType: 'action',
+        type: 'screenshotTaken',
+      };
     }
   } else if (msgType === 11 && payload.todo) {
     // Collaborative TodoList (Checklist)

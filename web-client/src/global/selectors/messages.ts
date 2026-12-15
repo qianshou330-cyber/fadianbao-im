@@ -748,6 +748,7 @@ export function selectAllowedMessageActionsSlow<T extends GlobalState>(
   const hasTtl = hasMessageTtl(message);
   const { content } = message;
   const isBoostMessage = message.content.action?.type === 'boostApply';
+  const isScreenshotTakenMessage = message.content.action?.type === 'screenshotTaken';
   const isMonoforum = chat.isMonoforum;
 
   const canPinMessage = selectCanPinMessagesInChat(global, chat);
@@ -770,20 +771,23 @@ export function selectAllowedMessageActionsSlow<T extends GlobalState>(
 
   const canNotDeleteBoostMessage = isBoostMessage && isOwn
     && !getHasAdminRight(chat, 'deleteMessages');
+  const canNotDeleteScreenshotMessage = isScreenshotTakenMessage
+    && !fdbFeatureFlags.isCurrentUserAdmin();
 
   const hideMemberRevoke = fdbFeatureFlags.shouldHideMemberRevoke();
   const isGroupAdminWithDelete = Boolean(chat.isOwner || getHasAdminRight(chat, 'deleteMessages'));
 
-  const canDelete = (!isLocal || isFailed) && !isServiceNotification && !canNotDeleteBoostMessage && (
-    hideMemberRevoke
-      ? (isPrivate || isGroupAdminWithDelete)
-      : (
-        isPrivate
-        || isOwn
-        || isBasicGroup
-        || getHasAdminRight(chat, 'deleteMessages')
-      )
-  );
+  const canDelete = (!isLocal || isFailed) && !isServiceNotification
+    && !canNotDeleteBoostMessage && !canNotDeleteScreenshotMessage && (
+      hideMemberRevoke
+        ? (isPrivate || isGroupAdminWithDelete)
+        : (
+          isPrivate
+          || isOwn
+          || isBasicGroup
+          || getHasAdminRight(chat, 'deleteMessages')
+        )
+    );
 
   const canReport = !isPrivate && !isOwn;
 

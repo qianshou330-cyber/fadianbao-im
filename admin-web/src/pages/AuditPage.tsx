@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ShieldAlert,
   Search,
@@ -269,14 +269,24 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
+  const reqSeqRef = useRef(0);
+  const groupsReqSeqRef = useRef(0);
+
   // Load groups once for channel selector + fallback channel name mapping
   useEffect(() => {
+    const seq = ++groupsReqSeqRef.current;
     client
       .listGroups('')
-      .then((res) => setGroups(res.groups || []))
+      .then((res) => {
+        if (seq !== groupsReqSeqRef.current) return;
+        setGroups(res.groups || []);
+      })
       .catch(() => {
         // Non-fatal fallback
       });
+    return () => {
+      groupsReqSeqRef.current += 1;
+    };
   }, [client]);
 
   const groupNameMap = useMemo(() => {
@@ -290,6 +300,7 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
   }, [groups]);
 
   const loadData = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -301,6 +312,7 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
           q: appliedMsgQuery,
           channel_id: channelFilter,
         });
+        if (seq !== reqSeqRef.current) return;
         setMessages(res.messages || res.recalled_messages || []);
         setMsgTotal(res.total);
       } else if (tab === 'admin_logs') {
@@ -311,23 +323,30 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
           q: appliedLogQuery,
           action: actionFilter,
         });
+        if (seq !== reqSeqRef.current) return;
         setAdminLogs(res.logs || []);
         setLogTotal(res.total);
       } else {
         const offset = (msgPage - 1) * PAGE_SIZE;
         const res = await client.searchMessages(appliedMsgQuery, '', PAGE_SIZE, offset);
+        if (seq !== reqSeqRef.current) return;
         setMessages(res.messages || []);
         setMsgTotal(res.total);
       }
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载审计记录失败，请稍后重试');
     } finally {
+      if (seq !== reqSeqRef.current) return;
       setLoading(false);
     }
   }, [client, tab, msgPage, appliedMsgQuery, channelFilter, logPage, appliedLogQuery, actionFilter]);
 
   useEffect(() => {
     void loadData();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [loadData]);
 
   const switchTab = (next: AuditTab) => {

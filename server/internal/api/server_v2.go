@@ -183,6 +183,9 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_pin_messages") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID   string `json:"channel_id"`
@@ -194,6 +197,8 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	req.MessageID = strings.TrimSpace(req.MessageID)
 	if req.ChannelID == "" || req.MessageID == "" {
 		writeErr(w, http.StatusBadRequest, "channel_id and message_id required")
 		return
@@ -201,11 +206,33 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, req.ChannelID) {
+	if req.ChannelType == models.ChannelTypeGroup {
+		if !s.requireGroupPinRights(w, r, req.ChannelID) {
+			return
+		}
+	} else if req.ChannelID != "" && req.ChannelID != claims.UID {
+		if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "对方已屏蔽您的操作")
+			return
+		}
+		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "无权操作该私聊置顶")
+			return
+		}
+	}
+	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	// P0-SRV-2: Strictly verify message exists AND belongs to target channel (prevents cross-channel Pin IDOR).
+	msg, err := s.store.GetMessageByID(r.Context(), req.MessageID)
+	if err != nil || msg == nil {
+		writeErr(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	if msg.ChannelID != key || msg.ChannelType != req.ChannelType {
+		writeErr(w, http.StatusForbidden, "消息不属于指定会话")
 		return
 	}
 	pin := &models.PinnedMessage{
-		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
+		ChannelID:   key,
 		ChannelType: req.ChannelType,
 		MessageID:   req.MessageID,
 		PreviewText: req.PreviewText,
@@ -906,28 +933,90 @@ func (s *Server) handleCancelScheduledMessage(w http.ResponseWriter, r *http.Req
 func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID    string `json:"channel_id"`
-		ChannelType  uint8  `json:"channel_type"`
-		IsMuted      bool   `json:"is_muted"`
-		IsArchived   bool   `json:"is_archived"`
-		IsPinned     bool   `json:"is_pinned"`
-		MarkedUnread bool   `json:"marked_unread"`
+		ChannelID        string          `json:"channel_id"`
+		ChannelType      uint8           `json:"channel_type"`
+		IsMuted          *bool           `json:"is_muted"`
+		MuteUntil        json.RawMessage `json:"mute_until"`
+		IsArchived       *bool           `json:"is_archived"`
+		IsPinned         *bool           `json:"is_pinned"`
+		MarkedUnread     *bool           `json:"marked_unread"`
+		AutoDeleteTTLSec *int            `json:"auto_delete_ttl_sec"`
+		ProtectContent   *bool           `json:"protect_content"`
+		ThemeEmoticon    *string         `json:"theme_emoticon"`
+		HistoryTTLSec    *int            `json:"history_ttl_sec"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	if req.ChannelID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id required")
+		return
+	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	pref := models.ChannelPref{
-		UserUID:      claims.UID,
-		ChannelID:    req.ChannelID,
-		ChannelType:  req.ChannelType,
-		IsMuted:      req.IsMuted,
-		IsArchived:   req.IsArchived,
-		IsPinned:     req.IsPinned,
-		MarkedUnread: req.MarkedUnread,
+	pref, found, err := s.store.GetChannelPref(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		pref = models.ChannelPref{
+			UserUID:     claims.UID,
+			ChannelID:   req.ChannelID,
+			ChannelType: req.ChannelType,
+		}
+	}
+	if req.IsMuted != nil {
+		pref.IsMuted = *req.IsMuted
+	}
+	if len(req.MuteUntil) > 0 {
+		rawMU := strings.TrimSpace(string(req.MuteUntil))
+		if rawMU == "null" || rawMU == `""` || rawMU == "0" {
+			pref.MuteUntil = nil
+		} else {
+			var t time.Time
+			if err := json.Unmarshal(req.MuteUntil, &t); err == nil && !t.IsZero() {
+				pref.MuteUntil = &t
+			} else {
+				var sec int64
+				if err := json.Unmarshal(req.MuteUntil, &sec); err == nil && sec > 0 {
+					ts := time.Unix(sec, 0).UTC()
+					pref.MuteUntil = &ts
+				}
+			}
+		}
+	}
+	if req.IsArchived != nil {
+		pref.IsArchived = *req.IsArchived
+	}
+	if req.IsPinned != nil {
+		pref.IsPinned = *req.IsPinned
+	}
+	if req.MarkedUnread != nil {
+		pref.MarkedUnread = *req.MarkedUnread
+	}
+	if req.AutoDeleteTTLSec != nil {
+		ttl := *req.AutoDeleteTTLSec
+		if ttl < 0 {
+			ttl = 0
+		}
+		pref.AutoDeleteTTLSec = ttl
+	}
+	if req.ProtectContent != nil {
+		pref.ProtectContent = *req.ProtectContent
+	}
+	if req.ThemeEmoticon != nil {
+		pref.ThemeEmoticon = strings.TrimSpace(*req.ThemeEmoticon)
+	}
+	if req.HistoryTTLSec != nil {
+		ttl := *req.HistoryTTLSec
+		if ttl < 0 {
+			ttl = 0
+		}
+		pref.HistoryTTLSec = ttl
 	}
 	if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1068,30 +1157,37 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 		req.Title = "自定义贴纸包"
 	}
 	packID := strings.TrimSpace(req.PackID)
+	ownerUID := claims.UID
+	var existingPack *models.StickerPack
 	if packID == "" {
 		packID = "sp_" + uuid.NewString()[:8]
+	} else if ep, err := s.store.GetStickerPackByID(r.Context(), packID); err == nil && ep != nil {
+		// P0-SRV-4: Reject overwriting another user's or official sticker pack unless owner or admin.
+		if ep.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "无权修改或覆盖他人贴纸包")
+			return
+		}
+		existingPack = ep
+		if ep.OwnerUID != "" {
+			ownerUID = ep.OwnerUID
+		}
 	}
 	isPub := false
 	if models.IsAdminRole(claims.Role) {
 		isPub = true
 		if req.IsPublic != nil {
 			isPub = *req.IsPublic
+		} else if existingPack != nil {
+			isPub = existingPack.IsPublic
 		}
 	}
 	items := normalizeStickerItems(req.Items)
-	if req.AppendItems {
-		if existingPacks, err := s.store.ListStickerPacks(r.Context(), claims.UID); err == nil {
-			for _, ep := range existingPacks {
-				if ep.PackID == packID {
-					items = append(ep.Items, items...)
-					break
-				}
-			}
-		}
+	if req.AppendItems && existingPack != nil {
+		items = append(append([]models.StickerItem(nil), existingPack.Items...), items...)
 	}
 	pack := &models.StickerPack{
 		PackID:        packID,
-		OwnerUID:      claims.UID,
+		OwnerUID:      ownerUID,
 		Title:         req.Title,
 		ShortName:     strings.TrimSpace(req.ShortName),
 		IsPublic:      isPub,
@@ -1099,6 +1195,10 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 		Items:         items,
 	}
 	if err := s.store.UpsertStickerPack(r.Context(), pack); err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			writeErr(w, http.StatusForbidden, "无权修改或覆盖他人贴纸包")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}

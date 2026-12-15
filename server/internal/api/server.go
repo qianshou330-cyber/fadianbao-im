@@ -797,6 +797,8 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	pubSettings.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(settings)
 	pubSettings.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(settings)
 	pubSettings.StoryDefaultNoForwards = settings.StoryDefaultNoForwards
+	enableScreenshotNotify := models.EffectiveEnableScreenshotNotify(settings)
+	pubSettings.EnableScreenshotNotify = &enableScreenshotNotify
 
 	viewerRole := models.RoleMember
 	if optClaims, ok := s.parseOptionalMediaClaims(r); ok && optClaims != nil {
@@ -806,6 +808,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	effectiveFeatures.VoiceCallPolicy = policy
 	effectiveFeatures.AllowVoiceCall = models.CanInitiateVoiceCall(settings, viewerRole)
 	effectiveFeatures.AntiRecallMode = antiRecallMode
+	effectiveFeatures.EnableScreenshotNotify = enableScreenshotNotify
 	pubSettings.Features = effectiveFeatures
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -822,6 +825,8 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"allow_incoming_admin_call":      models.CanReceiveAdminVoiceCall(settings),
 		"anti_recall_mode":               antiRecallMode,
 		"anti_recall_policy":             settings.AntiRecallPolicy,
+		"enable_screenshot_notify":       enableScreenshotNotify,
+		"is_admin":                       models.IsAdminRole(viewerRole),
 		"settings":                       pubSettings,
 		"features":                       effectiveFeatures,
 		"admin_bypass_flags":             settings.AdminBypassFlags,
@@ -2069,6 +2074,12 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 		isGroupMgr = s.store.IsGroupAdminOrOwner(r.Context(), orig.ChannelID, claims.UID)
 	}
 	wantRevoke := req.Revoke == nil || *req.Revoke
+
+	// R17-D3: Non-admins cannot delete or recall screenshot_taken service alerts (anti-tampering).
+	if !isSysAdmin && models.IsScreenshotTakenServiceMessage(orig) {
+		writeErr(w, http.StatusForbidden, "截屏提醒消息禁止普通用户删除或撤回")
+		return
+	}
 
 	// Local-only delete (!revoke): permitted for BOTH private and group participants without affecting other members.
 	if !wantRevoke {
@@ -3796,21 +3807,21 @@ func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resolvedRelease := *latest
-	if strings.HasPrefix(resolvedRelease.DownloadURL, "/") {
-		if baseURL := s.resolvedSafeBaseURL(r); baseURL != "" {
-			resolvedRelease.DownloadURL = baseURL + resolvedRelease.DownloadURL
-		}
+	resolvedRelease.DownloadURL = s.resolvePublicDownloadURL(r, resolvedRelease.DownloadURL)
+	if resolvedRelease.FallbackURL != "" {
+		resolvedRelease.FallbackURL = s.resolvePublicDownloadURL(r, resolvedRelease.FallbackURL)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_update":      hasUpdate,
 		"platform":        platform,
 		"current_version": curVer,
-		"latest":          latest,
+		"latest":          &resolvedRelease,
 		"release":         resolvedRelease,
 		"version_name":    resolvedRelease.VersionName,
 		"version_code":    resolvedRelease.VersionCode,
 		"download_url":    resolvedRelease.DownloadURL,
+		"fallback_url":    resolvedRelease.FallbackURL,
 		"release_notes":   resolvedRelease.Changelog,
 		"sha256":          resolvedRelease.SHA256,
 	})
@@ -4022,6 +4033,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		StoryMaxVideoSec            *int            `json:"story_max_video_sec"`
 		StoryArchiveRetentionDays   *int            `json:"story_archive_retention_days"`
 		StoryDefaultNoForwards      *bool           `json:"story_default_noforwards"`
+		EnableScreenshotNotify      *bool           `json:"enable_screenshot_notify"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -4139,6 +4151,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if patch.StoryDefaultNoForwards != nil {
 		cur.StoryDefaultNoForwards = *patch.StoryDefaultNoForwards
 	}
+	screenshotNotifyExplicit := false
+	if patch.EnableScreenshotNotify != nil {
+		v := *patch.EnableScreenshotNotify
+		cur.EnableScreenshotNotify = &v
+		cur.Features.EnableScreenshotNotify = v
+		screenshotNotifyExplicit = true
+	}
 	policyExplicit := false
 	if patch.VoiceCallPolicy != nil && strings.TrimSpace(*patch.VoiceCallPolicy) != "" {
 		norm := models.NormalizeVoiceCallPolicy(*patch.VoiceCallPolicy)
@@ -4192,6 +4211,16 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			}
 		} else {
 			mergedFeat.AntiRecallMode = cur.AntiRecallMode
+		}
+		if !screenshotNotifyExplicit {
+			if _, hasSN := featKeys["enable_screenshot_notify"]; hasSN {
+				v := mergedFeat.EnableScreenshotNotify
+				cur.EnableScreenshotNotify = &v
+			} else {
+				mergedFeat.EnableScreenshotNotify = models.EffectiveEnableScreenshotNotify(cur)
+			}
+		} else {
+			mergedFeat.EnableScreenshotNotify = models.EffectiveEnableScreenshotNotify(cur)
 		}
 		cur.Features = mergedFeat
 	}
@@ -4254,8 +4283,10 @@ func (s *Server) handleAdminCreateRelease(w http.ResponseWriter, r *http.Request
 		return
 	}
 	req.VersionName = strings.TrimSpace(req.VersionName)
-	req.DownloadURL = strings.TrimSpace(req.DownloadURL)
-	req.FallbackURL = strings.TrimSpace(req.FallbackURL)
+	req.DownloadURL = s.resolvePublicDownloadURL(r, req.DownloadURL)
+	if strings.TrimSpace(req.FallbackURL) != "" {
+		req.FallbackURL = s.resolvePublicDownloadURL(r, req.FallbackURL)
+	}
 	req.SHA256 = strings.TrimSpace(req.SHA256)
 	if err := s.store.CreateRelease(r.Context(), &req); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

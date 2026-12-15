@@ -37,8 +37,11 @@ import {
   mapGoTodoToApiMediaTodo,
   mapGoUserToApiUser,
   mapGoUserToPrivateChat,
+  markStoriesHiddenUid,
   numStoryIdToGo,
   registerMediaUrl,
+  setKnownCloseFriends,
+  setKnownStoriesHiddenUids,
 } from './mappers';
 
 const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝'];
@@ -191,6 +194,118 @@ function extractFirstUrl(text: string): string | undefined {
 }
 
 const quickReplyCache = new Map<number, { id: string; shortcut: string; text: string }>();
+
+interface UploadedStoryMedia {
+  mediaUrl: string;
+  mediaFileId: string;
+  thumbUrl: string;
+  thumbFileId: string;
+  mediaType: 'photo' | 'video';
+  durationMs: number;
+  width: number;
+  height: number;
+}
+
+async function uploadStoryMediaAttachment(
+  attachment: any,
+  onProgress?: ApiOnProgress,
+): Promise<{ media?: UploadedStoryMedia; error?: string; canceled?: boolean }> {
+  if (!attachment?.blobUrl) {
+    return { error: '请先选择要发布的图片或视频' };
+  }
+  const blob = await fetch(attachment.blobUrl).then((r) => r.blob());
+  if (onProgress?.isCanceled) return { canceled: true };
+  const isVideo = (attachment.mimeType || blob.type || '').startsWith('video/');
+  const mediaType: 'photo' | 'video' = isVideo ? 'video' : 'photo';
+  let width = Number(attachment.quick?.width || 0);
+  let height = Number(attachment.quick?.height || 0);
+  let durationMs = 0;
+  if (isVideo) {
+    const rawDurSec = Number(attachment.quick?.duration || 0);
+    if (rawDurSec > 0) {
+      durationMs = Math.round(rawDurSec * 1000);
+    }
+    const maxVideoSec = fdbFeatureFlags.getStoryMaxVideoSec();
+    if (durationMs > 0 && durationMs > (maxVideoSec + 0.5) * 1000) {
+      return { error: `动态视频时长不能超过 ${maxVideoSec} 秒` };
+    }
+  }
+  let posterBlob: Blob | undefined;
+  if (isVideo && attachment.previewBlobUrl) {
+    posterBlob = await fetch(attachment.previewBlobUrl).then((r) => r.blob()).catch(() => undefined);
+  }
+  if (onProgress?.isCanceled) return { canceled: true };
+  if (onProgress) onProgress(0.3);
+  const uploaded = await fdbClient.uploadFile(
+    blob,
+    attachment.filename || (isVideo ? 'story.mp4' : 'story.jpg'),
+    isVideo ? 'video' : 'image',
+    durationMs,
+    posterBlob,
+    (fraction) => {
+      if (onProgress) onProgress(0.3 + fraction * 0.6);
+    },
+  );
+  if (onProgress?.isCanceled) return { canceled: true };
+  if (onProgress) onProgress(0.92);
+  const mediaUrl = uploaded.url;
+  const mediaFileId = uploaded.file_id || '';
+  const thumbFileId = String((uploaded as any).thumb_file_id || (uploaded as any).poster_file_id || '');
+  const thumbUrl = isVideo
+    ? (uploaded.poster_url || uploaded.thumb_url || uploaded.preview_url || '')
+    : (uploaded.thumb_url || uploaded.preview_url || uploaded.poster_url || uploaded.url);
+  if (!width && uploaded.width) width = Number(uploaded.width);
+  if (!height && uploaded.height) height = Number(uploaded.height);
+  if (isVideo && durationMs <= 0 && (uploaded as any).duration_ms) {
+    durationMs = Number((uploaded as any).duration_ms);
+  }
+  return {
+    media: {
+      mediaUrl,
+      mediaFileId,
+      thumbUrl,
+      thumbFileId,
+      mediaType,
+      durationMs,
+      width,
+      height,
+    },
+  };
+}
+
+async function syncStoryCloseFriendsCache(meUid: string): Promise<void> {
+  if (!fdbFeatureFlags.isAllowed('allow_stories')) return;
+  const cfRes = await fdbClient.apiFetch<{
+    user_ids?: any[];
+    close_friends?: any[];
+    users?: any[];
+  }>('/api/v1/stories/close-friends').catch(() => undefined);
+  if (!cfRes) return;
+  const rawList = Array.isArray(cfRes.user_ids)
+    ? cfRes.user_ids
+    : (Array.isArray(cfRes.close_friends)
+      ? cfRes.close_friends
+      : (Array.isArray(cfRes.users) ? cfRes.users : []));
+  const uids: string[] = [];
+  for (const item of rawList) {
+    const uid = typeof item === 'string' ? item.trim() : String(item?.uid || item?.user_uid || '').trim();
+    if (uid) uids.push(uid);
+  }
+  const cfSet = new Set(uids);
+  setKnownCloseFriends(uids);
+  fdbClient.usersByUid.forEach((cached, uid) => {
+    const nextFlag = cfSet.has(uid);
+    if (Boolean((cached as GoUser).is_close_friend) !== nextFlag) {
+      (cached as GoUser).is_close_friend = nextFlag;
+      const mapped = mapGoUserToApiUser(cached, meUid);
+      fdbClient.emit({
+        '@type': 'updateUser',
+        id: mapped.user.id,
+        user: { isCloseFriend: nextFlag ? true : undefined },
+      });
+    }
+  });
+}
 
 export async function dispatchFdbV34Method(
   fnName: string,
@@ -1271,27 +1386,65 @@ export async function dispatchFdbV34Method(
 
     // ==================== 10. 24h Dynamic Stories (Moments) ====================
     case 'fetchAllStories': {
-      if (!fdbFeatureFlags.isAllowed('allow_stories') || p?.isHidden) {
+      if (!fdbFeatureFlags.isAllowed('allow_stories')) {
         return {
           handled: true,
           value: { peerStories: {}, state: 'fdb_v34_empty', stealthMode: {} },
         };
       }
-      const res = await fdbClient.apiFetch<{ stories?: any[] }>('/api/v1/stories/feed').catch(() => ({ stories: [] }));
+      const isHiddenReq = Boolean(p?.isHidden);
+      const feedPath = isHiddenReq ? '/api/v1/stories/feed?hidden=true' : '/api/v1/stories/feed';
+      const [res] = await Promise.all([
+        fdbClient.apiFetch<{
+          stories?: any[];
+          hidden_peer_uids?: string[];
+          close_friend_uids?: string[];
+        }>(feedPath).catch(() => ({ stories: [] as any[], hidden_peer_uids: undefined, close_friend_uids: undefined })),
+        !isHiddenReq ? syncStoryCloseFriendsCache(meUid) : Promise.resolve(),
+      ]);
+
+      if (!isHiddenReq && Array.isArray(res?.close_friend_uids)) {
+        setKnownCloseFriends(res.close_friend_uids);
+      }
+      const hiddenUidSet = new Set<string>(
+        Array.isArray(res?.hidden_peer_uids)
+          ? res.hidden_peer_uids.map((u) => String(u || '').trim()).filter(Boolean)
+          : [],
+      );
+      if (!isHiddenReq && Array.isArray(res?.hidden_peer_uids)) {
+        setKnownStoriesHiddenUids(Array.from(hiddenUidSet));
+      }
+
       const peerStories: Record<string, ApiPeerStories> = {};
       for (const st of res?.stories || []) {
         if (!st.user_uid) continue;
-        if (!fdbClient.usersByUid.has(st.user_uid)) {
+        const isPeerHidden = Boolean(
+          st.stories_hidden
+          || st.are_stories_hidden
+          || hiddenUidSet.has(st.user_uid),
+        );
+        // Guard against older servers that ignore `?hidden=true`: only treat explicitly hidden peers as archived
+        if (isHiddenReq && !isPeerHidden) continue;
+        if (isPeerHidden) {
+          markStoriesHiddenUid(st.user_uid, true);
+        }
+        const existingUser = fdbClient.usersByUid.get(st.user_uid) as GoUser | undefined;
+        if (!existingUser) {
           const stub: GoUser = {
             uid: st.user_uid,
             username: st.username || st.user_uid,
             nickname: st.nickname || st.username || st.user_uid,
             avatar_url: st.avatar_url,
             role: 'member',
+            ...(isPeerHidden ? { are_stories_hidden: true } : {}),
           };
           fdbClient.usersByUid.set(stub.uid, stub);
           const mappedU = mapGoUserToApiUser(stub, meUid);
           fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
+        } else if (isPeerHidden && !existingUser.are_stories_hidden) {
+          existingUser.are_stories_hidden = true;
+          const mappedU = mapGoUserToApiUser(existingUser, meUid);
+          fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: { areStoriesHidden: true } });
         }
         const apiStory = mapGoStoryToApiStory(st, meUid);
         const bucket = peerStories[apiStory.peerId] || {
@@ -1314,7 +1467,7 @@ export async function dispatchFdbV34Method(
         value: {
           peerStories,
           hasMore: undefined,
-          state: `fdb_stories_${Date.now()}`,
+          state: `fdb_stories_${isHiddenReq ? 'hidden_' : ''}${Date.now()}`,
           stealthMode: {},
         },
       };
@@ -1405,56 +1558,54 @@ export async function dispatchFdbV34Method(
         return { handled: true, value: { error: '管理员暂未开启 24 小时动态功能' } };
       }
       const media = p?.media;
-      let mediaUrl = '';
-      let mediaFileId = '';
-      let thumbUrl = '';
-      let thumbFileId = '';
-      let mediaType = 'photo';
-      let durationMs = 0;
-      let width = 0;
-      let height = 0;
-      if (media?.type === 'upload' && media.attachment?.blobUrl) {
-        const blob = await fetch(media.attachment.blobUrl).then((r) => r.blob());
-        const isVideo = (media.attachment.mimeType || blob.type || '').startsWith('video/');
-        mediaType = isVideo ? 'video' : 'photo';
-        width = Number(media.attachment.quick?.width || 0);
-        height = Number(media.attachment.quick?.height || 0);
-        if (isVideo) {
-          const rawDurSec = Number(media.attachment.quick?.duration || 0);
-          if (rawDurSec > 0) {
-            durationMs = Math.round(rawDurSec * 1000);
-          }
-          const maxVideoSec = fdbFeatureFlags.getStoryMaxVideoSec();
-          if (durationMs > 0 && durationMs > (maxVideoSec + 0.5) * 1000) {
-            return { handled: true, value: { error: `动态视频时长不能超过 ${maxVideoSec} 秒` } };
-          }
+      const rawFwdStoryNum = Number(
+        p?.fwdFrom?.storyId
+        || p?.forwardFromStoryId
+        || p?.fwdFromStory
+        || 0,
+      );
+      const explicitRepostId = typeof p?.repostStoryId === 'string' && p.repostStoryId.trim()
+        ? p.repostStoryId.trim()
+        : (typeof p?.repost_story_id === 'string' && p.repost_story_id.trim()
+          ? p.repost_story_id.trim()
+          : '');
+      let repostStoryId = explicitRepostId
+        || (rawFwdStoryNum > 0 ? (numStoryIdToGo(rawFwdStoryNum) || String(rawFwdStoryNum)) : '');
+      if (!repostStoryId && media?.type === 'repost') {
+        const mediaIdStr = String(media.photo?.id || media.video?.id || '');
+        const match = mediaIdStr.match(/^fdbst(?:ph|vid)_(\d+)/);
+        if (match) {
+          const parsedNum = Number(match[1]);
+          repostStoryId = numStoryIdToGo(parsedNum) || String(parsedNum);
         }
-        let posterBlob: Blob | undefined;
-        if (isVideo && media.attachment.previewBlobUrl) {
-          posterBlob = await fetch(media.attachment.previewBlobUrl).then((r) => r.blob()).catch(() => undefined);
-        }
-        if (onProgress) onProgress(0.3);
-        const uploaded = await fdbClient.uploadFile(
-          blob,
-          media.attachment.filename || (isVideo ? 'story.mp4' : 'story.jpg'),
-          isVideo ? 'video' : 'image',
-          durationMs,
-          posterBlob,
-          (fraction) => {
-            if (onProgress) onProgress(0.3 + fraction * 0.6);
-          },
-        );
-        if (onProgress) onProgress(0.92);
-        mediaUrl = uploaded.url;
-        mediaFileId = uploaded.file_id || '';
-        thumbFileId = String((uploaded as any).thumb_file_id || (uploaded as any).poster_file_id || '');
-        thumbUrl = isVideo
-          ? (uploaded.poster_url || uploaded.thumb_url || uploaded.preview_url || '')
-          : (uploaded.thumb_url || uploaded.preview_url || uploaded.poster_url || uploaded.url);
-        if (!width && uploaded.width) width = Number(uploaded.width);
-        if (!height && uploaded.height) height = Number(uploaded.height);
       }
-      if (!mediaUrl) {
+      const isRepost = Boolean(
+        media?.type === 'repost'
+        || p?.fwdFrom?.storyId
+        || p?.forwardFromId
+        || p?.forwardFromStoryId
+        || repostStoryId,
+      );
+
+      let uploadedMedia: UploadedStoryMedia | undefined;
+      if (isRepost) {
+        if (!repostStoryId) {
+          return { handled: true, value: { error: '原动态不存在或已过期，无法转发' } };
+        }
+      } else if (media?.type === 'upload' && media.attachment?.blobUrl) {
+        try {
+          const uploadRes = await uploadStoryMediaAttachment(media.attachment, onProgress);
+          if (uploadRes.canceled) {
+            return { handled: true, value: { error: 'USER_CANCELED' } };
+          }
+          if (uploadRes.error || !uploadRes.media?.mediaUrl) {
+            return { handled: true, value: { error: uploadRes.error || '请先选择要发布的图片或视频' } };
+          }
+          uploadedMedia = uploadRes.media;
+        } catch (err: any) {
+          return { handled: true, value: { error: err?.message || '动态媒体上传失败，请稍后重试' } };
+        }
+      } else {
         return { handled: true, value: { error: '请先选择要发布的图片或视频' } };
       }
 
@@ -1485,36 +1636,65 @@ export async function dispatchFdbV34Method(
       const entitiesJson = Array.isArray(p?.caption?.entities) && p.caption.entities.length > 0
         ? JSON.stringify(p.caption.entities)
         : undefined;
+      const rawFwdPeerId = String(p?.fwdFrom?.peer?.id || p?.forwardFromId || '').trim();
+      const fwdFromUid = rawFwdPeerId
+        ? (tgIdToGoUserId(rawFwdPeerId) || (rawFwdPeerId.startsWith('u_') ? rawFwdPeerId : undefined))
+        : undefined;
+
+      const reqBody: Record<string, any> = {
+        caption: p?.caption?.text || '',
+        ...(entitiesJson ? { entities_json: entitiesJson } : {}),
+        privacy: privacyStr,
+        ...(allowUserIds.length ? { allow_user_ids: allowUserIds } : {}),
+        ...(blockUserIds.length ? { block_user_ids: blockUserIds } : {}),
+        ttl_hours: ttlHours,
+        is_pinned: Boolean(p?.isPinned),
+        noforwards: noForwards,
+      };
+      if (isRepost) {
+        reqBody.repost_story_id = repostStoryId;
+        if (fwdFromUid) reqBody.repost_from_uid = fwdFromUid;
+      } else if (uploadedMedia) {
+        reqBody.media_url = uploadedMedia.mediaUrl;
+        if (uploadedMedia.mediaFileId) reqBody.media_file_id = uploadedMedia.mediaFileId;
+        reqBody.media_type = uploadedMedia.mediaType;
+        if (uploadedMedia.thumbUrl) reqBody.thumb_url = uploadedMedia.thumbUrl;
+        if (uploadedMedia.thumbFileId) reqBody.thumb_file_id = uploadedMedia.thumbFileId;
+        if (uploadedMedia.durationMs > 0) {
+          reqBody.duration_ms = uploadedMedia.durationMs;
+          reqBody.duration = Math.max(1, Math.round(uploadedMedia.durationMs / 1000));
+        }
+        if (uploadedMedia.width > 0) reqBody.width = uploadedMedia.width;
+        if (uploadedMedia.height > 0) reqBody.height = uploadedMedia.height;
+      }
 
       try {
         const res = await fdbClient.apiFetch<{ story?: any }>('/api/v1/stories', {
           method: 'POST',
-          body: JSON.stringify({
-            media_url: mediaUrl,
-            ...(mediaFileId ? { media_file_id: mediaFileId } : {}),
-            media_type: mediaType,
-            ...(thumbUrl ? { thumb_url: thumbUrl } : {}),
-            ...(thumbFileId ? { thumb_file_id: thumbFileId } : {}),
-            ...(durationMs > 0 ? { duration_ms: durationMs } : {}),
-            ...(width > 0 ? { width } : {}),
-            ...(height > 0 ? { height } : {}),
-            caption: p?.caption?.text || '',
-            ...(entitiesJson ? { entities_json: entitiesJson } : {}),
-            privacy: privacyStr,
-            ...(allowUserIds.length ? { allow_user_ids: allowUserIds } : {}),
-            ...(blockUserIds.length ? { block_user_ids: blockUserIds } : {}),
-            ttl_hours: ttlHours,
-            is_pinned: Boolean(p?.isPinned),
-            noforwards: noForwards,
-          }),
+          body: JSON.stringify(reqBody),
         });
         if (!res?.story) return { handled: true, value: { error: '发布动态失败' } };
         const apiStory = mapGoStoryToApiStory(res.story, meUid);
+        const mediaId = apiStory.content.photo?.id || apiStory.content.video?.id;
+        if (isRepost) {
+          fdbClient.emit({ '@type': 'updateStory', peerId: apiStory.peerId, story: apiStory } as any);
+        }
         if (onProgress) onProgress(1);
-        return { handled: true, value: { storyId: apiStory.id, story: apiStory } };
+        return { handled: true, value: { storyId: apiStory.id, mediaId, story: apiStory } };
       } catch (err: any) {
         const status = Number(err?.status || 0);
+        const errCode = String(err?.code || err?.data?.code || '').toUpperCase();
         const rawMsg = String(err?.message || '');
+        if (
+          errCode === 'STORY_FORWARDS_RESTRICTED'
+          || rawMsg.includes('STORY_FORWARDS_RESTRICTED')
+          || (status === 403 && isRepost && (!rawMsg || !/[\u4e00-\u9fa5]/.test(rawMsg)))
+        ) {
+          return {
+            handled: true,
+            value: { error: '该动态已禁止转发' },
+          };
+        }
         if (status === 429 || rawMsg.includes('STORIES_TOO_MUCH') || rawMsg.includes('limit')) {
           const dailyLimit = fdbFeatureFlags.getStoryDailyLimit();
           return {
@@ -1574,6 +1754,31 @@ export async function dispatchFdbV34Method(
       const goStoryId = numStoryIdToGo(numId);
       if (!goStoryId) return { handled: true, value: { error: '动态不存在或已过期' } };
       const body: Record<string, any> = {};
+      if (p?.media?.type === 'upload' && p.media.attachment) {
+        try {
+          const uploadRes = await uploadStoryMediaAttachment(p.media.attachment, onProgress);
+          if (uploadRes.canceled) {
+            return { handled: true, value: undefined };
+          }
+          if (uploadRes.error || !uploadRes.media?.mediaUrl) {
+            return { handled: true, value: { error: uploadRes.error || '上传编辑后的动态媒体失败' } };
+          }
+          const uploadedMedia = uploadRes.media;
+          body.media_url = uploadedMedia.mediaUrl;
+          if (uploadedMedia.mediaFileId) body.media_file_id = uploadedMedia.mediaFileId;
+          body.media_type = uploadedMedia.mediaType;
+          if (uploadedMedia.thumbUrl) body.thumb_url = uploadedMedia.thumbUrl;
+          if (uploadedMedia.thumbFileId) body.thumb_file_id = uploadedMedia.thumbFileId;
+          if (uploadedMedia.durationMs > 0) {
+            body.duration_ms = uploadedMedia.durationMs;
+            body.duration = Math.max(1, Math.round(uploadedMedia.durationMs / 1000));
+          }
+          if (uploadedMedia.width > 0) body.width = uploadedMedia.width;
+          if (uploadedMedia.height > 0) body.height = uploadedMedia.height;
+        } catch (err: any) {
+          return { handled: true, value: { error: err?.message || '上传编辑后的动态媒体失败' } };
+        }
+      }
       if (p?.caption !== undefined) {
         body.caption = p.caption?.text ?? '';
         body.entities_json = Array.isArray(p.caption?.entities) && p.caption.entities.length > 0
@@ -1587,11 +1792,14 @@ export async function dispatchFdbV34Method(
           method: 'PATCH',
           body: JSON.stringify(body),
         });
+        let mediaId = res?.story?.media_file_id || String(numId);
         if (res?.story) {
           const mapped = mapGoStoryToApiStory(res.story, meUid);
+          mediaId = mapped.content.photo?.id || mapped.content.video?.id || mediaId;
           fdbClient.emit({ '@type': 'updateStory', peerId: mapped.peerId, story: mapped } as any);
         }
-        return { handled: true, value: { mediaId: res?.story?.media_file_id || String(numId) } };
+        if (onProgress) onProgress(1);
+        return { handled: true, value: { mediaId } };
       } catch (err: any) {
         return { handled: true, value: { error: err?.message || '更新动态失败' } };
       }
@@ -1837,6 +2045,122 @@ export async function dispatchFdbV34Method(
           },
         },
       };
+    }
+
+    case 'reportStory': {
+      const numId = Number(p?.storyId || 0);
+      const goStoryId = (numId > 0 ? numStoryIdToGo(numId) : undefined) || String(p?.storyId || '').trim();
+      const rawPeerId = String(p?.peer?.id || p?.peerId || '').trim();
+      const targetUid = rawPeerId
+        ? (tgIdToGoUserId(rawPeerId) || (rawPeerId.startsWith('u_') ? rawPeerId : ''))
+        : '';
+      const reason = String(p?.reason || p?.option || 'spam').trim() || 'spam';
+      const detail = String(p?.detail || p?.description || p?.message || '').trim();
+      try {
+        await fdbClient.apiFetch('/api/v1/reports', {
+          method: 'POST',
+          body: JSON.stringify({
+            target_type: 'story',
+            target_id: goStoryId,
+            target_uid: targetUid,
+            channel_id: targetUid,
+            channel_type: 1,
+            reason,
+            detail,
+            comment: detail,
+          }),
+        });
+        return {
+          handled: true,
+          value: { result: { type: 'reported' as const }, error: undefined },
+        };
+      } catch (err: any) {
+        fdbClient.showToast(err?.message || '举报提交失败，请稍后重试');
+        return { handled: true, value: undefined };
+      }
+    }
+
+    case 'saveCloseFriends': {
+      const rawIds: any[] = Array.isArray(args[0])
+        ? args[0]
+        : (Array.isArray(p?.userIds)
+          ? p.userIds
+          : (Array.isArray(p?.user_ids) ? p.user_ids : []));
+      const userIds = Array.from(new Set(
+        rawIds
+          .map((item) => {
+            const raw = String(item?.id || item?.uid || item || '').trim();
+            if (!raw) return undefined;
+            return tgIdToGoUserId(raw) || (raw.startsWith('u_') ? raw : undefined);
+          })
+          .filter((uid): uid is string => Boolean(uid)),
+      ));
+      try {
+        await fdbClient.apiFetch('/api/v1/stories/close-friends', {
+          method: 'PUT',
+          body: JSON.stringify({ user_ids: userIds }),
+        });
+        const cfSet = new Set(userIds);
+        setKnownCloseFriends(userIds);
+        fdbClient.usersByUid.forEach((cached, uid) => {
+          (cached as GoUser).is_close_friend = cfSet.has(uid);
+        });
+        return { handled: true, value: true };
+      } catch (err: any) {
+        fdbClient.showToast(err?.message || '保存密友列表失败，请稍后重试');
+        return { handled: true, value: false };
+      }
+    }
+
+    case 'setStoriesBlocklist': {
+      const rawPeers: any[] = Array.isArray(p?.peers)
+        ? p.peers
+        : (Array.isArray(p?.userIds)
+          ? p.userIds
+          : (Array.isArray(p?.user_ids) ? p.user_ids : []));
+      const userIds = Array.from(new Set(
+        rawPeers
+          .map((item) => {
+            const raw = String(item?.id || item?.uid || item || '').trim();
+            if (!raw) return undefined;
+            return tgIdToGoUserId(raw) || (raw.startsWith('u_') ? raw : undefined);
+          })
+          .filter((uid): uid is string => Boolean(uid)),
+      ));
+      try {
+        await fdbClient.apiFetch('/api/v1/stories/blocklist', {
+          method: 'PUT',
+          body: JSON.stringify({ user_ids: userIds }),
+        });
+        return { handled: true, value: true };
+      } catch (err: any) {
+        fdbClient.showToast(err?.message || '保存动态屏蔽列表失败，请稍后重试');
+        return { handled: true, value: false };
+      }
+    }
+
+    case 'toggleStoriesHidden': {
+      const rawPeerId = String(p?.peer?.id || p?.peerId || '').trim();
+      const targetUid = rawPeerId
+        ? (tgIdToGoUserId(rawPeerId) || (rawPeerId.startsWith('u_') ? rawPeerId : undefined))
+        : undefined;
+      const hidden = Boolean(p?.isHidden ?? p?.hidden);
+      if (!targetUid) return { handled: true, value: false };
+      try {
+        await fdbClient.apiFetch(`/api/v1/stories/peers/${encodeURIComponent(targetUid)}/hidden`, {
+          method: 'POST',
+          body: JSON.stringify({ hidden }),
+        });
+        markStoriesHiddenUid(targetUid, hidden);
+        const cached = fdbClient.usersByUid.get(targetUid) as GoUser | undefined;
+        if (cached) {
+          cached.are_stories_hidden = hidden;
+        }
+        return { handled: true, value: true };
+      } catch (err: any) {
+        fdbClient.showToast(err?.message || '更新动态隐藏状态失败，请稍后重试');
+        return { handled: true, value: false };
+      }
     }
 
     // ==================== 11. Multi-Person Group Voice/Video Calls (WebRTC Mesh) ====================

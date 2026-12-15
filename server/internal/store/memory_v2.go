@@ -270,6 +270,14 @@ func (m *MemoryStore) ListChannelPrefs(_ context.Context, userUID string) ([]mod
 func (m *MemoryStore) UpsertStickerPack(_ context.Context, pack *models.StickerPack) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if existing, ok := m.stickerPacks[pack.PackID]; ok && existing != nil {
+		if existing.OwnerUID != "" && existing.OwnerUID != pack.OwnerUID {
+			return ErrForbidden
+		}
+		if pack.CreatedAt.IsZero() {
+			pack.CreatedAt = existing.CreatedAt
+		}
+	}
 	if pack.CreatedAt.IsZero() {
 		pack.CreatedAt = time.Now()
 	}

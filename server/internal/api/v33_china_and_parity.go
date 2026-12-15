@@ -931,7 +931,32 @@ func (s *Server) handleListCommonChats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListProfilePhotos(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	uid := chi.URLParam(r, "uid")
+	if claims != nil && claims.UID != uid && !models.IsAdminRole(claims.Role) {
+		if s.store.IsBlocked(r.Context(), uid, claims.UID) {
+			writeJSON(w, http.StatusOK, map[string]any{"photos": []models.UserProfilePhoto{}})
+			return
+		}
+		target, _ := s.store.GetUserByUID(r.Context(), uid)
+		viewer, _ := s.store.GetUserByUID(r.Context(), claims.UID)
+		if viewer == nil {
+			viewer = &models.User{UID: claims.UID, Role: claims.Role}
+		}
+		if target != nil {
+			rules := s.loadUserPrivacyRules(r.Context(), uid)
+			var rulePtr *models.PrivacyRule
+			if pr, ok := rules[models.PrivacyKeyProfilePhoto]; ok {
+				cp := pr
+				rulePtr = &cp
+			}
+			isContact := s.store.HasContact(r.Context(), uid, claims.UID)
+			if !models.CanViewUserProfilePhoto(viewer, target, isContact, rulePtr) {
+				writeJSON(w, http.StatusOK, map[string]any{"photos": []models.UserProfilePhoto{}})
+				return
+			}
+		}
+	}
 	photos, err := s.store.ListUserProfilePhotos(r.Context(), uid)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

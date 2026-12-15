@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.7';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.8';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.7：商用激活「我的动态」全链路（顶部 0 动态可见、默认防保存、30s 视频裁剪与每日配额、真实访客与浏览统计、置顶与实时同步）、双入口本地选图识别二维码加好友、补齐高频中文汉化与动画性能页面、群 13 项细粒度权限与慢速模式、大文件断点重试退避、WebRTC 5 秒 ICE 重连宽限及断网补洞硬删除清理',
+          changelog: 'v4.6.8：新增移动端 1v1 普通私聊截屏双向实时提醒（管理员截屏静默、防抹证禁删、后台热控开关）、全仓 5 项 P0 越权与 6 项 P1 通信/安全根治、Web 动态编辑/转发/举报/亲密好友/黑名单与隐藏闭环及管理后台分页竞态修复',
         }, null, 2),
       });
     },

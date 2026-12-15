@@ -1497,49 +1497,101 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		return mDoc, true, nil
 
 	case *tg.InputMediaPhoto:
-		if ip, ok := media.ID.(*tg.InputPhoto); ok {
-			goFileID := g.idMap.ResolveGoFileID(ip.ID)
-			if goFileID != "" {
-				if mf, err := g.store.GetMediaFile(r.ctx, goFileID); err == nil && mf != nil {
-					w, h := g.getMediaDims(mf.FileID)
-					return &tg.MessageMediaPhoto{
-						Photo: g.buildPhotoForDC(ip.ID, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
-					}, true, nil
-				}
-			}
+		ip, ok := media.ID.(*tg.InputPhoto)
+		if !ok {
+			return nil, true, tgerr.New(400, "PHOTO_INVALID")
 		}
-		return nil, true, tgerr.New(400, "PHOTO_INVALID")
+		mf, authErr := g.authorizeExistingMediaReuse(r.ctx, me, "photo", ip.ID, ip.AccessHash, true)
+		if authErr != nil {
+			return nil, true, authErr
+		}
+		w, h := g.getMediaDims(mf.FileID)
+		return &tg.MessageMediaPhoto{
+			Photo: g.buildPhotoForDC(ip.ID, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
+		}, true, nil
 
 	case *tg.InputMediaDocument:
-		if idoc, ok := media.ID.(*tg.InputDocument); ok {
-			if doc, ok := g.lookupAnyStickerDocument(r.ctx, me.UID, idoc.ID, dcID); ok {
-				return &tg.MessageMediaDocument{Document: doc}, true, nil
-			}
-			goFileID := g.idMap.ResolveGoFileID(idoc.ID)
-			if goFileID != "" {
-				if mf, err := g.store.GetMediaFile(r.ctx, goFileID); err == nil && mf != nil {
-					doc := &tg.Document{
-						ID:            idoc.ID,
-						AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
-						FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
-						Date:          int(mf.CreatedAt.Unix()),
-						MimeType:      mf.MimeType,
-						Size:          mf.SizeBytes,
-						DCID:          dcID,
-						Attributes:    []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: mf.FileName}},
-					}
-					if thumbs := g.buildThumbPhotoSizes(mf, mf.Width, mf.Height); len(thumbs) > 0 {
-						doc.SetThumbs(thumbs)
-					}
-					return &tg.MessageMediaDocument{Document: doc}, true, nil
-				}
-			}
+		idoc, ok := media.ID.(*tg.InputDocument)
+		if !ok {
+			return nil, true, tgerr.New(400, "DOCUMENT_INVALID")
 		}
-		return nil, true, tgerr.New(400, "DOCUMENT_INVALID")
+		if doc, ok := g.lookupAnyStickerDocument(r.ctx, me.UID, idoc.ID, dcID); ok {
+			return &tg.MessageMediaDocument{Document: doc}, true, nil
+		}
+		mf, authErr := g.authorizeExistingMediaReuse(r.ctx, me, "doc", idoc.ID, idoc.AccessHash, true)
+		if authErr != nil {
+			return nil, true, authErr
+		}
+		doc := &tg.Document{
+			ID:            idoc.ID,
+			AccessHash:    g.idMap.AccessHash("doc", idoc.ID),
+			FileReference: g.buildCDNFileReference(mf.FileID, "raw"),
+			Date:          int(mf.CreatedAt.Unix()),
+			MimeType:      mf.MimeType,
+			Size:          mf.SizeBytes,
+			DCID:          dcID,
+			Attributes:    []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: mf.FileName}},
+		}
+		if thumbs := g.buildThumbPhotoSizes(mf, mf.Width, mf.Height); len(thumbs) > 0 {
+			doc.SetThumbs(thumbs)
+		}
+		return &tg.MessageMediaDocument{Document: doc}, true, nil
 
 	default:
 		return nil, true, tgerr.New(400, "MEDIA_INVALID")
 	}
+}
+
+// authorizeExistingMediaReuse verifies AccessHash, caller access (uploader/admin/CanUserAccessMediaFile),
+// and optional source protect_content/noforwards restrictions before allowing an existing tgFileID
+// to be reused in uploadMedia, sendMedia, sendMultiMedia, or saveGif (P0-SRV-1).
+func (g *Gateway) authorizeExistingMediaReuse(
+	ctx context.Context,
+	me *models.User,
+	hashKind string,
+	tgFileID int64,
+	accessHash int64,
+	checkNoForwards bool,
+) (*models.MediaFile, error) {
+	invalidCode := "DOCUMENT_INVALID"
+	if hashKind == "photo" {
+		invalidCode = "PHOTO_INVALID"
+	}
+	if me == nil || me.UID == "" {
+		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+	}
+	if tgFileID <= 0 || accessHash != g.idMap.AccessHash(hashKind, tgFileID) {
+		return nil, tgerr.New(400, invalidCode)
+	}
+	goFileID := g.idMap.ResolveGoFileID(tgFileID)
+	if goFileID == "" {
+		return nil, tgerr.New(400, invalidCode)
+	}
+	mf, err := g.store.GetMediaFile(ctx, goFileID)
+	if err != nil || mf == nil {
+		return nil, tgerr.New(400, invalidCode)
+	}
+	isAdmin := models.IsAdminRole(me.Role)
+	isUploader := mf.UploaderUID != "" && mf.UploaderUID == me.UID
+	if !isUploader && !isAdmin {
+		canAccess, cErr := g.store.CanUserAccessMediaFile(ctx, me.UID, goFileID)
+		if cErr != nil || !canAccess {
+			return nil, tgerr.New(403, "CHAT_FORBIDDEN")
+		}
+	}
+	if checkNoForwards {
+		settings, _ := g.store.GetSettings(ctx)
+		adminBypass := isAdmin && settings.AdminBypassFlags
+		if !adminBypass {
+			if settings.Features.GlobalProtectContent && !isUploader {
+				return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+			}
+			if protected, pErr := g.store.IsMediaFileProtectedForUser(ctx, me.UID, goFileID); pErr == nil && protected {
+				return nil, tgerr.New(403, "CHAT_FORWARDS_RESTRICTED")
+			}
+		}
+	}
+	return mf, nil
 }
 
 func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {

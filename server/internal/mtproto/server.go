@@ -129,6 +129,9 @@ type Gateway struct {
 	slowModeMu       sync.Mutex
 	slowModeLastSent map[string]time.Time // "groupID:uid" -> last message time (capped at 10k)
 
+	screenshotDebounceMu sync.Mutex
+	screenshotDebounce   map[string]time.Time // "uid|channelKey" -> last screenshot notify time (3s debounce, capped at 10k)
+
 	// v4.5 (Round 9): cached absMediaDir, PROXY/conn/DH hardening, revocation, throttled touch, routes & voice calls
 	absMediaDir      string
 	trustedProxyNets []*net.IPNet
@@ -597,6 +600,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		dbStickerByShort:   make(map[string]models.StickerPack),
 		qrLoginTokens:      make(map[string]*qrLoginEntry),
 		slowModeLastSent:   make(map[string]time.Time),
+		screenshotDebounce: make(map[string]time.Time),
 		absMediaDir:        absMediaDir,
 		trustedProxyNets:   parseTrustedCIDRs(cfg.TrustedProxyCIDRs),
 		maxConns:           maxConns,

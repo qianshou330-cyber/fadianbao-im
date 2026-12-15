@@ -814,17 +814,18 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 
 	case "noforwards.updated":
 		var p struct {
-			ChannelType uint8  `json:"channel_type"`
-			ActorUID    string `json:"actor_uid"`
-			PeerUID     string `json:"peer_uid"`
-			PrevValue   bool   `json:"prev_value"`
-			Enabled     bool   `json:"enabled"`
-			FromMTProto bool   `json:"from_mtproto"`
+			ChannelType       uint8  `json:"channel_type"`
+			ActorUID          string `json:"actor_uid"`
+			PeerUID           string `json:"peer_uid"`
+			PrevValue         bool   `json:"prev_value"`
+			Enabled           bool   `json:"enabled"`
+			FromMTProto       bool   `json:"from_mtproto"`
+			SkipMTProtoBridge bool   `json:"skip_mtproto_bridge"`
 		}
-		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.FromMTProto || p.ChannelType != models.ChannelTypePerson {
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.FromMTProto || p.SkipMTProtoBridge || p.ChannelType != models.ChannelTypePerson {
 			return
 		}
-		if p.ActorUID != "" && p.PeerUID != "" {
+		if p.ActorUID != "" && p.PeerUID != "" && p.ActorUID != p.PeerUID {
 			_, _ = g.push1v1NoForwardsUpdates(ctx, sessionKey{}, p.ActorUID, p.PeerUID, p.PrevValue, p.Enabled)
 		}
 		return

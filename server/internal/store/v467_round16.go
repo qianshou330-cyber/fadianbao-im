@@ -85,6 +85,12 @@ func containsString(list []string, target string) bool {
 // - "contacts": visible only to owner's contacts (or explicit allow_user_ids exceptions).
 // - "close_friends" / "selected": visible only to users in allow_user_ids.
 func CanViewerSeeStory(st *models.UserStory, viewerUID string, viewerIsAdmin, ownerHasViewerInContacts, isBlockedByOwner bool) bool {
+	return CanViewerSeeStoryWithPrefs(st, viewerUID, viewerIsAdmin, ownerHasViewerInContacts, isBlockedByOwner, nil)
+}
+
+// CanViewerSeeStoryWithPrefs extends CanViewerSeeStory with owner-level UserStoryPreferences
+// (persistent close_friend_uids and blocklist_uids).
+func CanViewerSeeStoryWithPrefs(st *models.UserStory, viewerUID string, viewerIsAdmin, ownerHasViewerInContacts, isBlockedByOwner bool, ownerPrefs *models.UserStoryPreferences) bool {
 	if st == nil || viewerUID == "" {
 		return false
 	}
@@ -97,12 +103,17 @@ func CanViewerSeeStory(st *models.UserStory, viewerUID string, viewerIsAdmin, ow
 	if containsString(st.BlockUserIDs, viewerUID) {
 		return false
 	}
+	if ownerPrefs != nil && containsString(ownerPrefs.BlocklistUIDs, viewerUID) {
+		return false
+	}
 	switch normalizeStoryPrivacy(st.Privacy) {
 	case "everybody":
 		return true
 	case "contacts":
 		return ownerHasViewerInContacts || containsString(st.AllowUserIDs, viewerUID)
-	case "close_friends", "selected":
+	case "close_friends":
+		return containsString(st.AllowUserIDs, viewerUID) || (ownerPrefs != nil && containsString(ownerPrefs.CloseFriendUIDs, viewerUID))
+	case "selected":
 		return containsString(st.AllowUserIDs, viewerUID)
 	default:
 		return false
@@ -134,7 +145,13 @@ func (m *MemoryStore) canViewerSeeStoryLocked(st *models.UserStory, viewerUID st
 	}
 	isBlocked := m.isBlockedLocked(st.UserUID, viewerUID)
 	ownerHasViewer := m.hasContactLocked(st.UserUID, viewerUID)
-	return CanViewerSeeStory(st, viewerUID, viewerIsAdmin, ownerHasViewer, isBlocked)
+	var prefsPtr *models.UserStoryPreferences
+	if m.storyPrefs != nil {
+		if p, ok := m.storyPrefs[st.UserUID]; ok {
+			prefsPtr = &p
+		}
+	}
+	return CanViewerSeeStoryWithPrefs(st, viewerUID, viewerIsAdmin, ownerHasViewer, isBlocked, prefsPtr)
 }
 
 // ==================== MemoryStore Round 16 (v4.6.7) Implementations ====================
@@ -200,6 +217,9 @@ func (m *MemoryStore) UpdateStory(_ context.Context, st *models.UserStory) (*mod
 	}
 	if st.MediaType != "" {
 		cur.MediaType = st.MediaType
+		if st.MediaType == "photo" && st.DurationMS == 0 {
+			cur.DurationMS = 0
+		}
 	}
 	if st.ThumbURL != "" {
 		cur.ThumbURL = st.ThumbURL
@@ -556,7 +576,11 @@ func (s *PostgresStore) canViewerSeeStoryPG(ctx context.Context, st *models.User
 		return false
 	}
 	ownerHasViewer := s.HasContact(ctx, st.UserUID, viewerUID)
-	return CanViewerSeeStory(st, viewerUID, viewerIsAdmin, ownerHasViewer, false)
+	var ownerPrefsPtr *models.UserStoryPreferences
+	if prefs, err := s.GetUserStoryPreferences(ctx, st.UserUID); err == nil {
+		ownerPrefsPtr = &prefs
+	}
+	return CanViewerSeeStoryWithPrefs(st, viewerUID, viewerIsAdmin, ownerHasViewer, false, ownerPrefsPtr)
 }
 
 func (s *PostgresStore) GetMediaFileByStorageKey(ctx context.Context, storageKey string) (*models.MediaFile, error) {
@@ -623,7 +647,7 @@ func (s *PostgresStore) UpdateStory(ctx context.Context, st *models.UserStory) (
 		    media_type = CASE WHEN $11 <> '' THEN $11 ELSE media_type END,
 		    thumb_url = CASE WHEN $12 <> '' THEN $12 ELSE thumb_url END,
 		    thumb_file_id = CASE WHEN $13 <> '' THEN $13 ELSE thumb_file_id END,
-		    duration_ms = CASE WHEN $14 > 0 THEN $14 ELSE duration_ms END,
+		    duration_ms = CASE WHEN $14 > 0 THEN $14 WHEN $11 = 'photo' THEN 0 ELSE duration_ms END,
 		    width = CASE WHEN $15 > 0 THEN $15 ELSE width END,
 		    height = CASE WHEN $16 > 0 THEN $16 ELSE height END,
 		    is_edited = TRUE,

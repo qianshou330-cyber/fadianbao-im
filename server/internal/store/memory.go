@@ -128,6 +128,9 @@ type MemoryStore struct {
 
 	// v4.6.3 (Round 12): Persistent MTProto poll ID mappings
 	mtprotoPollGoToTG map[string]int64
+
+	// v4.6.8 (Round 17): Unified per-user story preferences (close friends, blocklist, hidden owners)
+	storyPrefs map[string]models.UserStoryPreferences
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -220,6 +223,7 @@ func NewMemoryStore() *MemoryStore {
 		nextRepairJobID:            1,
 		userHiddenMessages:         make(map[string]map[string]time.Time),
 		userChannelClearWatermarks: make(map[string]time.Time),
+		storyPrefs:                 make(map[string]models.UserStoryPreferences),
 	}
 	return m
 }
@@ -542,6 +546,15 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 		m.settings.StoryArchiveRetentionDays = models.ClampStoryArchiveRetentionDays(s.StoryArchiveRetentionDays)
 	}
 	m.settings.StoryDefaultNoForwards = s.StoryDefaultNoForwards
+	if s.EnableScreenshotNotify != nil {
+		v := *s.EnableScreenshotNotify
+		m.settings.EnableScreenshotNotify = &v
+		m.settings.Features.EnableScreenshotNotify = v
+	} else {
+		v := models.EffectiveEnableScreenshotNotify(m.settings)
+		m.settings.EnableScreenshotNotify = &v
+		m.settings.Features.EnableScreenshotNotify = v
+	}
 	return nil
 }
 

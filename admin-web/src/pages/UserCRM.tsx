@@ -505,23 +505,47 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
     toastTimer.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
+  const reqSeqRef = useRef(0);
+  const countsReqSeqRef = useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setLoadError('');
+    let willFallbackPage = false;
     try {
       const res = await client.searchUsersCRM(filter, page, pageSize);
-      setRows(res.users);
-      setTotal(res.total);
+      if (seq !== reqSeqRef.current) return;
+      const users = Array.isArray(res.users) ? res.users : [];
+      const nextTotal = Number(res.total) || 0;
+      if (users.length === 0 && page > 1) {
+        const lastValidPage =
+          nextTotal > 0 ? Math.max(1, Math.ceil(nextTotal / Math.max(1, pageSize))) : 1;
+        if (lastValidPage < page) {
+          willFallbackPage = true;
+          setRows([]);
+          setTotal(nextTotal);
+          setPage(lastValidPage);
+          return;
+        }
+      }
+      setRows(users);
+      setTotal(nextTotal);
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       setRows([]);
       setTotal(0);
       setLoadError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq !== reqSeqRef.current) return;
+      if (!willFallbackPage) {
+        setLoading(false);
+      }
     }
   }, [client, filter, page, pageSize]);
 
   const loadCounts = useCallback(async () => {
+    const seq = ++countsReqSeqRef.current;
     const results = await Promise.all(
       STATUS_TABS.map((tab) =>
         client
@@ -530,6 +554,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
           .catch(() => [tab.key, -1] as const),
       ),
     );
+    if (seq !== countsReqSeqRef.current) return;
     const next: Record<string, number> = {};
     results.forEach(([k, v]) => {
       next[k] = v;
@@ -539,10 +564,16 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
 
   useEffect(() => {
     void load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [load, reloadKey]);
 
   useEffect(() => {
     void loadCounts();
+    return () => {
+      countsReqSeqRef.current += 1;
+    };
   }, [loadCounts, reloadKey]);
 
   useEffect(() => {

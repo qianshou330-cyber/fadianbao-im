@@ -1001,11 +1001,14 @@ func (s *Server) handleListChannelPins(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings, _ := s.store.GetSettings(r.Context())
+	filteredPins := make([]models.PinnedMessage, 0, len(pins))
 	for i := range pins {
-		if tgID, err := s.store.LookupMTProtoMsgID(r.Context(), pins[i].MessageID); err == nil && tgID > 0 {
-			pins[i].TGMsgID = tgID
-		}
-		if msg, err := s.store.GetMessageByID(r.Context(), pins[i].MessageID); err == nil && msg != nil {
+		msg, mErr := s.store.GetMessageByID(r.Context(), pins[i].MessageID)
+		if mErr == nil && msg != nil {
+			// P0-SRV-2: Secondary cross-channel filter ensures foreign messages can NEVER be hydrated via pins.
+			if msg.ChannelID != key || msg.ChannelType != chType {
+				continue
+			}
 			filtered := applyAntiRecallToMessages([]models.AuditMessage{*msg}, settings, claims.Role)
 			if len(filtered) > 0 {
 				m := filtered[0]
@@ -1013,8 +1016,12 @@ func (s *Server) handleListChannelPins(w http.ResponseWriter, r *http.Request) {
 				pins[i].Message = &m
 			}
 		}
+		if tgID, err := s.store.LookupMTProtoMsgID(r.Context(), pins[i].MessageID); err == nil && tgID > 0 {
+			pins[i].TGMsgID = tgID
+		}
+		filteredPins = append(filteredPins, pins[i])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"pins": pins})
+	writeJSON(w, http.StatusOK, map[string]any{"pins": filteredPins})
 }
 
 func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
@@ -1035,6 +1042,12 @@ func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	req.MessageID = strings.TrimSpace(req.MessageID)
+	if req.ChannelID == "" || req.MessageID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id and message_id required")
+		return
+	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
@@ -1053,6 +1066,16 @@ func (s *Server) handleAddChannelPin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	// P0-SRV-2: Strictly verify message exists AND belongs to target channel (prevents cross-channel Pin IDOR).
+	msg, err := s.store.GetMessageByID(r.Context(), req.MessageID)
+	if err != nil || msg == nil {
+		writeErr(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	if msg.ChannelID != key || msg.ChannelType != req.ChannelType {
+		writeErr(w, http.StatusForbidden, "消息不属于指定会话")
+		return
+	}
 	pin := &models.PinnedMessage{
 		ChannelID:   key,
 		ChannelType: req.ChannelType,
@@ -1923,6 +1946,15 @@ func (s *Server) handleListChannelComments(w http.ResponseWriter, r *http.Reques
 	postID := chi.URLParam(r, "postMsgID")
 	if chID != "" {
 		if !s.requireGroupMember(w, r, chID) {
+			return
+		}
+		postMsg, err := s.store.GetMessageByID(r.Context(), postID)
+		if err != nil || postMsg == nil {
+			writeErr(w, http.StatusNotFound, "帖子不存在")
+			return
+		}
+		if postMsg.ChannelID != chID {
+			writeErr(w, http.StatusForbidden, "帖子不属于指定频道")
 			return
 		}
 	} else if _, ok := s.requireMessageAccess(w, r, postID); !ok {

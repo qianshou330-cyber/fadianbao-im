@@ -355,7 +355,7 @@ func (s *PostgresStore) UpsertStickerPack(ctx context.Context, pack *models.Stic
 	if pack.CreatedAt.IsZero() {
 		pack.CreatedAt = time.Now()
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO sticker_packs (pack_id, owner_uid, title, short_name, is_public, is_custom_emoji, items_json, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (pack_id) DO UPDATE
@@ -364,8 +364,15 @@ func (s *PostgresStore) UpsertStickerPack(ctx context.Context, pack *models.Stic
 		    is_public = EXCLUDED.is_public,
 		    is_custom_emoji = EXCLUDED.is_custom_emoji,
 		    items_json = EXCLUDED.items_json
+		WHERE sticker_packs.owner_uid = EXCLUDED.owner_uid
 	`, pack.PackID, pack.OwnerUID, pack.Title, pack.ShortName, pack.IsPublic, pack.IsCustomEmoji, string(raw), pack.CreatedAt)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func (s *PostgresStore) ListStickerPacks(ctx context.Context, userUID string) ([]models.StickerPack, error) {

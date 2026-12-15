@@ -116,7 +116,10 @@ export default function StoriesModerationPage({ client }: { client: AdminApiClie
     }
   }, []);
 
+  const reqSeqRef = useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -127,19 +130,25 @@ export default function StoriesModerationPage({ client }: { client: AdminApiClie
         limit: pageSize,
         offset,
       });
+      if (seq !== reqSeqRef.current) return;
       setStories(res.stories || []);
       setTotal(res.total);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setStories([]);
       setTotal(0);
       setErrorMsg(err instanceof Error ? err.message : '加载动态列表失败，请稍后重试');
     } finally {
+      if (seq !== reqSeqRef.current) return;
       setLoading(false);
     }
   }, [client, appliedQuery, status, page, pageSize]);
 
   useEffect(() => {
     void load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [load]);
 
   const applySearch = () => {

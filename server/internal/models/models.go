@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
 
 const (
 	RoleSuperAdmin = "super_admin"
@@ -224,6 +228,7 @@ type FeatureFlags struct {
 	AllowSavedMessages     bool   `json:"allow_saved_messages"`
 	AllowGlobalSearch      bool   `json:"allow_global_search"`
 	AllowMediaDownload     bool   `json:"allow_media_download"`
+	EnableScreenshotNotify bool   `json:"enable_screenshot_notify"`
 	VoiceCallPolicy        string `json:"voice_call_policy,omitempty"`
 	AntiRecallMode         string `json:"anti_recall_mode,omitempty"`
 }
@@ -278,6 +283,7 @@ func DefaultFeatureFlags() FeatureFlags {
 		AllowSavedMessages:     true,
 		AllowGlobalSearch:      true,
 		AllowMediaDownload:     true,
+		EnableScreenshotNotify: true,
 		VoiceCallPolicy:        VoiceCallPolicyAdminToMember,
 		AntiRecallMode:         AntiRecallModeHideMemberRevoke,
 	}
@@ -381,6 +387,8 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 		return f.AllowGlobalSearch
 	case "allow_media_download":
 		return f.AllowMediaDownload
+	case "enable_screenshot_notify":
+		return f.EnableScreenshotNotify
 	default:
 		return true
 	}
@@ -417,6 +425,7 @@ type SystemSettings struct {
 	StoryMaxVideoSec            int          `json:"story_max_video_sec"`
 	StoryArchiveRetentionDays   int          `json:"story_archive_retention_days"`
 	StoryDefaultNoForwards      bool         `json:"story_default_noforwards"`
+	EnableScreenshotNotify      *bool        `json:"enable_screenshot_notify"`
 }
 
 const (
@@ -481,6 +490,38 @@ func EffectiveStoryMaxVideoSec(s SystemSettings) int {
 
 func EffectiveStoryArchiveRetentionDays(s SystemSettings) int {
 	return ClampStoryArchiveRetentionDays(s.StoryArchiveRetentionDays)
+}
+
+func EffectiveEnableScreenshotNotify(s SystemSettings) bool {
+	if s.EnableScreenshotNotify != nil {
+		return *s.EnableScreenshotNotify
+	}
+	return true
+}
+
+// IsScreenshotTakenServiceMessage reports whether msg is a 1v1 screenshot_taken service alert
+// that regular members are forbidden from deleting or revoking (R17-D3 anti-tampering rule).
+func IsScreenshotTakenServiceMessage(msg *AuditMessage) bool {
+	if msg == nil || msg.MsgType != MsgTypeService {
+		return false
+	}
+	var p struct {
+		ServiceAction string `json:"service_action"`
+	}
+	if err := json.Unmarshal([]byte(msg.PayloadJSON), &p); err != nil {
+		return false
+	}
+	return strings.TrimSpace(p.ServiceAction) == "screenshot_taken"
+}
+
+// UserStoryPreferences stores per-user story close friends, story blocklist, and hidden story owners
+// shared uniformly across Web REST and MTProto clients.
+type UserStoryPreferences struct {
+	UID             string    `json:"uid"`
+	CloseFriendUIDs []string  `json:"close_friend_uids"`
+	BlocklistUIDs   []string  `json:"blocklist_uids"`
+	HiddenOwnerUIDs []string  `json:"hidden_owner_uids"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type Contact struct {

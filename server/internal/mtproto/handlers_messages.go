@@ -652,6 +652,37 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		return g.handleForwardMessages(r.ctx, r.session.key(), me, &req)
 
+	// Round 17 (R17-D2/D3/D4): Mobile 1v1 Screenshot Notification (Layer 236 + legacy Android constructor 0xc97df020)
+	case tg.MessagesSendScreenshotNotificationRequestTypeID:
+		var req tg.MessagesSendScreenshotNotificationRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		replyTGID := 0
+		if rtm, ok := req.ReplyTo.(*tg.InputReplyToMessage); ok && rtm.ReplyToMsgID > 0 {
+			replyTGID = rtm.ReplyToMsgID
+		}
+		return g.handleSendScreenshotNotification(r, req.Peer, replyTGID, req.RandomID)
+
+	case 0xc97df020:
+		// Legacy Android messages.sendScreenshotNotification#c97df020 peer:InputPeer reply_to_msg_id:int random_id:long = Updates
+		if err := r.buf.ConsumeID(0xc97df020); err != nil {
+			return nil, true, err
+		}
+		peer, err := tg.DecodeInputPeer(r.buf)
+		if err != nil {
+			return nil, true, err
+		}
+		replyTGID, err := r.buf.Int()
+		if err != nil {
+			return nil, true, err
+		}
+		randomID, err := r.buf.Long()
+		if err != nil {
+			return nil, true, err
+		}
+		return g.handleSendScreenshotNotification(r, peer, replyTGID, randomID)
+
 	// PRIORITY #1 FOR NATIVE DRAG MULTI-SELECT: Batch Delete / Recall Messages (DM + Group)
 	case tg.MessagesDeleteMessagesRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -708,6 +739,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		if orig.ChannelID != rp.ChannelKey || orig.ChannelType != rp.ChannelType {
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		if models.IsScreenshotTakenServiceMessage(orig) {
+			return nil, true, tgerr.New(400, "MESSAGE_EDIT_TIME_EXPIRED")
 		}
 		if orig.FromUID != me.UID && !models.IsAdminRole(me.Role) {
 			return nil, true, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
@@ -2248,27 +2282,29 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			cp.UserUID = me.UID
 			cp.SavedAt = time.Now()
 			_ = g.store.SaveUserGIF(r.ctx, &cp)
-		} else if goFID := g.idMap.ResolveGoFileID(idoc.ID); goFID != "" {
-			if mf, err := g.store.GetMediaFile(r.ctx, goFID); err == nil && mf != nil {
-				w, h := g.getMediaDims(mf.FileID)
-				if w <= 0 {
-					w = 320
-				}
-				if h <= 0 {
-					h = 240
-				}
-				_ = g.store.SaveUserGIF(r.ctx, &models.SavedGIF{
-					UserUID:   me.UID,
-					GifID:     mf.FileID,
-					Title:     mf.FileName,
-					URL:       "/api/v1/media/" + mf.FileID,
-					MimeType:  mf.MimeType,
-					Width:     w,
-					Height:    h,
-					SizeBytes: mf.SizeBytes,
-					SavedAt:   time.Now(),
-				})
+		} else {
+			mf, authErr := g.authorizeExistingMediaReuse(r.ctx, me, "doc", idoc.ID, idoc.AccessHash, true)
+			if authErr != nil {
+				return nil, true, authErr
 			}
+			w, h := g.getMediaDims(mf.FileID)
+			if w <= 0 {
+				w = 320
+			}
+			if h <= 0 {
+				h = 240
+			}
+			_ = g.store.SaveUserGIF(r.ctx, &models.SavedGIF{
+				UserUID:   me.UID,
+				GifID:     mf.FileID,
+				Title:     mf.FileName,
+				URL:       "/api/v1/media/" + mf.FileID,
+				MimeType:  mf.MimeType,
+				Width:     w,
+				Height:    h,
+				SizeBytes: mf.SizeBytes,
+				SavedAt:   time.Now(),
+			})
 		}
 		return &tg.BoolTrue{}, true, nil
 
@@ -4393,7 +4429,10 @@ func (g *Gateway) persistAndFanoutMessage(
 		return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
 	}
 	// v4.6.4: Atomically clear sender's cloud draft for this chat so no ghost draft remains.
-	g.clearSenderDraftAfterSend(ctx, originSessionKey, me.UID, rp)
+	// R17-D2: Never clear sender's draft for service messages (e.g. screenshot_taken).
+	if msgType != models.MsgTypeService {
+		g.clearSenderDraftAfterSend(ctx, originSessionKey, me.UID, rp)
+	}
 	if audit.TGMsgID > 0 {
 		payload["tg_msg_id"] = audit.TGMsgID
 		if updatedBytes, mErr := json.Marshal(payload); mErr == nil {
@@ -4435,6 +4474,12 @@ func (g *Gateway) persistAndFanoutMessage(
 					preview = "[贴纸]"
 				case models.MsgTypeFile:
 					preview = "[文件]"
+				case models.MsgTypeService:
+					if svcAct, _ := payload["service_action"].(string); svcAct == "screenshot_taken" {
+						preview = "截取了屏幕截图"
+					} else {
+						preview = "系统消息"
+					}
 				default:
 					preview = "您有一条新消息"
 				}
@@ -4444,7 +4489,7 @@ func (g *Gateway) persistAndFanoutMessage(
 		g.apiSrv.NotifyMessageAPNs(ctx, me.UID, rp.TargetID, rp.ChannelType, audit.TGMsgID, me.Nickname, preview)
 	}
 
-	tgMsg, users, chats := g.mapAuditMessage(ctx, audit, me.UID)
+	tgMsg, users, chats := g.mapAuditMessageClass(ctx, audit, me.UID)
 	var newUpd tg.UpdateClass
 	if rp.ChannelType == models.ChannelTypeGroup {
 		newUpd = &tg.UpdateNewChannelMessage{Message: tgMsg, Pts: pts, PtsCount: 1}
@@ -4453,7 +4498,7 @@ func (g *Gateway) persistAndFanoutMessage(
 	}
 	updates := []tg.UpdateClass{}
 	if randomID != 0 {
-		updates = append(updates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: randomID})
+		updates = append(updates, &tg.UpdateMessageID{ID: tgMsg.GetID(), RandomID: randomID})
 	}
 	updates = append(updates, newUpd)
 	return &tg.Updates{
@@ -4463,6 +4508,85 @@ func (g *Gateway) persistAndFanoutMessage(
 		Date:    int(time.Now().Unix()),
 		Seq:     0,
 	}, true, nil
+}
+
+// handleSendScreenshotNotification implements Round 17 (R17-D2/D3/D4) mobile 1v1 screenshot alerts:
+//   - Respects enable_screenshot_notify hot-switch (silent empty Updates when disabled).
+//   - Double-insurance silent exemption for admins (models.IsAdminRole -> 0 DB write, 0 PTS, 0 push).
+//   - Strictly 1v1 normal private chats (rejects groups/channels, Saved Messages, system user, blocked pairs).
+//   - Never invokes checkCanSend (muted members still notify) and never clears sender draft.
+//   - Enforces (uid, channelKey) 3-second debounce + random_id idempotency.
+func (g *Gateway) handleSendScreenshotNotification(r *reqCtx, peer tg.InputPeerClass, replyTGID int, randomID int64) (bin.Encoder, bool, error) {
+	me, err := g.requireAuth(r)
+	if err != nil {
+		return nil, true, err
+	}
+	now := time.Now()
+	settings, _ := g.store.GetSettings(r.ctx)
+	if !models.EffectiveEnableScreenshotNotify(settings) {
+		return &tg.Updates{Date: int(now.Unix())}, true, nil
+	}
+	if models.IsAdminRole(me.Role) {
+		return &tg.Updates{Date: int(now.Unix())}, true, nil
+	}
+	rp, err := g.resolveInputPeer(r.ctx, me, peer)
+	if err != nil {
+		return nil, true, err
+	}
+	if rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" || rp.TargetID == me.UID {
+		return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	targetUser, tErr := g.store.GetUserByUID(r.ctx, rp.TargetID)
+	if tErr != nil || targetUser == nil || models.IsSystemUser(rp.TargetID, targetUser.Role) {
+		return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	if g.store.IsBlocked(r.ctx, rp.TargetID, me.UID) || g.store.IsBlocked(r.ctx, me.UID, rp.TargetID) {
+		return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
+	}
+
+	res, sendErr := g.doWithRandomID(r.ctx, me.UID, randomID, func() (tg.UpdatesClass, error) {
+		debKey := me.UID + "|" + rp.ChannelKey
+		nowT := time.Now()
+		g.screenshotDebounceMu.Lock()
+		if g.screenshotDebounce == nil {
+			g.screenshotDebounce = make(map[string]time.Time)
+		}
+		if last, ok := g.screenshotDebounce[debKey]; ok && nowT.Sub(last) < 3*time.Second {
+			g.screenshotDebounceMu.Unlock()
+			return &tg.Updates{Date: int(nowT.Unix())}, nil
+		}
+		if len(g.screenshotDebounce) >= maxSlowModeEntries {
+			cutoff := nowT.Add(-10 * time.Second)
+			for k, ts := range g.screenshotDebounce {
+				if ts.Before(cutoff) {
+					delete(g.screenshotDebounce, k)
+				}
+			}
+		}
+		g.screenshotDebounce[debKey] = nowT
+		g.screenshotDebounceMu.Unlock()
+
+		msgID := "m_" + uuid.NewString()
+		payload := map[string]any{
+			"type":           models.MsgTypeService,
+			"message_id":     msgID,
+			"from_uid":       me.UID,
+			"from_name":      me.Nickname,
+			"from_username":  me.Username,
+			"service_action": "screenshot_taken",
+			"actor_uid":      me.UID,
+			"sent_at":        nowT.UTC().Format(time.RFC3339),
+		}
+		if replyTGID > 0 {
+			payload["reply_to_msg_id"] = replyTGID
+			if replyGoID := g.idMap.ResolveGoMsgID(replyTGID); replyGoID != "" {
+				payload["reply_to_id"] = replyGoID
+			}
+		}
+		u, _, sErr := g.persistAndFanoutMessage(r.ctx, r.session.key(), me, rp, msgID, models.MsgTypeService, payload, randomID)
+		return u, sErr
+	})
+	return res, true, sendErr
 }
 
 func (g *Gateway) buildMediaPayloadFromInput(
@@ -4521,13 +4645,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if !ok {
 			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
 		}
-		goFileID := g.idMap.ResolveGoFileID(ip.ID)
-		if goFileID == "" {
-			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
-		}
-		mf, err := g.store.GetMediaFile(ctx, goFileID)
-		if err != nil || mf == nil {
-			return 0, nil, tgerr.New(400, "PHOTO_INVALID")
+		mf, authErr := g.authorizeExistingMediaReuse(ctx, me, "photo", ip.ID, ip.AccessHash, true)
+		if authErr != nil {
+			return 0, nil, authErr
 		}
 		w, h := g.getMediaDims(mf.FileID)
 		payload := map[string]any{
@@ -4825,13 +4945,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 			return models.MsgTypeFile, payload, nil
 		}
 		// 4. Pre-uploaded document reference (via messages.uploadMedia, saved GIF re-send, or forward)
-		goFileID := g.idMap.ResolveGoFileID(idoc.ID)
-		if goFileID == "" {
-			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
-		}
-		mf, err := g.store.GetMediaFile(ctx, goFileID)
-		if err != nil || mf == nil {
-			return 0, nil, tgerr.New(400, "DOCUMENT_INVALID")
+		mf, authErr := g.authorizeExistingMediaReuse(ctx, me, "doc", idoc.ID, idoc.AccessHash, true)
+		if authErr != nil {
+			return 0, nil, authErr
 		}
 		kind := strings.ToLower(strings.TrimSpace(mf.Kind))
 		isAnimatedGIF := kind == "gif" || strings.EqualFold(strings.TrimSpace(mf.MimeType), "image/gif")
@@ -5553,6 +5669,11 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, originSessionKey sessio
 		}
 		// P0-2: caller MUST have access to the message's channel.
 		if !g.canAccessChannel(ctx, me.UID, audit.ChannelID, audit.ChannelType) {
+			denied++
+			continue
+		}
+		// R17-D3: Non-admins cannot delete or hide screenshot_taken service alerts (anti-tampering).
+		if !isSysAdmin && models.IsScreenshotTakenServiceMessage(audit) {
 			denied++
 			continue
 		}

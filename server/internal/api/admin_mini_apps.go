@@ -191,9 +191,15 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 	pubSettings.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(updated)
 	pubSettings.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(updated)
 	pubSettings.StoryDefaultNoForwards = updated.StoryDefaultNoForwards
+	enableScreenshotNotify := models.EffectiveEnableScreenshotNotify(updated)
+	pubSettings.EnableScreenshotNotify = &enableScreenshotNotify
+	effectiveFeatures := updated.Features
+	effectiveFeatures.EnableScreenshotNotify = enableScreenshotNotify
+	pubSettings.Features = effectiveFeatures
 	payload, _ := json.Marshal(map[string]any{
 		"settings":                       pubSettings,
-		"features":                       updated.Features,
+		"features":                       effectiveFeatures,
+		"enable_screenshot_notify":       enableScreenshotNotify,
 		"admin_bypass_flags":             updated.AdminBypassFlags,
 		"registration_mode":              updated.RegistrationMode,
 		"sms_enabled":                    pubSettings.SMSEnabled,

@@ -425,7 +425,11 @@ func (g *Gateway) canViewerSeeStory(ctx context.Context, st *models.UserStory, v
 	}
 	ownerHasViewer := g.store.HasContact(ctx, st.UserUID, viewerUID)
 	isBlocked := g.store.IsBlocked(ctx, st.UserUID, viewerUID)
-	return store.CanViewerSeeStory(st, viewerUID, viewerIsAdmin, ownerHasViewer, isBlocked)
+	var ownerPrefsPtr *models.UserStoryPreferences
+	if prefs, err := g.store.GetUserStoryPreferences(ctx, st.UserUID); err == nil {
+		ownerPrefsPtr = &prefs
+	}
+	return store.CanViewerSeeStoryWithPrefs(st, viewerUID, viewerIsAdmin, ownerHasViewer, isBlocked, ownerPrefsPtr)
 }
 
 func (g *Gateway) parseStoryPrivacyRules(ctx context.Context, me *models.User, rules []tg.InputPrivacyRuleClass) (string, []string, []string) {
@@ -872,36 +876,45 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 		}
 	}
 
-	var privacy []tg.PrivacyRuleClass
-	switch st.Privacy {
-	case "contacts":
-		privacy = append(privacy, &tg.PrivacyValueAllowContacts{})
-	case "close_friends":
-		privacy = append(privacy, &tg.PrivacyValueAllowCloseFriends{})
-	case "selected":
-		allowTG := make([]int64, 0, len(st.AllowUserIDs))
-		for _, uid := range st.AllowUserIDs {
-			if id := g.idMap.UserID(ctx, g.store, uid); id > 0 {
-				allowTG = append(allowTG, id)
-			}
+	isOwnerOrAdmin := st.UserUID == viewerUID
+	if !isOwnerOrAdmin && viewerUID != "" && g.store != nil {
+		if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil && models.IsAdminRole(u.Role) {
+			isOwnerOrAdmin = true
 		}
-		if len(allowTG) > 0 {
-			privacy = append(privacy, &tg.PrivacyValueAllowUsers{Users: allowTG})
-		} else {
-			privacy = append(privacy, &tg.PrivacyValueDisallowAll{})
-		}
-	default:
-		privacy = append(privacy, &tg.PrivacyValueAllowAll{})
 	}
-	if len(st.BlockUserIDs) > 0 {
-		blockTG := make([]int64, 0, len(st.BlockUserIDs))
-		for _, uid := range st.BlockUserIDs {
-			if id := g.idMap.UserID(ctx, g.store, uid); id > 0 {
-				blockTG = append(blockTG, id)
+
+	var privacy []tg.PrivacyRuleClass
+	if isOwnerOrAdmin {
+		switch st.Privacy {
+		case "contacts":
+			privacy = append(privacy, &tg.PrivacyValueAllowContacts{})
+		case "close_friends":
+			privacy = append(privacy, &tg.PrivacyValueAllowCloseFriends{})
+		case "selected":
+			allowTG := make([]int64, 0, len(st.AllowUserIDs))
+			for _, uid := range st.AllowUserIDs {
+				if id := g.idMap.UserID(ctx, g.store, uid); id > 0 {
+					allowTG = append(allowTG, id)
+				}
 			}
+			if len(allowTG) > 0 {
+				privacy = append(privacy, &tg.PrivacyValueAllowUsers{Users: allowTG})
+			} else {
+				privacy = append(privacy, &tg.PrivacyValueDisallowAll{})
+			}
+		default:
+			privacy = append(privacy, &tg.PrivacyValueAllowAll{})
 		}
-		if len(blockTG) > 0 {
-			privacy = append(privacy, &tg.PrivacyValueDisallowUsers{Users: blockTG})
+		if len(st.BlockUserIDs) > 0 {
+			blockTG := make([]int64, 0, len(st.BlockUserIDs))
+			for _, uid := range st.BlockUserIDs {
+				if id := g.idMap.UserID(ctx, g.store, uid); id > 0 {
+					blockTG = append(blockTG, id)
+				}
+			}
+			if len(blockTG) > 0 {
+				privacy = append(privacy, &tg.PrivacyValueDisallowUsers{Users: blockTG})
+			}
 		}
 	}
 
@@ -933,7 +946,7 @@ func (g *Gateway) mapStoryItem(ctx context.Context, st models.UserStory, viewerU
 			}
 		}
 	}
-	if len(privacy) > 0 {
+	if isOwnerOrAdmin && len(privacy) > 0 {
 		item.SetPrivacy(privacy)
 	}
 	if sv, ok := g.buildStoryViews(ctx, st, viewerUID, nil); ok {
@@ -2186,9 +2199,24 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return &tg.StoriesAllStories{State: "0"}, true, nil
 		}
 		list, _ := g.store.ListActiveStories(r.ctx, uid)
+		prefs, _ := g.store.GetUserStoryPreferences(r.ctx, uid)
+		hiddenSet := make(map[string]bool, len(prefs.HiddenOwnerUIDs))
+		for _, h := range prefs.HiddenOwnerUIDs {
+			if h != "" && h != uid {
+				hiddenSet[h] = true
+			}
+		}
 		byUser := map[string][]models.UserStory{}
 		order := make([]string, 0)
 		for _, st := range list {
+			isHiddenOwner := st.UserUID != uid && hiddenSet[st.UserUID]
+			if req.Hidden {
+				if !isHiddenOwner {
+					continue
+				}
+			} else if isHiddenOwner {
+				continue
+			}
 			if _, ok := byUser[st.UserUID]; !ok {
 				order = append(order, st.UserUID)
 			}
@@ -2202,6 +2230,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			tgUID := g.idMap.UserID(r.ctx, g.store, ownerUID)
 			if u, err := g.store.GetUserByUID(r.ctx, ownerUID); err == nil && u != nil {
 				tu := g.mapUser(r.ctx, u, uid, ownerUID == uid)
+				if ownerUID != uid && hiddenSet[ownerUID] {
+					tu.SetStoriesHidden(true)
+				}
 				userMap[tu.ID] = tu
 				tgUID = tu.ID
 			}
@@ -2225,7 +2256,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		return &tg.StoriesAllStories{
 			Count:       len(peerStories),
-			State:       strconv.Itoa(len(list)),
+			State:       strconv.Itoa(len(peerStories)),
 			PeerStories: peerStories,
 			Users:       mapValuesUsers(userMap),
 		}, true, nil
@@ -2453,11 +2484,24 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.MessagesChats{Chats: []tg.ChatClass{}}, true, nil
 
 	case tg.StoriesTogglePeerStoriesHiddenRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
 		var req tg.StoriesTogglePeerStoriesHiddenRequest
-		_ = req.Decode(r.buf)
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
+		if err != nil {
+			return nil, true, err
+		}
+		if rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" || rp.TargetID == me.UID {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
+		}
+		if _, err := g.store.SetUserStoryPeerHidden(r.ctx, me.UID, rp.TargetID, req.Hidden); err != nil {
+			return nil, true, tgerr.New(500, "STORIES_PREFS_SAVE_FAILED")
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.StoriesTogglePinnedToTopRequestTypeID:

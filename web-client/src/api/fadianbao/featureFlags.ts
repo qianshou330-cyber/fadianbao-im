@@ -59,6 +59,8 @@ export interface FdbFeatureFlags {
   allow_saved_messages: boolean;
   allow_global_search: boolean;
   allow_media_download: boolean;
+  // v4.6.8 (Round 17)
+  enable_screenshot_notify: boolean;
 }
 
 export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
@@ -110,13 +112,15 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_saved_messages: true,
   allow_global_search: true,
   allow_media_download: true,
+  enable_screenshot_notify: true,
 };
 
-// Call feature flags are governed by explicit policy instead of generic admin_bypass_flags.
+// Call & global policy flags are governed explicitly instead of generic admin_bypass_flags.
 const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
   'allow_voice_call',
   'allow_video_call',
   'allow_group_call',
+  'enable_screenshot_notify',
 ]);
 
 function normalizeVoiceCallPolicy(raw?: string): VoiceCallPolicy | undefined {
@@ -150,6 +154,7 @@ export interface FdbFeatureSnapshot {
   adminBypassFlags: boolean;
   registrationMode: string;
   currentRole: string;
+  isAdmin: boolean;
   smsEnabled: boolean;
   smsRegisterRequired: boolean;
   groupMessageRetentionDays: number;
@@ -173,6 +178,7 @@ class FdbFeatureFlagStore {
   private adminBypassFlags = true;
   private registrationMode = 'open';
   private currentRole = 'member';
+  private serverIsAdmin?: boolean;
   private smsEnabled = false;
   private smsRegisterRequired = false;
   private groupMessageRetentionDays = 3;
@@ -196,6 +202,7 @@ class FdbFeatureFlagStore {
       adminBypassFlags: this.adminBypassFlags,
       registrationMode: this.registrationMode,
       currentRole: this.currentRole,
+      isAdmin: this.isCurrentUserAdmin(),
       smsEnabled: this.smsEnabled,
       smsRegisterRequired: this.smsRegisterRequired,
       groupMessageRetentionDays: this.groupMessageRetentionDays,
@@ -230,7 +237,8 @@ class FdbFeatureFlagStore {
   }
 
   public isCurrentUserAdmin(): boolean {
-    return isAdminRole(this.currentRole);
+    if (isAdminRole(this.currentRole)) return true;
+    return Boolean(this.serverIsAdmin);
   }
 
   public getAntiRecallMode(): AntiRecallMode {
@@ -238,11 +246,11 @@ class FdbFeatureFlagStore {
   }
 
   public shouldHideMemberRevoke(): boolean {
-    return this.antiRecallMode === 'hide_member_revoke' && !isAdminRole(this.currentRole);
+    return this.antiRecallMode === 'hide_member_revoke' && !this.isCurrentUserAdmin();
   }
 
   public isEffectiveAdminBypass(): boolean {
-    return this.adminBypassFlags && isAdminRole(this.currentRole);
+    return this.adminBypassFlags && this.isCurrentUserAdmin();
   }
 
   public isAllowed(key: keyof FdbFeatureFlags): boolean {
@@ -254,10 +262,10 @@ class FdbFeatureFlagStore {
       if (this.hasExplicitVoicePolicy) {
         if (this.voiceCallPolicy === 'all_users') return true;
         if (this.voiceCallPolicy === 'disabled') return false;
-        return isAdminRole(this.currentRole);
+        return this.isCurrentUserAdmin();
       }
       if (this.flags.allow_voice_call) return true;
-      return this.voiceCallPolicy === 'admin_to_member' && isAdminRole(this.currentRole);
+      return this.voiceCallPolicy === 'admin_to_member' && this.isCurrentUserAdmin();
     }
     if (NO_ADMIN_BYPASS_FLAGS.has(key)) {
       return Boolean(this.flags[key]);
@@ -278,8 +286,10 @@ class FdbFeatureFlagStore {
 
   public setCurrentRole(role?: string) {
     const next = role || 'member';
-    if (next !== this.currentRole) {
+    const hadServerIsAdmin = this.serverIsAdmin !== undefined;
+    if (next !== this.currentRole || hadServerIsAdmin) {
       this.currentRole = next;
+      this.serverIsAdmin = undefined;
       setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
       this.notify();
     }
@@ -288,6 +298,8 @@ class FdbFeatureFlagStore {
   public applyServerSettings(settings?: {
     registration_mode?: string;
     admin_bypass_flags?: boolean;
+    is_admin?: boolean;
+    enable_screenshot_notify?: boolean;
     features?: Partial<FdbFeatureFlags> & { anti_recall_mode?: string; voice_call_policy?: string };
     sms_enabled?: boolean;
     sms_register_required?: boolean;
@@ -313,6 +325,9 @@ class FdbFeatureFlagStore {
     }
     if (typeof settings.admin_bypass_flags === 'boolean') {
       this.adminBypassFlags = settings.admin_bypass_flags;
+    }
+    if (typeof settings.is_admin === 'boolean') {
+      this.serverIsAdmin = settings.is_admin;
     }
     if (typeof settings.sms_enabled === 'boolean') {
       this.smsEnabled = settings.sms_enabled;
@@ -388,6 +403,9 @@ class FdbFeatureFlagStore {
     if (settings.features && typeof settings.features === 'object') {
       this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...settings.features };
     }
+    if (typeof settings.enable_screenshot_notify === 'boolean') {
+      this.flags = { ...this.flags, enable_screenshot_notify: settings.enable_screenshot_notify };
+    }
     // Automatically disable & wipe IndexedDB local cache when high-security anti-leak mode is active!
     setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
     this.notify();
@@ -419,6 +437,8 @@ class FdbFeatureFlagStore {
       const merged: {
         registration_mode?: string;
         admin_bypass_flags?: boolean;
+        is_admin?: boolean;
+        enable_screenshot_notify?: boolean;
         features?: Partial<FdbFeatureFlags> & { anti_recall_mode?: string; voice_call_policy?: string };
         sms_enabled?: boolean;
         sms_register_required?: boolean;
@@ -442,6 +462,12 @@ class FdbFeatureFlagStore {
       };
       if (data?.features && typeof data.features === 'object') {
         merged.features = data.features;
+      }
+      if (typeof data?.enable_screenshot_notify === 'boolean') {
+        merged.enable_screenshot_notify = data.enable_screenshot_notify;
+      }
+      if (typeof data?.is_admin === 'boolean' && (Boolean(headers.Authorization) || data.is_admin)) {
+        merged.is_admin = data.is_admin;
       }
       if (typeof data?.admin_bypass_flags === 'boolean') {
         merged.admin_bypass_flags = data.admin_bypass_flags;
@@ -538,11 +564,13 @@ export function useFdbFeatureFlags() {
   const isAllowed = (key: keyof FdbFeatureFlags): boolean => fdbFeatureFlags.isAllowed(key);
   const canAcceptIncomingVoiceCall = (): boolean => fdbFeatureFlags.canAcceptIncomingVoiceCall();
   const shouldHideMemberRevoke = (): boolean => fdbFeatureFlags.shouldHideMemberRevoke();
+  const isCurrentUserAdmin = (): boolean => fdbFeatureFlags.isCurrentUserAdmin();
 
   return {
     flags: snap.flags,
     registrationMode: snap.registrationMode,
     adminBypassFlags: snap.adminBypassFlags,
+    isAdmin: snap.isAdmin,
     smsEnabled: snap.smsEnabled,
     smsRegisterRequired: snap.smsRegisterRequired,
     groupMessageRetentionDays: snap.groupMessageRetentionDays,
@@ -559,6 +587,7 @@ export function useFdbFeatureFlags() {
     storyDefaultNoForwards: snap.storyDefaultNoForwards,
     isAllowed,
     isEnabled: isAllowed,
+    isCurrentUserAdmin,
     canAcceptIncomingVoiceCall,
     shouldHideMemberRevoke,
   };

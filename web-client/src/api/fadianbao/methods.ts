@@ -85,6 +85,7 @@ import {
   registerMediaUrl,
   resolveVideoAvatarUrl,
   serverEntitiesToApiEntities,
+  setKnownCloseFriends,
 } from './mappers';
 import {
   acceptPhoneCall as phoneCallAcceptDh,
@@ -928,7 +929,26 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchContactList': {
-      const res = await fdbClient.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=100').catch(() => ({ contacts: [] }));
+      const [res, cfRes] = await Promise.all([
+        fdbClient.apiFetch<{ contacts?: GoContact[] }>('/api/v1/contacts?limit=100').catch(() => ({ contacts: [] })),
+        fdbFeatureFlags.isAllowed('allow_stories')
+          ? fdbClient.apiFetch<{ user_ids?: any[]; close_friends?: any[]; users?: any[] }>('/api/v1/stories/close-friends')
+            .catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+      const closeFriendSet = new Set<string>();
+      if (cfRes) {
+        const rawCf = Array.isArray(cfRes.user_ids)
+          ? cfRes.user_ids
+          : (Array.isArray(cfRes.close_friends)
+            ? cfRes.close_friends
+            : (Array.isArray(cfRes.users) ? cfRes.users : []));
+        for (const item of rawCf) {
+          const uid = typeof item === 'string' ? item.trim() : String(item?.uid || item?.user_uid || '').trim();
+          if (uid) closeFriendSet.add(uid);
+        }
+        setKnownCloseFriends(Array.from(closeFriendSet));
+      }
       const users: ApiUser[] = [];
       const userStatusesById: Record<string, ApiUserStatus> = {};
       for (const c of res?.contacts || []) {
@@ -940,6 +960,9 @@ export async function dispatchFdbMethod(
           fdb_id: c.fdb_id ?? existing?.fdb_id,
           is_contact: true,
           is_mutual_contact: c.is_mutual_contact ?? existing?.is_mutual_contact,
+          is_close_friend: cfRes
+            ? closeFriendSet.has(c.uid)
+            : (c.is_close_friend ?? existing?.is_close_friend),
           contact_remark: c.remark ?? c.contact_remark ?? existing?.contact_remark,
           contact_note: c.note ?? c.contact_note ?? existing?.contact_note,
           phone: c.phone !== undefined ? c.phone : existing?.phone,
@@ -1795,6 +1818,46 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchBlockedUsers': {
+      if (p?.isOnlyStories) {
+        if (Number(p?.offset || 0) > 0) {
+          return { blockedIds: [], totalCount: 0, users: [] };
+        }
+        const res = await fdbClient.apiFetch<{
+          user_ids?: any[];
+          blocked_users?: GoUser[];
+          users?: GoUser[];
+        }>('/api/v1/stories/blocklist').catch(() => undefined);
+        const blockedIds: string[] = [];
+        const users: ApiUser[] = [];
+        const rawObjects = Array.isArray(res?.blocked_users)
+          ? res.blocked_users
+          : (Array.isArray(res?.users) ? res.users : undefined);
+        if (rawObjects) {
+          for (const u of rawObjects) {
+            if (!u?.uid) continue;
+            fdbClient.usersByUid.set(u.uid, u);
+            const mapped = mapGoUserToApiUser(u, fdbClient.currentUser?.uid);
+            users.push(mapped.user);
+            blockedIds.push(mapped.user.id);
+          }
+        } else if (Array.isArray(res?.user_ids)) {
+          for (const rawItem of res.user_ids) {
+            const uid = typeof rawItem === 'string'
+              ? rawItem.trim()
+              : String(rawItem?.uid || rawItem?.user_uid || '').trim();
+            if (!uid) continue;
+            const cached = fdbClient.usersByUid.get(uid) as GoUser | undefined;
+            if (cached) {
+              const mapped = mapGoUserToApiUser(cached, fdbClient.currentUser?.uid);
+              users.push(mapped.user);
+              blockedIds.push(mapped.user.id);
+            } else {
+              blockedIds.push(goUserIdToTgId(uid));
+            }
+          }
+        }
+        return { blockedIds, totalCount: blockedIds.length, users };
+      }
       const res = await fdbClient.apiFetch<{ blocked_users?: GoUser[] }>('/api/v1/blocks').catch(() => ({ blocked_users: [] }));
       const blockedIds: string[] = [];
       const users: ApiUser[] = [];
@@ -3444,6 +3507,13 @@ export async function dispatchFdbMethod(
       }
 
       for (const mid of messageIds) {
+        const cachedMsg = fdbClient.messagesByChatTgId.get(chat.id)?.get(mid);
+        if (cachedMsg?.content?.action?.type === 'screenshotTaken' && !fdbFeatureFlags.isCurrentUserAdmin()) {
+          if (messageIds.length === 1) {
+            fdbClient.showToast('截屏提醒记录不可删除');
+          }
+          continue;
+        }
         const goMsgId = tgMsgNumToGoId(chat.id, mid);
         if (!goMsgId) {
           fdbClient.messagesByChatTgId.get(chat.id)?.delete(mid);
@@ -3452,18 +3522,29 @@ export async function dispatchFdbMethod(
         }
         if (!shouldRevoke && peer.channelType === 1) {
           // Local delete only for DM (does not revoke for the peer)
-          await fdbClient.apiFetch('/api/v1/messages/recall', {
-            method: 'POST',
-            body: JSON.stringify({
-              message_id: goMsgId,
-              channel_id: peer.channelId,
-              channel_type: peer.channelType,
-              revoke: false,
-              local_only: true,
-            }),
-          }).catch(() => undefined);
-          fdbClient.messagesByChatTgId.get(chat.id)?.delete(mid);
-          fdbClient.emit({ '@type': 'deleteMessages', chatId: chat.id, ids: [mid] });
+          try {
+            await fdbClient.apiFetch('/api/v1/messages/recall', {
+              method: 'POST',
+              body: JSON.stringify({
+                message_id: goMsgId,
+                channel_id: peer.channelId,
+                channel_type: peer.channelType,
+                revoke: false,
+                local_only: true,
+              }),
+            });
+            fdbClient.messagesByChatTgId.get(chat.id)?.delete(mid);
+            fdbClient.emit({ '@type': 'deleteMessages', chatId: chat.id, ids: [mid] });
+          } catch (err: any) {
+            if (err instanceof FdbApiError && err.status === 403) {
+              if (messageIds.length === 1) {
+                fdbClient.showToast(err.message || '该消息不可删除');
+              }
+            } else {
+              fdbClient.messagesByChatTgId.get(chat.id)?.delete(mid);
+              fdbClient.emit({ '@type': 'deleteMessages', chatId: chat.id, ids: [mid] });
+            }
+          }
           continue;
         }
         const res = await fdbClient.apiFetch<{

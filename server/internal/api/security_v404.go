@@ -436,3 +436,58 @@ func (s *Server) resolvedSafeBaseURL(r *http.Request) string {
 	}
 	return scheme + "://" + host
 }
+
+const defaultDownloadsCDNOrigin = "https://cdn.aiwl2027.com"
+
+// preferredPublicDownloadsOrigin returns an HTTPS scheme://host origin for client updater/package downloads,
+// preferring cfg.DownloadsCDNBaseURL, then an HTTPS cfg.PublicAPIURL / X-Forwarded-Proto, and defaulting to
+// https://cdn.aiwl2027.com so iOS ATS and Android cleartext policies never see plaintext HTTP updater links.
+func (s *Server) preferredPublicDownloadsOrigin(r *http.Request) string {
+	if cdn := strings.TrimSpace(s.cfg.DownloadsCDNBaseURL); cdn != "" {
+		if u, err := url.Parse(cdn); err == nil && strings.EqualFold(u.Scheme, "https") && u.Host != "" {
+			return "https://" + u.Host
+		}
+	}
+	if pub := strings.TrimSpace(s.cfg.PublicAPIURL); pub != "" {
+		if u, err := url.Parse(pub); err == nil && strings.EqualFold(u.Scheme, "https") && u.Host != "" {
+			return "https://" + u.Host
+		}
+	}
+	if r != nil {
+		if base := s.resolvedSafeBaseURL(r); strings.HasPrefix(strings.ToLower(base), "https://") {
+			if u, err := url.Parse(base); err == nil && u.Host != "" {
+				return "https://" + u.Host
+			}
+		}
+	}
+	return defaultDownloadsCDNOrigin
+}
+
+// resolvePublicDownloadURL normalizes relative paths or plaintext http:// download links onto the preferred
+// HTTPS downloads CDN origin while preserving already-HTTPS third-party/CDN URLs intact (P1-SRV-4).
+func (s *Server) resolvePublicDownloadURL(r *http.Request, rawURL string) string {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return ""
+	}
+	origin := s.preferredPublicDownloadsOrigin(r)
+	if strings.HasPrefix(raw, "/") {
+		return origin + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if strings.EqualFold(u.Scheme, "https") && u.Host != "" {
+		return raw
+	}
+	if strings.EqualFold(u.Scheme, "http") && u.Host != "" {
+		path := u.RequestURI()
+		if path == "" || !strings.HasPrefix(path, "/") {
+			path = "/" + strings.TrimPrefix(path, "/")
+		}
+		return origin + path
+	}
+	return raw
+}
+

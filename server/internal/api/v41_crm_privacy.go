@@ -464,11 +464,12 @@ func (s *Server) handleToggleNoForwards(w http.ResponseWriter, r *http.Request) 
 			"channel_id":               claims.UID,
 			"channel_type":             models.ChannelTypePerson,
 			"actor_uid":                claims.UID,
-			"peer_uid":                 claims.UID,
+			"peer_uid":                 req.ChannelID,
 			"prev_value":               prevVal,
 			"enabled":                  req.Enabled,
 			"no_forwards_my_enabled":   peerEnabled,
 			"no_forwards_peer_enabled": req.Enabled,
+			"skip_mtproto_bridge":      true,
 		})
 		s.hub.PushToUIDs([]string{req.ChannelID}, wshub.Event{
 			Type:        "noforwards.updated",

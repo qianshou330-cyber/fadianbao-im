@@ -14,6 +14,8 @@ const (
 	PrivacyKeyPhoneNumber = "phoneNumber"
 	// PrivacyKeyLastSeen is the privacy_settings_json key controlling last-seen/online visibility.
 	PrivacyKeyLastSeen = "lastSeen"
+	// PrivacyKeyProfilePhoto is the privacy_settings_json key controlling profile photo visibility.
+	PrivacyKeyProfilePhoto = "profilePhoto"
 
 	ContactRemarkMaxRunes = 128
 	ContactNoteMaxRunes   = 256
@@ -161,6 +163,46 @@ func CanViewUserLastSeen(viewer, target *User, isContact bool, rule *PrivacyRule
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(target.OnlinePrivacy)) {
+	case "nobody":
+		return false
+	case "contacts":
+		return isContact
+	default:
+		return true
+	}
+}
+
+// CanViewUserProfilePhoto enforces profile photo / avatar history privacy.
+// Admins and self always bypass; regular viewers follow target's profilePhoto rule.
+func CanViewUserProfilePhoto(viewer, target *User, isContact bool, rule *PrivacyRule) bool {
+	if target == nil {
+		return false
+	}
+	if viewer != nil {
+		if viewer.UID == target.UID || IsAdminRole(viewer.Role) {
+			return true
+		}
+	}
+	if rule == nil {
+		return true
+	}
+	viewerUID := ""
+	if viewer != nil {
+		viewerUID = viewer.UID
+	}
+	if viewerUID != "" {
+		for _, uid := range rule.BlockUserIDs {
+			if uid == viewerUID {
+				return false
+			}
+		}
+		for _, uid := range rule.AllowUserIDs {
+			if uid == viewerUID {
+				return true
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(rule.Visibility)) {
 	case "nobody":
 		return false
 	case "contacts":

@@ -102,6 +102,8 @@ export const ZH_HANS_STRINGS: Record<string, LangPackStringValue> = {
   ActionRemovedFromCommunity: "{from} 将此聊天移出了社区",
   ActionRemovedPhotoChannel: "频道头像已移除",
   ActionRequestedPeer: "您与 {bot} 分享了 {peer}",
+  ActionScreenshotTaken: "{from} 截取了屏幕截图",
+  ActionScreenshotTakenYou: "您截取了屏幕截图",
   ActionSharingStillDisabled: "此聊天仍禁止分享",
   ActionStarGiftAssignedSelf: "您已开始在发电报个人资料页展示 {gift}。",
   ActionSuggestedPhoto: "{user} 建议将这张照片设为您的发电报头像。",

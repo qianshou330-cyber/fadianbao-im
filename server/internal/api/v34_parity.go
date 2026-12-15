@@ -179,13 +179,19 @@ func (s *Server) handleSearchMessagesV34(w http.ResponseWriter, r *http.Request)
 	settings, _ := s.store.GetSettings(r.Context())
 	msgs = applyAntiRecallToMessages(msgs, settings, claims.Role)
 	s.hydrateAuditMessagesMedia(r.Context(), msgs)
-	// Collect referenced senders
+	// Collect referenced senders (P1-SRV-1: strictly sanitize phone/presence/CRM fields for viewer!)
+	viewer, _ := s.store.GetUserByUID(r.Context(), claims.UID)
+	if viewer == nil {
+		viewer = &models.User{UID: claims.UID, Role: claims.Role}
+	}
 	userMap := make(map[string]models.User)
 	for _, m := range msgs {
 		if m.FromUID != "" {
 			if _, ok := userMap[m.FromUID]; !ok {
 				if u, err := s.store.GetUserByUID(r.Context(), m.FromUID); err == nil && u != nil {
-					userMap[m.FromUID] = *u
+					cp := *u
+					s.sanitizeUserForViewer(r.Context(), viewer, &cp)
+					userMap[m.FromUID] = cp
 				}
 			}
 		}
@@ -978,6 +984,9 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetTodoList(w http.ResponseWriter, r *http.Request) {
 	msgID := chi.URLParam(r, "messageID")
+	if _, ok := s.requireMessageAccess(w, r, msgID); !ok {
+		return
+	}
 	t, err := s.store.GetTodoList(r.Context(), msgID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "待办清单不存在")
@@ -1019,12 +1028,20 @@ func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	msgID := chi.URLParam(r, "messageID")
+	msg, ok := s.requireMessageAccess(w, r, msgID)
+	if !ok {
+		return
+	}
 	cur, err := s.store.GetTodoList(r.Context(), msgID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "待办清单不存在")
 		return
 	}
-	if cur.CreatorUID != claims.UID && !cur.OthersCanAppend {
+	isCreatorOrMgr := cur.CreatorUID == claims.UID ||
+		(msg != nil && msg.FromUID == claims.UID) ||
+		models.IsAdminRole(claims.Role) ||
+		(cur.ChannelType == models.ChannelTypeGroup && s.store.IsGroupAdminOrOwner(r.Context(), cur.ChannelID, claims.UID))
+	if !isCreatorOrMgr && !cur.OthersCanAppend {
 		writeErr(w, http.StatusForbidden, "仅创建者可编辑该待办清单")
 		return
 	}
@@ -1037,8 +1054,24 @@ func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	nextItems := req.Items
-	if nextItems == nil && len(req.AppendItems) > 0 {
+	nextTitle := strings.TrimSpace(req.Title)
+	var nextItems []models.TodoItem
+	if !isCreatorOrMgr {
+		// P0-SRV-3: Non-creator/non-group-admin may ONLY append new items when OthersCanAppend=true;
+		// modifying title or rewriting/deleting existing items is strictly forbidden.
+		if nextTitle != "" && nextTitle != strings.TrimSpace(cur.Title) {
+			writeErr(w, http.StatusForbidden, "仅创建者可修改待办清单标题")
+			return
+		}
+		if req.Items != nil {
+			writeErr(w, http.StatusForbidden, "仅创建者可修改或删除已有待办项")
+			return
+		}
+		if len(req.AppendItems) == 0 {
+			writeErr(w, http.StatusBadRequest, "append_items is required")
+			return
+		}
+		nextTitle = cur.Title
 		nextItems = append([]models.TodoItem(nil), cur.Items...)
 		maxID := 0
 		for _, it := range nextItems {
@@ -1058,8 +1091,42 @@ func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {
 				SortOrder: len(nextItems),
 			})
 		}
+		if len(nextItems) > MaxTodoItems {
+			writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("待办清单条目超过上限（最多 %d 项）", MaxTodoItems))
+			return
+		}
+	} else {
+		if nextTitle == "" {
+			nextTitle = cur.Title
+		}
+		nextItems = req.Items
+		if nextItems == nil && len(req.AppendItems) > 0 {
+			nextItems = append([]models.TodoItem(nil), cur.Items...)
+			maxID := 0
+			for _, it := range nextItems {
+				if it.ItemID > maxID {
+					maxID = it.ItemID
+				}
+			}
+			for _, title := range req.AppendItems {
+				clean := strings.TrimSpace(title)
+				if clean == "" {
+					continue
+				}
+				maxID++
+				nextItems = append(nextItems, models.TodoItem{
+					ItemID:    maxID,
+					Title:     clean,
+					SortOrder: len(nextItems),
+				})
+			}
+		}
+		if len(nextItems) > MaxTodoItems {
+			writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("待办清单条目超过上限（最多 %d 项）", MaxTodoItems))
+			return
+		}
 	}
-	updated, err := s.store.UpdateTodoList(r.Context(), msgID, req.Title, nextItems)
+	updated, err := s.store.UpdateTodoList(r.Context(), msgID, nextTitle, nextItems)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1074,12 +1141,15 @@ func (s *Server) handleToggleTodoItem(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	msgID := chi.URLParam(r, "messageID")
+	if _, ok := s.requireMessageAccess(w, r, msgID); !ok {
+		return
+	}
 	cur, err := s.store.GetTodoList(r.Context(), msgID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "待办清单不存在")
 		return
 	}
-	if cur.CreatorUID != claims.UID && !cur.OthersCanComplete {
+	if cur.CreatorUID != claims.UID && !cur.OthersCanComplete && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "仅创建者可勾选该待办清单")
 		return
 	}
@@ -1114,6 +1184,8 @@ func (s *Server) handleToggleTodoItem(w http.ResponseWriter, r *http.Request) {
 
 // ==================== 6. Shareable Chat Folder Invites ====================
 
+const maxChatlistGroupMembers = 200000
+
 func (s *Server) handleListChatlistInvites(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	list, err := s.store.ListChatlistInvites(r.Context(), claims.UID)
@@ -1128,6 +1200,9 @@ func (s *Server) handleCreateChatlistInvite(w http.ResponseWriter, r *http.Reque
 	if !s.requireFeature(w, r, "allow_shared_folders") {
 		return
 	}
+	if !s.requireFeature(w, r, "allow_group_invite_link") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		FolderID string   `json:"folder_id"`
@@ -1138,16 +1213,50 @@ func (s *Server) handleCreateChatlistInvite(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "title and group_ids are required")
 		return
 	}
-	for _, gid := range req.GroupIDs {
+	isSiteAdmin := models.IsAdminRole(claims.Role)
+	dedupedGIDs := make([]string, 0, len(req.GroupIDs))
+	seen := make(map[string]struct{}, len(req.GroupIDs))
+	for _, rawGID := range req.GroupIDs {
+		gid := strings.TrimSpace(rawGID)
+		if gid == "" {
+			continue
+		}
+		if _, dup := seen[gid]; dup {
+			continue
+		}
+		seen[gid] = struct{}{}
 		if !s.requireGroupMember(w, r, gid) {
 			return
 		}
+		grp, gErr := s.store.GetGroup(r.Context(), gid)
+		if gErr != nil || grp == nil {
+			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		// P0-SRV-5: Align with MTProto exportChatlistInvite — private groups require owner/site-admin
+		// or group admin with explicit invite_users right.
+		if strings.TrimSpace(grp.PublicUsername) == "" && !isSiteAdmin && grp.OwnerUID != claims.UID {
+			isMgr := s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID)
+			if !isMgr {
+				writeErr(w, http.StatusForbidden, "仅群主或具有邀请权限的管理员可分享私密群组")
+				return
+			}
+			if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil && len(mi.AdminRights) > 0 && !mi.AdminRights["invite_users"] {
+				writeErr(w, http.StatusForbidden, "您没有该私密群组的邀请成员权限")
+				return
+			}
+		}
+		dedupedGIDs = append(dedupedGIDs, gid)
+	}
+	if len(dedupedGIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "group_ids are required")
+		return
 	}
 	inv := &models.ChatlistInvite{
 		OwnerUID: claims.UID,
 		FolderID: strings.TrimSpace(req.FolderID),
 		Title:    strings.TrimSpace(req.Title),
-		GroupIDs: req.GroupIDs,
+		GroupIDs: dedupedGIDs,
 	}
 	if err := s.store.CreateChatlistInvite(r.Context(), inv); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1179,13 +1288,36 @@ func (s *Server) handleJoinChatlistInvite(w http.ResponseWriter, r *http.Request
 	}
 	joined := make([]string, 0, len(inv.GroupIDs))
 	pending := make([]string, 0)
+	banned := make([]string, 0)
+	full := make([]string, 0)
 	folderItems := make([]models.FolderItem, 0, len(inv.GroupIDs))
 	for _, gid := range inv.GroupIDs {
 		g, gErr := s.store.GetGroup(r.Context(), gid)
 		if gErr != nil || g == nil {
 			continue
 		}
-		if g.JoinRequestRequired && !s.store.IsGroupMember(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+		// P0-SRV-5: Enforce group ban & group capacity cap before admitting via chatlist invite.
+		if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), gid, claims.UID) {
+			banned = append(banned, gid)
+			continue
+		}
+		if s.store.IsGroupMember(r.Context(), gid, claims.UID) {
+			joined = append(joined, gid)
+			folderItems = append(folderItems, models.FolderItem{
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+			})
+			continue
+		}
+		memberCnt := g.MemberCount
+		if memberCnt == 0 && len(g.MemberUIDs) > 0 {
+			memberCnt = len(g.MemberUIDs)
+		}
+		if !models.IsAdminRole(claims.Role) && memberCnt >= maxChatlistGroupMembers {
+			full = append(full, gid)
+			continue
+		}
+		if g.JoinRequestRequired && !models.IsAdminRole(claims.Role) {
 			_ = s.store.CreateGroupJoinRequest(r.Context(), &models.GroupJoinRequest{
 				GroupID: gid,
 				UserUID: claims.UID,
@@ -1204,6 +1336,16 @@ func (s *Server) handleJoinChatlistInvite(w http.ResponseWriter, r *http.Request
 			})
 		}
 	}
+	if len(joined) == 0 && len(pending) == 0 && len(folderItems) == 0 {
+		if len(banned) > 0 {
+			writeErr(w, http.StatusForbidden, "您已被移出目标群组，无法重新加入")
+			return
+		}
+		if len(full) > 0 {
+			writeErr(w, http.StatusBadRequest, "目标群组人数已达上限")
+			return
+		}
+	}
 	folder := &models.Folder{
 		ID:       "fld_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
 		OwnerUID: claims.UID,
@@ -1215,7 +1357,7 @@ func (s *Server) handleJoinChatlistInvite(w http.ResponseWriter, r *http.Request
 	if err := s.store.CreateFolder(r.Context(), folder); err == nil && len(folderItems) > 0 {
 		_ = s.store.SetFolderItems(r.Context(), claims.UID, folder.ID, folderItems)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"joined_groups": joined, "pending_groups": pending, "folder": folder})
+	writeJSON(w, http.StatusOK, map[string]any{"joined_groups": joined, "pending_groups": pending, "banned_groups": banned, "folder": folder})
 }
 
 func (s *Server) handleDeleteChatlistInvite(w http.ResponseWriter, r *http.Request) {
