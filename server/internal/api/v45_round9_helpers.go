@@ -339,7 +339,7 @@ func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.Audit
 	if s == nil || msg == nil || msg.PayloadJSON == "" {
 		return
 	}
-	if !strings.Contains(msg.PayloadJSON, "file_id") && !strings.Contains(msg.PayloadJSON, "/api/v1/media/") {
+	if !strings.Contains(msg.PayloadJSON, "file_id") && !strings.Contains(msg.PayloadJSON, "/api/v1/media/") && !strings.Contains(msg.PayloadJSON, "chat_edit_photo") {
 		return
 	}
 	var pm map[string]any
@@ -365,6 +365,36 @@ func (s *Server) hydrateAuditMessageMedia(ctx context.Context, msg *models.Audit
 	}
 
 	changed := false
+	// P1-4: Hydrate and sign MsgTypeService chat_edit_photo avatar_url & video_file_id -> avatar_video_url / is_video.
+	if svcAct, _ := pm["service_action"].(string); svcAct == "chat_edit_photo" {
+		if avURL, _ := pm["avatar_url"].(string); strings.TrimSpace(avURL) != "" {
+			signed := s.SignMediaURLIfLocal(strings.TrimSpace(avURL))
+			if signed != avURL {
+				pm["avatar_url"] = signed
+				changed = true
+			}
+		}
+		if vFID, _ := pm["video_file_id"].(string); strings.TrimSpace(vFID) != "" {
+			vFID = strings.TrimSpace(vFID)
+			signedVid := s.SignMediaURLIfLocal("/api/v1/media/" + vFID)
+			if curVid, _ := pm["avatar_video_url"].(string); curVid != signedVid {
+				pm["avatar_video_url"] = signedVid
+				changed = true
+			}
+			if curIsVid, _ := pm["is_video"].(bool); !curIsVid {
+				pm["is_video"] = true
+				changed = true
+			}
+			curAv, _ := pm["avatar_url"].(string)
+			if strings.TrimSpace(curAv) == "" || s.isVideoAvatarOrigURL(ctx, curAv, vFID) {
+				if vmf := lookupMF(vFID); vmf != nil && vmf.PosterURL != "" {
+					pm["avatar_url"] = vmf.PosterURL
+					changed = true
+				}
+			}
+		}
+	}
+
 	hydrateMap := func(obj map[string]any) {
 		fid, _ := obj["file_id"].(string)
 		if strings.TrimSpace(fid) == "" {

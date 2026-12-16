@@ -53,6 +53,7 @@ func (s *Server) mountV34Routes(pr chi.Router) {
 	// 3. Group Governance Complete Parity (Public @username, Pre-History, Reactions, Discussion, Dissolve, Wipe Member)
 	pr.Get("/api/v1/groups/check-username", s.handleCheckGroupUsername)
 	pr.Get("/api/v1/groups/resolve/{username}", s.handleResolveGroupUsername)
+	pr.Get("/api/v1/groups/{groupID}", s.handleGetGroup)
 	pr.Patch("/api/v1/groups/{groupID}/username", s.handleSetGroupUsername)
 	pr.Patch("/api/v1/groups/{groupID}/v34-settings", s.handleUpdateGroupV34Settings)
 	pr.Delete("/api/v1/groups/{groupID}", s.handleOwnerDeleteGroup)
@@ -607,6 +608,40 @@ func (s *Server) handleResolveGroupUsername(w http.ResponseWriter, r *http.Reque
 	}
 	s.hydrateGroupMedia(g)
 	writeJSON(w, http.StatusOK, map[string]any{"group": g, "found": true})
+}
+
+// handleGetGroup serves GET /api/v1/groups/{groupID} returning hydrated group metadata and
+// caller-scoped viewer rights (my_role, my_admin_rights, my_is_muted, my_banned_rights).
+func (s *Server) handleGetGroup(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	gid := strings.TrimSpace(chi.URLParam(r, "groupID"))
+	if gid == "" {
+		writeErr(w, http.StatusBadRequest, "groupID required")
+		return
+	}
+	grp, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil || grp == nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	isSysAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	isMember := claims != nil && s.store.IsGroupMember(r.Context(), gid, claims.UID)
+	isPublic := strings.TrimSpace(grp.PublicUsername) != ""
+	if !isSysAdmin && !isMember && !isPublic {
+		writeErr(w, http.StatusForbidden, "无权访问该私密群组")
+		return
+	}
+	gCopy := *grp
+	if !isSysAdmin && !isMember {
+		gCopy.MemberUIDs = nil
+		gCopy.BannedUIDs = nil
+		gCopy.InviteSlug = ""
+	}
+	s.hydrateGroupMedia(&gCopy)
+	if claims != nil {
+		s.attachGroupViewerRights(r.Context(), &gCopy, claims.UID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group": &gCopy})
 }
 
 func (s *Server) handleSetGroupUsername(w http.ResponseWriter, r *http.Request) {

@@ -3896,7 +3896,10 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case models.RoleAdmin:
-		// allowed for admin / super_admin
+		if claims == nil || claims.Role != models.RoleSuperAdmin {
+			writeErr(w, http.StatusForbidden, "仅超级管理员可创建管理员账号")
+			return
+		}
 	default:
 		role = models.RoleMember
 	}

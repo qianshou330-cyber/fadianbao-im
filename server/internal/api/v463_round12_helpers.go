@@ -262,8 +262,31 @@ func (s *Server) authorizeMediaRef(ctx context.Context, claims *Claims, explicit
 
 // authorizePayloadMediaRefs validates all caller-supplied local media references inside a REST message payload
 // (including nested album items/attachments) before persisting or signing.
+// Covers every key inspected by store.mediaMapReferencesFileID (13 keys total).
 func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, payload map[string]any) (int, string) {
 	if payload == nil {
+		return 0, ""
+	}
+	checkOptionalMediaTokenOrURL := func(raw string) (int, string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return 0, ""
+		}
+		if strings.Contains(v, "/api/v1/media/") || extractOSSStorageKeyFromURL(v) != "" {
+			if _, code, msg := s.authorizeMediaRef(ctx, claims, "", v); code != 0 {
+				return code, msg
+			}
+			return 0, ""
+		}
+		// Match bare file_id tokens (same shape accepted by store.extractMediaFileIDFromStoreURL / sticker_id / gif_id)
+		// ONLY when they resolve to an actual MediaFile in the store (so builtin sticker/gif IDs still pass).
+		if !strings.Contains(v, "/") && !strings.ContainsAny(v, " \t\r\n") && s.store != nil {
+			if mf, err := s.store.GetMediaFile(ctx, v); err == nil && mf != nil {
+				if _, code, msg := s.authorizeMediaRef(ctx, claims, v, ""); code != 0 {
+					return code, msg
+				}
+			}
+		}
 		return 0, ""
 	}
 	checkMap := func(m map[string]any) (int, string) {
@@ -274,20 +297,35 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 		mediaFID, _ := m["media_file_id"].(string)
 		videoFID, _ := m["video_file_id"].(string)
 		thumbFID, _ := m["thumb_file_id"].(string)
+		stickerID, _ := m["sticker_id"].(string)
+		gifID, _ := m["gif_id"].(string)
+
 		rawURL, _ := m["url"].(string)
 		mediaURL, _ := m["media_url"].(string)
 		thumbURL, _ := m["thumb_url"].(string)
 		previewURL, _ := m["preview_url"].(string)
 		posterURL, _ := m["poster_url"].(string)
+		avatarURL, _ := m["avatar_url"].(string)
+		avatarVideoURL, _ := m["avatar_video_url"].(string)
 
 		if strings.TrimSpace(fid) != "" || strings.TrimSpace(rawURL) != "" {
 			if _, code, msg := s.authorizeMediaRef(ctx, claims, fid, rawURL); code != 0 {
 				return code, msg
 			}
+			if strings.TrimSpace(fid) == "" {
+				if code, msg := checkOptionalMediaTokenOrURL(rawURL); code != 0 {
+					return code, msg
+				}
+			}
 		}
 		if strings.TrimSpace(mediaFID) != "" || strings.TrimSpace(mediaURL) != "" {
 			if _, code, msg := s.authorizeMediaRef(ctx, claims, mediaFID, mediaURL); code != 0 {
 				return code, msg
+			}
+			if strings.TrimSpace(mediaFID) == "" {
+				if code, msg := checkOptionalMediaTokenOrURL(mediaURL); code != 0 {
+					return code, msg
+				}
 			}
 		}
 		if strings.TrimSpace(videoFID) != "" {
@@ -299,10 +337,23 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 			if _, code, msg := s.authorizeMediaRef(ctx, claims, thumbFID, thumbURL); code != 0 {
 				return code, msg
 			}
+			if strings.TrimSpace(thumbFID) == "" {
+				if code, msg := checkOptionalMediaTokenOrURL(thumbURL); code != 0 {
+					return code, msg
+				}
+			}
 		}
-		for _, u := range []string{previewURL, posterURL} {
+		for _, tok := range []string{stickerID, gifID} {
+			if code, msg := checkOptionalMediaTokenOrURL(tok); code != 0 {
+				return code, msg
+			}
+		}
+		for _, u := range []string{previewURL, posterURL, avatarURL, avatarVideoURL} {
 			if strings.TrimSpace(u) != "" {
 				if _, code, msg := s.authorizeMediaRef(ctx, claims, "", u); code != 0 {
+					return code, msg
+				}
+				if code, msg := checkOptionalMediaTokenOrURL(u); code != 0 {
 					return code, msg
 				}
 			}
@@ -313,13 +364,18 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 		return code, msg
 	}
 	for _, arrKey := range []string{"items", "media", "attachments"} {
-		if arr, ok := payload[arrKey].([]any); ok {
-			for _, elem := range arr {
+		switch typed := payload[arrKey].(type) {
+		case []any:
+			for _, elem := range typed {
 				if itemMap, ok := elem.(map[string]any); ok {
 					if code, msg := checkMap(itemMap); code != 0 {
 						return code, msg
 					}
 				}
+			}
+		case map[string]any:
+			if code, msg := checkMap(typed); code != 0 {
+				return code, msg
 			}
 		}
 	}

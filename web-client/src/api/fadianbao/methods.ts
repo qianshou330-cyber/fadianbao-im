@@ -4103,10 +4103,11 @@ export async function dispatchFdbMethod(
             const synthGroupMatch = requestedPhotoId.match(/^gav_(-\d+)_/);
             const synthGid = synthGroupMatch ? tgIdToGoGroupId(synthGroupMatch[1]) : undefined;
             if (synthGid) {
-              const gRes = await fdbClient.apiFetch<{ group?: GoGroup }>(
+              const gRes = await fdbClient.apiFetch<{ group?: GoGroup } & Partial<GoGroup>>(
                 `/api/v1/groups/${encodeURIComponent(synthGid)}`,
               ).catch(() => undefined);
-              const g = gRes?.group;
+              const candidate = gRes?.group || gRes;
+              const g = candidate?.group_id ? (candidate as GoGroup) : undefined;
               if (g) {
                 fdbClient.groupsById.set(g.group_id, g);
                 const rawVid = resolveVideoAvatarUrl(g.avatar_video_url, g.video_file_id, g.avatar_url);
@@ -5218,11 +5219,12 @@ export async function dispatchFdbMethod(
         const groupId = tgIdToGoGroupId(peerId);
         let g = groupId ? fdbClient.groupsById.get(groupId) : undefined;
         if (!g && groupId) {
-          const gRes = await fdbClient.apiFetch<{ group?: GoGroup }>(
+          const gRes = await fdbClient.apiFetch<{ group?: GoGroup } & Partial<GoGroup>>(
             `/api/v1/groups/${encodeURIComponent(groupId)}`,
           ).catch(() => undefined);
-          if (gRes?.group?.group_id) {
-            g = gRes.group;
+          const candidate = gRes?.group || gRes;
+          if (candidate?.group_id) {
+            g = candidate as GoGroup;
             fdbClient.groupsById.set(g.group_id, g);
           }
         }

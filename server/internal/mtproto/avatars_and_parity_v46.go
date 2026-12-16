@@ -377,12 +377,65 @@ func (g *Gateway) resolveLinkedVideoAvatarFileID(ctx context.Context, staticFile
 		}
 	}
 	// Check group video avatars (groups.video_file_id) linked to this static avatar photo.
-	if groups, err := g.store.ListAllGroups(ctx, "", 500); err == nil {
+	groups, gErr := g.store.ListAllGroups(ctx, "", 500)
+	if gErr == nil {
 		for _, grp := range groups {
 			if grp.VideoFileID != "" && extractMediaFileIDFromURL(grp.AvatarURL) == staticFileID {
 				if vmf, err := g.getMediaFileCached(ctx, grp.VideoFileID); err == nil && vmf != nil {
 					return vmf
 				}
+			}
+		}
+		// P1-3: Also check historical group chat_edit_photo service messages so older video avatars
+		// remain streamable in group avatar galleries after the group changes to a newer avatar.
+		seenGroups := make(map[string]bool)
+		checkGroupChatPhotos := func(gid string) *models.MediaFile {
+			if gid == "" || seenGroups[gid] {
+				return nil
+			}
+			seenGroups[gid] = true
+			msgs, _, sErr := g.store.SearchChannelMessagesByFilter(ctx, models.TGChannelSearchQuery{
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+				FilterKind:  "chat_photos",
+				Limit:       50,
+			})
+			if sErr != nil {
+				return nil
+			}
+			for _, msg := range msgs {
+				if msg.PayloadJSON == "" || !strings.Contains(msg.PayloadJSON, staticFileID) {
+					continue
+				}
+				var pm map[string]any
+				if json.Unmarshal([]byte(msg.PayloadJSON), &pm) != nil || pm == nil {
+					continue
+				}
+				pFID, _ := pm["file_id"].(string)
+				avURL, _ := pm["avatar_url"].(string)
+				if strings.TrimSpace(pFID) != staticFileID && extractMediaFileIDFromURL(avURL) != staticFileID {
+					continue
+				}
+				if vFID, _ := pm["video_file_id"].(string); strings.TrimSpace(vFID) != "" {
+					if vmf, vErr := g.getMediaFileCached(ctx, strings.TrimSpace(vFID)); vErr == nil && vmf != nil {
+						return vmf
+					}
+				}
+			}
+			return nil
+		}
+		if mf != nil && mf.UploaderUID != "" {
+			if memberGIDs, lErr := g.store.ListGroupIDsForUser(ctx, mf.UploaderUID); lErr == nil {
+				for _, gid := range memberGIDs {
+					if vmf := checkGroupChatPhotos(gid); vmf != nil {
+						return vmf
+					}
+				}
+			}
+		}
+		for _, grp := range groups {
+			if vmf := checkGroupChatPhotos(grp.GroupID); vmf != nil {
+				return vmf
 			}
 		}
 	}

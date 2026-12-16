@@ -111,6 +111,10 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		if payload == nil {
 			payload = map[string]any{"type": models.MsgTypeText, "text": ""}
 		}
+		if code, msg := s.authorizePayloadMediaRefs(ctx, &Claims{UID: sender.UID, Role: sender.Role}, payload); code != 0 {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+			continue
+		}
 		normalizeMessageTextPayload(payload)
 		msgID := uuid.NewString()
 		payload["message_id"] = msgID
@@ -398,6 +402,8 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		Text     string `json:"text"`
 		MsgType  int    `json:"msg_type"`
 		MediaURL string `json:"media_url"`
+		URL      string `json:"url"`
+		ThumbURL string `json:"thumb_url"`
 		FileName string `json:"file_name"`
 		FileID   string `json:"file_id"`
 		MimeType string `json:"mime_type"`
@@ -538,6 +544,7 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			}
 			txt, _ := pm["text"].(string)
 			mediaURL, _ := pm["url"].(string)
+			thumbURL, _ := pm["thumb_url"].(string)
 			fileName, _ := pm["file_name"].(string)
 			fileID, _ := pm["file_id"].(string)
 			mimeType, _ := pm["mime_type"].(string)
@@ -546,6 +553,7 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				Text:     txt,
 				MsgType:  audit.MsgType,
 				MediaURL: mediaURL,
+				ThumbURL: thumbURL,
 				FileName: fileName,
 				FileID:   fileID,
 				MimeType: mimeType,
@@ -553,6 +561,31 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(loaded) > 0 {
 			req.Messages = loaded
+		}
+	}
+
+	// P0-2: Validate every media reference in req.Messages (file_id, media_url, url, thumb_url)
+	// before persisting or forwarding to prevent forged media oracle / protect_content exfiltration.
+	for i := range req.Messages {
+		m := &req.Messages[i]
+		if strings.TrimSpace(m.MediaURL) == "" && strings.TrimSpace(m.URL) != "" {
+			m.MediaURL = m.URL
+		}
+		if strings.TrimSpace(m.FileID) != "" || strings.TrimSpace(m.MediaURL) != "" {
+			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, m.FileID, m.MediaURL); code != 0 {
+				writeErr(w, code, msg)
+				return
+			}
+		}
+		checkPayload := map[string]any{
+			"file_id":   m.FileID,
+			"media_url": m.MediaURL,
+			"url":       m.URL,
+			"thumb_url": m.ThumbURL,
+		}
+		if code, msg := s.authorizePayloadMediaRefs(r.Context(), claims, checkPayload); code != 0 {
+			writeErr(w, code, msg)
+			return
 		}
 	}
 
@@ -891,6 +924,10 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		}
 	} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
 		writeErr(w, http.StatusForbidden, "无权向目标非好友创建定时消息")
+		return
+	}
+	if code, msg := s.authorizePayloadMediaRefs(r.Context(), claims, req.Payload); code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 	raw, _ := json.Marshal(req.Payload)

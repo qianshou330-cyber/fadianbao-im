@@ -2295,17 +2295,20 @@ class FdbClient {
           const myUid = this.currentUser?.uid;
           const affectedUid = String(
             evt.payload?.target_uid
+            || evt.target_uid
             || evt.payload?.member_uid
             || evt.payload?.admin_uid
             || evt.payload?.uid
             || '',
           );
           if (myUid && (affectedUid === myUid || (prev && prev.owner_uid !== g.owner_uid))) {
-            void this.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(g.group_id)}`)
+            void this.apiFetch<{ group?: GoGroup } & Partial<GoGroup>>(`/api/v1/groups/${encodeURIComponent(g.group_id)}`)
               .then((res) => {
-                if (!res?.group?.group_id) return;
-                this.groupsById.set(res.group.group_id, res.group);
-                const fresh = mapGoGroupToApiChat(res.group, this.currentUser?.uid, this.currentUser?.role);
+                const candidate = res?.group || res;
+                if (!candidate?.group_id) return;
+                const freshGroup = candidate as GoGroup;
+                this.groupsById.set(freshGroup.group_id, freshGroup);
+                const fresh = mapGoGroupToApiChat(freshGroup, this.currentUser?.uid, this.currentUser?.role);
                 this.emit({ '@type': 'updateChat', id: fresh.chat.id, chat: fresh.chat });
                 this.emit({ '@type': 'updateChatFullInfo', id: fresh.chat.id, fullInfo: fresh.fullInfo });
               })
@@ -3242,6 +3245,51 @@ class FdbClient {
       created_at: payload.sent_at || new Date(evt.ts || Date.now()).toISOString(),
     };
     const apiMsg = mapGoAuditMessageToApiMessage(auditMsg, tgChatId, this.currentUser?.uid, groupId);
+
+    if (msgType === 13 && groupId) {
+      const svcAction = String(payload.service_action || '').trim();
+      const cachedGroup = this.groupsById.get(groupId);
+      if (cachedGroup && svcAction === 'chat_edit_photo') {
+        const nextAvatarUrl = String(payload.avatar_url || payload.url || '').trim()
+          || (payload.file_id ? `/api/v1/media/${encodeURIComponent(String(payload.file_id).trim())}` : '');
+        const nextVideoFileId = String(payload.video_file_id || '').trim();
+        const nextVideoUrl = String(payload.avatar_video_url || payload.video_url || '').trim()
+          || (nextVideoFileId ? `/api/v1/media/${encodeURIComponent(nextVideoFileId)}` : '');
+        const nextCoverUrl = nextAvatarUrl
+          || (nextVideoFileId ? `/api/v1/media/${encodeURIComponent(nextVideoFileId)}/poster` : '');
+        const nextStartTs = Number(payload.video_start_ts ?? payload.avatar_video_start_ts ?? 0);
+        const nextPhotoId = String(payload.photo_id || payload.avatar_photo_id || '').trim();
+        const updatedGroup: GoGroup = {
+          ...cachedGroup,
+          avatar_photo_id: nextPhotoId,
+          avatar_url: nextCoverUrl,
+          avatar_video_url: nextVideoUrl,
+          video_file_id: nextVideoFileId,
+          video_start_ts: nextVideoUrl ? (Number.isFinite(nextStartTs) ? nextStartTs : 0) : 0,
+          avatar_video_start_ts: nextVideoUrl ? (Number.isFinite(nextStartTs) ? nextStartTs : 0) : 0,
+          has_video_avatar: Boolean(nextVideoUrl || nextVideoFileId || payload.is_video),
+        };
+        this.groupsById.set(groupId, updatedGroup);
+        const mappedGroup = mapGoGroupToApiChat(updatedGroup, this.currentUser?.uid, this.currentUser?.role);
+        this.enqueueEmit({ '@type': 'updateChat', id: mappedGroup.chat.id, chat: mappedGroup.chat });
+        this.enqueueEmit({ '@type': 'updateChatFullInfo', id: mappedGroup.chat.id, fullInfo: mappedGroup.fullInfo });
+      } else if (cachedGroup && svcAction === 'chat_delete_photo') {
+        const updatedGroup: GoGroup = {
+          ...cachedGroup,
+          avatar_photo_id: '',
+          avatar_url: '',
+          avatar_video_url: '',
+          video_file_id: '',
+          video_start_ts: 0,
+          avatar_video_start_ts: 0,
+          has_video_avatar: false,
+        };
+        this.groupsById.set(groupId, updatedGroup);
+        const mappedGroup = mapGoGroupToApiChat(updatedGroup, this.currentUser?.uid, this.currentUser?.role);
+        this.enqueueEmit({ '@type': 'updateChat', id: mappedGroup.chat.id, chat: mappedGroup.chat });
+        this.enqueueEmit({ '@type': 'updateChatFullInfo', id: mappedGroup.chat.id, fullInfo: mappedGroup.fullInfo });
+      }
+    }
 
     // Avoid duplicate echo of our own just-sent message if already stored OR in-flight optimistic send
     const pendingClient = this.pendingClientMsgs.get(goMsgId);

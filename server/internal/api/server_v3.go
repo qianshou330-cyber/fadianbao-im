@@ -743,15 +743,23 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 	}
 }
 
-func (s *Server) broadcastGroupUpdated(_ context.Context, g *models.Group) {
+func (s *Server) broadcastGroupUpdated(ctx context.Context, g *models.Group) {
+	s.broadcastGroupUpdatedForTarget(ctx, g, "")
+}
+
+func (s *Server) broadcastGroupUpdatedForTarget(_ context.Context, g *models.Group, targetUID string) {
 	if g == nil || s.hub == nil {
 		return
 	}
 	gCopy := *g
 	s.hydrateGroupMedia(&gCopy)
-	payload, _ := json.Marshal(map[string]any{
+	body := map[string]any{
 		"group": &gCopy,
-	})
+	}
+	if tid := strings.TrimSpace(targetUID); tid != "" {
+		body["target_uid"] = tid
+	}
+	payload, _ := json.Marshal(body)
 	s.hub.PushToGroupOnline(gCopy.GroupID, "", wshub.Event{
 		Type:        "group.updated",
 		ChannelID:   gCopy.GroupID,
@@ -1812,7 +1820,7 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
 	if !dissolved && newOwnerUID != "" {
 		if updated, uErr := s.store.GetGroup(r.Context(), gid); uErr == nil && updated != nil {
-			s.broadcastGroupUpdated(r.Context(), updated)
+			s.broadcastGroupUpdatedForTarget(r.Context(), updated, newOwnerUID)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

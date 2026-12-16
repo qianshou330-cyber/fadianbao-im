@@ -1496,7 +1496,11 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 	})
 }
 
-func (g *Gateway) emitGroupUpdatedHub(_ context.Context, grp *models.Group, targets []string, fromUID string) {
+func (g *Gateway) emitGroupUpdatedHub(ctx context.Context, grp *models.Group, targets []string, fromUID string) {
+	g.emitGroupUpdatedHubWithTarget(ctx, grp, targets, fromUID, "")
+}
+
+func (g *Gateway) emitGroupUpdatedHubWithTarget(_ context.Context, grp *models.Group, targets []string, fromUID, targetUID string) {
 	if g == nil || grp == nil || g.hub == nil || len(targets) == 0 {
 		return
 	}
@@ -1504,10 +1508,14 @@ func (g *Gateway) emitGroupUpdatedHub(_ context.Context, grp *models.Group, targ
 	if g.apiSrv != nil {
 		g.apiSrv.HydrateGroupMedia(&gCopy)
 	}
-	payload, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"origin": "mtproto",
 		"group":  &gCopy,
-	})
+	}
+	if tid := strings.TrimSpace(targetUID); tid != "" {
+		body["target_uid"] = tid
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return
 	}
@@ -1522,6 +1530,10 @@ func (g *Gateway) emitGroupUpdatedHub(_ context.Context, grp *models.Group, targ
 }
 
 func (g *Gateway) broadcastChannelUpdate(ctx context.Context, grp *models.Group) {
+	g.broadcastChannelUpdateWithTarget(ctx, grp, "")
+}
+
+func (g *Gateway) broadcastChannelUpdateWithTarget(ctx context.Context, grp *models.Group, targetUID string) {
 	if grp == nil {
 		return
 	}
@@ -1529,11 +1541,11 @@ func (g *Gateway) broadcastChannelUpdate(ctx context.Context, grp *models.Group)
 	if len(targets) == 0 {
 		return
 	}
-	g.emitGroupUpdatedHub(ctx, grp, targets, "")
+	g.emitGroupUpdatedHubWithTarget(ctx, grp, targets, "", targetUID)
 	tgChanID := g.idMap.GroupID(ctx, g.store, grp.GroupID)
 	now := int(time.Now().Unix())
-	g.pushUpdatesToUsers(targets, sessionKey{}, func(pctx context.Context, targetUID string) tg.UpdatesClass {
-		ch := g.mapChannel(pctx, grp, targetUID)
+	g.pushUpdatesToUsers(targets, sessionKey{}, func(pctx context.Context, viewerUID string) tg.UpdatesClass {
+		ch := g.mapChannel(pctx, grp, viewerUID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: tgChanID}},
 			Chats:   []tg.ChatClass{ch},

@@ -253,6 +253,7 @@ export function registerAvatarUrls(
   avatarPhotoId: string | undefined,
   avatarUrl?: string,
   avatarVideoUrl?: string,
+  includeUnversionedPeerKeys = true,
 ) {
   if (!avatarPhotoId || (!avatarUrl && !avatarVideoUrl)) return;
   const rawVideoUrl = avatarVideoUrl || (isVideoAvatarUrl(avatarUrl) ? avatarUrl : undefined);
@@ -262,10 +263,14 @@ export function registerAvatarUrls(
   if (resolvedImage) {
     registerMediaUrl(`avatar${tgId}?${avatarPhotoId}`, resolvedImage, 'image/jpeg');
     registerMediaUrl(`profile${tgId}?${avatarPhotoId}`, resolvedImage, 'image/jpeg');
-    registerMediaUrl(`avatar${tgId}`, resolvedImage, 'image/jpeg');
-    registerMediaUrl(`avatar${tgId}?size=big`, resolvedImage, 'image/jpeg');
-    registerMediaUrl(`profile${tgId}`, resolvedImage, 'image/jpeg');
+    if (includeUnversionedPeerKeys) {
+      registerMediaUrl(`avatar${tgId}`, resolvedImage, 'image/jpeg');
+      registerMediaUrl(`avatar${tgId}?size=big`, resolvedImage, 'image/jpeg');
+      registerMediaUrl(`profile${tgId}`, resolvedImage, 'image/jpeg');
+    }
     registerMediaUrl(`photo${avatarPhotoId}`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=a`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=b`, resolvedImage, 'image/jpeg');
     registerMediaUrl(`photo${avatarPhotoId}?size=c`, resolvedImage, 'image/jpeg');
     registerMediaUrl(`photo${avatarPhotoId}?size=x`, resolvedImage, 'image/jpeg');
     registerMediaUrl(`photo${avatarPhotoId}?size=m`, resolvedImage, 'image/jpeg');
@@ -1398,7 +1403,7 @@ export function mapGoAuditMessageToApiMessage(
   );
 
   if (msgType === 13) {
-    // Standard centered group/channel/DM system notification (channel_create / chat_add_user / screenshot_taken)
+    // Standard centered group/channel/DM system notification (channel_create / chat_add_user / screenshot_taken / chat_edit_photo / chat_delete_photo)
     const serviceAction = String(payload.service_action || '').trim();
     if (serviceAction === 'channel_create') {
       content.action = {
@@ -1425,6 +1430,66 @@ export function mapGoAuditMessageToApiMessage(
       content.action = {
         mediaType: 'action',
         type: 'screenshotTaken',
+      };
+    } else if (serviceAction === 'chat_edit_photo') {
+      const rawAvatarUrl = String(payload.avatar_url || payload.url || '').trim();
+      const rawFileId = String(payload.file_id || payload.media_id || '').trim();
+      const rawVideoFileId = String(payload.video_file_id || '').trim();
+      const rawVideoUrl = resolveVideoAvatarUrl(
+        payload.avatar_video_url || payload.video_url,
+        rawVideoFileId,
+        payload.is_video
+          ? (rawAvatarUrl || (rawFileId ? `/api/v1/media/${encodeURIComponent(rawFileId)}` : undefined))
+          : rawAvatarUrl,
+      ) || '';
+      const rawCoverUrl = (rawAvatarUrl && !isVideoAvatarUrl(rawAvatarUrl))
+        ? rawAvatarUrl
+        : (rawFileId && rawFileId !== rawVideoFileId
+          ? `/api/v1/media/${encodeURIComponent(rawFileId)}`
+          : (rawVideoFileId
+            ? `/api/v1/media/${encodeURIComponent(rawVideoFileId)}/poster`
+            : rawAvatarUrl));
+      const videoStartTs = Number(payload.video_start_ts ?? payload.avatar_video_start_ts ?? 0);
+      const isVideo = Boolean(rawVideoUrl || payload.is_video || rawVideoFileId);
+      const rawPhotoId = String(payload.photo_id || payload.avatar_photo_id || '').trim();
+      const photoId = rawPhotoId
+        || resolveAvatarPhotoId('gav', tgChatId, undefined, rawCoverUrl || rawVideoUrl, rawVideoUrl)
+        || `gav_${uniqueMediaKey}`;
+      let photo: ApiPhoto | undefined;
+      if (photoId && (rawCoverUrl || rawVideoUrl)) {
+        registerAvatarUrls(tgChatId, photoId, rawCoverUrl || undefined, rawVideoUrl || undefined, false);
+        const w = Math.max(1, Number(payload.width || 640));
+        const h = Math.max(1, Number(payload.height || 640));
+        photo = {
+          mediaType: 'photo',
+          id: photoId,
+          date,
+          thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
+          sizes: [
+            { type: 'm', width: 320, height: 320 },
+            { type: 'x', width: w, height: h },
+          ],
+          ...(isVideo ? {
+            isVideo: true,
+            videoSizes: [{
+              type: 'u',
+              width: w,
+              height: h,
+              size: fileSize || 0,
+              videoStartTs: Number.isFinite(videoStartTs) ? videoStartTs : 0,
+            }],
+          } : {}),
+        };
+      }
+      content.action = {
+        mediaType: 'action',
+        type: 'chatEditPhoto',
+        ...(photo ? { photo } : {}),
+      };
+    } else if (serviceAction === 'chat_delete_photo') {
+      content.action = {
+        mediaType: 'action',
+        type: 'chatDeletePhoto',
       };
     }
   } else if (msgType === 11 && payload.todo) {

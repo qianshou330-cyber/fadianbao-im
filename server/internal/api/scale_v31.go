@@ -362,7 +362,7 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		})
 	}
 	if updated, gErr := s.store.GetGroup(r.Context(), gid); gErr == nil && updated != nil {
-		s.broadcastGroupUpdated(r.Context(), updated)
+		s.broadcastGroupUpdatedForTarget(r.Context(), updated, targetUID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

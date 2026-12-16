@@ -201,7 +201,7 @@ func (s *Server) handleSetGroupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if updated, uErr := s.store.GetGroup(r.Context(), gid); uErr == nil && updated != nil {
-		s.broadcastGroupUpdated(r.Context(), updated)
+		s.broadcastGroupUpdatedForTarget(r.Context(), updated, targetUID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": role, "admin_rights": req.AdminRights})
 }
@@ -225,14 +225,15 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "new_owner_uid is required")
 		return
 	}
-	if err := s.store.TransferGroupOwner(r.Context(), gid, g.OwnerUID, strings.TrimSpace(req.NewOwnerUID)); err != nil {
+	newOwnerUID := strings.TrimSpace(req.NewOwnerUID)
+	if err := s.store.TransferGroupOwner(r.Context(), gid, g.OwnerUID, newOwnerUID); err != nil {
 		writeErr(w, http.StatusBadRequest, "新群主必须是群内成员")
 		return
 	}
 	updated, _ := s.store.GetGroup(r.Context(), gid)
 	if updated != nil {
 		s.hydrateGroupMedia(updated)
-		s.broadcastGroupUpdated(r.Context(), updated)
+		s.broadcastGroupUpdatedForTarget(r.Context(), updated, newOwnerUID)
 		s.attachGroupViewerRights(r.Context(), updated, claims.UID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})

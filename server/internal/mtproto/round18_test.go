@@ -604,3 +604,205 @@ func TestRound18LocalOnlyGroupDeletePrivacyPhotoGroupSyncAndIOSChecker(t *testin
 	gw.sessionsByUser[u1.UID] = origU1Sessions
 	gw.mu.Unlock()
 }
+
+func TestRound18GatekeeperMTProtoP1VideoAvatar404HistoricalAndTargetUID(t *testing.T) {
+	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	s1, u1 := signInTestSession(t, gw, 98301, "test01", "Test123456!")
+	_, u2 := signInTestSession(t, gw, 98302, "test02", "Test123456!")
+
+	jpegBytes := makeTestJPEGBytes(320, 320)
+	mp4Bytes := append([]byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00}, bytes.Repeat([]byte("H"), 512)...)
+
+	// ==================== P1-3A: Static-only photo requested with ThumbSize="u"/"v"/"p" MUST return 404 (NEVER static JPEG) ====================
+	staticOnlyFID := "fid_r18_gk_static_only"
+	staticOnlyKey := staticOnlyFID + ".jpg"
+	_ = os.WriteFile(filepath.Join(gw.cfg.MediaDir, staticOnlyKey), jpegBytes, 0o644)
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      staticOnlyFID,
+		UploaderUID: u1.UID,
+		Kind:        "avatar",
+		MimeType:    "image/jpeg",
+		StorageKey:  staticOnlyKey,
+		SizeBytes:   int64(len(jpegBytes)),
+		Width:       320,
+		Height:      320,
+		CreatedAt:   time.Now(),
+	})
+	staticOnlyTGID := gw.idMap.FileID(staticOnlyFID)
+	for _, ts := range []string{"u", "v", "p"} {
+		res, err := callRPC(t, gw, s1, &tg.UploadGetFileRequest{
+			Location: &tg.InputPhotoFileLocation{
+				ID:         staticOnlyTGID,
+				AccessHash: gw.idMap.AccessHash("photo", staticOnlyTGID),
+				ThumbSize:  ts,
+			},
+			Offset: 0,
+			Limit:  4096,
+		})
+		if err == nil {
+			t.Fatalf("P1-3 REGRESSION: static-only avatar with ThumbSize=%q returned %T (len=%d) instead of 404 FILE_PARTS_INVALID", ts, res.(*tg.UploadFile).Type, len(res.(*tg.UploadFile).Bytes))
+		}
+		if !strings.Contains(err.Error(), "FILE_PARTS_INVALID") {
+			t.Fatalf("P1-3: expected FILE_PARTS_INVALID error for ThumbSize=%q, got %v", ts, err)
+		}
+	}
+
+	// ==================== P1-3B: Historical group video avatar stored in chat_edit_photo stays streamable after group switches to newer avatar ====================
+	grp := &models.Group{
+		GroupID:    "g_r18_gk_hist",
+		Name:       "GKHistGroup",
+		Kind:       models.GroupKindGroup,
+		OwnerUID:   u1.UID,
+		MemberUIDs: []string{u1.UID, u2.UID},
+		CreatedAt:  time.Now(),
+	}
+	_ = st.CreateGroup(ctx, grp)
+	_ = st.AddGroupMembers(ctx, grp.GroupID, []string{u2.UID})
+	chTGID := gw.idMap.GroupID(ctx, st, grp.GroupID)
+	inCh := &tg.InputChannel{ChannelID: chTGID, AccessHash: gw.idMap.AccessHash("channel", chTGID)}
+
+	// Seed an older static photo + linked video MP4 persisted via chat_edit_photo service message,
+	// then supersede the group's current avatar with a brand new static photo (no video).
+	oldStaticFID := "fid_r18_gk_old_grp_static"
+	oldVideoFID := "fid_r18_gk_old_grp_video"
+	_ = os.WriteFile(filepath.Join(gw.cfg.MediaDir, oldStaticFID+".jpg"), jpegBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(gw.cfg.MediaDir, oldVideoFID+".mp4"), mp4Bytes, 0o644)
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      oldStaticFID,
+		UploaderUID: u1.UID,
+		Kind:        "avatar",
+		MimeType:    "image/jpeg",
+		StorageKey:  oldStaticFID + ".jpg",
+		SizeBytes:   int64(len(jpegBytes)),
+		Width:       320,
+		Height:      320,
+		CreatedAt:   time.Now().Add(-2 * time.Minute),
+	})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      oldVideoFID,
+		UploaderUID: u1.UID,
+		Kind:        "avatar",
+		MimeType:    "video/mp4",
+		StorageKey:  oldVideoFID + ".mp4",
+		SizeBytes:   int64(len(mp4Bytes)),
+		Width:       320,
+		Height:      320,
+		CreatedAt:   time.Now().Add(-2 * time.Minute),
+	})
+	oldSvcPayload, _ := json.Marshal(map[string]any{
+		"type":           models.MsgTypeService,
+		"service_action": "chat_edit_photo",
+		"file_id":        oldStaticFID,
+		"avatar_url":     "/api/v1/media/" + oldStaticFID,
+		"video_file_id":  oldVideoFID,
+		"is_video":       true,
+	})
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   "m_r18_gk_old_grp_av",
+		ChannelID:   grp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     u1.UID,
+		MsgType:     models.MsgTypeService,
+		PayloadJSON: string(oldSvcPayload),
+		TGMsgID:     gw.idMap.MsgID("m_r18_gk_old_grp_av"),
+		CreatedAt:   time.Now().Add(-2 * time.Minute),
+	})
+	// Now change group's CURRENT avatar to staticOnlyFID (no video_file_id on groups row)
+	_, _ = st.UpdateGroupAvatarVideo(ctx, grp.GroupID, "/api/v1/media/"+staticOnlyFID, "", 0, "")
+
+	// Fetch historical video avatar via messages.search(InputMessagesFilterChatPhotos) and download ThumbSize="u"!
+	srchRes, err := callRPC(t, gw, s1, &tg.MessagesSearchRequest{
+		Peer:   &tg.InputPeerChannel{ChannelID: chTGID, AccessHash: gw.idMap.AccessHash("channel", chTGID)},
+		Filter: &tg.InputMessagesFilterChatPhotos{},
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("messages.search(InputMessagesFilterChatPhotos) failed: %v", err)
+	}
+	msgs := srchRes.(*tg.MessagesChannelMessages).Messages
+	if len(msgs) == 0 {
+		t.Fatal("expected historical chat_edit_photo service message")
+	}
+	histPh := msgs[0].(*tg.MessageService).Action.(*tg.MessageActionChatEditPhoto).Photo.(*tg.Photo)
+	histUp, err := callRPC(t, gw, s1, &tg.UploadGetFileRequest{
+		Location: &tg.InputPhotoFileLocation{
+			ID:            histPh.ID,
+			AccessHash:    histPh.AccessHash,
+			FileReference: histPh.FileReference,
+			ThumbSize:     "u",
+		},
+		Offset: 0,
+		Limit:  4096,
+	})
+	if err != nil {
+		t.Fatalf("P1-3 REGRESSION: failed to stream historical group video avatar ThumbSize=u: %v", err)
+	}
+	histUF := histUp.(*tg.UploadFile)
+	if _, isMP4 := histUF.Type.(*tg.StorageFileMp4); !isMP4 || !bytes.Equal(histUF.Bytes, mp4Bytes) {
+		t.Fatalf("P1-3 REGRESSION: historical group video avatar returned %T len=%d, want MP4 bytes", histUF.Type, len(histUF.Bytes))
+	}
+
+	// ==================== P1-1 (MTProto): ChannelsEditAdmin & ChannelsEditBanned include target_uid in group.updated ====================
+	u2WS := gw.hub.RegisterMockOnlineForTest(u2.UID, "u2_ws_r18_gk_mt", []string{grp.GroupID})
+	u2TGID := gw.idMap.UserID(ctx, st, u2.UID)
+	readMTProtoGroupTarget := func(label string) string {
+		t.Helper()
+		select {
+		case raw := <-u2WS:
+			var ev struct {
+				Type    string         `json:"type"`
+				Payload map[string]any `json:"payload"`
+			}
+			_ = json.Unmarshal(raw, &ev)
+			if ev.Type != "group.updated" {
+				t.Fatalf("P1-1 MTProto [%s]: expected group.updated, got %q", label, ev.Type)
+			}
+			tid, _ := ev.Payload["target_uid"].(string)
+			return tid
+		case <-time.After(time.Second):
+			t.Fatalf("P1-1 MTProto [%s]: timed out waiting for group.updated WS event", label)
+			return ""
+		}
+	}
+
+	// 1) ChannelsEditAdmin -> target_uid == u2.UID
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsEditAdminRequest{
+		Channel:     inCh,
+		UserID:      &tg.InputUser{UserID: u2TGID, AccessHash: gw.idMap.AccessHash("user", u2TGID)},
+		AdminRights: tg.ChatAdminRights{ChangeInfo: true},
+		Rank:        "Mod",
+	}); err != nil {
+		t.Fatalf("ChannelsEditAdmin failed: %v", err)
+	}
+	if got := readMTProtoGroupTarget("ChannelsEditAdmin"); got != u2.UID {
+		t.Fatalf("P1-1 REGRESSION: ChannelsEditAdmin target_uid=%q want %q", got, u2.UID)
+	}
+
+	// 2) ChannelsEditBanned (restrict/mute) -> target_uid == u2.UID
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsEditBannedRequest{
+		Channel:      inCh,
+		Participant:  &tg.InputPeerUser{UserID: u2TGID, AccessHash: gw.idMap.AccessHash("user", u2TGID)},
+		BannedRights: tg.ChatBannedRights{SendMessages: true},
+	}); err != nil {
+		t.Fatalf("ChannelsEditBanned(mute) failed: %v", err)
+	}
+	if got := readMTProtoGroupTarget("ChannelsEditBanned(mute)"); got != u2.UID {
+		t.Fatalf("P1-1 REGRESSION: ChannelsEditBanned(mute) target_uid=%q want %q", got, u2.UID)
+	}
+
+	// 3) ChannelsEditBanned (kick) -> kicked u2 receives group.updated with target_uid == u2.UID BEFORE LeaveGroupOnline
+	if _, err := callRPC(t, gw, s1, &tg.ChannelsEditBannedRequest{
+		Channel:      inCh,
+		Participant:  &tg.InputPeerUser{UserID: u2TGID, AccessHash: gw.idMap.AccessHash("user", u2TGID)},
+		BannedRights: tg.ChatBannedRights{ViewMessages: true},
+	}); err != nil {
+		t.Fatalf("ChannelsEditBanned(kick) failed: %v", err)
+	}
+	if got := readMTProtoGroupTarget("ChannelsEditBanned(kick)"); got != u2.UID {
+		t.Fatalf("P1-1 REGRESSION: ChannelsEditBanned(kick) target_uid=%q want %q", got, u2.UID)
+	}
+}
+

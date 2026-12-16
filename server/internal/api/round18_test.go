@@ -717,3 +717,388 @@ func strconvI64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestRound18GatekeeperFixesP0AndP1(t *testing.T) {
+	st := store.NewMemoryStore()
+	hub := wshub.NewHub(nil)
+	cfg := config.Config{
+		Port:             "0",
+		ClusterID:        "fdb-r18-gk",
+		JWTSecret:        "r18-gk-test-secret-key-at-least-32-bytes!",
+		AdminUsername:    "superadmin",
+		AdminPassword:    "SuperAdmin123!",
+		DefaultRegMode:   models.RegModeOpen,
+		MediaDir:         t.TempDir(),
+		MediaCDNBaseURL:  "https://cdn.aiwl2027.com",
+		RateLimitEnabled: false,
+	}
+	srv := NewServer(cfg, st, hub)
+	ctx := context.Background()
+	if err := srv.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatalf("EnsureDefaultAdmin: %v", err)
+	}
+	h := srv.Handler()
+	superTok := loginTestToken(t, srv, "superadmin", "SuperAdmin123!")
+
+	alice, aliceTok := createAndLoginUser(t, srv, superTok, "r18_gk_alice", "13818000501", "AliceGK")
+	bob, bobTok := createAndLoginUser(t, srv, superTok, "r18_gk_bob", "13818000502", "BobGK")
+	carol, carolTok := createAndLoginUser(t, srv, superTok, "r18_gk_carol", "13818000503", "CarolGK")
+	_, outsiderTok := createAndLoginUser(t, srv, superTok, "r18_gk_out", "13818000504", "OutsiderGK")
+	regAdm, _ := createAndLoginUser(t, srv, superTok, "r18_gk_regadm", "13818000505", "RegAdmGK")
+	_ = st.AddFriend(ctx, alice.UID, bob.UID, "")
+	_ = st.AddFriend(ctx, bob.UID, alice.UID, "")
+
+	// Promote regAdm to regular RoleAdmin
+	if rec := doReq(t, h, http.MethodPatch, "/api/v1/admin/users/"+regAdm.UID, superTok, map[string]any{"role": models.RoleAdmin}); rec.Code != http.StatusOK {
+		t.Fatalf("promote regAdm failed: %d %s", rec.Code, rec.Body.String())
+	}
+	regAdmTok := loginTestToken(t, srv, "r18_gk_regadm", "Password123!")
+
+	// Seed Alice private media & protected-group media
+	privFID := "fid_gk_priv"
+	protFID := "fid_gk_prot"
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      privFID,
+		UploaderUID: alice.UID,
+		Kind:        "image",
+		MimeType:    "image/jpeg",
+		StorageKey:  privFID + ".jpg",
+		CreatedAt:   time.Now(),
+	})
+	protGrp := &models.Group{
+		GroupID:        "g_gk_prot",
+		Name:           "GKProtRoom",
+		Kind:           models.GroupKindGroup,
+		OwnerUID:       alice.UID,
+		ProtectContent: true,
+		MemberUIDs:     []string{alice.UID, bob.UID},
+		CreatedAt:      time.Now(),
+	}
+	_ = st.CreateGroup(ctx, protGrp)
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      protFID,
+		UploaderUID: alice.UID,
+		Kind:        "image",
+		MimeType:    "image/jpeg",
+		StorageKey:  protFID + ".jpg",
+		CreatedAt:   time.Now(),
+	})
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   "m_gk_prot_seed",
+		ChannelID:   protGrp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     alice.UID,
+		MsgType:     models.MsgTypeImage,
+		PayloadJSON: `{"type":2,"file_id":"` + protFID + `","url":"/api/v1/media/` + protFID + `"}`,
+		CreatedAt:   time.Now(),
+	})
+
+	// ==================== P0-1: authorizePayloadMediaRefs all 13 keys + nested maps ====================
+	for _, targetFID := range []string{privFID, protFID} {
+		targetURL := "/api/v1/media/" + targetFID
+		payloadCases := []struct {
+			name    string
+			payload map[string]any
+		}{
+			{"top avatar_url", map[string]any{"type": models.MsgTypeImage, "avatar_url": targetURL}},
+			{"top avatar_video_url", map[string]any{"type": models.MsgTypeFile, "avatar_video_url": targetURL}},
+			{"top sticker_id raw fid", map[string]any{"type": models.MsgTypeSticker, "sticker_id": targetFID}},
+			{"top sticker_id media path", map[string]any{"type": models.MsgTypeSticker, "sticker_id": targetURL}},
+			{"top gif_id raw fid", map[string]any{"type": models.MsgTypeImage, "gif_id": targetFID}},
+			{"top gif_id media path", map[string]any{"type": models.MsgTypeImage, "gif_id": targetURL}},
+			{"top bare url fid", map[string]any{"type": models.MsgTypeImage, "url": targetFID}},
+			{"nested items avatar_url", map[string]any{"type": models.MsgTypeImage, "items": []any{map[string]any{"avatar_url": targetURL}}}},
+			{"nested media sticker_id", map[string]any{"type": models.MsgTypeSticker, "media": []any{map[string]any{"sticker_id": targetFID}}}},
+			{"nested attachments gif_id", map[string]any{"type": models.MsgTypeImage, "attachments": []any{map[string]any{"gif_id": targetFID}}}},
+			{"nested single media map", map[string]any{"type": models.MsgTypeImage, "media": map[string]any{"avatar_video_url": targetURL}}},
+		}
+		for _, pc := range payloadCases {
+			rec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", bobTok, map[string]any{
+				"channel_id":   bob.UID,
+				"channel_type": 1,
+				"payload":      pc.payload,
+			})
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("P0-1 REGRESSION [%s] with %s: expected 403, got %d %s", pc.name, targetFID, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	// Legitimate built-in sticker_id & gif_id (not MediaFiles, not /api/v1/media/) MUST still succeed!
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", bobTok, map[string]any{
+		"channel_id":   bob.UID,
+		"channel_type": 1,
+		"payload":      map[string]any{"type": models.MsgTypeSticker, "sticker_id": "builtin_wave_01", "gif_id": "builtin_cat_01"},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected builtin sticker_id/gif_id to pass, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ==================== P0-2: handleForwardMessages forged caller-supplied req.Messages ====================
+	for _, targetFID := range []string{privFID, protFID} {
+		targetURL := "/api/v1/media/" + targetFID
+		fwdCases := []struct {
+			name string
+			msg  map[string]any
+		}{
+			{"file_id", map[string]any{"msg_type": models.MsgTypeImage, "file_id": targetFID}},
+			{"media_url", map[string]any{"msg_type": models.MsgTypeImage, "media_url": targetURL}},
+			{"url", map[string]any{"msg_type": models.MsgTypeImage, "url": targetURL}},
+			{"thumb_url", map[string]any{"msg_type": models.MsgTypeImage, "thumb_url": targetURL}},
+			{"bare media_url", map[string]any{"msg_type": models.MsgTypeImage, "media_url": targetFID}},
+		}
+		for _, fc := range fwdCases {
+			rec := doReq(t, h, http.MethodPost, "/api/v1/messages/forward", bobTok, map[string]any{
+				"targets":  []map[string]any{{"channel_id": bob.UID, "channel_type": 1}},
+				"messages": []map[string]any{fc.msg},
+			})
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("P0-2 REGRESSION [forward %s] with %s: expected 403, got %d %s", fc.name, targetFID, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// ==================== P0-3: handleCreateScheduledMessage & DispatchDueScheduled ====================
+	futureTS := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	for _, targetFID := range []string{privFID, protFID} {
+		rec := doReq(t, h, http.MethodPost, "/api/v1/scheduled", bobTok, map[string]any{
+			"channel_id":   bob.UID,
+			"channel_type": 1,
+			"send_at":      futureTS,
+			"payload": map[string]any{
+				"type":    models.MsgTypeImage,
+				"file_id": targetFID,
+				"url":     "/api/v1/media/" + targetFID,
+			},
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-3 REGRESSION [create scheduled] with %s: expected 403, got %d %s", targetFID, rec.Code, rec.Body.String())
+		}
+	}
+	// Direct store due scheduled message referencing unauthorized privFID MUST fail inside DispatchDueScheduled!
+	badSch := &models.ScheduledMessage{
+		ID:          "sch_gk_unauth_1",
+		OwnerUID:    bob.UID,
+		ChannelID:   bob.UID,
+		ChannelType: models.ChannelTypePerson,
+		PayloadJSON: `{"type":2,"file_id":"` + privFID + `","url":"/api/v1/media/` + privFID + `"}`,
+		SendAt:      time.Now().Add(-2 * time.Second),
+		Status:      "pending",
+	}
+	if err := st.CreateScheduledMessage(ctx, badSch); err != nil {
+		t.Fatalf("CreateScheduledMessage seed: %v", err)
+	}
+	if n := srv.DispatchDueScheduled(ctx); n != 0 {
+		t.Fatalf("P0-3 REGRESSION: DispatchDueScheduled dispatched %d unauthorized scheduled messages", n)
+	}
+	if ok, _ := st.CanUserAccessMediaFile(ctx, bob.UID, privFID); ok {
+		t.Fatal("P0-3 REGRESSION: unauthorized scheduled dispatch persisted message granting CanUserAccessMediaFile!")
+	}
+	// ListScheduledMessages only returns pending rows; badSch MUST be marked failed (not pending) and never saved as an audit message.
+	if schList, _ := st.ListScheduledMessages(ctx, bob.UID); len(schList) != 0 {
+		t.Fatalf("P0-3: expected unauthorized scheduled message to be marked failed (no longer pending), got %+v", schList)
+	}
+	if bobMsgs, _ := st.ListChannelMessages(ctx, auditChannelKey(bob.UID, bob.UID, models.ChannelTypePerson), models.ChannelTypePerson, 50); len(bobMsgs) > 0 {
+		for _, m := range bobMsgs {
+			if strings.Contains(m.PayloadJSON, privFID) {
+				t.Fatalf("P0-3 REGRESSION: unauthorized scheduled message persisted audit row: %+v", m)
+			}
+		}
+	}
+
+	// ==================== P1-2: Regular RoleAdmin CANNOT create RoleAdmin via POST /api/v1/admin/users ====================
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/admin/users", regAdmTok, map[string]any{
+		"username": "r18_gk_illegal_adm",
+		"password": "Password123!",
+		"role":     models.RoleAdmin,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-2 REGRESSION: regular admin created RoleAdmin account, expected 403 got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/admin/users", superTok, map[string]any{
+		"username": "r18_gk_legal_adm",
+		"password": "Password123!",
+		"role":     models.RoleAdmin,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("P1-2: expected super_admin creating RoleAdmin 201, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ==================== P1-1: GET /api/v1/groups/{groupID} + target_uid in group.updated ====================
+	avStaticFID := "fid_gk_grp_static"
+	avVidFID := "fid_gk_grp_vid"
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      avStaticFID,
+		UploaderUID: alice.UID,
+		Kind:        "avatar",
+		MimeType:    "image/jpeg",
+		StorageKey:  avStaticFID + ".jpg",
+		CreatedAt:   time.Now(),
+	})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID:      avVidFID,
+		UploaderUID: alice.UID,
+		Kind:        "avatar",
+		MimeType:    "video/mp4",
+		StorageKey:  avVidFID + ".mp4",
+		PosterKey:   avVidFID + "_poster.jpg",
+		CreatedAt:   time.Now(),
+	})
+	privGrp := &models.Group{
+		GroupID:     "g_gk_priv",
+		Name:        "GKPrivate",
+		Kind:        models.GroupKindGroup,
+		OwnerUID:    alice.UID,
+		AvatarURL:   "/api/v1/media/" + avStaticFID,
+		VideoFileID: avVidFID,
+		MemberUIDs:  []string{alice.UID, bob.UID, carol.UID},
+		CreatedAt:   time.Now(),
+	}
+	_ = st.CreateGroup(ctx, privGrp)
+	_ = st.AddGroupMembers(ctx, privGrp.GroupID, []string{bob.UID, carol.UID})
+
+	pubGrp := &models.Group{
+		GroupID:        "g_gk_pub",
+		Name:           "GKPublic",
+		Kind:           models.GroupKindChannel,
+		OwnerUID:       alice.UID,
+		PublicUsername: "gk_public_chan",
+		InviteSlug:     "secret_slug_hidden_for_non_member",
+		MemberUIDs:     []string{alice.UID},
+		CreatedAt:      time.Now(),
+	}
+	_ = st.CreateGroup(ctx, pubGrp)
+
+	// Outsider on private group -> 403
+	if rec := doReq(t, h, http.MethodGet, "/api/v1/groups/"+privGrp.GroupID, outsiderTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("P1-1: expected 403 for outsider on private group, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Outsider on public group -> 200 with member roster & invite slug redacted
+	pubRec := doReq(t, h, http.MethodGet, "/api/v1/groups/"+pubGrp.GroupID, outsiderTok, nil)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("P1-1: expected 200 for outsider on public group, got %d %s", pubRec.Code, pubRec.Body.String())
+	}
+	var pubResp struct {
+		Group models.Group `json:"group"`
+	}
+	_ = json.Unmarshal(pubRec.Body.Bytes(), &pubResp)
+	if len(pubResp.Group.MemberUIDs) != 0 || pubResp.Group.InviteSlug != "" {
+		t.Fatalf("P1-1: public group non-member response leaked private fields: %+v", pubResp.Group)
+	}
+	// System admin on private group -> 200
+	if rec := doReq(t, h, http.MethodGet, "/api/v1/groups/"+privGrp.GroupID, superTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("P1-1: expected 200 for system admin on private group, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Listen for group.updated WS events carrying target_uid
+	bobWS := hub.RegisterMockOnlineForTest(bob.UID, "bob_ws_gk_grp", []string{privGrp.GroupID})
+	readGroupUpdatedTarget := func(label string) string {
+		t.Helper()
+		select {
+		case raw := <-bobWS:
+			var ev struct {
+				Type    string         `json:"type"`
+				Payload map[string]any `json:"payload"`
+			}
+			_ = json.Unmarshal(raw, &ev)
+			if ev.Type != "group.updated" {
+				t.Fatalf("P1-1 [%s]: expected group.updated, got %q", label, ev.Type)
+			}
+			tid, _ := ev.Payload["target_uid"].(string)
+			return tid
+		case <-time.After(time.Second):
+			t.Fatalf("P1-1 [%s]: timed out waiting for group.updated WS event", label)
+			return ""
+		}
+	}
+
+	// 1) handleSetGroupAdmin -> target_uid == carol.UID
+	if rec := doReq(t, h, http.MethodPut, "/api/v1/groups/"+privGrp.GroupID+"/admins/"+carol.UID, aliceTok, map[string]any{
+		"role":         "admin",
+		"admin_rights": map[string]bool{"change_info": true, "delete_messages": false},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("handleSetGroupAdmin failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := readGroupUpdatedTarget("handleSetGroupAdmin"); got != carol.UID {
+		t.Fatalf("P1-1 REGRESSION: handleSetGroupAdmin target_uid=%q want %q", got, carol.UID)
+	}
+	// Carol calls GET /api/v1/groups/{id} -> sees hydrated avatar_url + avatar_video_url + my_role="admin" + my_admin_rights
+	carolGrpRec := doReq(t, h, http.MethodGet, "/api/v1/groups/"+privGrp.GroupID, carolTok, nil)
+	if carolGrpRec.Code != http.StatusOK {
+		t.Fatalf("P1-1: GET /api/v1/groups/{id} for Carol failed: %d %s", carolGrpRec.Code, carolGrpRec.Body.String())
+	}
+	var carolGrpResp struct {
+		Group models.Group `json:"group"`
+	}
+	_ = json.Unmarshal(carolGrpRec.Body.Bytes(), &carolGrpResp)
+	if carolGrpResp.Group.MyRole != "admin" || !carolGrpResp.Group.MyAdminRights["change_info"] || carolGrpResp.Group.MyAdminRights["delete_messages"] {
+		t.Fatalf("P1-1: unexpected Carol viewer rights from GET /api/v1/groups/{id}: %+v", carolGrpResp.Group)
+	}
+	if !strings.Contains(carolGrpResp.Group.AvatarURL, "sig=") || !strings.Contains(carolGrpResp.Group.AvatarVideoURL, "sig=") {
+		t.Fatalf("P1-1: expected hydrated signed group avatar URLs, got avatar=%q video=%q", carolGrpResp.Group.AvatarURL, carolGrpResp.Group.AvatarVideoURL)
+	}
+
+	// 2) handleUpdateGroupMember -> target_uid == bob.UID
+	if rec := doReq(t, h, http.MethodPatch, "/api/v1/groups/"+privGrp.GroupID+"/members/"+bob.UID, aliceTok, map[string]any{
+		"is_muted": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("handleUpdateGroupMember failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := readGroupUpdatedTarget("handleUpdateGroupMember"); got != bob.UID {
+		t.Fatalf("P1-1 REGRESSION: handleUpdateGroupMember target_uid=%q want %q", got, bob.UID)
+	}
+
+	// 3) handleTransferGroupOwner -> target_uid == carol.UID
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/groups/"+privGrp.GroupID+"/transfer-owner", aliceTok, map[string]any{
+		"new_owner_uid": carol.UID,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("handleTransferGroupOwner failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := readGroupUpdatedTarget("handleTransferGroupOwner"); got != carol.UID {
+		t.Fatalf("P1-1 REGRESSION: handleTransferGroupOwner target_uid=%q want %q", got, carol.UID)
+	}
+
+	// ==================== P1-4: hydrateAuditMessageMedia signs chat_edit_photo avatar_url + avatar_video_url + is_video ====================
+	svcPayload, _ := json.Marshal(map[string]any{
+		"type":           models.MsgTypeService,
+		"service_action": "chat_edit_photo",
+		"avatar_url":     "/api/v1/media/" + avStaticFID,
+		"video_file_id":  avVidFID,
+		"text":           "更新了群头像",
+	})
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   "m_gk_svc_chat_edit_photo",
+		ChannelID:   privGrp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     alice.UID,
+		MsgType:     models.MsgTypeService,
+		PayloadJSON: string(svcPayload),
+		CreatedAt:   time.Now(),
+	})
+	histRec := doReq(t, h, http.MethodGet, "/api/v1/messages/history?channel_id="+privGrp.GroupID+"&channel_type=2&limit=20", carolTok, nil)
+	if histRec.Code != http.StatusOK {
+		t.Fatalf("P1-4 history fetch failed: %d %s", histRec.Code, histRec.Body.String())
+	}
+	var histResp struct {
+		Messages []models.AuditMessage `json:"messages"`
+	}
+	_ = json.Unmarshal(histRec.Body.Bytes(), &histResp)
+	var hydratedSvc map[string]any
+	for _, m := range histResp.Messages {
+		if m.MessageID == "m_gk_svc_chat_edit_photo" {
+			_ = json.Unmarshal([]byte(m.PayloadJSON), &hydratedSvc)
+		}
+	}
+	if hydratedSvc == nil {
+		t.Fatal("P1-4: chat_edit_photo service message missing from history")
+	}
+	avURLGot, _ := hydratedSvc["avatar_url"].(string)
+	avVidURLGot, _ := hydratedSvc["avatar_video_url"].(string)
+	isVidGot, _ := hydratedSvc["is_video"].(bool)
+	if !strings.HasPrefix(avURLGot, "https://cdn.aiwl2027.com/api/v1/media/"+avStaticFID) || !strings.Contains(avURLGot, "sig=") {
+		t.Fatalf("P1-4 REGRESSION: expected signed CDN avatar_url on chat_edit_photo, got %q", avURLGot)
+	}
+	if !strings.HasPrefix(avVidURLGot, "https://cdn.aiwl2027.com/api/v1/media/"+avVidFID) || !strings.Contains(avVidURLGot, "sig=") {
+		t.Fatalf("P1-4 REGRESSION: expected signed CDN avatar_video_url on chat_edit_photo, got %q", avVidURLGot)
+	}
+	if !isVidGot {
+		t.Fatalf("P1-4 REGRESSION: expected is_video=true on chat_edit_photo with video_file_id, got %+v", hydratedSvc)
+	}
+}
+

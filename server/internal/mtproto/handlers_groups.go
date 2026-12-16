@@ -972,7 +972,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if kickedUID != "" {
 			// P1-SYNC-5: Notify kicked user on BOTH MTProto (Left=true) and WebSocket BEFORE LeaveGroupOnline!
 			if grpAfter != nil {
-				g.emitGroupUpdatedHub(r.ctx, grpAfter, []string{kickedUID}, me.UID)
+				g.emitGroupUpdatedHubWithTarget(r.ctx, grpAfter, []string{kickedUID}, me.UID, kickedUID)
 				tgChanID := g.idMap.GroupID(r.ctx, g.store, grpAfter.GroupID)
 				nowSec := int(time.Now().Unix())
 				g.pushUpdatesToUsers([]string{kickedUID}, sessionKey{}, func(pctx context.Context, targetUID string) tg.UpdatesClass {
@@ -991,7 +991,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var chats []tg.ChatClass
 		if grpAfter != nil {
-			g.broadcastChannelUpdate(r.ctx, grpAfter)
+			g.broadcastChannelUpdateWithTarget(r.ctx, grpAfter, targetRP.TargetID)
 			chats = append(chats, g.mapChannel(r.ctx, grpAfter, me.UID))
 		}
 		return &tg.Updates{
@@ -1067,7 +1067,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.SetGroupAdmin(r.ctx, gid, targetUID, me.UID, role, rights, strings.TrimSpace(req.Rank)); err != nil {
 			return nil, true, tgerr.New(500, "ADMIN_EDIT_FAILED")
 		}
-		g.broadcastChannelUpdate(r.ctx, grp)
+		g.broadcastChannelUpdateWithTarget(r.ctx, grp, targetUID)
 		ch := g.mapChannel(r.ctx, grp, me.UID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},

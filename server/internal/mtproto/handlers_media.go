@@ -1835,7 +1835,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 	}
 
 	isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f" || photoThumbSize == "p")
-	resolveTarget := func(cur *models.MediaFile) (relKey string, fType tg.StorageFileTypeClass, isVid bool, brandFallback bool, resolvedFileID string) {
+	resolveTarget := func(cur *models.MediaFile) (relKey string, fType tg.StorageFileTypeClass, isVid bool, brandFallback bool, missingVideo bool, resolvedFileID string) {
 		relKey = cur.StorageKey
 		fType = storageFileTypeForMime(cur.MimeType)
 		isVid = strings.HasPrefix(strings.ToLower(cur.MimeType), "video/")
@@ -1851,6 +1851,9 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 				fType = &tg.StorageFileMp4{}
 				isVid = true
 				resolvedFileID = vmf.FileID
+			} else {
+				// P1-3: Never fall through to static JPEG StorageKey when a video avatar stream ("u"/"v"/"f"/"p") has no linked video!
+				missingVideo = true
 			}
 		} else if isPhotoOrPeerAvatar && isVid {
 			// NEVER serve MP4 bytes when a static photo/avatar size ("a"/"b"/"c"/"m"/"x"/"") is requested on a video MediaFile!
@@ -1901,7 +1904,10 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		return
 	}
 
-	targetRelKey, targetFileType, isVideoMF, brandFallback, targetFileID := resolveTarget(mf)
+	targetRelKey, targetFileType, isVideoMF, brandFallback, missingVideo, targetFileID := resolveTarget(mf)
+	if missingVideo {
+		return nil, true, tgerr.New(404, "FILE_PARTS_INVALID")
+	}
 	if brandFallback {
 		initBrandAvatars()
 		return &tg.UploadFile{
@@ -1944,7 +1950,10 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 				if fresh, fErr := g.store.GetMediaFile(ctx, goFileID); fErr == nil && fresh != nil {
 					g.mediaMetaCache.Put(fresh)
 					mf = fresh
-					targetRelKey, targetFileType, isVideoMF, brandFallback, targetFileID = resolveTarget(mf)
+					targetRelKey, targetFileType, isVideoMF, brandFallback, missingVideo, targetFileID = resolveTarget(mf)
+					if missingVideo {
+						return nil, true, tgerr.New(404, "FILE_PARTS_INVALID")
+					}
 					if brandFallback {
 						initBrandAvatars()
 						return &tg.UploadFile{
