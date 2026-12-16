@@ -512,13 +512,15 @@ func (m *MemoryStore) ListUserProfilePhotos(_ context.Context, userUID string) (
 	out := make([]models.UserProfilePhoto, len(list))
 	copy(out, list)
 	if len(out) == 0 {
-		if u := m.users[userUID]; u != nil && u.AvatarURL != "" {
+		if u := m.users[userUID]; u != nil && (u.AvatarURL != "" || u.VideoFileID != "") {
 			out = append(out, models.UserProfilePhoto{
-				PhotoID:   "av_cur_" + userUID,
-				UserUID:   userUID,
-				URL:       u.AvatarURL,
-				IsPrimary: true,
-				CreatedAt: u.CreatedAt,
+				PhotoID:      "av_cur_" + userUID,
+				UserUID:      userUID,
+				URL:          u.AvatarURL,
+				VideoFileID:  u.VideoFileID,
+				VideoStartTS: u.VideoStartTS,
+				IsPrimary:    true,
+				CreatedAt:    u.CreatedAt,
 			})
 		}
 	}
@@ -530,21 +532,41 @@ func (m *MemoryStore) SetPrimaryProfilePhoto(_ context.Context, userUID, photoID
 	defer m.mu.Unlock()
 	list := m.userProfilePhotos[userUID]
 	var chosen string
+	found := false
 	for i := range list {
 		if list[i].PhotoID == photoID {
 			list[i].IsPrimary = true
 			chosen = list[i].URL
+			found = true
 		} else {
 			list[i].IsPrimary = false
 		}
 	}
-	if chosen == "" {
+	if !found {
 		return "", ErrNotFound
 	}
 	if u := m.users[userUID]; u != nil {
 		u.AvatarURL = chosen
 	}
 	return chosen, nil
+}
+
+func (m *MemoryStore) ClearPrimaryProfilePhoto(_ context.Context, userUID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.userProfilePhotos[userUID]
+	for i := range list {
+		list[i].IsPrimary = false
+	}
+	if u := m.users[userUID]; u != nil {
+		u.AvatarURL = ""
+		u.VideoFileID = ""
+		u.VideoStartTS = 0
+		u.AvatarVideoURL = ""
+		u.HasVideoAvatar = false
+		u.AvatarPhotoID = ""
+	}
+	return nil
 }
 
 func (m *MemoryStore) DeleteUserProfilePhoto(_ context.Context, userUID, photoID string) (string, error) {
@@ -1348,13 +1370,15 @@ func (s *PostgresStore) ListUserProfilePhotos(ctx context.Context, userUID strin
 		out = append(out, p)
 	}
 	if len(out) == 0 {
-		if u, err := s.GetUserByUID(ctx, userUID); err == nil && u.AvatarURL != "" {
+		if u, err := s.GetUserByUID(ctx, userUID); err == nil && u != nil && (u.AvatarURL != "" || u.VideoFileID != "") {
 			out = append(out, models.UserProfilePhoto{
-				PhotoID:   "av_cur_" + userUID,
-				UserUID:   userUID,
-				URL:       u.AvatarURL,
-				IsPrimary: true,
-				CreatedAt: u.CreatedAt,
+				PhotoID:      "av_cur_" + userUID,
+				UserUID:      userUID,
+				URL:          u.AvatarURL,
+				VideoFileID:  u.VideoFileID,
+				VideoStartTS: u.VideoStartTS,
+				IsPrimary:    true,
+				CreatedAt:    u.CreatedAt,
 			})
 		}
 	}
@@ -1369,6 +1393,12 @@ func (s *PostgresStore) SetPrimaryProfilePhoto(ctx context.Context, userUID, pho
 	_, _ = s.pool.Exec(ctx, `UPDATE user_profile_photos SET is_primary = (photo_id = $2) WHERE user_uid = $1`, userUID, photoID)
 	_, _ = s.pool.Exec(ctx, `UPDATE users SET avatar_url = $2 WHERE uid = $1`, userUID, url)
 	return url, nil
+}
+
+func (s *PostgresStore) ClearPrimaryProfilePhoto(ctx context.Context, userUID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE user_profile_photos SET is_primary = FALSE WHERE user_uid = $1`, userUID)
+	_, _ = s.pool.Exec(ctx, `UPDATE users SET avatar_url = '' WHERE uid = $1`, userUID)
+	return err
 }
 
 func (s *PostgresStore) DeleteUserProfilePhoto(ctx context.Context, userUID, photoID string) (string, error) {

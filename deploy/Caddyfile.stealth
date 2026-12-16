@@ -3,13 +3,19 @@
 :80 {
     header {
         X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
         Referrer-Policy "no-referrer"
         -Server
     }
 
+    @not_mini_app {
+        not path /api/v1/mini-apps/*
+    }
+    header @not_mini_app {
+        X-Frame-Options "DENY"
+    }
+
     # 发电报统一 WebSocket 与 MTProto-over-WSS 网关（直连 Go im-api:8080）
-    @ws_routes path /ws /mtproto-ws /api/v1/mini-apps/*/ws
+    @ws_routes path /ws /mtproto-ws /api/v1/mini-apps/*/ws /api/v1/mini-apps/*/ws/*
     handle @ws_routes {
         reverse_proxy im-api:8080 {
             flush_interval -1

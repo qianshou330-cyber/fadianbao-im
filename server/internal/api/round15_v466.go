@@ -20,9 +20,16 @@ const (
 )
 
 // SetMTProtoActiveSessionChecker registers a callback reporting whether uid currently has
-// a live non-auxiliary MTProto session (used by APNs message push to skip online devices).
+// a live non-auxiliary MTProto session.
 func (s *Server) SetMTProtoActiveSessionChecker(fn func(uid string) bool) {
 	s.mtprotoActiveSessionFn = fn
+}
+
+// SetMTProtoActiveIOSChecker registers a callback reporting whether uid currently has
+// a live foreground iOS MTProto session (used by APNs message push so Web/Desktop online
+// sessions never suppress iOS lock-screen push notifications).
+func (s *Server) SetMTProtoActiveIOSChecker(fn func(uid string) bool) {
+	s.mtprotoActiveIOSFn = fn
 }
 
 // SetMTProtoIDResolvers registers MTProto numeric ID resolvers so REST APNs pushes emit
@@ -47,6 +54,21 @@ func (s *Server) isUserOnlineForPush(uid string) bool {
 	}
 	if s.mtprotoUserOnlineFn != nil {
 		return s.mtprotoUserOnlineFn(uid)
+	}
+	return false
+}
+
+// isIOSClientOnline reports whether an active foreground iOS client session should suppress iOS APNs.
+// Per R18-D4, an online Web WS or Desktop/Android MTProto session NEVER suppresses iOS APNs.
+func (s *Server) isIOSClientOnline(uid string) bool {
+	if strings.TrimSpace(uid) == "" {
+		return false
+	}
+	if s.mtprotoActiveIOSFn != nil {
+		return s.mtprotoActiveIOSFn(uid)
+	}
+	if s.mtprotoActiveSessionFn != nil {
+		return s.mtprotoActiveSessionFn(uid)
 	}
 	return false
 }

@@ -113,6 +113,9 @@ export function updateNotifyDefaults<T extends GlobalState>(
 
 export function addBlockedUser<T extends GlobalState>(global: T, contactId: string): T {
   global = updateUserBlockedState(global, contactId, true);
+  if (global.blocked.ids.includes(contactId)) {
+    return global;
+  }
 
   return {
     ...global,
@@ -126,13 +129,16 @@ export function addBlockedUser<T extends GlobalState>(global: T, contactId: stri
 
 export function removeBlockedUser<T extends GlobalState>(global: T, contactId: string): T {
   global = updateUserBlockedState(global, contactId, false);
+  if (!global.blocked.ids.includes(contactId)) {
+    return global;
+  }
 
   return {
     ...global,
     blocked: {
       ...global.blocked,
       ids: global.blocked.ids.filter((id) => id !== contactId),
-      totalCount: global.blocked.totalCount - 1,
+      totalCount: Math.max(0, global.blocked.totalCount - 1),
     },
   };
 }

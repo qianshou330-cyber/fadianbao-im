@@ -84,6 +84,29 @@ func (s *Server) canViewUserLastSeen(ctx context.Context, viewer, target *models
 	return models.CanViewUserLastSeen(viewer, target, isContact, rulePtr)
 }
 
+func (s *Server) canViewUserProfilePhoto(ctx context.Context, viewer, target *models.User) bool {
+	if target == nil {
+		return false
+	}
+	if viewer != nil && (viewer.UID == target.UID || models.IsAdminRole(viewer.Role)) {
+		return true
+	}
+	isContact := false
+	if viewer != nil && viewer.UID != "" && s.store != nil {
+		if s.store.IsBlocked(ctx, target.UID, viewer.UID) {
+			return false
+		}
+		isContact = s.store.HasContact(ctx, target.UID, viewer.UID)
+	}
+	rules := s.loadUserPrivacyRules(ctx, target.UID)
+	var rulePtr *models.PrivacyRule
+	if r, ok := rules[models.PrivacyKeyProfilePhoto]; ok {
+		cp := r
+		rulePtr = &cp
+	}
+	return models.CanViewUserProfilePhoto(viewer, target, isContact, rulePtr)
+}
+
 func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User, target *models.User) {
 	if target == nil {
 		return
@@ -97,12 +120,16 @@ func (s *Server) sanitizeUserForViewer(ctx context.Context, viewer *models.User,
 		target.IsContact = s.store.HasContact(ctx, viewer.UID, target.UID)
 		target.IsMutualContact = target.IsContact && s.store.HasContact(ctx, target.UID, viewer.UID)
 		if !isAdmin && s.store.IsBlocked(ctx, target.UID, viewer.UID) {
-			target.AvatarURL = ""
-			target.AvatarVideoURL = ""
-			target.VideoFileID = ""
-			target.HasVideoAvatar = false
 			target.LastSeenAt = nil
 		}
+	}
+	if !s.canViewUserProfilePhoto(ctx, viewer, target) {
+		target.AvatarURL = ""
+		target.AvatarPhotoID = ""
+		target.AvatarVideoURL = ""
+		target.VideoFileID = ""
+		target.VideoStartTS = 0
+		target.HasVideoAvatar = false
 	}
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		target.Phone = ""
@@ -136,12 +163,13 @@ func (s *Server) sanitizeContactForViewer(ctx context.Context, viewer *models.Us
 	}
 	if viewer != nil && viewer.UID != "" && viewer.UID != c.UID && s.store != nil {
 		c.IsMutualContact = s.store.IsMutualContact(ctx, viewer.UID, c.UID)
-		if !models.IsAdminRole(viewer.Role) && s.store.IsBlocked(ctx, c.UID, viewer.UID) {
-			c.AvatarURL = ""
-			c.AvatarVideoURL = ""
-			c.VideoFileID = ""
-			c.HasVideoAvatar = false
-		}
+	}
+	if !s.canViewUserProfilePhoto(ctx, viewer, target) {
+		c.AvatarURL = ""
+		c.AvatarVideoURL = ""
+		c.VideoFileID = ""
+		c.VideoStartTS = 0
+		c.HasVideoAvatar = false
 	}
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		c.Phone = ""
@@ -167,6 +195,9 @@ func (s *Server) sanitizeGroupMemberForViewer(ctx context.Context, viewer *model
 	target, err := s.store.GetUserByUID(ctx, m.UID)
 	if err != nil || target == nil {
 		target = &models.User{UID: m.UID, Phone: m.Phone, Role: m.Role, LastSeenAt: m.LastSeenAt}
+	}
+	if !s.canViewUserProfilePhoto(ctx, viewer, target) {
+		m.AvatarURL = ""
 	}
 	if !s.canViewUserPhone(ctx, viewer, target) {
 		m.Phone = ""
@@ -287,8 +318,9 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 
 	noForwardsMy, noForwardsPeer := s.get1v1ProtectContentFlags(r.Context(), claims.UID, target.UID)
 
+	canViewPhoto := !blockedByTarget && s.canViewUserProfilePhoto(r.Context(), viewer, target)
 	avatarURL := target.AvatarURL
-	if blockedByTarget {
+	if !canViewPhoto {
 		avatarURL = ""
 	}
 	resp := map[string]any{
@@ -307,7 +339,10 @@ func (s *Server) handleGetUserProfile(w http.ResponseWriter, r *http.Request) {
 		"no_forwards_my_enabled":   noForwardsMy,
 		"no_forwards_peer_enabled": noForwardsPeer,
 	}
-	if target.HasVideoAvatar && !blockedByTarget {
+	if canViewPhoto && target.AvatarPhotoID != "" {
+		resp["avatar_photo_id"] = target.AvatarPhotoID
+	}
+	if target.HasVideoAvatar && canViewPhoto {
 		resp["has_video_avatar"] = true
 		resp["avatar_video_url"] = target.AvatarVideoURL
 		resp["video_file_id"] = target.VideoFileID

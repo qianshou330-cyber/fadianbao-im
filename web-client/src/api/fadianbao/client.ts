@@ -65,6 +65,7 @@ import {
   setKnownCloseFriends,
   setOnWebPageMapped,
 } from './mappers';
+import { invalidateRemoteStickerPacksCache } from './stickers';
 import { FDB_CLIENT_VERSION, fdbAppUpdater } from './appUpdater';
 import { fdbFeatureFlags } from './featureFlags';
 import { groupCallMesh } from './groupCallMesh';
@@ -157,6 +158,7 @@ class FdbClient {
   // Local caches with LRU bounds for 50K+ scale
   public usersByUid = new Map<string, GoUser | GoContact>();
   public groupsById = new Map<string, GoGroup>();
+  public blockedUids = new Set<string>();
   public messagesByChatTgId = new Map<string, Map<number, ApiMessage>>();
   public rawMessagesByGoId = new Map<string, GoAuditMessage>();
   public typingTimers = new Map<string, number>();
@@ -533,6 +535,7 @@ class FdbClient {
     this.typingTimers.clear();
     this.usersByUid.clear();
     this.groupsById.clear();
+    this.blockedUids.clear();
     this.messagesByChatTgId.clear();
     this.rawMessagesByGoId.clear();
     this.pendingClientMsgs.clear();
@@ -1559,6 +1562,13 @@ class FdbClient {
       fdb_id: patch.fdb_id ?? existing?.fdb_id,
       username: patch.username ?? existing?.username ?? '',
       nickname: patch.nickname ?? existing?.nickname ?? '',
+      avatar_photo_id: patch.avatar_photo_id !== undefined
+        ? patch.avatar_photo_id
+        : (patch.avatar_url === '' && !patch.avatar_video_url && !patch.video_file_id
+          ? ''
+          : (patch.avatar_url !== undefined && patch.avatar_url !== existing?.avatar_url
+            ? ''
+            : existing?.avatar_photo_id)),
       avatar_url: patch.avatar_url !== undefined ? patch.avatar_url : (existing?.avatar_url || ''),
       avatar_video_url: patch.avatar_video_url !== undefined
         ? patch.avatar_video_url
@@ -2015,7 +2025,13 @@ class FdbClient {
       if (parts.length === 3) {
         peerUid = parts[1] === myUid ? parts[2] : parts[1];
       }
-    } else if (evt.from_uid === myUid && evt.channel_id) {
+    } else if (
+      evt.channel_id && (
+        evt.type === 'draft.updated'
+        || evt.from_uid === myUid
+        || (!evt.from_uid && evt.channel_type === 1)
+      )
+    ) {
       peerUid = evt.channel_id;
     }
     return { tgChatId: goUserIdToTgId(peerUid || myUid || 'u_unknown') };
@@ -2255,11 +2271,46 @@ class FdbClient {
         const g = evt.payload?.group as GoGroup | undefined;
         if (g?.group_id) {
           const prev = this.groupsById.get(g.group_id);
-          const merged = prev ? { ...prev, ...g } : g;
+          const merged: GoGroup = prev ? { ...prev, ...g } : { ...g };
+          if (prev) {
+            if (!g.my_role && prev.my_role) {
+              merged.my_role = prev.my_role;
+            }
+            if (g.my_admin_rights === undefined && g.my_admin_rights_json === undefined && !g.my_role) {
+              if (prev.my_admin_rights !== undefined) merged.my_admin_rights = prev.my_admin_rights;
+              if (prev.my_admin_rights_json !== undefined) merged.my_admin_rights_json = prev.my_admin_rights_json;
+            }
+            if (g.my_banned_rights === undefined && g.my_banned_rights_json === undefined && g.my_is_muted === undefined) {
+              if (prev.my_banned_rights !== undefined) merged.my_banned_rights = prev.my_banned_rights;
+              if (prev.my_banned_rights_json !== undefined) merged.my_banned_rights_json = prev.my_banned_rights_json;
+              if (prev.my_is_muted !== undefined) merged.my_is_muted = prev.my_is_muted;
+              if (prev.my_banned_until !== undefined) merged.my_banned_until = prev.my_banned_until;
+            }
+          }
           this.groupsById.set(g.group_id, merged);
           const { chat, fullInfo } = mapGoGroupToApiChat(merged, this.currentUser?.uid, this.currentUser?.role);
           this.emit({ '@type': 'updateChat', id: chat.id, chat });
           this.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
+
+          const myUid = this.currentUser?.uid;
+          const affectedUid = String(
+            evt.payload?.target_uid
+            || evt.payload?.member_uid
+            || evt.payload?.admin_uid
+            || evt.payload?.uid
+            || '',
+          );
+          if (myUid && (affectedUid === myUid || (prev && prev.owner_uid !== g.owner_uid))) {
+            void this.apiFetch<{ group?: GoGroup }>(`/api/v1/groups/${encodeURIComponent(g.group_id)}`)
+              .then((res) => {
+                if (!res?.group?.group_id) return;
+                this.groupsById.set(res.group.group_id, res.group);
+                const fresh = mapGoGroupToApiChat(res.group, this.currentUser?.uid, this.currentUser?.role);
+                this.emit({ '@type': 'updateChat', id: fresh.chat.id, chat: fresh.chat });
+                this.emit({ '@type': 'updateChatFullInfo', id: fresh.chat.id, fullInfo: fresh.fullInfo });
+              })
+              .catch(() => undefined);
+          }
         }
         break;
       }
@@ -2305,12 +2356,24 @@ class FdbClient {
       case 'draft.updated': {
         const { tgChatId } = this.resolveTgChatIdFromEvent(evt);
         const text = String(evt.payload?.text || '');
+        const draftReplyRaw = String(evt.payload?.reply_to_msg_id || '').trim();
+        let replyInfo: { type: 'message'; replyToMsgId: number } | undefined;
+        if (draftReplyRaw) {
+          const numericReply = Number(draftReplyRaw);
+          const replyToMsgId = Number.isSafeInteger(numericReply) && numericReply > 0
+            ? numericReply
+            : goMsgIdToTgNum(tgChatId, draftReplyRaw);
+          if (replyToMsgId > 0) {
+            replyInfo = { type: 'message', replyToMsgId };
+          }
+        }
         this.enqueueEmit({
           '@type': 'draftMessage',
           chatId: tgChatId,
           threadId: -1,
-          draft: text ? {
-            text: { text },
+          draft: (text || replyInfo) ? {
+            ...(text ? { text: { text } } : {}),
+            ...(replyInfo ? { replyInfo } : {}),
             date: Math.floor(Date.now() / 1000),
           } : undefined,
         });
@@ -2850,6 +2913,46 @@ class FdbClient {
         if (evt.payload) {
           void groupCallMesh.handleSignal(evt.payload);
         }
+        break;
+      }
+
+      case 'block.updated': {
+        const targetUid = String(evt.payload?.target_uid || evt.target_uid || '').trim();
+        if (!targetUid) break;
+        const isBlocked = Boolean(evt.payload?.blocked);
+        if (isBlocked) {
+          this.blockedUids.add(targetUid);
+        } else {
+          this.blockedUids.delete(targetUid);
+        }
+        const tgId = goUserIdToTgId(targetUid);
+        this.enqueueEmit({
+          '@type': 'updateUserFullInfo',
+          id: tgId,
+          fullInfo: { isBlocked },
+        });
+        this.enqueueEmit({
+          '@type': 'updatePeerBlocked',
+          id: tgId,
+          isBlocked,
+        });
+        break;
+      }
+
+      case 'saved_gifs.updated': {
+        this.enqueueEmit({ '@type': 'updateSavedGifs' });
+        break;
+      }
+
+      case 'recent_stickers.updated': {
+        this.enqueueEmit({ '@type': 'updateRecentStickers' });
+        break;
+      }
+
+      case 'sticker_pack.updated':
+      case 'sticker_pack.deleted': {
+        invalidateRemoteStickerPacksCache();
+        this.enqueueEmit({ '@type': 'updateStickerSets' });
         break;
       }
 

@@ -39,10 +39,10 @@ export const useMediaProps = ({
   delay,
 }: UseMediaProps) => {
   const isPhotoAvatar = isAvatar && media?.mediaType === 'photo' && !media.isVideo;
-  const isVideoAvatar = isAvatar && media?.mediaType === 'photo' && media.isVideo;
+  const isVideoAvatar = media?.mediaType === 'photo' && Boolean(media.isVideo);
   const isDocument = media?.mediaType === 'document';
   const isVideo = (media?.mediaType === 'video' && !media.isRound) || (isDocument && isDocumentVideo(media));
-  const isPhoto = media?.mediaType === 'photo' || (isDocument && isDocumentPhoto(media));
+  const isPhoto = (media?.mediaType === 'photo' && !isVideoAvatar) || (isDocument && isDocumentPhoto(media));
   const isGif = media?.mediaType === 'video' && media.isGif;
   const isFromSharedMedia = origin === MediaViewerOrigin.SharedMedia;
   const isFromSearch = origin === MediaViewerOrigin.SearchResult;
@@ -105,7 +105,7 @@ export const useMediaProps = ({
   const mediaSize = media && getMediaFileSize(media);
 
   const dimensions = useMemo(() => {
-    if (isAvatar) {
+    if (isAvatar || isVideoAvatar) {
       return isVideoAvatar ? VIDEO_AVATAR_FULL_DIMENSIONS : AVATAR_FULL_DIMENSIONS;
     }
 

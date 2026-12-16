@@ -39,9 +39,13 @@ import { fdbClient } from '../../../api/fadianbao/client';
 import { getServerBaseUrl } from '../../../api/fadianbao/endpointRouter';
 import {
   type FdbNetworkBridgePayload,
+  fetchMiniAppLaunchMetadata,
   fetchMiniAppWsTicket,
+  getCachedMiniAppLaunch,
   getMiniAppByBotId,
   getValidatedMiniAppOrigin,
+  type GoMiniAppLaunchMetadata,
+  isSameOriginAsWindow,
   type MiniAppRouteId,
   publishFdbNetworkBridgeState,
   resolveMiniAppRoutes,
@@ -224,6 +228,32 @@ const WebAppTab = ({
   // Stage 4: Multi-route failover & FdbNetworkBridge (strictly isolated via short-lived ws-ticket)
   const miniApp = webApp?.botId ? getMiniAppByBotId(webApp.botId) : undefined;
   const [wsTicket, setWsTicket] = useState<string | undefined>();
+  const [launchMeta, setLaunchMeta] = useState<GoMiniAppLaunchMetadata | undefined>(
+    () => (miniApp ? getCachedMiniAppLaunch(miniApp.id) : undefined),
+  );
+
+  useEffect(() => {
+    if (!isOpen || !miniApp) {
+      setLaunchMeta(undefined);
+      return undefined;
+    }
+    const cached = getCachedMiniAppLaunch(miniApp.id);
+    if (cached) {
+      setLaunchMeta(cached);
+    }
+    let cancelled = false;
+    void fetchMiniAppLaunchMetadata(
+      miniApp.id,
+      (path, init) => fdbClient.apiFetch(path, init),
+    ).then((meta) => {
+      if (!cancelled && meta) {
+        setLaunchMeta(meta);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, miniApp?.id]);
 
   useEffect(() => {
     if (!isOpen || !miniApp?.ws_relay_enabled) {
@@ -261,9 +291,10 @@ const WebAppTab = ({
       {
         wsTicket,
         adminProxyToken: miniApp.visibility === 'admin_only' ? fdbClient.token : undefined,
+        launch: launchMeta,
       },
     );
-  }, [miniApp, webApp?.requestUrl, url, wsTicket]);
+  }, [miniApp, webApp?.requestUrl, url, wsTicket, launchMeta]);
 
   const [activeRouteId, setActiveRouteId] = useState<MiniAppRouteId | undefined>(
     () => routeConfig?.initialRoute.id,
@@ -285,6 +316,20 @@ const WebAppTab = ({
   }, [routeConfig, activeRouteId]);
 
   const effectiveUrl = activeRouteOption?.url || url;
+
+  const isSameOriginFrame = useMemo(() => (
+    effectiveUrl ? isSameOriginAsWindow(effectiveUrl) : false
+  ), [effectiveUrl]);
+
+  // R18-D3 (P0-SEC-3): Strip `allow-same-origin` whenever the Mini App iframe shares window.location.origin
+  // so untrusted Mini App JS can NEVER read localStorage (`fdb_token`, `fdb_admin_session_v3`) or window.parent.document.
+  const sandboxAttribute = useMemo(() => {
+    if (!isSameOriginFrame) return WEB_APP_SANDBOX_ATTRIBUTES;
+    return WEB_APP_SANDBOX_ATTRIBUTES
+      .split(/\s+/)
+      .filter((token) => token && token !== 'allow-same-origin')
+      .join(' ');
+  }, [isSameOriginFrame]);
 
   const effectiveWebApp = useMemo<WebApp | undefined>(() => {
     if (!webApp) return undefined;
@@ -379,7 +424,7 @@ const WebAppTab = ({
   const postNetworkBridgeToFrame = useLastCallback(() => {
     const win = frameRef.current?.contentWindow;
     if (!win || !routeConfig) return;
-    const targetOrigin = getValidatedMiniAppOrigin(effectiveUrl);
+    const targetOrigin = isSameOriginFrame ? '*' : getValidatedMiniAppOrigin(effectiveUrl);
     if (!targetOrigin) return;
     const payload = buildNetworkBridgePayload();
     publishFdbNetworkBridgeState(payload);
@@ -532,8 +577,8 @@ const WebAppTab = ({
     const handleBridgeMessage = (event: MessageEvent) => {
       const frame = frameRef.current;
       if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
-      const expectedOrigin = getValidatedMiniAppOrigin(effectiveUrl);
-      if (expectedOrigin && event.origin && event.origin !== expectedOrigin) return;
+      const expectedOrigin = isSameOriginFrame ? 'null' : getValidatedMiniAppOrigin(effectiveUrl);
+      if (expectedOrigin && event.origin !== expectedOrigin) return;
 
       let parsed: Record<string, unknown> | undefined;
       if (typeof event.data === 'string') {
@@ -1700,7 +1745,7 @@ const WebAppTab = ({
         style={frameStyle}
         src={effectiveUrl}
         title={lang('AriaMiniApp', { bot: bot?.firstName })}
-        sandbox={WEB_APP_SANDBOX_ATTRIBUTES}
+        sandbox={sandboxAttribute}
         allow={allowAttribute}
         allowFullScreen
         ref={frameRef}

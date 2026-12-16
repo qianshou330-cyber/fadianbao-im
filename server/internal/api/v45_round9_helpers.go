@@ -561,7 +561,13 @@ func (s *Server) checkGroupSendRestrictions(ctx context.Context, claims *Claims,
 	if g == nil || claims == nil {
 		return 0, ""
 	}
-	isGroupMgr := g.OwnerUID == claims.UID || models.IsAdminRole(claims.Role) || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID)
+	if models.IsAdminRole(claims.Role) {
+		return 0, ""
+	}
+	if !s.store.IsGroupMember(ctx, g.GroupID, claims.UID) {
+		return http.StatusForbidden, "您不是该群组成员"
+	}
+	isGroupMgr := g.OwnerUID == claims.UID || s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID)
 	if isGroupMgr {
 		return 0, ""
 	}

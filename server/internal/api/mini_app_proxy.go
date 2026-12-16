@@ -678,8 +678,9 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	if !isSandbox {
-		// Safe fallback CSP when accessed on the main origin instead of the isolated sandbox origin.
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; base-uri 'self'; object-src 'none'")
+		// R18-D3: Enforce opaque-origin CSP sandbox (strictly NO allow-same-origin) when served on main origin
+		// so Mini Apps cannot read main-origin localStorage (fdb_token, fdb_admin_session_v3) or window.parent.document.
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals; base-uri 'self'; object-src 'none'")
 	}
 
 	if !willRewriteBody {

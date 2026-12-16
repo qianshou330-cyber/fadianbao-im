@@ -515,6 +515,10 @@ func (s *Server) handleAddWallpaper(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "url is required")
 		return
 	}
+	if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", req.URL); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
 	wp := &models.UserWallpaper{
 		UserUID: claims.UID,
 		Slug:    strings.TrimSpace(req.Slug),
@@ -557,6 +561,12 @@ func (s *Server) handleSetContactCustomPhoto(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	photoURL := strings.TrimSpace(req.PhotoURL)
+	if photoURL != "" {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", photoURL); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+	}
 	if err := s.store.SetContactCustomPhoto(r.Context(), claims.UID, peerUID, photoURL); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

@@ -486,6 +486,32 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 		action = &tg.MessageActionChatAddUser{Users: addedIDs}
 	case "screenshot_taken":
 		action = &tg.MessageActionScreenshotTaken{}
+	case "chat_edit_photo":
+		var photo tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
+		avatarURLStr, _ := payload["avatar_url"].(string)
+		videoFID, _ := payload["video_file_id"].(string)
+		videoFID = strings.TrimSpace(videoFID)
+		fid := firstNonEmptyString(payload["file_id"], extractMediaFileIDFromURL(avatarURLStr), videoFID)
+		if fid != "" {
+			w, h := int(asFloat(payload["width"])), int(asFloat(payload["height"]))
+			if w <= 0 || h <= 0 {
+				w, h = g.getMediaDims(fid)
+			}
+			ph := g.buildAvatarPhotoForDC(g.idMap.FileID(fid), audit.CreatedAt, w, h, int(asFloat(payload["size_bytes"])), g.dcFromCtx(ctx))
+			if videoFID == "" {
+				if mf, err := g.getMediaFileCached(ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
+					videoFID = mf.FileID
+				}
+			}
+			emojiMarkup, _ := payload["video_emoji_markup"].(string)
+			if vs := g.buildAvatarVideoSizes(ctx, videoFID, asFloat(payload["video_start_ts"]), emojiMarkup); len(vs) > 0 {
+				ph.SetVideoSizes(vs)
+			}
+			photo = ph
+		}
+		action = &tg.MessageActionChatEditPhoto{Photo: photo}
+	case "chat_delete_photo":
+		action = &tg.MessageActionChatDeletePhoto{}
 	default:
 		text := firstNonEmptyString(payload["text"], payload["title"])
 		if text == "" {

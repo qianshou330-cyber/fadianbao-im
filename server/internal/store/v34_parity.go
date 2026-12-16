@@ -45,6 +45,8 @@ func matchesMediaFilter(m *models.AuditMessage, filter string) bool {
 		return m.MsgType == models.MsgTypeVideoNote
 	case "link", "links":
 		return strings.Contains(low, "http://") || strings.Contains(low, "https://") || m.LinkPreviewJSON != ""
+	case "chat_photos":
+		return m.MsgType == models.MsgTypeService && strings.Contains(low, `"service_action":"chat_edit_photo"`)
 	default:
 		return true
 	}
@@ -1231,6 +1233,8 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		conds = append(conds, fmt.Sprintf("msg_type = %d", models.MsgTypeVideoNote))
 	case "link", "links":
 		conds = append(conds, "(payload_json ILIKE '%http://%' OR payload_json ILIKE '%https://%' OR link_preview_json <> '')")
+	case "chat_photos":
+		conds = append(conds, fmt.Sprintf(`(msg_type = %d AND LOWER(payload_json) LIKE '%%"service_action":"chat_edit_photo"%%')`, models.MsgTypeService))
 	}
 
 	whereSQL := strings.Join(conds, " AND ")

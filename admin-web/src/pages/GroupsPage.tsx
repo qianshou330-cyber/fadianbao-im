@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { AdminApiClient, AdminGroup, AnnouncementChannel } from '../api';
 import ConfirmActionModal from '../components/ConfirmActionModal';
+import { isImeEvent } from '../ime';
 
 type GroupKindFilter = 'all' | 'group' | 'forum' | 'channel';
 
@@ -318,7 +319,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
             value={announceText}
             onChange={(e) => setAnnounceText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (!isImeEvent(e) && e.key === 'Enter') {
                 e.preventDefault();
               }
             }}

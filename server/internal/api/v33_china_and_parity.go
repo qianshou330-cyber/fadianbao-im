@@ -132,7 +132,7 @@ func (s *Server) handleChannelBootstrap(w http.ResponseWriter, r *http.Request) 
 	}
 
 	channelKey := auditChannelKey(claims.UID, targetID, chType)
-	msgs, err := s.store.ListChannelMessagesKeyset(r.Context(), channelKey, chType, nil, nil, limit)
+	msgs, err := s.store.ListChannelMessagesKeysetForViewer(r.Context(), claims.UID, channelKey, chType, nil, nil, limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -160,6 +160,7 @@ func (s *Server) handleChannelBootstrap(w http.ResponseWriter, r *http.Request) 
 		"pins":               pins,
 		"scheduled":          sched,
 		"anti_recall_policy": settings.AntiRecallPolicy,
+		"anti_recall_mode":   models.EffectiveAntiRecallMode(settings),
 	})
 }
 
@@ -199,6 +200,9 @@ func (s *Server) handleSetGroupAdmin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "目标成员不在群组内")
 		return
 	}
+	if updated, uErr := s.store.GetGroup(r.Context(), gid); uErr == nil && updated != nil {
+		s.broadcastGroupUpdated(r.Context(), updated)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": role, "admin_rights": req.AdminRights})
 }
 
@@ -226,6 +230,11 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 		return
 	}
 	updated, _ := s.store.GetGroup(r.Context(), gid)
+	if updated != nil {
+		s.hydrateGroupMedia(updated)
+		s.broadcastGroupUpdated(r.Context(), updated)
+		s.attachGroupViewerRights(r.Context(), updated, claims.UID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 
@@ -718,6 +727,22 @@ func (s *Server) handleSaveGIF(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "url is required")
 		return
 	}
+	if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", req.URL); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
+	if strings.TrimSpace(req.ThumbURL) != "" {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", req.ThumbURL); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+	}
+	if mf, mErr := s.store.GetMediaFile(r.Context(), strings.TrimSpace(req.GifID)); mErr == nil && mf != nil {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, req.GifID, ""); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+	}
 	if req.MimeType == "" {
 		req.MimeType = "image/gif"
 	}
@@ -966,6 +991,9 @@ func (s *Server) handleListProfilePhotos(w http.ResponseWriter, r *http.Request)
 		if photos[i].URL != "" {
 			photos[i].URL = s.SignMediaURLIfLocal(photos[i].URL)
 		}
+		if photos[i].VideoFileID != "" {
+			photos[i].VideoURL = s.SignMediaURL(photos[i].VideoFileID, "")
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"photos": photos})
 }
@@ -992,6 +1020,18 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if strings.TrimSpace(req.URL) != "" {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", req.URL); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+	}
+	if strings.TrimSpace(req.VideoFileID) != "" || strings.TrimSpace(req.AvatarVideoURL) != "" {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, req.VideoFileID, req.AvatarVideoURL); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
 	}
 	videoFileID := strings.TrimSpace(req.VideoFileID)
 	if videoFileID == "" && strings.TrimSpace(req.AvatarVideoURL) != "" {
@@ -1038,6 +1078,9 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	phOut := *ph
 	phOut.URL = s.SignMediaURLIfLocal(phOut.URL)
+	if phOut.VideoFileID != "" {
+		phOut.VideoURL = s.SignMediaURL(phOut.VideoFileID, "")
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"photo": &phOut})
 }
 
@@ -1066,11 +1109,14 @@ func (s *Server) handleSetPrimaryProfilePhoto(w http.ResponseWriter, r *http.Req
 	resp := map[string]any{"ok": true, "avatar_url": s.SignMediaURLIfLocal(url)}
 	if freshUser != nil {
 		resp["user"] = freshUser
-		if freshUser.HasVideoAvatar {
-			resp["avatar_video_url"] = freshUser.AvatarVideoURL
-			resp["video_file_id"] = freshUser.VideoFileID
-			resp["has_video_avatar"] = true
+		if resp["avatar_url"] == "" && freshUser.AvatarURL != "" {
+			resp["avatar_url"] = freshUser.AvatarURL
 		}
+		resp["avatar_photo_id"] = freshUser.AvatarPhotoID
+		resp["video_file_id"] = freshUser.VideoFileID
+		resp["avatar_video_url"] = freshUser.AvatarVideoURL
+		resp["video_start_ts"] = freshUser.VideoStartTS
+		resp["has_video_avatar"] = freshUser.HasVideoAvatar
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1100,6 +1146,14 @@ func (s *Server) handleDeleteProfilePhoto(w http.ResponseWriter, r *http.Request
 	resp := map[string]any{"ok": true, "avatar_url": s.SignMediaURLIfLocal(nextAvatar)}
 	if freshUser != nil {
 		resp["user"] = freshUser
+		if resp["avatar_url"] == "" && freshUser.AvatarURL != "" {
+			resp["avatar_url"] = freshUser.AvatarURL
+		}
+		resp["avatar_photo_id"] = freshUser.AvatarPhotoID
+		resp["video_file_id"] = freshUser.VideoFileID
+		resp["avatar_video_url"] = freshUser.AvatarVideoURL
+		resp["video_start_ts"] = freshUser.VideoStartTS
+		resp["has_video_avatar"] = freshUser.HasVideoAvatar
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

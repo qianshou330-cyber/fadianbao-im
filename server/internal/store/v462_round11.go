@@ -272,6 +272,8 @@ func matchesSearchFilterKind(m models.AuditMessage, kind string, pinnedSet map[s
 	case "pinned":
 		_, ok := pinnedSet[m.MessageID]
 		return ok
+	case "chat_photos":
+		return m.MsgType == models.MsgTypeService && strings.Contains(strings.ToLower(m.PayloadJSON), `"service_action":"chat_edit_photo"`)
 	default:
 		return true
 	}
@@ -590,6 +592,8 @@ func (s *PostgresStore) SearchChannelMessagesByFilter(ctx context.Context, q mod
 			EXISTS (SELECT 1 FROM channel_pins cp WHERE cp.channel_id = $1 AND cp.channel_type = $2 AND cp.message_id = m.message_id)
 			OR EXISTS (SELECT 1 FROM pinned_messages pm WHERE pm.channel_id = $1 AND pm.channel_type = $2 AND pm.message_id = m.message_id)
 		)`)
+	case "chat_photos":
+		conds = append(conds, fmt.Sprintf(`(m.msg_type = %d AND LOWER(m.payload_json) LIKE '%%"service_action":"chat_edit_photo"%%')`, models.MsgTypeService))
 	}
 
 	baseWhere := strings.Join(conds, " AND ")

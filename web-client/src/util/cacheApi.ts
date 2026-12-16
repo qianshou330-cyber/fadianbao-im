@@ -98,17 +98,19 @@ async function fetchFromCache(
     }
 
     const contentType = response.headers.get('Content-Type');
+    const isVideoAvatarKey = isVideoAvatarCacheKey(key);
 
     switch (type) {
       case Type.Text:
         return await response.text();
       case Type.Blob: {
         const lowerCt = (contentType || '').toLowerCase();
-        // Reject dirty HTML WAF/challenge pages or deprecated text avatars from CacheStorage
+        // Reject dirty HTML WAF/challenge pages, deprecated text avatars, or static image/* poisoned under video avatar keys
         if (
           lowerCt.includes('text/html')
           || lowerCt.includes('application/xhtml+xml')
           || (key.startsWith('avatar') && lowerCt.startsWith('text'))
+          || (isVideoAvatarKey && lowerCt.startsWith('image/'))
         ) {
           void cache.delete(request);
           return undefined;
@@ -119,13 +121,24 @@ async function fetchFromCache(
           void cache.delete(request);
           return undefined;
         }
+        const rawBlobType = (rawBlob.type || '').toLowerCase();
+        if (isVideoAvatarKey && (rawBlobType.startsWith('image/') || await hasRasterImageMagicBytes(rawBlob))) {
+          void cache.delete(request);
+          return undefined;
+        }
         // Entries saved before the allowlist may hold a scriptable type
         return new Blob([rawBlob], { type: getSafeMimeType(contentType || rawBlob.type || '') });
       }
       case Type.Json:
         return await response.json();
-      case Type.ArrayBuffer:
+      case Type.ArrayBuffer: {
+        const lowerCt = (contentType || '').toLowerCase();
+        if (isVideoAvatarKey && lowerCt.startsWith('image/')) {
+          void cache.delete(request);
+          return undefined;
+        }
         return await response.arrayBuffer();
+      }
       default:
         return undefined;
     }
@@ -158,13 +171,26 @@ async function saveToCache(
   data: AnyLiteral | Blob | ArrayBuffer | string,
 ) {
   try {
+    const isVideoAvatarKey = isVideoAvatarCacheKey(key);
     if (data instanceof Blob) {
       const lowerType = (data.type || '').toLowerCase();
-      if (data.size === 0 || lowerType.includes('text/html') || lowerType.includes('application/xhtml+xml')) {
+      if (
+        data.size === 0
+        || lowerType.includes('text/html')
+        || lowerType.includes('application/xhtml+xml')
+        || (isVideoAvatarKey && (lowerType.startsWith('image/') || await hasRasterImageMagicBytes(data)))
+      ) {
         return false;
       }
-    } else if (data instanceof ArrayBuffer && data.byteLength === 0) {
-      return false;
+    } else if (data instanceof Response) {
+      const lowerRespCt = (data.headers.get('Content-Type') || '').toLowerCase();
+      if (isVideoAvatarKey && lowerRespCt.startsWith('image/')) {
+        return false;
+      }
+    } else if (data instanceof ArrayBuffer) {
+      if (data.byteLength === 0 || (isVideoAvatarKey && hasRasterImageMagicHeader(new Uint8Array(data, 0, Math.min(12, data.byteLength))))) {
+        return false;
+      }
     }
     const cacheData = typeof data === 'string' || data instanceof Blob || data instanceof ArrayBuffer
       ? data
@@ -305,6 +331,39 @@ async function getAccountScopedCacheNames(cacheName: string) {
 function buildCacheRequest(key: string) {
   // Encoded as one path segment, so `:` and bot-supplied `../` cannot make keys collide
   return new Request(new URL(encodeURIComponent(key), CACHE_KEY_BASE));
+}
+
+function isVideoAvatarCacheKey(key: string): boolean {
+  return /[?&]size=(?:u|p)(?:&|$)/i.test(key);
+}
+
+function hasRasterImageMagicHeader(bytes: Uint8Array): boolean {
+  if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
+    return true; // JPEG
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+    return true; // PNG
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return true; // GIF
+  }
+  if (
+    bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return true; // WebP
+  }
+  return false;
+}
+
+async function hasRasterImageMagicBytes(blob: Blob): Promise<boolean> {
+  try {
+    const head = await blob.slice(0, 12).arrayBuffer();
+    return hasRasterImageMagicHeader(new Uint8Array(head));
+  } catch {
+    return false;
+  }
 }
 
 function isPasscodeProtectedCache(cacheName: string) {

@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.8';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.9';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.8：新增移动端 1v1 普通私聊截屏双向实时提醒（管理员截屏静默、防抹证禁删、后台热控开关）、全仓 5 项 P0 越权与 6 项 P1 通信/安全根治、Web 动态编辑/转发/举报/亲密好友/黑名单与隐藏闭环及管理后台分页竞态修复',
+          changelog: 'v4.6.9：全链路根治动态头像点击变静态（触屏与服务消息视频头像、防缓存污染、真实头像 ID 与群动态头像相册）、Mini App 同源严格沙箱隔离、草稿/拉黑/GIF/贴纸与群管理权限实时同步、音视频 CDN 故障切换与鉴权回退及品牌文案净化',
         }, null, 2),
       });
     },

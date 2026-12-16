@@ -233,13 +233,26 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isCallerSuperAdmin := claims != nil && claims.Role == models.RoleSuperAdmin
+	isSelf := claims != nil && claims.UID == target.UID
 	if target.Role == models.RoleSuperAdmin && !isCallerSuperAdmin {
 		writeErr(w, http.StatusForbidden, "仅超级管理员可修改超级管理员账号")
 		return
 	}
-	if req.Role != nil && *req.Role == models.RoleSuperAdmin && !isCallerSuperAdmin {
-		writeErr(w, http.StatusForbidden, "仅超级管理员可授予超级管理员角色")
-		return
+	if target.Role == models.RoleAdmin && !isCallerSuperAdmin {
+		if !isSelf {
+			writeErr(w, http.StatusForbidden, "仅超级管理员可修改其他管理员账号")
+			return
+		}
+		if req.Role != nil || req.Status != nil || len(req.MutedUntil) > 0 {
+			writeErr(w, http.StatusForbidden, "普通管理员不可修改自身角色或封禁状态")
+			return
+		}
+	}
+	if req.Role != nil && !isCallerSuperAdmin {
+		if *req.Role == models.RoleSuperAdmin || *req.Role == models.RoleAdmin || target.Role == models.RoleAdmin {
+			writeErr(w, http.StatusForbidden, "仅超级管理员可授予或撤销管理员角色")
+			return
+		}
 	}
 	if req.Status != nil {
 		st := strings.TrimSpace(*req.Status)
@@ -456,8 +469,13 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "不能删除官方系统服务通知账号")
 		return
 	}
+	isCallerSuperAdmin := claims != nil && claims.Role == models.RoleSuperAdmin
 	if target.Role == models.RoleSuperAdmin {
 		writeErr(w, http.StatusForbidden, "不能删除超级管理员账号")
+		return
+	}
+	if target.Role == models.RoleAdmin && !isCallerSuperAdmin {
+		writeErr(w, http.StatusForbidden, "仅超级管理员可删除管理员账号")
 		return
 	}
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
@@ -474,10 +492,16 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminKickUser(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	isCallerSuperAdmin := claims != nil && claims.Role == models.RoleSuperAdmin
 	uid := strings.TrimSpace(chi.URLParam(r, "uid"))
 	target, _ := s.store.GetUserByUID(r.Context(), uid)
 	if models.IsSystemUser(uid, "") || (target != nil && (target.Role == models.RoleSuperAdmin || models.IsSystemUser(target.UID, target.Role))) {
 		writeErr(w, http.StatusForbidden, "不能强制踢出超级管理员或系统官方账号")
+		return
+	}
+	if target != nil && target.Role == models.RoleAdmin && !isCallerSuperAdmin {
+		writeErr(w, http.StatusForbidden, "仅超级管理员可强制踢出其他管理员账号")
 		return
 	}
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
@@ -620,7 +644,7 @@ func (s *Server) handleAdminSystemAnnouncement(w http.ResponseWriter, r *http.Re
 		}
 		for _, g := range targets {
 			msgID := "sys_" + randomHex(8)
-			payloadBytes, _ := json.Marshal(map[string]any{
+			msgMap := map[string]any{
 				"message_id": msgID,
 				"from_uid":   claims.UID,
 				"from_name":  "系统公告",
@@ -628,15 +652,23 @@ func (s *Server) handleAdminSystemAnnouncement(w http.ResponseWriter, r *http.Re
 				"msg_type":   models.MsgTypeText,
 				"text":       "[官方系统公告] " + strings.TrimSpace(req.Text),
 				"created_at": time.Now().UTC().Format(time.RFC3339),
-			})
-			_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+			}
+			payloadBytes, _ := json.Marshal(msgMap)
+			auditMsg := &models.AuditMessage{
 				MessageID:   msgID,
 				ChannelID:   g.GroupID,
 				ChannelType: models.ChannelTypeGroup,
 				FromUID:     claims.UID,
 				MsgType:     models.MsgTypeText,
 				PayloadJSON: string(payloadBytes),
-			})
+			}
+			_ = s.store.SaveAuditMessage(r.Context(), auditMsg)
+			if auditMsg.TGMsgID > 0 {
+				msgMap["tg_msg_id"] = auditMsg.TGMsgID
+				if updatedBytes, mErr := json.Marshal(msgMap); mErr == nil {
+					payloadBytes = updatedBytes
+				}
+			}
 			_ = s.hub.SendMessage(r.Context(), claims.UID, g.GroupID, models.ChannelTypeGroup, payloadBytes)
 			sentGroups++
 		}

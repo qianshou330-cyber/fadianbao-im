@@ -1081,7 +1081,7 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 	w.Header().Del("X-Frame-Options")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	if !s.isMiniAppSandboxOrigin(r) {
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; base-uri 'self'; object-src 'none'")
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals; base-uri 'self'; object-src 'none'")
 	} else {
 		w.Header().Del("Content-Security-Policy")
 	}

@@ -1,6 +1,7 @@
 // Maps FaDianBao Go v3.4 DTOs into official Telegram Web A Api* types
 import type {
   ApiChat,
+  ApiChatAdminRights,
   ApiChatBannedRights,
   ApiChatFullInfo,
   ApiChatMember,
@@ -213,6 +214,19 @@ export function buildVersionedAvatarId(
   return `${prefix}_${tgId}_${suffix}`;
 }
 
+export function resolveAvatarPhotoId(
+  prefix: 'av' | 'gav',
+  tgId: string,
+  serverPhotoId?: string,
+  avatarUrl?: string,
+  videoAvatarUrl?: string,
+): string | undefined {
+  if (!avatarUrl && !videoAvatarUrl) return undefined;
+  const cleanServerId = String(serverPhotoId || '').trim();
+  if (cleanServerId) return cleanServerId;
+  return buildVersionedAvatarId(prefix, tgId, avatarUrl || videoAvatarUrl, videoAvatarUrl);
+}
+
 export function isVideoAvatarUrl(url?: string): boolean {
   if (!url) return false;
   const clean = url.split('?')[0].toLowerCase();
@@ -242,20 +256,19 @@ export function registerAvatarUrls(
 ) {
   if (!avatarPhotoId || (!avatarUrl && !avatarVideoUrl)) return;
   const rawVideoUrl = avatarVideoUrl || (isVideoAvatarUrl(avatarUrl) ? avatarUrl : undefined);
-  const resolvedImage = avatarUrl ? resolveMediaUrl(avatarUrl) : '';
+  const resolvedImage = avatarUrl && !isVideoAvatarUrl(avatarUrl) ? resolveMediaUrl(avatarUrl) : '';
   const resolvedVideo = rawVideoUrl ? resolveMediaUrl(rawVideoUrl) : '';
-  const coverUrl = resolvedImage || resolvedVideo;
 
-  if (coverUrl) {
-    registerMediaUrl(`avatar${tgId}?${avatarPhotoId}`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`profile${tgId}?${avatarPhotoId}`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`avatar${tgId}`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`avatar${tgId}?size=big`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`profile${tgId}`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`photo${avatarPhotoId}`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`photo${avatarPhotoId}?size=c`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`photo${avatarPhotoId}?size=x`, coverUrl, 'image/jpeg');
-    registerMediaUrl(`photo${avatarPhotoId}?size=m`, coverUrl, 'image/jpeg');
+  if (resolvedImage) {
+    registerMediaUrl(`avatar${tgId}?${avatarPhotoId}`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`profile${tgId}?${avatarPhotoId}`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`avatar${tgId}`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`avatar${tgId}?size=big`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`profile${tgId}`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=c`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=x`, resolvedImage, 'image/jpeg');
+    registerMediaUrl(`photo${avatarPhotoId}?size=m`, resolvedImage, 'image/jpeg');
   }
   if (resolvedVideo) {
     const videoMime = resolvedVideo.split('?')[0].toLowerCase().endsWith('.webm')
@@ -519,7 +532,13 @@ export function mapGoUserToApiUser(
     ? (u.nickname || '发电报 服务通知').trim()
     : (rawRemark || (u.nickname || u.username || u.uid).trim());
   const videoAvatarUrl = resolveVideoAvatarUrl(u.avatar_video_url, u.video_file_id, u.avatar_url);
-  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl, videoAvatarUrl);
+  const avatarPhotoId = resolveAvatarPhotoId(
+    'av',
+    tgId,
+    u.avatar_photo_id,
+    u.avatar_url || videoAvatarUrl,
+    videoAvatarUrl,
+  );
   if (avatarPhotoId && (u.avatar_url || videoAvatarUrl)) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url, videoAvatarUrl);
   }
@@ -640,7 +659,13 @@ export function mapGoUserToPrivateChat(
   const tgId = goUserIdToTgId(u.uid, u.fdb_id);
   const isSelf = !isServiceNotice && Boolean(currentUid && u.uid === currentUid);
   const videoAvatarUrl = resolveVideoAvatarUrl(u.avatar_video_url, u.video_file_id, u.avatar_url);
-  const avatarPhotoId = buildVersionedAvatarId('av', tgId, u.avatar_url || videoAvatarUrl, videoAvatarUrl);
+  const avatarPhotoId = resolveAvatarPhotoId(
+    'av',
+    tgId,
+    u.avatar_photo_id,
+    u.avatar_url || videoAvatarUrl,
+    videoAvatarUrl,
+  );
   if (avatarPhotoId && (u.avatar_url || videoAvatarUrl)) {
     registerAvatarUrls(tgId, avatarPhotoId, u.avatar_url, videoAvatarUrl);
   }
@@ -779,19 +804,96 @@ export function parseServerBannedRights(
   return rights;
 }
 
+export function parseServerAdminRights(raw: unknown): ApiChatAdminRights | undefined {
+  let obj: Record<string, any> | undefined;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, any>;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, any>;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  if (!obj) return undefined;
+
+  const pick = (snake: string, camel: string) => Boolean(obj?.[snake] ?? obj?.[camel]);
+  const rights: ApiChatAdminRights = {};
+  if (pick('change_info', 'changeInfo')) rights.changeInfo = true;
+  if (pick('post_messages', 'postMessages')) rights.postMessages = true;
+  if (pick('edit_messages', 'editMessages')) rights.editMessages = true;
+  if (pick('delete_messages', 'deleteMessages')) rights.deleteMessages = true;
+  if (pick('ban_users', 'banUsers')) rights.banUsers = true;
+  if (pick('invite_users', 'inviteUsers')) rights.inviteUsers = true;
+  if (pick('pin_messages', 'pinMessages')) rights.pinMessages = true;
+  if (pick('add_admins', 'addAdmins')) rights.addAdmins = true;
+  if (pick('anonymous', 'anonymous')) rights.anonymous = true;
+  if (pick('manage_call', 'manageCall')) rights.manageCall = true;
+  if (pick('manage_topics', 'manageTopics')) rights.manageTopics = true;
+  if (pick('post_stories', 'postStories')) rights.postStories = true;
+  if (pick('edit_stories', 'editStories')) rights.editStories = true;
+  if (pick('delete_stories', 'deleteStories')) rights.deleteStories = true;
+  if (pick('manage_direct_messages', 'manageDirectMessages')) rights.manageDirectMessages = true;
+  if (pick('manage_ranks', 'manageRanks')) rights.manageRanks = true;
+  if (pick('other', 'other')) rights.other = true;
+
+  return Object.keys(rights).length > 0 ? rights : undefined;
+}
+
+const FULL_GROUP_ADMIN_RIGHTS: ApiChatAdminRights = {
+  changeInfo: true,
+  postMessages: true,
+  editMessages: true,
+  deleteMessages: true,
+  banUsers: true,
+  inviteUsers: true,
+  pinMessages: true,
+  addAdmins: true,
+  manageTopics: true,
+  manageCall: true,
+};
+
+const DEFAULT_DELEGATED_ADMIN_RIGHTS: ApiChatAdminRights = {
+  changeInfo: true,
+  postMessages: true,
+  editMessages: true,
+  deleteMessages: true,
+  banUsers: true,
+  inviteUsers: true,
+  pinMessages: true,
+  manageTopics: true,
+  manageCall: true,
+};
+
 export function mapGoGroupToApiChat(
   g: GoGroup,
   currentUid?: string,
   currentUserRole?: string,
 ): { chat: ApiChat; fullInfo: ApiChatFullInfo } {
   const tgId = goGroupIdToTgId(g.group_id);
-  const isOwner = Boolean(currentUid && g.owner_uid === currentUid);
-  const isAdmin = isOwner || currentUserRole === 'admin' || currentUserRole === 'super_admin';
+  const myRole = String(g.my_role || '').trim().toLowerCase();
+  const isOwner = Boolean(currentUid && g.owner_uid === currentUid) || myRole === 'owner';
+  const isSystemAdmin = currentUserRole === 'admin' || currentUserRole === 'super_admin';
+  const parsedMyAdminRights = parseServerAdminRights(g.my_admin_rights ?? g.my_admin_rights_json);
+  const isGroupAdmin = myRole === 'admin' || myRole === 'owner' || Boolean(parsedMyAdminRights);
+  const isAdmin = isOwner || isSystemAdmin || isGroupAdmin;
+  const adminRights: ApiChatAdminRights | undefined = (isOwner || isSystemAdmin)
+    ? { ...FULL_GROUP_ADMIN_RIGHTS }
+    : (isGroupAdmin ? (parsedMyAdminRights || { ...DEFAULT_DELEGATED_ADMIN_RIGHTS }) : undefined);
   const kind = g.kind || 'group';
   const isChannel = kind === 'channel';
   const isForum = kind === 'forum';
   const videoAvatarUrl = resolveVideoAvatarUrl(g.avatar_video_url, g.video_file_id, g.avatar_url);
-  const avatarPhotoId = buildVersionedAvatarId('gav', tgId, g.avatar_url || videoAvatarUrl, videoAvatarUrl);
+  const avatarPhotoId = resolveAvatarPhotoId(
+    'gav',
+    tgId,
+    g.avatar_photo_id,
+    g.avatar_url || videoAvatarUrl,
+    videoAvatarUrl,
+  );
   if (avatarPhotoId && (g.avatar_url || videoAvatarUrl)) {
     registerAvatarUrls(tgId, avatarPhotoId, g.avatar_url, videoAvatarUrl);
   }
@@ -809,7 +911,7 @@ export function mapGoGroupToApiChat(
     g.default_banned_rights ?? g.default_banned_rights_json,
     g.is_muted_all,
   );
-  const currentUserBannedRights = !isOwner
+  const currentUserBannedRights = !isAdmin
     ? parseServerBannedRights(
       g.my_banned_rights ?? g.my_banned_rights_json,
       g.my_is_muted,
@@ -831,17 +933,7 @@ export function mapGoGroupToApiChat(
     isProtected: g.protect_content || undefined,
     isListed: true,
     isOwner: isOwner || undefined,
-    adminRights: isAdmin ? {
-      changeInfo: true,
-      postMessages: true,
-      editMessages: true,
-      deleteMessages: true,
-      banUsers: true,
-      inviteUsers: true,
-      pinMessages: true,
-      manageTopics: true,
-      manageCall: true,
-    } : undefined,
+    adminRights,
     defaultBannedRights,
     currentUserBannedRights,
     usernames: pubUser ? [{ username: pubUser, isActive: true, isEditable: isAdmin }] : undefined,

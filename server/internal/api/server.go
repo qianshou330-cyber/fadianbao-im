@@ -65,6 +65,7 @@ type Server struct {
 	mtprotoOnlineFn               func() int
 	mtprotoUserOnlineFn           func(uid string) bool
 	mtprotoActiveSessionFn        func(uid string) bool
+	mtprotoActiveIOSFn            func(uid string) bool
 	mtprotoUserIDFn               func(ctx context.Context, uid string) int64
 	mtprotoGroupIDFn              func(ctx context.Context, gid string) int64
 	mtprotoWSHandler              http.HandlerFunc
@@ -1573,6 +1574,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	payloadKind, _ := req.Payload["kind"].(string)
 	payloadFileID, _ := req.Payload["file_id"].(string)
 	payloadBuiltinGIF, _ := req.Payload["builtin_gif_id"].(string)
+	if code, errMsg := s.authorizePayloadMediaRefs(r.Context(), claims, req.Payload); code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
 	var attachedMF *models.MediaFile
 	if strings.TrimSpace(payloadFileID) != "" {
 		if mf, err := s.store.GetMediaFile(r.Context(), strings.TrimSpace(payloadFileID)); err == nil && mf != nil {
@@ -2073,9 +2078,24 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	settings, _ := s.store.GetSettings(r.Context())
 	mode := models.EffectiveAntiRecallMode(settings)
 	isSysAdmin := models.IsAdminRole(claims.Role)
-	isGroupMgr := false
+	isGroupMember := true
+	canGroupAdminDelete := false
 	if orig.ChannelType == models.ChannelTypeGroup {
-		isGroupMgr = s.store.IsGroupAdminOrOwner(r.Context(), orig.ChannelID, claims.UID)
+		isGroupMember = isSysAdmin || s.store.IsGroupMember(r.Context(), orig.ChannelID, claims.UID)
+		if isGroupMember {
+			if grp, gErr := s.store.GetGroup(r.Context(), orig.ChannelID); gErr == nil && grp != nil && grp.OwnerUID == claims.UID {
+				canGroupAdminDelete = true
+			} else if info, mErr := s.store.GetGroupMemberInfo(r.Context(), orig.ChannelID, claims.UID); mErr == nil && info != nil {
+				if info.Role == "owner" {
+					canGroupAdminDelete = true
+				} else if info.Role == "admin" {
+					// Honor granular delete_messages right (preserve default true for legacy empty AdminRights maps).
+					if len(info.AdminRights) == 0 || info.AdminRights["delete_messages"] {
+						canGroupAdminDelete = true
+					}
+				}
+			}
+		}
 	}
 	wantRevoke := req.Revoke == nil || *req.Revoke
 
@@ -2088,7 +2108,7 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	// Local-only delete (!revoke): permitted for BOTH private and group participants without affecting other members.
 	if !wantRevoke {
 		if orig.ChannelType == models.ChannelTypeGroup {
-			if !isSysAdmin && !s.store.IsGroupMember(r.Context(), orig.ChannelID, claims.UID) {
+			if !isGroupMember {
 				writeErr(w, http.StatusForbidden, "无权删除此消息")
 				return
 			}
@@ -2142,12 +2162,17 @@ func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_message_recall") {
 		return
 	}
+	// P1-SEC-5: Kicked/former group members cannot recall historical group messages (unless system admin).
+	if orig.ChannelType == models.ChannelTypeGroup && !isGroupMember {
+		writeErr(w, http.StatusForbidden, "您已不在该群组中，无权撤回群消息")
+		return
+	}
 	// Round 10 Problem 7: in hide_member_revoke mode, strictly block non-admin revoke=true and group deletes.
-	if mode == models.AntiRecallModeHideMemberRevoke && !isSysAdmin && !isGroupMgr {
+	if mode == models.AntiRecallModeHideMemberRevoke && !isSysAdmin && !canGroupAdminDelete {
 		writeErr(w, http.StatusForbidden, "当前防撤回策略禁止普通成员撤回或双向删除消息")
 		return
 	}
-	canRecall := orig.FromUID == claims.UID || isSysAdmin || isGroupMgr
+	canRecall := orig.FromUID == claims.UID || isSysAdmin || canGroupAdminDelete
 	if !canRecall {
 		writeErr(w, http.StatusForbidden, "无权撤回此消息")
 		return
@@ -2448,7 +2473,7 @@ func (s *Server) handleMessageHistory(w http.ResponseWriter, r *http.Request) {
 	} else if topicID != "" && uint8(chTypeInt) == models.ChannelTypeGroup {
 		aliases := normalizeTopicAliasesREST(topicID)
 		includeUntagged := isGeneralTopicIDREST(topicID)
-		msgs, err = s.store.ListChannelMessagesByTopicKeyset(r.Context(), auditKey, uint8(chTypeInt), topicID, aliases, includeUntagged, beforeTS, afterTS, limit)
+		msgs, err = s.store.ListChannelMessagesByTopicKeysetForViewer(r.Context(), claims.UID, auditKey, uint8(chTypeInt), topicID, aliases, includeUntagged, beforeTS, afterTS, limit)
 	} else {
 		msgs, err = s.store.ListChannelMessagesKeysetForViewer(r.Context(), claims.UID, auditKey, uint8(chTypeInt), beforeTS, afterTS, limit)
 	}

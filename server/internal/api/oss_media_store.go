@@ -109,6 +109,17 @@ func NewMediaObjectStore(cfg *ossRuntimeConfig, client *http.Client) *MediaObjec
 	}
 }
 
+// NewMediaObjectStoreWithClient constructs a MediaObjectStore with explicit parameters and custom HTTP client.
+func NewMediaObjectStoreWithClient(bucket, region, endpoint, accessKeyID, accessKeySecret string, client *http.Client) *MediaObjectStore {
+	return NewMediaObjectStore(&ossRuntimeConfig{
+		Bucket:          bucket,
+		Region:          region,
+		Endpoint:        endpoint,
+		AccessKeyID:     accessKeyID,
+		AccessKeySecret: accessKeySecret,
+	}, client)
+}
+
 // NewMediaObjectStoreFromEnvFile loads OSS credentials from OSS_SYNC_ENV_FILE; returns nil silently if unconfigured.
 func NewMediaObjectStoreFromEnvFile(envFilePath string) *MediaObjectStore {
 	if strings.TrimSpace(envFilePath) == "" {

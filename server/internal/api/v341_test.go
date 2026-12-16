@@ -79,6 +79,7 @@ func TestV341VoiceSearchDirections(t *testing.T) {
 	_ = st.AddFriend(context.Background(), alice.UID, bob.UID, "")
 
 	sendVoice := func(id string) {
+		_ = st.SaveMediaFile(context.Background(), &models.MediaFile{FileID: "f_" + id, UploaderUID: alice.UID, Kind: "voice", MimeType: "audio/ogg"})
 		rec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
 			"message_id":   id,
 			"channel_id":   bob.UID,
@@ -316,6 +317,7 @@ func TestV341ProfileAndAvatarRealtimeSync(t *testing.T) {
 	checkWS(aliceDev2Ch, "aliceDev2", "NewAlice")
 
 	// 2. Partial PATCH updating ONLY avatar_url MUST NOT wipe bio!
+	_ = st.SaveMediaFile(context.Background(), &models.MediaFile{FileID: "new_avatar_999", UploaderUID: alice.UID, Kind: "avatar", MimeType: "image/jpeg"})
 	rec = doReq(t, srv.Handler(), http.MethodPatch, "/api/v1/account/profile", aliceTok, map[string]any{
 		"avatar_url": "/api/v1/media/new_avatar_999",
 	})

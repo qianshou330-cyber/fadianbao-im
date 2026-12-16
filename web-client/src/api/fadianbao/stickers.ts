@@ -661,6 +661,11 @@ export async function loadRemoteStickerPacks(
   }
 }
 
+export function invalidateRemoteStickerPacksCache(): void {
+  hasLoadedRemote = false;
+  lastLoadedAt = 0;
+}
+
 export function resetRemoteStickerPacks(): void {
   hasLoadedRemote = false;
   lastLoadedAt = 0;

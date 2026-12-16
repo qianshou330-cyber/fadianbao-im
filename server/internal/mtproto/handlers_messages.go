@@ -98,6 +98,8 @@ func messagesFilterToMediaFilter(f tg.MessagesFilterClass) (mediaFilter string, 
 		return "round", false, false
 	case *tg.InputMessagesFilterPinned:
 		return "", true, false
+	case *tg.InputMessagesFilterChatPhotos:
+		return "chat_photos", false, false
 	default:
 		return "", false, true
 	}
@@ -1673,9 +1675,13 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			memberCnt = len(grp.MemberUIDs)
 		}
 		var chatPhoto tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
-		if fid := extractMediaFileIDFromURL(grp.AvatarURL); fid != "" {
+		fid := extractMediaFileIDFromURL(grp.AvatarURL)
+		if fid == "" {
+			fid = strings.TrimSpace(grp.VideoFileID)
+		}
+		if fid != "" {
 			w, h := g.getMediaDims(fid)
-			photo := g.buildPhotoForDC(g.idMap.FileID(fid), grp.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+			photo := g.buildAvatarPhotoForDC(g.idMap.FileID(fid), grp.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
 			videoFID := grp.VideoFileID
 			if videoFID == "" {
 				if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {

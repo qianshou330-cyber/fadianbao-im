@@ -99,14 +99,62 @@ func queryMatchedOnlyByPhone(q string, u *models.User) bool {
 	return models.QueryMatchedOnlyByPhone(q, u)
 }
 
-// attachGroupViewerRights hydrates per-viewer personal mute/banned rights on REST group objects.
+// attachGroupViewerRights hydrates per-viewer role, admin rights, and personal mute/banned rights on REST group objects.
 func (s *Server) attachGroupViewerRights(ctx context.Context, g *models.Group, viewerUID string) {
-	if g == nil || viewerUID == "" || s.store == nil || g.OwnerUID == viewerUID {
+	if g == nil || viewerUID == "" || s.store == nil {
+		return
+	}
+	g.MyIsMuted = false
+	g.MyBannedRights = ""
+	g.MyRole = ""
+	g.MyAdminRights = nil
+
+	fullOwnerRights := func() map[string]bool {
+		return map[string]bool{
+			"change_info":     true,
+			"post_messages":   true,
+			"edit_messages":   true,
+			"delete_messages": true,
+			"ban_users":       true,
+			"invite_users":    true,
+			"pin_messages":    true,
+			"manage_topics":   true,
+			"manage_call":     true,
+			"add_admins":      true,
+		}
+	}
+	if g.OwnerUID == viewerUID {
+		g.MyRole = "owner"
+		g.MyAdminRights = fullOwnerRights()
 		return
 	}
 	info, err := s.store.GetGroupMemberInfo(ctx, g.GroupID, viewerUID)
 	if err != nil || info == nil {
 		return
+	}
+	g.MyRole = info.Role
+	if info.Role == "owner" {
+		g.MyAdminRights = fullOwnerRights()
+	} else if info.Role == "admin" {
+		if len(info.AdminRights) > 0 {
+			cp := make(map[string]bool, len(info.AdminRights))
+			for k, v := range info.AdminRights {
+				cp[k] = v
+			}
+			g.MyAdminRights = cp
+		} else {
+			g.MyAdminRights = map[string]bool{
+				"change_info":     true,
+				"post_messages":   true,
+				"edit_messages":   true,
+				"delete_messages": true,
+				"ban_users":       true,
+				"invite_users":    true,
+				"pin_messages":    true,
+				"manage_topics":   true,
+				"manage_call":     true,
+			}
+		}
 	}
 	if info.BannedUntil != nil && !info.BannedUntil.After(time.Now()) {
 		return

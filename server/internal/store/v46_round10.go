@@ -275,7 +275,11 @@ func (m *MemoryStore) ListChannelMessagesByTGID(_ context.Context, q models.TGHi
 	return out, totalCount, nil
 }
 
-func (m *MemoryStore) ListChannelMessagesByTopicKeyset(_ context.Context, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error) {
+func (m *MemoryStore) ListChannelMessagesByTopicKeyset(ctx context.Context, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error) {
+	return m.ListChannelMessagesByTopicKeysetForViewer(ctx, "", channelID, channelType, topicID, aliases, includeUntagged, beforeTS, afterTS, limit)
+}
+
+func (m *MemoryStore) ListChannelMessagesByTopicKeysetForViewer(_ context.Context, viewerUID, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -293,6 +297,9 @@ func (m *MemoryStore) ListChannelMessagesByTopicKeyset(_ context.Context, channe
 			continue
 		}
 		if afterTS != nil && !msg.CreatedAt.After(*afterTS) {
+			continue
+		}
+		if viewerUID != "" && m.isHiddenForViewerLocked(viewerUID, channelID, msg) {
 			continue
 		}
 		cp := *msg
@@ -1133,6 +1140,10 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 }
 
 func (s *PostgresStore) ListChannelMessagesByTopicKeyset(ctx context.Context, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error) {
+	return s.ListChannelMessagesByTopicKeysetForViewer(ctx, "", channelID, channelType, topicID, aliases, includeUntagged, beforeTS, afterTS, limit)
+}
+
+func (s *PostgresStore) ListChannelMessagesByTopicKeysetForViewer(ctx context.Context, viewerUID, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -1140,6 +1151,14 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeyset(ctx context.Context, ch
 	conds := []string{"m.channel_id = $1", "m.channel_type = $2"}
 	args := []any{channelID, int(channelType)}
 	idx := 3
+	if viewerUID != "" {
+		conds = append(conds,
+			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $%d AND uh.channel_id = $1 AND uh.message_id = m.message_id)", idx),
+			fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $%d AND cw.channel_id = $1), to_timestamp(0))", idx),
+		)
+		args = append(args, viewerUID)
+		idx++
+	}
 	if len(filterSet) > 0 && includeUntagged {
 		conds = append(conds, fmt.Sprintf("(m.topic_id = '' OR m.topic_id = ANY($%d))", idx))
 		args = append(args, filterSet)

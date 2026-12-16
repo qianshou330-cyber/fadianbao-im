@@ -99,6 +99,14 @@ func TestV34FullOfficialParityP0AndP1(t *testing.T) {
 		"channel_id": "g_fdb_test_room", "channel_type": 2, "msg_type": 1,
 		"payload": map[string]any{"type": 1, "text": "季度财务报表链接 https://example.com/q4"},
 	})
+	u1User, _ := st.GetUserByUsername(ctx, "test01")
+	seedU1UID := "u_test01"
+	if u1User != nil {
+		seedU1UID = u1User.UID
+	}
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "f1", UploaderUID: seedU1UID, Kind: "image", MimeType: "image/jpeg"})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "wp1", UploaderUID: seedU1UID, Kind: "wallpaper", MimeType: "image/jpeg"})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "cp1", UploaderUID: seedU1UID, Kind: "avatar", MimeType: "image/jpeg"})
 	reqJSON("POST", "/api/v1/messages/send", tok1, map[string]any{
 		"channel_id": "g_fdb_test_room", "channel_type": 2, "msg_type": 2,
 		"payload": map[string]any{"type": 2, "caption": "架构图照片", "media_url": "/api/v1/media/f1"},

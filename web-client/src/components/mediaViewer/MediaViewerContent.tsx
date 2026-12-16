@@ -97,6 +97,7 @@ const MediaViewerContent = ({
   const isSponsoredMessage = item.type === 'sponsoredMessage';
 
   const {
+    getMediaHash,
     isVideo,
     isPhoto,
     bestImageData,
@@ -109,6 +110,7 @@ const MediaViewerContent = ({
   } = useMediaProps({
     media, isAvatar, origin, delay: withAnimation ? ANIMATION_DURATION : false,
   });
+  const fullMediaHash = getMediaHash(true);
 
   const [, toggleControls] = useControlsSignal();
   const [getCurrentTime] = useCurrentTimeSignal();
@@ -160,6 +162,7 @@ const MediaViewerContent = ({
           <VideoPlayer
             key={media.id}
             url={bestData}
+            mediaHash={fullMediaHash}
             isGif
             posterData={bestImageData}
             posterSize={calculateMediaViewerDimensions(dimensions!, false, true)}
@@ -201,7 +204,7 @@ const MediaViewerContent = ({
   const buttonText = textMessage && 'buttonText' in textMessage ? textMessage.buttonText : undefined;
   const hasFooter = Boolean(textParts || captionParts);
   const mediaDimensions = loadedVideoSize && loadedVideoSize.mediaId === media.id ? loadedVideoSize.size : dimensions;
-  const posterSize = calculateMediaViewerDimensions(mediaDimensions!, hasFooter, isVideo);
+  const posterSize = calculateMediaViewerDimensions(mediaDimensions!, hasFooter, isVideo || isVideoAvatar);
   const isForceMobileVersion = isMobile || shouldForceMobileVersion(posterSize);
 
   return (
@@ -215,6 +218,34 @@ const MediaViewerContent = ({
         !isMobile && !isProtected,
         isProtected,
       )}
+      {isVideoAvatar && (!isActive ? renderVideoPreview(
+        bestImageData,
+        posterSize,
+        !isMobile && !isProtected,
+        isProtected,
+      ) : (
+        <VideoPlayer
+          key={media.id}
+          url={bestData}
+          mediaHash={fullMediaHash}
+          isGif
+          posterData={bestImageData}
+          posterSize={posterSize}
+          loadProgress={loadProgress}
+          fileSize={mediaSize!}
+          isMediaViewerOpen={isOpen && isActive}
+          isProtected={isProtected}
+          noPlay={!isActive}
+          onClose={onClose}
+          isMuted
+          shouldCloseOnClick
+          volume={0}
+          isClickDisabled={isMoving}
+          playbackRate={1}
+          isSponsoredMessage={isSponsoredMessage}
+          handleSponsoredClick={handleSponsoredClick}
+        />
+      ))}
       {isVideo && (!isActive ? renderVideoPreview(
         bestImageData,
         posterSize,
@@ -224,6 +255,7 @@ const MediaViewerContent = ({
         <VideoPlayer
           key={media.id}
           url={bestData}
+          mediaHash={fullMediaHash}
           storyboardInfo={'storyboardInfo' in media ? media.storyboardInfo : undefined}
           isGif={isGif}
           posterData={bestImageData}

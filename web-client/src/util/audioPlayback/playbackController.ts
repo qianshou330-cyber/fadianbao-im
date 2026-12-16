@@ -4,6 +4,11 @@ import type { PlaybackCapabilities, PlaybackMediaType } from '../../types';
 import type { TrackKey } from './mediaPool';
 
 import { PLAYBACK_RATE_FOR_AUDIO_MIN_DURATION } from '../../config';
+import {
+  buildMediaCdnFallbackUrls,
+  recordMediaCdnFailure,
+  recordMediaCdnSuccess,
+} from '../../api/fadianbao/endpointRouter';
 import { hasMessageTtl, isMessageLocal } from '../../global/helpers/messages';
 import {
   selectCanGoNext, selectCanGoPrev, selectCurrentTrackKey, selectPlaybackItem, selectPlaybackMessage,
@@ -51,6 +56,8 @@ let mediaSessionOwner: {
   metadata?: MediaMetadata;
 } | undefined;
 const elementKeys = new WeakMap<HTMLMediaElement, TrackKey>();
+const elementInitialSrc = new WeakMap<HTMLMediaElement, string>();
+const elementTriedUrls = new WeakMap<HTMLMediaElement, Set<string>>();
 let isProgressLoopActive = false;
 
 export function getProgressSignal() {
@@ -101,7 +108,10 @@ export function playTrack(key: TrackKey, src: string, options: {
   elementKeys.set(element, key);
   currentCapabilities = capabilities;
 
-  if (element.getAttribute('src') !== src || element.error) {
+  const isSameLogicalTrack = elementInitialSrc.get(element) === src && Boolean(element.getAttribute('src'));
+  if ((!isSameLogicalTrack && element.getAttribute('src') !== src) || element.error) {
+    elementInitialSrc.set(element, src);
+    elementTriedUrls.set(element, new Set(src ? [src] : []));
     element.src = src;
     element.preload = 'auto';
   }
@@ -465,8 +475,55 @@ function clearStallWatchdog(element: HTMLMediaElement) {
   }
 }
 
+function tryRotateMediaCdnFallback(element: HTMLMediaElement, reason: string): boolean {
+  const currentSrc = element.getAttribute('src') || element.currentSrc || '';
+  if (!currentSrc || !/^https?:\/\//i.test(currentSrc)) return false;
+
+  recordMediaCdnFailure(currentSrc, reason);
+  let tried = elementTriedUrls.get(element);
+  if (!tried) {
+    tried = new Set<string>();
+    elementTriedUrls.set(element, tried);
+  }
+  tried.add(currentSrc);
+
+  const seedSrc = elementInitialSrc.get(element) || currentSrc;
+  const candidates = buildMediaCdnFallbackUrls(seedSrc);
+  const nextUrl = candidates.find((cand) => cand && !tried.has(cand));
+  if (!nextUrl) return false;
+
+  tried.add(nextUrl);
+  const resumeTime = Number.isFinite(element.currentTime) && element.currentTime > 0 ? element.currentTime : 0;
+  const shouldResume = isCurrent(element) && !element.ended;
+  const key = elementKeys.get(element);
+
+  element.src = nextUrl;
+  element.preload = 'auto';
+  element.load();
+
+  if (resumeTime > 0) {
+    const restoreTime = () => {
+      try {
+        if (!Number.isFinite(element.duration) || resumeTime < element.duration) {
+          element.currentTime = resumeTime;
+        }
+      } catch {
+        // Ignore InvalidStateError when media metadata is not yet seekable
+      }
+    };
+    element.addEventListener('loadedmetadata', restoreTime, { once: true });
+  }
+
+  if (shouldResume && key !== undefined) {
+    playElement(key, element);
+  } else if (shouldResume) {
+    safePlay(element);
+  }
+  return true;
+}
+
 function scheduleStallWatchdog(element: HTMLMediaElement) {
-  if (element instanceof HTMLVideoElement || stallWatchdogTimers.has(element)) return;
+  if (stallWatchdogTimers.has(element)) return;
   const stalledAtTime = element.currentTime;
   const timer = window.setTimeout(() => {
     stallWatchdogTimers.delete(element);
@@ -475,9 +532,12 @@ function scheduleStallWatchdog(element: HTMLMediaElement) {
       element.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
       && Math.abs(element.currentTime - stalledAtTime) < 0.05
     ) {
+      if (tryRotateMediaCdnFallback(element, 'media_playback_stalled')) {
+        return;
+      }
       reportClientAnomaly(
         'voice_playback',
-        `Audio playback stalled (type=${state.mediaType || 'audio'}, readyState=${element.readyState})`,
+        `Media playback stalled (type=${state.mediaType || 'audio'}, readyState=${element.readyState})`,
         `audio_player/${state.mediaType || 'audio'}`,
         'P2',
       );
@@ -495,11 +555,14 @@ function bindElement(element: HTMLMediaElement) {
     clearEndWatchdog();
     clearStallWatchdog(element);
     if (!element.getAttribute('src')) return;
+    if (tryRotateMediaCdnFallback(element, 'media_playback_error')) {
+      return;
+    }
     const errCode = element.error?.code;
     const errMsg = element.error?.message || `MEDIA_ERR_${errCode ?? 'UNKNOWN'}`;
     reportClientAnomaly(
       'voice_playback',
-      `Audio playback error (type=${state.mediaType || 'audio'}, code=${errCode ?? 0}): ${errMsg}`,
+      `Media playback error (type=${state.mediaType || 'audio'}, code=${errCode ?? 0}): ${errMsg}`,
       `audio_player/${state.mediaType || 'audio'}`,
       'P1',
     );
@@ -508,10 +571,12 @@ function bindElement(element: HTMLMediaElement) {
 
   element.addEventListener('stalled', () => {
     syncPositionState(element);
-    if (element instanceof HTMLVideoElement) return;
     if (element.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
       clearEndWatchdog();
       clearStallWatchdog(element);
+      if (tryRotateMediaCdnFallback(element, 'media_network_no_source')) {
+        return;
+      }
       resetFailedAudioElement(element);
       return;
     }
@@ -521,6 +586,10 @@ function bindElement(element: HTMLMediaElement) {
 
   element.addEventListener('canplay', () => {
     clearStallWatchdog(element);
+    const activeSrc = element.currentSrc || element.getAttribute('src') || '';
+    if (activeSrc && /^https?:\/\//i.test(activeSrc)) {
+      recordMediaCdnSuccess(activeSrc);
+    }
   });
 
   element.addEventListener('play', () => {
@@ -557,6 +626,10 @@ function bindElement(element: HTMLMediaElement) {
 
   element.addEventListener('playing', () => {
     clearStallWatchdog(element);
+    const activeSrc = element.currentSrc || element.getAttribute('src') || '';
+    if (activeSrc && /^https?:\/\//i.test(activeSrc)) {
+      recordMediaCdnSuccess(activeSrc);
+    }
     syncPositionState(element);
   });
 

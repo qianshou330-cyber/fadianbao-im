@@ -28,6 +28,8 @@ import {
   tgMsgNumToGoId,
 } from './idMap';
 import {
+  buildAvatarApiPhoto,
+  buildVersionedAvatarId,
   isoToUnixSec,
   mapGoAuditMessageToApiMessage,
   mapGoGroupCallToApiGroupCall,
@@ -39,6 +41,7 @@ import {
   mapGoUserToPrivateChat,
   markStoriesHiddenUid,
   numStoryIdToGo,
+  registerAvatarUrls,
   registerMediaUrl,
   setKnownCloseFriends,
   setKnownStoriesHiddenUids,
@@ -758,12 +761,26 @@ export async function dispatchFdbV34Method(
           method: 'POST',
           body: JSON.stringify({ photo_url: uploaded.url }),
         }).catch(() => undefined);
-        const resolved = resolveMediaUrl(uploaded.url);
-        registerMediaUrl(`avatar${user!.id}`, resolved, 'image/jpeg');
-        registerMediaUrl(`avatar${user!.id}?size=big`, resolved, 'image/jpeg');
+        const avatarPhotoId = buildVersionedAvatarId('av', user!.id, uploaded.url) || `av_${user!.id}_${Date.now()}`;
+        registerAvatarUrls(user!.id, avatarPhotoId, uploaded.url);
         const cached = fdbClient.usersByUid.get(targetUid);
-        if (cached) cached.avatar_url = uploaded.url;
-        fdbClient.emit({ '@type': 'updateUser', id: user!.id, user: { avatarPhotoId: `av_${user!.id}` } });
+        if (cached) {
+          cached.avatar_url = uploaded.url;
+          cached.avatar_photo_id = avatarPhotoId;
+        }
+        const profilePhoto = buildAvatarApiPhoto(avatarPhotoId);
+        fdbClient.emit({
+          '@type': 'updateUser',
+          id: user!.id,
+          user: { avatarPhotoId },
+          ...(profilePhoto ? { fullInfo: { profilePhoto } } : {}),
+        });
+        fdbClient.emit({
+          '@type': 'updateChat',
+          id: user!.id,
+          chat: { avatarPhotoId },
+          noTopChatsRequest: true,
+        });
       }
       return { handled: true, value: true };
     }

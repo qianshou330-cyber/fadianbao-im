@@ -1182,6 +1182,22 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	items := normalizeStickerItems(req.Items)
+	for _, it := range items {
+		if strings.TrimSpace(it.MediaURL) != "" {
+			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", it.MediaURL); code != 0 {
+				writeErr(w, code, msg)
+				return
+			}
+		}
+		if strings.TrimSpace(it.ID) != "" {
+			if mf, mErr := s.store.GetMediaFile(r.Context(), strings.TrimSpace(it.ID)); mErr == nil && mf != nil {
+				if _, code, msg := s.authorizeMediaRef(r.Context(), claims, it.ID, ""); code != 0 {
+					writeErr(w, code, msg)
+					return
+				}
+			}
+		}
+	}
 	if req.AppendItems && existingPack != nil {
 		items = append(append([]models.StickerItem(nil), existingPack.Items...), items...)
 	}

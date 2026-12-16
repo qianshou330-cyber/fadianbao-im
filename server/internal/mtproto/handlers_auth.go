@@ -1097,7 +1097,7 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	}
 	_, rawDevModel, sysVer, appVer, rawPlat, _, _ := r.session.getClientMeta()
 	devModel, plat := api.SanitizeDeviceDisplay(rawDevModel, sysVer, rawPlat)
-	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" || appVer == "4.6.4" || appVer == "4.6.5" {
+	if appVer == "" || appVer == "4.5.0" || appVer == "4.6.2" || appVer == "4.6.3" || appVer == "4.6.4" || appVer == "4.6.5" || appVer == "4.6.6" || appVer == "4.6.7" || appVer == "4.6.8" {
 		appVer = models.ServerVersion
 	}
 	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
@@ -1378,9 +1378,9 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 		firstName = strings.TrimSpace(viewerRemark)
 	}
 
-	// Privacy lookup for phoneNumber and lastSeen (admins & self always bypass).
+	// Privacy lookup for phoneNumber, lastSeen, and profilePhoto (admins & self always bypass).
 	// P0-5: Target's "contacts only" privacy strictly requires HasContact(target, viewer)!
-	var phoneRule, lastSeenRule *models.PrivacyRule
+	var phoneRule, lastSeenRule, profilePhotoRule *models.PrivacyRule
 	canContactCheck := isSelf || targetHasViewer
 	if !isSelf && !isAdminViewer && g.store != nil {
 		if rules, err := g.store.GetUserPrivacySettings(ctx, u.UID); err == nil && rules != nil {
@@ -1391,6 +1391,10 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 			if r, ok := rules[models.PrivacyKeyLastSeen]; ok {
 				cp := r
 				lastSeenRule = &cp
+			}
+			if r, ok := rules[models.PrivacyKeyProfilePhoto]; ok {
+				cp := r
+				profilePhotoRule = &cp
 			}
 		}
 	}
@@ -1436,8 +1440,9 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	if !blockedByTarget && models.CanViewUserPhone(viewer, u, canContactCheck, phoneRule) && strings.TrimSpace(u.Phone) != "" {
 		res.SetPhone(normalizeTGPhone(u.Phone))
 	}
-	// P2-2: Hide profile photo when blocked by target (admins/self bypass).
-	if !blockedByTarget && fileID != "" {
+	// P2-2 & P1-PRIV-1: Hide profile photo when blocked by target OR denied by PrivacyKeyProfilePhoto (admins/self bypass).
+	canViewPhoto := isSelf || isAdminViewer || (!blockedByTarget && models.CanViewUserProfilePhoto(viewer, u, canContactCheck, profilePhotoRule))
+	if canViewPhoto && fileID != "" {
 		pid := g.idMap.FileID(fileID)
 		up := &tg.UserProfilePhoto{
 			HasVideo: hasVideo,

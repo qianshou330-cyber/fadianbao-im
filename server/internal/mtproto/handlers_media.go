@@ -902,7 +902,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		} else if kind == "video" || isVideoAvatar {
 			hasClientPoster := len(uploadedThumbBytes) > 0
 			if vRes, asyncNeeded := api.ProcessUploadedVideoFast(ctx, mediaDir, goFileID, relKey, fullPath, finalName, hasClientPoster); vRes != nil {
-				needsAsyncVideo = asyncNeeded
+				if !isVideoAvatar {
+					needsAsyncVideo = asyncNeeded
+				}
 				if vRes.StorageKey != "" {
 					relKey = vRes.StorageKey
 				}
@@ -1099,7 +1101,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	} else if kind == "video" || isVideoAvatar {
 		hasClientPoster := len(uploadedThumbBytes) > 0
 		if vRes, asyncNeeded := api.ProcessUploadedVideoFast(ctx, mediaDir, goFileID, relKey, fullPath, finalName, hasClientPoster); vRes != nil {
-			needsAsyncVideo = asyncNeeded
+			if !isVideoAvatar {
+				needsAsyncVideo = asyncNeeded
+			}
 			if vRes.StorageKey != "" {
 				relKey = vRes.StorageKey
 			}
@@ -1830,30 +1834,45 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		}, true, nil
 	}
 
-	resolveTarget := func(cur *models.MediaFile) (relKey string, fType tg.StorageFileTypeClass, isVid bool, brandFallback bool) {
+	isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f" || photoThumbSize == "p")
+	resolveTarget := func(cur *models.MediaFile) (relKey string, fType tg.StorageFileTypeClass, isVid bool, brandFallback bool, resolvedFileID string) {
 		relKey = cur.StorageKey
 		fType = storageFileTypeForMime(cur.MimeType)
 		isVid = strings.HasPrefix(strings.ToLower(cur.MimeType), "video/")
-		isVideoAvatarStreamReq := isPhotoOrPeerAvatar && (photoThumbSize == "u" || photoThumbSize == "v" || photoThumbSize == "f" || photoThumbSize == "p")
+		resolvedFileID = cur.FileID
 
 		if isVideoAvatarStreamReq {
 			if isVid {
 				relKey = cur.StorageKey
 				fType = &tg.StorageFileMp4{}
-			} else if vmf := g.resolveLinkedVideoAvatarFileID(ctx, goFileID); vmf != nil {
+				resolvedFileID = cur.FileID
+			} else if vmf := g.resolveLinkedVideoAvatarFileID(ctx, cur.FileID); vmf != nil {
 				relKey = vmf.StorageKey
 				fType = &tg.StorageFileMp4{}
+				isVid = true
+				resolvedFileID = vmf.FileID
 			}
 		} else if isPhotoOrPeerAvatar && isVid {
-			if cur.PosterKey != "" {
-				if _, _, ok := g.mediaVariantAbsPath(cur.PosterKey); ok || cur.OSSSynced {
-					relKey = cur.PosterKey
-					fType = &tg.StorageFileJpeg{}
+			// NEVER serve MP4 bytes when a static photo/avatar size ("a"/"b"/"c"/"m"/"x"/"") is requested on a video MediaFile!
+			preferThumbFirst := photoThumbSize == "a" || photoThumbSize == "b" || photoThumbSize == "m" || photoThumbSize == "s"
+			tryVariant := func(key string) bool {
+				if key == "" {
+					return false
 				}
-			} else if cur.ThumbKey != "" {
-				if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok || cur.OSSSynced {
-					relKey = cur.ThumbKey
+				if _, _, ok := g.mediaVariantAbsPath(key); ok || cur.OSSSynced {
+					relKey = key
 					fType = &tg.StorageFileJpeg{}
+					return true
+				}
+				return false
+			}
+			if preferThumbFirst {
+				if !tryVariant(cur.ThumbKey) {
+					tryVariant(cur.PosterKey)
+				}
+			} else {
+				if !tryVariant(cur.PosterKey) {
+					tryVariant(cur.ThumbKey)
 				}
 			}
 			if _, isJPEG := fType.(*tg.StorageFileJpeg); !isJPEG {
@@ -1861,13 +1880,15 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 			}
 		} else {
 			switch photoThumbSize {
-			case "m", "s":
+			case "a", "b", "m", "s":
 				if cur.ThumbKey != "" {
 					if _, _, ok := g.mediaVariantAbsPath(cur.ThumbKey); ok || cur.OSSSynced {
 						relKey = cur.ThumbKey
 						fType = &tg.StorageFileJpeg{}
 					}
 				}
+			case "c":
+				// Telegram avatar full display size (640x640 / original static avatar JPEG).
 			case "x":
 				if (cur.Width > 1280 || cur.Height > 1280) && cur.PreviewKey != "" {
 					if _, _, ok := g.mediaVariantAbsPath(cur.PreviewKey); ok || cur.OSSSynced {
@@ -1880,7 +1901,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 		return
 	}
 
-	targetRelKey, targetFileType, isVideoMF, brandFallback := resolveTarget(mf)
+	targetRelKey, targetFileType, isVideoMF, brandFallback, targetFileID := resolveTarget(mf)
 	if brandFallback {
 		initBrandAvatars()
 		return &tg.UploadFile{
@@ -1908,39 +1929,52 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 
 	f, err := openRel(targetRelKey)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
-		// P0-3: Cached StorageKey may be stale after async faststart/transcode; re-fetch DB once & update cache.
+		// P0-3 & P0-AV-S2: Cached StorageKey may be stale after transcode/normalization; refresh BOTH vmf (if linked video) and mf from DB.
 		if g.store != nil {
-			if fresh, fErr := g.store.GetMediaFile(ctx, goFileID); fErr == nil && fresh != nil {
-				g.mediaMetaCache.Put(fresh)
-				mf = fresh
-				targetRelKey, targetFileType, isVideoMF, brandFallback = resolveTarget(mf)
-				if brandFallback {
-					initBrandAvatars()
-					return &tg.UploadFile{
-						Type:  &tg.StorageFileJpeg{},
-						Mtime: int(mf.CreatedAt.Unix()),
-						Bytes: sliceUploadBytes(brandAvatar777000.JPEGBytes, req.Offset, req.Limit),
-					}, true, nil
+			if targetFileID != "" && targetFileID != goFileID {
+				if freshV, vErr := g.store.GetMediaFile(ctx, targetFileID); vErr == nil && freshV != nil {
+					g.mediaMetaCache.Put(freshV)
+					if freshV.StorageKey != "" {
+						targetRelKey = freshV.StorageKey
+						f, err = openRel(targetRelKey)
+					}
 				}
-				f, err = openRel(targetRelKey)
+			}
+			if err != nil && errors.Is(err, os.ErrNotExist) {
+				if fresh, fErr := g.store.GetMediaFile(ctx, goFileID); fErr == nil && fresh != nil {
+					g.mediaMetaCache.Put(fresh)
+					mf = fresh
+					targetRelKey, targetFileType, isVideoMF, brandFallback, targetFileID = resolveTarget(mf)
+					if brandFallback {
+						initBrandAvatars()
+						return &tg.UploadFile{
+							Type:  &tg.StorageFileJpeg{},
+							Mtime: int(mf.CreatedAt.Unix()),
+							Bytes: sliceUploadBytes(brandAvatar777000.JPEGBytes, req.Offset, req.Limit),
+						}, true, nil
+					}
+					f, err = openRel(targetRelKey)
+				}
 			}
 		}
-		// P2-2: Fallback missing non-video thumb/preview variant to original StorageKey.
-		if err != nil && errors.Is(err, os.ErrNotExist) && !isVideoMF && targetRelKey != mf.StorageKey && mf.StorageKey != "" {
-			if f2, err2 := openRel(mf.StorageKey); err2 == nil {
-				f = f2
-				err = nil
-				targetFileType = storageFileTypeForMime(mf.MimeType)
-			}
-		}
-		// Round 12: OSS cold-tier fallback when local SSD hot cache was LRU-evicted.
-		if err != nil && errors.Is(err, os.ErrNotExist) && g.apiSrv != nil {
+		// P0-AV-S2 (CRITICAL): Check OSS cold-tier fallback BEFORE any local mf.StorageKey fallback so
+		// SSD-evicted video avatars ("u"/"v"/"f"/"p") stream authentic MP4 bytes from OSS instead of static JPEG!
+		if err != nil && errors.Is(err, os.ErrNotExist) && g.apiSrv != nil && targetRelKey != "" {
 			if ossChunk, oErr := g.apiSrv.ReadMediaRangeFromOSS(ctx, targetRelKey, req.Offset, req.Limit); oErr == nil {
 				return &tg.UploadFile{
 					Type:  targetFileType,
 					Mtime: int(mf.CreatedAt.Unix()),
 					Bytes: ossChunk,
 				}, true, nil
+			}
+		}
+		// P2-2 & P0-AV-S2: Fallback missing non-video thumb/preview variant to original StorageKey;
+		// NEVER fall back a video avatar stream request ("u"/"v"/"f"/"p") to static JPEG bytes!
+		if err != nil && errors.Is(err, os.ErrNotExist) && !isVideoMF && !isVideoAvatarStreamReq && targetRelKey != mf.StorageKey && mf.StorageKey != "" {
+			if f2, err2 := openRel(mf.StorageKey); err2 == nil {
+				f = f2
+				err = nil
+				targetFileType = storageFileTypeForMime(mf.MimeType)
 			}
 		}
 	}
@@ -2007,18 +2041,17 @@ func (g *Gateway) authorizePeerPhotoLocation(ctx context.Context, viewerUID stri
 	if viewerUID != "" {
 		viewerUser, _ = g.store.GetUserByUID(ctx, viewerUID)
 	}
-	viewerIsAdmin := viewerUser != nil && models.IsAdminRole(viewerUser.Role)
 
 	authorizeUserByTGID := func(userID int64) (string, error) {
 		uid := g.idMap.ResolveUserUID(ctx, g.store, userID)
 		if uid == "" {
 			return "", tgerr.New(404, "FILE_ID_INVALID")
 		}
-		if !viewerIsAdmin && viewerUID != "" && uid != viewerUID && g.store.IsBlocked(ctx, uid, viewerUID) {
-			return "", tgerr.New(404, "FILE_ID_INVALID")
-		}
 		u, err := g.store.GetUserByUID(ctx, uid)
 		if err != nil || u == nil {
+			return "", tgerr.New(404, "FILE_ID_INVALID")
+		}
+		if !g.canViewUserProfilePhoto(ctx, viewerUser, u) {
 			return "", tgerr.New(404, "FILE_ID_INVALID")
 		}
 		allowed := []string{extractMediaFileIDFromURL(u.AvatarURL)}
@@ -2130,11 +2163,35 @@ func storageFileTypeForMime(mt string) tg.StorageFileTypeClass {
 	}
 }
 
+func clampPhotoDims(w, h, maxSide int) (int, int) {
+	if w <= 0 || h <= 0 {
+		return maxSide, maxSide
+	}
+	if w <= maxSide && h <= maxSide {
+		return w, h
+	}
+	if w >= h {
+		return maxSide, maxInt(1, h*maxSide/w)
+	}
+	return maxInt(1, w*maxSide/h), maxSide
+}
+
 func (g *Gateway) buildPhoto(photoID int64, createdAt time.Time, w, h, size int) *tg.Photo {
 	return g.buildPhotoForDC(photoID, createdAt, w, h, size, g.dcID)
 }
 
 func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size, dcID int) *tg.Photo {
+	return g.buildPhotoForDCWithMode(photoID, createdAt, w, h, size, dcID, false)
+}
+
+// buildAvatarPhotoForDC builds an official Telegram profile/channel/chat avatar tg.Photo carrying
+// canonical avatar PhotoSize types "a" (160x160), "b" (320x320), and "c" (640x640) so Android
+// PhotoViewer/ProfileGalleryView (local_id == 'c'), iOS, and Desktop match video avatars reliably (P0-AV-S1).
+func (g *Gateway) buildAvatarPhotoForDC(photoID int64, createdAt time.Time, w, h, size, dcID int) *tg.Photo {
+	return g.buildPhotoForDCWithMode(photoID, createdAt, w, h, size, dcID, true)
+}
+
+func (g *Gateway) buildPhotoForDCWithMode(photoID int64, createdAt time.Time, w, h, size, dcID int, isAvatar bool) *tg.Photo {
 	if dcID <= 0 {
 		dcID = g.dcID
 	}
@@ -2144,11 +2201,12 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 		mf, _ = g.getMediaFileCached(context.Background(), goID)
 	}
 	missingVariantSize := false
+	isVideoMF := false
 	if mf != nil {
 		if (w <= 0 || h <= 0) && mf.Width > 0 && mf.Height > 0 {
 			w, h = mf.Width, mf.Height
 		}
-		isVideoMF := strings.HasPrefix(strings.ToLower(mf.MimeType), "video/")
+		isVideoMF = strings.HasPrefix(strings.ToLower(mf.MimeType), "video/")
 		if isVideoMF {
 			// Static PhotoSize entries on a video avatar serve the JPEG poster/thumb in upload.getFile.
 			if mf.PosterKey != "" {
@@ -2167,6 +2225,8 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 				} else {
 					missingVariantSize = true
 				}
+			} else {
+				missingVariantSize = true
 			}
 		} else if size <= 0 {
 			if mf.SizeBytes > 0 {
@@ -2179,33 +2239,32 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 		}
 	}
 	if w <= 0 || h <= 0 {
-		w, h = 1024, 768
+		if isAvatar {
+			w, h = 640, 640
+		} else {
+			w, h = 1024, 768
+		}
 	}
 	if size <= 0 {
 		size = 16384
 		missingVariantSize = true
 	}
 
-	sizes := make([]tg.PhotoSizeClass, 0, 4)
-	if mf != nil && mf.ThumbDataURI != "" {
-		if stripped := api.BuildTelegramStrippedThumbFromDataURI(mf.ThumbDataURI); len(stripped) > 3 {
-			sizes = append(sizes, &tg.PhotoStrippedSize{Type: "i", Bytes: stripped})
+	sizes := make([]tg.PhotoSizeClass, 0, 5)
+	if mf != nil {
+		if mf.ThumbDataURI != "" {
+			if stripped := api.BuildTelegramStrippedThumbFromDataURI(mf.ThumbDataURI); len(stripped) > 3 {
+				sizes = append(sizes, &tg.PhotoStrippedSize{Type: "i", Bytes: stripped})
+			}
+		} else if isAvatar {
+			if stripped := g.avatarStrippedThumb(context.Background(), mf); len(stripped) > 3 {
+				sizes = append(sizes, &tg.PhotoStrippedSize{Type: "i", Bytes: stripped})
+			}
 		}
 	}
 
-	// Medium thumbnail ("m"): use true _m.jpg variant dimensions & byte size when available
-	// on disk or persisted in DB. NEVER fabricate 24576 for CDN offload (prevents Content-Length mismatch
-	// rejection on native clients and 60s Windows CDN circuit breaker).
-	mw, mh := w, h
-	if mw > 320 || mh > 320 {
-		if mw >= mh {
-			mh = maxInt(1, h*320/w)
-			mw = 320
-		} else {
-			mw = maxInt(1, w*320/h)
-			mh = 320
-		}
-	}
+	// Compute real medium/thumb byte size without fabricating fake CDN sizes.
+	mw, mh := clampPhotoDims(w, h, 320)
 	mSize := size
 	if mf != nil && mf.ThumbKey != "" {
 		if mPath, mBytes, ok := g.mediaVariantAbsPath(mf.ThumbKey); ok {
@@ -2219,33 +2278,37 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 			missingVariantSize = true
 		}
 	}
-	sizes = append(sizes, &tg.PhotoSize{Type: "m", W: mw, H: mh, Size: mSize})
 
-	// Display preview ("x") + full original ("y") when original >1280px and true _x.jpg byte size is known.
-	if mf != nil && (w > 1280 || h > 1280) && mf.PreviewKey != "" {
-		xw, xh := w, h
-		if xw >= xh {
-			xh = maxInt(1, h*1280/w)
-			xw = 1280
-		} else {
-			xw = maxInt(1, w*1280/h)
-			xh = 1280
-		}
-		if xPath, xBytes, ok := g.mediaVariantAbsPath(mf.PreviewKey); ok {
-			if pw, ph := detectImageDimsFromFile(xPath); pw > 0 && ph > 0 {
-				xw, xh = pw, ph
+	if isAvatar {
+		aw, ah := clampPhotoDims(w, h, 160)
+		bw, bh := mw, mh
+		cw, ch := clampPhotoDims(w, h, 640)
+		sizes = append(sizes,
+			&tg.PhotoSize{Type: "a", W: aw, H: ah, Size: mSize},
+			&tg.PhotoSize{Type: "b", W: bw, H: bh, Size: mSize},
+			&tg.PhotoSize{Type: "c", W: cw, H: ch, Size: size},
+		)
+	} else {
+		sizes = append(sizes, &tg.PhotoSize{Type: "m", W: mw, H: mh, Size: mSize})
+		// Display preview ("x") + full original ("y") when original >1280px and true _x.jpg byte size is known.
+		if mf != nil && (w > 1280 || h > 1280) && mf.PreviewKey != "" {
+			xw, xh := clampPhotoDims(w, h, 1280)
+			if xPath, xBytes, ok := g.mediaVariantAbsPath(mf.PreviewKey); ok {
+				if pw, ph := detectImageDimsFromFile(xPath); pw > 0 && ph > 0 {
+					xw, xh = pw, ph
+				}
+				sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(xBytes)})
+				sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
+			} else if mf.PreviewSizeBytes > 0 {
+				sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(mf.PreviewSizeBytes)})
+				sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
+			} else {
+				missingVariantSize = true
+				sizes = append(sizes, &tg.PhotoSize{Type: "x", W: w, H: h, Size: size})
 			}
-			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(xBytes)})
-			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
-		} else if mf.PreviewSizeBytes > 0 {
-			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: xw, H: xh, Size: int(mf.PreviewSizeBytes)})
-			sizes = append(sizes, &tg.PhotoSize{Type: "y", W: w, H: h, Size: size})
 		} else {
-			missingVariantSize = true
 			sizes = append(sizes, &tg.PhotoSize{Type: "x", W: w, H: h, Size: size})
 		}
-	} else {
-		sizes = append(sizes, &tg.PhotoSize{Type: "x", W: w, H: h, Size: size})
 	}
 
 	refFileID := ""
@@ -2256,7 +2319,14 @@ func (g *Gateway) buildPhotoForDC(photoID int64, createdAt time.Time, w, h, size
 	}
 	fileRef := []byte("fdb")
 	if !missingVariantSize {
-		fileRef = g.buildCDNFileReference(refFileID, "")
+		if isVideoMF {
+			// P1-AV-S5: Never emit "" (/orig MP4) CDN reference on a video MediaFile's static photo cover!
+			if mf != nil && mf.PosterKey != "" {
+				fileRef = g.buildCDNFileReference(refFileID, "poster")
+			}
+		} else {
+			fileRef = g.buildCDNFileReference(refFileID, "")
+		}
 	}
 	return &tg.Photo{
 		ID:            photoID,

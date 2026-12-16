@@ -170,6 +170,26 @@ func (g *Gateway) canDiscoverUserByPhone(ctx context.Context, viewer, target *mo
 	return true
 }
 
+func (g *Gateway) canViewUserProfilePhoto(ctx context.Context, viewer, target *models.User) bool {
+	if target == nil {
+		return false
+	}
+	if viewer != nil && (viewer.UID == target.UID || models.IsAdminRole(viewer.Role)) {
+		return true
+	}
+	if viewer != nil && viewer.UID != "" && g.store != nil && g.store.IsBlocked(ctx, target.UID, viewer.UID) {
+		return false
+	}
+	isContact := viewer != nil && viewer.UID != "" && g.store != nil && g.store.HasContact(ctx, target.UID, viewer.UID)
+	rules := g.getUserPrivacyCached(ctx, target.UID)
+	var rule *models.PrivacyRule
+	if r, ok := rules[models.PrivacyKeyProfilePhoto]; ok {
+		cp := r
+		rule = &cp
+	}
+	return models.CanViewUserProfilePhoto(viewer, target, isContact, rule)
+}
+
 func evalPrivacyRule(viewer, target *models.User, isContact bool, rule *models.PrivacyRule) bool {
 	if rule == nil {
 		return true
@@ -353,13 +373,15 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		}
 		blockedByTarget := target.UID != me.UID && !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, target.UID, me.UID)
 		if !blockedByTarget {
-			if fid, _, _, videoFileID, videoStartTS, videoEmojiMarkup := g.resolveUserAvatarMeta(r.ctx, target); fid != "" {
-				w, h := g.getMediaDims(fid)
-				photo := g.buildPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
-				if vs := g.buildAvatarVideoSizes(r.ctx, videoFileID, videoStartTS, videoEmojiMarkup); len(vs) > 0 {
-					photo.SetVideoSizes(vs)
+			if g.canViewUserProfilePhoto(r.ctx, me, target) {
+				if fid, _, _, videoFileID, videoStartTS, videoEmojiMarkup := g.resolveUserAvatarMeta(r.ctx, target); fid != "" {
+					w, h := g.getMediaDims(fid)
+					photo := g.buildAvatarPhotoForDC(g.idMap.FileID(fid), target.CreatedAt, w, h, 0, g.dcFromCtx(r.ctx))
+					if vs := g.buildAvatarVideoSizes(r.ctx, videoFileID, videoStartTS, videoEmojiMarkup); len(vs) > 0 {
+						photo.SetVideoSizes(vs)
+					}
+					full.SetProfilePhoto(photo)
 				}
-				full.SetProfilePhoto(photo)
 			}
 			if !isTargetSys && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
 				if activeStories, sErr := g.store.ListUserStories(r.ctx, target.UID, me.UID, false); sErr == nil && len(activeStories) > 0 {
@@ -389,7 +411,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				if customURL := strings.TrimSpace(customPhotos[target.UID]); customURL != "" {
 					if cfid := extractMediaFileIDFromURL(customURL); cfid != "" {
 						cw, ch := g.getMediaDims(cfid)
-						full.SetPersonalPhoto(g.buildPhotoForDC(g.idMap.FileID(cfid), time.Now(), cw, ch, 0, g.dcFromCtx(r.ctx)))
+						full.SetPersonalPhoto(g.buildAvatarPhotoForDC(g.idMap.FileID(cfid), time.Now(), cw, ch, 0, g.dcFromCtx(r.ctx)))
 					}
 				}
 			}
@@ -608,7 +630,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			if err == nil && updated != nil {
 				g.broadcastProfileUpdate(r.ctx, updated)
 				pid := g.idMap.FileID(primaryMF.FileID)
-				photo := g.buildPhotoForDC(pid, primaryMF.CreatedAt, w, h, int(primaryMF.SizeBytes), g.sessionDC(r))
+				photo := g.buildAvatarPhotoForDC(pid, primaryMF.CreatedAt, w, h, int(primaryMF.SizeBytes), g.sessionDC(r))
 				if vs := g.buildAvatarVideoSizes(r.ctx, vmf.FileID, startTS, emojiMarkupJSON); len(vs) > 0 {
 					photo.SetVideoSizes(vs)
 				}
@@ -624,7 +646,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				return nil, true, tgerr.New(400, "PHOTO_INVALID")
 			}
 			if w <= 0 || h <= 0 {
-				w, h = 512, 512
+				w, h = 640, 640
 			}
 			avatarURL := "/api/v1/media/" + mf.FileID
 			_ = g.store.AddUserProfilePhoto(r.ctx, &models.UserProfilePhoto{
@@ -640,7 +662,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			if err == nil && updated != nil {
 				g.broadcastProfileUpdate(r.ctx, updated)
 				pid := g.idMap.FileID(mf.FileID)
-				photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
+				photo := g.buildAvatarPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
 				if vs := g.buildAvatarVideoSizes(r.ctx, "", startTS, emojiMarkupJSON); len(vs) > 0 {
 					photo.SetVideoSizes(vs)
 				}
@@ -673,7 +695,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		curAvatarFID := extractMediaFileIDFromURL(me.AvatarURL)
+		curAvatarFID, _, _, _, _, _ := g.resolveUserAvatarMeta(r.ctx, me)
 		var curAvatarTGID int64
 		if curAvatarFID != "" {
 			curAvatarTGID = g.idMap.FileID(curAvatarFID)
@@ -692,7 +714,11 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			matchedProfile := false
 			for _, pp := range profilePhotos {
 				ppFID := extractMediaFileIDFromURL(pp.URL)
-				if (goFID != "" && ppFID == goFID) || (ppFID != "" && g.idMap.FileID(ppFID) == ip.ID) {
+				ppVideoFID := strings.TrimSpace(pp.VideoFileID)
+				matchesURL := ppFID != "" && ((goFID != "" && ppFID == goFID) || g.idMap.FileID(ppFID) == ip.ID)
+				matchesPhotoID := pp.PhotoID != "" && ((goFID != "" && pp.PhotoID == goFID) || g.idMap.FileID(pp.PhotoID) == ip.ID)
+				matchesVideo := ppVideoFID != "" && ((goFID != "" && ppVideoFID == goFID) || g.idMap.FileID(ppVideoFID) == ip.ID)
+				if matchesURL || matchesPhotoID || matchesVideo {
 					if fallbackURL, err := g.store.DeleteUserProfilePhoto(r.ctx, me.UID, pp.PhotoID); err == nil {
 						nextAvatarURL = fallbackURL
 						avatarCleared = true
@@ -730,8 +756,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		var users []tg.UserClass
 		if u != nil {
 			users = append(users, g.mapUser(r.ctx, u, me.UID, targetUID == me.UID))
-			blockedByTarget := targetUID != me.UID && !models.IsAdminRole(me.Role) && g.store.IsBlocked(r.ctx, targetUID, me.UID)
-			if !blockedByTarget {
+			if g.canViewUserProfilePhoto(r.ctx, me, u) {
 				seenFID := map[string]struct{}{}
 				dcID := g.dcFromCtx(r.ctx)
 				history, _ := g.store.ListUserProfilePhotos(r.ctx, targetUID)
@@ -740,9 +765,18 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					if pfid := extractMediaFileIDFromURL(pp.URL); pfid != "" {
 						metaByFID[pfid] = pp
 					}
+					if vfid := strings.TrimSpace(pp.VideoFileID); vfid != "" {
+						if _, exists := metaByFID[vfid]; !exists {
+							metaByFID[vfid] = pp
+						}
+					}
 				}
-				appendAvatarByURL := func(rawURL string, createdAt time.Time) {
+				appendAvatarRecord := func(rawURL, videoFID string, startTS float64, emojiMarkup string, createdAt time.Time) {
 					fid := extractMediaFileIDFromURL(rawURL)
+					videoFID = strings.TrimSpace(videoFID)
+					if fid == "" {
+						fid = videoFID
+					}
 					if fid == "" {
 						return
 					}
@@ -752,19 +786,22 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					seenFID[fid] = struct{}{}
 					w, h := g.getMediaDims(fid)
 					if w <= 0 || h <= 0 {
-						w, h = 512, 512
+						w, h = 640, 640
 					}
 					if createdAt.IsZero() {
 						createdAt = u.CreatedAt
 					}
-					photo := g.buildPhotoForDC(g.idMap.FileID(fid), createdAt, w, h, 0, dcID)
-					videoFID := ""
-					var startTS float64
-					var emojiMarkup string
+					photo := g.buildAvatarPhotoForDC(g.idMap.FileID(fid), createdAt, w, h, 0, dcID)
 					if pp, ok := metaByFID[fid]; ok {
-						videoFID = pp.VideoFileID
-						startTS = pp.VideoStartTS
-						emojiMarkup = pp.VideoEmojiMarkup
+						if videoFID == "" {
+							videoFID = strings.TrimSpace(pp.VideoFileID)
+						}
+						if startTS == 0 {
+							startTS = pp.VideoStartTS
+						}
+						if emojiMarkup == "" {
+							emojiMarkup = pp.VideoEmojiMarkup
+						}
 					}
 					if videoFID == "" {
 						if mf, err := g.getMediaFileCached(r.ctx, fid); err == nil && mf != nil && strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
@@ -776,12 +813,20 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 					}
 					photos = append(photos, photo)
 				}
-				// Primary avatar first, then full historical multi-avatar gallery from store.ListUserProfilePhotos
+				// Primary avatar first (including pure video-only avatars where URL == "" and VideoFileID != ""),
+				// then full historical multi-avatar gallery from store.ListUserProfilePhotos.
 				if u.AvatarURL != "" {
-					appendAvatarByURL(u.AvatarURL, u.CreatedAt)
+					appendAvatarRecord(u.AvatarURL, "", 0, "", u.CreatedAt)
+				} else {
+					for _, pp := range history {
+						if pp.IsPrimary && (pp.URL != "" || pp.VideoFileID != "") {
+							appendAvatarRecord(pp.URL, pp.VideoFileID, pp.VideoStartTS, pp.VideoEmojiMarkup, pp.CreatedAt)
+							break
+						}
+					}
 				}
 				for _, pp := range history {
-					appendAvatarByURL(pp.URL, pp.CreatedAt)
+					appendAvatarRecord(pp.URL, pp.VideoFileID, pp.VideoStartTS, pp.VideoEmojiMarkup, pp.CreatedAt)
 				}
 				if req.Offset > 0 {
 					if req.Offset >= len(photos) {
@@ -1451,6 +1496,31 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 	})
 }
 
+func (g *Gateway) emitGroupUpdatedHub(_ context.Context, grp *models.Group, targets []string, fromUID string) {
+	if g == nil || grp == nil || g.hub == nil || len(targets) == 0 {
+		return
+	}
+	gCopy := *grp
+	if g.apiSrv != nil {
+		g.apiSrv.HydrateGroupMedia(&gCopy)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"origin": "mtproto",
+		"group":  &gCopy,
+	})
+	if err != nil {
+		return
+	}
+	g.hub.PushToUIDs(targets, wshub.Event{
+		Type:        "group.updated",
+		ChannelID:   gCopy.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     fromUID,
+		Payload:     payload,
+		Timestamp:   time.Now().UnixMilli(),
+	})
+}
+
 func (g *Gateway) broadcastChannelUpdate(ctx context.Context, grp *models.Group) {
 	if grp == nil {
 		return
@@ -1459,6 +1529,7 @@ func (g *Gateway) broadcastChannelUpdate(ctx context.Context, grp *models.Group)
 	if len(targets) == 0 {
 		return
 	}
+	g.emitGroupUpdatedHub(ctx, grp, targets, "")
 	tgChanID := g.idMap.GroupID(ctx, g.store, grp.GroupID)
 	now := int(time.Now().Unix())
 	g.pushUpdatesToUsers(targets, sessionKey{}, func(pctx context.Context, targetUID string) tg.UpdatesClass {

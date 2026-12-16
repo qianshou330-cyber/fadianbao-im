@@ -635,6 +635,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 	if apiSrv != nil {
 		apiSrv.SetMTProtoOnlineChecker(g.IsUserOnline)
 		apiSrv.SetMTProtoActiveSessionChecker(g.HasLiveNonAuxSession)
+		apiSrv.SetMTProtoActiveIOSChecker(g.HasLiveIOSForegroundSession)
 		apiSrv.SetMTProtoIDResolvers(
 			func(ctx context.Context, uid string) int64 { return g.idMap.UserID(ctx, g.store, uid) },
 			func(ctx context.Context, gid string) int64 { return g.idMap.GroupID(ctx, g.store, gid) },
@@ -655,6 +656,34 @@ func (g *Gateway) HasLiveNonAuxSession(uid string) bool {
 	defer g.mu.RUnlock()
 	for _, sess := range g.sessionsByUser[uid] {
 		if sess != nil && !isAuxiliaryMediaOnlySession(sess) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasLiveIOSForegroundSession reports whether uid currently has an active non-auxiliary iOS MTProto session.
+// Used by APNs suppression (R18-D4) so Desktop/Android/Web online sessions never suppress iOS push notifications.
+func (g *Gateway) HasLiveIOSForegroundSession(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, sess := range g.sessionsByUser[uid] {
+		if sess == nil || isAuxiliaryMediaOnlySession(sess) {
+			continue
+		}
+		_, devModel, sysVer, _, plat, _, _ := sess.getClientMeta()
+		sess.mu.Lock()
+		lp := strings.ToLower(strings.TrimSpace(sess.LangPack))
+		sess.mu.Unlock()
+		pLow := strings.ToLower(strings.TrimSpace(plat))
+		dLow := strings.ToLower(strings.TrimSpace(devModel))
+		sLow := strings.ToLower(strings.TrimSpace(sysVer))
+		if pLow == "ios" || lp == "ios" ||
+			strings.Contains(dLow, "iphone") || strings.Contains(dLow, "ipad") || strings.Contains(dLow, "ipod") ||
+			strings.Contains(sLow, "ios") || strings.Contains(sLow, "iphone") || strings.Contains(sLow, "ipad") {
 			return true
 		}
 	}

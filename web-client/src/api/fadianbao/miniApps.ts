@@ -97,6 +97,74 @@ export function getMiniAppByBotId(botId?: string): GoMiniApp | undefined {
   return miniAppsByBotId.get(botId);
 }
 
+export interface GoMiniAppLaunchMetadata {
+  id?: number | string;
+  slug?: string;
+  title?: string;
+  url?: string;
+  fallback_url?: string;
+  hosted_url?: string;
+  proxy_url?: string;
+  route_mode?: string;
+  hosting_mode?: string;
+  open_mode?: string;
+  use_compat_proxy?: boolean;
+  allow_insecure_ssl?: boolean;
+  ws_relay_enabled?: boolean;
+  ws_relay_url?: string;
+  current_pkg_version?: number;
+}
+
+const miniAppLaunchMetaByAppId = new Map<string, GoMiniAppLaunchMetadata>();
+
+export function isSameOriginAsWindow(rawUrl?: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || typeof window === 'undefined') return false;
+  try {
+    const parsed = new URL(trimmed, window.location.href);
+    return parsed.origin === window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
+export function getCachedMiniAppLaunch(appId?: string | number): GoMiniAppLaunchMetadata | undefined {
+  const key = String(appId ?? '').trim();
+  if (!key) return undefined;
+  return miniAppLaunchMetaByAppId.get(key);
+}
+
+export async function fetchMiniAppLaunchMetadata(
+  appId: string | number,
+  apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>,
+): Promise<GoMiniAppLaunchMetadata | undefined> {
+  const idStr = String(appId || '').trim();
+  if (!idStr) return undefined;
+  try {
+    const res = await apiFetch<GoMiniAppLaunchMetadata>(
+      `/api/v1/mini-apps/${encodeURIComponent(idStr)}/launch`,
+    );
+    if (res && typeof res === 'object') {
+      miniAppLaunchMetaByAppId.set(idStr, res);
+      return res;
+    }
+    return undefined;
+  } catch {
+    return miniAppLaunchMetaByAppId.get(idStr);
+  }
+}
+
+function resolveMiniAppEndpointUrl(rawUrl: string | undefined, apiBaseUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
+  if (trimmed.startsWith('/') && cleanBase) {
+    return `${cleanBase}${trimmed}`;
+  }
+  return trimmed;
+}
+
 export function getMiniAppOriginalUrl(botId?: string): string | undefined {
   if (!botId) return undefined;
   const raw = miniAppsByBotId.get(botId)?.url?.trim();
@@ -135,15 +203,23 @@ export async function fetchMiniAppWsTicket(
   }
 }
 
-export function buildMiniAppProxyUrl(app: GoMiniApp, apiBaseUrl: string, adminProxyToken?: string): string {
+export function buildMiniAppProxyUrl(
+  app: GoMiniApp,
+  apiBaseUrl: string,
+  adminProxyToken?: string,
+  serverProxyUrl?: string,
+): string {
   const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
-  if (!cleanBase) {
-    return app.url;
-  }
-  const basePath = `${cleanBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/proxy/`;
+  const preferredProxy = resolveMiniAppEndpointUrl(
+    serverProxyUrl || (app as GoMiniApp & { proxy_url?: string }).proxy_url,
+    cleanBase,
+  );
+  const basePath = preferredProxy
+    || (cleanBase ? `${cleanBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/proxy/` : app.url);
   const cleanToken = (adminProxyToken || '').trim();
-  if (app.visibility === 'admin_only' && cleanToken) {
-    return `${basePath}?fdb_proxy_token=${encodeURIComponent(cleanToken)}`;
+  if (app.visibility === 'admin_only' && cleanToken && basePath && !basePath.includes('fdb_proxy_token=')) {
+    const sep = basePath.includes('?') ? '&' : '?';
+    return `${basePath}${sep}fdb_proxy_token=${encodeURIComponent(cleanToken)}`;
   }
   return basePath;
 }
@@ -166,6 +242,7 @@ export function buildMiniAppWsRelayUrl(
   app: GoMiniApp | undefined,
   apiBaseUrl: string,
   wsTicket?: string,
+  serverWsRelayUrl?: string,
 ): string | undefined {
   if (!app || !app.ws_relay_enabled) return undefined;
   const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
@@ -174,7 +251,7 @@ export function buildMiniAppWsRelayUrl(
     .replace(/^http:\/\//i, 'ws://');
   const cleanTicket = (wsTicket || '').trim();
 
-  const rawRelay = (app.ws_relay_url || '').trim();
+  const rawRelay = (serverWsRelayUrl || app.ws_relay_url || '').trim();
   let resolved = '';
   if (rawRelay) {
     if (/^wss?:\/\//i.test(rawRelay)) {
@@ -201,16 +278,46 @@ export function resolveMiniAppRoutes(
   app: GoMiniApp | undefined,
   fallbackTargetUrl: string,
   apiBaseUrl: string,
-  options?: { wsTicket?: string; adminProxyToken?: string },
+  options?: {
+    wsTicket?: string;
+    adminProxyToken?: string;
+    launch?: GoMiniAppLaunchMetadata;
+  },
 ): MiniAppRouteConfig {
-  const routeMode = normalizeMiniAppRouteMode(app);
-  const primaryUrl = (app?.url || fallbackTargetUrl || '').trim();
-  const fallbackUrl = (app?.fallback_url || '').trim() || undefined;
+  const launch = options?.launch || (app ? getCachedMiniAppLaunch(app.id) : undefined);
+  const effectiveApp = app && launch ? {
+    ...app,
+    route_mode: (launch.route_mode as GoMiniApp['route_mode']) || app.route_mode,
+    hosting_mode: (launch.hosting_mode as GoMiniApp['hosting_mode']) || app.hosting_mode,
+    use_compat_proxy: launch.use_compat_proxy ?? app.use_compat_proxy,
+    ws_relay_enabled: launch.ws_relay_enabled ?? app.ws_relay_enabled,
+    ws_relay_url: launch.ws_relay_url || app.ws_relay_url,
+  } : app;
+  const routeMode = normalizeMiniAppRouteMode(effectiveApp);
+  const hostedUrl = resolveMiniAppEndpointUrl(
+    launch?.hosted_url || (app as (GoMiniApp & { hosted_url?: string }) | undefined)?.hosted_url,
+    apiBaseUrl,
+  ) || undefined;
+  const rawPrimaryUrl = resolveMiniAppEndpointUrl(
+    launch?.url || app?.url || fallbackTargetUrl,
+    apiBaseUrl,
+  );
+  const primaryUrl = (effectiveApp?.hosting_mode === 'oss_static' && hostedUrl)
+    ? hostedUrl
+    : (rawPrimaryUrl || hostedUrl || '');
+  const resolvedFallback = resolveMiniAppEndpointUrl(
+    launch?.fallback_url || app?.fallback_url,
+    apiBaseUrl,
+  ) || undefined;
+  const fallbackUrl = resolvedFallback
+    || (hostedUrl && hostedUrl !== primaryUrl ? hostedUrl : undefined);
   const shouldBuildProxy = Boolean(
-    app && apiBaseUrl && (app.use_compat_proxy !== false || routeMode === 'proxy_only'),
+    effectiveApp
+    && (launch?.proxy_url || apiBaseUrl)
+    && (effectiveApp.use_compat_proxy !== false || routeMode === 'proxy_only'),
   );
   const proxyUrl = shouldBuildProxy
-    ? buildMiniAppProxyUrl(app!, apiBaseUrl, options?.adminProxyToken)
+    ? buildMiniAppProxyUrl(effectiveApp!, apiBaseUrl, options?.adminProxyToken, launch?.proxy_url)
     : undefined;
 
   const routes: MiniAppRouteOption[] = [];
@@ -222,13 +329,28 @@ export function resolveMiniAppRoutes(
   };
 
   if (primaryUrl) {
-    pushRoute({ id: 'primary', label: '主线路', url: primaryUrl, isSameOrigin: false });
+    pushRoute({
+      id: 'primary',
+      label: '主线路',
+      url: primaryUrl,
+      isSameOrigin: isSameOriginAsWindow(primaryUrl),
+    });
   }
   if (fallbackUrl) {
-    pushRoute({ id: 'fallback', label: '高速分发', url: fallbackUrl, isSameOrigin: false });
+    pushRoute({
+      id: 'fallback',
+      label: '高速分发',
+      url: fallbackUrl,
+      isSameOrigin: isSameOriginAsWindow(fallbackUrl),
+    });
   }
   if (proxyUrl) {
-    pushRoute({ id: 'proxy', label: '兼容线路', url: proxyUrl, isSameOrigin: true });
+    pushRoute({
+      id: 'proxy',
+      label: '兼容线路',
+      url: proxyUrl,
+      isSameOrigin: isSameOriginAsWindow(proxyUrl),
+    });
   }
 
   const findById = (id: MiniAppRouteId) => routes.find((r) => r.id === id);
@@ -242,15 +364,21 @@ export function resolveMiniAppRoutes(
   }
 
   if (!initialRoute) {
-    initialRoute = { id: 'primary', label: '主线路', url: primaryUrl || fallbackTargetUrl, isSameOrigin: false };
+    const fallbackInitUrl = primaryUrl || fallbackTargetUrl;
+    initialRoute = {
+      id: 'primary',
+      label: '主线路',
+      url: fallbackInitUrl,
+      isSameOrigin: isSameOriginAsWindow(fallbackInitUrl),
+    };
     routes.push(initialRoute);
   }
 
-  const wsRelayEnabled = Boolean(app?.ws_relay_enabled);
-  const wsRelayUrl = buildMiniAppWsRelayUrl(app, apiBaseUrl, options?.wsTicket);
+  const wsRelayEnabled = Boolean(effectiveApp?.ws_relay_enabled);
+  const wsRelayUrl = buildMiniAppWsRelayUrl(effectiveApp, apiBaseUrl, options?.wsTicket, launch?.ws_relay_url);
 
   return {
-    appId: app ? String(app.id) : '',
+    appId: effectiveApp ? String(effectiveApp.id) : '',
     routeMode,
     primaryUrl: primaryUrl || initialRoute.url,
     fallbackUrl,

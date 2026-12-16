@@ -205,8 +205,8 @@ func TestMiniAppProxyHeadersHTMLCSSShimAndTLS(t *testing.T) {
 				t.Fatalf("expected header %s stripped, got %q", forbidden, got)
 			}
 		}
-		if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != "frame-ancestors 'self'; base-uri 'self'; object-src 'none'" {
-			t.Fatalf("expected safe main-origin fallback CSP, got %q", gotCSP)
+		if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != "sandbox allow-scripts allow-forms allow-popups allow-modals; base-uri 'self'; object-src 'none'" {
+			t.Fatalf("expected strict main-origin sandbox CSP, got %q", gotCSP)
 		}
 		if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
 			t.Fatalf("expected CORP cross-origin, got %q", got)

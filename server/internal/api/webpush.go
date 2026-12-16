@@ -316,8 +316,109 @@ func (s *Server) isWebPushMutedForUser(ctx context.Context, uid, peerChannelID s
 // webPushWorkerPool limits outbound WebPush fanout concurrency so 10k-member groups never spawn unbounded goroutines.
 var webPushWorkerSem = make(chan struct{}, 16)
 
+type webPushTask struct {
+	uid         string
+	sub         models.WebPushSubscription
+	payloadJSON []byte
+}
+
+func (s *Server) buildWebPushTasks(bgCtx context.Context, fromUID, targetChannelID string, channelType uint8, title, body string) []webPushTask {
+	if s.store == nil || strings.TrimSpace(targetChannelID) == "" {
+		return nil
+	}
+	if channelType != models.ChannelTypeGroup {
+		if targetChannelID == fromUID || models.IsSystemUser(targetChannelID, "") {
+			return nil
+		}
+	}
+
+	var recipients []string
+	var peerForMute string
+	if channelType == models.ChannelTypeGroup {
+		peerForMute = targetChannelID
+		if memberUIDs, err := s.store.ListGroupMemberUIDs(bgCtx, targetChannelID); err == nil {
+			recipients = make([]string, 0, len(memberUIDs))
+			for _, mUID := range memberUIDs {
+				if mUID != "" && mUID != fromUID && !models.IsSystemUser(mUID, "") {
+					recipients = append(recipients, mUID)
+				}
+			}
+		}
+	} else {
+		peerForMute = fromUID
+		recipients = []string{targetChannelID}
+	}
+	if len(recipients) == 0 {
+		return nil
+	}
+
+	// Single batched SQL query for all recipients' subscriptions instead of 3*N queries!
+	subsByUser, err := s.store.ListWebPushSubscriptionsByUsers(bgCtx, recipients)
+	if err != nil || len(subsByUser) == 0 {
+		return nil
+	}
+
+	finalTitle := strings.TrimSpace(title)
+	if finalTitle == "" {
+		if u, uErr := s.store.GetUserByUID(bgCtx, fromUID); uErr == nil && u != nil {
+			finalTitle = u.Nickname
+		}
+		if strings.TrimSpace(finalTitle) == "" {
+			finalTitle = "发电报"
+		}
+	}
+	finalBody := strings.TrimSpace(body)
+	if finalBody == "" {
+		finalBody = "您收到一条新消息"
+	}
+	if len([]rune(finalBody)) > 140 {
+		finalBody = string([]rune(finalBody)[:140]) + "…"
+	}
+
+	nowTS := time.Now().UnixMilli()
+	var tasks []webPushTask
+	for uid, subs := range subsByUser {
+		if len(subs) == 0 {
+			continue
+		}
+		if fromUID != "" && s.store.IsBlocked(bgCtx, uid, fromUID) {
+			continue
+		}
+		if s.isWebPushMutedForUser(bgCtx, uid, peerForMute, channelType) {
+			continue
+		}
+		showPreviews := true
+		if ns, nErr := s.store.GetUserNotificationSettings(bgCtx, uid); nErr == nil {
+			if channelType == models.ChannelTypeGroup {
+				showPreviews = ns.Group.ShowPreviews
+			} else {
+				showPreviews = ns.Private.ShowPreviews
+			}
+		}
+		bodyForUser := finalBody
+		if !showPreviews {
+			bodyForUser = "您收到一条新消息"
+		}
+		payloadJSON, _ := json.Marshal(map[string]any{
+			"title":        finalTitle,
+			"body":         bodyForUser,
+			"from_uid":     fromUID,
+			"channel_id":   peerForMute,
+			"channel_type": channelType,
+			"ts":           nowTS,
+		})
+		for _, sub := range subs {
+			if strings.TrimSpace(sub.Endpoint) == "" || strings.TrimSpace(sub.P256DH) == "" || strings.TrimSpace(sub.AuthSecret) == "" {
+				continue
+			}
+			tasks = append(tasks, webPushTask{uid: uid, sub: sub, payloadJSON: payloadJSON})
+		}
+	}
+	return tasks
+}
+
 // NotifyWebPushMessage asynchronously dispatches RFC 8291/8292 encrypted WebPush notifications
-// to recipients of a DM, group message, or 777000 service notification (respecting mute settings).
+// to recipients of a DM, group message, or 777000 service notification (respecting block, mute, and ShowPreviews settings).
 // Uses a single batched SQL query (ANY($1)) and bounded worker concurrency so message hot-paths never block.
 func (s *Server) NotifyWebPushMessage(ctx context.Context, fromUID, targetChannelID string, channelType uint8, title, body string) {
 	if s.store == nil || strings.TrimSpace(targetChannelID) == "" {
@@ -329,85 +430,15 @@ func (s *Server) NotifyWebPushMessage(ctx context.Context, fromUID, targetChanne
 		}
 	}
 
-	// Offload subscription batch lookup + mute checks + HTTP delivery off the hot send path!
+	// Offload subscription batch lookup + mute/privacy checks + HTTP delivery off the hot send path!
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
-		var recipients []string
-		var peerForMute string
-		if channelType == models.ChannelTypeGroup {
-			peerForMute = targetChannelID
-			if memberUIDs, err := s.store.ListGroupMemberUIDs(bgCtx, targetChannelID); err == nil {
-				recipients = make([]string, 0, len(memberUIDs))
-				for _, mUID := range memberUIDs {
-					if mUID != "" && mUID != fromUID && !models.IsSystemUser(mUID, "") {
-						recipients = append(recipients, mUID)
-					}
-				}
-			}
-		} else {
-			peerForMute = fromUID
-			recipients = []string{targetChannelID}
-		}
-		if len(recipients) == 0 {
-			return
-		}
-
-		// Single batched SQL query for all recipients' subscriptions instead of 3*N queries!
-		subsByUser, err := s.store.ListWebPushSubscriptionsByUsers(bgCtx, recipients)
-		if err != nil || len(subsByUser) == 0 {
-			return
-		}
-
-		finalTitle := strings.TrimSpace(title)
-		if finalTitle == "" {
-			if u, uErr := s.store.GetUserByUID(bgCtx, fromUID); uErr == nil && u != nil {
-				finalTitle = u.Nickname
-			}
-			if strings.TrimSpace(finalTitle) == "" {
-				finalTitle = "发电报"
-			}
-		}
-		finalBody := strings.TrimSpace(body)
-		if finalBody == "" {
-			finalBody = "您有一条新消息"
-		}
-		if len([]rune(finalBody)) > 140 {
-			finalBody = string([]rune(finalBody)[:140]) + "…"
-		}
-
-		type pushTask struct {
-			uid string
-			sub models.WebPushSubscription
-		}
-		var tasks []pushTask
-		for uid, subs := range subsByUser {
-			if len(subs) == 0 {
-				continue
-			}
-			if s.isWebPushMutedForUser(bgCtx, uid, peerForMute, channelType) {
-				continue
-			}
-			for _, sub := range subs {
-				if strings.TrimSpace(sub.Endpoint) == "" || strings.TrimSpace(sub.P256DH) == "" || strings.TrimSpace(sub.AuthSecret) == "" {
-					continue
-				}
-				tasks = append(tasks, pushTask{uid: uid, sub: sub})
-			}
-		}
+		tasks := s.buildWebPushTasks(bgCtx, fromUID, targetChannelID, channelType, title, body)
 		if len(tasks) == 0 {
 			return
 		}
-
-		payloadJSON, _ := json.Marshal(map[string]any{
-			"title":        finalTitle,
-			"body":         finalBody,
-			"from_uid":     fromUID,
-			"channel_id":   peerForMute,
-			"channel_type": channelType,
-			"ts":           time.Now().UnixMilli(),
-		})
 
 		for _, t := range tasks {
 			task := t
@@ -415,7 +446,7 @@ func (s *Server) NotifyWebPushMessage(ctx context.Context, fromUID, targetChanne
 			go func() {
 				defer func() { <-webPushWorkerSem }()
 				pushCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				status, sendErr := s.SendWebPush(pushCtx, task.sub, payloadJSON)
+				status, sendErr := s.SendWebPush(pushCtx, task.sub, task.payloadJSON)
 				pCancel()
 				if sendErr != nil && (status == http.StatusNotFound || status == http.StatusGone) {
 					_ = s.store.DeleteWebPushSubscription(context.Background(), task.uid, task.sub.Endpoint)

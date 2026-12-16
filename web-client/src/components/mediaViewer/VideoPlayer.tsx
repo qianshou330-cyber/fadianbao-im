@@ -4,6 +4,7 @@ import {
 import { getActions } from '../../global';
 
 import type { ApiDimensions, StoryboardInfo } from '../../api/types';
+import { ApiMediaFormat } from '../../api/types';
 
 import {
   buildMediaCdnFallbackUrls,
@@ -14,6 +15,7 @@ import { IS_IOS, IS_TOUCH_ENV, IS_YA_BROWSER } from '../../util/browser/windowEn
 import getPointerPosition from '../../util/events/getPointerPosition';
 import { getIsKeyboardShortcut } from '../../util/keyboardShortcuts';
 import { clamp } from '../../util/math';
+import * as mediaLoader from '../../util/mediaLoader';
 import safePlay from '../../util/safePlay';
 import stopEvent from '../../util/stopEvent';
 
@@ -38,6 +40,7 @@ import './VideoPlayer.scss';
 
 type OwnProps = {
   url?: string;
+  mediaHash?: string;
   storyboardInfo?: StoryboardInfo;
   isGif?: boolean;
   posterData?: string;
@@ -67,6 +70,7 @@ const REWIND_STEP = 5; // Seconds
 
 const VideoPlayer = ({
   url,
+  mediaHash,
   storyboardInfo,
   isGif,
   posterData,
@@ -100,12 +104,16 @@ const VideoPlayer = ({
   const videoRef = useRef<HTMLVideoElement>();
   const [fallbackUrl, setFallbackUrl] = useState<string | undefined>();
   const triedUrlsRef = useRef<Set<string>>(new Set());
+  const blobFallbackAttemptedRef = useRef(false);
+  const fallbackSeqRef = useRef(0);
   const effectiveUrl = fallbackUrl || url;
 
   useEffect(() => {
+    fallbackSeqRef.current += 1;
+    blobFallbackAttemptedRef.current = false;
     setFallbackUrl(undefined);
     triedUrlsRef.current = new Set(url ? [url] : []);
-  }, [url]);
+  }, [url, mediaHash]);
 
   const [isPlaying, setIsPlaying] = useState(!IS_TOUCH_ENV || !IS_IOS);
   const [isFullscreen, setFullscreen, exitFullscreen] = useFullscreen(videoRef, setIsPlaying);
@@ -206,11 +214,42 @@ const VideoPlayer = ({
   } = useBuffering();
   const hasLoadedFirstFrameRef = useRef(false);
 
+  const triggerNextFallbackOrAuthBlob = useLastCallback((failedUrl: string, reason: string) => {
+    if (!failedUrl || !/^https?:\/\//i.test(failedUrl)) return;
+    recordMediaCdnFailure(failedUrl, reason);
+    triedUrlsRef.current.add(failedUrl);
+    const candidates = buildMediaCdnFallbackUrls(url || failedUrl);
+    const nextUrl = candidates.find((cand) => !triedUrlsRef.current.has(cand));
+    if (nextUrl) {
+      triedUrlsRef.current.add(nextUrl);
+      setFallbackUrl(nextUrl);
+      return;
+    }
+    if (mediaHash && !blobFallbackAttemptedRef.current) {
+      blobFallbackAttemptedRef.current = true;
+      const seq = fallbackSeqRef.current;
+      void mediaLoader.fetch(mediaHash, ApiMediaFormat.BlobUrl)
+        .then((blobUrl) => {
+          if (fallbackSeqRef.current !== seq) return;
+          if (typeof blobUrl === 'string' && blobUrl && blobUrl !== failedUrl) {
+            setFallbackUrl(blobUrl);
+          }
+        })
+        .catch(() => undefined);
+    }
+  });
+
   const canReportUnsupported = useLastCallback(() => {
     const currentUrl = effectiveUrl || '';
     if (!currentUrl || !/^https?:\/\//i.test(currentUrl)) return true;
     const candidates = buildMediaCdnFallbackUrls(url || currentUrl);
-    return !candidates.some((cand) => cand !== currentUrl && !triedUrlsRef.current.has(cand));
+    if (candidates.some((cand) => cand !== currentUrl && !triedUrlsRef.current.has(cand))) {
+      return false;
+    }
+    if (mediaHash && !blobFallbackAttemptedRef.current) {
+      return false;
+    }
+    return true;
   });
 
   const isUnsupported = useUnsupportedMedia(
@@ -232,17 +271,10 @@ const VideoPlayer = ({
       if (hasLoadedFirstFrameRef.current || (video && video.readyState >= MIN_READY_STATE)) {
         return;
       }
-      recordMediaCdnFailure(effectiveUrl, 'video_first_frame_timeout');
-      triedUrlsRef.current.add(effectiveUrl);
-      const candidates = buildMediaCdnFallbackUrls(url || effectiveUrl);
-      const nextUrl = candidates.find((cand) => !triedUrlsRef.current.has(cand));
-      if (nextUrl) {
-        triedUrlsRef.current.add(nextUrl);
-        setFallbackUrl(nextUrl);
-      }
+      triggerNextFallbackOrAuthBlob(effectiveUrl, 'video_first_frame_timeout');
     }, 9000);
     return () => window.clearTimeout(timer);
-  }, [isMediaViewerOpen, effectiveUrl, url]);
+  }, [isMediaViewerOpen, effectiveUrl, triggerNextFallbackOrAuthBlob]);
 
   const {
     shouldRender: shouldRenderSpinner,
@@ -267,13 +299,13 @@ const VideoPlayer = ({
   useEffect(() => {
     if (noPlay || !isMediaViewerOpen || isUnsupported) {
       videoRef.current!.pause();
-    } else if (effectiveUrl && !IS_TOUCH_ENV) {
+    } else if (effectiveUrl && (!IS_TOUCH_ENV || Boolean(isGif))) {
       // Chrome does not automatically start playing when `effectiveUrl` becomes available (even with `autoPlay`),
-      // so we force it here. Contrary, iOS does not allow to call `play` without mouse event,
-      // so we need to use `autoPlay` instead to allow pre-buffering.
+      // so we force it here. Muted looping GIFs / video avatars (`isGif`) are also permitted to autoplay
+      // programmatically on touch devices (mobile browsers & touch-enabled Windows laptops) once `blob:` resolves.
       safePlay(videoRef.current!);
     }
-  }, [noPlay, isMediaViewerOpen, effectiveUrl, setMediaViewerMuted, isUnsupported]);
+  }, [noPlay, isMediaViewerOpen, effectiveUrl, setMediaViewerMuted, isUnsupported, isGif, isMuted]);
 
   useEffect(() => {
     videoRef.current!.volume = volume;
@@ -411,19 +443,16 @@ const VideoPlayer = ({
     if (effectiveUrl && /^https?:\/\//i.test(effectiveUrl)) {
       recordMediaCdnSuccess(effectiveUrl);
     }
+    const video = videoRef.current;
+    if (video && video.paused && !noPlay && isMediaViewerOpen && !isUnsupported && Boolean(isGif)) {
+      safePlay(video);
+    }
   });
 
   const handleVideoError = useLastCallback(() => {
     const failedUrl = effectiveUrl || '';
     if (!failedUrl || !/^https?:\/\//i.test(failedUrl)) return;
-    recordMediaCdnFailure(failedUrl, 'video_player_error');
-    triedUrlsRef.current.add(failedUrl);
-    const candidates = buildMediaCdnFallbackUrls(url || failedUrl);
-    const nextUrl = candidates.find((cand) => !triedUrlsRef.current.has(cand));
-    if (nextUrl) {
-      triedUrlsRef.current.add(nextUrl);
-      setFallbackUrl(nextUrl);
-    }
+    triggerNextFallbackOrAuthBlob(failedUrl, 'video_player_error');
   });
 
   const wrapperStyle = posterSize && `width: ${posterSize.width}px; height: ${posterSize.height}px`;

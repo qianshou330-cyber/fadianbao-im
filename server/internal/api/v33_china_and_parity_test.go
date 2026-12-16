@@ -194,6 +194,7 @@ func TestV33ChinaNetworkAndOfficialParity(t *testing.T) {
 	if rrCommon.Code != 200 || !strings.Contains(rrCommon.Body.String(), "g_fdb_test_room") {
 		t.Fatalf("common chats failed: %d %s", rrCommon.Code, rrCommon.Body.String())
 	}
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{FileID: "f_av1", UploaderUID: t1UID, Kind: "avatar", MimeType: "image/jpeg"})
 	_ = reqJSON(http.MethodPost, "/api/v1/users/"+t1UID+"/photos", t1Tok, map[string]any{"url": "/api/v1/media/f_av1"})
 	rrPhotos := reqJSON(http.MethodGet, "/api/v1/users/"+t1UID+"/photos", t1Tok, nil)
 	if rrPhotos.Code != 200 || !strings.Contains(rrPhotos.Body.String(), "f_av1") {

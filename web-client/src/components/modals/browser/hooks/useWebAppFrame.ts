@@ -8,7 +8,7 @@ import { getWebAppKey } from '../../../../global/helpers';
 import { getWebAppOrigin, isMessageFromIframe } from '../../../../util/browser/iframe';
 import { isValidProtocol } from '../../../../util/browser/url';
 import { extractCurrentThemeParams } from '../../../../util/themeStyle';
-import { getValidatedMiniAppOrigin } from '../../../../api/fadianbao/miniApps';
+import { getValidatedMiniAppOrigin, isSameOriginAsWindow } from '../../../../api/fadianbao/miniApps';
 import { REM } from '../../../common/helpers/mediaDimensions';
 
 import useLastCallback from '../../../../hooks/useLastCallback';
@@ -63,9 +63,10 @@ function useWebAppFrame(
   const pendingEventsRef = useRef<WebAppOutboundEvent[]>([]);
   const lastFrameSizeRef = useRef<{ width: number; height: number; isResizing?: boolean }>();
   const windowSize = useWindowSize();
-  const isSameOrigin = webApp?.isSameOrigin;
-  const webAppOrigin = isSameOrigin ? getWebAppOrigin(webApp.url) : undefined;
-  const targetPostMessageOrigin = webAppOrigin || getValidatedMiniAppOrigin(webApp?.url);
+  const isOpaqueSandboxed = Boolean(webApp?.url && isSameOriginAsWindow(webApp.url));
+  const isSameOrigin = webApp?.isSameOrigin && !isOpaqueSandboxed;
+  const webAppOrigin = isOpaqueSandboxed ? 'null' : (isSameOrigin ? getWebAppOrigin(webApp.url) : undefined);
+  const targetPostMessageOrigin = isOpaqueSandboxed ? '*' : (webAppOrigin || getValidatedMiniAppOrigin(webApp?.url));
 
   const flushPendingEvents = useCallback(() => {
     const frame = ref.current;

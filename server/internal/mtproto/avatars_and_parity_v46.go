@@ -271,14 +271,15 @@ func (g *Gateway) resolveUserAvatarMeta(ctx context.Context, u *models.User) (fi
 			if fileID == "" {
 				// Video-only avatar without static poster: AvatarURL is intentionally empty (never .mp4)
 				// so Web <img> never breaks, while MTProto still resolves the primary VideoFileID cleanly.
+				// NEVER treat synthetic REST "av_..." PhotoIDs as MediaFile.FileID; prefer URL fileID or VideoFileID!
 				for _, pp := range photos {
 					if pp.IsPrimary && pp.VideoFileID != "" {
-						fileID = pp.PhotoID
+						fileID = extractMediaFileIDFromURL(pp.URL)
 						if fileID == "" {
-							fileID = pp.VideoFileID
+							fileID = strings.TrimSpace(pp.VideoFileID)
 						}
 						hasVideo = true
-						videoFileID = pp.VideoFileID
+						videoFileID = strings.TrimSpace(pp.VideoFileID)
 						videoStartTS = pp.VideoStartTS
 						videoEmojiMarkup = pp.VideoEmojiMarkup
 						break
@@ -287,10 +288,12 @@ func (g *Gateway) resolveUserAvatarMeta(ctx context.Context, u *models.User) (fi
 			}
 			if fileID != "" {
 				for _, pp := range photos {
-					if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID || pp.IsPrimary {
+					ppURLFID := extractMediaFileIDFromURL(pp.URL)
+					exactMatch := ppURLFID == fileID || pp.PhotoID == fileID || pp.VideoFileID == fileID
+					if exactMatch || pp.IsPrimary {
 						if pp.VideoFileID != "" {
 							hasVideo = true
-							videoFileID = pp.VideoFileID
+							videoFileID = strings.TrimSpace(pp.VideoFileID)
 						}
 						if pp.VideoStartTS > 0 {
 							videoStartTS = pp.VideoStartTS
@@ -299,7 +302,7 @@ func (g *Gateway) resolveUserAvatarMeta(ctx context.Context, u *models.User) (fi
 							hasVideo = true
 							videoEmojiMarkup = pp.VideoEmojiMarkup
 						}
-						if pp.PhotoID == fileID || extractMediaFileIDFromURL(pp.URL) == fileID {
+						if exactMatch {
 							break
 						}
 					}
@@ -329,19 +332,24 @@ func (g *Gateway) resolveAvatarFileIDFromPeer(ctx context.Context, viewerUID str
 	case *tg.InputPeerSelf:
 		if viewerUID != "" {
 			if u, err := g.store.GetUserByUID(ctx, viewerUID); err == nil && u != nil {
-				return extractMediaFileIDFromURL(u.AvatarURL)
+				fid, _, _, _, _, _ := g.resolveUserAvatarMeta(ctx, u)
+				return fid
 			}
 		}
 	case *tg.InputPeerUser:
 		if uid := g.idMap.ResolveUserUID(ctx, g.store, p.UserID); uid != "" {
 			if u, err := g.store.GetUserByUID(ctx, uid); err == nil && u != nil {
-				return extractMediaFileIDFromURL(u.AvatarURL)
+				fid, _, _, _, _, _ := g.resolveUserAvatarMeta(ctx, u)
+				return fid
 			}
 		}
 	case *tg.InputPeerChannel:
 		if gid := g.idMap.ResolveGroupID(ctx, g.store, p.ChannelID); gid != "" {
 			if grp, err := g.store.GetGroup(ctx, gid); err == nil && grp != nil {
-				return extractMediaFileIDFromURL(grp.AvatarURL)
+				if fid := extractMediaFileIDFromURL(grp.AvatarURL); fid != "" {
+					return fid
+				}
+				return strings.TrimSpace(grp.VideoFileID)
 			}
 		}
 	}
@@ -724,6 +732,7 @@ func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, 
 	switch id := req.ID.(type) {
 	case *tg.InputPhotoEmpty:
 		empty := ""
+		_ = g.store.ClearPrimaryProfilePhoto(r.ctx, me.UID)
 		updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &empty, nil)
 		if err != nil || updated == nil {
 			updated = me
@@ -745,15 +754,16 @@ func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, 
 		var matched *models.UserProfilePhoto
 		for i := range photos {
 			ppFID := extractMediaFileIDFromURL(photos[i].URL)
-			if (goFID != "" && (photos[i].PhotoID == goFID || ppFID == goFID)) ||
-				(ppFID != "" && g.idMap.FileID(ppFID) == id.ID) {
+			if (goFID != "" && (photos[i].PhotoID == goFID || ppFID == goFID || photos[i].VideoFileID == goFID)) ||
+				(ppFID != "" && g.idMap.FileID(ppFID) == id.ID) ||
+				(photos[i].VideoFileID != "" && g.idMap.FileID(photos[i].VideoFileID) == id.ID) {
 				matched = &photos[i]
 				break
 			}
 		}
 		avatarURL := ""
 		if matched != nil {
-			if uURL, err := g.store.SetPrimaryProfilePhoto(r.ctx, me.UID, matched.PhotoID); err == nil && uURL != "" {
+			if uURL, err := g.store.SetPrimaryProfilePhoto(r.ctx, me.UID, matched.PhotoID); err == nil {
 				avatarURL = uURL
 			} else {
 				avatarURL = matched.URL
@@ -773,11 +783,14 @@ func (g *Gateway) handlePhotosUpdateProfilePhoto(r *reqCtx) (bin.Encoder, bool, 
 		}
 		g.broadcastProfileUpdate(r.ctx, updated)
 		fid := extractMediaFileIDFromURL(avatarURL)
+		if fid == "" && matched != nil {
+			fid = strings.TrimSpace(matched.VideoFileID)
+		}
 		w, h := g.getMediaDims(fid)
 		if w <= 0 || h <= 0 {
-			w, h = 512, 512
+			w, h = 640, 640
 		}
-		photo := g.buildPhotoForDC(g.idMap.FileID(fid), time.Now(), w, h, 0, g.sessionDC(r))
+		photo := g.buildAvatarPhotoForDC(g.idMap.FileID(fid), time.Now(), w, h, 0, g.sessionDC(r))
 		if matched != nil {
 			if vs := g.buildAvatarVideoSizes(r.ctx, matched.VideoFileID, matched.VideoStartTS, matched.VideoEmojiMarkup); len(vs) > 0 {
 				photo.SetVideoSizes(vs)
@@ -837,10 +850,10 @@ func (g *Gateway) handlePhotosUploadContactProfilePhoto(r *reqCtx) (bin.Encoder,
 		_ = g.store.SetContactCustomPhoto(r.ctx, me.UID, target.UID, customURL)
 	}
 	if w <= 0 || h <= 0 {
-		w, h = 512, 512
+		w, h = 640, 640
 	}
 	pid := g.idMap.FileID(mf.FileID)
-	photo := g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
+	photo := g.buildAvatarPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))
 	if strings.HasPrefix(strings.ToLower(mf.MimeType), "video/") {
 		startTS, _ := req.GetVideoStartTs()
 		vs := g.buildAvatarVideoSizes(r.ctx, mf.FileID, startTS, "")
@@ -1056,6 +1069,8 @@ func tgFilterToSearchKind(filter tg.MessagesFilterClass) string {
 		return "music"
 	case *tg.InputMessagesFilterPinned:
 		return "pinned"
+	case *tg.InputMessagesFilterChatPhotos:
+		return "chat_photos"
 	default:
 		return ""
 	}
@@ -1092,6 +1107,8 @@ func matchSearchFilter(m models.AuditMessage, filter tg.MessagesFilterClass) boo
 		return m.MsgType == models.MsgTypeFile && strings.Contains(strings.ToLower(m.PayloadJSON), `"audio/`)
 	case *tg.InputMessagesFilterPinned:
 		return true
+	case *tg.InputMessagesFilterChatPhotos:
+		return m.MsgType == models.MsgTypeService && strings.Contains(strings.ToLower(m.PayloadJSON), `"service_action":"chat_edit_photo"`)
 	default:
 		return true
 	}

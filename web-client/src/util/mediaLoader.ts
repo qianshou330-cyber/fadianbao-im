@@ -157,7 +157,12 @@ export function fetch<T extends ApiMediaFormat>(
   // Fetching again would replace the cached blob URL, which stays in use, without revoking it
   const cached = getMemoryCacheEntry(url);
   if (cached !== undefined) {
-    return Promise.resolve(cached);
+    const isDirectHttpForBlobRequest = mediaFormat === ApiMediaFormat.BlobUrl
+      && typeof cached === 'string'
+      && /^https?:\/\//i.test(cached);
+    if (!isDirectHttpForBlobRequest) {
+      return Promise.resolve(cached);
+    }
   }
 
   // v3.4.1: Zero-copy direct asset URL for built-in .tgs animated stickers (0ms, no double-fetch!)

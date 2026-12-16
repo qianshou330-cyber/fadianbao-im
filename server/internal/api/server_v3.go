@@ -706,22 +706,19 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 	uCopy := *u
 	s.hydrateUserMedia(ctx, &uCopy)
 	userPayload := map[string]any{
-		"uid":             uCopy.UID,
-		"username":        uCopy.Username,
-		"nickname":        uCopy.Nickname,
-		"avatar_url":      uCopy.AvatarURL,
-		"bio":             uCopy.Bio,
-		"role":            uCopy.Role,
-		"online_privacy":  uCopy.OnlinePrivacy,
-		"username_locked": uCopy.UsernameLocked,
-	}
-	if uCopy.HasVideoAvatar {
-		userPayload["has_video_avatar"] = true
-		userPayload["avatar_video_url"] = uCopy.AvatarVideoURL
-		userPayload["video_file_id"] = uCopy.VideoFileID
-		if uCopy.VideoStartTS > 0 {
-			userPayload["video_start_ts"] = uCopy.VideoStartTS
-		}
+		"uid":              uCopy.UID,
+		"username":         uCopy.Username,
+		"nickname":         uCopy.Nickname,
+		"avatar_url":       uCopy.AvatarURL,
+		"avatar_photo_id":  uCopy.AvatarPhotoID,
+		"bio":              uCopy.Bio,
+		"role":             uCopy.Role,
+		"online_privacy":   uCopy.OnlinePrivacy,
+		"username_locked":  uCopy.UsernameLocked,
+		"has_video_avatar": uCopy.HasVideoAvatar,
+		"avatar_video_url": uCopy.AvatarVideoURL,
+		"video_file_id":    uCopy.VideoFileID,
+		"video_start_ts":   uCopy.VideoStartTS,
 	}
 	payload, _ := json.Marshal(map[string]any{"user": userPayload})
 	evt := wshub.Event{
@@ -788,6 +785,27 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	if avatarChanged && !s.requireFeature(w, r, "allow_change_avatar") {
 		return
 	}
+	if avatarChanged {
+		if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) != "" {
+			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", *req.AvatarURL); code != 0 {
+				writeErr(w, code, msg)
+				return
+			}
+		}
+		var reqVideoFID, reqVideoURL string
+		if req.VideoFileID != nil {
+			reqVideoFID = strings.TrimSpace(*req.VideoFileID)
+		}
+		if req.AvatarVideoURL != nil {
+			reqVideoURL = strings.TrimSpace(*req.AvatarVideoURL)
+		}
+		if reqVideoFID != "" || reqVideoURL != "" {
+			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL); code != 0 {
+				writeErr(w, code, msg)
+				return
+			}
+		}
+	}
 	u, err := s.store.UpdateUserProfile(r.Context(), claims.UID, req.Nickname, req.Bio, req.AvatarURL, req.OnlinePrivacy)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -832,6 +850,12 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 				VideoEmojiMarkup: videoEmojiMarkup,
 				IsPrimary:        true,
 			})
+			if freshU, fErr := s.store.GetUserByUID(r.Context(), claims.UID); fErr == nil && freshU != nil {
+				u = freshU
+			}
+		} else if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) == "" {
+			// Explicitly clearing avatar_url MUST also clear user_profile_photos.is_primary so old video avatars never resurrect.
+			_ = s.store.ClearPrimaryProfilePhoto(r.Context(), claims.UID)
 			if freshU, fErr := s.store.GetUserByUID(r.Context(), claims.UID); fErr == nil && freshU != nil {
 				u = freshU
 			}
@@ -1474,6 +1498,27 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) != "" {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", *req.AvatarURL); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+	}
+	if req.VideoFileID != nil || req.AvatarVideoURL != nil {
+		var reqVideoFID, reqVideoURL string
+		if req.VideoFileID != nil {
+			reqVideoFID = strings.TrimSpace(*req.VideoFileID)
+		}
+		if req.AvatarVideoURL != nil {
+			reqVideoURL = strings.TrimSpace(*req.AvatarVideoURL)
+		}
+		if reqVideoFID != "" || reqVideoURL != "" {
+			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL); code != 0 {
+				writeErr(w, code, msg)
+				return
+			}
+		}
+	}
 	updated, err := s.store.UpdateGroupSettings(r.Context(), gid, req.Name, req.Description, req.Announcement, req.InviteSlug, req.SlowModeSec, req.IsMutedAll)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1566,8 +1611,8 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	s.hydrateGroupMedia(updated)
-	s.attachGroupViewerRights(r.Context(), updated, claims.UID)
 	s.broadcastGroupUpdated(r.Context(), updated)
+	s.attachGroupViewerRights(r.Context(), updated, claims.UID)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 

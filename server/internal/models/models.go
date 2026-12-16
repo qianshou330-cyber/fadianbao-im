@@ -83,6 +83,7 @@ type User struct {
 	Phone                string     `json:"phone"`
 	Nickname             string     `json:"nickname"`
 	AvatarURL            string     `json:"avatar_url"`
+	AvatarPhotoID        string     `json:"avatar_photo_id,omitempty"`
 	AvatarVideoURL       string     `json:"avatar_video_url,omitempty"`
 	VideoFileID          string     `json:"video_file_id,omitempty"`
 	VideoStartTS         float64    `json:"video_start_ts,omitempty"`
@@ -573,6 +574,8 @@ type Group struct {
 	DefaultBannedRightsJSON string            `json:"default_banned_rights_json,omitempty"`
 	MyIsMuted               bool              `json:"my_is_muted,omitempty"`
 	MyBannedRights          string            `json:"my_banned_rights,omitempty"`
+	MyRole                  string            `json:"my_role,omitempty"`
+	MyAdminRights           map[string]bool   `json:"my_admin_rights,omitempty"`
 	MemberCount             int               `json:"member_count"`
 	MemberUIDs              []string          `json:"member_uids,omitempty"`
 	BannedUIDs              []string          `json:"banned_uids,omitempty"`
@@ -999,6 +1002,7 @@ type UserProfilePhoto struct {
 	UserUID          string    `json:"user_uid"`
 	URL              string    `json:"url"`
 	VideoFileID      string    `json:"video_file_id,omitempty"`
+	VideoURL         string    `json:"video_url,omitempty"`
 	VideoStartTS     float64   `json:"video_start_ts,omitempty"`
 	VideoEmojiMarkup string    `json:"video_emoji_markup,omitempty"`
 	IsPrimary        bool      `json:"is_primary"`

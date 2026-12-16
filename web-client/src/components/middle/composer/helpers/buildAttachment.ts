@@ -281,15 +281,15 @@ export function buildAttachmentWithVideoCover(
   if (!attachment.quick) return attachment;
 
   const { width, height } = attachment.quick;
-  const blobUrl = URL.createObjectURL(coverBlob);
+  const coverBlobUrl = URL.createObjectURL(coverBlob);
 
   return {
     ...attachment,
-    videoCover: { blobUrl, width: coverSize?.width ?? width, height: coverSize?.height ?? height },
+    videoCover: { blobUrl: coverBlobUrl, width: coverSize?.width ?? width, height: coverSize?.height ?? height },
     editState: {
       document: {
         ...createEditDocument({ width, height }),
-        cover: { type: 'image', blobUrl: URL.createObjectURL(coverBlob) },
+        cover: { type: 'image', blobUrl: coverBlobUrl },
       },
       undoStack: [],
       redoStack: [],

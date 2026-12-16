@@ -8,6 +8,7 @@ export interface GoUser {
   phone?: string;
   phone_visible?: boolean;
   nickname: string;
+  avatar_photo_id?: string;
   avatar_url?: string;
   avatar_video_url?: string;
   video_file_id?: string;
@@ -47,6 +48,7 @@ export interface GoContact {
   phone?: string;
   phone_visible?: boolean;
   nickname: string;
+  avatar_photo_id?: string;
   avatar_url?: string;
   avatar_video_url?: string;
   video_file_id?: string;
@@ -74,6 +76,7 @@ export interface GoGroup {
   name: string;
   kind?: 'group' | 'channel' | 'forum' | string;
   description?: string;
+  avatar_photo_id?: string;
   avatar_url?: string;
   avatar_video_url?: string;
   video_file_id?: string;
@@ -97,6 +100,9 @@ export interface GoGroup {
   view_forum_as_messages?: boolean;
   default_banned_rights_json?: string;
   default_banned_rights?: Record<string, any>;
+  my_role?: string;
+  my_admin_rights?: Record<string, any> | string;
+  my_admin_rights_json?: string;
   my_is_muted?: boolean;
   my_banned_rights?: Record<string, any>;
   my_banned_rights_json?: string;

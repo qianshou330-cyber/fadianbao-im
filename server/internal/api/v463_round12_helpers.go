@@ -94,11 +94,12 @@ func (s *Server) isVideoAvatarOrigURL(ctx context.Context, rawURL, videoFileID s
 }
 
 // hydrateUserMedia signs local avatar URLs onto the configured CDN and hydrates primary
-// dynamic video avatar metadata (avatar_video_url, video_file_id, video_start_ts, has_video_avatar).
+// dynamic video avatar metadata (avatar_photo_id, avatar_video_url, video_file_id, video_start_ts, has_video_avatar).
 func (s *Server) hydrateUserMedia(ctx context.Context, u *models.User) {
 	if s == nil || u == nil {
 		return
 	}
+	rawAvatarURL := strings.TrimSpace(u.AvatarURL)
 	if u.AvatarURL != "" {
 		u.AvatarURL = s.SignMediaURLIfLocal(u.AvatarURL)
 	}
@@ -116,9 +117,29 @@ func (s *Server) hydrateUserMedia(ctx context.Context, u *models.User) {
 			break
 		}
 	}
-	if primary == nil {
-		primary = &photos[0]
+	// Only fall back to non-primary rows if user still has a non-empty AvatarURL;
+	// if AvatarURL was explicitly cleared and is_primary was cleared, NEVER resurrect an old avatar!
+	if primary == nil && rawAvatarURL != "" {
+		rawFID := extractMediaFileIDFromURLAPI(rawAvatarURL)
+		for i := range photos {
+			if (rawFID != "" && extractMediaFileIDFromURLAPI(photos[i].URL) == rawFID) || strings.TrimSpace(photos[i].URL) == rawAvatarURL {
+				primary = &photos[i]
+				break
+			}
+		}
+		if primary == nil {
+			primary = &photos[0]
+		}
 	}
+	if primary == nil {
+		u.AvatarPhotoID = ""
+		u.VideoFileID = ""
+		u.VideoStartTS = 0
+		u.AvatarVideoURL = ""
+		u.HasVideoAvatar = false
+		return
+	}
+	u.AvatarPhotoID = primary.PhotoID
 	if primary.VideoFileID != "" {
 		u.VideoFileID = primary.VideoFileID
 		u.VideoStartTS = primary.VideoStartTS
@@ -139,6 +160,7 @@ func (s *Server) hydrateContactMedia(ctx context.Context, c *models.Contact) {
 	if s == nil || c == nil {
 		return
 	}
+	rawAvatarURL := strings.TrimSpace(c.AvatarURL)
 	if c.AvatarURL != "" {
 		c.AvatarURL = s.SignMediaURLIfLocal(c.AvatarURL)
 	}
@@ -156,8 +178,24 @@ func (s *Server) hydrateContactMedia(ctx context.Context, c *models.Contact) {
 			break
 		}
 	}
+	if primary == nil && rawAvatarURL != "" {
+		rawFID := extractMediaFileIDFromURLAPI(rawAvatarURL)
+		for i := range photos {
+			if (rawFID != "" && extractMediaFileIDFromURLAPI(photos[i].URL) == rawFID) || strings.TrimSpace(photos[i].URL) == rawAvatarURL {
+				primary = &photos[i]
+				break
+			}
+		}
+		if primary == nil {
+			primary = &photos[0]
+		}
+	}
 	if primary == nil {
-		primary = &photos[0]
+		c.VideoFileID = ""
+		c.VideoStartTS = 0
+		c.AvatarVideoURL = ""
+		c.HasVideoAvatar = false
+		return
 	}
 	if primary.VideoFileID != "" {
 		c.VideoFileID = primary.VideoFileID
@@ -172,6 +210,120 @@ func (s *Server) hydrateContactMedia(ctx context.Context, c *models.Contact) {
 			}
 		}
 	}
+}
+
+// authorizeMediaRef closes REST HMAC media signing oracles and unauthorized media references (P0-SEC-1 / P0-SEC-2):
+// Any caller-supplied local file_id, /api/v1/media/<id>, or /oss-media/<key> reference MUST resolve to a
+// MediaFile that the caller uploaded, is an admin for, is a non-protected public media kind, or is authorized
+// to access via CanUserAccessMediaFile (strictly rejecting protect_content / noforwards media owned by others).
+func (s *Server) authorizeMediaRef(ctx context.Context, claims *Claims, explicitFileID, rawURL string) (*models.MediaFile, int, string) {
+	fidExplicit := strings.TrimSpace(explicitFileID)
+	uTrim := strings.TrimSpace(rawURL)
+	fidFromURL, _ := extractSignedPathMediaFileID(uTrim)
+	ossKey := extractOSSStorageKeyFromURL(uTrim)
+	hasLocalPath := strings.Contains(uTrim, "/api/v1/media/") || ossKey != ""
+
+	if fidExplicit != "" && fidFromURL != "" && fidExplicit != fidFromURL {
+		return nil, http.StatusForbidden, "媒体文件标识与链接不一致"
+	}
+	isLocalRef := fidExplicit != "" || fidFromURL != "" || hasLocalPath
+	if !isLocalRef {
+		return nil, 0, ""
+	}
+	isAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	mf := s.resolveStoryMediaFile(ctx, fidExplicit, uTrim)
+	if mf == nil {
+		if !isAdmin {
+			return nil, http.StatusForbidden, "无权使用未知或无权限的媒体文件"
+		}
+		return nil, 0, ""
+	}
+	if isAdmin || (claims != nil && mf.UploaderUID == claims.UID) {
+		return mf, 0, ""
+	}
+	if claims == nil || claims.UID == "" {
+		return nil, http.StatusForbidden, "无权使用该媒体文件"
+	}
+	if protected, _ := s.store.IsMediaFileProtectedForUser(ctx, claims.UID, mf.FileID); protected {
+		return nil, http.StatusForbidden, "受保护会话或禁止转发的媒体不可复用"
+	}
+	if isPublicMediaKind(mf.Kind) {
+		return mf, 0, ""
+	}
+	okAccess, _ := s.store.CanUserAccessMediaFile(ctx, claims.UID, mf.FileID)
+	if !okAccess {
+		return nil, http.StatusForbidden, "无权使用该媒体文件"
+	}
+	if settings, sErr := s.store.GetSettings(ctx); sErr == nil && settings.Features.GlobalProtectContent {
+		return nil, http.StatusForbidden, "全局防转发模式下禁止复用他人媒体"
+	}
+	return mf, 0, ""
+}
+
+// authorizePayloadMediaRefs validates all caller-supplied local media references inside a REST message payload
+// (including nested album items/attachments) before persisting or signing.
+func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, payload map[string]any) (int, string) {
+	if payload == nil {
+		return 0, ""
+	}
+	checkMap := func(m map[string]any) (int, string) {
+		if m == nil {
+			return 0, ""
+		}
+		fid, _ := m["file_id"].(string)
+		mediaFID, _ := m["media_file_id"].(string)
+		videoFID, _ := m["video_file_id"].(string)
+		thumbFID, _ := m["thumb_file_id"].(string)
+		rawURL, _ := m["url"].(string)
+		mediaURL, _ := m["media_url"].(string)
+		thumbURL, _ := m["thumb_url"].(string)
+		previewURL, _ := m["preview_url"].(string)
+		posterURL, _ := m["poster_url"].(string)
+
+		if strings.TrimSpace(fid) != "" || strings.TrimSpace(rawURL) != "" {
+			if _, code, msg := s.authorizeMediaRef(ctx, claims, fid, rawURL); code != 0 {
+				return code, msg
+			}
+		}
+		if strings.TrimSpace(mediaFID) != "" || strings.TrimSpace(mediaURL) != "" {
+			if _, code, msg := s.authorizeMediaRef(ctx, claims, mediaFID, mediaURL); code != 0 {
+				return code, msg
+			}
+		}
+		if strings.TrimSpace(videoFID) != "" {
+			if _, code, msg := s.authorizeMediaRef(ctx, claims, videoFID, ""); code != 0 {
+				return code, msg
+			}
+		}
+		if strings.TrimSpace(thumbFID) != "" || strings.TrimSpace(thumbURL) != "" {
+			if _, code, msg := s.authorizeMediaRef(ctx, claims, thumbFID, thumbURL); code != 0 {
+				return code, msg
+			}
+		}
+		for _, u := range []string{previewURL, posterURL} {
+			if strings.TrimSpace(u) != "" {
+				if _, code, msg := s.authorizeMediaRef(ctx, claims, "", u); code != 0 {
+					return code, msg
+				}
+			}
+		}
+		return 0, ""
+	}
+	if code, msg := checkMap(payload); code != 0 {
+		return code, msg
+	}
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		if arr, ok := payload[arrKey].([]any); ok {
+			for _, elem := range arr {
+				if itemMap, ok := elem.(map[string]any); ok {
+					if code, msg := checkMap(itemMap); code != 0 {
+						return code, msg
+					}
+				}
+			}
+		}
+	}
+	return 0, ""
 }
 
 // hydrateGroupMedia signs a Group's AvatarURL onto the configured CDN and populates AvatarVideoURL/HasVideoAvatar.

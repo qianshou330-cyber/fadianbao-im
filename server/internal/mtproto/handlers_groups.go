@@ -684,6 +684,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		now := int(time.Now().Unix())
 		ch := g.mapChannel(r.ctx, updated, me.UID)
 		memberUIDs := g.groupMemberUIDs(r.ctx, updated.GroupID, updated.MemberUIDs)
+		g.emitGroupUpdatedHub(r.ctx, updated, memberUIDs, me.UID)
 		g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
 			vch := g.mapChannel(sessCtx, updated, viewerUID)
 			return &tg.Updates{
@@ -737,12 +738,16 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		avatarURL := ""
 		videoFileID := ""
+		photoFileID := ""
+		var photoW, photoH int
+		var photoSizeBytes int64
 		var videoStartTS float64
 		videoEmojiMarkup := ""
+		isDeletePhoto := false
 		switch ph := req.Photo.(type) {
 		case *tg.InputChatUploadedPhoto:
 			if vObj, ok := ph.GetVideo(); ok && vObj != nil {
-				vmf, _, _, err := g.commitInputFile(r.ctx, me.UID, vObj, "avatar", "video/mp4")
+				vmf, vw, vh, err := g.commitInputFile(r.ctx, me.UID, vObj, "avatar", "video/mp4")
 				if err != nil {
 					return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
 				}
@@ -752,6 +757,12 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				g.ensureNormalizedVideoAvatar(r.ctx, vmf, videoStartTS)
 				_ = g.idMap.FileID(vmf.FileID)
 				videoFileID = vmf.FileID
+				photoFileID = vmf.FileID
+				photoW, photoH = vw, vh
+				if vmf.Width > 0 && vmf.Height > 0 {
+					photoW, photoH = vmf.Width, vmf.Height
+				}
+				photoSizeBytes = vmf.SizeBytes
 				if vmf.PosterKey != "" {
 					avatarURL = "/api/v1/media/" + vmf.FileID + "/poster"
 				} else {
@@ -759,18 +770,25 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				}
 			}
 			if fObj, ok := ph.GetFile(); ok && fObj != nil {
-				mf, _, _, err := g.commitInputFile(r.ctx, me.UID, fObj, "avatar", "image/jpeg")
+				mf, fw, fh, err := g.commitInputFile(r.ctx, me.UID, fObj, "avatar", "image/jpeg")
 				if err != nil {
 					return nil, true, tgerr.New(400, "PHOTO_INVALID")
 				}
 				_ = g.idMap.FileID(mf.FileID)
 				avatarURL = "/api/v1/media/" + mf.FileID
+				photoFileID = mf.FileID
+				photoW, photoH = fw, fh
+				if mf.Width > 0 && mf.Height > 0 {
+					photoW, photoH = mf.Width, mf.Height
+				}
+				photoSizeBytes = mf.SizeBytes
 			}
 			if em, ok := ph.GetVideoEmojiMarkup(); ok && em != nil {
 				videoEmojiMarkup = encodeVideoEmojiMarkupJSON(em)
 			}
 		case *tg.InputChatPhotoEmpty:
 			avatarURL = ""
+			isDeletePhoto = true
 		}
 		updated, err := g.store.UpdateGroupAvatarVideo(r.ctx, gid, avatarURL, videoFileID, videoStartTS, videoEmojiMarkup)
 		if err != nil || updated == nil {
@@ -783,13 +801,112 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			PrevValue: grp.AvatarURL,
 			NewValue:  avatarURL,
 		})
-		g.broadcastChannelUpdate(r.ctx, updated)
+
+		// P0-AV-S4: Persist MessageActionChatEditPhoto / MessageActionChatDeletePhoto service message so
+		// messages.search(InputMessagesFilterChatPhotos) and group avatar history galleries work natively!
+		now := time.Now()
+		svcMsgID := uuid.NewString()
+		tgMsgID := g.idMap.MsgID(svcMsgID)
+		svcAction := "chat_edit_photo"
+		svcText := "更新了群头像"
+		if updated.Kind == models.GroupKindChannel {
+			svcText = "更新了频道头像"
+		}
+		if isDeletePhoto || (photoFileID == "" && avatarURL == "" && videoFileID == "") {
+			svcAction = "chat_delete_photo"
+			svcText = "删除了群头像"
+			if updated.Kind == models.GroupKindChannel {
+				svcText = "删除了频道头像"
+			}
+		}
+		payloadMap := map[string]any{
+			"type":           models.MsgTypeService,
+			"message_id":     svcMsgID,
+			"tg_msg_id":      tgMsgID,
+			"from_uid":       me.UID,
+			"from_name":      me.Nickname,
+			"from_username":  me.Username,
+			"service_action": svcAction,
+			"text":           svcText,
+			"sent_at":        now.UTC().Format(time.RFC3339),
+		}
+		if svcAction == "chat_edit_photo" {
+			if photoFileID != "" {
+				payloadMap["file_id"] = photoFileID
+			}
+			if avatarURL != "" {
+				payloadMap["avatar_url"] = avatarURL
+			}
+			if videoFileID != "" {
+				payloadMap["video_file_id"] = videoFileID
+				payloadMap["is_video"] = true
+			}
+			if videoStartTS > 0 {
+				payloadMap["video_start_ts"] = videoStartTS
+			}
+			if videoEmojiMarkup != "" {
+				payloadMap["video_emoji_markup"] = videoEmojiMarkup
+			}
+			if photoW > 0 {
+				payloadMap["width"] = photoW
+			}
+			if photoH > 0 {
+				payloadMap["height"] = photoH
+			}
+			if photoSizeBytes > 0 {
+				payloadMap["size_bytes"] = photoSizeBytes
+			}
+		}
+		payloadBytes, _ := json.Marshal(payloadMap)
+		audit := &models.AuditMessage{
+			MessageID:   svcMsgID,
+			ChannelID:   gid,
+			ChannelType: models.ChannelTypeGroup,
+			FromUID:     me.UID,
+			MsgType:     models.MsgTypeService,
+			PayloadJSON: string(payloadBytes),
+			TGMsgID:     tgMsgID,
+			CreatedAt:   now,
+		}
+		_ = g.store.SaveAuditMessage(r.ctx, audit)
+		chPts := g.logChannelPtsMessage(r.ctx, gid, "new_message", audit)
+		g.markOriginSession(svcMsgID, r.session.key(), chPts)
+
+		memberUIDs := g.groupMemberUIDs(r.ctx, updated.GroupID, updated.MemberUIDs)
+		g.emitGroupUpdatedHub(r.ctx, updated, memberUIDs, me.UID)
+		g.pushUpdatesToUsers(memberUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			vch := g.mapChannel(sessCtx, updated, viewerUID)
+			svcMsg, svcUsers, _ := g.mapAuditMessageClass(sessCtx, audit, viewerUID)
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateChannel{ChannelID: vch.ID},
+					&tg.UpdateNewChannelMessage{
+						Message:  svcMsg,
+						Pts:      chPts,
+						PtsCount: 1,
+					},
+				},
+				Users: svcUsers,
+				Chats: []tg.ChatClass{vch},
+				Date:  int(now.Unix()),
+				Seq:   0,
+			}
+		})
 		ch := g.mapChannel(r.ctx, updated, me.UID)
+		callerSvcMsg, callerUsers, _ := g.mapAuditMessageClass(r.ctx, audit, me.UID)
 		return &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ch.ID}},
-			Chats:   []tg.ChatClass{ch},
-			Date:    int(time.Now().Unix()),
-			Seq:     0,
+			Updates: []tg.UpdateClass{
+				&tg.UpdateChannel{ChannelID: ch.ID},
+				&tg.UpdateNewChannelMessage{
+					Message:  callerSvcMsg,
+					Pts:      chPts,
+					PtsCount: 1,
+				},
+			},
+			Users: callerUsers,
+			Chats: []tg.ChatClass{ch},
+			Date:  int(now.Unix()),
+			Seq:   0,
 		}, true, nil
 
 	case tg.ChannelsEditBannedRequestTypeID:
@@ -825,19 +942,17 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				return nil, true, tgerr.New(403, "USER_ADMIN_INVALID")
 			}
 		}
+		var kickedUID string
 		if req.BannedRights.ViewMessages {
-			// Kick / ban from group: persist ban list and remove from live hub immediately
-			_ = g.store.RemoveGroupMember(r.ctx, gid, targetRP.TargetID)
-			_ = g.store.AddGroupBan(r.ctx, gid, targetRP.TargetID)
-			if g.hub != nil {
-				g.hub.LeaveGroupOnline(targetRP.TargetID, gid)
-				g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetRP.TargetID)
-			}
+			// Kick / ban from group: persist ban list, notify kicked user BEFORE removing online membership!
+			kickedUID = targetRP.TargetID
+			_ = g.store.RemoveGroupMember(r.ctx, gid, kickedUID)
+			_ = g.store.AddGroupBan(r.ctx, gid, kickedUID)
 			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
 				GroupID:   gid,
 				ActorUID:  me.UID,
 				Action:    "kick",
-				TargetUID: targetRP.TargetID,
+				TargetUID: kickedUID,
 			})
 		} else {
 			// Granular restrictions (mute, no media, no stickers, no links, timed until_date)
@@ -854,6 +969,26 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			})
 		}
 		grpAfter, _ := g.store.GetGroup(r.ctx, gid)
+		if kickedUID != "" {
+			// P1-SYNC-5: Notify kicked user on BOTH MTProto (Left=true) and WebSocket BEFORE LeaveGroupOnline!
+			if grpAfter != nil {
+				g.emitGroupUpdatedHub(r.ctx, grpAfter, []string{kickedUID}, me.UID)
+				tgChanID := g.idMap.GroupID(r.ctx, g.store, grpAfter.GroupID)
+				nowSec := int(time.Now().Unix())
+				g.pushUpdatesToUsers([]string{kickedUID}, sessionKey{}, func(pctx context.Context, targetUID string) tg.UpdatesClass {
+					ch := g.mapChannel(pctx, grpAfter, targetUID)
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: tgChanID}},
+						Chats:   []tg.ChatClass{ch},
+						Date:    nowSec,
+					}
+				})
+			}
+			if g.hub != nil {
+				g.hub.LeaveGroupOnline(kickedUID, gid)
+				g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, kickedUID)
+			}
+		}
 		var chats []tg.ChatClass
 		if grpAfter != nil {
 			g.broadcastChannelUpdate(r.ctx, grpAfter)

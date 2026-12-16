@@ -418,8 +418,9 @@ func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChann
 		if len(toks) == 0 {
 			continue
 		}
-		// Skip users currently online on Web WS or active non-auxiliary MTProto session.
-		if s.isUserOnlineForPush(uid) {
+		// R18-D4: Only suppress iOS APNs when an active foreground iOS MTProto session is online
+		// (NEVER suppress iOS lock-screen push simply because Web or Desktop is online).
+		if s.isIOSClientOnline(uid) {
 			continue
 		}
 		if !isGroup && s.store.IsBlocked(ctx, uid, fromUID) {

@@ -3217,4 +3217,8 @@ export const ZH_HANS_STRINGS: Record<string, LangPackStringValue> = {
   SettingsKeywordsLanguage: "语言, 中文, 英文, 翻译",
   SettingsKeywordsLastSeen: "在线状态, 最后上线, 隐身",
   SettingsKeywordsLogOut: "退出登录, 注销, 登出",
+  // Round 18 v4.6.9: Complete Chinese & FaDianBao brand overrides
+  PublicLinksLimitSubtitle: "最多可保留 {count} 个 aiwl2027.com/username 公开链接",
+  CocoonFeature1UsernameLink: "https://aiwl2027.com/",
+  CocoonFooterLink: "https://aiwl2027.com/",
 };

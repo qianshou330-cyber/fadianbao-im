@@ -86,9 +86,9 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 	hasProtectedRef := false
 	hasUnprotectedRef := false
 
-	// Check messages referencing fileID in channels accessible to uid.
+	// Check messages referencing fileID in channels accessible to uid (structured media fields only; exclude text messages).
 	for _, msg := range m.messages {
-		if msg == nil || !strings.Contains(msg.PayloadJSON, fileID) {
+		if !auditMessageReferencesMediaFile(msg, fileID) {
 			continue
 		}
 		if msg.ChannelType == models.ChannelTypeGroup {
@@ -308,37 +308,42 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 	if uid == "" || fileID == "" {
 		return false, nil
 	}
-	like := "%" + fileID + "%"
-	dmPrefix := "p:" + uid + ":%"
-	dmSuffix := "%:" + uid
+	like := "%" + escapeLikePattern(fileID) + "%"
+	dmPrefix := "p:" + escapeLikePattern(uid) + ":%"
+	dmSuffix := "%:" + escapeLikePattern(uid)
 
 	hasProtectedRef := false
 	hasUnprotectedRef := false
 
-	// Inspect messages referencing fileID in channels accessible to uid.
+	// Inspect non-text messages referencing fileID in channels accessible to uid (verify structured media fields).
 	rows, err := s.pool.Query(ctx, `
-		SELECT m.channel_id, m.channel_type, m.from_uid, COALESCE(g.protect_content, FALSE)
+		SELECT m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json, COALESCE(g.protect_content, FALSE)
 		FROM message_audit_logs m
 		LEFT JOIN groups g ON m.channel_type = 2 AND g.group_id = m.channel_id
-		WHERE m.payload_json LIKE $1
+		WHERE m.msg_type <> $5
+		  AND m.payload_json LIKE $1 ESCAPE '\'
 		  AND (
-			(m.channel_type = 1 AND (m.channel_id LIKE $2 OR m.channel_id LIKE $3 OR m.from_uid = $4))
+			(m.channel_type = 1 AND (m.channel_id LIKE $2 ESCAPE '\' OR m.channel_id LIKE $3 ESCAPE '\' OR m.from_uid = $4))
 			OR (m.channel_type = 2 AND EXISTS (
 				SELECT 1 FROM group_members gm WHERE gm.group_id = m.channel_id AND gm.user_uid = $4
 			))
 		  )
 		LIMIT 50
-	`, like, dmPrefix, dmSuffix, uid)
+	`, like, dmPrefix, dmSuffix, uid, models.MsgTypeText)
 	if err != nil {
 		return false, err
 	}
 	for rows.Next() {
-		var chID, fromUID string
+		var chID, fromUID, payloadJSON string
 		var chType uint8
+		var msgType int
 		var grpProtect bool
-		if scanErr := rows.Scan(&chID, &chType, &fromUID, &grpProtect); scanErr != nil {
+		if scanErr := rows.Scan(&chID, &chType, &fromUID, &msgType, &payloadJSON, &grpProtect); scanErr != nil {
 			rows.Close()
 			return false, scanErr
+		}
+		if !auditMessageReferencesMediaFile(&models.AuditMessage{MsgType: msgType, PayloadJSON: payloadJSON}, fileID) {
+			continue
 		}
 		if chType == models.ChannelTypeGroup {
 			if grpProtect {

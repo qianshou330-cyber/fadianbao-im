@@ -223,6 +223,7 @@ type Store interface {
 	AddUserProfilePhoto(ctx context.Context, ph *models.UserProfilePhoto) error
 	ListUserProfilePhotos(ctx context.Context, userUID string) ([]models.UserProfilePhoto, error)
 	SetPrimaryProfilePhoto(ctx context.Context, userUID, photoID string) (string, error)
+	ClearPrimaryProfilePhoto(ctx context.Context, userUID string) error
 	DeleteUserProfilePhoto(ctx context.Context, userUID, photoID string) (string, error)
 
 	ListCommonGroups(ctx context.Context, uidA, uidB string, limit int) ([]models.Group, error)
@@ -412,6 +413,7 @@ type Store interface {
 
 	ListChannelMessagesByTGID(ctx context.Context, q models.TGHistoryQuery) ([]models.AuditMessage, int, error)
 	ListChannelMessagesByTopicKeyset(ctx context.Context, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error)
+	ListChannelMessagesByTopicKeysetForViewer(ctx context.Context, viewerUID, channelID string, channelType uint8, topicID string, aliases []string, includeUntagged bool, beforeTS, afterTS *time.Time, limit int) ([]models.AuditMessage, error)
 	DeleteForumTopicHistory(ctx context.Context, groupID, topicID string, aliases []string) ([]models.AuditMessage, error)
 	CountMissingMTProtoMsgIDs(ctx context.Context) (int, error)
 	ReindexMissingMTProtoMsgIDs(ctx context.Context) (int, error)

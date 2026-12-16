@@ -294,8 +294,25 @@ func (g *Gateway) pushDMUpdatesSerialized(
 	}
 }
 
+func isLocalOnlyDeleteEvent(evt wshub.Event) bool {
+	if evt.Type != "message.deleted" || len(evt.Payload) == 0 {
+		return false
+	}
+	var p struct {
+		LocalOnly bool `json:"local_only"`
+	}
+	if err := json.Unmarshal(evt.Payload, &p); err != nil {
+		return false
+	}
+	return p.LocalOnly
+}
+
 func (g *Gateway) resolveEventTargets(ctx context.Context, evt wshub.Event, uids []string) []string {
 	if evt.ChannelType != models.ChannelTypeGroup || evt.ChannelID == "" {
+		return uids
+	}
+	// P0-SYNC-1: Group local-only deletes MUST NEVER expand to all group members.
+	if isLocalOnlyDeleteEvent(evt) {
 		return uids
 	}
 	var fallback []string
@@ -511,12 +528,17 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		return
 
 	case "group.updated":
+		var p struct {
+			GroupID string `json:"group_id"`
+			Origin  string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		if p.Origin == "mtproto" {
+			// MTProto origin already pushed UpdateChannel / UpdateChatDefaultBannedRights directly.
+			return
+		}
 		groupID := evt.ChannelID
 		if groupID == "" {
-			var p struct {
-				GroupID string `json:"group_id"`
-			}
-			_ = json.Unmarshal(evt.Payload, &p)
 			groupID = p.GroupID
 		}
 		if groupID == "" {
@@ -1121,7 +1143,9 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		var p struct {
 			MessageID  string   `json:"message_id"`
 			MessageIDs []string `json:"message_ids"`
+			TGMsgID    int      `json:"tg_msg_id"`
 			TGMsgIDs   []int    `json:"tg_msg_ids"`
+			LocalOnly  bool     `json:"local_only"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
 		seenIDs := make(map[int]struct{})
@@ -1135,6 +1159,9 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			}
 			seenIDs[mid] = struct{}{}
 			ids = append(ids, mid)
+		}
+		if p.TGMsgID > 0 {
+			addID(p.TGMsgID)
 		}
 		for _, tid := range p.TGMsgIDs {
 			addID(tid)
@@ -1156,8 +1183,13 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		orig := g.originForMsg("del:" + firstGoID)
 		ptsCount := maxInt(len(ids), 1)
 		chPts := 0
+		chPtsCount := ptsCount
 		if evt.ChannelType == models.ChannelTypeGroup {
-			if orig.ChannelPts > 0 {
+			if p.LocalOnly {
+				// P0-SYNC-1: Local-only group delete MUST NOT advance shared channel PTS or write mtproto_pts_log!
+				chPts = g.currentChannelPts(evt.ChannelID)
+				chPtsCount = 0
+			} else if orig.ChannelPts > 0 {
 				chPts = orig.ChannelPts
 			} else {
 				chPts = g.logChannelPtsDelete(ctx, evt.ChannelID, ids, ptsCount)
@@ -1189,7 +1221,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 							ChannelID: gid,
 							Messages:  ids,
 							Pts:       chPts,
-							PtsCount:  ptsCount,
+							PtsCount:  chPtsCount,
 						},
 					},
 					Date: int(time.Now().Unix()),

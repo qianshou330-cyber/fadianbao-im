@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"strings"
 	"time"
@@ -46,6 +47,79 @@ func (m *MemoryStore) ListOSSSyncedMediaFilesOlderThan(_ context.Context, cutoff
 	return out, nil
 }
 
+// escapeLikePattern escapes SQL LIKE wildcard characters (\, %, _) for use with ESCAPE '\'.
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+// extractMediaFileIDFromStoreURL extracts the exact <file_id> segment from a local /api/v1/media/<id> URL
+// (stripping trailing variant paths like /m, /x, /poster, /orig, /raw and query/fragment).
+func extractMediaFileIDFromStoreURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, "/api/v1/media/"); idx >= 0 {
+		rest := s[idx+len("/api/v1/media/"):]
+		if sep := strings.IndexAny(rest, "/?#"); sep >= 0 {
+			rest = rest[:sep]
+		}
+		return strings.TrimSpace(rest)
+	}
+	if !strings.Contains(s, "/") && !strings.ContainsAny(s, " \t\r\n") {
+		return s
+	}
+	return ""
+}
+
+func mediaMapReferencesFileID(obj map[string]any, fileID string) bool {
+	if obj == nil || fileID == "" {
+		return false
+	}
+	for _, k := range []string{"file_id", "media_file_id", "video_file_id", "thumb_file_id", "sticker_id", "gif_id"} {
+		if v, ok := obj[k].(string); ok && strings.TrimSpace(v) == fileID {
+			return true
+		}
+	}
+	for _, k := range []string{"url", "media_url", "thumb_url", "preview_url", "poster_url", "avatar_url", "avatar_video_url"} {
+		if v, ok := obj[k].(string); ok && extractMediaFileIDFromStoreURL(v) == fileID {
+			return true
+		}
+	}
+	return false
+}
+
+// auditMessageReferencesMediaFile verifies that a non-text AuditMessage references fileID
+// in an explicit structured media field (never in plain text/caption or MsgTypeText).
+func auditMessageReferencesMediaFile(msg *models.AuditMessage, fileID string) bool {
+	if msg == nil || fileID == "" || msg.MsgType == models.MsgTypeText {
+		return false
+	}
+	if !strings.Contains(msg.PayloadJSON, fileID) {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(msg.PayloadJSON), &payload); err != nil || payload == nil {
+		return false
+	}
+	if mediaMapReferencesFileID(payload, fileID) {
+		return true
+	}
+	for _, arrKey := range []string{"items", "media", "attachments"} {
+		rawArr, ok := payload[arrKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, elem := range rawArr {
+			if m, ok := elem.(map[string]any); ok && mediaMapReferencesFileID(m, fileID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID string) (bool, error) {
 	if uid == "" || fileID == "" {
 		return false, nil
@@ -62,9 +136,9 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 	if mf, ok := m.mediaFiles[fileID]; ok && mf != nil && mf.UploaderUID == uid {
 		return true, nil
 	}
-	// Check messages in channels user participates in
+	// Check non-text messages in channels user participates in (structured media fields only).
 	for _, msg := range m.messages {
-		if msg == nil || !strings.Contains(msg.PayloadJSON, fileID) {
+		if !auditMessageReferencesMediaFile(msg, fileID) {
 			continue
 		}
 		if msg.ChannelType == models.ChannelTypeGroup {
@@ -93,7 +167,9 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		if st.ExpiresAt.Before(now) && !st.IsPinned && st.UserUID != uid {
 			continue
 		}
-		if st.MediaFileID == fileID || st.ThumbFileID == fileID || strings.Contains(st.MediaURL, fileID) || strings.Contains(st.ThumbURL, fileID) {
+		if st.MediaFileID == fileID || st.ThumbFileID == fileID ||
+			extractMediaFileIDFromStoreURL(st.MediaURL) == fileID ||
+			extractMediaFileIDFromStoreURL(st.ThumbURL) == fileID {
 			if m.canViewerSeeStoryLocked(st, uid, viewerIsAdmin) {
 				return true, nil
 			}
@@ -104,7 +180,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		if u == nil {
 			continue
 		}
-		if strings.Contains(u.AvatarURL, fileID) || u.VideoFileID == fileID {
+		if extractMediaFileIDFromStoreURL(u.AvatarURL) == fileID || u.VideoFileID == fileID {
 			if u.UID == uid || !m.isBlockedLocked(u.UID, uid) {
 				return true, nil
 			}
@@ -112,7 +188,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 	}
 	for ownerUID, photos := range m.userProfilePhotos {
 		for _, ph := range photos {
-			if strings.Contains(ph.URL, fileID) || ph.VideoFileID == fileID {
+			if extractMediaFileIDFromStoreURL(ph.URL) == fileID || ph.VideoFileID == fileID {
 				if ownerUID == uid || !m.isBlockedLocked(ownerUID, uid) {
 					return true, nil
 				}
@@ -124,7 +200,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		if grp == nil {
 			continue
 		}
-		if strings.Contains(grp.AvatarURL, fileID) || grp.VideoFileID == fileID {
+		if extractMediaFileIDFromStoreURL(grp.AvatarURL) == fileID || grp.VideoFileID == fileID {
 			if grp.PublicUsername != "" {
 				return true, nil
 			}
@@ -141,27 +217,27 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 			continue
 		}
 		for _, it := range sp.Items {
-			if it.ID == fileID || strings.Contains(it.MediaURL, fileID) {
+			if it.ID == fileID || extractMediaFileIDFromStoreURL(it.MediaURL) == fileID {
 				return true, nil
 			}
 		}
 	}
 	if gifs := m.userSavedGIFs[uid]; gifs != nil {
 		for _, g := range gifs {
-			if g.GifID == fileID || strings.Contains(g.URL, fileID) || strings.Contains(g.ThumbURL, fileID) {
+			if g.GifID == fileID || extractMediaFileIDFromStoreURL(g.URL) == fileID || extractMediaFileIDFromStoreURL(g.ThumbURL) == fileID {
 				return true, nil
 			}
 		}
 	}
 	for _, wp := range m.userWallpapers[uid] {
-		if strings.Contains(wp.URL, fileID) {
+		if extractMediaFileIDFromStoreURL(wp.URL) == fileID {
 			return true, nil
 		}
 	}
 	// Check contact custom photos for this user
 	if cp := m.contactPhotos[uid]; cp != nil {
 		for _, u := range cp {
-			if strings.Contains(u, fileID) {
+			if extractMediaFileIDFromStoreURL(u) == fileID {
 				return true, nil
 			}
 		}
@@ -311,69 +387,96 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	if s.isUserAdminPG(ctx, uid) {
 		return true, nil
 	}
-	like := "%" + fileID + "%"
-	dmPrefix := "p:" + uid + ":%"
-	dmSuffix := "%:" + uid
+	escFID := escapeLikePattern(fileID)
+	like := "%" + escFID + "%"
+	mediaURLLike := "%/api/v1/media/" + escFID + "%"
+	dmPrefix := "p:" + escapeLikePattern(uid) + ":%"
+	dmSuffix := "%:" + escapeLikePattern(uid)
 	var allowed bool
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM media_files WHERE file_id = $1 AND uploader_uid = $2
 		) OR EXISTS(
-			SELECT 1 FROM message_audit_logs m
-			WHERE m.payload_json LIKE $3
-			  AND (
-				(m.channel_type = 1 AND (m.channel_id LIKE $4 OR m.channel_id LIKE $5 OR m.from_uid = $2))
-				OR (m.channel_type = 2 AND EXISTS (
-					SELECT 1 FROM group_members gm WHERE gm.group_id = m.channel_id AND gm.user_uid = $2
-				))
-			  )
-			LIMIT 1
-		) OR EXISTS(
 			SELECT 1 FROM users u
-			WHERE (u.avatar_url LIKE $3)
+			WHERE (u.avatar_url LIKE $3 ESCAPE '\')
 			  AND (u.uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.blocked_uid = $2))
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_profile_photos pp
-			WHERE (pp.url LIKE $3 OR pp.video_file_id = $1)
+			WHERE (pp.url LIKE $3 ESCAPE '\' OR pp.video_file_id = $1)
 			  AND (pp.user_uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.blocked_uid = $2))
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM groups g
-			WHERE (g.avatar_url LIKE $3 OR g.video_file_id = $1)
+			WHERE (g.avatar_url LIKE $3 ESCAPE '\' OR g.video_file_id = $1)
 			  AND (COALESCE(g.public_username, '') <> '' OR EXISTS (
 					SELECT 1 FROM group_members gm WHERE gm.group_id = g.group_id AND gm.user_uid = $2
 			  ))
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM sticker_packs sp
-			WHERE (sp.is_public = TRUE OR sp.owner_uid = $2) AND sp.items_json LIKE $3
+			WHERE (sp.is_public = TRUE OR sp.owner_uid = $2) AND sp.items_json LIKE $4 ESCAPE '\'
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_saved_gifs sg
-			WHERE sg.user_uid = $2 AND (sg.gif_id = $1 OR sg.url LIKE $3 OR sg.thumb_url LIKE $3)
+			WHERE sg.user_uid = $2 AND (sg.gif_id = $1 OR sg.url LIKE $3 ESCAPE '\' OR sg.thumb_url LIKE $3 ESCAPE '\')
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_wallpapers wp
-			WHERE wp.user_uid = $2 AND wp.url LIKE $3
+			WHERE wp.user_uid = $2 AND wp.url LIKE $3 ESCAPE '\'
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_contact_photos cp
-			WHERE cp.user_uid = $2 AND cp.photo_url LIKE $3
+			WHERE cp.user_uid = $2 AND cp.photo_url LIKE $3 ESCAPE '\'
 			LIMIT 1
 		)
-	`, fileID, uid, like, dmPrefix, dmSuffix).Scan(&allowed)
+	`, fileID, uid, mediaURLLike, like).Scan(&allowed)
 	if err != nil || allowed {
 		return allowed, err
 	}
+	// Check non-text messages in channels user participates in, strictly verifying structured media fields in JSON.
+	msgRows, mErr := s.pool.Query(ctx, `
+		SELECT m.msg_type, m.payload_json
+		FROM message_audit_logs m
+		WHERE m.msg_type <> $1
+		  AND m.payload_json LIKE $2 ESCAPE '\'
+		  AND (
+			(m.channel_type = 1 AND (m.channel_id LIKE $3 ESCAPE '\' OR m.channel_id LIKE $4 ESCAPE '\' OR m.from_uid = $5))
+			OR (m.channel_type = 2 AND EXISTS (
+				SELECT 1 FROM group_members gm WHERE gm.group_id = m.channel_id AND gm.user_uid = $5
+			))
+		  )
+		LIMIT 50
+	`, models.MsgTypeText, like, dmPrefix, dmSuffix, uid)
+	if mErr != nil {
+		return false, mErr
+	}
+	for msgRows.Next() {
+		var msgType int
+		var payloadJSON string
+		if sErr := msgRows.Scan(&msgType, &payloadJSON); sErr != nil {
+			msgRows.Close()
+			return false, sErr
+		}
+		if auditMessageReferencesMediaFile(&models.AuditMessage{MsgType: msgType, PayloadJSON: payloadJSON}, fileID) {
+			msgRows.Close()
+			return true, nil
+		}
+	}
+	if rErr := msgRows.Err(); rErr != nil {
+		msgRows.Close()
+		return false, rErr
+	}
+	msgRows.Close()
+
 	// Check active OR pinned stories referencing this media file with strict D4 privacy rules.
 	rows, qErr := s.pool.Query(ctx, `
 		SELECT story_id, user_uid, privacy, COALESCE(allow_user_ids_json,'[]'), COALESCE(block_user_ids_json,'[]'), is_pinned, expires_at
 		FROM user_stories
-		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 OR thumb_url LIKE $2)
+		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 ESCAPE '\' OR thumb_url LIKE $2 ESCAPE '\')
 		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $3)
 		LIMIT 20
-	`, fileID, like, uid)
+	`, fileID, mediaURLLike, uid)
 	if qErr != nil {
 		return false, qErr
 	}
