@@ -462,6 +462,14 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"verified": true})
 		return
 	}
+	// P0-6: An unconfirmed (or missing/unverified) session cannot change account password or kick older devices.
+	if claims.SessionID != "" {
+		callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+		if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil || callerSess.Unconfirmed {
+			writeErr(w, http.StatusForbidden, "未确认的新设备无权修改登录密码，请先在已确认的旧设备上确认此设备")
+			return
+		}
+	}
 	if len(req.NewPassword) < 6 {
 		writeErr(w, http.StatusBadRequest, "新密码长度至少需要 6 位")
 		return
@@ -730,9 +738,26 @@ func (s *Server) handleDeleteParticipantHistory(w http.ResponseWriter, r *http.R
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	targetUID := chi.URLParam(r, "uid")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
+	g, err := s.store.GetGroup(r.Context(), gid)
+	if err != nil || g == nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	isOwner := g.OwnerUID == claims.UID
+	if !isOwner && !isSysAdmin && !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
 		writeErr(w, http.StatusForbidden, "仅群管理员可清除成员发言")
 		return
+	}
+	if !isOwner && !isSysAdmin && targetUID != claims.UID {
+		if targetUID == g.OwnerUID {
+			writeErr(w, http.StatusForbidden, "普通管理员无权清除群主发言")
+			return
+		}
+		if targetInfo, _ := s.store.GetGroupMemberInfo(r.Context(), gid, targetUID); targetInfo != nil && (targetInfo.Role == "owner" || targetInfo.Role == "admin") {
+			writeErr(w, http.StatusForbidden, "普通管理员无权清除其他管理员发言")
+			return
+		}
 	}
 	ids, err := s.store.DeleteParticipantMessages(r.Context(), gid, targetUID, claims.UID)
 	if err != nil {

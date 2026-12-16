@@ -351,6 +351,29 @@ func (c *unboundAuthKeyCache) GetReadLocked(keyID int64) (*authKeyEntry, bool) {
 	return node.entry, true
 }
 
+func (c *unboundAuthKeyCache) TouchLocked(keyID int64) bool {
+	if c == nil || keyID == 0 {
+		return false
+	}
+	node, ok := c.entries[keyID]
+	if !ok || node == nil || node.entry == nil {
+		return false
+	}
+	now := time.Now()
+	if now.After(node.expiresAt) {
+		if node.elem != nil {
+			c.lru.Remove(node.elem)
+		}
+		delete(c.entries, keyID)
+		return false
+	}
+	node.expiresAt = now.Add(c.ttl)
+	if node.elem != nil {
+		c.lru.MoveToFront(node.elem)
+	}
+	return true
+}
+
 func (c *unboundAuthKeyCache) PopLocked(keyID int64) (*authKeyEntry, bool) {
 	if c == nil || keyID == 0 {
 		return nil, false

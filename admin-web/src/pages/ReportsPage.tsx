@@ -75,6 +75,7 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
     action: Exclude<ResolveAction, 'dismiss'>;
   } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const reqSeqRef = useRef(0);
 
   const showToast = (msg: string) => {
     if (toastTimerRef.current !== null) {
@@ -95,20 +96,27 @@ export default function ReportsPage({ client }: { client: AdminApiClient }) {
   }, []);
 
   const load = async (nextStatus: StatusFilter = status) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErrorMsg('');
     try {
       const res = await client.listReports(nextStatus);
+      if (seq !== reqSeqRef.current) return;
       setReports(res.reports || []);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setErrorMsg(`加载失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
+      if (seq !== reqSeqRef.current) return;
       setLoading(false);
     }
   };
 
   useEffect(() => {
     void load(status);
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [client, status]);
 
   const handleResolve = async (rep: ModerationReport, action: ResolveAction) => {

@@ -417,6 +417,22 @@ func (s *Server) buildWebPushTasks(bgCtx context.Context, fromUID, targetChannel
 	return tasks
 }
 
+func (s *Server) webPushEnabled(ctx context.Context) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	pub, _, ok := s.ensureVAPIDKeypair(ctx)
+	return ok && strings.TrimSpace(pub) != ""
+}
+
+// NotifyWebPushMessageWithOptions respects silent mode (skipping noisy browser alert when silent is true).
+func (s *Server) NotifyWebPushMessageWithOptions(ctx context.Context, fromUID, targetChannelID string, channelType uint8, title, body string, silent bool) {
+	if silent {
+		return
+	}
+	s.NotifyWebPushMessage(ctx, fromUID, targetChannelID, channelType, title, body)
+}
+
 // NotifyWebPushMessage asynchronously dispatches RFC 8291/8292 encrypted WebPush notifications
 // to recipients of a DM, group message, or 777000 service notification (respecting block, mute, and ShowPreviews settings).
 // Uses a single batched SQL query (ANY($1)) and bounded worker concurrency so message hot-paths never block.

@@ -90,6 +90,11 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 			fsHandler.ServeHTTP(w, req)
 			return
 		}
+		if isMissingStaticAssetPath(rel) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, req)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		w.Header().Set("Content-Security-Policy", spaCSP)
@@ -99,6 +104,21 @@ func (s *Server) mountWebClientStatic(r chi.Router) {
 	r.Get("/", serveWeb)
 	r.Head("/", serveWeb)
 	r.NotFound(serveWeb)
+}
+
+func isMissingStaticAssetPath(rel string) bool {
+	low := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rel), "/"))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "assets/") || strings.HasPrefix(low, "stickers/") || strings.HasPrefix(low, "img-apple-") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(low)) {
+	case ".js", ".mjs", ".css", ".wasm", ".json", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif", ".woff", ".woff2", ".ttf", ".eot", ".map", ".tgs", ".mp3", ".mp4", ".ogg", ".wav", ".pdf", ".txt", ".xml":
+		return true
+	}
+	return false
 }
 
 // mountShowcaseStatic serves the customer showcase site at /showcase/ when SHOWCASE_DIST_DIR

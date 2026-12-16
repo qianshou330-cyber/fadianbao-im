@@ -981,7 +981,8 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if filterID < 2 {
 			return nil, true, tgerr.New(400, "FILTER_ID_INVALID")
 		}
-		folderID := "tgf_" + strconv.Itoa(filterID)
+		folderID := mtprotoFolderID(me.UID, filterID)
+		legacyFolderID := legacyMTProtoFolderID(filterID)
 		folders, _ := g.store.ListFolders(r.ctx, me.UID)
 		var folder *models.Folder
 		for i := range folders {
@@ -989,10 +990,14 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				folder = &folders[i]
 				break
 			}
+			if folders[i].ID == legacyFolderID && folder == nil {
+				folder = &folders[i]
+			}
 		}
 		if folder == nil {
 			return nil, true, tgerr.New(400, "FILTER_ID_INVALID")
 		}
+		folderID = folder.ID
 		groupIDs := make([]string, 0)
 		seen := map[string]struct{}{}
 		tgPeers := make([]tg.PeerClass, 0)
@@ -1114,10 +1119,8 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				var meta storedDialogFilterMeta
 				if strings.TrimSpace(f.FilterJSON) != "" && json.Unmarshal([]byte(f.FilterJSON), &meta) == nil && meta.ChatlistSlug == slug {
 					fid := 2
-					if strings.HasPrefix(f.ID, "tgf_") {
-						if parsed, err := strconv.Atoi(strings.TrimPrefix(f.ID, "tgf_")); err == nil && parsed >= 2 {
-							fid = parsed
-						}
+					if parsed, ok := parseMTProtoFolderID(f.ID, me.UID); ok {
+						fid = parsed
 					}
 					return &tg.ChatlistsChatlistInviteAlready{
 						FilterID:     fid,
@@ -1214,17 +1217,15 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if folders, err := g.store.ListFolders(r.ctx, me.UID); err == nil {
 			used := map[int]bool{}
 			for _, f := range folders {
-				if strings.HasPrefix(f.ID, "tgf_") {
-					if n, err := strconv.Atoi(strings.TrimPrefix(f.ID, "tgf_")); err == nil {
-						used[n] = true
-					}
+				if n, ok := parseMTProtoFolderID(f.ID, me.UID); ok {
+					used[n] = true
 				}
 			}
 			for used[nextFID] {
 				nextFID++
 			}
 		}
-		folderID := "tgf_" + strconv.Itoa(nextFID)
+		folderID := mtprotoFolderID(me.UID, nextFID)
 		metaBytes, _ := json.Marshal(storedDialogFilterMeta{
 			IsChatlist:   true,
 			ChatlistSlug: slug,
@@ -1238,8 +1239,12 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			Items:      items,
 			CreatedAt:  time.Now(),
 		}
-		_ = g.store.CreateFolder(r.ctx, f)
-		_ = g.store.SetFolderItems(r.ctx, me.UID, folderID, items)
+		if err := g.store.CreateFolder(r.ctx, f); err != nil {
+			return nil, true, tgerr.New(500, "FILTER_CREATE_FAILED")
+		}
+		if err := g.store.SetFolderItems(r.ctx, me.UID, folderID, items); err != nil {
+			return nil, true, tgerr.New(500, "FILTER_ITEMS_SAVE_FAILED")
+		}
 		upd := &tg.UpdateDialogFilter{ID: nextFID}
 		upd.SetFilter(g.buildDialogFilterClass(r.ctx, *f, nextFID, false))
 		return &tg.Updates{
@@ -1257,12 +1262,13 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		folderID := "tgf_" + strconv.Itoa(req.Chatlist.FilterID)
+		folderID := mtprotoFolderID(me.UID, req.Chatlist.FilterID)
+		legacyFolderID := legacyMTProtoFolderID(req.Chatlist.FilterID)
 		all, _ := g.store.ListChatlistInvites(r.ctx, me.UID)
 		var out []tg.ExportedChatlistInvite
 		chatMap := map[int64]tg.ChatClass{}
 		for _, inv := range all {
-			if req.Chatlist.FilterID > 0 && inv.FolderID != "" && inv.FolderID != folderID {
+			if req.Chatlist.FilterID > 0 && inv.FolderID != "" && inv.FolderID != folderID && inv.FolderID != legacyFolderID {
 				continue
 			}
 			var peers []tg.PeerClass
@@ -1310,8 +1316,10 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		folderID := "tgf_" + strconv.Itoa(req.Chatlist.FilterID)
+		folderID := mtprotoFolderID(me.UID, req.Chatlist.FilterID)
+		legacyFolderID := legacyMTProtoFolderID(req.Chatlist.FilterID)
 		_ = g.store.DeleteFolder(r.ctx, me.UID, folderID)
+		_ = g.store.DeleteFolder(r.ctx, me.UID, legacyFolderID)
 		for _, ip := range req.Peers {
 			if rp, err := g.resolveInputPeer(r.ctx, me, ip); err == nil && rp.ChannelType == models.ChannelTypeGroup {
 				_ = g.store.RemoveGroupMember(r.ctx, rp.TargetID, me.UID)
@@ -1615,6 +1623,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		grp, err := g.store.GetGroup(r.ctx, rp.TargetID)
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
+			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 		list, _ := g.store.ListForumTopics(r.ctx, grp.GroupID)
 		var matched *models.ForumTopic
@@ -2188,14 +2199,14 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.IntVector{Elems: toggled}, true, nil
 
 	case tg.StoriesGetAllStoriesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.StoriesGetAllStoriesRequest
 		_ = req.Decode(r.buf)
-		uid := r.session.getUserUID()
-		if uid == "" || g.store == nil {
-			return &tg.StoriesAllStories{State: "0"}, true, nil
-		}
-		me, _ := g.store.GetUserByUID(r.ctx, uid)
-		if me == nil || !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+		uid := me.UID
+		if g.store == nil || !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
 			return &tg.StoriesAllStories{State: "0"}, true, nil
 		}
 		list, _ := g.store.ListActiveStories(r.ctx, uid)
@@ -2536,14 +2547,18 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	// ==================== 4. Wallpapers, Chat Themes & Birthday ====================
 
 	case tg.AccountGetWallPapersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountGetWallPapersRequest
 		_ = req.Decode(r.buf)
 		out := make([]tg.WallPaperClass, 0, len(builtinWallpapers)+4)
 		for _, bw := range builtinWallpapers {
 			out = append(out, buildBuiltinWallPaperNoFile(bw))
 		}
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if userWPs, err := g.store.ListUserWallpapers(r.ctx, uid); err == nil {
+		if g.store != nil {
+			if userWPs, err := g.store.ListUserWallpapers(r.ctx, me.UID); err == nil {
 				for _, uw := range userWPs {
 					out = append(out, g.buildWallPaperFromUserModel(r.ctx, uw))
 				}

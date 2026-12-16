@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   Package,
   RefreshCw,
   RotateCcw,
+  Send,
   Server,
   ShieldCheck,
   Sparkles,
@@ -24,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   AdminApiClient,
+  AdminPushStatus,
   copyTextToClipboard,
   HealthComponentStatus,
   HealthIssue,
@@ -344,15 +347,30 @@ export default function HealthWatchdogPage({
   const [hoveredRunIdx, setHoveredRunIdx] = useState<number | null>(null);
   const [pinnedRunIdx, setPinnedRunIdx] = useState<number | null>(null);
 
+  // R19-M2: Push channel status & admin test-push state
+  const [pushStatus, setPushStatus] = useState<AdminPushStatus | null>(null);
+  const [loadingPushStatus, setLoadingPushStatus] = useState(true);
+  const [pushStatusErr, setPushStatusErr] = useState('');
+  const [pushTestTarget, setPushTestTarget] = useState('');
+  const [pushTestBody, setPushTestBody] = useState('来自管理后台的锁屏推送连通性测试');
+  const [sendingTestPush, setSendingTestPush] = useState(false);
+  const [pushTestFeedback, setPushTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const overviewReqSeqRef = useRef(0);
+  const issuesReqSeqRef = useRef(0);
+  const pushReqSeqRef = useRef(0);
+
   const showToast = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(''), 4200);
   };
 
   const loadOverview = async () => {
+    const seq = ++overviewReqSeqRef.current;
     setLoadingOverview(true);
     try {
       const data = await client.getHealthOverview();
+      if (seq !== overviewReqSeqRef.current) return;
       setOverview(data);
       const unread =
         typeof data.unread_alerts_count === 'number'
@@ -363,9 +381,57 @@ export default function HealthWatchdogPage({
       onUnreadAlertsChange?.(Math.max(0, unread));
       setErrorMsg('');
     } catch (err) {
+      if (seq !== overviewReqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载巡检总览失败');
     } finally {
+      if (seq !== overviewReqSeqRef.current) return;
       setLoadingOverview(false);
+    }
+  };
+
+  const loadPushStatus = async () => {
+    const seq = ++pushReqSeqRef.current;
+    setLoadingPushStatus(true);
+    setPushStatusErr('');
+    try {
+      const data = await client.getPushStatus();
+      if (seq !== pushReqSeqRef.current) return;
+      setPushStatus(data);
+    } catch (err) {
+      if (seq !== pushReqSeqRef.current) return;
+      setPushStatusErr(err instanceof Error ? err.message : '获取推送通道状态失败');
+    } finally {
+      if (seq !== pushReqSeqRef.current) return;
+      setLoadingPushStatus(false);
+    }
+  };
+
+  const handleSendTestPush = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = pushTestTarget.trim();
+    if (!target || sendingTestPush) return;
+    setSendingTestPush(true);
+    setPushTestFeedback(null);
+    try {
+      const looksLikeUid = /^u_/i.test(target) || /^\d{6,}$/.test(target);
+      const res = await client.sendTestPush({
+        ...(looksLikeUid ? { target_uid: target } : { username: target }),
+        title: '发电报推送测试',
+        body: pushTestBody.trim() || '来自管理后台的锁屏推送连通性测试',
+      });
+      const detail = res.message || res.detail || (
+        typeof res.sent === 'number'
+          ? `已下发 ${res.sent} 台设备${typeof res.failed === 'number' && res.failed > 0 ? `，失败 ${res.failed} 台` : ''}`
+          : '测试推送已触发'
+      );
+      setPushTestFeedback({ ok: res.ok !== false, text: detail });
+    } catch (err) {
+      setPushTestFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : '测试推送发送失败',
+      });
+    } finally {
+      setSendingTestPush(false);
     }
   };
 
@@ -433,6 +499,7 @@ export default function HealthWatchdogPage({
     p: PlatformFilter = platformFilter,
     sev: SeverityFilter = severityFilter,
   ) => {
+    const seq = ++issuesReqSeqRef.current;
     setLoadingIssues(true);
     try {
       const res = await client.listHealthIssues({
@@ -440,24 +507,35 @@ export default function HealthWatchdogPage({
         platform: p,
         severity: sev,
       });
+      if (seq !== issuesReqSeqRef.current) return;
       setIssues(res.issues || []);
     } catch (err) {
+      if (seq !== issuesReqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载异常问题列表失败');
     } finally {
+      if (seq !== issuesReqSeqRef.current) return;
       setLoadingIssues(false);
     }
   };
 
   const refreshAll = async () => {
-    await Promise.all([loadOverview(), loadIssues()]);
+    await Promise.all([loadOverview(), loadIssues(), loadPushStatus()]);
   };
 
   useEffect(() => {
     void loadOverview();
+    void loadPushStatus();
+    return () => {
+      overviewReqSeqRef.current += 1;
+      pushReqSeqRef.current += 1;
+    };
   }, [client]);
 
   useEffect(() => {
     void loadIssues(statusFilter, platformFilter, severityFilter);
+    return () => {
+      issuesReqSeqRef.current += 1;
+    };
   }, [client, statusFilter, platformFilter, severityFilter]);
 
   useEffect(() => {
@@ -465,6 +543,7 @@ export default function HealthWatchdogPage({
     const timer = window.setInterval(() => {
       void loadOverview();
       void loadIssues(statusFilter, platformFilter, severityFilter);
+      void loadPushStatus();
     }, 60000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, client, statusFilter, platformFilter, severityFilter]);
@@ -1394,6 +1473,169 @@ export default function HealthWatchdogPage({
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* R19-M2: Offline Push Channels Status & Connectivity Test Card */}
+      <div
+        data-testid="push-status-card"
+        className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-300">
+              <Bell className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-white">离线推送通道健康状态与自检</h3>
+              <p className="text-xs text-slate-400">
+                实时展示 APNs / WebPush / Android 离线通道启用状态与已注册设备数，支持向测试账号发起锁屏推送验证
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={loadingPushStatus}
+            onClick={() => void loadPushStatus()}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingPushStatus ? 'animate-spin' : ''}`} />
+            刷新推送状态
+          </button>
+        </div>
+
+        {pushStatusErr && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{pushStatusErr}</span>
+          </div>
+        )}
+
+        {!loadingPushStatus && pushStatus && !pushStatus.supported ? (
+          <div className="px-3.5 py-3 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-400">
+            当前后端版本暂未开放 <code className="text-slate-300">/api/v1/admin/push/status</code> 接口（升级至 v4.6.10+ 后自动启用）。
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* APNs Channel */}
+              <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-200">Apple APNs (iOS)</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                      pushStatus?.apns_enabled
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {pushStatus?.apns_enabled ? '已启用' : '未配置'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-400 space-y-1">
+                  <div>
+                    Alert 设备：<span className="text-white font-semibold">{pushStatus?.apns_alert_devices ?? 0}</span>
+                    <span className="mx-1.5 text-slate-600">·</span>
+                    VoIP 设备：<span className="text-white font-semibold">{pushStatus?.apns_voip_devices ?? 0}</span>
+                  </div>
+                  {pushStatus?.apns_bundle_id && (
+                    <div className="text-[11px] text-slate-500 truncate">
+                      Bundle: <code className="text-slate-300">{pushStatus.apns_bundle_id}</code>
+                      {pushStatus.apns_sandbox ? ' (Sandbox)' : ' (Prod)'}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* WebPush Channel */}
+              <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-200">WebPush (网页端)</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                      pushStatus?.webpush_enabled
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {pushStatus?.webpush_enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-400">
+                  已订阅浏览器：<span className="text-white font-semibold">{pushStatus?.webpush_devices ?? 0}</span>
+                </div>
+              </div>
+
+              {/* Android Channel */}
+              <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-200">Android 离线通道</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                      pushStatus?.android_enabled
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {pushStatus?.android_enabled ? '已启用' : '保活直连模式'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-400">
+                  已注册设备：<span className="text-white font-semibold">{pushStatus?.android_devices ?? 0}</span>
+                  <span className="mx-1.5 text-slate-600">·</span>
+                  全端设备总计：<span className="text-sky-300 font-semibold">{pushStatus?.total_devices ?? 0}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Admin Test Push Action */}
+            <form
+              onSubmit={(e) => void handleSendTestPush(e)}
+              className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-2.5"
+            >
+              <input
+                type="text"
+                data-testid="push-test-target"
+                value={pushTestTarget}
+                onChange={(e) => setPushTestTarget(e.target.value)}
+                placeholder="目标账号 UID 或用户名（例如 admin）"
+                className="flex-1 min-w-[180px] px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+              <input
+                type="text"
+                value={pushTestBody}
+                onChange={(e) => setPushTestBody(e.target.value)}
+                placeholder="测试推送正文"
+                className="flex-[1.5] min-w-[200px] px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="submit"
+                data-testid="push-test-submit"
+                disabled={sendingTestPush || !pushTestTarget.trim()}
+                className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {sendingTestPush ? '发送中...' : '发送测试推送'}
+              </button>
+            </form>
+
+            {pushTestFeedback && (
+              <div
+                className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                  pushTestFeedback.ok
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                    : 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                {pushTestFeedback.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span>{pushTestFeedback.text}</span>
+              </div>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

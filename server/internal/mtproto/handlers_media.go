@@ -679,38 +679,45 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	var spillFile *os.File
 	var totalLen int64
 
-	if partsCount <= 0 {
-		if isSpilled {
-			partsCount = len(buf.partLocs)
-		} else {
-			partsCount = len(buf.parts)
-		}
-	}
-	if partsCount <= 0 {
-		buf.mu.Unlock()
-		return nil, 0, 0, fmt.Errorf("empty upload (file_id=%d)", fileID)
-	}
-
+	var actualParts int
 	if isSpilled {
-		spillFile = buf.spillFile
-		diskLocs = make([]uploadPartLoc, partsCount)
+		actualParts = len(buf.partLocs)
+	} else {
+		actualParts = len(buf.parts)
+	}
+	if partsCount <= 0 || partsCount > maxUploadPartIndex+1 {
+		buf.mu.Unlock()
+		return nil, 0, 0, tgerr.New(400, "FILE_PARTS_INVALID")
+	}
+	if actualParts <= 0 {
+		buf.mu.Unlock()
+		return nil, 0, 0, tgerr.New(400, "FILE_PARTS_INVALID")
+	}
+	// Verify every part index exists BEFORE allocating slice so oversized partsCount > actualParts allocates zero memory.
+	if isSpilled {
 		for i := 0; i < partsCount; i++ {
-			loc, exists := buf.partLocs[i]
-			if !exists {
+			if _, exists := buf.partLocs[i]; !exists {
 				buf.mu.Unlock()
 				return nil, 0, 0, tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
 			}
+		}
+		spillFile = buf.spillFile
+		diskLocs = make([]uploadPartLoc, partsCount)
+		for i := 0; i < partsCount; i++ {
+			loc := buf.partLocs[i]
 			diskLocs[i] = loc
 			totalLen += int64(loc.length)
 		}
 	} else {
-		memParts = make([][]byte, partsCount)
 		for i := 0; i < partsCount; i++ {
-			chunk, exists := buf.parts[i]
-			if !exists {
+			if _, exists := buf.parts[i]; !exists {
 				buf.mu.Unlock()
 				return nil, 0, 0, tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
 			}
+		}
+		memParts = make([][]byte, partsCount)
+		for i := 0; i < partsCount; i++ {
+			chunk := buf.parts[i]
 			memParts[i] = chunk
 			totalLen += int64(len(chunk))
 		}
@@ -854,6 +861,14 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		var durationMS int
 		var fastStartReady bool
 
+		isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
+		if (kind == "gif" || ((kind == "image" || kind == "avatar") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
+			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) {
+				_ = os.Remove(fullPath)
+				return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
+			}
+		}
+
 		if kind == "gif" && totalLen <= 32<<20 {
 			if rawBytes, rErr := os.ReadFile(fullPath); rErr == nil {
 				if res, tErr := api.TranscodeGIFToMP4AndThumb(rawBytes, ext); tErr == nil && res != nil {
@@ -886,7 +901,6 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				}
 			}
 		}
-		isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
 		needsAsyncVideo := false
 		if kind == "gif" {
 			// already handled above
@@ -936,6 +950,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			}
 		} else if strings.EqualFold(kind, "voice") {
 			if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := api.TranscodeVoiceToOgg(ctx, mediaDir, goFileID, fullPath, mimeType, finalName); ok {
+				if oggAbs != "" && oggAbs != fullPath {
+					_ = os.Remove(fullPath)
+				}
 				relKey = oggKey
 				fullPath = oggAbs
 				mimeType = oggMime
@@ -1055,6 +1072,13 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	var durationMS int
 	var fastStartReady bool
 
+	isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
+	if (kind == "gif" || ((kind == "image" || kind == "avatar") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
+		if dimErr := api.ValidateImageDimensions(assembled); errors.Is(dimErr, api.ErrImageTooLarge) {
+			return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
+		}
+	}
+
 	if kind == "gif" {
 		if res, tErr := api.TranscodeGIFToMP4AndThumb(assembled, ext); tErr == nil && res != nil {
 			if res.IsMP4 && len(res.MP4Bytes) > 0 {
@@ -1087,7 +1111,6 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		return nil, 0, 0, err
 	}
 	sizeBytes := int64(len(assembled))
-	isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
 	needsAsyncVideo := false
 	if (kind == "image" || kind == "avatar") && !isVideoAvatar {
 		if tk, pk, uri, pw, ph, ok := api.GenerateImagePyramid(fullPath, mediaDir, goFileID); ok {
@@ -1135,6 +1158,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		}
 	} else if strings.EqualFold(kind, "voice") {
 		if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := api.TranscodeVoiceToOgg(ctx, mediaDir, goFileID, fullPath, mimeType, finalName); ok {
+			if oggAbs != "" && oggAbs != fullPath {
+				_ = os.Remove(fullPath)
+			}
 			relKey = oggKey
 			fullPath = oggAbs
 			mimeType = oggMime
@@ -1617,7 +1643,7 @@ func sliceUploadBytes(raw []byte, offset int64, limit int) []byte {
 
 func isPublicMTProtoMediaKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "avatar", "sticker", "wallpaper", "gif", "miniapp", "brand", "branding":
+	case "sticker", "wallpaper", "miniapp", "brand", "branding":
 		return true
 	default:
 		return false

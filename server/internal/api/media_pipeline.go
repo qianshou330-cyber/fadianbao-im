@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -475,11 +476,95 @@ func encodeJPEGBytes(img image.Image, quality int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+const (
+	maxDecodeImageDim     = 16384
+	maxDecodeImagePixels  = int64(64_000_000)
+	maxWebPFFmpegOutBytes = 64 << 20
+)
+
+// ErrImageTooLarge is returned when an uploaded image exceeds safe dimension or pixel limits.
+var ErrImageTooLarge = errors.New("image dimensions exceed safety limit")
+
+// mediaTranscodeSem bounds concurrent ffmpeg/transcode subprocesses (WebP, GIF, voice) to prevent CPU/RAM exhaustion.
+var mediaTranscodeSem = make(chan struct{}, 4)
+
+func acquireMediaTranscodeSem(ctx context.Context) bool {
+	select {
+	case mediaTranscodeSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func releaseMediaTranscodeSem() {
+	<-mediaTranscodeSem
+}
+
+func validateImageConfigDims(w, h int) error {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	if w > maxDecodeImageDim || h > maxDecodeImageDim || int64(w)*int64(h) > maxDecodeImagePixels {
+		return fmt.Errorf("%w (%dx%d)", ErrImageTooLarge, w, h)
+	}
+	return nil
+}
+
+// ValidateImageDimensions inspects image headers via image.DecodeConfig without allocating full pixel buffers.
+func ValidateImageDimensions(raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
+		return validateImageConfigDims(cfg.Width, cfg.Height)
+	}
+	return nil
+}
+
+// ValidateImageFileDimensions inspects an image file's header via image.DecodeConfig before decoding.
+func ValidateImageFileDimensions(srcPath string) error {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if cfg, _, err := image.DecodeConfig(f); err == nil {
+		return validateImageConfigDims(cfg.Width, cfg.Height)
+	}
+	return nil
+}
+
+func runLimitedFFmpegOutput(cmd *exec.Cmd, maxBytes int64) ([]byte, error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, ErrImageTooLarge
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	return data, nil
+}
+
 func isWebPMagic(data []byte) bool {
 	return len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP"
 }
 
 func decodeImageFileWithWebPFallback(srcPath string) (image.Image, error) {
+	if err := ValidateImageFileDimensions(srcPath); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return nil, err
@@ -505,16 +590,25 @@ func decodeImageFileWithWebPFallback(srcPath string) (image.Image, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, rErr := exec.CommandContext(ctx, ffmpegBin,
+	if !acquireMediaTranscodeSem(ctx) {
+		return nil, decErr
+	}
+	defer releaseMediaTranscodeSem()
+	cmd := exec.CommandContext(ctx, ffmpegBin,
 		"-v", "error",
 		"-i", srcPath,
 		"-vframes", "1",
+		"-vf", "scale='min(4096,iw)':'min(4096,ih)':force_original_aspect_ratio=decrease",
 		"-f", "image2pipe",
 		"-vcodec", "png",
 		"-",
-	).Output()
+	)
+	out, rErr := runLimitedFFmpegOutput(cmd, maxWebPFFmpegOutBytes)
 	if rErr != nil || len(out) == 0 {
 		return nil, decErr
+	}
+	if err := ValidateImageDimensions(out); err != nil {
+		return nil, err
 	}
 	img2, _, err2 := image.Decode(bytes.NewReader(out))
 	if err2 != nil {
@@ -524,6 +618,9 @@ func decodeImageFileWithWebPFallback(srcPath string) (image.Image, error) {
 }
 
 func decodeImageBytesWithWebPFallback(raw []byte) (image.Image, error) {
+	if err := ValidateImageDimensions(raw); err != nil {
+		return nil, err
+	}
 	img, _, decErr := image.Decode(bytes.NewReader(raw))
 	if decErr == nil {
 		return img, nil
@@ -537,19 +634,27 @@ func decodeImageBytesWithWebPFallback(raw []byte) (image.Image, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if !acquireMediaTranscodeSem(ctx) {
+		return nil, decErr
+	}
+	defer releaseMediaTranscodeSem()
 	cmd := exec.CommandContext(ctx, ffmpegBin,
 		"-v", "error",
 		"-f", "webp_pipe",
 		"-i", "pipe:0",
 		"-vframes", "1",
+		"-vf", "scale='min(4096,iw)':'min(4096,ih)':force_original_aspect_ratio=decrease",
 		"-f", "image2pipe",
 		"-vcodec", "png",
 		"-",
 	)
 	cmd.Stdin = bytes.NewReader(raw)
-	out, rErr := cmd.Output()
+	out, rErr := runLimitedFFmpegOutput(cmd, maxWebPFFmpegOutBytes)
 	if rErr != nil || len(out) == 0 {
 		return nil, decErr
+	}
+	if err := ValidateImageDimensions(out); err != nil {
+		return nil, err
 	}
 	img2, _, err2 := image.Decode(bytes.NewReader(out))
 	if err2 != nil {
@@ -891,32 +996,54 @@ type TranscodedGIFResult struct {
 	IsMP4       bool // true when MP4Bytes contains a valid MP4 (transcoded or faststart original)
 }
 
-// ExtractGIFInfoAndThumb decodes an animated GIF in pure Go to extract exact dimensions,
-// duration in seconds, and a <= 320px quality-80 JPEG thumbnail of the first frame.
-func ExtractGIFInfoAndThumb(srcBytes []byte) (thumbJPEG []byte, width, height int, durationSec float64) {
-	if len(srcBytes) == 0 {
-		return nil, 0, 0, 0
-	}
-	g, err := gif.DecodeAll(bytes.NewReader(srcBytes))
-	if err == nil && g != nil && len(g.Image) > 0 {
-		if g.Config.Width > 0 && g.Config.Height > 0 {
-			width, height = g.Config.Width, g.Config.Height
-		} else {
-			b := g.Image[0].Bounds()
-			width, height = b.Dx(), b.Dy()
-		}
-		totalCs := 0
-		for _, d := range g.Delay {
+// estimateGIFDurationSec scans GIF Graphic Control Extensions (0x21 0xF9) without decoding pixel buffers
+// so multi-frame GIF bombs never cause OOM.
+func estimateGIFDurationSec(srcBytes []byte) float64 {
+	totalCs := 0
+	frames := 0
+	for i := 0; i+7 < len(srcBytes); i++ {
+		if srcBytes[i] == 0x21 && srcBytes[i+1] == 0xF9 && srcBytes[i+2] == 0x04 && srcBytes[i+7] == 0x00 {
+			d := int(srcBytes[i+4]) | (int(srcBytes[i+5]) << 8)
 			if d > 0 {
 				totalCs += d
 			} else {
 				totalCs += 10
 			}
+			frames++
+			i += 7
+			if frames >= 1000 {
+				break
+			}
 		}
-		if totalCs > 0 {
-			durationSec = float64(totalCs) / 100.0
+	}
+	if totalCs <= 0 {
+		return 0
+	}
+	return float64(totalCs) / 100.0
+}
+
+// ExtractGIFInfoAndThumb decodes only the first frame of an animated GIF (after DecodeConfig bounds check)
+// to extract exact dimensions, duration in seconds, and a <= 320px quality-80 JPEG thumbnail safely without OOM.
+func ExtractGIFInfoAndThumb(srcBytes []byte) (thumbJPEG []byte, width, height int, durationSec float64) {
+	if len(srcBytes) == 0 {
+		return nil, 0, 0, 0
+	}
+	if err := ValidateImageDimensions(srcBytes); err != nil {
+		return nil, 0, 0, 0
+	}
+	if cfg, err := gif.DecodeConfig(bytes.NewReader(srcBytes)); err == nil {
+		if validateImageConfigDims(cfg.Width, cfg.Height) != nil {
+			return nil, 0, 0, 0
 		}
-		thumbImg := resizeImageAspect(g.Image[0], 320)
+		width, height = cfg.Width, cfg.Height
+	}
+	if firstImg, err := gif.Decode(bytes.NewReader(srcBytes)); err == nil && firstImg != nil {
+		if width <= 0 || height <= 0 {
+			b := firstImg.Bounds()
+			width, height = b.Dx(), b.Dy()
+		}
+		durationSec = estimateGIFDurationSec(srcBytes)
+		thumbImg := resizeImageAspect(firstImg, 320)
 		if jb, encErr := encodeJPEGBytes(thumbImg, 80); encErr == nil && len(jb) > 0 {
 			thumbJPEG = jb
 		}
@@ -1049,6 +1176,9 @@ func TranscodeGIFToMP4AndThumb(srcBytes []byte, srcExt string) (*TranscodedGIFRe
 		ext = "." + ext
 	}
 
+	if err := ValidateImageDimensions(srcBytes); err != nil {
+		return nil, err
+	}
 	res := &TranscodedGIFResult{}
 	// Pure-Go GIF metadata & thumbnail extraction (always fast & available even without ffmpeg)
 	if ext == ".gif" || (len(srcBytes) >= 6 && (string(srcBytes[:6]) == "GIF87a" || string(srcBytes[:6]) == "GIF89a")) {
@@ -1057,59 +1187,62 @@ func TranscodeGIFToMP4AndThumb(srcBytes []byte, srcExt string) (*TranscodedGIFRe
 
 	ffmpegBin, lookErr := exec.LookPath("ffmpeg")
 	if lookErr == nil && ffmpegBin != "" {
-		tmpDir, err := os.MkdirTemp("", "fdb-gif-*")
-		if err == nil {
-			defer os.RemoveAll(tmpDir)
-			inPath := filepath.Join(tmpDir, "in"+ext)
-			outPath := filepath.Join(tmpDir, "out.mp4")
-			thumbPath := filepath.Join(tmpDir, "thumb.jpg")
-			if writeErr := os.WriteFile(inPath, srcBytes, 0o600); writeErr == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				cmd := exec.CommandContext(ctx, ffmpegBin,
-					"-y",
-					"-i", inPath,
-					"-an",
-					"-c:v", "libx264",
-					"-pix_fmt", "yuv420p",
-					"-movflags", "+faststart",
-					"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-					outPath,
-				)
-				if runErr := cmd.Run(); runErr == nil {
-					if mp4Data, readErr := os.ReadFile(outPath); readErr == nil && len(mp4Data) > 0 {
-						res.MP4Bytes = mp4Data
-						res.Transcoded = true
-						res.IsMP4 = true
-						if pw, ph, pdur := probeVideoMetaFFProbe(ctx, outPath); pw > 0 && ph > 0 {
-							res.Width = pw
-							res.Height = ph
-							if pdur > 0 {
-								res.DurationSec = pdur
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if acquireMediaTranscodeSem(ctx) {
+			defer releaseMediaTranscodeSem()
+			tmpDir, err := os.MkdirTemp("", "fdb-gif-*")
+			if err == nil {
+				defer os.RemoveAll(tmpDir)
+				inPath := filepath.Join(tmpDir, "in"+ext)
+				outPath := filepath.Join(tmpDir, "out.mp4")
+				thumbPath := filepath.Join(tmpDir, "thumb.jpg")
+				if writeErr := os.WriteFile(inPath, srcBytes, 0o600); writeErr == nil {
+					cmd := exec.CommandContext(ctx, ffmpegBin,
+						"-y",
+						"-i", inPath,
+						"-an",
+						"-c:v", "libx264",
+						"-pix_fmt", "yuv420p",
+						"-movflags", "+faststart",
+						"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+						outPath,
+					)
+					if runErr := cmd.Run(); runErr == nil {
+						if mp4Data, readErr := os.ReadFile(outPath); readErr == nil && len(mp4Data) > 0 {
+							res.MP4Bytes = mp4Data
+							res.Transcoded = true
+							res.IsMP4 = true
+							if pw, ph, pdur := probeVideoMetaFFProbe(ctx, outPath); pw > 0 && ph > 0 {
+								res.Width = pw
+								res.Height = ph
+								if pdur > 0 {
+									res.DurationSec = pdur
+								}
 							}
-						}
-						thumbCmd := exec.CommandContext(ctx, ffmpegBin,
-							"-y",
-							"-i", outPath,
-							"-vframes", "1",
-							"-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
-							"-q:v", "4",
-							thumbPath,
-						)
-						if thumbCmd.Run() == nil {
-							if tb, tErr := os.ReadFile(thumbPath); tErr == nil && len(tb) > 0 {
-								res.ThumbJPEG = tb
-								if res.Width <= 0 || res.Height <= 0 {
-									if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(tb)); cfgErr == nil {
-										res.Width, res.Height = cfg.Width, cfg.Height
+							thumbCmd := exec.CommandContext(ctx, ffmpegBin,
+								"-y",
+								"-i", outPath,
+								"-vframes", "1",
+								"-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+								"-q:v", "4",
+								thumbPath,
+							)
+							if thumbCmd.Run() == nil {
+								if tb, tErr := os.ReadFile(thumbPath); tErr == nil && len(tb) > 0 {
+									res.ThumbJPEG = tb
+									if res.Width <= 0 || res.Height <= 0 {
+										if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(tb)); cfgErr == nil {
+											res.Width, res.Height = cfg.Width, cfg.Height
+										}
 									}
 								}
 							}
+							if res.DurationSec <= 0 {
+								res.DurationSec = 2.0
+							}
+							return res, nil
 						}
-						if res.DurationSec <= 0 {
-							res.DurationSec = 2.0
-						}
-						return res, nil
 					}
 				}
 			}

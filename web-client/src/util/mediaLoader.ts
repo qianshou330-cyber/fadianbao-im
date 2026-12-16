@@ -11,7 +11,11 @@ import {
   DEBUG, MEDIA_CACHE_DISABLED, MEDIA_CACHE_MAX_BYTES, MEDIA_CACHE_NAME,
   MEDIA_CACHE_NAME_AVATARS,
 } from '../config';
-import { resolveDirectStreamUrl } from '../api/fadianbao/mappers';
+import {
+  directStreamUrlRegistry,
+  mediaUrlRegistry,
+  resolveDirectStreamUrl,
+} from '../api/fadianbao/mappers';
 import {
   getBundledBuiltinStickerUrl,
   isBundledBuiltinStickerId,
@@ -209,6 +213,47 @@ export function fetch<T extends ApiMediaFormat>(
 
 export function getFromMemory(url: string) {
   return getMemoryCacheEntry(url) as ApiPreparedMedia;
+}
+
+function extractCanonicalMediaPath(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+    return parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return rawUrl.split('?')[0].replace(/\/+$/, '');
+  }
+}
+
+export function findMediaHashByUrl(targetUrl?: string): string | undefined {
+  const cleanTarget = String(targetUrl || '').trim();
+  if (!cleanTarget || !/^https?:\/\//i.test(cleanTarget)) return undefined;
+
+  for (const [key, val] of memoryCache.entries()) {
+    if (val === cleanTarget && !/(?:^|[?&])size=/.test(key)) {
+      return key;
+    }
+  }
+  for (const [key, val] of directStreamUrlRegistry.entries()) {
+    if (val === cleanTarget) return key;
+  }
+
+  const targetPath = extractCanonicalMediaPath(cleanTarget);
+  if (!targetPath) return undefined;
+
+  for (const [key, val] of directStreamUrlRegistry.entries()) {
+    if (extractCanonicalMediaPath(val) === targetPath) return key;
+  }
+  let thumbFallbackKey: string | undefined;
+  for (const [key, entry] of mediaUrlRegistry.entries()) {
+    const matches = entry.url === cleanTarget
+      || entry.fallbackUrl === cleanTarget
+      || extractCanonicalMediaPath(entry.url) === targetPath
+      || (entry.fallbackUrl ? extractCanonicalMediaPath(entry.fallbackUrl) === targetPath : false);
+    if (!matches) continue;
+    if (!/(?:^|[?&])size=/.test(key)) return key;
+    if (!thumbFallbackKey) thumbFallbackKey = key;
+  }
+  return thumbFallbackKey;
 }
 
 export function seedMemoryBlob(url: string, blob: Blob): string {

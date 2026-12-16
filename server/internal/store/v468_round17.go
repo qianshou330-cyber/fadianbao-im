@@ -335,6 +335,13 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 	if err != nil {
 		return false, err
 	}
+	type msgRefRow struct {
+		chID       string
+		chType     uint8
+		fromUID    string
+		grpProtect bool
+	}
+	refRows := make([]msgRefRow, 0)
 	for rows.Next() {
 		var chID, fromUID, payloadJSON string
 		var chType uint8
@@ -347,24 +354,78 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 		if !auditMessageReferencesMediaFile(&models.AuditMessage{MsgType: msgType, PayloadJSON: payloadJSON}, fileID) {
 			continue
 		}
-		if chType == models.ChannelTypeGroup {
-			if grpProtect {
+		refRows = append(refRows, msgRefRow{chID: chID, chType: chType, fromUID: fromUID, grpProtect: grpProtect})
+	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return false, rErr
+	}
+	rows.Close()
+
+	// Collect DM peers so we can batch-load user_channel_prefs in one query.
+	dmPeerSet := make(map[string]struct{})
+	for _, r := range refRows {
+		if r.chType == models.ChannelTypeGroup {
+			continue
+		}
+		if strings.HasPrefix(r.chID, "p:") {
+			parts := strings.Split(r.chID, ":")
+			if len(parts) == 3 && (parts[1] == uid || parts[2] == uid) {
+				other := parts[1]
+				if other == uid {
+					other = parts[2]
+				}
+				if other != "" {
+					dmPeerSet[other] = struct{}{}
+				}
+			}
+		}
+	}
+	dmProtected := make(map[string]bool, len(dmPeerSet))
+	if len(dmPeerSet) > 0 {
+		dmPeers := make([]string, 0, len(dmPeerSet))
+		for p := range dmPeerSet {
+			dmPeers = append(dmPeers, p)
+		}
+		pRows, pErr := s.pool.Query(ctx, `
+			SELECT user_uid, channel_id, COALESCE(protect_content, FALSE)
+			FROM user_channel_prefs
+			WHERE channel_type = $1
+			  AND ((user_uid = $2 AND channel_id = ANY($3)) OR (channel_id = $2 AND user_uid = ANY($3)))
+		`, models.ChannelTypePerson, uid, dmPeers)
+		if pErr == nil {
+			for pRows.Next() {
+				var uUID, cID string
+				var prot bool
+				if pRows.Scan(&uUID, &cID, &prot) == nil && prot {
+					other := cID
+					if other == uid {
+						other = uUID
+					}
+					dmProtected[other] = true
+				}
+			}
+			pRows.Close()
+		}
+	}
+
+	for _, r := range refRows {
+		if r.chType == models.ChannelTypeGroup {
+			if r.grpProtect {
 				hasProtectedRef = true
 			} else {
 				hasUnprotectedRef = true
 			}
 			continue
 		}
-		if strings.HasPrefix(chID, "p:") {
-			parts := strings.Split(chID, ":")
+		if strings.HasPrefix(r.chID, "p:") {
+			parts := strings.Split(r.chID, ":")
 			if len(parts) == 3 && (parts[1] == uid || parts[2] == uid) {
 				other := parts[1]
 				if other == uid {
 					other = parts[2]
 				}
-				p1, _, _ := s.GetChannelPref(ctx, uid, other, models.ChannelTypePerson)
-				p2, _, _ := s.GetChannelPref(ctx, other, uid, models.ChannelTypePerson)
-				if p1.ProtectContent || p2.ProtectContent {
+				if dmProtected[other] {
 					hasProtectedRef = true
 				} else {
 					hasUnprotectedRef = true
@@ -372,11 +433,10 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 				continue
 			}
 		}
-		if fromUID == uid || chID == uid {
+		if r.fromUID == uid || r.chID == uid {
 			hasUnprotectedRef = true
 		}
 	}
-	rows.Close()
 	if hasUnprotectedRef {
 		return false, nil
 	}
@@ -393,6 +453,7 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 		LIMIT 20
 	`, fileID, mediaURLLike, uid)
 	if sErr == nil {
+		candStories := make([]models.UserStory, 0)
 		for sRows.Next() {
 			var st models.UserStory
 			var allowJSON, blockJSON string
@@ -405,16 +466,19 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 				}
 				st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
 				st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
-				if s.canViewerSeeStoryPG(ctx, &st, uid, false) {
-					if st.NoForwards && st.UserUID != uid {
-						hasProtectedRef = true
-					} else {
-						hasUnprotectedRef = true
-					}
-				}
+				candStories = append(candStories, st)
 			}
 		}
 		sRows.Close()
+		if len(candStories) > 0 {
+			for _, st := range s.filterVisibleStoriesPG(ctx, candStories, uid, false) {
+				if st.NoForwards && st.UserUID != uid {
+					hasProtectedRef = true
+				} else {
+					hasUnprotectedRef = true
+				}
+			}
+		}
 	}
 	if !hasProtectedRef || hasUnprotectedRef {
 		return false, nil

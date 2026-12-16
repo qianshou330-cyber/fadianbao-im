@@ -163,6 +163,10 @@ func normalizeMiniAppDefaults(app *models.MiniApp) {
 		app.UsedBytesMonth = 0
 	}
 	app.UsedBytesMonthKey = strings.TrimSpace(app.UsedBytesMonthKey)
+	app.PinnedSSLSHA256 = strings.ToLower(strings.TrimSpace(app.PinnedSSLSHA256))
+	if app.BotID < 0 {
+		app.BotID = 0
+	}
 }
 
 // ============================================================================
@@ -384,6 +388,7 @@ const miniAppSelectCols = `
 	enabled, show_in_side_menu, show_in_attach_menu,
 	COALESCE(open_mode, 'inline_webview'), COALESCE(visibility, 'all'),
 	sort_order, COALESCE(use_compat_proxy, TRUE), COALESCE(allow_insecure_ssl, FALSE),
+	COALESCE(pinned_ssl_sha256, ''), COALESCE(bot_id, 0),
 	COALESCE(hosting_mode, 'external_url'), COALESCE(route_mode, 'enterprise_first'),
 	COALESCE(fallback_url, ''), COALESCE(current_pkg_version, 0), COALESCE(pkg_history_json, '[]'),
 	COALESCE(ws_relay_enabled, FALSE), COALESCE(ws_upstream_url, ''),
@@ -400,6 +405,7 @@ func scanMiniAppRow(scan func(dest ...any) error) (models.MiniApp, error) {
 		&a.Enabled, &a.ShowInSideMenu, &a.ShowInAttachMenu,
 		&a.OpenMode, &a.Visibility,
 		&a.SortOrder, &a.UseCompatProxy, &a.AllowInsecureSSL,
+		&a.PinnedSSLSHA256, &a.BotID,
 		&a.HostingMode, &a.RouteMode,
 		&a.FallbackURL, &a.CurrentPkgVersion, &pkgHistRaw,
 		&a.WSRelayEnabled, &a.WSUpstreamURL,
@@ -465,7 +471,7 @@ func (s *PostgresStore) CreateMiniApp(ctx context.Context, app *models.MiniApp) 
 		INSERT INTO mini_apps (
 			slug, title, short_name, bot_username, url, icon_emoji, icon_svg, description,
 			enabled, show_in_side_menu, show_in_attach_menu, open_mode, visibility, sort_order,
-			use_compat_proxy, allow_insecure_ssl,
+			use_compat_proxy, allow_insecure_ssl, pinned_ssl_sha256, bot_id,
 			hosting_mode, route_mode, fallback_url, current_pkg_version, pkg_history_json,
 			ws_relay_enabled, ws_upstream_url, ws_max_conns, monthly_quota_gb,
 			used_bytes_month, used_bytes_month_key
@@ -473,15 +479,15 @@ func (s *PostgresStore) CreateMiniApp(ctx context.Context, app *models.MiniApp) 
 		VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11, $12, $13, $14,
-			$15, $16,
-			$17, $18, $19, $20, $21,
-			$22, $23, $24, $25,
-			$26, $27
+			$15, $16, $17, $18,
+			$19, $20, $21, $22, $23,
+			$24, $25, $26, $27,
+			$28, $29
 		)
 		RETURNING id, created_at, updated_at
 	`, app.Slug, app.Title, app.ShortName, app.BotUsername, app.URL, app.IconEmoji, app.IconSVG, app.Description,
 		app.Enabled, app.ShowInSideMenu, app.ShowInAttachMenu, app.OpenMode, app.Visibility, app.SortOrder,
-		app.UseCompatProxy, app.AllowInsecureSSL,
+		app.UseCompatProxy, app.AllowInsecureSSL, app.PinnedSSLSHA256, app.BotID,
 		app.HostingMode, app.RouteMode, app.FallbackURL, app.CurrentPkgVersion, pkgHistJSON,
 		app.WSRelayEnabled, app.WSUpstreamURL, app.WSMaxConns, app.MonthlyQuotaGB,
 		app.UsedBytesMonth, app.UsedBytesMonthKey,
@@ -502,11 +508,12 @@ func (s *PostgresStore) UpdateMiniApp(ctx context.Context, app *models.MiniApp) 
 		    enabled = $10, show_in_side_menu = $11, show_in_attach_menu = $12,
 		    open_mode = $13, visibility = $14, sort_order = $15,
 		    use_compat_proxy = $16, allow_insecure_ssl = $17,
-		    hosting_mode = $18, route_mode = $19, fallback_url = $20,
-		    current_pkg_version = $21, pkg_history_json = $22,
-		    ws_relay_enabled = $23, ws_upstream_url = $24,
-		    ws_max_conns = $25, monthly_quota_gb = $26,
-		    used_bytes_month = $27, used_bytes_month_key = $28,
+		    pinned_ssl_sha256 = $18, bot_id = $19,
+		    hosting_mode = $20, route_mode = $21, fallback_url = $22,
+		    current_pkg_version = $23, pkg_history_json = $24,
+		    ws_relay_enabled = $25, ws_upstream_url = $26,
+		    ws_max_conns = $27, monthly_quota_gb = $28,
+		    used_bytes_month = $29, used_bytes_month_key = $30,
 		    updated_at = NOW()
 		WHERE id = $1
 		RETURNING `+miniAppSelectCols,
@@ -515,6 +522,7 @@ func (s *PostgresStore) UpdateMiniApp(ctx context.Context, app *models.MiniApp) 
 		app.Enabled, app.ShowInSideMenu, app.ShowInAttachMenu,
 		app.OpenMode, app.Visibility, app.SortOrder,
 		app.UseCompatProxy, app.AllowInsecureSSL,
+		app.PinnedSSLSHA256, app.BotID,
 		app.HostingMode, app.RouteMode, app.FallbackURL,
 		app.CurrentPkgVersion, pkgHistJSON,
 		app.WSRelayEnabled, app.WSUpstreamURL,

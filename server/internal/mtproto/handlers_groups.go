@@ -451,7 +451,8 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.store.IsGroupMember(r.ctx, gid, targetRP.TargetID) {
 			return nil, true, tgerr.New(400, "USER_NOT_PARTICIPANT")
 		}
-		allowViewMembers := g.isFeatureAllowed(r.ctx, me, "allow_view_group_members") || g.isGroupManager(r.ctx, grp, me)
+		isMgr := g.isGroupManager(r.ctx, grp, me)
+		allowViewMembers := isMgr || (!grp.ParticipantsHidden && g.isFeatureAllowed(r.ctx, me, "allow_view_group_members"))
 		isTargetMgr := targetRP.TargetID == grp.OwnerUID || g.store.IsGroupAdminOrOwner(r.ctx, gid, targetRP.TargetID)
 		if !allowViewMembers && targetRP.TargetID != me.UID && !isTargetMgr {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
@@ -1708,22 +1709,24 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				revokeAllowed = false
 			}
 		}
-		if revokeAllowed {
-			if isAdmin {
-				_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
-			} else {
-				msgs, _ := g.store.ListChannelMessages(r.ctx, rp.ChannelKey, rp.ChannelType, 5000)
-				hasScreenshot := false
-				filteredDelIDs := make([]int, 0, len(delTGIDs))
-				for i := range msgs {
-					if models.IsScreenshotTakenServiceMessage(&msgs[i]) {
-						hasScreenshot = true
-						continue
-					}
-					if tgID, err := g.store.GetOrCreateMTProtoMsgID(r.ctx, msgs[i].MessageID); err == nil && tgID > 0 {
-						filteredDelIDs = append(filteredDelIDs, tgID)
-					}
+		var delGoIDs []string
+		if !isAdmin {
+			msgs, _ := g.store.ListChannelMessages(r.ctx, rp.ChannelKey, rp.ChannelType, 5000)
+			hasScreenshot := false
+			filteredDelIDs := make([]int, 0, len(msgs))
+			delGoIDs = make([]string, 0, len(msgs))
+			for i := range msgs {
+				if models.IsScreenshotTakenServiceMessage(&msgs[i]) {
+					hasScreenshot = true
+					continue
 				}
+				delGoIDs = append(delGoIDs, msgs[i].MessageID)
+				if tgID, err := g.store.GetOrCreateMTProtoMsgID(r.ctx, msgs[i].MessageID); err == nil && tgID > 0 {
+					filteredDelIDs = append(filteredDelIDs, tgID)
+				}
+			}
+			delTGIDs = filteredDelIDs
+			if revokeAllowed {
 				if !hasScreenshot {
 					_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
 				} else {
@@ -1732,9 +1735,17 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 							_ = g.store.MarkMessageRecalled(r.ctx, msgs[i].MessageID, me.UID)
 						}
 					}
-					delTGIDs = filteredDelIDs
 				}
 			}
+		} else if revokeAllowed {
+			msgs, _ := g.store.ListChannelMessages(r.ctx, rp.ChannelKey, rp.ChannelType, 5000)
+			delGoIDs = make([]string, 0, len(msgs))
+			for i := range msgs {
+				delGoIDs = append(delGoIDs, msgs[i].MessageID)
+			}
+			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
+		}
+		if revokeAllowed {
 			peerUID := rp.TargetID
 			if peerUID != "" && peerUID != me.UID {
 				g.pushDMUpdatesSerialized(r.ctx, []string{peerUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
@@ -1748,7 +1759,15 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 					}
 				})
 				if g.hub != nil {
-					evPayload, _ := json.Marshal(map[string]any{"channel_id": rp.ChannelKey, "channel_type": models.ChannelTypePerson, "actor_uid": me.UID, "revoke": true, "origin": "mtproto"})
+					evPayload, _ := json.Marshal(map[string]any{
+						"channel_id":   rp.ChannelKey,
+						"channel_type": models.ChannelTypePerson,
+						"actor_uid":    me.UID,
+						"revoke":       true,
+						"message_ids":  delGoIDs,
+						"tg_msg_ids":   delTGIDs,
+						"origin":       "mtproto",
+					})
 					g.hub.PushToUIDs([]string{peerUID, me.UID}, wshub.Event{
 						Type:        "history.cleared",
 						ChannelID:   rp.ChannelKey,
@@ -1761,6 +1780,27 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 		} else {
 			_ = g.store.SetUserChannelClearWatermark(r.ctx, me.UID, rp.ChannelKey, time.Now())
+			if g.hub != nil {
+				evPayload, _ := json.Marshal(map[string]any{
+					"channel_id":   rp.ChannelKey,
+					"channel_type": models.ChannelTypePerson,
+					"actor_uid":    me.UID,
+					"scope":        "self",
+					"revoke":       false,
+					"message_ids":  delGoIDs,
+					"tg_msg_ids":   delTGIDs,
+					"origin":       "mtproto",
+				})
+				g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
+					Type:        "history.cleared",
+					ChannelID:   rp.ChannelKey,
+					ChannelType: models.ChannelTypePerson,
+					FromUID:     me.UID,
+					TargetUID:   me.UID,
+					Payload:     evPayload,
+					Timestamp:   time.Now().UnixMilli(),
+				})
+			}
 		}
 		var myPts int
 		g.pushDMUpdatesSerialized(r.ctx, []string{me.UID}, r.session.key(), func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
@@ -1953,14 +1993,16 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		} else {
 			var slugs []string
 			if slugFilter != "" {
-				slugs = []string{slugFilter}
+				if inv, iErr := g.store.GetGroupInviteBySlug(r.ctx, slugFilter); iErr == nil && inv != nil && inv.GroupID == grp.GroupID {
+					slugs = []string{slugFilter}
+				}
 			} else if invs, err := g.store.ListGroupInvites(r.ctx, grp.GroupID, true); err == nil {
 				for _, inv := range invs {
 					slugs = append(slugs, inv.Slug)
 				}
 			}
 			for _, sl := range slugs {
-				uses, _ := g.store.ListGroupInviteUses(r.ctx, sl, limit)
+				uses, _ := g.store.ListGroupInviteUses(r.ctx, grp.GroupID, sl, limit)
 				for _, use := range uses {
 					tgUID := g.idMap.UserID(r.ctx, g.store, use.UserUID)
 					if u, err := g.store.GetUserByUID(r.ctx, use.UserUID); err == nil && u != nil {

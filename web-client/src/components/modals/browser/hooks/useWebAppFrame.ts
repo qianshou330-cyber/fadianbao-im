@@ -65,12 +65,14 @@ function useWebAppFrame(
   const windowSize = useWindowSize();
   const isOpaqueSandboxed = Boolean(webApp?.url && isSameOriginAsWindow(webApp.url));
   const isSameOrigin = webApp?.isSameOrigin && !isOpaqueSandboxed;
-  const webAppOrigin = isOpaqueSandboxed ? 'null' : (isSameOrigin ? getWebAppOrigin(webApp.url) : undefined);
-  const targetPostMessageOrigin = isOpaqueSandboxed ? '*' : (webAppOrigin || getValidatedMiniAppOrigin(webApp?.url));
+  const webAppOrigin = isOpaqueSandboxed
+    ? 'null'
+    : (isSameOrigin ? getWebAppOrigin(webApp.url) : getValidatedMiniAppOrigin(webApp?.url));
+  const targetPostMessageOrigin = isOpaqueSandboxed ? '*' : webAppOrigin;
 
   const flushPendingEvents = useCallback(() => {
     const frame = ref.current;
-    if (!frame?.contentWindow || (isSameOrigin && !webAppOrigin) || !targetPostMessageOrigin) return;
+    if (!frame?.contentWindow || !webAppOrigin || !targetPostMessageOrigin) return;
     // The initial `about:blank` document inherits the parent's origin
     if (getIsFrameBlank(frame)) return;
 
@@ -79,7 +81,7 @@ function useWebAppFrame(
     events.forEach((event) => {
       frame.contentWindow!.postMessage(JSON.stringify(event), targetPostMessageOrigin);
     });
-  }, [isSameOrigin, ref, webAppOrigin, targetPostMessageOrigin]);
+  }, [ref, webAppOrigin, targetPostMessageOrigin]);
 
   useEffect(() => {
     if (!ref.current || !isOpen) return undefined;
@@ -98,10 +100,10 @@ function useWebAppFrame(
   }, [onLoad, ref, isOpen, flushPendingEvents]);
 
   const sendEvent = useCallback((event: WebAppOutboundEvent) => {
-    if (isSameOrigin && !webAppOrigin) return;
+    if (!webAppOrigin) return;
     pendingEventsRef.current.push(event);
     flushPendingEvents();
-  }, [isSameOrigin, webAppOrigin, flushPendingEvents]);
+  }, [webAppOrigin, flushPendingEvents]);
 
   const sendFullScreenChanged = useCallback((value: boolean) => {
     sendEvent({
@@ -187,7 +189,7 @@ function useWebAppFrame(
       return;
     }
 
-    if ((isSameOrigin && !webAppOrigin) || !isMessageFromIframe(event, ref.current, webAppOrigin)) {
+    if (!webAppOrigin || event.origin !== webAppOrigin || !isMessageFromIframe(event, ref.current, webAppOrigin)) {
       return;
     }
 

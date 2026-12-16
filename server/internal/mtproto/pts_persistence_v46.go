@@ -123,16 +123,15 @@ func (g *Gateway) handleDestroyAuthKey(r *reqCtx) error {
 	if uid != "" && dbSid != "" {
 		_ = g.store.RevokeSession(r.ctx, uid, dbSid)
 	}
-	g.bindSessionUser(r.ctx, r.session, "")
-
 	if g.store != nil {
+		if permID != 0 && uid != "" {
+			_ = g.store.DeleteMTProtoKeysByPermID(r.ctx, permID, uid)
+		}
 		if authKeyID != 0 {
 			_ = g.store.DeleteMTProtoAuthKey(r.ctx, authKeyID)
 		}
-		if permID != 0 {
-			_ = g.store.DeleteMTProtoKeysByPermID(r.ctx, permID)
-		}
 	}
+	g.bindSessionUser(r.ctx, r.session, "")
 	g.mu.Lock()
 	g.deleteAuthKeyLocked(authKeyID)
 	if permID != 0 {

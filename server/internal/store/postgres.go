@@ -230,6 +230,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V468Round17ScreenshotAndStoryPrefsSQL); err != nil {
 		return fmt.Errorf("init v4.6.8 screenshot & story prefs schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V4610Round19IntegrityAndIndexesSQL); err != nil {
+		return fmt.Errorf("init v4.6.10 round19 integrity & indexes schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{
@@ -1169,33 +1172,44 @@ func (s *PostgresStore) ListFolders(ctx context.Context, ownerUID string) ([]mod
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	folders := make([]models.Folder, 0)
+	folderIdx := make(map[string]int)
+	folderIDs := make([]string, 0)
 	for rows.Next() {
 		var f models.Folder
 		if err := rows.Scan(&f.ID, &f.OwnerUID, &f.Name, &f.ColorHex, &f.IconName, &f.SortOrder, &f.FilterJSON, &f.CreatedAt); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		f.Items = make([]models.FolderItem, 0)
+		folderIdx[f.ID] = len(folders)
+		folderIDs = append(folderIDs, f.ID)
 		folders = append(folders, f)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
-	for i := range folders {
-		iRows, err := s.pool.Query(ctx, `SELECT channel_id, channel_type FROM folder_items WHERE folder_id = $1`, folders[i].ID)
-		if err != nil {
+	rows.Close()
+	if len(folderIDs) == 0 {
+		return folders, nil
+	}
+	iRows, err := s.pool.Query(ctx, `SELECT folder_id, channel_id, channel_type FROM folder_items WHERE folder_id = ANY($1)`, folderIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer iRows.Close()
+	for iRows.Next() {
+		var fid string
+		var it models.FolderItem
+		if err := iRows.Scan(&fid, &it.ChannelID, &it.ChannelType); err != nil {
 			return nil, err
 		}
-		for iRows.Next() {
-			var it models.FolderItem
-			if err := iRows.Scan(&it.ChannelID, &it.ChannelType); err == nil {
-				folders[i].Items = append(folders[i].Items, it)
-			}
+		if pos, ok := folderIdx[fid]; ok {
+			folders[pos].Items = append(folders[pos].Items, it)
 		}
-		iRows.Close()
 	}
-	return folders, nil
+	return folders, iRows.Err()
 }
 
 func (s *PostgresStore) CreateQuickReply(ctx context.Context, qr *models.QuickReply) error {
@@ -1538,7 +1552,6 @@ func (s *PostgresStore) ResolveMTProtoFileID(ctx context.Context, tgFileID int64
 func (s *PostgresStore) ListMTProtoIDMappings(ctx context.Context) (map[string]int, map[string]int64, []string, error) {
 	msgMap := make(map[string]int)
 	if rows, err := s.pool.Query(ctx, `SELECT message_id, tg_msg_id FROM mtproto_msg_ids ORDER BY tg_msg_id ASC`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var mid string
 			var tid int
@@ -1546,10 +1559,10 @@ func (s *PostgresStore) ListMTProtoIDMappings(ctx context.Context) (map[string]i
 				msgMap[mid] = tid
 			}
 		}
+		rows.Close()
 	}
 	fileMap := make(map[string]int64)
 	if rows, err := s.pool.Query(ctx, `SELECT file_id, tg_file_id FROM mtproto_file_ids`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var fid string
 			var tid int64
@@ -1557,16 +1570,17 @@ func (s *PostgresStore) ListMTProtoIDMappings(ctx context.Context) (map[string]i
 				fileMap[fid] = tid
 			}
 		}
+		rows.Close()
 	}
 	var mediaIDs []string
 	if rows, err := s.pool.Query(ctx, `SELECT file_id FROM media_files`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var fid string
 			if rows.Scan(&fid) == nil {
 				mediaIDs = append(mediaIDs, fid)
 			}
 		}
+		rows.Close()
 	}
 	return msgMap, fileMap, mediaIDs, nil
 }

@@ -357,27 +357,38 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     }
   };
 
+  const smsLogsReqSeqRef = useRef(0);
+  const ossReqSeqRef = useRef(0);
+  const reqSeqRef = useRef(0);
+
   const loadSmsLogs = async () => {
+    const seq = ++smsLogsReqSeqRef.current;
     setLogsLoading(true);
     try {
       const res = await client.listSmsLogs();
+      if (seq !== smsLogsReqSeqRef.current) return;
       setSmsLogs(res.logs || []);
     } catch {
       // Keep current logs silently if endpoint is not yet reachable
     } finally {
+      if (seq !== smsLogsReqSeqRef.current) return;
       setLogsLoading(false);
     }
   };
 
   const loadOssStatus = async () => {
+    const seq = ++ossReqSeqRef.current;
     setOssLoading(true);
     setOssError('');
     try {
       const status = await client.getMediaOSSStatus();
+      if (seq !== ossReqSeqRef.current) return;
       setOssStatus(status);
     } catch (err) {
+      if (seq !== ossReqSeqRef.current) return;
       setOssError(err instanceof Error ? err.message : '获取 OSS 状态失败');
     } finally {
+      if (seq !== ossReqSeqRef.current) return;
       setOssLoading(false);
     }
   };
@@ -449,6 +460,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   };
 
   const load = async () => {
+    const seq = ++reqSeqRef.current;
     setSaveErr('');
     try {
       const [s, inv, uRes, logsRes, ossRes] = await Promise.all([
@@ -462,6 +474,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         client.listSmsLogs().catch(() => ({ logs: [] as SmsLogItem[] })),
         client.getMediaOSSStatus().catch(() => null),
       ]);
+      if (seq !== reqSeqRef.current) return;
       const normalized = normalizeSettings(s.settings);
       setSettings(normalized);
       const initialCdnList =
@@ -487,12 +500,18 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         setOwnerUid(adminList[0].uid);
       }
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setSaveErr(`加载失败：${err instanceof Error ? err.message : '加载安全策略与邀请码配置失败，请稍后重试'}`);
     }
   };
 
   useEffect(() => {
     void load();
+    return () => {
+      reqSeqRef.current += 1;
+      smsLogsReqSeqRef.current += 1;
+      ossReqSeqRef.current += 1;
+    };
   }, [client]);
 
   const persistSettings = async (
@@ -2466,20 +2485,29 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
     };
   }, []);
 
+  const reqSeqRef = useRef(0);
+
   const load = async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const res = await client.listStickers();
+      if (seq !== reqSeqRef.current) return;
       setPacks(res.packs || []);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载贴纸包列表失败');
     } finally {
+      if (seq !== reqSeqRef.current) return;
       setLoading(false);
     }
   };
 
   useEffect(() => {
     void load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [client]);
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
@@ -3231,21 +3259,30 @@ export function ReleasesPage({ client }: { client: AdminApiClient }) {
     return { versionName: defaultName, versionCode: defaultCode };
   };
 
+  const reqSeqRef = useRef(0);
+
   const load = async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErrorMsg('');
     try {
       const res = await client.listReleases();
+      if (seq !== reqSeqRef.current) return;
       const list = res.releases || [];
       setReleases(list);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载版本发布记录失败，请稍后重试');
     } finally {
+      if (seq !== reqSeqRef.current) return;
       setLoading(false);
     }
   };
   useEffect(() => {
     void load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [client]);
 
   const suggested = suggestNextVersion(releases, form.platform, form.version_name);
@@ -3495,20 +3532,28 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
   const [loadingLogs, setLoadingLogs] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
+  const routesReqSeqRef = useRef(0);
+  const logsReqSeqRef = useRef(0);
+
   const loadRoutes = async () => {
+    const seq = ++routesReqSeqRef.current;
     setLoadingRoutes(true);
     setErrorMsg('');
     try {
       const r = await client.getClusterRoutes();
+      if (seq !== routesReqSeqRef.current) return;
       setRoutes(r && typeof r === 'object' ? r : null);
     } catch (err) {
+      if (seq !== routesReqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载高可用线路失败，请稍后重试');
     } finally {
+      if (seq !== routesReqSeqRef.current) return;
       setLoadingRoutes(false);
     }
   };
 
   const loadLogs = async (page = logPage, q = appliedLogQuery, action = actionFilter) => {
+    const seq = ++logsReqSeqRef.current;
     setLoadingLogs(true);
     setErrorMsg('');
     try {
@@ -3519,21 +3564,30 @@ export function RoutesAndLogsPage({ client }: { client: AdminApiClient }) {
         q,
         action,
       });
+      if (seq !== logsReqSeqRef.current) return;
       setLogs(res.logs || []);
       setLogsTotal(res.total);
     } catch (err) {
+      if (seq !== logsReqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : '加载管理员操作日志失败，请稍后重试');
     } finally {
+      if (seq !== logsReqSeqRef.current) return;
       setLoadingLogs(false);
     }
   };
 
   useEffect(() => {
     void loadRoutes();
+    return () => {
+      routesReqSeqRef.current += 1;
+    };
   }, [client]);
 
   useEffect(() => {
     void loadLogs(logPage, appliedLogQuery, actionFilter);
+    return () => {
+      logsReqSeqRef.current += 1;
+    };
   }, [client, logPage, appliedLogQuery, actionFilter]);
 
   const applyLogSearch = () => {

@@ -656,6 +656,48 @@ class FdbClient {
     } as any);
   }
 
+  public markGroupMembershipRevoked(groupId: string, toastMessage?: string) {
+    const cleanGid = String(groupId || '').trim();
+    if (!cleanGid) return;
+    const tgChatId = goGroupIdToTgId(cleanGid);
+    this.groupsById.delete(cleanGid);
+    this.emit({
+      '@type': 'updateChat',
+      id: tgChatId,
+      chat: {
+        isNotJoined: true,
+        isForbidden: true,
+        isOwner: undefined,
+        adminRights: undefined,
+        currentUserBannedRights: {
+          sendMessages: true,
+          sendMedia: true,
+          sendStickers: true,
+          sendGifs: true,
+          sendGames: true,
+          sendInline: true,
+          embedLinks: true,
+          sendPolls: true,
+          changeInfo: true,
+          inviteUsers: true,
+          pinMessages: true,
+          manageTopics: true,
+          sendPhotos: true,
+          sendVideos: true,
+          sendRoundvideos: true,
+          sendAudios: true,
+          sendVoices: true,
+          sendDocs: true,
+          sendPlain: true,
+          sendReactions: true,
+        },
+      },
+    });
+    if (toastMessage) {
+      this.showToast(toastMessage);
+    }
+  }
+
   public enqueueEmit(update: ApiUpdate) {
     this.pendingUpdates.push(update);
     if (this.rafScheduled) return;
@@ -2268,7 +2310,31 @@ class FdbClient {
       }
 
       case 'group.updated': {
+        const action = String(evt.payload?.action || '').trim().toLowerCase();
         const g = evt.payload?.group as GoGroup | undefined;
+        const targetGroupId = String(g?.group_id || evt.payload?.group_id || evt.channel_id || '').trim();
+        const myUid = this.currentUser?.uid;
+        const affectedUid = String(
+          evt.payload?.target_uid
+          || evt.target_uid
+          || evt.payload?.member_uid
+          || evt.payload?.admin_uid
+          || evt.payload?.uid
+          || '',
+        );
+
+        if (
+          targetGroupId
+          && (action === 'kicked' || action === 'removed' || action === 'banned' || action === 'dissolved')
+          && (action === 'dissolved' || (myUid && affectedUid === myUid))
+        ) {
+          this.markGroupMembershipRevoked(
+            targetGroupId,
+            action === 'dissolved' ? '该群组已解散' : '您已被移出该群组',
+          );
+          break;
+        }
+
         if (g?.group_id) {
           const prev = this.groupsById.get(g.group_id);
           const merged: GoGroup = prev ? { ...prev, ...g } : { ...g };
@@ -2292,15 +2358,6 @@ class FdbClient {
           this.emit({ '@type': 'updateChat', id: chat.id, chat });
           this.emit({ '@type': 'updateChatFullInfo', id: chat.id, fullInfo });
 
-          const myUid = this.currentUser?.uid;
-          const affectedUid = String(
-            evt.payload?.target_uid
-            || evt.target_uid
-            || evt.payload?.member_uid
-            || evt.payload?.admin_uid
-            || evt.payload?.uid
-            || '',
-          );
           if (myUid && (affectedUid === myUid || (prev && prev.owner_uid !== g.owner_uid))) {
             void this.apiFetch<{ group?: GoGroup } & Partial<GoGroup>>(`/api/v1/groups/${encodeURIComponent(g.group_id)}`)
               .then((res) => {
@@ -2312,7 +2369,11 @@ class FdbClient {
                 this.emit({ '@type': 'updateChat', id: fresh.chat.id, chat: fresh.chat });
                 this.emit({ '@type': 'updateChatFullInfo', id: fresh.chat.id, fullInfo: fresh.fullInfo });
               })
-              .catch(() => undefined);
+              .catch((err: unknown) => {
+                if (err instanceof FdbApiError && (err.status === 403 || err.status === 404)) {
+                  this.markGroupMembershipRevoked(g.group_id, '您已不在该群组中');
+                }
+              });
           }
         }
         break;

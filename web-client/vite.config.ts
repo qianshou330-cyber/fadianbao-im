@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.9';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.10';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.9：全链路根治动态头像点击变静态（触屏与服务消息视频头像、防缓存污染、真实头像 ID 与群动态头像相册）、Mini App 同源严格沙箱隔离、草稿/拉黑/GIF/贴纸与群管理权限实时同步、音视频 CDN 故障切换与鉴权回退及品牌文案净化',
+          changelog: 'v4.6.10：全仓深水区 20 P0 + 25 P1 彻底清零（修复生产 PostgreSQL 媒体鉴权列漂移、封堵上传/图片 OOM 炸弹与跨用户越权、恢复 Web 多标签页实时同步与 Service Worker 防投毒、消除 iOS 刚锁屏 30-120s 推送盲窗并补齐相册推送/角标/后台通道自检、上线企业自签小程序 SHA-256 指纹钉扎与管理后台 CSP/sessionStorage 安全加固）',
         }, null, 2),
       });
     },

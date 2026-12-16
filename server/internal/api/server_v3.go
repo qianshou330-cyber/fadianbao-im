@@ -703,43 +703,56 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 	if u == nil || s.hub == nil {
 		return
 	}
-	uCopy := *u
-	s.hydrateUserMedia(ctx, &uCopy)
+	avatarUpdated := strings.TrimSpace(u.AvatarURL) != "" || strings.TrimSpace(u.AvatarPhotoID) != "" || strings.TrimSpace(u.VideoFileID) != ""
 	userPayload := map[string]any{
-		"uid":              uCopy.UID,
-		"username":         uCopy.Username,
-		"nickname":         uCopy.Nickname,
-		"avatar_url":       uCopy.AvatarURL,
-		"avatar_photo_id":  uCopy.AvatarPhotoID,
-		"bio":              uCopy.Bio,
-		"role":             uCopy.Role,
-		"online_privacy":   uCopy.OnlinePrivacy,
-		"username_locked":  uCopy.UsernameLocked,
-		"has_video_avatar": uCopy.HasVideoAvatar,
-		"avatar_video_url": uCopy.AvatarVideoURL,
-		"video_file_id":    uCopy.VideoFileID,
-		"video_start_ts":   uCopy.VideoStartTS,
+		"uid":            u.UID,
+		"username":       u.Username,
+		"nickname":       u.Nickname,
+		"bio":            u.Bio,
+		"avatar_updated": avatarUpdated,
 	}
-	payload, _ := json.Marshal(map[string]any{"user": userPayload})
+	payload, _ := json.Marshal(map[string]any{
+		"user":           userPayload,
+		"uid":            u.UID,
+		"username":       u.Username,
+		"nickname":       u.Nickname,
+		"bio":            u.Bio,
+		"avatar_updated": avatarUpdated,
+	})
 	evt := wshub.Event{
 		Type:      "user.updated",
-		FromUID:   uCopy.UID,
+		FromUID:   u.UID,
 		Payload:   payload,
 		Timestamp: time.Now().UnixMilli(),
 	}
-	directTargets := []string{uCopy.UID}
-	if contacts, err := s.store.ListContacts(ctx, uCopy.UID); err == nil {
+	targets := []string{u.UID}
+	if contacts, err := s.store.ListContacts(ctx, u.UID); err == nil {
 		for _, c := range contacts {
 			if c.UID != "" {
-				directTargets = append(directTargets, c.UID)
+				targets = append(targets, c.UID)
 			}
 		}
 	}
-	s.hub.PushToUIDs(dedupStrings(directTargets), evt)
-	if groupIDs, err := s.store.ListGroupIDsForUser(ctx, uCopy.UID); err == nil {
+	if groupIDs, err := s.store.ListGroupIDsForUser(ctx, u.UID); err == nil {
 		for _, gid := range groupIDs {
-			s.hub.PushToGroupOnline(gid, uCopy.UID, evt)
+			if memberUIDs, mErr := s.store.ListGroupMemberUIDs(ctx, gid); mErr == nil {
+				targets = append(targets, memberUIDs...)
+			}
 		}
+	}
+	deduped := dedupStrings(targets)
+	filtered := make([]string, 0, len(deduped))
+	for _, t := range deduped {
+		if t == "" {
+			continue
+		}
+		if t != u.UID && s.store.IsBlocked(ctx, u.UID, t) {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	if len(filtered) > 0 {
+		s.hub.PushToUIDs(filtered, evt)
 	}
 }
 
@@ -892,26 +905,27 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	sid := chi.URLParam(r, "sessionID")
-	var targetSess *models.UserSession
-	if sess, err := s.store.GetSessionByID(r.Context(), sid); err == nil && sess != nil && sess.UID == claims.UID {
-		targetSess = sess
+	sid := strings.TrimSpace(chi.URLParam(r, "sessionID"))
+	targetSess, tErr := s.store.GetSessionByID(r.Context(), sid)
+	if tErr != nil || targetSess == nil || targetSess.UID != claims.UID || targetSess.RevokedAt != nil {
+		writeErr(w, http.StatusNotFound, "session not found")
+		return
 	}
-	// P0-6: An unconfirmed new session may NEVER kick confirmed or older devices.
+	// P0-6: An unconfirmed (or missing/unverified) session may NEVER kick confirmed or older devices.
 	if claims.SessionID != "" && sid != claims.SessionID {
-		if callerSess, err := s.store.GetSessionByID(r.Context(), claims.SessionID); err == nil && callerSess != nil && callerSess.Unconfirmed {
-			if targetSess == nil || !targetSess.Unconfirmed || targetSess.ConfirmedAt != nil || targetSess.CreatedAt.Before(callerSess.CreatedAt) {
+		callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+		if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil {
+			writeErr(w, http.StatusForbidden, "当前会话状态无效，无法注销其他设备")
+			return
+		}
+		if callerSess.Unconfirmed {
+			if !targetSess.Unconfirmed || targetSess.ConfirmedAt != nil || targetSess.CreatedAt.Before(callerSess.CreatedAt) {
 				writeErr(w, http.StatusForbidden, "未确认的新设备无权注销已确认或更早登录的设备")
 				return
 			}
 		}
 	}
-	var permKeyID int64
-	if targetSess != nil && targetSess.PermAuthKeyID != 0 {
-		permKeyID = targetSess.PermAuthKeyID
-	} else if parsed, ok := parseMTProtoPermKeyFromSessionID(sid); ok {
-		permKeyID = parsed
-	}
+	permKeyID := targetSess.PermAuthKeyID
 	if err := s.store.RevokeSession(r.Context(), claims.UID, sid); err != nil {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
@@ -920,16 +934,17 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		s.hub.KickSession(claims.UID, sid, "revoked_by_user")
 	}
 	if permKeyID != 0 {
-		_ = s.store.DeleteMTProtoKeysByPermID(r.Context(), permKeyID)
+		_ = s.store.DeleteMTProtoKeysByPermID(r.Context(), permKeyID, claims.UID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": sid})
 }
 
 func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	// P0-6: An unconfirmed new session cannot terminate all other (older/confirmed) devices.
+	// P0-6: An unconfirmed (or missing/unverified) session cannot terminate all other (older/confirmed) devices.
 	if claims.SessionID != "" {
-		if callerSess, err := s.store.GetSessionByID(r.Context(), claims.SessionID); err == nil && callerSess != nil && callerSess.Unconfirmed {
+		callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+		if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil || callerSess.Unconfirmed {
 			writeErr(w, http.StatusForbidden, "未确认的新设备无权注销其他已登录设备，请先在旧设备确认")
 			return
 		}
@@ -1816,18 +1831,87 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 	if claims.UID != targetUID && !dissolved {
 		_ = s.store.AddGroupBan(r.Context(), gid, targetUID)
 	}
-	s.hub.LeaveGroupOnline(targetUID, gid)
-	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
-	if !dissolved && newOwnerUID != "" {
+	action := "left"
+	if claims.UID != targetUID {
+		action = "kicked"
+	}
+	var updatedGroup *models.Group
+	if !dissolved {
 		if updated, uErr := s.store.GetGroup(r.Context(), gid); uErr == nil && updated != nil {
-			s.broadcastGroupUpdatedForTarget(r.Context(), updated, newOwnerUID)
+			updatedGroup = updated
 		}
 	}
+	s.notifyGroupMemberRemoved(r.Context(), gid, targetUID, action, newOwnerUID, dissolved, updatedGroup)
+	s.hub.LeaveGroupOnline(targetUID, gid)
+	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, targetUID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"dissolved":     dissolved,
 		"new_owner_uid": newOwnerUID,
 	})
+}
+
+func (s *Server) notifyGroupMemberRemoved(ctx context.Context, gid, targetUID, action, newOwnerUID string, dissolved bool, updated *models.Group) {
+	if s.hub == nil || gid == "" {
+		return
+	}
+	if action == "" {
+		action = "kicked"
+	}
+	nowMS := time.Now().UnixMilli()
+	targetBody := map[string]any{
+		"group_id":   gid,
+		"action":     action,
+		"target_uid": targetUID,
+		"dissolved":  dissolved,
+	}
+	if newOwnerUID != "" {
+		targetBody["new_owner_uid"] = newOwnerUID
+	}
+	if updated != nil {
+		gCopy := *updated
+		s.hydrateGroupMedia(&gCopy)
+		targetBody["group"] = &gCopy
+	}
+	targetPayload, _ := json.Marshal(targetBody)
+	if strings.TrimSpace(targetUID) != "" {
+		s.hub.PushToUIDs([]string{targetUID}, wshub.Event{
+			Type:        "group.updated",
+			ChannelID:   gid,
+			ChannelType: models.ChannelTypeGroup,
+			TargetUID:   targetUID,
+			Payload:     targetPayload,
+			Timestamp:   nowMS,
+		})
+	}
+	if !dissolved {
+		if updated == nil {
+			if g, err := s.store.GetGroup(ctx, gid); err == nil && g != nil {
+				updated = g
+			}
+		}
+		if updated != nil {
+			gCopy := *updated
+			s.hydrateGroupMedia(&gCopy)
+			remBody := map[string]any{
+				"group":      &gCopy,
+				"group_id":   gid,
+				"action":     action,
+				"target_uid": targetUID,
+			}
+			if newOwnerUID != "" {
+				remBody["new_owner_uid"] = newOwnerUID
+			}
+			remPayload, _ := json.Marshal(remBody)
+			s.hub.PushToGroupOnline(gid, targetUID, wshub.Event{
+				Type:        "group.updated",
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+				Payload:     remPayload,
+				Timestamp:   nowMS,
+			})
+		}
+	}
 }
 
 func (s *Server) handleListForumTopics(w http.ResponseWriter, r *http.Request) {

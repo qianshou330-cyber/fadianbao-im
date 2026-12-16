@@ -280,14 +280,49 @@ func (a *APNSSender) SendCallAlertPush(ctx context.Context, deviceToken, callerN
 	return a.send(ctx, deviceToken, "alert", a.bundleID, exp, payload, sandbox)
 }
 
+// AndroidPushMessage carries normalized push payload for future Phase 3 China OEM push channels (HMS/MiPush/OPPO/vivo/Honor).
+type AndroidPushMessage struct {
+	RecipientUID string
+	Title        string
+	Body         string
+	ChannelID    string
+	ChannelType  uint8
+	TGMsgID      int
+	Silent       bool
+	ThreadID     string
+}
+
+// AndroidPushSender is the Phase 3 pluggable abstraction for China OEM push providers (EMAS / GeTui / JPush).
+type AndroidPushSender interface {
+	Name() string
+	Enabled() bool
+	SendMessagePush(ctx context.Context, tokens []models.PushDeviceToken, msg AndroidPushMessage) error
+}
+
+// SetAndroidPushSender attaches an optional Phase 3 Android OEM push sender to the server.
+func (s *Server) SetAndroidPushSender(sender AndroidPushSender) {
+	if s == nil {
+		return
+	}
+	s.androidPushSender = sender
+}
+
+// APNSNotifyOptions configures per-message push options such as silent delivery.
+type APNSNotifyOptions struct {
+	Silent bool
+}
+
 // APNSMessageAlert carries the structured fields for an iOS APNs plaintext message alert push.
 type APNSMessageAlert struct {
 	Title         string
 	Body          string
 	IsGroup       bool
-	PeerTGID      int64 // DM: sender TG user ID ("from_id"); Group: TG channel ID ("channel_id")
-	TGMsgID       int   // MTProto monotonic message ID ("msg_id")
-	RecipientTGID int64 // Recipient TG user ID ("userId", JSON integer)
+	PeerTGID      int64  // DM: sender TG user ID ("from_id"); Group: TG channel ID ("channel_id")
+	TGMsgID       int    // MTProto monotonic message ID ("msg_id")
+	RecipientTGID int64  // Recipient TG user ID ("userId", JSON integer)
+	Silent        bool   // When true, omit "sound" so iOS delivers quietly without ringing
+	Badge         int    // Total unread badge count (> 0 writes aps.badge)
+	ThreadID      string // Conversation collapse key ("dm_<uid>" or "grp_<gid>")
 }
 
 // SendMessageAlertPush dispatches a plaintext iOS APNs alert notification obeying all 3 client iron rules:
@@ -304,14 +339,23 @@ func (a *APNSSender) SendMessageAlertPush(ctx context.Context, deviceToken strin
 	if body == "" {
 		body = "您有一条新消息"
 	}
-	payload := map[string]any{
-		"aps": map[string]any{
-			"alert": map[string]any{
-				"title": title,
-				"body":  body,
-			},
-			"sound": "default",
+	aps := map[string]any{
+		"alert": map[string]any{
+			"title": title,
+			"body":  body,
 		},
+	}
+	if !msg.Silent {
+		aps["sound"] = "default"
+	}
+	if msg.Badge > 0 {
+		aps["badge"] = msg.Badge
+	}
+	if tid := strings.TrimSpace(msg.ThreadID); tid != "" {
+		aps["thread-id"] = tid
+	}
+	payload := map[string]any{
+		"aps":    aps,
 		"msg_id": strconv.Itoa(msg.TGMsgID),
 		"userId": msg.RecipientTGID,
 	}
@@ -328,7 +372,12 @@ var apnsMsgWorkerSem = make(chan struct{}, 16)
 
 // NotifyMessageAPNs asynchronously sends iOS APNs alert pushes to offline, unmuted recipients.
 func (s *Server) NotifyMessageAPNs(ctx context.Context, fromUID, targetChannelID string, channelType uint8, tgMsgID int, title, body string) {
-	if s == nil || s.apnsSender == nil || s.store == nil || strings.TrimSpace(targetChannelID) == "" {
+	s.NotifyMessageAPNsWithOptions(ctx, fromUID, targetChannelID, channelType, tgMsgID, title, body, APNSNotifyOptions{})
+}
+
+// NotifyMessageAPNsWithOptions asynchronously sends iOS APNs (and optional Android OEM) pushes with options such as Silent.
+func (s *Server) NotifyMessageAPNsWithOptions(ctx context.Context, fromUID, targetChannelID string, channelType uint8, tgMsgID int, title, body string, opts APNSNotifyOptions) {
+	if s == nil || (s.apnsSender == nil && s.androidPushSender == nil) || s.store == nil || strings.TrimSpace(targetChannelID) == "" {
 		return
 	}
 	isGroup := channelType == models.ChannelTypeGroup
@@ -340,13 +389,17 @@ func (s *Server) NotifyMessageAPNs(ctx context.Context, fromUID, targetChannelID
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		s.notifyMessageAPNsSync(bgCtx, fromUID, targetChannelID, channelType, tgMsgID, title, body)
+		s.notifyMessageAPNsSyncWithOptions(bgCtx, fromUID, targetChannelID, channelType, tgMsgID, title, body, opts)
 	}()
 }
 
 // notifyMessageAPNsSync executes APNs alert delivery synchronously (used by NotifyMessageAPNs and deterministic unit tests).
 func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChannelID string, channelType uint8, tgMsgID int, title, body string) {
-	if s == nil || s.apnsSender == nil || s.store == nil || strings.TrimSpace(targetChannelID) == "" {
+	s.notifyMessageAPNsSyncWithOptions(ctx, fromUID, targetChannelID, channelType, tgMsgID, title, body, APNSNotifyOptions{})
+}
+
+func (s *Server) notifyMessageAPNsSyncWithOptions(ctx context.Context, fromUID, targetChannelID string, channelType uint8, tgMsgID int, title, body string, opts APNSNotifyOptions) {
+	if s == nil || (s.apnsSender == nil && s.androidPushSender == nil) || s.store == nil || strings.TrimSpace(targetChannelID) == "" {
 		return
 	}
 	isGroup := channelType == models.ChannelTypeGroup
@@ -400,10 +453,13 @@ func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChann
 	}
 
 	var peerTGID int64
+	threadID := ""
 	if isGroup {
 		peerTGID = s.resolveTGGroupID(ctx, targetChannelID)
+		threadID = "grp_" + targetChannelID
 	} else {
 		peerTGID = s.resolveTGUserID(ctx, fromUID)
+		threadID = "dm_" + fromUID
 	}
 
 	now := time.Now().UTC()
@@ -416,11 +472,6 @@ func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChann
 	var tasks []apnsTask
 	for uid, toks := range tokensByUser {
 		if len(toks) == 0 {
-			continue
-		}
-		// R18-D4: Only suppress iOS APNs when an active foreground iOS MTProto session is online
-		// (NEVER suppress iOS lock-screen push simply because Web or Desktop is online).
-		if s.isIOSClientOnline(uid) {
 			continue
 		}
 		if !isGroup && s.store.IsBlocked(ctx, uid, fromUID) {
@@ -460,6 +511,33 @@ func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChann
 		if !showPreviews {
 			bodyForUser = "您有一条新消息"
 		}
+
+		// Phase 3 optional China OEM Android push dispatch (if attached).
+		if s.androidPushSender != nil && s.androidPushSender.Enabled() {
+			_ = s.androidPushSender.SendMessagePush(ctx, toks, AndroidPushMessage{
+				RecipientUID: uid,
+				Title:        finalTitle,
+				Body:         bodyForUser,
+				ChannelID:    targetChannelID,
+				ChannelType:  channelType,
+				TGMsgID:      tgMsgID,
+				Silent:       opts.Silent,
+				ThreadID:     threadID,
+			})
+		}
+
+		if s.apnsSender == nil {
+			continue
+		}
+		// R18-D4 + R19-M2: Only suppress iOS APNs when an active FOREGROUND (!clientOffline) iOS MTProto session is online
+		// (NEVER suppress iOS lock-screen push simply because Web/Desktop is online or iOS socket is lingering after lock).
+		if s.isIOSClientOnline(uid) {
+			continue
+		}
+		badge, _ := s.store.CountUserTotalUnread(ctx, uid)
+		if badge <= 0 {
+			badge = 1
+		}
 		recipientTGID := s.resolveTGUserID(ctx, uid)
 		for _, tok := range toks {
 			if tok.TokenType != apnsTokenTypeAlert || strings.TrimSpace(tok.Token) == "" {
@@ -475,6 +553,9 @@ func (s *Server) notifyMessageAPNsSync(ctx context.Context, fromUID, targetChann
 					PeerTGID:      peerTGID,
 					TGMsgID:       tgMsgID,
 					RecipientTGID: recipientTGID,
+					Silent:        opts.Silent,
+					Badge:         badge,
+					ThreadID:      threadID,
 				},
 			})
 		}

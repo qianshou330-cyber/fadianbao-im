@@ -556,6 +556,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		if req.Offline {
 			_ = g.store.UpdateUserLastSeen(r.ctx, me.UID, time.Now())
 		}
+		r.session.setClientOffline(req.Offline)
 		if g.hub != nil {
 			g.hub.BroadcastPresence(me.UID, !req.Offline)
 		}
@@ -1450,11 +1451,30 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 	if g.apiSrv != nil {
 		g.apiSrv.HydrateUserMedia(ctx, &uCopy)
 	}
-	payload, _ := json.Marshal(map[string]any{"user": uCopy, "origin": "mtproto"})
+	avatarUpdated := strings.TrimSpace(uCopy.AvatarURL) != "" || strings.TrimSpace(uCopy.AvatarPhotoID) != "" || strings.TrimSpace(uCopy.VideoFileID) != ""
+	userPayload := map[string]any{
+		"uid":            u.UID,
+		"username":       u.Username,
+		"nickname":       u.Nickname,
+		"bio":            u.Bio,
+		"avatar_updated": avatarUpdated,
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"user":           userPayload,
+		"uid":            u.UID,
+		"username":       u.Username,
+		"nickname":       u.Nickname,
+		"bio":            u.Bio,
+		"avatar_updated": avatarUpdated,
+		"origin":         "mtproto",
+	})
 	seen := map[string]struct{}{u.UID: {}}
 	targets := []string{u.UID}
 	addTarget := func(uid string) {
 		if uid == "" {
+			return
+		}
+		if uid != u.UID && g.store != nil && g.store.IsBlocked(ctx, u.UID, uid) {
 			return
 		}
 		if _, ok := seen[uid]; !ok {

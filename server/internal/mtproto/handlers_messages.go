@@ -1374,6 +1374,10 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if !g.isGroupManager(r.ctx, grp, me) {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
+		} else if rp.TargetID != "" && rp.TargetID != me.UID {
+			if g.store.IsBlocked(r.ctx, rp.TargetID, me.UID) || g.store.IsBlocked(r.ctx, me.UID, rp.TargetID) {
+				return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
+			}
 		}
 		var unpinnedTGIDs []int
 		if existingPins, pErr := g.store.ListChannelPins(r.ctx, rp.ChannelKey, rp.ChannelType); pErr == nil {
@@ -1797,15 +1801,38 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if !g.canAccessChannel(r.ctx, me.UID, gid, models.ChannelTypeGroup) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
-		allowViewMembers := g.isFeatureAllowed(r.ctx, me, "allow_view_group_members") || g.isGroupManager(r.ctx, grp, me)
+		isMgr := g.isGroupManager(r.ctx, grp, me)
+		allowViewMembers := isMgr || (!grp.ParticipantsHidden && g.isFeatureAllowed(r.ctx, me, "allow_view_group_members"))
 		memberUIDs := g.groupMemberUIDs(r.ctx, grp.GroupID, grp.MemberUIDs)
-		var parts []tg.ChannelParticipantClass
-		var users []tg.UserClass
+		visibleUIDs := make([]string, 0, len(memberUIDs))
 		for _, mUID := range memberUIDs {
-			isMgr := mUID == grp.OwnerUID || g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID)
-			if !allowViewMembers && mUID != me.UID && !isMgr {
-				continue
+			if !allowViewMembers && mUID != me.UID {
+				if mUID != grp.OwnerUID && !g.store.IsGroupAdminOrOwner(r.ctx, grp.GroupID, mUID) {
+					continue
+				}
 			}
+			visibleUIDs = append(visibleUIDs, mUID)
+		}
+		totalVisible := len(visibleUIDs)
+		offset := req.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > 200 {
+			limit = 200
+		}
+		if offset > len(visibleUIDs) {
+			visibleUIDs = nil
+		} else {
+			visibleUIDs = visibleUIDs[offset:]
+			if len(visibleUIDs) > limit {
+				visibleUIDs = visibleUIDs[:limit]
+			}
+		}
+		parts := make([]tg.ChannelParticipantClass, 0, len(visibleUIDs))
+		users := make([]tg.UserClass, 0, len(visibleUIDs))
+		for _, mUID := range visibleUIDs {
 			u, err := g.store.GetUserByUID(r.ctx, mUID)
 			if err != nil || u == nil {
 				continue
@@ -1815,7 +1842,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			parts = append(parts, g.mapChannelParticipant(r.ctx, grp, mUID, me, tu))
 		}
 		return &tg.ChannelsChannelParticipants{
-			Count:        len(parts),
+			Count:        totalVisible,
 			Participants: parts,
 			Chats:        []tg.ChatClass{g.mapChannel(r.ctx, grp, me.UID)},
 			Users:        users,
@@ -2436,10 +2463,36 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				payload = buildBuiltinGIFPayload(bi)
 			}
 		} else if strings.HasPrefix(req.ID, "saved:") {
-			fid := strings.TrimPrefix(req.ID, "saved:")
+			fid := strings.TrimSpace(strings.TrimPrefix(req.ID, "saved:"))
 			if bi, ok := lookupBuiltinGIFByID(fid); ok {
 				payload = buildBuiltinGIFPayload(bi)
 			} else if mf, err := g.store.GetMediaFile(r.ctx, fid); err == nil && mf != nil {
+				// P0-MTP-1: Prevent arbitrary media exfiltration via saved:<file_id> oracle!
+				inSavedGIFs := false
+				if savedList, sErr := g.store.ListUserGIFs(r.ctx, me.UID, 500); sErr == nil {
+					for _, sg := range savedList {
+						if sg.GifID == fid || strings.Contains(sg.URL, "/api/v1/media/"+fid) {
+							inSavedGIFs = true
+							break
+						}
+					}
+				}
+				isGIFKind := strings.EqualFold(mf.Kind, "gif") ||
+					strings.EqualFold(mf.MimeType, "image/gif") ||
+					(strings.EqualFold(mf.MimeType, "video/mp4") && strings.EqualFold(mf.Kind, "gif"))
+				allowed := false
+				if inSavedGIFs {
+					allowed = true
+				} else if isGIFKind {
+					canAccess, aErr := g.store.CanUserAccessMediaFile(r.ctx, me.UID, mf.FileID)
+					isProt, pErr := g.store.IsMediaFileProtectedForUser(r.ctx, me.UID, mf.FileID)
+					if aErr == nil && canAccess && pErr == nil && !isProt {
+						allowed = true
+					}
+				}
+				if !allowed {
+					return nil, true, tgerr.New(403, "MEDIA_INVALID")
+				}
 				w, h := g.getMediaDims(mf.FileID)
 				payload = map[string]any{
 					"type":          models.MsgTypeFile,
@@ -4491,8 +4544,9 @@ func (g *Gateway) persistAndFanoutMessage(
 				}
 			}
 		}
-		g.apiSrv.NotifyWebPushMessage(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview)
-		g.apiSrv.NotifyMessageAPNs(ctx, me.UID, rp.TargetID, rp.ChannelType, audit.TGMsgID, me.Nickname, preview)
+		silent, _ := payload["silent"].(bool)
+		g.apiSrv.NotifyWebPushMessageWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview, silent)
+		g.apiSrv.NotifyMessageAPNsWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, audit.TGMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: silent})
 	}
 
 	tgMsg, users, chats := g.mapAuditMessageClass(ctx, audit, me.UID)
@@ -5270,6 +5324,9 @@ func (g *Gateway) handleSendMultiMedia(
 	var allUpdates []tg.UpdateClass
 	userMap := map[int64]*tg.User{}
 	chatMap := map[int64]*tg.Channel{}
+	var albumPushPreview string
+	var albumPushMsgID int
+	var albumFirstKind string
 
 	for i, item := range req.MultiMedia {
 		// Pre-check granular group banned rights per album item before committing media.
@@ -5301,6 +5358,9 @@ func (g *Gateway) handleSendMultiMedia(
 				}
 			}
 		}
+		if albumFirstKind == "" {
+			albumFirstKind = mediaKind
+		}
 		hasLink := strings.Contains(item.Message, "http://") || strings.Contains(item.Message, "https://")
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKind, hasLink); err != nil {
 			return nil, true, err
@@ -5316,6 +5376,9 @@ func (g *Gateway) handleSendMultiMedia(
 		}
 		// Store grouped_id as decimal string so encoding/json float64 unmarshaling never loses 64-bit precision
 		payload["grouped_id"] = groupedIDStr
+		if req.Silent {
+			payload["silent"] = true
+		}
 		if hasReplyTo && replyTo != nil {
 			// Thread TopMsgID / topic_id into every album item; keep reply_to_msg_id on the first item.
 			g.applyReplyToPayload(payload, replyTo, rp.ChannelKey, rp.ChannelType)
@@ -5329,6 +5392,11 @@ func (g *Gateway) handleSendMultiMedia(
 		}
 		if ents := encodeMessageEntities(item.Entities); len(ents) > 0 {
 			payload["entities"] = ents
+		}
+		if albumPushPreview == "" {
+			if txt, _ := payload["text"].(string); strings.TrimSpace(txt) != "" {
+				albumPushPreview = strings.TrimSpace(txt)
+			}
 		}
 
 		topicIDStr, _ := payload["topic_id"].(string)
@@ -5352,6 +5420,9 @@ func (g *Gateway) handleSendMultiMedia(
 			if updatedBytes, mErr := json.Marshal(payload); mErr == nil {
 				rawBytes = updatedBytes
 			}
+			if albumPushMsgID == 0 {
+				albumPushMsgID = audit.TGMsgID
+			}
 		}
 
 		var pts int
@@ -5368,6 +5439,9 @@ func (g *Gateway) handleSendMultiMedia(
 		}
 
 		tgMsg, us, cs := g.mapAuditMessage(ctx, audit, me.UID)
+		if albumPushMsgID == 0 && tgMsg != nil && tgMsg.ID > 0 {
+			albumPushMsgID = tgMsg.ID
+		}
 		collectUsersAndChats(userMap, chatMap, us, cs)
 		if item.RandomID != 0 {
 			allUpdates = append(allUpdates, &tg.UpdateMessageID{ID: tgMsg.ID, RandomID: item.RandomID})
@@ -5377,6 +5451,22 @@ func (g *Gateway) handleSendMultiMedia(
 		} else {
 			allUpdates = append(allUpdates, &tg.UpdateNewMessage{Message: tgMsg, Pts: pts, PtsCount: 1})
 		}
+	}
+	// R19-M2: Trigger ONE consolidated push notification for the whole album (never N pushes for N items).
+	if g.apiSrv != nil && len(allUpdates) > 0 {
+		preview := albumPushPreview
+		if preview == "" {
+			switch albumFirstKind {
+			case "video", "roundvideo":
+				preview = "[视频]"
+			case "file":
+				preview = "[文件]"
+			default:
+				preview = "[图片]"
+			}
+		}
+		g.apiSrv.NotifyWebPushMessageWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview, req.Silent)
+		g.apiSrv.NotifyMessageAPNsWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, albumPushMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: req.Silent})
 	}
 	g.clearSenderDraftAfterSend(ctx, r.session.key(), me.UID, rp)
 	g.recordSlowModeSend(rp, me.UID)
@@ -5489,8 +5579,16 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			srcPayload = map[string]any{"type": models.MsgTypeText, "text": srcAudit.PayloadJSON}
 		}
 
-		// P1-13: Check granular media & link permissions on the destination group before forwarding!
+		// P1-13 / P1-MTP-4: Check global media feature flags AND destination group granular rights before forwarding!
 		fwdKind := mediaKindFromMsgType(srcAudit.MsgType, srcPayload)
+		if fwdKind != "" {
+			if err := g.checkMediaAllowed(ctx, me, fwdKind); err != nil {
+				return nil, true, err
+			}
+		}
+		if srcAudit.MsgType == models.MsgTypePoll && !g.isFeatureAllowed(ctx, me, "allow_create_poll") {
+			return nil, true, tgerr.New(403, "POLLS_DISABLED_BY_ADMIN")
+		}
 		fwdText, _ := srcPayload["text"].(string)
 		hasLink := strings.Contains(fwdText, "http://") || strings.Contains(fwdText, "https://")
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, toRP, fwdKind, hasLink); err != nil {
@@ -5507,6 +5605,9 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		fwdPayload["from_name"] = me.Nickname
 		fwdPayload["from_username"] = me.Username
 		fwdPayload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+		if req.Silent {
+			fwdPayload["silent"] = true
+		}
 		delete(fwdPayload, "reply_to_msg_id")
 		// P1-13: Strip source forum topic metadata and apply destination TopMsgID if provided.
 		delete(fwdPayload, "topic_id")
@@ -5514,6 +5615,50 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		if hasTargetTop && targetTopMsgID > 0 {
 			fwdPayload["reply_to_top_id"] = targetTopMsgID
 			fwdPayload["topic_id"] = targetTopicID
+		}
+
+		// P1-MTP-4: Clone forwarded polls with an independent poll_id so destination votes never mutate source poll!
+		if srcAudit.MsgType == models.MsgTypePoll {
+			var srcPollID string
+			if pid, _ := srcPayload["poll_id"].(string); strings.TrimSpace(pid) != "" {
+				srcPollID = strings.TrimSpace(pid)
+			} else if pm, ok := srcPayload["poll"].(map[string]any); ok {
+				if pid, _ := pm["poll_id"].(string); strings.TrimSpace(pid) != "" {
+					srcPollID = strings.TrimSpace(pid)
+				}
+			}
+			var srcPoll *models.Poll
+			if srcPollID != "" {
+				srcPoll, _ = g.store.GetPoll(ctx, srcPollID)
+			}
+			if srcPoll != nil {
+				clonedOpts := make([]models.PollOption, len(srcPoll.Options))
+				for idx, o := range srcPoll.Options {
+					clonedOpts[idx] = models.PollOption{Index: o.Index, Text: o.Text}
+				}
+				clonedPoll := &models.Poll{
+					PollID:        "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
+					MessageID:     newMsgID,
+					ChannelID:     toRP.TargetID,
+					ChannelType:   toRP.ChannelType,
+					CreatorUID:    me.UID,
+					Question:      srcPoll.Question,
+					AllowMultiple: srcPoll.AllowMultiple,
+					IsAnonymous:   srcPoll.IsAnonymous,
+					IsQuiz:        srcPoll.IsQuiz,
+					CorrectOption: srcPoll.CorrectOption,
+					Solution:      srcPoll.Solution,
+					ClosePeriod:   srcPoll.ClosePeriod,
+					CloseDate:     srcPoll.CloseDate,
+					Options:       clonedOpts,
+					CreatedAt:     time.Now(),
+				}
+				if err := g.store.CreatePoll(ctx, clonedPoll); err != nil {
+					return nil, true, tgerr.New(500, "POLL_CREATE_FAILED")
+				}
+				fwdPayload["poll_id"] = clonedPoll.PollID
+				fwdPayload["poll"] = clonedPoll
+			}
 		}
 
 		if req.DropMediaCaptions && srcAudit.MsgType != models.MsgTypeText {
@@ -5568,7 +5713,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		}
 
 		tgMsg, us, cs := g.mapAuditMessage(ctx, newAudit, me.UID)
-		if g.apiSrv != nil && !req.Silent {
+		if g.apiSrv != nil {
 			preview, _ := fwdPayload["text"].(string)
 			preview = strings.TrimSpace(preview)
 			if preview == "" {
@@ -5591,8 +5736,8 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 			if pushMsgID <= 0 && tgMsg != nil {
 				pushMsgID = tgMsg.ID
 			}
-			g.apiSrv.NotifyWebPushMessage(ctx, me.UID, toRP.TargetID, toRP.ChannelType, me.Nickname, preview)
-			g.apiSrv.NotifyMessageAPNs(ctx, me.UID, toRP.TargetID, toRP.ChannelType, pushMsgID, me.Nickname, preview)
+			g.apiSrv.NotifyWebPushMessageWithOptions(ctx, me.UID, toRP.TargetID, toRP.ChannelType, me.Nickname, preview, req.Silent)
+			g.apiSrv.NotifyMessageAPNsWithOptions(ctx, me.UID, toRP.TargetID, toRP.ChannelType, pushMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: req.Silent})
 		}
 		collectUsersAndChats(userMap, chatMap, us, cs)
 		if randID != 0 {
@@ -5820,6 +5965,7 @@ func (g *Gateway) handleBatchDelete(ctx context.Context, originSessionKey sessio
 					"message_ids": b.goIDs,
 					"tg_msg_ids":  b.tgIDs,
 					"tg_msg_id":   firstTGID,
+					"local_only":  true,
 				})
 				g.hub.PushToUIDs([]string{me.UID}, wshub.Event{
 					Type:        "message.deleted",

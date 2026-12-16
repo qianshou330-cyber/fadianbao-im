@@ -341,20 +341,37 @@ const WebAppTab = ({
     };
   }, [webApp, activeRouteOption]);
 
-  const buildNetworkBridgePayload = useLastCallback((): FdbNetworkBridgePayload => ({
+  const stripWsTicketFromUrl = (rawWsUrl?: string): string => {
+    const trimmed = String(rawWsUrl || '').trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = new URL(trimmed);
+      parsed.searchParams.delete('ticket');
+      parsed.searchParams.delete('token');
+      return parsed.toString();
+    } catch {
+      return trimmed
+        .replace(/([?&])(ticket|token)=[^&]*(&?)/gi, (_m, sep, _k, trail) => (trail ? sep : ''))
+        .replace(/[?&]$/, '');
+    }
+  };
+
+  const buildNetworkBridgePayload = useLastCallback((includeWsTicket = false): FdbNetworkBridgePayload => ({
     type: 'fdb:network_bridge',
     activeRoute: activeRouteOption?.id || 'primary',
     activeRouteLabel: activeRouteOption?.label || '主线路',
     routeMode: routeConfig?.routeMode || 'enterprise_first',
     fallbackUrl: routeConfig?.fallbackUrl || '',
-    wsRelayUrl: routeConfig?.wsRelayUrl || '',
+    wsRelayUrl: includeWsTicket
+      ? (routeConfig?.wsRelayUrl || '')
+      : stripWsTicketFromUrl(routeConfig?.wsRelayUrl),
     wsRelayEnabled: Boolean(routeConfig?.wsRelayEnabled),
     appId: routeConfig?.appId || '',
   }));
 
   useEffect(() => {
     if (!isOpen || !isActive || !routeConfig) return;
-    publishFdbNetworkBridgeState(buildNetworkBridgePayload());
+    publishFdbNetworkBridgeState(buildNetworkBridgePayload(false));
   }, [isOpen, isActive, routeConfig, activeRouteOption, buildNetworkBridgePayload]);
 
   useEffect(() => {
@@ -420,25 +437,67 @@ const WebAppTab = ({
   }, [themeHeaderColor, headerColorFromEvent, headerColorFromSettings]);
 
   const frameRef = useRef<HTMLIFrameElement>();
+  const bridgePortRef = useRef<MessagePort | undefined>();
 
-  const postNetworkBridgeToFrame = useLastCallback(() => {
+  useEffect(() => {
+    bridgePortRef.current?.close();
+    bridgePortRef.current = undefined;
+  }, [isOpen, effectiveUrl]);
+
+  const postNetworkBridgeToFrame = useLastCallback((options?: {
+    replyPort?: MessagePort;
+    handshakeNonce?: string;
+    allowTicketDelivery?: boolean;
+  }) => {
     const win = frameRef.current?.contentWindow;
     if (!win || !routeConfig) return;
-    const targetOrigin = isSameOriginFrame ? '*' : getValidatedMiniAppOrigin(effectiveUrl);
-    if (!targetOrigin) return;
-    const payload = buildNetworkBridgePayload();
-    publishFdbNetworkBridgeState(payload);
-    try {
-      win.postMessage(payload, targetOrigin);
-    } catch {
-      // Cross-origin frame may reject during transition
+
+    const strictOrigin = !isSameOriginFrame ? getValidatedMiniAppOrigin(effectiveUrl) : undefined;
+    const replyPort = options?.replyPort || bridgePortRef.current;
+    const handshakeNonce = options?.handshakeNonce?.trim();
+
+    // P1-WEB-1: NEVER push wsTicket via postMessage(..., '*') on iframe load or timer.
+    // Deliver wsTicket ONLY to a strict validated origin, a transferred MessagePort, or an explicit verified handshake nonce.
+    if (replyPort) {
+      const payload = buildNetworkBridgePayload(true);
+      publishFdbNetworkBridgeState(buildNetworkBridgePayload(false));
+      try {
+        replyPort.postMessage(handshakeNonce ? { ...payload, nonce: handshakeNonce } : payload);
+      } catch {
+        // Port may have been closed during frame navigation
+      }
+      return;
+    }
+
+    if (strictOrigin) {
+      const payload = buildNetworkBridgePayload(Boolean(options?.allowTicketDelivery ?? true));
+      publishFdbNetworkBridgeState(buildNetworkBridgePayload(false));
+      try {
+        win.postMessage(handshakeNonce ? { ...payload, nonce: handshakeNonce } : payload, strictOrigin);
+      } catch {
+        // Cross-origin frame may reject during transition
+      }
+      return;
+    }
+
+    if (isSameOriginFrame && handshakeNonce && options?.allowTicketDelivery) {
+      const payload = buildNetworkBridgePayload(true);
+      publishFdbNetworkBridgeState(buildNetworkBridgePayload(false));
+      try {
+        win.postMessage({ ...payload, nonce: handshakeNonce }, '*');
+      } catch {
+        // Sandboxed frame may reject during transition
+      }
     }
   });
 
   const handleFrameLoaded = useLastCallback(() => {
     frameConfirmedLoadedRef.current = true;
     markLoaded();
-    postNetworkBridgeToFrame();
+    // Only proactively push bridge (with wsTicket) when frame has a strict non-wildcard origin
+    if (!isSameOriginFrame && getValidatedMiniAppOrigin(effectiveUrl)) {
+      postNetworkBridgeToFrame({ allowTicketDelivery: true });
+    }
   });
 
   const triggerEnterpriseFailover = useLastCallback((reason: string) => {
@@ -568,8 +627,11 @@ const WebAppTab = ({
 
   useEffect(() => {
     if (!isOpen || !isActive || !wsTicket || !frameConfirmedLoadedRef.current) return;
-    postNetworkBridgeToFrame();
-  }, [isOpen, isActive, wsTicket, postNetworkBridgeToFrame]);
+    // Never push refreshed wsTicket via wildcard '*' on timer; deliver only to strict validated origin or active MessagePort
+    if ((!isSameOriginFrame && getValidatedMiniAppOrigin(effectiveUrl)) || bridgePortRef.current) {
+      postNetworkBridgeToFrame({ allowTicketDelivery: true });
+    }
+  }, [isOpen, isActive, wsTicket, isSameOriginFrame, effectiveUrl, postNetworkBridgeToFrame]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -578,7 +640,7 @@ const WebAppTab = ({
       const frame = frameRef.current;
       if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
       const expectedOrigin = isSameOriginFrame ? 'null' : getValidatedMiniAppOrigin(effectiveUrl);
-      if (expectedOrigin && event.origin !== expectedOrigin) return;
+      if (!expectedOrigin || event.origin !== expectedOrigin) return;
 
       let parsed: Record<string, unknown> | undefined;
       if (typeof event.data === 'string') {
@@ -601,7 +663,17 @@ const WebAppTab = ({
       if (msgType === 'fdb:get_network_bridge') {
         frameConfirmedLoadedRef.current = true;
         markLoaded();
-        postNetworkBridgeToFrame();
+        const transferredPort = event.ports?.[0];
+        if (transferredPort) {
+          bridgePortRef.current?.close();
+          bridgePortRef.current = transferredPort;
+        }
+        const handshakeNonce = typeof parsed.nonce === 'string' ? parsed.nonce.trim() : '';
+        postNetworkBridgeToFrame({
+          replyPort: transferredPort,
+          handshakeNonce: handshakeNonce || undefined,
+          allowTicketDelivery: Boolean(transferredPort || !isSameOriginFrame || handshakeNonce.length >= 8),
+        });
       } else if (msgType === 'fdb:ready') {
         frameConfirmedLoadedRef.current = true;
         markLoaded();
@@ -610,7 +682,7 @@ const WebAppTab = ({
 
     window.addEventListener('message', handleBridgeMessage);
     return () => window.removeEventListener('message', handleBridgeMessage);
-  }, [isOpen, effectiveUrl, markLoaded, postNetworkBridgeToFrame]);
+  }, [isOpen, isSameOriginFrame, effectiveUrl, markLoaded, postNetworkBridgeToFrame]);
 
   const lang = useLang();
   const isSimple = Boolean(buttonText);

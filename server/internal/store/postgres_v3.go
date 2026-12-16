@@ -10,6 +10,7 @@ import (
 	"fadianbao/server/internal/models"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func (s *PostgresStore) UpdateUserProfile(ctx context.Context, uid string, nickname, bio, avatarURL, onlinePrivacy *string) (*models.User, error) {
@@ -174,13 +175,22 @@ func (s *PostgresStore) TouchSession(ctx context.Context, sessionID string) erro
 }
 
 func (s *PostgresStore) RevokeSession(ctx context.Context, uid, sessionID string) error {
-	var err error
+	var (
+		tag pgconn.CommandTag
+		err error
+	)
 	if uid != "" {
-		_, err = s.pool.Exec(ctx, `UPDATE user_sessions SET revoked_at = NOW() WHERE session_id = $1 AND uid = $2`, sessionID, uid)
+		tag, err = s.pool.Exec(ctx, `UPDATE user_sessions SET revoked_at = NOW() WHERE session_id = $1 AND uid = $2`, sessionID, uid)
 	} else {
-		_, err = s.pool.Exec(ctx, `UPDATE user_sessions SET revoked_at = NOW() WHERE session_id = $1`, sessionID)
+		tag, err = s.pool.Exec(ctx, `UPDATE user_sessions SET revoked_at = NOW() WHERE session_id = $1`, sessionID)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *PostgresStore) RevokeOtherSessions(ctx context.Context, uid, keepSessionID string) error {
@@ -465,18 +475,20 @@ func (s *PostgresStore) DeleteExpiredMessages(ctx context.Context, now time.Time
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []models.AuditMessage
 	for rows.Next() {
 		var m models.AuditMessage
 		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON, &m.CreatedAt); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
 	s.cleanupDeletedMessages(ctx, out)
 	return out, nil
 }
@@ -502,18 +514,20 @@ func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []models.AuditMessage
 	for rows.Next() {
 		var m models.AuditMessage
 		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON, &m.CreatedAt); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
 	s.cleanupDeletedMessages(ctx, out)
 	return out, nil
 }
@@ -564,9 +578,15 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 	stillUsed := make(map[string]struct{}, len(uniqueIDs))
 	for refRows.Next() {
 		var fid string
-		if scanErr := refRows.Scan(&fid); scanErr == nil {
-			stillUsed[fid] = struct{}{}
+		if scanErr := refRows.Scan(&fid); scanErr != nil {
+			refRows.Close()
+			return nil, scanErr
 		}
+		stillUsed[fid] = struct{}{}
+	}
+	if err := refRows.Err(); err != nil {
+		refRows.Close()
+		return nil, err
 	}
 	refRows.Close()
 
@@ -589,17 +609,23 @@ func (s *PostgresStore) DeleteUnreferencedMediaFiles(ctx context.Context, fileID
 	if err != nil {
 		return nil, err
 	}
-	defer delRows.Close()
 	var deleted []models.MediaFile
 	deletedIDs := make([]string, 0, len(toDelete))
 	for delRows.Next() {
 		var mf models.MediaFile
 		if scanErr := delRows.Scan(&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
-			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.OSSSynced, &mf.DurationMS, &mf.CreatedAt); scanErr == nil {
-			deleted = append(deleted, mf)
-			deletedIDs = append(deletedIDs, mf.FileID)
+			&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey, &mf.OSSSynced, &mf.DurationMS, &mf.CreatedAt); scanErr != nil {
+			delRows.Close()
+			return nil, scanErr
 		}
+		deleted = append(deleted, mf)
+		deletedIDs = append(deletedIDs, mf.FileID)
 	}
+	if err := delRows.Err(); err != nil {
+		delRows.Close()
+		return nil, err
+	}
+	delRows.Close()
 	if len(deletedIDs) > 0 {
 		_, _ = s.pool.Exec(ctx, `DELETE FROM mtproto_file_ids WHERE file_id = ANY($1)`, deletedIDs)
 	}

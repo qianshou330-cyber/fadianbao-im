@@ -843,8 +843,6 @@ func (s *PostgresStore) SearchAdminUsersCRM(ctx context.Context, filter models.A
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-
 	out := make([]models.AdminUserCRMRow, 0)
 	uidIdx := make(map[string]int)
 	uids := make([]string, 0)
@@ -857,6 +855,7 @@ func (s *PostgresStore) SearchAdminUsersCRM(ctx context.Context, filter models.A
 			&r.AdminRemark, &r.InvitedByCode, &r.InvitedByUID,
 			&r.CreatedAt, &r.LastSeenAt,
 		); err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
 		r.StaffRemarks = []models.StaffRemark{}
@@ -865,8 +864,10 @@ func (s *PostgresStore) SearchAdminUsersCRM(ctx context.Context, filter models.A
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, 0, err
 	}
+	rows.Close()
 	if len(uids) == 0 {
 		return out, total, nil
 	}

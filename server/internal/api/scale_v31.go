@@ -282,7 +282,13 @@ func (s *Server) handleListGroupMembers(w http.ResponseWriter, r *http.Request) 
 	isAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 	showPresence := isAdmin || s.checkFeature(r.Context(), claims, "allow_online_presence")
 	allowAddContact := isAdmin || s.checkFeature(r.Context(), claims, "allow_add_contact")
-	allowViewMembers := isAdmin || s.checkFeature(r.Context(), claims, "allow_view_group_members") || s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
+	isGroupMgr := s.store.IsGroupAdminOrOwner(r.Context(), groupID, claims.UID)
+	allowViewMembers := isAdmin || isGroupMgr || s.checkFeature(r.Context(), claims, "allow_view_group_members")
+	if !isAdmin && !isGroupMgr {
+		if grp, gErr := s.store.GetGroup(r.Context(), groupID); gErr == nil && grp != nil && grp.ParticipantsHidden {
+			allowViewMembers = false
+		}
+	}
 	filtered := make([]models.GroupMemberInfo, 0, len(members))
 	for i := range members {
 		if !allowViewMembers && members[i].UID != claims.UID && members[i].Role != "owner" && members[i].Role != "admin" {
@@ -313,7 +319,9 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
 	}
-	canManage := g.OwnerUID == claims.UID || models.IsAdminRole(claims.Role)
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	isOwner := g.OwnerUID == claims.UID
+	canManage := isOwner || isSysAdmin
 	if !canManage {
 		if mi, mErr := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); mErr == nil && mi != nil {
 			if mi.Role == "owner" || (mi.Role == "admin" && (len(mi.AdminRights) == 0 || mi.AdminRights["ban_users"])) {
@@ -324,6 +332,16 @@ func (s *Server) handleUpdateGroupMember(w http.ResponseWriter, r *http.Request)
 	if !canManage {
 		writeErr(w, http.StatusForbidden, "仅群主或具封禁权限的管理员可操作")
 		return
+	}
+	if !isOwner && !isSysAdmin {
+		if targetUID == g.OwnerUID {
+			writeErr(w, http.StatusForbidden, "普通管理员无权限制或修改群主权限")
+			return
+		}
+		if targetInfo, _ := s.store.GetGroupMemberInfo(r.Context(), gid, targetUID); targetInfo != nil && (targetInfo.Role == "owner" || targetInfo.Role == "admin") {
+			writeErr(w, http.StatusForbidden, "普通管理员无权限制或修改其他管理员权限")
+			return
+		}
 	}
 	var req struct {
 		CustomTitle      *string         `json:"custom_title"`
@@ -565,6 +583,23 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if s.hub != nil {
+			evPayload, _ := json.Marshal(map[string]any{
+				"channel_id":   req.ChannelID,
+				"channel_type": req.ChannelType,
+				"scope":        "self",
+				"operator_uid": claims.UID,
+			})
+			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+				Type:        "history.cleared",
+				ChannelID:   req.ChannelID,
+				ChannelType: req.ChannelType,
+				FromUID:     claims.UID,
+				TargetUID:   claims.UID,
+				Payload:     evPayload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scope": "self"})
 		return
 	}
@@ -582,6 +617,22 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.ClearChannelHistory(r.Context(), key, req.ChannelType); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.hub != nil && req.ChannelType == models.ChannelTypeGroup {
+		evPayload, _ := json.Marshal(map[string]any{
+			"channel_id":   req.ChannelID,
+			"channel_type": req.ChannelType,
+			"scope":        "all",
+			"operator_uid": claims.UID,
+		})
+		s.hub.PushToGroupOnline(req.ChannelID, "", wshub.Event{
+			Type:        "history.cleared",
+			ChannelID:   req.ChannelID,
+			ChannelType: req.ChannelType,
+			FromUID:     claims.UID,
+			Payload:     evPayload,
+			Timestamp:   time.Now().UnixMilli(),
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

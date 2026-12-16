@@ -908,19 +908,52 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 
 	case "user.updated":
 		var p struct {
+			UID    string       `json:"uid"`
 			User   *models.User `json:"user"`
 			Origin string       `json:"origin"`
 		}
-		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.User == nil {
+		if err := json.Unmarshal(evt.Payload, &p); err != nil {
 			return
 		}
 		// Deduplicate: MTProto broadcastProfileUpdate already pushed tg.UpdateUser directly.
 		if p.Origin == "mtproto" {
 			return
 		}
-		tgID := g.idMap.RegisterUser(p.User)
-		g.pushUpdatesToUsers(uids, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-			tu := g.mapUser(sessCtx, p.User, viewerUID, viewerUID == p.User.UID)
+		actorUID := strings.TrimSpace(p.UID)
+		if actorUID == "" && p.User != nil {
+			actorUID = strings.TrimSpace(p.User.UID)
+		}
+		if actorUID == "" {
+			actorUID = strings.TrimSpace(evt.FromUID)
+		}
+		if actorUID == "" {
+			return
+		}
+		freshUser := p.User
+		if g.store != nil {
+			if loaded, err := g.store.GetUserByUID(ctx, actorUID); err == nil && loaded != nil {
+				freshUser = loaded
+			}
+		}
+		if freshUser == nil {
+			return
+		}
+		tgID := g.idMap.RegisterUser(freshUser)
+		filteredUIDs := make([]string, 0, len(uids))
+		for _, viewerUID := range uids {
+			if viewerUID == "" {
+				continue
+			}
+			if viewerUID != freshUser.UID && g.store != nil && g.store.IsBlocked(ctx, freshUser.UID, viewerUID) {
+				continue
+			}
+			filteredUIDs = append(filteredUIDs, viewerUID)
+		}
+		if len(filteredUIDs) == 0 {
+			return
+		}
+		g.pushUpdatesToUsers(filteredUIDs, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+			tu := g.mapUser(sessCtx, freshUser, viewerUID, viewerUID == freshUser.UID)
 			var usernames []tg.Username
 			if tu.Username != "" {
 				usernames = []tg.Username{{Editable: true, Active: true, Username: tu.Username}}

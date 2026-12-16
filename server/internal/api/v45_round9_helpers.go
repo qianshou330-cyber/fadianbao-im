@@ -228,9 +228,10 @@ func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "confirmed must be true")
 			return
 		}
-		// P0-6: Reject self-confirmation (or confirmation from an unconfirmed session).
+		// P0-6: Reject self-confirmation (or confirmation from an unconfirmed/invalid session).
 		if claims.SessionID != "" {
-			if callerSess, err := s.store.GetSessionByID(r.Context(), claims.SessionID); err == nil && callerSess != nil && callerSess.Unconfirmed {
+			callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+			if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil || callerSess.Unconfirmed {
 				writeErr(w, http.StatusForbidden, "未确认的新设备无权确认登录会话，请在已确认的旧设备上操作")
 				return
 			}

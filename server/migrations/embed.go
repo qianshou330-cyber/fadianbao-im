@@ -68,4 +68,5 @@ var V467StoriesFullParitySQL string
 //go:embed 022_round17_screenshot_and_story_prefs.sql
 var V468Round17ScreenshotAndStoryPrefsSQL string
 
-
+//go:embed 023_round19_integrity_and_indexes.sql
+var V4610Round19IntegrityAndIndexesSQL string

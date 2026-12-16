@@ -73,6 +73,7 @@ type Server struct {
 	fallbackCallOnce              sync.Once
 	fallbackCallBridge            *apiFallbackCallBridge
 	apnsSender                    *APNSSender
+	androidPushSender             AndroidPushSender
 	sessionTouchMu                sync.Mutex
 	sessionLastTouch              map[string]time.Time
 	slowModeMu                    sync.Mutex
@@ -517,6 +518,9 @@ func (s *Server) routes() chi.Router {
 			ar.Delete("/api/v1/admin/mini-apps/{id}", s.handleAdminDeleteMiniApp)
 			ar.Post("/api/v1/admin/mini-apps/{id}/upload-package", s.handleAdminUploadMiniAppPackage)
 			ar.Post("/api/v1/admin/mini-apps/{id}/rollback", s.handleAdminRollbackMiniAppPackage)
+			ar.Post("/api/v1/admin/mini-apps/{id}/probe-ssl", s.handleAdminProbeMiniAppSSL)
+			ar.Get("/api/v1/admin/push/status", s.handleAdminPushStatus)
+			ar.Post("/api/v1/admin/push/test", s.handleAdminPushTest)
 			ar.Patch("/api/v1/admin/health/issues/{id}", s.handleAdminUpdateTelemetryIssue)
 			ar.Post("/api/v1/admin/health/mark-read", s.handleAdminHealthMarkRead)
 			ar.Post("/api/v1/admin/health/purge-legacy-777000", s.handleAdminPurgeLegacy777000)
@@ -2690,6 +2694,59 @@ type broadcastTargetInput struct {
 	TargetName  string `json:"target_name"`
 }
 
+const (
+	maxBroadcastTargets    = 500
+	maxBroadcastThrottleMS = 10000
+)
+
+func (s *Server) broadcastMediaFeatureFlag(msgType int) string {
+	switch msgType {
+	case models.MsgTypeImage, models.MsgTypeAlbum:
+		return "allow_send_image"
+	case models.MsgTypeVoice:
+		return "allow_send_voice"
+	case models.MsgTypeVideoNote:
+		return "allow_send_video"
+	case models.MsgTypeFile:
+		return "allow_send_file"
+	case models.MsgTypeSticker:
+		return "allow_send_sticker"
+	case models.MsgTypePoll:
+		return "allow_send_poll"
+	default:
+		return ""
+	}
+}
+
+func (s *Server) checkBroadcastTargetAllowed(ctx context.Context, claims *Claims, channelID string, channelType uint8, msgType int, isGIF bool) (int, string) {
+	if strings.TrimSpace(channelID) == "" {
+		return http.StatusBadRequest, "目标频道不能为空"
+	}
+	if channelType == models.ChannelTypeGroup {
+		if !s.store.IsGroupMember(ctx, channelID, claims.UID) {
+			return http.StatusForbidden, "您不是目标群组成员"
+		}
+		grp, err := s.store.GetGroup(ctx, channelID)
+		if err != nil || grp == nil {
+			return http.StatusNotFound, "目标群组不存在"
+		}
+		if code, msg := s.checkGroupSendRestrictions(ctx, claims, grp, msgType, isGIF, false); code != 0 {
+			return code, msg
+		}
+		return 0, ""
+	}
+	if models.IsSystemUser(channelID, "") {
+		return http.StatusForbidden, "无法向系统服务账号发送群发消息"
+	}
+	if !s.canInteractWithUser(ctx, claims, channelID) {
+		return http.StatusForbidden, "无权向目标非好友发送群发消息"
+	}
+	if channelID != claims.UID && (s.store.IsBlocked(ctx, channelID, claims.UID) || s.store.IsBlocked(ctx, claims.UID, channelID)) {
+		return http.StatusForbidden, "您与目标用户存在拉黑关系，无法发送消息"
+	}
+	return 0, ""
+}
+
 func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Request) {
 	if s.rejectIfMuted(w, r) {
 		return
@@ -2712,6 +2769,7 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.MediaFileID = strings.TrimSpace(req.MediaFileID)
 	if strings.TrimSpace(req.TemplateText) == "" && req.MediaFileID == "" {
 		writeErr(w, http.StatusBadRequest, "群发内容和附件不能同时为空")
 		return
@@ -2720,11 +2778,33 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "请至少选择一个群发目标")
 		return
 	}
+	if len(req.Targets) > maxBroadcastTargets {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("单次群发目标数量不能超过 %d 个", maxBroadcastTargets))
+		return
+	}
 	if req.ThrottleMS < 0 {
 		req.ThrottleMS = 250
+	} else if req.ThrottleMS > maxBroadcastThrottleMS {
+		req.ThrottleMS = maxBroadcastThrottleMS
 	}
 	if req.MediaType == 0 {
 		req.MediaType = models.MsgTypeText
+	}
+	if feat := s.broadcastMediaFeatureFlag(req.MediaType); feat != "" {
+		if !s.requireFeature(w, r, feat) {
+			return
+		}
+	}
+	isGIF := false
+	if req.MediaFileID != "" {
+		mf, code, msg := s.authorizeMediaRef(r.Context(), claims, req.MediaFileID, "")
+		if code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
+		if mf != nil && (strings.EqualFold(mf.Kind, "gif") || strings.EqualFold(mf.MimeType, "image/gif")) {
+			isGIF = true
+		}
 	}
 	task := &models.BroadcastTask{
 		ID:           "bc_" + randomHex(6),
@@ -2742,12 +2822,8 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 		if chType == 0 {
 			chType = models.ChannelTypePerson
 		}
-		if chType == models.ChannelTypeGroup {
-			if !s.requireGroupMember(w, r, t.ChannelID) {
-				return
-			}
-		} else if !s.canInteractWithUser(r.Context(), claims, t.ChannelID) {
-			writeErr(w, http.StatusForbidden, "无权向目标非好友发送群发消息")
+		if code, msg := s.checkBroadcastTargetAllowed(r.Context(), claims, t.ChannelID, chType, req.MediaType, isGIF); code != 0 {
+			writeErr(w, code, msg)
 			return
 		}
 		name := t.TargetName
@@ -2782,13 +2858,59 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTask) {
 	sent := 0
 	failed := 0
+	owner, _ := s.store.GetUserByUID(ctx, task.OwnerUID)
+	ownerClaims := &Claims{UID: task.OwnerUID}
+	if owner != nil {
+		ownerClaims.Role = owner.Role
+		ownerClaims.Username = owner.Username
+	}
+	settings, _ := s.store.GetSettings(ctx)
+	ownerMutedOrInactive := owner == nil || owner.Status != "active" || owner.IsMuted(time.Now().UTC()) ||
+		(settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(ownerClaims.Role))
+	if !ownerMutedOrInactive {
+		if feat := s.broadcastMediaFeatureFlag(task.MediaType); feat != "" && !s.checkFeature(ctx, ownerClaims, feat) {
+			ownerMutedOrInactive = true
+		}
+	}
+	mediaDeniedMsg := ""
+	isGIF := false
+	if !ownerMutedOrInactive && strings.TrimSpace(task.MediaFileID) != "" {
+		mf, code, msg := s.authorizeMediaRef(ctx, ownerClaims, task.MediaFileID, "")
+		if code != 0 {
+			mediaDeniedMsg = msg
+		} else if mf != nil && (strings.EqualFold(mf.Kind, "gif") || strings.EqualFold(mf.MimeType, "image/gif")) {
+			isGIF = true
+		}
+	}
+	throttle := task.ThrottleMS
+	if throttle > maxBroadcastThrottleMS {
+		throttle = maxBroadcastThrottleMS
+	}
 	for i, tg := range task.Targets {
 		if tg.Status == "sent" {
 			sent++
 			continue
 		}
-		if i > 0 && task.ThrottleMS > 0 {
-			time.Sleep(time.Duration(task.ThrottleMS) * time.Millisecond)
+		if i > 0 && throttle > 0 {
+			time.Sleep(time.Duration(throttle) * time.Millisecond)
+		}
+		if ownerMutedOrInactive {
+			failed++
+			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", "发送方权限受限或已被禁言")
+			_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
+			continue
+		}
+		if mediaDeniedMsg != "" {
+			failed++
+			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", mediaDeniedMsg)
+			_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
+			continue
+		}
+		if code, msg := s.checkBroadcastTargetAllowed(ctx, ownerClaims, tg.ChannelID, tg.ChannelType, task.MediaType, isGIF); code != 0 {
+			failed++
+			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", msg)
+			_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
+			continue
 		}
 		msgID := uuid.NewString()
 		payload := map[string]any{
@@ -2861,12 +2983,31 @@ func (s *Server) handleGetBroadcastTask(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleRetryBroadcastTask(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
+	settings, _ := s.store.GetSettings(r.Context())
+	if settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "管理员已限制当前仅管理员可使用群发功能")
+		return
+	}
 	taskID := chi.URLParam(r, "taskID")
 	task, err := s.store.GetBroadcastTask(r.Context(), claims.UID, taskID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
+	}
+	if feat := s.broadcastMediaFeatureFlag(task.MediaType); feat != "" {
+		if !s.requireFeature(w, r, feat) {
+			return
+		}
+	}
+	if strings.TrimSpace(task.MediaFileID) != "" {
+		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, task.MediaFileID, ""); code != 0 {
+			writeErr(w, code, msg)
+			return
+		}
 	}
 	if task.ThrottleMS == 0 {
 		s.executeBroadcast(context.Background(), task)
@@ -3082,6 +3223,16 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	var fastStartReady bool
 	var needAsyncVideo bool
 
+	isVideoPreCheck := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
+	isImagePreCheck := !isVideoPreCheck && kindLower != "sticker" && (isGIFUpload || strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar")
+	if isImagePreCheck && mimeLower != "image/svg+xml" {
+		if dimErr := ValidateImageFileDimensions(dstPath); errors.Is(dimErr, ErrImageTooLarge) {
+			safeCleanupOldMediaPath(r.Context(), s.store, storageKey, dstPath, "", "", fileID)
+			writeErr(w, http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
+			return
+		}
+	}
+
 	if isGIFUpload {
 		// Transcode GIF -> silent faststart H.264 MP4 + <=320px JPEG thumbnail (graceful fallback if ffmpeg unavailable).
 		if rawBytes, err := os.ReadFile(dstPath); err == nil && len(rawBytes) <= 32<<20 {
@@ -3091,9 +3242,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 					mp4Rel := blobBaseRel + ".mp4"
 					mp4Abs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(mp4Rel))
 					if err := atomicWriteFile(mp4Abs, res.MP4Bytes); err == nil {
-						if mp4Abs != dstPath {
-							_ = os.Remove(dstPath)
-						}
+						oldKey, oldAbs := storageKey, dstPath
 						storageKey = mp4Rel
 						dstPath = mp4Abs
 						mimeType = "video/mp4"
@@ -3103,6 +3252,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 						if recomputed, _, sErr := FileSHA256(dstPath); sErr == nil && recomputed != "" {
 							shaHex = recomputed
 						}
+						safeCleanupOldMediaPath(r.Context(), s.store, oldKey, oldAbs, storageKey, dstPath, fileID)
 					}
 				}
 				if len(res.ThumbJPEG) > 0 {
@@ -3156,9 +3306,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			CropH:    parseFloat("crop_h"),
 		}
 		if nav, navErr := NormalizeVideoAvatar(r.Context(), s.cfg.MediaDir, blobBaseRel, dstPath, avOpts); navErr == nil && nav != nil {
-			if nav.AbsPath != "" && nav.AbsPath != dstPath {
-				_ = os.Remove(dstPath)
-			}
+			oldKey, oldAbs := storageKey, dstPath
 			storageKey = nav.StorageKey
 			dstPath = nav.AbsPath
 			mimeType = nav.MimeType
@@ -3174,6 +3322,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			height = nav.Height
 			durationMS = nav.DurationMS
 			fastStartReady = true
+			safeCleanupOldMediaPath(r.Context(), s.store, oldKey, oldAbs, storageKey, dstPath, fileID)
 		} else {
 			// Graceful fallback if ffmpeg unavailable or synthetic unit test payload
 			vres, _ := ProcessUploadedVideoFast(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, header.Filename, false)
@@ -3203,8 +3352,8 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px).
 		// Original file at dstPath is NEVER modified; only derivatives (_m.jpg/_x.jpg) are created.
-		isVideo := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
-		isImage := !isVideo && kindLower != "sticker" && (strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar")
+		isVideo := isVideoPreCheck
+		isImage := isImagePreCheck
 		if isImage && mimeLower != "image/svg+xml" {
 			tk, pk, uri, wPx, hPx, ok := GenerateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
 			if ok {
@@ -3272,12 +3421,14 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		// Layer 1D: Normalize Web voice audio/webm or audio/mp4 -> standard audio/ogg (libopus) for iOS/Android/Windows.
 		if strings.EqualFold(kind, "voice") {
 			if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := TranscodeVoiceToOgg(r.Context(), s.cfg.MediaDir, blobBaseRel, dstPath, mimeType, header.Filename); ok {
+				oldKey, oldAbs := storageKey, dstPath
 				storageKey = oggKey
 				dstPath = oggAbs
 				mimeType = oggMime
 				mimeLower = oggMime
 				written = oggSize
 				shaHex = oggSHA
+				safeCleanupOldMediaPath(r.Context(), s.store, oldKey, oldAbs, storageKey, dstPath, fileID)
 			}
 			if durationMS <= 0 {
 				if probed := ProbeAudioDurationMS(dstPath); probed > 0 {
@@ -4292,6 +4443,7 @@ func (s *Server) handleAdminRecalledAudit(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages":          msgs,
 		"recalled_messages": msgs,

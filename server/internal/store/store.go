@@ -209,7 +209,7 @@ type Store interface {
 	DeleteGroupInvite(ctx context.Context, groupID, slug string) error
 	DeleteRevokedGroupInvites(ctx context.Context, groupID string) error
 	RecordGroupInviteUse(ctx context.Context, slug, groupID, userUID string) error
-	ListGroupInviteUses(ctx context.Context, slug string, limit int) ([]models.GroupInviteUse, error)
+	ListGroupInviteUses(ctx context.Context, groupID, slug string, limit int) ([]models.GroupInviteUse, error)
 
 	SaveUserGIF(ctx context.Context, g *models.SavedGIF) error
 	DeleteUserGIF(ctx context.Context, userUID, gifID string) error
@@ -391,7 +391,7 @@ type Store interface {
 	ConfirmSession(ctx context.Context, uid, sessionID string) error
 	GetSessionByID(ctx context.Context, sessionID string) (*models.UserSession, error)
 	HasBoundMTProtoAuthKey(ctx context.Context, uid string) (bool, error)
-	DeleteMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64) error
+	DeleteMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64, ownerUID string) error
 	DeleteMTProtoKeysByUser(ctx context.Context, userUID string) error
 	DeleteOtherMTProtoKeysByUser(ctx context.Context, userUID string, keepPermAuthKeyID int64) error
 	AddGroupBan(ctx context.Context, groupID, uid string) error
@@ -500,6 +500,11 @@ type Store interface {
 	SetUserStoryCloseFriends(ctx context.Context, uid string, friendUIDs []string) (models.UserStoryPreferences, error)
 	SetUserStoryBlocklist(ctx context.Context, uid string, blockedUIDs []string) (models.UserStoryPreferences, error)
 	SetUserStoryPeerHidden(ctx context.Context, uid, ownerUID string, hidden bool) (models.UserStoryPreferences, error)
+
+	// v4.6.10 (Round 19): Paginated admin message search, push token stats, and total unread badge counter.
+	SearchAllMessagesPaginated(ctx context.Context, query, fromUID, channelID string, limit, offset int) ([]models.AuditMessage, int, error)
+	CountPushDeviceTokensByType(ctx context.Context) (map[int]int, error)
+	CountUserTotalUnread(ctx context.Context, uid string) (int, error)
 }
 
 func DefaultSettings() models.SystemSettings {

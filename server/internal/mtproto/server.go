@@ -47,7 +47,7 @@ const (
 	unknownAuthKeyNegCacheMax         = 20000
 	unknownAuthKeyNegCacheTTL         = 30 * time.Second
 	unboundAuthKeyCacheMax            = 20000
-	unboundAuthKeyCacheTTL            = 10 * time.Minute
+	unboundAuthKeyCacheTTL            = 60 * time.Minute
 	maxSessionsPerConn                = 8
 	maxLiveSessionsPerAuthKey         = 16
 	maxEnvelopeRecursionDepth         = 6
@@ -87,7 +87,8 @@ type Gateway struct {
 	authKeys          map[int64]*authKeyEntry                // bound authKeyID -> entry
 	userAuthKeys      map[string]map[int64]struct{}          // P0-D6: uid -> set of bound authKeyIDs (O(1) lookup)
 	permAuthKeys      map[int64]map[int64]struct{}           // P0-D6: permAuthKeyID -> set of sibling temp authKeyIDs
-	unboundAuthKeys   *unboundAuthKeyCache                   // P0-D6: pre-login DH keys (20k / 10m LRU, no DB write until login)
+	unboundAuthKeys   *unboundAuthKeyCache                   // P0-D6 / P1-MTP-1: pre-login DH keys (20k / 60m LRU, no DB write until login)
+	permNotFoundLogAt atomic.Int64                           // P1-MTP-1: rate-limits perm_not_found log spam
 	liveSessions      map[sessionKey]*liveSession            // (authKeyID, sessionID) -> active connection
 	sessionsByUser    map[string]map[sessionKey]*liveSession // uid -> sessionKey -> liveSession
 	sessionsByAuthKey map[int64]map[sessionKey]*liveSession  // P0-D6: authKeyID -> active sessions (capped at 16)
@@ -212,9 +213,10 @@ type recentOrigin struct {
 }
 
 type authExportEntry struct {
-	UserUID   string
-	TGUserID  int64
-	ExpiresAt time.Time
+	UserUID     string
+	TGUserID    int64
+	Unconfirmed bool
+	ExpiresAt   time.Time
 }
 
 type authKeyEntry struct {
@@ -254,11 +256,26 @@ type liveSession struct {
 	withoutUpdates          atomic.Bool
 	seenUpdatesRPC          atomic.Bool
 	seenWithoutUpdatesMedia atomic.Bool
+	clientOffline           atomic.Bool
 	mu                      sync.Mutex
 	sendMu                  sync.Mutex // serializes seqNo+msgID allocation & encrypted socket write for concurrent media workers
 	seqNo                   int32
 	sentCreated             bool
 	msgStates               map[int64]byte // msgID -> mt.MsgsStateInfo status byte (3=received, 4=answered)
+}
+
+func (s *liveSession) setClientOffline(offline bool) {
+	if s == nil {
+		return
+	}
+	s.clientOffline.Store(offline)
+}
+
+func (s *liveSession) isClientOffline() bool {
+	if s == nil {
+		return false
+	}
+	return s.clientOffline.Load()
 }
 
 func (s *liveSession) setClientMeta(apiID int, deviceModel, systemVersion, appVersion, langPack string) {
@@ -671,7 +688,7 @@ func (g *Gateway) HasLiveIOSForegroundSession(uid string) bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	for _, sess := range g.sessionsByUser[uid] {
-		if sess == nil || isAuxiliaryMediaOnlySession(sess) {
+		if sess == nil || isAuxiliaryMediaOnlySession(sess) || sess.isClientOffline() {
 			continue
 		}
 		_, devModel, sysVer, _, plat, _, _ := sess.getClientMeta()
@@ -1866,52 +1883,115 @@ func (g *Gateway) permKeyForAuthKeyLocked(authKeyID int64) int64 {
 
 // kickMTProtoSession atomically revokes a single MTProto device session (by dbSessionID and/or permAuthKeyID).
 func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string, permAuthKeyID int64) int {
-	if permAuthKeyID == 0 && sessionID != "" {
-		if parsed, ok := parsePermAuthKeyIDFromSessionID(sessionID); ok {
-			permAuthKeyID = parsed
-		} else if g.store != nil {
-			if dbSess, err := g.store.GetSessionByID(ctx, sessionID); err == nil && dbSess != nil && dbSess.PermAuthKeyID != 0 {
+	sessionOwned := uid == ""
+	permOwnedByDB := false
+	if sessionID != "" && g.store != nil {
+		if dbSess, err := g.store.GetSessionByID(ctx, sessionID); err == nil && dbSess != nil {
+			if uid != "" && dbSess.UID != "" && dbSess.UID != uid {
+				// P0-MTP-4: sessionID explicitly belongs to another user — refuse cross-user kick.
+				return 0
+			}
+			if uid == "" || dbSess.UID == uid {
+				sessionOwned = true
+			}
+			if permAuthKeyID == 0 && dbSess.PermAuthKeyID != 0 {
 				permAuthKeyID = dbSess.PermAuthKeyID
 			}
 		}
 	}
+	if permAuthKeyID == 0 && sessionID != "" {
+		if parsed, ok := parsePermAuthKeyIDFromSessionID(sessionID); ok {
+			permAuthKeyID = parsed
+		}
+	}
+	if permAuthKeyID != 0 && uid != "" && g.store != nil {
+		if dbKey, err := g.store.GetMTProtoAuthKey(ctx, permAuthKeyID); err == nil && dbKey != nil && dbKey.UserUID != "" {
+			if dbKey.UserUID != uid {
+				// P0-MTP-4: permAuthKeyID explicitly belongs to another user in DB — refuse cross-user kick.
+				permAuthKeyID = 0
+			} else {
+				permOwnedByDB = true
+			}
+		}
+	}
+
 	var toClose []*liveSession
 	var keyIDs []int64
 	var permIDs []int64
 	var dbSessIDs []string
-	if sessionID != "" {
-		dbSessIDs = append(dbSessIDs, sessionID)
-	}
-	if permAuthKeyID != 0 {
-		permIDs = append(permIDs, permAuthKeyID)
-	}
 	seen := make(map[*liveSession]struct{})
 	seenKeys := make(map[int64]struct{})
 
 	g.mu.Lock()
-	// P0-D6: O(1) lookup via permAuthKeys secondary index instead of full g.authKeys scan.
+	// P0-D6 / P0-MTP-4: O(1) lookup via permAuthKeys secondary index with strict ownerUID verification!
+	ownerForDBDelete := uid
 	if permAuthKeyID != 0 {
+		permOwned := uid == "" || permOwnedByDB
 		if ke := g.getAuthKeyReadLocked(permAuthKeyID); ke != nil {
-			if ke.UserUID != "" {
-				g.unindexAuthKeyUserLocked(permAuthKeyID, ke.UserUID)
+			if uid == "" || ke.UserUID == uid {
+				permOwned = true
+				if ownerForDBDelete == "" && ke.UserUID != "" {
+					ownerForDBDelete = ke.UserUID
+				}
+			} else if ke.UserUID != "" && ke.UserUID != uid {
+				permOwned = false
 			}
-			ke.UserUID = ""
-			seenKeys[permAuthKeyID] = struct{}{}
-			keyIDs = append(keyIDs, permAuthKeyID)
 		}
-		if siblings := g.permAuthKeys[permAuthKeyID]; siblings != nil {
-			for kid := range siblings {
-				if ke := g.getAuthKeyReadLocked(kid); ke != nil {
+		if !permOwned && uid != "" {
+			if siblings := g.permAuthKeys[permAuthKeyID]; siblings != nil {
+				for kid := range siblings {
+					if ke := g.getAuthKeyReadLocked(kid); ke != nil && ke.UserUID == uid {
+						permOwned = true
+						break
+					}
+				}
+			}
+		}
+		if !permOwned && uid != "" {
+			if m := g.sessionsByUser[uid]; m != nil {
+				for _, ls := range m {
+					if ls != nil && (ls.AuthKeyID64 == permAuthKeyID || g.permKeyForAuthKeyLocked(ls.AuthKeyID64) == permAuthKeyID) {
+						permOwned = true
+						break
+					}
+				}
+			}
+		}
+		if permOwned {
+			permIDs = append(permIDs, permAuthKeyID)
+			if sessionID != "" {
+				sessionOwned = true
+			}
+			if ke := g.getAuthKeyReadLocked(permAuthKeyID); ke != nil {
+				if uid == "" || ke.UserUID == "" || ke.UserUID == uid {
 					if ke.UserUID != "" {
-						g.unindexAuthKeyUserLocked(kid, ke.UserUID)
+						g.unindexAuthKeyUserLocked(permAuthKeyID, ke.UserUID)
 					}
 					ke.UserUID = ""
-				}
-				if _, dup := seenKeys[kid]; !dup {
-					seenKeys[kid] = struct{}{}
-					keyIDs = append(keyIDs, kid)
+					seenKeys[permAuthKeyID] = struct{}{}
+					keyIDs = append(keyIDs, permAuthKeyID)
 				}
 			}
+			if siblings := g.permAuthKeys[permAuthKeyID]; siblings != nil {
+				for kid := range siblings {
+					if ke := g.getAuthKeyReadLocked(kid); ke != nil {
+						if uid != "" && ke.UserUID != "" && ke.UserUID != uid {
+							continue
+						}
+						if ke.UserUID != "" {
+							g.unindexAuthKeyUserLocked(kid, ke.UserUID)
+						}
+						ke.UserUID = ""
+					}
+					if _, dup := seenKeys[kid]; !dup {
+						seenKeys[kid] = struct{}{}
+						keyIDs = append(keyIDs, kid)
+					}
+				}
+			}
+		} else {
+			// Target permAuthKeyID does not belong to uid -> clear so neither DB nor live sessions/revocation caches of another user are affected.
+			permAuthKeyID = 0
 		}
 	}
 	matchSession := func(ls *liveSession) bool {
@@ -1935,6 +2015,9 @@ func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string,
 			for sk, ls := range m {
 				if matchSession(ls) {
 					delete(m, sk)
+					if sessionID != "" {
+						sessionOwned = true
+					}
 					if _, ok := seen[ls]; !ok {
 						seen[ls] = struct{}{}
 						toClose = append(toClose, ls)
@@ -1962,6 +2045,9 @@ func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string,
 			for sk, ls := range m {
 				if matchSession(ls) {
 					delete(m, sk)
+					if ownerForDBDelete == "" && u != "" {
+						ownerForDBDelete = u
+					}
 					if _, ok := seen[ls]; !ok {
 						seen[ls] = struct{}{}
 						toClose = append(toClose, ls)
@@ -1985,6 +2071,9 @@ func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string,
 			}
 		}
 	}
+	if sessionID != "" && sessionOwned {
+		dbSessIDs = append(dbSessIDs, sessionID)
+	}
 	for _, kid := range keyIDs {
 		for _, ls := range g.sessionsByAuthKey[kid] {
 			if ls == nil {
@@ -2003,8 +2092,11 @@ func (g *Gateway) kickMTProtoSession(ctx context.Context, uid, sessionID string,
 	}
 	g.mu.Unlock()
 
-	if g.store != nil && permAuthKeyID != 0 {
-		_ = g.store.DeleteMTProtoKeysByPermID(ctx, permAuthKeyID)
+	if len(toClose) == 0 && len(keyIDs) == 0 && len(dbSessIDs) == 0 && len(permIDs) == 0 {
+		return 0
+	}
+	if g.store != nil && permAuthKeyID != 0 && ownerForDBDelete != "" {
+		_ = g.store.DeleteMTProtoKeysByPermID(ctx, permAuthKeyID, ownerForDBDelete)
 	}
 	g.finalizeMTProtoKick(toClose, keyIDs, dbSessIDs, permIDs)
 	return len(toClose)
@@ -2166,7 +2258,21 @@ func (g *Gateway) dropTempAuthKeys(ctx context.Context, sess *liveSession, excep
 	}
 }
 
-func (g *Gateway) saveAuthExport(tokKey, uid string, tgUserID int64) {
+func (g *Gateway) touchUnboundAuthKey(keyID int64) {
+	if g == nil || keyID == 0 {
+		return
+	}
+	g.mu.Lock()
+	if g.unboundAuthKeys != nil {
+		g.unboundAuthKeys.TouchLocked(keyID)
+		if e, ok := g.unboundAuthKeys.GetReadLocked(keyID); ok && e != nil && e.PermAuthKeyID != 0 {
+			g.unboundAuthKeys.TouchLocked(e.PermAuthKeyID)
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *Gateway) saveAuthExport(tokKey, uid string, tgUserID int64, unconfirmed bool) {
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -2179,25 +2285,26 @@ func (g *Gateway) saveAuthExport(tokKey, uid string, tgUserID int64) {
 		}
 	}
 	g.authExports[tokKey] = authExportEntry{
-		UserUID:   uid,
-		TGUserID:  tgUserID,
-		ExpiresAt: now.Add(5 * time.Minute),
+		UserUID:     uid,
+		TGUserID:    tgUserID,
+		Unconfirmed: unconfirmed,
+		ExpiresAt:   now.Add(5 * time.Minute),
 	}
 }
 
-func (g *Gateway) consumeAuthExport(tokKey string) (string, int64, bool) {
+func (g *Gateway) consumeAuthExport(tokKey string) (string, int64, bool, bool) {
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	entry, ok := g.authExports[tokKey]
 	if !ok {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	delete(g.authExports, tokKey)
 	if now.After(entry.ExpiresAt) {
-		return "", 0, false
+		return "", 0, false, false
 	}
-	return entry.UserUID, entry.TGUserID, true
+	return entry.UserUID, entry.TGUserID, entry.Unconfirmed, true
 }
 
 func (g *Gateway) ensureLiveSession(sessionID int64, entry *authKeyEntry, conn *mtConn) (*liveSession, bool) {
@@ -2726,6 +2833,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		if err := req.Decode(r.buf); err != nil {
 			return err
 		}
+		if r.session != nil {
+			g.touchUnboundAuthKey(r.session.AuthKeyID64)
+		}
 		return g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageServerResponse, false, &mt.Pong{
 			MsgID:  r.msgID,
 			PingID: req.PingID,
@@ -2735,6 +2845,9 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		var req mt.PingDelayDisconnectRequest
 		if err := req.Decode(r.buf); err != nil {
 			return err
+		}
+		if r.session != nil {
+			g.touchUnboundAuthKey(r.session.AuthKeyID64)
 		}
 		if r.reqConn != nil && req.DisconnectDelay > 0 {
 			d := time.Duration(req.DisconnectDelay) * time.Second
@@ -3049,6 +3162,21 @@ func (b *bufferedConn) Recv(ctx context.Context, buf *bin.Buffer) error {
 
 // dispatchRPC routes decoded Layer 236 RPC method type IDs to domain handlers.
 func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
+	// R19-M2: Any active user interaction RPC proves the client is back in foreground.
+	switch id {
+	case tg.MessagesSendMessageRequestTypeID,
+		tg.MessagesSendMediaRequestTypeID,
+		tg.MessagesSendMultiMediaRequestTypeID,
+		tg.MessagesForwardMessagesRequestTypeID,
+		tg.MessagesReadHistoryRequestTypeID,
+		tg.ChannelsReadHistoryRequestTypeID,
+		tg.MessagesSetTypingRequestTypeID,
+		tg.MessagesSendInlineBotResultRequestTypeID,
+		tg.MessagesSendReactionRequestTypeID,
+		tg.MessagesSendVoteRequestTypeID,
+		tg.MessagesEditMessageRequestTypeID:
+		r.session.setClientOffline(false)
+	}
 	// 0. Official Mini Apps (AttachMenu, WebView, BotApp, PopularAppBots)
 	if res, handled, err := g.handleMiniAppsRPC(r, id); handled {
 		return res, err

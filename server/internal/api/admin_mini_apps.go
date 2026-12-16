@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,7 +33,64 @@ var (
 	rxMiniAppSlug        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,47}$`)
 	rxMiniAppBotUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{2,31}$`)
 	rxBrandingFilename   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,120}$`)
+	rxSHA256Hex          = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
+
+func normalizePinnedSSLSHA256(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	v = strings.ReplaceAll(v, ":", "")
+	if v == "" {
+		return "", nil
+	}
+	if !rxSHA256Hex.MatchString(v) {
+		return "", errors.New("pinned_ssl_sha256 必须为空或 64 位十六进制 SHA-256 指纹")
+	}
+	return v, nil
+}
+
+// probeMiniAppLeafCertSHA256 connects to an HTTPS Mini App URL through the SSRF-safe dialer
+// with a 5-second timeout and returns the lowercase 64-hex SHA-256 fingerprint of its leaf TLS certificate.
+func (s *Server) probeMiniAppLeafCertSHA256(ctx context.Context, rawURL string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return "", errors.New("仅支持对 https:// 链接探测证书指纹")
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return "", errors.New("缺少有效主机名")
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = "443"
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := s.proxyDialContext(probeCtx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if dl, ok := probeCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName:         host,
+		InsecureSkipVerify: true, // Intentional: pinning self-signed/enterprise leaf certs after admin opt-in.
+	})
+	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
+		return "", err
+	}
+	defer tlsConn.Close()
+	state := tlsConn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return "", errors.New("对端未提供 TLS 证书")
+	}
+	sum := sha256.Sum256(state.PeerCertificates[0].Raw)
+	return hex.EncodeToString(sum[:]), nil
+}
 
 // CollectMiniAppInsecureHosts returns a sorted, deduplicated slice of lowercase hostnames
 // from all enabled Mini Apps where AllowInsecureSSL is true (always non-nil so JSON encodes []).
@@ -285,6 +346,8 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		SortOrder        *int   `json:"sort_order"`
 		UseCompatProxy   *bool  `json:"use_compat_proxy"`
 		AllowInsecureSSL *bool  `json:"allow_insecure_ssl"`
+		PinnedSSLSHA256  string `json:"pinned_ssl_sha256"`
+		BotID            *int64 `json:"bot_id"`
 		HostingMode      string `json:"hosting_mode"`
 		RouteMode        string `json:"route_mode"`
 		FallbackURL      string `json:"fallback_url"`
@@ -371,6 +434,11 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "visibility 仅支持 all / admin_only")
 		return
 	}
+	pinnedSSL, pinErr := normalizePinnedSSLSHA256(req.PinnedSSLSHA256)
+	if pinErr != nil {
+		writeErr(w, http.StatusBadRequest, pinErr.Error())
+		return
+	}
 	iconEmoji := strings.TrimSpace(req.IconEmoji)
 	if iconEmoji == "" {
 		iconEmoji = "🚀"
@@ -399,6 +467,15 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 	if req.AllowInsecureSSL != nil {
 		allowInsecureSSL = *req.AllowInsecureSSL
 	}
+	if allowInsecureSSL && pinnedSSL == "" && strings.HasPrefix(strings.ToLower(validURL), "https://") {
+		if probed, pErr := s.probeMiniAppLeafCertSHA256(r.Context(), validURL); pErr == nil && probed != "" {
+			pinnedSSL = probed
+		}
+	}
+	var botID int64
+	if req.BotID != nil && *req.BotID > 0 {
+		botID = *req.BotID
+	}
 	wsRelayEnabled := false
 	if req.WSRelayEnabled != nil {
 		wsRelayEnabled = *req.WSRelayEnabled
@@ -417,6 +494,7 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		Title:            title,
 		ShortName:        shortName,
 		BotUsername:      botUsername,
+		BotID:            botID,
 		URL:              validURL,
 		IconEmoji:        iconEmoji,
 		IconSVG:          strings.TrimSpace(req.IconSVG),
@@ -429,6 +507,7 @@ func (s *Server) handleAdminCreateMiniApp(w http.ResponseWriter, r *http.Request
 		SortOrder:        sortOrder,
 		UseCompatProxy:   useCompatProxy,
 		AllowInsecureSSL: allowInsecureSSL,
+		PinnedSSLSHA256:  pinnedSSL,
 		HostingMode:      hostingMode,
 		RouteMode:        routeMode,
 		FallbackURL:      fallbackURL,
@@ -469,6 +548,7 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 		Title            *string `json:"title"`
 		ShortName        *string `json:"short_name"`
 		BotUsername      *string `json:"bot_username"`
+		BotID            *int64  `json:"bot_id"`
 		URL              *string `json:"url"`
 		IconEmoji        *string `json:"icon_emoji"`
 		IconSVG          *string `json:"icon_svg"`
@@ -481,6 +561,7 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 		SortOrder        *int    `json:"sort_order"`
 		UseCompatProxy   *bool   `json:"use_compat_proxy"`
 		AllowInsecureSSL *bool   `json:"allow_insecure_ssl"`
+		PinnedSSLSHA256  *string `json:"pinned_ssl_sha256"`
 		HostingMode      *string `json:"hosting_mode"`
 		RouteMode        *string `json:"route_mode"`
 		FallbackURL      *string `json:"fallback_url"`
@@ -524,6 +605,13 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 			return
 		}
 		patched.BotUsername = bu
+	}
+	if req.BotID != nil {
+		if *req.BotID < 0 {
+			writeErr(w, http.StatusBadRequest, "bot_id 不能为负数")
+			return
+		}
+		patched.BotID = *req.BotID
 	}
 	if req.HostingMode != nil {
 		hm, ok := normalizeMiniAppHostingMode(*req.HostingMode)
@@ -609,6 +697,19 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 	if req.AllowInsecureSSL != nil {
 		patched.AllowInsecureSSL = *req.AllowInsecureSSL
 	}
+	if req.PinnedSSLSHA256 != nil {
+		pin, pinErr := normalizePinnedSSLSHA256(*req.PinnedSSLSHA256)
+		if pinErr != nil {
+			writeErr(w, http.StatusBadRequest, pinErr.Error())
+			return
+		}
+		patched.PinnedSSLSHA256 = pin
+	}
+	if patched.AllowInsecureSSL && patched.PinnedSSLSHA256 == "" && strings.HasPrefix(strings.ToLower(patched.URL), "https://") {
+		if probed, pErr := s.probeMiniAppLeafCertSHA256(r.Context(), patched.URL); pErr == nil && probed != "" {
+			patched.PinnedSSLSHA256 = probed
+		}
+	}
 	if req.WSRelayEnabled != nil {
 		patched.WSRelayEnabled = *req.WSRelayEnabled
 	}
@@ -652,6 +753,44 @@ func (s *Server) handleAdminUpdateMiniApp(w http.ResponseWriter, r *http.Request
 	s.recordAdminAction(r, "update_mini_app", "mini_app", strconv.FormatInt(updated.ID, 10), updated)
 	s.broadcastMiniAppsUpdated(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"mini_app": updated})
+}
+
+// handleAdminProbeMiniAppSSL serves POST /api/v1/admin/mini-apps/{id}/probe-ssl to probe & persist leaf cert SHA-256 (R19-M5).
+func (s *Server) handleAdminProbeMiniAppSSL(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid mini app id")
+		return
+	}
+	existing, err := s.store.GetMiniAppByID(r.Context(), id)
+	if err != nil || existing == nil {
+		writeErr(w, http.StatusNotFound, "mini app not found")
+		return
+	}
+	fp, err := s.probeMiniAppLeafCertSHA256(r.Context(), existing.URL)
+	if err != nil {
+		if errors.Is(err, errProxySSRFBlocked) {
+			writeErr(w, http.StatusBadRequest, "禁止探测内网或受限地址")
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "证书指纹探测失败: "+err.Error())
+		return
+	}
+	patched := *existing
+	patched.PinnedSSLSHA256 = fp
+	updated, uErr := s.store.UpdateMiniApp(r.Context(), &patched)
+	if uErr != nil {
+		writeErr(w, http.StatusInternalServerError, uErr.Error())
+		return
+	}
+	updated.WSActiveConns = s.getMiniAppWSActiveConns(updated.ID)
+	s.recordAdminAction(r, "probe_mini_app_ssl", "mini_app", strconv.FormatInt(updated.ID, 10), map[string]any{"pinned_ssl_sha256": fp})
+	s.broadcastMiniAppsUpdated(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"pinned_ssl_sha256": fp,
+		"mini_app":          updated,
+	})
 }
 
 // handleAdminDeleteMiniApp serves DELETE /api/v1/admin/mini-apps/{id}.

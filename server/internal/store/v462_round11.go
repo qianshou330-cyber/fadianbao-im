@@ -81,13 +81,24 @@ func (m *MemoryStore) GetUserChannelClearWatermark(_ context.Context, userUID, c
 	return nil, nil
 }
 
+const sqlScreenshotEvidenceExpr = `(m.msg_type = 13 AND m.payload_json LIKE '%"screenshot_taken"%' AND m.payload_json ~ '"service_action"[[:space:]]*:[[:space:]]*"screenshot_taken"')`
+
+func sqlClearWatermarkOrScreenshot(watermarkExpr, viewerParam string) string {
+	return fmt.Sprintf("(%s OR (%s AND NOT EXISTS (SELECT 1 FROM users vu WHERE vu.uid = %s AND vu.role IN ('super_admin', 'admin'))))",
+		watermarkExpr, sqlScreenshotEvidenceExpr, viewerParam)
+}
+
 func (m *MemoryStore) isHiddenForViewerLocked(viewerUID, channelID string, msg *models.AuditMessage) bool {
 	if viewerUID == "" || msg == nil {
 		return false
 	}
 	k := userChannelKey(viewerUID, channelID)
 	if ts, ok := m.userChannelClearWatermarks[k]; ok && !ts.IsZero() && !msg.CreatedAt.After(ts) {
-		return true
+		viewer := m.users[viewerUID]
+		viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
+		if viewerIsAdmin || !models.IsScreenshotTakenServiceMessage(msg) {
+			return true
+		}
 	}
 	if hs := m.userHiddenMessages[k]; len(hs) > 0 {
 		if _, hidden := hs[msg.MessageID]; hidden {
@@ -422,7 +433,7 @@ func (s *PostgresStore) ListChannelMessagesKeysetForViewer(ctx context.Context, 
 		"m.channel_id = $1",
 		"m.channel_type = $2",
 		"NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $3 AND uh.channel_id = $1 AND uh.message_id = m.message_id)",
-		"m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $3 AND cw.channel_id = $1), to_timestamp(0))",
+		sqlClearWatermarkOrScreenshot("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $3 AND cw.channel_id = $1), to_timestamp(0))", "$3"),
 	}
 	idx := 4
 	order := "DESC"
@@ -490,6 +501,7 @@ func (s *PostgresStore) ListChannelMessagesAfterTGIDForViewer(ctx context.Contex
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	wmCond := sqlClearWatermarkOrScreenshot("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $4 AND cw.channel_id = $1), to_timestamp(0))", "$4")
 	rows, err := s.pool.Query(ctx, `
 		SELECT m.message_id, m.channel_id, m.channel_type, COALESCE(m.topic_id,''), m.from_uid, m.msg_type, m.payload_json,
 		       m.is_edited, m.edit_history_json, m.is_recalled, m.recalled_by, m.recalled_at, m.expires_at,
@@ -498,7 +510,7 @@ func (s *PostgresStore) ListChannelMessagesAfterTGIDForViewer(ctx context.Contex
 		JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 		WHERE m.channel_id = $1 AND m.channel_type = $2 AND mi.tg_msg_id > $3
 		  AND NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $4 AND uh.channel_id = $1 AND uh.message_id = m.message_id)
-		  AND m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $4 AND cw.channel_id = $1), to_timestamp(0))
+		  AND `+wmCond+`
 		ORDER BY mi.tg_msg_id ASC
 		LIMIT $5
 	`, channelID, int(channelType), afterTGID, viewerUID, limit)
@@ -558,9 +570,10 @@ func (s *PostgresStore) SearchChannelMessagesByFilter(ctx context.Context, q mod
 		conds = append(conds, "m.is_recalled = FALSE")
 	}
 	if q.ViewerUID != "" {
+		vParam := fmt.Sprintf("$%d", idx)
 		conds = append(conds,
-			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $%d AND uh.channel_id = $1 AND uh.message_id = m.message_id)", idx),
-			fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $%d AND cw.channel_id = $1), to_timestamp(0))", idx),
+			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = %s AND uh.channel_id = $1 AND uh.message_id = m.message_id)", vParam),
+			sqlClearWatermarkOrScreenshot(fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = %s AND cw.channel_id = $1), to_timestamp(0))", vParam), vParam),
 		)
 		args = append(args, q.ViewerUID)
 		idx++

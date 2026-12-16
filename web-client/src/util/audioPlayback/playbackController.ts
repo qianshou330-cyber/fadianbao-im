@@ -2,22 +2,24 @@ import { getActions, getGlobal } from '../../global';
 
 import type { PlaybackCapabilities, PlaybackMediaType } from '../../types';
 import type { TrackKey } from './mediaPool';
+import { ApiMediaFormat } from '../../api/types';
 
 import { PLAYBACK_RATE_FOR_AUDIO_MIN_DURATION } from '../../config';
-import {
-  buildMediaCdnFallbackUrls,
-  recordMediaCdnFailure,
-  recordMediaCdnSuccess,
-} from '../../api/fadianbao/endpointRouter';
 import { hasMessageTtl, isMessageLocal } from '../../global/helpers/messages';
 import {
   selectCanGoNext, selectCanGoPrev, selectCurrentTrackKey, selectPlaybackItem, selectPlaybackMessage,
 } from '../../global/selectors/audioPlayer';
 import { selectTabState } from '../../global/selectors/tabs';
+import {
+  buildMediaCdnFallbackUrls,
+  recordMediaCdnFailure,
+  recordMediaCdnSuccess,
+} from '../../api/fadianbao/endpointRouter';
 import { reportClientAnomaly } from '../../utils/telemetry';
 import { animate } from '../animation';
 import { IS_SAFARI } from '../browser/windowEnvironment';
 import { createCallbackManager } from '../callbacks';
+import * as mediaLoader from '../mediaLoader';
 import {
   clearMediaSession, registerMediaSession, setPlaybackState, setPositionState, updateMetadata,
 } from '../mediaSession';
@@ -58,6 +60,9 @@ let mediaSessionOwner: {
 const elementKeys = new WeakMap<HTMLMediaElement, TrackKey>();
 const elementInitialSrc = new WeakMap<HTMLMediaElement, string>();
 const elementTriedUrls = new WeakMap<HTMLMediaElement, Set<string>>();
+const elementMediaHash = new WeakMap<HTMLMediaElement, string>();
+const elementBlobFallbackAttempted = new WeakMap<HTMLMediaElement, boolean>();
+const elementFallbackSeq = new WeakMap<HTMLMediaElement, number>();
 let isProgressLoopActive = false;
 
 export function getProgressSignal() {
@@ -82,9 +87,10 @@ export function playTrack(key: TrackKey, src: string, options: {
   duration: number;
   metadata?: MediaMetadata;
   capabilities: PlaybackCapabilities;
+  mediaHash?: string;
 }) {
   const {
-    mediaType, isVideo, duration, metadata, capabilities,
+    mediaType, isVideo, duration, metadata, capabilities, mediaHash,
   } = options;
 
   if (state.trackKey && state.trackKey !== key) {
@@ -112,6 +118,14 @@ export function playTrack(key: TrackKey, src: string, options: {
   if ((!isSameLogicalTrack && element.getAttribute('src') !== src) || element.error) {
     elementInitialSrc.set(element, src);
     elementTriedUrls.set(element, new Set(src ? [src] : []));
+    elementBlobFallbackAttempted.set(element, false);
+    elementFallbackSeq.set(element, (elementFallbackSeq.get(element) || 0) + 1);
+    const resolvedHash = mediaHash || mediaLoader.findMediaHashByUrl(src);
+    if (resolvedHash) {
+      elementMediaHash.set(element, resolvedHash);
+    } else {
+      elementMediaHash.delete(element);
+    }
     element.src = src;
     element.preload = 'auto';
   }
@@ -475,28 +489,13 @@ function clearStallWatchdog(element: HTMLMediaElement) {
   }
 }
 
-function tryRotateMediaCdnFallback(element: HTMLMediaElement, reason: string): boolean {
-  const currentSrc = element.getAttribute('src') || element.currentSrc || '';
-  if (!currentSrc || !/^https?:\/\//i.test(currentSrc)) return false;
-
-  recordMediaCdnFailure(currentSrc, reason);
-  let tried = elementTriedUrls.get(element);
-  if (!tried) {
-    tried = new Set<string>();
-    elementTriedUrls.set(element, tried);
-  }
-  tried.add(currentSrc);
-
-  const seedSrc = elementInitialSrc.get(element) || currentSrc;
-  const candidates = buildMediaCdnFallbackUrls(seedSrc);
-  const nextUrl = candidates.find((cand) => cand && !tried.has(cand));
-  if (!nextUrl) return false;
-
-  tried.add(nextUrl);
-  const resumeTime = Number.isFinite(element.currentTime) && element.currentTime > 0 ? element.currentTime : 0;
-  const shouldResume = isCurrent(element) && !element.ended;
-  const key = elementKeys.get(element);
-
+function applyRotatedAudioSrc(
+  element: HTMLMediaElement,
+  nextUrl: string,
+  resumeTime: number,
+  shouldResume: boolean,
+  key: TrackKey | undefined,
+) {
   element.src = nextUrl;
   element.preload = 'auto';
   element.load();
@@ -519,7 +518,58 @@ function tryRotateMediaCdnFallback(element: HTMLMediaElement, reason: string): b
   } else if (shouldResume) {
     safePlay(element);
   }
-  return true;
+}
+
+function tryRotateMediaCdnFallback(element: HTMLMediaElement, reason: string): boolean {
+  const currentSrc = element.getAttribute('src') || element.currentSrc || '';
+  if (!currentSrc || !/^https?:\/\//i.test(currentSrc)) return false;
+
+  recordMediaCdnFailure(currentSrc, reason);
+  let tried = elementTriedUrls.get(element);
+  if (!tried) {
+    tried = new Set<string>();
+    elementTriedUrls.set(element, tried);
+  }
+  tried.add(currentSrc);
+
+  const seedSrc = elementInitialSrc.get(element) || currentSrc;
+  const resumeTime = Number.isFinite(element.currentTime) && element.currentTime > 0 ? element.currentTime : 0;
+  const shouldResume = isCurrent(element) && !element.ended;
+  const key = elementKeys.get(element);
+
+  const candidates = buildMediaCdnFallbackUrls(seedSrc);
+  const nextUrl = candidates.find((cand) => cand && !tried.has(cand));
+  if (nextUrl) {
+    tried.add(nextUrl);
+    applyRotatedAudioSrc(element, nextUrl, resumeTime, shouldResume, key);
+    return true;
+  }
+
+  // P1-WEB-2: After all direct CDN/origin candidates fail, fall back to authenticated Bearer BlobUrl fetch
+  const resolvedHash = elementMediaHash.get(element)
+    || mediaLoader.findMediaHashByUrl(seedSrc)
+    || mediaLoader.findMediaHashByUrl(currentSrc);
+  if (resolvedHash && !elementBlobFallbackAttempted.get(element)) {
+    elementBlobFallbackAttempted.set(element, true);
+    const seq = (elementFallbackSeq.get(element) || 0) + 1;
+    elementFallbackSeq.set(element, seq);
+    void mediaLoader.fetch(resolvedHash, ApiMediaFormat.BlobUrl)
+      .then((blobUrl) => {
+        if (elementFallbackSeq.get(element) !== seq) return;
+        if (typeof blobUrl === 'string' && blobUrl && blobUrl !== currentSrc) {
+          applyRotatedAudioSrc(element, blobUrl, resumeTime, shouldResume && isCurrent(element), key);
+        } else {
+          resetFailedAudioElement(element);
+        }
+      })
+      .catch(() => {
+        if (elementFallbackSeq.get(element) !== seq) return;
+        resetFailedAudioElement(element);
+      });
+    return true;
+  }
+
+  return false;
 }
 
 function scheduleStallWatchdog(element: HTMLMediaElement) {

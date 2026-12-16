@@ -170,13 +170,6 @@ func (m *MemoryStore) ListChannelMessagesByTGID(_ context.Context, q models.TGHi
 	defer m.mu.RUnlock()
 
 	bucket := m.msgsByChannel[memChannelKey(q.ChannelID, q.ChannelType)]
-	var hiddenSet map[string]time.Time
-	var clearedBefore time.Time
-	if q.ViewerUID != "" {
-		hk := userChannelKey(q.ViewerUID, q.ChannelID)
-		hiddenSet = m.userHiddenMessages[hk]
-		clearedBefore = m.userChannelClearWatermarks[hk]
-	}
 	eligible := make([]models.AuditMessage, 0, len(bucket))
 	for _, msg := range bucket {
 		if q.ExcludeRecalled && msg.IsRecalled {
@@ -185,15 +178,8 @@ func (m *MemoryStore) ListChannelMessagesByTGID(_ context.Context, q models.TGHi
 		if hasTopicFilter && !matchesTopicFilter(msg.TopicID, filterSet, q.IncludeUntagged) {
 			continue
 		}
-		if q.ViewerUID != "" {
-			if !clearedBefore.IsZero() && !msg.CreatedAt.After(clearedBefore) {
-				continue
-			}
-			if len(hiddenSet) > 0 {
-				if _, hidden := hiddenSet[msg.MessageID]; hidden {
-					continue
-				}
-			}
+		if q.ViewerUID != "" && m.isHiddenForViewerLocked(q.ViewerUID, q.ChannelID, msg) {
+			continue
 		}
 		cp := *msg
 		if cp.TGMsgID == 0 {
@@ -977,9 +963,10 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 			conds = append(conds, "m.is_recalled = FALSE")
 		}
 		if q.ViewerUID != "" {
+			vParam := fmt.Sprintf("$%d", idx)
 			conds = append(conds,
-				fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $%d AND uh.channel_id = $%d AND uh.message_id = m.message_id)", idx, startIdx),
-				fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $%d AND cw.channel_id = $%d), to_timestamp(0))", idx, startIdx),
+				fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = %s AND uh.channel_id = $%d AND uh.message_id = m.message_id)", vParam, startIdx),
+				sqlClearWatermarkOrScreenshot(fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = %s AND cw.channel_id = $%d), to_timestamp(0))", vParam, startIdx), vParam),
 			)
 			args = append(args, q.ViewerUID)
 			idx++
@@ -1152,9 +1139,10 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeysetForViewer(ctx context.Co
 	args := []any{channelID, int(channelType)}
 	idx := 3
 	if viewerUID != "" {
+		vParam := fmt.Sprintf("$%d", idx)
 		conds = append(conds,
-			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $%d AND uh.channel_id = $1 AND uh.message_id = m.message_id)", idx),
-			fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $%d AND cw.channel_id = $1), to_timestamp(0))", idx),
+			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = %s AND uh.channel_id = $1 AND uh.message_id = m.message_id)", vParam),
+			sqlClearWatermarkOrScreenshot(fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = %s AND cw.channel_id = $1), to_timestamp(0))", vParam), vParam),
 		)
 		args = append(args, viewerUID)
 		idx++
@@ -1599,25 +1587,31 @@ func (s *PostgresStore) GetSessionConsistencyStats(ctx context.Context, staleAge
 	// Detect ghost mt_ sessions whose backing auth key no longer exists (excluding revoked & confirmed sessions)
 	rows, err := s.pool.Query(ctx, `SELECT session_id FROM user_sessions WHERE revoked_at IS NULL AND confirmed_at IS NULL AND session_id LIKE 'mt_%'`)
 	if err == nil {
-		defer rows.Close()
-		validPerms := make(map[int64]struct{})
-		kRows, kErr := s.pool.Query(ctx, `SELECT auth_key_id, perm_auth_key_id FROM mtproto_auth_keys`)
-		if kErr == nil {
-			for kRows.Next() {
-				var ak, pk int64
-				if kRows.Scan(&ak, &pk) == nil {
-					if pk != 0 {
-						validPerms[pk] = struct{}{}
-					} else {
-						validPerms[ak] = struct{}{}
-					}
-				}
-			}
-			kRows.Close()
-		}
+		sessionIDs := make([]string, 0)
 		for rows.Next() {
 			var sid string
 			if rows.Scan(&sid) == nil {
+				sessionIDs = append(sessionIDs, sid)
+			}
+		}
+		rows.Close()
+		if len(sessionIDs) > 0 {
+			validPerms := make(map[int64]struct{})
+			kRows, kErr := s.pool.Query(ctx, `SELECT auth_key_id, perm_auth_key_id FROM mtproto_auth_keys`)
+			if kErr == nil {
+				for kRows.Next() {
+					var ak, pk int64
+					if kRows.Scan(&ak, &pk) == nil {
+						if pk != 0 {
+							validPerms[pk] = struct{}{}
+						} else {
+							validPerms[ak] = struct{}{}
+						}
+					}
+				}
+				kRows.Close()
+			}
+			for _, sid := range sessionIDs {
 				if permID, ok := parseMTSessionPermID(sid); ok {
 					if _, exists := validPerms[permID]; !exists {
 						stats.GhostMTSessions++

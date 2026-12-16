@@ -1554,11 +1554,22 @@ func (g *Gateway) handleMessagesDeleteTopicHistory(r *reqCtx) (bin.Encoder, bool
 	if err != nil || grp == nil {
 		return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 	}
-	topicID, aliases, _, matchedTopic := g.resolveTopicByTopMsgID(r.ctx, grp.GroupID, req.TopMsgID)
-	isCreator := matchedTopic != nil && matchedTopic.CreatorUID == me.UID
-	if !g.isGroupManager(r.ctx, grp, me) && !isCreator {
+	if !g.canAccessChannel(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup) {
+		return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
+	}
+	if !g.isFeatureAllowed(r.ctx, me, "allow_clear_history") {
+		return nil, true, tgerr.New(403, "HISTORY_CLEAR_DISABLED_BY_ADMIN")
+	}
+	if !g.hasGroupAdminRight(r.ctx, grp, me, "delete_messages") {
 		return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 	}
+	if !models.IsAdminRole(me.Role) {
+		settings, _ := g.store.GetSettings(r.ctx)
+		if !settings.Features.AllowMessageRecall || models.EffectiveAntiRecallMode(settings) == models.AntiRecallModeKeepWithNotice {
+			return nil, true, tgerr.New(403, "MESSAGE_DELETE_FORBIDDEN")
+		}
+	}
+	topicID, aliases, _, _ := g.resolveTopicByTopMsgID(r.ctx, grp.GroupID, req.TopMsgID)
 
 	deleted, err := g.store.DeleteForumTopicHistory(r.ctx, grp.GroupID, topicID, aliases)
 	if err != nil {

@@ -1941,20 +1941,26 @@ func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	now := time.Now().UTC()
-	out := make([]models.UserStory, 0)
+	candidates := make([]models.UserStory, 0)
 	for rows.Next() {
 		st, err := scanStoryRow(rows, now)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if !s.canViewerSeeStoryPG(ctx, &st, viewerUID, viewerIsAdmin) {
-			continue
-		}
-		out = append(out, st)
+		candidates = append(candidates, st)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	out := s.filterVisibleStoriesPG(ctx, candidates, viewerUID, viewerIsAdmin)
+	if out == nil {
+		out = make([]models.UserStory, 0)
+	}
+	return out, nil
 }
 
 func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUID string, includeExpired bool) ([]models.UserStory, error) {
@@ -1984,20 +1990,29 @@ func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUI
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	now := time.Now().UTC()
-	out := make([]models.UserStory, 0)
+	candidates := make([]models.UserStory, 0)
 	for rows.Next() {
 		st, err := scanStoryRow(rows, now)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if !isOwnerOrAdmin && !s.canViewerSeeStoryPG(ctx, &st, viewerUID, viewerIsAdmin) {
-			continue
-		}
-		out = append(out, st)
+		candidates = append(candidates, st)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if isOwnerOrAdmin {
+		return candidates, nil
+	}
+	out := s.filterVisibleStoriesPG(ctx, candidates, viewerUID, viewerIsAdmin)
+	if out == nil {
+		out = make([]models.UserStory, 0)
+	}
+	return out, nil
 }
 
 func (s *PostgresStore) GetStory(ctx context.Context, storyID string) (*models.UserStory, error) {

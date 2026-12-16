@@ -1296,6 +1296,8 @@ type MiniApp struct {
 	SortOrder         int                 `json:"sort_order"`
 	UseCompatProxy    bool                `json:"use_compat_proxy"`
 	AllowInsecureSSL  bool                `json:"allow_insecure_ssl"`
+	PinnedSSLSHA256   string              `json:"pinned_ssl_sha256"`
+	BotID             int64               `json:"bot_id"`
 	HostingMode       string              `json:"hosting_mode"`        // external_url | oss_static
 	RouteMode         string              `json:"route_mode"`          // enterprise_first | cdn_first | proxy_only
 	FallbackURL       string              `json:"fallback_url"`

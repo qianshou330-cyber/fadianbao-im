@@ -3,11 +3,15 @@ import {
   memo, useEffect, useMemo, useRef, useState,
 } from '../../lib/teact/teact';
 
+import { ApiMediaFormat } from '../../api/types';
+
+import * as mediaLoader from '../../util/mediaLoader';
 import {
   buildMediaCdnFallbackUrls,
   recordMediaCdnFailure,
   recordMediaCdnSuccess,
 } from '../../api/fadianbao/endpointRouter';
+
 import useBuffering from '../../hooks/useBuffering';
 import useLastCallback from '../../hooks/useLastCallback';
 import useSyncEffect from '../../hooks/useSyncEffect';
@@ -21,6 +25,7 @@ type OwnProps =
     ref?: ElementRef<HTMLVideoElement>;
     isPriority?: boolean;
     canPlay: boolean;
+    mediaHash?: string;
     children?: React.ReactNode;
     onReady?: NoneToVoidFunction;
     onBroken?: NoneToVoidFunction;
@@ -32,6 +37,7 @@ function OptimizedVideo({
   ref,
   isPriority,
   canPlay,
+  mediaHash,
   children,
   onReady,
   onBroken,
@@ -47,12 +53,16 @@ function OptimizedVideo({
 
   const [fallbackSrc, setFallbackSrc] = useState<string | undefined>();
   const triedSrcsRef = useRef<Set<string>>(new Set());
+  const blobFallbackAttemptedRef = useRef(false);
+  const fallbackSeqRef = useRef(0);
   const effectiveSrc = fallbackSrc || src;
 
   useEffect(() => {
+    fallbackSeqRef.current += 1;
+    blobFallbackAttemptedRef.current = false;
     setFallbackSrc(undefined);
     triedSrcsRef.current = new Set(src ? [src] : []);
-  }, [src]);
+  }, [src, mediaHash]);
 
   useEffect(() => {
     onEffectiveSrcChange?.(effectiveSrc);
@@ -68,6 +78,43 @@ function OptimizedVideo({
     }
   });
 
+  const triggerNextFallbackOrAuthBlob = useLastCallback((
+    failedUrl: string,
+    reason: string,
+    onFallbackExhausted?: () => void,
+  ): boolean => {
+    if (!failedUrl || !/^https?:\/\//i.test(failedUrl)) return false;
+    recordMediaCdnFailure(failedUrl, reason);
+    triedSrcsRef.current.add(failedUrl);
+    const candidates = buildMediaCdnFallbackUrls(src || failedUrl);
+    const nextUrl = candidates.find((cand) => !triedSrcsRef.current.has(cand));
+    if (nextUrl) {
+      triedSrcsRef.current.add(nextUrl);
+      setFallbackSrc(nextUrl);
+      return true;
+    }
+    const resolvedHash = mediaHash || mediaLoader.findMediaHashByUrl(src || failedUrl);
+    if (resolvedHash && !blobFallbackAttemptedRef.current) {
+      blobFallbackAttemptedRef.current = true;
+      const seq = fallbackSeqRef.current;
+      void mediaLoader.fetch(resolvedHash, ApiMediaFormat.BlobUrl)
+        .then((blobUrl) => {
+          if (fallbackSeqRef.current !== seq) return;
+          if (typeof blobUrl === 'string' && blobUrl && blobUrl !== failedUrl) {
+            setFallbackSrc(blobUrl);
+          } else {
+            onFallbackExhausted?.();
+          }
+        })
+        .catch(() => {
+          if (fallbackSeqRef.current !== seq) return;
+          onFallbackExhausted?.();
+        });
+      return true;
+    }
+    return false;
+  });
+
   // 9s first-frame load watchdog for direct HTTP/HTTPS <video> streams to auto-failover on silent drop
   useEffect(() => {
     isReadyRef.current = false;
@@ -79,17 +126,10 @@ function OptimizedVideo({
       if (isReadyRef.current || (video && video.readyState >= 2)) {
         return;
       }
-      recordMediaCdnFailure(effectiveSrc, 'video_first_frame_timeout');
-      triedSrcsRef.current.add(effectiveSrc);
-      const candidates = buildMediaCdnFallbackUrls(src || effectiveSrc);
-      const nextUrl = candidates.find((cand) => !triedSrcsRef.current.has(cand));
-      if (nextUrl) {
-        triedSrcsRef.current.add(nextUrl);
-        setFallbackSrc(nextUrl);
-      }
+      triggerNextFallbackOrAuthBlob(effectiveSrc, 'video_first_frame_timeout');
     }, 9000);
     return () => window.clearTimeout(timer);
-  }, [effectiveSrc, src, ref]);
+  }, [effectiveSrc, ref, triggerNextFallbackOrAuthBlob]);
 
   // This is only needed for browsers not allowing autoplay
   const { isBuffered, bufferingHandlers } = useBuffering(true, onTimeUpdate, onBroken);
@@ -127,16 +167,10 @@ function OptimizedVideo({
 
   const handleError = useLastCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
     const failedUrl = effectiveSrc || '';
-    if (failedUrl && /^https?:\/\//i.test(failedUrl)) {
-      recordMediaCdnFailure(failedUrl, 'video_playback_error');
-      triedSrcsRef.current.add(failedUrl);
-      const candidates = buildMediaCdnFallbackUrls(src || failedUrl);
-      const nextUrl = candidates.find((cand) => !triedSrcsRef.current.has(cand));
-      if (nextUrl) {
-        triedSrcsRef.current.add(nextUrl);
-        setFallbackSrc(nextUrl);
-        return;
-      }
+    if (triggerNextFallbackOrAuthBlob(failedUrl, 'video_playback_error', () => {
+      restProps.onError?.(e);
+    })) {
+      return;
     }
     restProps.onError?.(e);
   });

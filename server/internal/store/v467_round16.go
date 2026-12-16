@@ -583,11 +583,98 @@ func (s *PostgresStore) canViewerSeeStoryPG(ctx context.Context, st *models.User
 	return CanViewerSeeStoryWithPrefs(st, viewerUID, viewerIsAdmin, ownerHasViewer, false, ownerPrefsPtr)
 }
 
+// filterVisibleStoriesPG evaluates story visibility for a batch of candidate stories without nested pgxpool queries or N+1 lookups.
+func (s *PostgresStore) filterVisibleStoriesPG(ctx context.Context, candidates []models.UserStory, viewerUID string, viewerIsAdmin bool) []models.UserStory {
+	if len(candidates) == 0 || viewerUID == "" {
+		return nil
+	}
+	if viewerIsAdmin {
+		out := make([]models.UserStory, len(candidates))
+		copy(out, candidates)
+		return out
+	}
+	ownerSet := make(map[string]struct{})
+	for i := range candidates {
+		if candidates[i].UserUID != "" && candidates[i].UserUID != viewerUID {
+			ownerSet[candidates[i].UserUID] = struct{}{}
+		}
+	}
+	blockedOwners := make(map[string]bool)
+	contactOwners := make(map[string]bool)
+	ownerPrefs := make(map[string]models.UserStoryPreferences)
+	if len(ownerSet) > 0 {
+		owners := make([]string, 0, len(ownerSet))
+		for o := range ownerSet {
+			owners = append(owners, o)
+		}
+		if bRows, bErr := s.pool.Query(ctx, `SELECT user_uid FROM user_blocks WHERE target_uid = $1 AND user_uid = ANY($2)`, viewerUID, owners); bErr == nil {
+			for bRows.Next() {
+				var o string
+				if bRows.Scan(&o) == nil {
+					blockedOwners[o] = true
+				}
+			}
+			bRows.Close()
+		}
+		if cRows, cErr := s.pool.Query(ctx, `SELECT user_uid FROM friendships WHERE peer_uid = $1 AND user_uid = ANY($2)`, viewerUID, owners); cErr == nil {
+			for cRows.Next() {
+				var o string
+				if cRows.Scan(&o) == nil {
+					contactOwners[o] = true
+				}
+			}
+			cRows.Close()
+		}
+		if pRows, pErr := s.pool.Query(ctx, `
+			SELECT uid, COALESCE(close_friend_uids_json, '[]'), COALESCE(blocklist_uids_json, '[]'), COALESCE(hidden_owner_uids_json, '[]'), updated_at
+			FROM user_story_preferences
+			WHERE uid = ANY($1)
+		`, owners); pErr == nil {
+			for pRows.Next() {
+				var uidStr, closeJSON, blockJSON, hiddenJSON string
+				var upd time.Time
+				if pRows.Scan(&uidStr, &closeJSON, &blockJSON, &hiddenJSON, &upd) == nil {
+					ownerPrefs[uidStr] = cloneStoryPreferences(models.UserStoryPreferences{
+						UID:             uidStr,
+						CloseFriendUIDs: unmarshalStringSliceJSON(closeJSON),
+						BlocklistUIDs:   unmarshalStringSliceJSON(blockJSON),
+						HiddenOwnerUIDs: unmarshalStringSliceJSON(hiddenJSON),
+						UpdatedAt:       upd,
+					})
+				}
+			}
+			pRows.Close()
+		}
+	}
+
+	out := make([]models.UserStory, 0, len(candidates))
+	for i := range candidates {
+		st := &candidates[i]
+		if st.UserUID == viewerUID {
+			out = append(out, *st)
+			continue
+		}
+		if blockedOwners[st.UserUID] {
+			continue
+		}
+		var prefsPtr *models.UserStoryPreferences
+		if p, ok := ownerPrefs[st.UserUID]; ok {
+			cp := p
+			prefsPtr = &cp
+		}
+		if CanViewerSeeStoryWithPrefs(st, viewerUID, false, contactOwners[st.UserUID], false, prefsPtr) {
+			out = append(out, *st)
+		}
+	}
+	return out
+}
+
 func (s *PostgresStore) GetMediaFileByStorageKey(ctx context.Context, storageKey string) (*models.MediaFile, error) {
 	key := strings.TrimPrefix(strings.TrimSpace(storageKey), "/")
 	if key == "" {
 		return nil, ErrNotFound
 	}
+	slashKey := "/" + key
 	var mf models.MediaFile
 	err := s.pool.QueryRow(ctx, `
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, COALESCE(sha256,''), storage_key,
@@ -597,14 +684,14 @@ func (s *PostgresStore) GetMediaFileByStorageKey(ctx context.Context, storageKey
 		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
 		       duration_ms, created_at
 		FROM media_files
-		WHERE LTRIM(storage_key, '/') = $1
-		   OR LTRIM(COALESCE(transcoded_key,''), '/') = $1
-		   OR LTRIM(COALESCE(thumb_key,''), '/') = $1
-		   OR LTRIM(COALESCE(preview_key,''), '/') = $1
-		   OR LTRIM(COALESCE(poster_key,''), '/') = $1
+		WHERE storage_key IN ($1, $2)
+		   OR transcoded_key IN ($1, $2)
+		   OR thumb_key IN ($1, $2)
+		   OR preview_key IN ($1, $2)
+		   OR poster_key IN ($1, $2)
 		ORDER BY created_at DESC
 		LIMIT 1
-	`, key).Scan(
+	`, key, slashKey).Scan(
 		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
 		&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
 		&mf.ThumbSizeBytes, &mf.PreviewSizeBytes, &mf.PosterSizeBytes,
@@ -883,27 +970,31 @@ func (s *PostgresStore) ListUsersWithActiveStories(ctx context.Context, viewerUI
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	now := time.Now().UTC()
-	adminChecked := false
-	viewerIsAdmin := false
+	candidates := make([]models.UserStory, 0)
 	for rows.Next() {
 		st, scanErr := scanStoryRow(rows, now)
 		if scanErr != nil {
+			rows.Close()
 			return nil, scanErr
 		}
-		if _, already := out[st.UserUID]; already {
-			continue
-		}
-		if !adminChecked {
-			viewerIsAdmin = s.isUserAdminPG(ctx, viewerUID)
-			adminChecked = true
-		}
-		if s.canViewerSeeStoryPG(ctx, &st, viewerUID, viewerIsAdmin) {
+		candidates = append(candidates, st)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return nil, rErr
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return out, nil
+	}
+	viewerIsAdmin := s.isUserAdminPG(ctx, viewerUID)
+	for _, st := range s.filterVisibleStoriesPG(ctx, candidates, viewerUID, viewerIsAdmin) {
+		if _, already := out[st.UserUID]; !already {
 			out[st.UserUID] = st
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *PostgresStore) ListReadPeerStories(ctx context.Context, viewerUID string) (map[string]string, error) {
@@ -1019,8 +1110,8 @@ func (s *PostgresStore) ListRecalledMessagesPaginated(ctx context.Context, query
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
 	out := make([]models.AuditMessage, 0, limit)
+	dmUIDSet := make(map[string]struct{})
 	for rows.Next() {
 		var m models.AuditMessage
 		if err := rows.Scan(
@@ -1030,24 +1121,60 @@ func (s *PostgresStore) ListRecalledMessagesPaginated(ctx context.Context, query
 			&m.IsRecalled, &m.RecalledBy, &m.RecalledByNickname, &m.RecalledByUsername,
 			&m.RecalledAt, &m.CreatedAt,
 		); err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
 		if m.ChannelType == models.ChannelTypePerson && m.ChannelName == "" && strings.HasPrefix(m.ChannelID, "p:") {
 			parts := strings.Split(m.ChannelID, ":")
 			if len(parts) == 3 {
-				n1, n2 := parts[1], parts[2]
-				if u1, err := s.GetUserByUID(ctx, parts[1]); err == nil && u1 != nil && u1.Nickname != "" {
-					n1 = u1.Nickname
+				if parts[1] != "" {
+					dmUIDSet[parts[1]] = struct{}{}
 				}
-				if u2, err := s.GetUserByUID(ctx, parts[2]); err == nil && u2 != nil && u2.Nickname != "" {
-					n2 = u2.Nickname
+				if parts[2] != "" {
+					dmUIDSet[parts[2]] = struct{}{}
 				}
-				m.ChannelName = n1 + " ↔ " + n2
 			}
 		}
 		out = append(out, m)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	rows.Close()
+	if len(dmUIDSet) > 0 {
+		dmUIDs := make([]string, 0, len(dmUIDSet))
+		for u := range dmUIDSet {
+			dmUIDs = append(dmUIDs, u)
+		}
+		nickByUID := make(map[string]string, len(dmUIDs))
+		if uRows, uErr := s.pool.Query(ctx, `SELECT uid, COALESCE(nickname,'') FROM users WHERE uid = ANY($1)`, dmUIDs); uErr == nil {
+			for uRows.Next() {
+				var uidStr, nick string
+				if uRows.Scan(&uidStr, &nick) == nil && nick != "" {
+					nickByUID[uidStr] = nick
+				}
+			}
+			uRows.Close()
+		}
+		for i := range out {
+			m := &out[i]
+			if m.ChannelType == models.ChannelTypePerson && m.ChannelName == "" && strings.HasPrefix(m.ChannelID, "p:") {
+				parts := strings.Split(m.ChannelID, ":")
+				if len(parts) == 3 {
+					n1, n2 := parts[1], parts[2]
+					if nick := nickByUID[parts[1]]; nick != "" {
+						n1 = nick
+					}
+					if nick := nickByUID[parts[2]]; nick != "" {
+						n2 = nick
+					}
+					m.ChannelName = n1 + " ↔ " + n2
+				}
+			}
+		}
+	}
+	return out, total, nil
 }
 
 func (s *PostgresStore) ListAdminAuditLogsPaginated(ctx context.Context, query, action string, limit, offset int) ([]models.AdminAuditLog, int, error) {

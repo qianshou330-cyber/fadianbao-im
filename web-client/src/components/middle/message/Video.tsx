@@ -141,10 +141,12 @@ const Video = <T,>({
   const fullMediaData = localBlobUrl || mediaData;
   const [effectiveVideoSrc, setEffectiveVideoSrc] = useState<string | undefined>(fullMediaData);
   const triedVideoUrlsRef = useRef<Set<string>>(new Set());
+  const blobFallbackExhaustedRef = useRef(false);
 
   useEffect(() => {
     setEffectiveVideoSrc(fullMediaData);
     triedVideoUrlsRef.current = new Set(fullMediaData ? [fullMediaData] : []);
+    blobFallbackExhaustedRef.current = false;
   }, [fullMediaData]);
 
   const handleEffectiveSrcChange = useLastCallback((nextSrc?: string) => {
@@ -152,6 +154,10 @@ const Video = <T,>({
       triedVideoUrlsRef.current.add(nextSrc);
     }
     setEffectiveVideoSrc(nextSrc || fullMediaData);
+  });
+
+  const handleVideoFallbackExhausted = useLastCallback(() => {
+    blobFallbackExhaustedRef.current = true;
   });
 
   const [isPlayerReady, markPlayerReady] = useFlag();
@@ -168,7 +174,13 @@ const Video = <T,>({
     const currentUrl = videoRef.current?.currentSrc || effectiveVideoSrc || fullMediaData || '';
     if (!currentUrl || !/^https?:\/\//i.test(currentUrl)) return true;
     const candidates = buildMediaCdnFallbackUrls(fullMediaData || currentUrl);
-    return !candidates.some((cand) => cand !== currentUrl && !triedVideoUrlsRef.current.has(cand));
+    if (candidates.some((cand) => cand !== currentUrl && !triedVideoUrlsRef.current.has(cand))) {
+      return false;
+    }
+    if (fullMediaHash && !blobFallbackExhaustedRef.current) {
+      return false;
+    }
+    return true;
   });
 
   const isUnsupported = useUnsupportedMedia(
@@ -334,6 +346,7 @@ const Video = <T,>({
           <OptimizedVideo
             ref={videoRef}
             src={fullMediaData}
+            mediaHash={fullMediaHash}
             className="full-media"
             canPlay={canPlay && isIntersectingForPlaying && !isUnsupported}
             defaultMuted
@@ -343,6 +356,7 @@ const Video = <T,>({
             disablePictureInPicture
             draggable={!isProtected}
             onEffectiveSrcChange={handleEffectiveSrcChange}
+            onError={handleVideoFallbackExhausted}
             onTimeUpdate={handleTimeUpdate}
             onReady={markPlayerReady}
           />

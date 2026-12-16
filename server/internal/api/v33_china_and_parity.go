@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -459,7 +460,7 @@ func (s *Server) handleListGroupInviteImporters(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusNotFound, "邀请链接不存在或不属于该群组")
 		return
 	}
-	uses, err := s.store.ListGroupInviteUses(r.Context(), slug, 100)
+	uses, err := s.store.ListGroupInviteUses(r.Context(), gid, slug, 100)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1371,8 +1372,8 @@ func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request
 				writeErr(w, http.StatusForbidden, "不能封禁官方系统服务通知账号")
 				return
 			}
-			if targetUser.Role == models.RoleSuperAdmin && claims.Role != models.RoleSuperAdmin {
-				writeErr(w, http.StatusForbidden, "普通管理员无权封禁超级管理员")
+			if models.IsAdminRole(targetUser.Role) && claims.Role != models.RoleSuperAdmin {
+				writeErr(w, http.StatusForbidden, "普通管理员无权封禁管理员或超级管理员")
 				return
 			}
 		}
@@ -1644,7 +1645,63 @@ func parseGeminiTextResponse(raw []byte) (string, error) {
 	return out, nil
 }
 
+type translateDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func newTranslateHTTPClient(timeout time.Duration, dialFn translateDialFunc) *http.Client {
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+			if scheme != "http" && scheme != "https" {
+				return errors.New("disallowed redirect scheme")
+			}
+			return nil
+		},
+	}
+	if dialFn != nil {
+		client.Transport = &http.Transport{
+			DialContext:           dialFn,
+			ResponseHeaderTimeout: timeout,
+			DisableKeepAlives:     true,
+		}
+	}
+	return client
+}
+
+func sameURLOrigin(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	schemeA := strings.ToLower(ua.Scheme)
+	schemeB := strings.ToLower(ub.Scheme)
+	if schemeA != schemeB {
+		return false
+	}
+	normHost := func(u *url.URL) string {
+		h := strings.ToLower(u.Hostname())
+		p := u.Port()
+		if p == "" {
+			if strings.EqualFold(u.Scheme, "https") {
+				p = "443"
+			} else if strings.EqualFold(u.Scheme, "http") {
+				p = "80"
+			}
+		}
+		return net.JoinHostPort(h, p)
+	}
+	return normHost(ua) == normHost(ub)
+}
+
 func callGeminiGenerateContent(ctx context.Context, timeout time.Duration, apiURL, apiKey, model string, parts []map[string]any, temperature float64) (string, error) {
+	return callGeminiGenerateContentWithDialer(ctx, timeout, apiURL, apiKey, model, parts, temperature, nil)
+}
+
+func callGeminiGenerateContentWithDialer(ctx context.Context, timeout time.Duration, apiURL, apiKey, model string, parts []map[string]any, temperature float64, dialFn translateDialFunc) (string, error) {
 	endpoint := buildGeminiEndpoint(apiURL, model, apiKey)
 	reqBody, _ := json.Marshal(map[string]any{
 		"contents": []map[string]any{
@@ -1662,9 +1719,12 @@ func callGeminiGenerateContent(ctx context.Context, timeout time.Duration, apiUR
 		return "", fmt.Errorf("gemini request build failed")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: timeout}
+	client := newTranslateHTTPClient(timeout, dialFn)
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errProxySSRFBlocked) {
+			return "", errProxySSRFBlocked
+		}
 		// Never leak URL query string (which carries ?key=...) in error messages or logs!
 		return "", fmt.Errorf("gemini request transport error")
 	}
@@ -1742,6 +1802,10 @@ func translateWithMyMemory(ctx context.Context, text, targetLang string) (string
 }
 
 func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (string, error) {
+	return translateWithUpstreamWithDialer(ctx, apiURL, apiKey, model, text, targetLang, nil)
+}
+
+func translateWithUpstreamWithDialer(ctx context.Context, apiURL, apiKey, model, text, targetLang string, dialFn translateDialFunc) (string, error) {
 	u := strings.TrimRight(strings.TrimSpace(apiURL), "/")
 	if targetLang == "" {
 		targetLang = "zh-CN"
@@ -1754,16 +1818,16 @@ func translateWithUpstream(ctx context.Context, apiURL, apiKey, model, text, tar
 			tagHint = " Preserve all inline tags like <e0>...</e0> and placeholders like ⟦E0⟧ verbatim."
 		}
 		prompt := fmt.Sprintf("Translate the following text into %s.%s Output ONLY the translated text without quotes or explanations.\n\n%s", targetLang, tagHint, text)
-		return callGeminiGenerateContent(ctx, 10*time.Second, u, apiKey, model, []map[string]any{
+		return callGeminiGenerateContentWithDialer(ctx, 10*time.Second, u, apiKey, model, []map[string]any{
 			{"text": prompt},
-		}, 0.1)
+		}, 0.1, dialFn)
 	}
 
 	if u == "" {
 		return "", fmt.Errorf("upstream translate url not configured")
 	}
 
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := newTranslateHTTPClient(8*time.Second, dialFn)
 
 	// 2. OpenAI / DeepSeek Chat Completions compatible endpoint
 	if strings.Contains(u, "/chat/completions") || strings.Contains(u, "deepseek") || strings.Contains(u, "openai") {
@@ -1870,28 +1934,36 @@ func detectTranslateProviderName(apiURL, apiKey string) string {
 }
 
 func translateWithPipeline(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (translated, provider string, fallbackUsed bool, detail string) {
+	translated, provider, fallbackUsed, detail, _ = translateWithPipelineWithDialer(ctx, apiURL, apiKey, model, text, targetLang, nil)
+	return
+}
+
+func translateWithPipelineWithDialer(ctx context.Context, apiURL, apiKey, model, text, targetLang string, dialFn translateDialFunc) (translated, provider string, fallbackUsed bool, detail string, ssrfBlocked bool) {
 	wantUpstream := strings.TrimSpace(apiURL) != "" || isGeminiProvider(apiURL, apiKey)
 	if wantUpstream {
 		prov := detectTranslateProviderName(apiURL, apiKey)
-		res, err := translateWithUpstream(ctx, apiURL, apiKey, model, text, targetLang)
+		res, err := translateWithUpstreamWithDialer(ctx, apiURL, apiKey, model, text, targetLang, dialFn)
 		if err == nil && strings.TrimSpace(res) != "" {
-			return strings.TrimSpace(res), prov, false, "ok"
+			return strings.TrimSpace(res), prov, false, "ok", false
+		}
+		if errors.Is(err, errProxySSRFBlocked) {
+			return "", prov, false, "禁止访问内网或受限地址", true
 		}
 		if errors.Is(err, errGeminiGeoBlocked) {
 			if mm, ok := translateMyMemoryChunked(ctx, text, targetLang); ok && strings.TrimSpace(mm) != "" {
-				return strings.TrimSpace(mm), "mymemory", true, "Gemini 当前节点区域受限，已自动切换至公共翻译通道"
+				return strings.TrimSpace(mm), "mymemory", true, "Gemini 当前节点区域受限，已自动切换至公共翻译通道", false
 			}
 			fb, _ := translateWithBuiltin(text, targetLang)
-			return fb, "builtin", true, "Gemini 当前节点区域受限，已自动回退至内置离线翻译"
+			return fb, "builtin", true, "Gemini 当前节点区域受限，已自动回退至内置离线翻译", false
 		}
 		if err != nil {
 			detail = err.Error()
 		}
 		fb, _ := translateWithBuiltin(text, targetLang)
-		return fb, "builtin", true, detail
+		return fb, "builtin", true, detail, false
 	}
 	fb, _ := translateWithBuiltin(text, targetLang)
-	return fb, "builtin", false, "未配置外部翻译引擎，使用内置离线翻译"
+	return fb, "builtin", false, "未配置外部翻译引擎，使用内置离线翻译", false
 }
 
 func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) {
@@ -1913,13 +1985,36 @@ func (s *Server) handleAdminTestTranslate(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	apiURL := strings.TrimSpace(req.TranslateAPIURL)
+	reqURL := strings.TrimSpace(req.TranslateAPIURL)
+	savedURL := strings.TrimSpace(settings.TranslateAPIURL)
+	apiURL := reqURL
 	if apiURL == "" {
-		apiURL = strings.TrimSpace(settings.TranslateAPIURL)
+		apiURL = savedURL
 	}
+	if apiURL != "" {
+		parsed, pErr := url.Parse(apiURL)
+		if pErr != nil || parsed.Host == "" {
+			writeErr(w, http.StatusBadRequest, "无效的翻译接口地址")
+			return
+		}
+		scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+		if scheme != "http" && scheme != "https" {
+			writeErr(w, http.StatusBadRequest, "翻译接口地址仅支持 http:// 或 https://")
+			return
+		}
+		if !s.allowLocalProxyTargetsForTest.Load() && isSSRFBlockedHostname(parsed.Hostname()) {
+			writeErr(w, http.StatusBadRequest, "禁止访问内网或受限地址")
+			return
+		}
+	}
+	// P1-API-3: Never autofill stored TranslateAPIKey when testing a different custom origin!
 	apiKey := strings.TrimSpace(req.TranslateAPIKey)
 	if apiKey == "" || apiKey == "********" {
-		apiKey = strings.TrimSpace(settings.TranslateAPIKey)
+		if reqURL == "" || (savedURL != "" && sameURLOrigin(reqURL, savedURL)) {
+			apiKey = strings.TrimSpace(settings.TranslateAPIKey)
+		} else {
+			apiKey = ""
+		}
 	}
 	model := strings.TrimSpace(req.TranslateModel)
 	if model == "" {
@@ -1934,7 +2029,11 @@ func (s *Server) handleAdminTestTranslate(w http.ResponseWriter, r *http.Request
 		targetLang = "zh-CN"
 	}
 
-	translated, provider, fallbackUsed, detail := translateWithPipeline(r.Context(), apiURL, apiKey, model, sample, targetLang)
+	translated, provider, fallbackUsed, detail, ssrfBlocked := translateWithPipelineWithDialer(r.Context(), apiURL, apiKey, model, sample, targetLang, s.proxyDialContext)
+	if ssrfBlocked {
+		writeErr(w, http.StatusBadRequest, "禁止访问内网或受限地址")
+		return
+	}
 	// Ensure API key is NEVER echoed in detail or any response field.
 	if apiKey != "" && strings.Contains(detail, apiKey) {
 		detail = strings.ReplaceAll(detail, apiKey, "[REDACTED]")

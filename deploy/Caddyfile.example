@@ -2,12 +2,13 @@
 # 将 chat.yourdomain.com 替换为你的实际域名并配置 DNS A 记录指向本服务器
 
 chat.yourdomain.com {
-    # WuKongIM WebSocket 网关 -> 客户端填写 wss://chat.yourdomain.com/ws
-    handle_path /ws* {
-        reverse_proxy 127.0.0.1:5200
+    # 发电报 Go 业务后端原生 WebSocket (/ws) 与 MTProto-over-WSS (/mtproto-ws)
+    @ws path /ws /mtproto-ws
+    handle @ws {
+        reverse_proxy 127.0.0.1:8080
     }
 
-    # 发电报 Go 业务后端 REST API 与媒体/安装包下载
+    # 发电报 Go 业务后端 REST API、管理后台 (/admin/)、网页端及媒体/安装包下载
     handle {
         reverse_proxy 127.0.0.1:8080
     }

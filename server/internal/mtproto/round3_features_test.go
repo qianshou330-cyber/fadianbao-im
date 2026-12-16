@@ -703,6 +703,16 @@ func TestRound3TierAFeaturesA1A2A3A5(t *testing.T) {
 	u1, _ := st.GetUserByUsernameOrPhone(ctx, "test01")
 	u2, _ := st.GetUserByUsernameOrPhone(ctx, "test02")
 	sess1 := newTestLiveSession(u1.UID, 1031, 2031)
+	nowConfirmed := time.Now()
+	_ = st.CreateSession(ctx, &models.UserSession{
+		SessionID:     mtSessionIDForPermKey(1031),
+		UID:           u1.UID,
+		PermAuthKeyID: 1031,
+		Unconfirmed:   false,
+		ConfirmedAt:   &nowConfirmed,
+		CreatedAt:     nowConfirmed,
+	})
+	sess1.setDBSessionID(mtSessionIDForPermKey(1031))
 	sess2 := newTestLiveSession(u2.UID, 1032, 2032)
 
 	// Create group owned by u1 with u2 as member

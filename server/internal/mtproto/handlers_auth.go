@@ -142,13 +142,18 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		// P0-MTP-3: Unconfirmed (or missing/revoked) sessions MUST NOT export authorization to mint a fresh session.
+		curSess, _, cErr := g.requireConfirmedSession(r.ctx, r.session, u.UID, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN")
+		if cErr != nil {
+			return nil, true, cErr
+		}
 		rawTok := make([]byte, 24)
 		if _, err := rand.Read(rawTok); err != nil {
 			return nil, true, tgerr.New(500, "AUTH_EXPORT_FAILED")
 		}
 		tokKey := hex.EncodeToString(rawTok)
 		tgID := g.idMap.RegisterUser(u)
-		g.saveAuthExport(tokKey, u.UID, tgID)
+		g.saveAuthExport(tokKey, u.UID, tgID, curSess.Unconfirmed)
 		return &tg.AuthExportedAuthorization{
 			ID:    tgID,
 			Bytes: rawTok,
@@ -160,7 +165,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, err
 		}
 		tokKey := hex.EncodeToString(req.Bytes)
-		uid, expectedID, ok := g.consumeAuthExport(tokKey)
+		uid, expectedID, exportedUnconfirmed, ok := g.consumeAuthExport(tokKey)
 		if !ok || (req.ID != 0 && expectedID != 0 && req.ID != expectedID) {
 			return nil, true, tgerr.New(400, "AUTH_BYTES_INVALID")
 		}
@@ -175,6 +180,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 		}
 		g.bindSessionUser(r.ctx, r.session, u.UID)
+		if err := g.recordImportedAuthSession(r, u.UID, exportedUnconfirmed); err != nil {
+			g.bindSessionUser(r.ctx, r.session, "")
+			return nil, true, tgerr.New(500, "AUTH_SESSION_SAVE_FAILED")
+		}
 		return &tg.AuthAuthorization{
 			User: g.mapUser(r.ctx, u, u.UID, true),
 		}, true, nil
@@ -531,15 +540,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		var req tg.AuthResetAuthorizationsRequest
 		_ = req.Decode(r.buf)
-		_, _, _, _, _, _, keepSid := r.session.getClientMeta()
-		if keepSid == "" {
-			keepSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
-		}
-		// P0-6: Unconfirmed new sessions MUST NOT terminate older/confirmed devices!
-		if keepSid != "" {
-			if curSess, sErr := g.store.GetSessionByID(r.ctx, keepSid); sErr == nil && curSess != nil && curSess.Unconfirmed {
-				return nil, true, tgerr.New(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
-			}
+		// P0-6 / P0-MTP-3: Fail-closed — missing, revoked, or unconfirmed sessions MUST NOT terminate other devices!
+		_, keepSid, cErr := g.requireConfirmedSession(r.ctx, r.session, u.UID, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+		if cErr != nil {
+			return nil, true, cErr
 		}
 		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, keepSid)
 		if g.hub != nil {
@@ -625,15 +629,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err != nil {
 			return nil, true, err
 		}
-		// Security: an unconfirmed session MUST NOT authorize another device via QR login!
-		_, _, _, _, _, _, callerSID := r.session.getClientMeta()
-		if callerSID == "" {
-			callerSID = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
-		}
-		if callerSID != "" && g.store != nil {
-			if curSess, sErr := g.store.GetSessionByID(r.ctx, callerSID); sErr == nil && curSess != nil && curSess.Unconfirmed {
-				return nil, true, tgerr.New(406, "FRESH_ACCEPT_AUTHORISATION_FORBIDDEN")
-			}
+		// Security (P0-6 / P0-MTP-3): fail-closed — an unconfirmed or missing session MUST NOT authorize another device via QR login!
+		if _, _, cErr := g.requireConfirmedSession(r.ctx, r.session, me.UID, "FRESH_ACCEPT_AUTHORISATION_FORBIDDEN"); cErr != nil {
+			return nil, true, cErr
 		}
 		var req tg.AuthAcceptLoginTokenRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -889,24 +887,23 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
-		if curDBSid == "" {
-			curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
-		}
-		var curSess *models.UserSession
-		if curDBSid != "" {
-			curSess, _ = g.store.GetSessionByID(r.ctx, curDBSid)
-		}
+		curSess, curDBSid, sErr := g.currentSessionRecord(r.ctx, r.session, u.UID)
 		sessions, _ := g.store.ListSessions(r.ctx, u.UID)
 		for _, s := range sessions {
 			if s.RevokedAt != nil {
 				continue
 			}
 			if g.sessionHash(s.SessionID) == req.Hash {
-				// P0-6: Unconfirmed sessions MUST NOT kick older or confirmed devices!
-				if curSess != nil && curSess.Unconfirmed && s.SessionID != curSess.SessionID {
-					if !s.Unconfirmed || s.ConfirmedAt != nil || s.CreatedAt.Before(curSess.CreatedAt) {
+				// P0-6 / P0-MTP-3: Fail-closed — missing/invalid caller session cannot kick other devices;
+				// unconfirmed sessions may only kick themselves or newer unconfirmed sessions!
+				if s.SessionID != curDBSid {
+					if sErr != nil || curSess == nil || curSess.UID != u.UID || curSess.RevokedAt != nil {
 						return nil, true, tgerr.New(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+					}
+					if curSess.Unconfirmed {
+						if !s.Unconfirmed || s.ConfirmedAt != nil || s.CreatedAt.Before(curSess.CreatedAt) {
+							return nil, true, tgerr.New(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+						}
 					}
 				}
 				_ = g.store.RevokeSession(r.ctx, u.UID, s.SessionID)
@@ -929,15 +926,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, err
 		}
 		if req.Confirmed {
-			_, _, _, _, _, _, curDBSid := r.session.getClientMeta()
-			if curDBSid == "" {
-				curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(r.session.AuthKeyID64))
-			}
-			// P0-6: Reject confirmation from an unconfirmed session and reject self-confirmation!
-			if curDBSid != "" {
-				if curSess, sErr := g.store.GetSessionByID(r.ctx, curDBSid); sErr == nil && curSess != nil && curSess.Unconfirmed {
-					return nil, true, tgerr.New(406, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN")
-				}
+			// P0-6 / P0-MTP-3: Fail-closed — reject confirmation from missing, revoked, or unconfirmed sessions!
+			_, curDBSid, cErr := g.requireConfirmedSession(r.ctx, r.session, u.UID, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN")
+			if cErr != nil {
+				return nil, true, cErr
 			}
 			sessions, _ := g.store.ListSessions(r.ctx, u.UID)
 			for _, s := range sessions {
@@ -1201,6 +1193,75 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	return nil
 }
 
+func (g *Gateway) currentSessionRecord(ctx context.Context, sess *liveSession, uid string) (*models.UserSession, string, error) {
+	if sess == nil || g.store == nil {
+		return nil, "", errors.New("session not found")
+	}
+	_, _, _, _, _, _, curDBSid := sess.getClientMeta()
+	if curDBSid == "" {
+		curDBSid = mtSessionIDForPermKey(g.permKeyForAuthKey(sess.AuthKeyID64))
+	}
+	if curDBSid == "" {
+		return nil, "", errors.New("session not found")
+	}
+	rec, err := g.store.GetSessionByID(ctx, curDBSid)
+	if err != nil || rec == nil || rec.UID != uid || rec.RevokedAt != nil {
+		return nil, curDBSid, errors.New("session not found")
+	}
+	return rec, curDBSid, nil
+}
+
+func (g *Gateway) requireConfirmedSession(ctx context.Context, sess *liveSession, uid, errCode string) (*models.UserSession, string, error) {
+	rec, sid, err := g.currentSessionRecord(ctx, sess, uid)
+	if err != nil || rec == nil || rec.Unconfirmed {
+		return nil, sid, tgerr.New(406, errCode)
+	}
+	return rec, sid, nil
+}
+
+// recordImportedAuthSession persists a user_sessions row for cross-DC auth.importAuthorization so imported
+// auth keys never operate as ghost sessions outside P0-6 / session-revocation tracking (P0-MTP-3).
+func (g *Gateway) recordImportedAuthSession(r *reqCtx, uid string, unconfirmed bool) error {
+	if g.store == nil || r == nil || r.session == nil || uid == "" {
+		return nil
+	}
+	permKeyID := g.permKeyForAuthKey(r.session.AuthKeyID64)
+	if permKeyID == 0 {
+		permKeyID = r.session.AuthKeyID64
+	}
+	_, devModel, sysVer, appVer, plat, _, sid := r.session.getClientMeta()
+	if sid == "" {
+		sid = mtSessionIDForPermKey(permKeyID)
+		r.session.setDBSessionID(sid)
+	}
+	if devModel == "" {
+		devModel = "FaDianBao Client"
+	}
+	if plat == "" {
+		plat = "MTProto"
+	}
+	now := time.Now()
+	var confirmedAt *time.Time
+	if !unconfirmed {
+		c := now
+		confirmedAt = &c
+	}
+	return g.store.CreateSession(r.ctx, &models.UserSession{
+		SessionID:     sid,
+		UID:           uid,
+		DeviceName:    devModel,
+		Platform:      plat,
+		SystemVersion: sysVer,
+		AppVersion:    appVer,
+		IPAddr:        g.remoteIP(r),
+		PermAuthKeyID: permKeyID,
+		Unconfirmed:   unconfirmed,
+		ConfirmedAt:   confirmedAt,
+		CreatedAt:     now,
+		LastActiveAt:  now,
+	})
+}
+
 // handleBindTempAuthKey implements MTProto 2.0 PFS temporary-to-permanent auth key binding
 // (auth.bindTempAuthKey#cdd42a05). The inner payload is encrypted using MTProto v1 KDF
 // (crypto.KeysV1 + AES-256-IGE + SHA1 msg_key) under the permanent auth key.
@@ -1209,6 +1270,9 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 		log.Printf("[mtproto] bindTempAuthKey failed reason=nil_session_or_perm")
 		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
 	}
+	// P1-MTP-1: Refresh TTL for active unbound DH keys during PFS bind so long idle login screens never drop keys.
+	g.touchUnboundAuthKey(req.PermAuthKeyID)
+	g.touchUnboundAuthKey(r.session.AuthKeyID64)
 	enc := req.EncryptedMessage
 	// Wire format: perm_auth_key_id(8) + msg_key(16) + aes_ige_blocks(>=48, multiple of 16)
 	if len(enc) < 24+48 || (len(enc)-24)%aes.BlockSize != 0 {
@@ -1226,8 +1290,14 @@ func (g *Gateway) handleBindTempAuthKey(r *reqCtx, req *tg.AuthBindTempAuthKeyRe
 		return nil, true, tgerr.New(500, "INTERNAL")
 	}
 	if !ok || permEntry == nil {
-		log.Printf("[mtproto] bindTempAuthKey failed reason=perm_not_found perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
-		return nil, true, tgerr.New(400, "ENCRYPTED_MESSAGE_INVALID")
+		// P1-MTP-1: Structured rate-limited logging and non-logout 400 error code (TEMP_AUTH_KEY_EMPTY) so clients
+		// cleanly re-negotiate temp/perm DH binding instead of hitting a spurious permanent logout loop.
+		nowSec := time.Now().Unix()
+		lastSec := g.permNotFoundLogAt.Load()
+		if nowSec-lastSec >= 5 && g.permNotFoundLogAt.CompareAndSwap(lastSec, nowSec) {
+			log.Printf("[mtproto] bindTempAuthKey perm_not_found perm=%d temp=%d", req.PermAuthKeyID, r.session.AuthKeyID64)
+		}
+		return nil, true, tgerr.New(400, "TEMP_AUTH_KEY_EMPTY")
 	}
 
 	var msgKey bin.Int128

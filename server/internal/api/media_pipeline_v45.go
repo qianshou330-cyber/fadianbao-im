@@ -702,6 +702,10 @@ func TranscodeVoiceToOgg(ctx context.Context, mediaDir, blobBaseRel, absPath, mi
 	}
 	tCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	if !acquireMediaTranscodeSem(tCtx) {
+		return "", "", "", 0, "", false
+	}
+	defer releaseMediaTranscodeSem()
 	outRel := blobBaseRel + ".ogg"
 	outAbs := filepath.Join(mediaDir, filepath.FromSlash(outRel))
 	tmpOut := outAbs + ".opus." + randomHex(4) + ".ogg"
@@ -722,9 +726,6 @@ func TranscodeVoiceToOgg(ctx context.Context, mediaDir, blobBaseRel, absPath, mi
 	if err := os.Rename(tmpOut, outAbs); err != nil {
 		_ = os.Remove(tmpOut)
 		return "", "", "", 0, "", false
-	}
-	if outAbs != absPath {
-		_ = os.Remove(absPath)
 	}
 	shaHex, sz, shaErr := FileSHA256(outAbs)
 	if shaErr != nil || sz <= 0 {

@@ -254,6 +254,21 @@ func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 	hiddenOnly := r.URL.Query().Get("hidden") == "true" || r.URL.Query().Get("hidden") == "1"
 	includeHidden := r.URL.Query().Get("include_hidden") == "true" || r.URL.Query().Get("include_hidden") == "1"
 
+	viewer := s.viewerUser(r.Context(), claims)
+	avatarAllowedCache := make(map[string]bool)
+	canSeeAvatar := func(targetUID string) bool {
+		if targetUID == "" || targetUID == claims.UID || models.IsAdminRole(claims.Role) {
+			return true
+		}
+		if ok, cached := avatarAllowedCache[targetUID]; cached {
+			return ok
+		}
+		targetU, uErr := s.store.GetUserByUID(r.Context(), targetUID)
+		allowed := uErr == nil && targetU != nil && s.canViewUserProfilePhoto(r.Context(), viewer, targetU)
+		avatarAllowedCache[targetUID] = allowed
+		return allowed
+	}
+
 	filtered := make([]models.UserStory, 0, len(stories))
 	for i := range stories {
 		st := stories[i]
@@ -267,6 +282,9 @@ func (s *Server) handleListStoriesFeed(w http.ResponseWriter, r *http.Request) {
 		}
 		s.hydrateStoryForAPI(r.Context(), &st, settings)
 		sanitizeStoryForViewer(&st, claims.UID, claims.Role)
+		if !canSeeAvatar(st.UserUID) {
+			st.AvatarURL = ""
+		}
 		filtered = append(filtered, st)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -289,9 +307,18 @@ func (s *Server) handleListPeerStories(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	canSeePeerAvatar := true
+	if peerID != claims.UID && !models.IsAdminRole(claims.Role) {
+		viewer := s.viewerUser(r.Context(), claims)
+		targetU, uErr := s.store.GetUserByUID(r.Context(), peerID)
+		canSeePeerAvatar = uErr == nil && targetU != nil && s.canViewUserProfilePhoto(r.Context(), viewer, targetU)
+	}
 	for i := range stories {
 		s.hydrateStoryForAPI(r.Context(), &stories[i], settings)
 		sanitizeStoryForViewer(&stories[i], claims.UID, claims.Role)
+		if !canSeePeerAvatar {
+			stories[i].AvatarURL = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stories": stories})
 }
@@ -1020,7 +1047,16 @@ func (s *Server) handleListStoryViewers(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	viewer := s.viewerUser(r.Context(), claims)
+	isSysAdmin := models.IsAdminRole(claims.Role)
 	for i := range viewers {
+		if !isSysAdmin && viewers[i].UID != claims.UID {
+			targetU, uErr := s.store.GetUserByUID(r.Context(), viewers[i].UID)
+			if uErr != nil || targetU == nil || !s.canViewUserProfilePhoto(r.Context(), viewer, targetU) {
+				viewers[i].AvatarURL = ""
+				continue
+			}
+		}
 		viewers[i].AvatarURL = s.SignMediaURLIfLocal(viewers[i].AvatarURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"viewers": viewers, "count": len(viewers)})
@@ -1046,6 +1082,21 @@ func (s *Server) handleGetStoriesViews(w http.ResponseWriter, r *http.Request) {
 		ViewsCount     int                  `json:"views_count"`
 		ReactionsCount int                  `json:"reactions_count"`
 		RecentViewers  []models.StoryViewer `json:"recent_viewers,omitempty"`
+	}
+	viewer := s.viewerUser(r.Context(), claims)
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	avatarCache := make(map[string]bool)
+	canSeeViewerAvatar := func(targetUID string) bool {
+		if isSysAdmin || targetUID == "" || targetUID == claims.UID {
+			return true
+		}
+		if ok, cached := avatarCache[targetUID]; cached {
+			return ok
+		}
+		targetU, uErr := s.store.GetUserByUID(r.Context(), targetUID)
+		allowed := uErr == nil && targetU != nil && s.canViewUserProfilePhoto(r.Context(), viewer, targetU)
+		avatarCache[targetUID] = allowed
+		return allowed
 	}
 	out := make([]storyViewSummary, 0, len(parts))
 	for _, raw := range parts {
@@ -1073,9 +1124,13 @@ func (s *Server) handleGetStoriesViews(w http.ResponseWriter, r *http.Request) {
 			ViewsCount:     st.ViewsCount,
 			ReactionsCount: st.ReactionsCount,
 		}
-		if st.UserUID == claims.UID || models.IsAdminRole(claims.Role) {
+		if st.UserUID == claims.UID || isSysAdmin {
 			if viewers, vErr := s.store.ListStoryViewers(r.Context(), st.StoryID, 3); vErr == nil {
 				for i := range viewers {
+					if !canSeeViewerAvatar(viewers[i].UID) {
+						viewers[i].AvatarURL = ""
+						continue
+					}
 					viewers[i].AvatarURL = s.SignMediaURLIfLocal(viewers[i].AvatarURL)
 				}
 				item.RecentViewers = viewers

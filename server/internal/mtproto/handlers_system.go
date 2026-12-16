@@ -468,13 +468,17 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 
 	// Account / UI bootstrap RPCs invoked immediately by Telegram Desktop/Mobile after login
 	case tg.AccountGetNotifySettingsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountGetNotifySettingsRequest
 		_ = req.Decode(r.buf)
 		res := &tg.PeerNotifySettings{}
 		res.SetShowPreviews(true)
 		res.SetSilent(false)
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if me, err := g.store.GetUserByUID(r.ctx, uid); err == nil && me != nil {
+		if g.store != nil {
+			{
 				switch p := req.Peer.(type) {
 				case *tg.InputNotifyPeer:
 					if rp, err := g.resolveInputPeer(r.ctx, me, p.Peer); err == nil {
@@ -668,11 +672,15 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.AccountPrivacyRules{Rules: tgRules, Users: users}, true, nil
 
 	case tg.AccountGetGlobalPrivacySettingsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountGetGlobalPrivacySettingsRequest
 		_ = req.Decode(r.buf)
 		res := &tg.GlobalPrivacySettings{}
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if gp, err := g.store.GetUserGlobalPrivacy(r.ctx, uid); err == nil {
+		if g.store != nil {
+			if gp, err := g.store.GetUserGlobalPrivacy(r.ctx, me.UID); err == nil {
 				res.ArchiveAndMuteNewNoncontactPeers = gp.ShouldArchiveAndMuteNewNonContact
 				res.HideReadMarks = gp.ShouldHideReadMarks
 			}
@@ -717,11 +725,15 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.AccountAutoDownloadSettings{Low: ds, Medium: ds, High: ds}, true, nil
 
 	case tg.AccountGetAccountTTLRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.AccountGetAccountTTLRequest
 		_ = req.Decode(r.buf)
 		days := 365
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if d, err := g.store.GetAccountTTL(r.ctx, uid); err == nil && d > 0 {
+		if g.store != nil {
+			if d, err := g.store.GetAccountTTL(r.ctx, me.UID); err == nil && d > 0 {
 				days = d
 			}
 		}
@@ -759,6 +771,10 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.AccountUpdatePasswordSettingsRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		// P0-6 / P0-MTP-3: Fail-closed — unconfirmed or missing session MUST NOT change password or kick older devices!
+		if _, _, cErr := g.requireConfirmedSession(r.ctx, r.session, me.UID, "FRESH_CHANGE_AUTHORISATION_FORBIDDEN"); cErr != nil {
+			return nil, true, cErr
 		}
 		if req.NewSettings.Hint != "fdb-change-pw" {
 			return nil, true, tgerr.New(400, "PASSWORD_HASH_INVALID")
@@ -855,19 +871,23 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
 
 	case tg.MessagesGetDialogFiltersRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetDialogFiltersRequest
 		_ = req.Decode(r.buf)
 		filters := []tg.DialogFilterClass{&tg.DialogFilterDefault{}}
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
+		if g.store != nil {
 			inviteByFolder := map[string]bool{}
-			if invs, err := g.store.ListChatlistInvites(r.ctx, uid); err == nil {
+			if invs, err := g.store.ListChatlistInvites(r.ctx, me.UID); err == nil {
 				for _, inv := range invs {
 					if inv.FolderID != "" {
 						inviteByFolder[inv.FolderID] = true
 					}
 				}
 			}
-			if folders, err := g.store.ListFolders(r.ctx, uid); err == nil && len(folders) > 0 {
+			if folders, err := g.store.ListFolders(r.ctx, me.UID); err == nil && len(folders) > 0 {
 				sort.Slice(folders, func(i, j int) bool {
 					if folders[i].SortOrder != folders[j].SortOrder {
 						return folders[i].SortOrder < folders[j].SortOrder
@@ -877,10 +897,8 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				nextAutoID := 2
 				for _, f := range folders {
 					fid := nextAutoID
-					if strings.HasPrefix(f.ID, "tgf_") {
-						if parsed, err := strconv.Atoi(strings.TrimPrefix(f.ID, "tgf_")); err == nil && parsed >= 2 {
-							fid = parsed
-						}
+					if parsed, ok := parseMTProtoFolderID(f.ID, me.UID); ok {
+						fid = parsed
 					} else {
 						nextAutoID++
 					}
@@ -913,10 +931,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if req.ID < 2 {
 			return nil, true, tgerr.New(400, "FILTER_ID_INVALID")
 		}
-		folderID := "tgf_" + strconv.Itoa(req.ID)
+		folderID := mtprotoFolderID(me.UID, req.ID)
+		legacyFolderID := legacyMTProtoFolderID(req.ID)
 		flt, hasFilter := req.GetFilter()
 		if !hasFilter || flt == nil {
 			_ = g.store.DeleteFolder(r.ctx, me.UID, folderID)
+			_ = g.store.DeleteFolder(r.ctx, me.UID, legacyFolderID)
 			return &tg.BoolTrue{}, true, nil
 		}
 		var title, emoticon string
@@ -969,32 +989,47 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		metaBytes, _ := json.Marshal(meta)
 		filterJSON := string(metaBytes)
 		exists := false
+		targetID := folderID
 		sortOrder := req.ID
 		if folders, err := g.store.ListFolders(r.ctx, me.UID); err == nil {
 			for _, f := range folders {
 				if f.ID == folderID {
 					exists = true
+					targetID = f.ID
 					sortOrder = f.SortOrder
 					break
+				}
+				if f.ID == legacyFolderID && !exists {
+					exists = true
+					targetID = f.ID
+					sortOrder = f.SortOrder
 				}
 			}
 		}
 		if exists {
-			_ = g.store.UpdateFolder(r.ctx, me.UID, folderID, title, "", emoticon, sortOrder)
-			_ = g.store.UpdateFolderFilterJSON(r.ctx, me.UID, folderID, filterJSON)
+			if err := g.store.UpdateFolder(r.ctx, me.UID, targetID, title, "", emoticon, sortOrder); err != nil {
+				return nil, true, tgerr.New(500, "FILTER_UPDATE_FAILED")
+			}
+			if err := g.store.UpdateFolderFilterJSON(r.ctx, me.UID, targetID, filterJSON); err != nil {
+				return nil, true, tgerr.New(500, "FILTER_UPDATE_FAILED")
+			}
 		} else {
-			_ = g.store.CreateFolder(r.ctx, &models.Folder{
-				ID:         folderID,
+			if err := g.store.CreateFolder(r.ctx, &models.Folder{
+				ID:         targetID,
 				OwnerUID:   me.UID,
 				Name:       title,
 				IconName:   emoticon,
 				SortOrder:  sortOrder,
 				FilterJSON: filterJSON,
 				CreatedAt:  time.Now(),
-			})
+			}); err != nil {
+				return nil, true, tgerr.New(500, "FILTER_CREATE_FAILED")
+			}
 		}
 		items := g.inputPeersToFolderItems(r.ctx, me, includePeers)
-		_ = g.store.SetFolderItems(r.ctx, me.UID, folderID, items)
+		if err := g.store.SetFolderItems(r.ctx, me.UID, targetID, items); err != nil {
+			return nil, true, tgerr.New(500, "FILTER_ITEMS_SAVE_FAILED")
+		}
 		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesUpdateDialogFiltersOrderRequestTypeID:
@@ -1012,8 +1047,9 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			byID[f.ID] = f
 		}
 		for idx, fidNum := range req.Order {
-			fid := "tgf_" + strconv.Itoa(fidNum)
-			if f, ok := byID[fid]; ok {
+			if f, ok := byID[mtprotoFolderID(me.UID, fidNum)]; ok {
+				_ = g.store.UpdateFolder(r.ctx, me.UID, f.ID, f.Name, f.ColorHex, f.IconName, idx+1)
+			} else if f, ok := byID[legacyMTProtoFolderID(fidNum)]; ok {
 				_ = g.store.UpdateFolder(r.ctx, me.UID, f.ID, f.Name, f.ColorHex, f.IconName, idx+1)
 			}
 		}
@@ -1047,12 +1083,16 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return g.handleMessagesGetTopReactions(&tg.MessagesGetTopReactionsRequest{Limit: req.Limit, Hash: req.Hash}), true, nil
 
 	case tg.MessagesGetSavedReactionTagsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetSavedReactionTagsRequest
 		_ = req.Decode(r.buf)
 		var out []tg.SavedReactionTag
 		h := fnv.New64a()
-		if uid := r.session.getUserUID(); uid != "" && g.store != nil {
-			if tags, err := g.store.ListSavedReactionTags(r.ctx, uid); err == nil {
+		if g.store != nil {
+			if tags, err := g.store.ListSavedReactionTags(r.ctx, me.UID); err == nil {
 				for _, t := range tags {
 					var reaction tg.ReactionClass = &tg.ReactionEmoji{Emoticon: t.Emoji}
 					if strings.HasPrefix(t.Emoji, "custom:") {
@@ -1119,14 +1159,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}, true, nil
 
 	case tg.MessagesGetQuickRepliesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetQuickRepliesRequest
 		_ = req.Decode(r.buf)
-		uid := r.session.getUserUID()
-		if uid == "" || g.store == nil {
-			return &tg.MessagesQuickReplies{}, true, nil
-		}
-		me, err := g.store.GetUserByUID(r.ctx, uid)
-		if err != nil || me == nil {
+		if g.store == nil {
 			return &tg.MessagesQuickReplies{}, true, nil
 		}
 		if !g.isFeatureAllowed(r.ctx, me, "allow_quick_replies") {
@@ -1378,9 +1417,13 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return g.handleMessagesGetEmojiGroups(req.Hash), true, nil
 
 	case tg.MessagesGetDefaultHistoryTTLRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetDefaultHistoryTTLRequest
 		_ = req.Decode(r.buf)
-		return &tg.DefaultHistoryTTL{Period: g.effectiveDefaultHistoryTTL(r.ctx, r.session.getUserUID())}, true, nil
+		return &tg.DefaultHistoryTTL{Period: g.effectiveDefaultHistoryTTL(r.ctx, me.UID)}, true, nil
 
 	case tg.MessagesSetDefaultHistoryTTLRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -1448,6 +1491,10 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.LongVector{}, true, nil
 
 	case tg.StoriesGetPeerMaxIDsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.StoriesGetPeerMaxIDsRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -1457,34 +1504,30 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			peers = peers[:maxMTProtoBatchIDs]
 		}
 		elems := make([]tg.RecentStory, len(peers))
-		uid := r.session.getUserUID()
-		if uid != "" && g.store != nil {
-			me, _ := g.store.GetUserByUID(r.ctx, uid)
-			if me != nil && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
-				peerUIDs := make([]string, len(peers))
-				uniq := make([]string, 0, len(peers))
-				seen := make(map[string]struct{}, len(peers))
-				for i, p := range peers {
-					rp, err := g.resolveInputPeer(r.ctx, me, p)
-					if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+		if g.store != nil && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			peerUIDs := make([]string, len(peers))
+			uniq := make([]string, 0, len(peers))
+			seen := make(map[string]struct{}, len(peers))
+			for i, p := range peers {
+				rp, err := g.resolveInputPeer(r.ctx, me, p)
+				if err != nil || rp.ChannelType != models.ChannelTypePerson || rp.TargetID == "" {
+					continue
+				}
+				peerUIDs[i] = rp.TargetID
+				if _, dup := seen[rp.TargetID]; !dup {
+					seen[rp.TargetID] = struct{}{}
+					uniq = append(uniq, rp.TargetID)
+				}
+			}
+			if len(uniq) > 0 {
+				activeMap, _ := g.store.ListUsersWithActiveStories(r.ctx, me.UID, uniq)
+				for i, targetUID := range peerUIDs {
+					if targetUID == "" {
 						continue
 					}
-					peerUIDs[i] = rp.TargetID
-					if _, dup := seen[rp.TargetID]; !dup {
-						seen[rp.TargetID] = struct{}{}
-						uniq = append(uniq, rp.TargetID)
-					}
-				}
-				if len(uniq) > 0 {
-					activeMap, _ := g.store.ListUsersWithActiveStories(r.ctx, me.UID, uniq)
-					for i, targetUID := range peerUIDs {
-						if targetUID == "" {
-							continue
-						}
-						if st, ok := activeMap[targetUID]; ok && st.StoryID != "" {
-							if maxID := g.idMap.MsgID(st.StoryID); maxID > 0 {
-								elems[i].SetMaxID(maxID)
-							}
+					if st, ok := activeMap[targetUID]; ok && st.StoryID != "" {
+						if maxID := g.idMap.MsgID(st.StoryID); maxID > 0 {
+							elems[i].SetMaxID(maxID)
 						}
 					}
 				}
@@ -1574,27 +1617,28 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &res, true, nil
 
 	case tg.StoriesGetAllReadPeerStoriesRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.StoriesGetAllReadPeerStoriesRequest
 		_ = req.Decode(r.buf)
 		now := int(time.Now().Unix())
-		uid := r.session.getUserUID()
 		var upds []tg.UpdateClass
-		if uid != "" && g.store != nil {
-			if me, err := g.store.GetUserByUID(r.ctx, uid); err == nil && me != nil && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
-				readMap, _ := g.store.ListReadPeerStories(r.ctx, me.UID)
-				for ownerUID, maxStoryID := range readMap {
-					if ownerUID == "" || maxStoryID == "" {
-						continue
-					}
-					maxID := g.idMap.MsgID(maxStoryID)
-					if maxID <= 0 {
-						continue
-					}
-					upds = append(upds, &tg.UpdateReadStories{
-						Peer:  &tg.PeerUser{UserID: g.idMap.UserID(r.ctx, g.store, ownerUID)},
-						MaxID: maxID,
-					})
+		if g.store != nil && g.isFeatureAllowed(r.ctx, me, "allow_stories") {
+			readMap, _ := g.store.ListReadPeerStories(r.ctx, me.UID)
+			for ownerUID, maxStoryID := range readMap {
+				if ownerUID == "" || maxStoryID == "" {
+					continue
 				}
+				maxID := g.idMap.MsgID(maxStoryID)
+				if maxID <= 0 {
+					continue
+				}
+				upds = append(upds, &tg.UpdateReadStories{
+					Peer:  &tg.PeerUser{UserID: g.idMap.UserID(r.ctx, g.store, ownerUID)},
+					MaxID: maxID,
+				})
 			}
 		}
 		return &tg.Updates{Updates: upds, Date: now}, true, nil
@@ -1791,6 +1835,10 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 			if a.HostingMode == "oss_static" && a.CurrentPkgVersion > 0 {
 				hostedURL = g.resolveMiniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/hosted/", a.ID))
 			}
+			botID := a.BotID
+			if botID <= 0 {
+				botID = miniAppBotID(a.ID)
+			}
 			miniAppRouteEntries = append(miniAppRouteEntries, tg.JSONObjectValue{
 				Key: strconv.FormatInt(a.ID, 10),
 				Value: &tg.JSONObject{Value: []tg.JSONObjectValue{
@@ -1799,6 +1847,10 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 					{Key: "fallback_url", Value: &tg.JSONString{Value: g.resolveMiniAppSandboxURL(a.FallbackURL)}},
 					{Key: "route_mode", Value: &tg.JSONString{Value: routeMode}},
 					{Key: "hosted_url", Value: &tg.JSONString{Value: hostedURL}},
+					{Key: "pinned_ssl_sha256", Value: &tg.JSONString{Value: strings.ToLower(strings.TrimSpace(a.PinnedSSLSHA256))}},
+					{Key: "allow_insecure_ssl", Value: &tg.JSONBool{Value: a.AllowInsecureSSL}},
+					{Key: "bot_id", Value: &tg.JSONNumber{Value: float64(botID)}},
+					{Key: "bot_username", Value: &tg.JSONString{Value: strings.TrimSpace(a.BotUsername)}},
 				}},
 			})
 		}
@@ -2025,4 +2077,30 @@ func storeDefaultSettings() models.SystemSettings {
 		PrivateMessageRetentionDays: 30,
 		Features:                    models.DefaultFeatureFlags(),
 	}
+}
+
+func mtprotoFolderID(uid string, filterID int) string {
+	return "tgf_" + uid + "_" + strconv.Itoa(filterID)
+}
+
+func legacyMTProtoFolderID(filterID int) string {
+	return "tgf_" + strconv.Itoa(filterID)
+}
+
+func parseMTProtoFolderID(folderID, uid string) (int, bool) {
+	if uid != "" {
+		scopedPrefix := "tgf_" + uid + "_"
+		if strings.HasPrefix(folderID, scopedPrefix) {
+			if n, err := strconv.Atoi(strings.TrimPrefix(folderID, scopedPrefix)); err == nil && n >= 2 {
+				return n, true
+			}
+		}
+	}
+	if strings.HasPrefix(folderID, "tgf_") {
+		rest := strings.TrimPrefix(folderID, "tgf_")
+		if n, err := strconv.Atoi(rest); err == nil && n >= 2 {
+			return n, true
+		}
+	}
+	return 0, false
 }

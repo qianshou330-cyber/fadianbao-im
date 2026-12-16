@@ -95,14 +95,26 @@ func (m *MemoryStore) HasBoundMTProtoAuthKey(_ context.Context, uid string) (boo
 	return false, nil
 }
 
-func (m *MemoryStore) DeleteMTProtoKeysByPermID(_ context.Context, permAuthKeyID int64) error {
-	if permAuthKeyID == 0 {
+func (m *MemoryStore) DeleteMTProtoKeysByPermID(_ context.Context, permAuthKeyID int64, ownerUID string) error {
+	ownerUID = strings.TrimSpace(ownerUID)
+	if permAuthKeyID == 0 || ownerUID == "" {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	permOwns := false
+	if pk := m.mtprotoAuthKeys[permAuthKeyID]; pk != nil && pk.UserUID == ownerUID {
+		permOwns = true
+	}
 	for kid, k := range m.mtprotoAuthKeys {
-		if kid == permAuthKeyID || (k != nil && k.PermAuthKeyID == permAuthKeyID) {
+		if k == nil {
+			continue
+		}
+		if kid == permAuthKeyID && k.UserUID == ownerUID {
+			delete(m.mtprotoAuthKeys, kid)
+			continue
+		}
+		if k.PermAuthKeyID == permAuthKeyID && (k.UserUID == ownerUID || (k.UserUID == "" && permOwns)) {
 			delete(m.mtprotoAuthKeys, kid)
 		}
 	}
@@ -438,14 +450,19 @@ func (s *PostgresStore) HasBoundMTProtoAuthKey(ctx context.Context, uid string) 
 	return exists, err
 }
 
-func (s *PostgresStore) DeleteMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64) error {
-	if permAuthKeyID == 0 {
+func (s *PostgresStore) DeleteMTProtoKeysByPermID(ctx context.Context, permAuthKeyID int64, ownerUID string) error {
+	ownerUID = strings.TrimSpace(ownerUID)
+	if permAuthKeyID == 0 || ownerUID == "" {
 		return nil
 	}
 	_, err := s.pool.Exec(ctx, `
 		DELETE FROM mtproto_auth_keys
-		WHERE auth_key_id = $1 OR perm_auth_key_id = $1
-	`, permAuthKeyID)
+		WHERE (auth_key_id = $1 AND user_uid = $2)
+		   OR (perm_auth_key_id = $1 AND (
+		       user_uid = $2
+		       OR (user_uid = '' AND EXISTS (SELECT 1 FROM mtproto_auth_keys p WHERE p.auth_key_id = $1 AND p.user_uid = $2))
+		   ))
+	`, permAuthKeyID, ownerUID)
 	return err
 }
 
@@ -631,11 +648,11 @@ func (s *PostgresStore) PurgeLegacy777000WatchdogMessages(ctx context.Context) (
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var matched []models.AuditMessage
 	for rows.Next() {
 		var m models.AuditMessage
 		if err := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON, &m.CreatedAt, &m.TGMsgID); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		if isLegacy777000WatchdogPayload(m.PayloadJSON) {
@@ -643,8 +660,10 @@ func (s *PostgresStore) PurgeLegacy777000WatchdogMessages(ctx context.Context) (
 		}
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
 	if len(matched) == 0 {
 		return nil, nil
 	}

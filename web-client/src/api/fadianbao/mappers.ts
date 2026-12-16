@@ -1742,11 +1742,26 @@ export function mapGoAuditMessageToApiMessage(
       payload.reply_to_created_at || undefined,
       Number.isSafeInteger(rawReplyTgId) && rawReplyTgId > 0 ? rawReplyTgId : undefined,
     );
+    const rawQuoteText = !msg.is_recalled && typeof payload.reply_quote_text === 'string'
+      ? payload.reply_quote_text
+      : '';
+    const quoteEntities = rawQuoteText
+      ? serverEntitiesToApiEntities(payload.reply_quote_entities)
+      : undefined;
+    const rawQuoteOffset = Number(payload.reply_quote_offset || 0);
+    const quoteOffset = rawQuoteText && Number.isFinite(rawQuoteOffset) && rawQuoteOffset > 0
+      ? Math.floor(rawQuoteOffset)
+      : undefined;
     replyInfo = {
       type: 'message',
       replyToMsgId: replyNum,
       replyToTopId: msg.topic_id && groupId ? goTopicIdToTgId(groupId, msg.topic_id) : undefined,
       isForumTopic: msg.topic_id ? true : undefined,
+      ...(rawQuoteText ? {
+        isQuote: true as const,
+        quoteText: quoteEntities ? { text: rawQuoteText, entities: quoteEntities } : { text: rawQuoteText },
+        ...(quoteOffset !== undefined ? { quoteOffset } : {}),
+      } : {}),
     };
   } else if (msg.topic_id && groupId) {
     replyInfo = {

@@ -330,8 +330,13 @@ export default function AuditPage({ client }: { client: AdminApiClient }) {
         const offset = (msgPage - 1) * PAGE_SIZE;
         const res = await client.searchMessages(appliedMsgQuery, '', PAGE_SIZE, offset);
         if (seq !== reqSeqRef.current) return;
-        setMessages(res.messages || []);
-        setMsgTotal(res.total);
+        const list = res.messages || [];
+        const resolvedTotal = typeof res.total === 'number' ? res.total : res.offset + list.length;
+        setMessages(list);
+        setMsgTotal(resolvedTotal);
+        if (resolvedTotal > 0 && list.length === 0 && msgPage > 1 && offset >= resolvedTotal) {
+          setMsgPage(Math.max(1, Math.ceil(resolvedTotal / PAGE_SIZE)));
+        }
       }
     } catch (err) {
       if (seq !== reqSeqRef.current) return;

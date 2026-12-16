@@ -127,6 +127,7 @@ const EMPTY_FORM: UpsertMiniAppPayload = {
   sort_order: 100,
   use_compat_proxy: true,
   allow_insecure_ssl: false,
+  pinned_ssl_sha256: '',
   hosting_mode: 'external_url',
   route_mode: 'enterprise_first',
   fallback_url: '',
@@ -231,6 +232,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
       sort_order: Number(item.sort_order ?? 100),
       use_compat_proxy: item.use_compat_proxy !== false,
       allow_insecure_ssl: Boolean(item.allow_insecure_ssl),
+      pinned_ssl_sha256: item.pinned_ssl_sha256 || '',
       hosting_mode: normalizeHostingMode(item.hosting_mode),
       route_mode: normalizeRouteMode(item.route_mode, item.use_compat_proxy),
       fallback_url: item.fallback_url || '',
@@ -326,6 +328,15 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
       }
     }
 
+    const normalizedPinnedSha = String(form.pinned_ssl_sha256 || '')
+      .trim()
+      .replace(/[:\s-]+/g, '')
+      .toLowerCase();
+    if (normalizedPinnedSha && !/^[0-9a-f]{64}$/.test(normalizedPinnedSha)) {
+      setFormError('SSL 证书 SHA-256 指纹需为 64 位十六进制字符（或留空由服务端自动探测）');
+      return;
+    }
+
     const wsMaxConns = Math.max(1, Math.min(50000, Math.round(Number(form.ws_max_conns) || 500)));
     const monthlyQuotaGb = Math.max(1, Math.min(100000, Number(form.monthly_quota_gb) || 50));
 
@@ -345,6 +356,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
         sort_order: Number.isFinite(Number(form.sort_order)) ? Number(form.sort_order) : 100,
         use_compat_proxy: form.use_compat_proxy !== false,
         allow_insecure_ssl: Boolean(form.allow_insecure_ssl),
+        pinned_ssl_sha256: normalizedPinnedSha,
         hosting_mode: hostingMode,
         route_mode: routeMode,
         fallback_url: fallbackUrl,
@@ -797,6 +809,14 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-[11px] font-medium text-amber-300">
                             <ShieldAlert className="w-3 h-3" />
                             忽略证书
+                          </span>
+                        )}
+                        {app.pinned_ssl_sha256 && (
+                          <span
+                            title={`已钉扎叶子证书 SHA-256 指纹：${app.pinned_ssl_sha256}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-mono text-emerald-300"
+                          >
+                            SHA256:{app.pinned_ssl_sha256.slice(0, 10)}…
                           </span>
                         )}
                       </div>
@@ -1502,6 +1522,22 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                     </div>
                   </div>
                 </label>
+                <div className="pt-1 space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-300">
+                    SSL 证书钉扎指纹（`pinned_ssl_sha256`，可选）
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="miniapp-pinned-ssl-sha256"
+                    value={form.pinned_ssl_sha256 || ''}
+                    onChange={(e) => setForm((prev) => ({ ...prev, pinned_ssl_sha256: e.target.value }))}
+                    placeholder="64位 SHA-256 十六进制指纹（留空保存时若开启自签证书将由服务端自动探测填充）"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                  />
+                  <div className="text-[11px] text-slate-500 leading-relaxed">
+                    64位 SHA-256 证书指纹，留空保存时若开启自签证书将由服务端自动探测填充；原生端（Windows / iOS）将优先严格校验该指纹防止中间人劫持。
+                  </div>
+                </div>
               </div>
 
               {formError && (

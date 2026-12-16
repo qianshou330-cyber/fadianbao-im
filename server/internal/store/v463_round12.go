@@ -415,12 +415,12 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 		) OR EXISTS(
 			SELECT 1 FROM users u
 			WHERE (u.avatar_url LIKE $3 ESCAPE '\')
-			  AND (u.uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.blocked_uid = $2))
+			  AND (u.uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.target_uid = $2))
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_profile_photos pp
 			WHERE (pp.url LIKE $3 ESCAPE '\' OR pp.video_file_id = $1)
-			  AND (pp.user_uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.blocked_uid = $2))
+			  AND (pp.user_uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.target_uid = $2))
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM groups g
@@ -523,12 +523,13 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	if qErr != nil {
 		return false, qErr
 	}
-	defer rows.Close()
+	candStories := make([]models.UserStory, 0)
 	for rows.Next() {
 		var st models.UserStory
 		var allowJSON, blockJSON string
 		if sErr := rows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt,
 			&st.MediaFileID, &st.ThumbFileID, &st.MediaURL, &st.ThumbURL); sErr != nil {
+			rows.Close()
 			return false, sErr
 		}
 		if st.MediaFileID != fileID && st.ThumbFileID != fileID &&
@@ -538,11 +539,20 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 		}
 		st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
 		st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
-		if s.canViewerSeeStoryPG(ctx, &st, uid, false) {
+		candStories = append(candStories, st)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return false, rErr
+	}
+	rows.Close()
+	if len(candStories) > 0 {
+		visible := s.filterVisibleStoriesPG(ctx, candStories, uid, false)
+		if len(visible) > 0 {
 			return true, nil
 		}
 	}
-	return false, rows.Err()
+	return false, nil
 }
 
 func (s *PostgresStore) HasMTProtoFileID(ctx context.Context, fileID string) (bool, error) {

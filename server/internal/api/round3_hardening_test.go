@@ -109,6 +109,13 @@ func TestRound3PhoneNormalizationLogoutPasswordAndAdminMasking(t *testing.T) {
 	if regRR.Code != http.StatusOK {
 		t.Fatalf("register failed: %d %s", regRR.Code, regRR.Body.String())
 	}
+	var regResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(regRR.Body.Bytes(), &regResp)
+	if regResp.Token == "" {
+		t.Fatalf("empty token on register")
+	}
 
 	// Login with 0086 / 86 / spaced phone variants
 	for _, variant := range []string{"13912345678", "+8613912345678", "0086 139 1234 5678", "86-139-1234-5678"} {
@@ -121,7 +128,7 @@ func TestRound3PhoneNormalizationLogoutPasswordAndAdminMasking(t *testing.T) {
 		}
 	}
 
-	// Login to get token, change password with old_password, then logout
+	// Unconfirmed new device login MUST be rejected (403) when attempting to change password (P0-6 / P0-API-5).
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewBufferString(`{"username":"normuser","password":"OldPassword123"}`))
 	loginReq.Header.Set("Content-Type", "application/json")
 	loginRR := httptest.NewRecorder()
@@ -133,10 +140,19 @@ func TestRound3PhoneNormalizationLogoutPasswordAndAdminMasking(t *testing.T) {
 	if loginResp.Token == "" {
 		t.Fatalf("empty token on login")
 	}
+	unconfPwReq := httptest.NewRequest(http.MethodPost, "/api/v1/account/password", bytes.NewBufferString(`{"old_password":"OldPassword123","new_password":"NewPassword456"}`))
+	unconfPwReq.Header.Set("Content-Type", "application/json")
+	unconfPwReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	unconfPwRR := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unconfPwRR, unconfPwReq)
+	if unconfPwRR.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unconfirmed session password change, got %d %s", unconfPwRR.Code, unconfPwRR.Body.String())
+	}
 
+	// Confirmed original session changes password with old_password, then logs out cleanly.
 	pwReq := httptest.NewRequest(http.MethodPost, "/api/v1/account/password", bytes.NewBufferString(`{"old_password":"OldPassword123","new_password":"NewPassword456"}`))
 	pwReq.Header.Set("Content-Type", "application/json")
-	pwReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	pwReq.Header.Set("Authorization", "Bearer "+regResp.Token)
 	pwRR := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(pwRR, pwReq)
 	if pwRR.Code != http.StatusOK {
@@ -145,14 +161,14 @@ func TestRound3PhoneNormalizationLogoutPasswordAndAdminMasking(t *testing.T) {
 
 	// Logout MUST revoke current session so subsequent authenticated call gets 401
 	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
-	logoutReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	logoutReq.Header.Set("Authorization", "Bearer "+regResp.Token)
 	logoutRR := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(logoutRR, logoutReq)
 	if logoutRR.Code != http.StatusOK {
 		t.Fatalf("POST /api/v1/auth/logout failed: %d %s", logoutRR.Code, logoutRR.Body.String())
 	}
 	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-	meReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	meReq.Header.Set("Authorization", "Bearer "+regResp.Token)
 	meRR := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(meRR, meReq)
 	if meRR.Code != http.StatusUnauthorized {

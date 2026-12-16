@@ -472,12 +472,31 @@ function buildAndEmitLocalMessage(p: any): ApiMessage | undefined {
     ...(p?.contact ? { contact: p.contact } : {}),
   };
 
+  const rawLocalQuoteText = typeof p?.replyInfo?.quoteText?.text === 'string'
+    ? p.replyInfo.quoteText.text
+    : '';
+  const localQuoteEntities = rawLocalQuoteText && Array.isArray(p?.replyInfo?.quoteText?.entities)
+    && p.replyInfo.quoteText.entities.length > 0
+    ? p.replyInfo.quoteText.entities
+    : undefined;
+  const localQuoteOffset = rawLocalQuoteText
+    && typeof p?.replyInfo?.quoteOffset === 'number'
+    && p.replyInfo.quoteOffset > 0
+    ? Math.floor(p.replyInfo.quoteOffset)
+    : undefined;
   const replyInfo: ApiMessage['replyInfo'] = p?.replyInfo?.replyToMsgId
     ? {
       type: 'message',
       replyToMsgId: Number(p.replyInfo.replyToMsgId),
       replyToTopId: p.replyInfo.replyToTopId ? Number(p.replyInfo.replyToTopId) : undefined,
       isForumTopic: chat.isForum || undefined,
+      ...(rawLocalQuoteText ? {
+        isQuote: true as const,
+        quoteText: localQuoteEntities
+          ? { text: rawLocalQuoteText, entities: localQuoteEntities }
+          : { text: rawLocalQuoteText },
+        ...(localQuoteOffset !== undefined ? { quoteOffset: localQuoteOffset } : {}),
+      } : {}),
     }
     : undefined;
 
@@ -2572,16 +2591,25 @@ export async function dispatchFdbMethod(
         anti_recall_policy?: string;
         anti_recall_mode?: string;
       };
+      const handleGroupFetchErr = (err: unknown): {
+        messages?: GoAuditMessage[];
+        pins?: GoPinnedMessage[];
+        anti_recall_policy?: string;
+        anti_recall_mode?: string;
+      } => {
+        networkFailed = true;
+        if (groupId && err instanceof FdbApiError && (err.status === 403 || err.status === 404)) {
+          fdbClient.markGroupMembershipRevoked(groupId);
+        }
+        return { messages: [] };
+      };
       if (isAroundAnchor) {
         // Monotonic tg_msg_id around-anchor pagination (works even when jumping >200 messages away!)
         const aroundRes = await fdbClient.apiFetch<{
           messages?: GoAuditMessage[];
           anti_recall_policy?: string;
           anti_recall_mode?: string;
-        }>(`${baseHistoryUrl}&limit=${limit}&around_tg_msg_id=${Math.floor(offsetIdNum)}`).catch(() => {
-          networkFailed = true;
-          return { messages: [] as GoAuditMessage[] };
-        });
+        }>(`${baseHistoryUrl}&limit=${limit}&around_tg_msg_id=${Math.floor(offsetIdNum)}`).catch(handleGroupFetchErr);
         if ((aroundRes?.messages?.length || 0) > 0 || aroundAnchorDate <= 0) {
           res = aroundRes || { messages: [] };
         } else {
@@ -2590,10 +2618,7 @@ export async function dispatchFdbMethod(
           const [olderRes, newerRes] = await Promise.all([
             fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string }>(
               `${baseHistoryUrl}&limit=${limit}&before_ts=${aroundAnchorDate + 1}`,
-            ).catch((): { messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string } => {
-              networkFailed = true;
-              return { messages: [] };
-            }),
+            ).catch(handleGroupFetchErr),
             fdbClient.apiFetch<{ messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string }>(
               `${baseHistoryUrl}&limit=${halfLimit}&after_ts=${aroundAnchorDate}`,
             ).catch((): { messages?: GoAuditMessage[]; anti_recall_policy?: string; anti_recall_mode?: string } => ({
@@ -2624,10 +2649,7 @@ export async function dispatchFdbMethod(
           pins?: GoPinnedMessage[];
           anti_recall_policy?: string;
           anti_recall_mode?: string;
-        }>(endpoint).catch(() => {
-          networkFailed = true;
-          return { messages: [] as GoAuditMessage[] };
-        });
+        }>(endpoint).catch(handleGroupFetchErr);
       }
 
       if (res?.anti_recall_policy) {
@@ -2905,12 +2927,26 @@ export async function dispatchFdbMethod(
 
         // 2. Build payload (Text / Compressed Photo / Original Uncompressed File / Voice / Video / Sticker)
         const serverEntities = apiEntitiesToServerEntities(p?.entities);
+        const rawQuoteText = replyToGoMsgId && typeof p?.replyInfo?.quoteText?.text === 'string'
+          ? p.replyInfo.quoteText.text
+          : '';
+        const replyQuoteEntities = rawQuoteText
+          ? apiEntitiesToServerEntities(p?.replyInfo?.quoteText?.entities)
+          : [];
+        const replyQuoteOffset = rawQuoteText
+          && typeof p?.replyInfo?.quoteOffset === 'number'
+          && p.replyInfo.quoteOffset > 0
+          ? Math.floor(p.replyInfo.quoteOffset)
+          : undefined;
         const payload: Record<string, any> = {
           type: 1,
           text,
           ...(serverEntities.length > 0 ? { entities: serverEntities } : {}),
           ...(groupedId ? { grouped_id: groupedId } : {}),
           ...(replyToGoMsgId ? { reply_to_msg_id: replyToGoMsgId } : {}),
+          ...(rawQuoteText ? { reply_quote_text: rawQuoteText } : {}),
+          ...(rawQuoteText && replyQuoteEntities.length > 0 ? { reply_quote_entities: replyQuoteEntities } : {}),
+          ...(replyQuoteOffset !== undefined ? { reply_quote_offset: replyQuoteOffset } : {}),
         };
 
         if (!p?.noWebPage && fdbFeatureFlags.isAllowed('allow_link_preview')) {
@@ -3284,6 +3320,28 @@ export async function dispatchFdbMethod(
         console.warn('[FaDianBao] sendMessage failed:', err);
         fdbClient.recordDiagnosticError('sendMessage', String(err?.message || err || 'send_failed'));
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
+        const rawErrMsg = String(err?.message || '');
+        const revokedGroupId = tgIdToGoGroupId(chat.id);
+        if (
+          revokedGroupId
+          && err instanceof FdbApiError
+          && (
+            err.status === 404
+            || (
+              err.status === 403
+              && errCode !== 'USER_MUTED'
+              && errCode !== 'ACCOUNT_FROZEN'
+              && errCode !== 'ACCOUNT_BANNED'
+              && (
+                errCode === 'NOT_GROUP_MEMBER'
+                || errCode === 'GROUP_NOT_FOUND'
+                || /不在.*群|移出|踢出|已解散|非群成员|无权访问该群|not.*member|kicked|removed|group.*not.*found/i.test(rawErrMsg)
+              )
+            )
+          )
+        ) {
+          fdbClient.markGroupMembershipRevoked(revokedGroupId);
+        }
         const isPolicyRejection = errCode === 'USER_MUTED'
           || errCode === 'ACCOUNT_FROZEN'
           || errCode === 'ACCOUNT_BANNED'

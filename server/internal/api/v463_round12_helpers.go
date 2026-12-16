@@ -55,10 +55,10 @@ func normalizeMessageTextPayload(payload map[string]any) {
 }
 
 // isPublicMediaKind returns true for media kinds intentionally accessible to any authenticated
-// user (avatars, stickers, wallpapers, GIFs, miniapp assets, branding).
+// user (stickers, wallpapers, miniapp assets, branding). Avatars and GIFs go through CanUserAccessMediaFile.
 func isPublicMediaKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "avatar", "sticker", "wallpaper", "gif", "miniapp", "brand", "branding":
+	case "sticker", "wallpaper", "miniapp", "brand", "branding":
 		return true
 	default:
 		return false

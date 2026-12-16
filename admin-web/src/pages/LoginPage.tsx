@@ -18,6 +18,7 @@ export default function LoginPage({ onSuccess }: Props) {
   const [showServerInput, setShowServerInput] = useState(!isSameOriginHosted);
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [rememberLogin, setRememberLogin] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -31,7 +32,7 @@ export default function LoginPage({ onSuccess }: Props) {
     setLoading(true);
     try {
       const session = await AdminApiClient.login(apiBase.trim(), username.trim(), password);
-      onSuccess(session);
+      onSuccess({ ...session, remember: rememberLogin });
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录失败，请检查账号和密码');
     } finally {
@@ -100,6 +101,17 @@ export default function LoginPage({ onSuccess }: Props) {
               />
             </div>
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-400 select-none cursor-pointer">
+            <input
+              type="checkbox"
+              data-testid="admin-remember-login"
+              checked={rememberLogin}
+              onChange={(e) => setRememberLogin(e.target.checked)}
+              className="rounded border-slate-700 bg-slate-900 accent-sky-500"
+            />
+            <span>保持登录状态（未勾选时关闭标签页自动退出）</span>
+          </label>
 
           {error && (
             <div className="flex items-start gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">

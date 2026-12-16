@@ -62,7 +62,8 @@ type BroadcastChannelMessageResponse = {
   type: 'messageResponse';
   token: number;
   messageId: string;
-  response: any;
+  response?: any;
+  error?: { message: string; code?: number | string; hasErrorKey?: boolean };
 };
 
 type BroadcastChannelLocalDbUpdate = {
@@ -317,24 +318,49 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
         name, messageId, token, args, withCallback,
       } = data;
 
-      const argsWithCallback = (withCallback ? [...args, (...callbackArgs: any[]) => {
+      const forwardCallback = withCallback ? Object.assign((...callbackArgs: any[]) => {
         channel.postMessage({
           type: 'messageCallback',
           token,
           messageId,
           callbackArgs,
         });
-      }] : args) as MethodArgs<keyof Methods>;
+      }, { __masterMessageId: messageId }) : undefined;
+
+      const argsWithCallback = (forwardCallback ? [...args, forwardCallback] : args) as MethodArgs<keyof Methods>;
 
       (async () => {
-        const result = await (callApiLocal(name, ...argsWithCallback));
+        try {
+          const result = await (callApiLocal(name, ...argsWithCallback));
 
-        channel.postMessage({
-          type: 'messageResponse',
-          token,
-          messageId,
-          response: result,
-        });
+          try {
+            channel.postMessage({
+              type: 'messageResponse',
+              token,
+              messageId,
+              response: result,
+            });
+          } catch (cloneErr: any) {
+            channel.postMessage({
+              type: 'messageResponse',
+              token,
+              messageId,
+              error: {
+                message: cloneErr instanceof Error ? cloneErr.message : 'Uncloneable RPC response',
+              },
+            });
+          }
+        } catch (err: any) {
+          channel.postMessage({
+            type: 'messageResponse',
+            token,
+            messageId,
+            error: {
+              message: err instanceof Error ? err.message : String(err || 'API error'),
+              code: err?.status ?? err?.code,
+            },
+          });
+        }
       })();
 
       break;

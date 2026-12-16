@@ -274,6 +274,12 @@ func (s *Server) handleUnpinMessage(w http.ResponseWriter, r *http.Request) {
 	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, chID) {
 		return
 	}
+	if uint8(chTypeInt) == models.ChannelTypePerson && chID != "" && chID != claims.UID {
+		if s.store.IsBlocked(r.Context(), chID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, chID) {
+			writeErr(w, http.StatusForbidden, "已被对方拉黑或已拉黑对方，无法取消置顶")
+			return
+		}
+	}
 	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
 	prevMsgID := ""
 	if prev, err := s.store.GetPinnedMessage(r.Context(), key, uint8(chTypeInt)); err == nil && prev != nil {
@@ -880,6 +886,23 @@ func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	pollID := chi.URLParam(r, "pollID")
+	existing, err := s.store.GetPoll(r.Context(), pollID)
+	if err != nil || existing == nil {
+		writeErr(w, http.StatusNotFound, "poll not found")
+		return
+	}
+	if existing.ChannelID != "" && !s.canAccessChannel(r.Context(), claims, existing.ChannelID, existing.ChannelType) && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "无权访问该投票所在会话")
+		return
+	}
+	canClose := existing.CreatorUID == claims.UID || models.IsAdminRole(claims.Role)
+	if !canClose && existing.ChannelType == models.ChannelTypeGroup && existing.ChannelID != "" {
+		canClose = s.store.IsGroupAdminOrOwner(r.Context(), existing.ChannelID, claims.UID)
+	}
+	if !canClose {
+		writeErr(w, http.StatusForbidden, "仅投票发起人或管理员可结束投票")
+		return
+	}
 	poll, err := s.store.ClosePoll(r.Context(), pollID, claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())

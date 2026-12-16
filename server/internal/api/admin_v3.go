@@ -599,6 +599,7 @@ func (s *Server) handleAdminRemoveGroupMember(w http.ResponseWriter, r *http.Req
 	uid := chi.URLParam(r, "uid")
 	_ = s.store.RemoveGroupMember(r.Context(), gid, uid)
 	_ = s.store.AddGroupBan(r.Context(), gid, uid)
+	s.notifyGroupMemberRemoved(r.Context(), gid, uid, "kicked", "", false, nil)
 	s.hub.LeaveGroupOnline(uid, gid)
 	s.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, uid)
 	s.recordAdminAction(r, "remove_group_member", "group", gid, map[string]any{"uid": uid})
@@ -733,15 +734,25 @@ func (s *Server) handleAdminSearchMessages(w http.ResponseWriter, r *http.Reques
 	fromUID := r.URL.Query().Get("from_uid")
 	channelID := r.URL.Query().Get("channel_id")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
+	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	msgs, err := s.store.SearchAllMessages(r.Context(), q, fromUID, channelID, limit)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	msgs, total, err := s.store.SearchAllMessagesPaginated(r.Context(), q, fromUID, channelID, limit, offset)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	s.hydrateAuditMessagesMedia(r.Context(), msgs)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": msgs,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+	})
 }
 
 func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
@@ -869,4 +880,157 @@ func (s *Server) handleAdminDeleteSticker(w http.ResponseWriter, r *http.Request
 	s.recordAdminAction(r, "delete_sticker_pack", "sticker_pack", packID, nil)
 	s.broadcastStickerPackEvent("sticker_pack.deleted", packID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAdminPushStatus serves GET /api/v1/admin/push/status with zero secret values (R19-M2).
+func (s *Server) handleAdminPushStatus(w http.ResponseWriter, r *http.Request) {
+	counts, err := s.store.CountPushDeviceTokensByType(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	byType := make(map[string]int, len(counts))
+	totalTokens := 0
+	for tt, cnt := range counts {
+		byType[strconv.Itoa(tt)] = cnt
+		totalTokens += cnt
+	}
+	apnsAlertDevices := counts[apnsTokenTypeAlert]
+	apnsVoIPDevices := counts[apnsTokenTypeVoIP]
+	androidDevices := counts[2] + counts[7] + counts[13]
+	apnsEnabled := s.apnsSender != nil
+	apnsBundleID := strings.TrimSpace(s.cfg.APNSBundleID)
+	apnsSandbox := s.cfg.APNSSandbox
+	if s.apnsSender != nil {
+		apnsBundleID = s.apnsSender.bundleID
+		apnsSandbox = s.apnsSender.sandbox
+	}
+	androidEnabled := s.androidPushSender != nil
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apns_enabled":         apnsEnabled,
+		"apns_bundle_id":       apnsBundleID,
+		"apns_sandbox":         apnsSandbox,
+		"apns_alert_devices":   apnsAlertDevices,
+		"apns_voip_devices":    apnsVoIPDevices,
+		"webpush_enabled":      s.webPushEnabled(r.Context()),
+		"webpush_devices":      0,
+		"android_enabled":      androidEnabled,
+		"android_oem_enabled":  androidEnabled,
+		"android_devices":      androidDevices,
+		"token_counts_by_type": byType,
+		"total_tokens":         totalTokens,
+		"total_devices":        totalTokens,
+	})
+}
+
+// handleAdminPushTest serves POST /api/v1/admin/push/test to send a diagnostic test push (R19-M2).
+func (s *Server) handleAdminPushTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UID       string `json:"uid"`
+		TargetUID string `json:"target_uid"`
+		Username  string `json:"username"`
+		Title     string `json:"title"`
+		Body      string `json:"body"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	rawTarget := strings.TrimSpace(req.UID)
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.TargetUID)
+	}
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.Username)
+	}
+	if rawTarget == "" {
+		writeErr(w, http.StatusBadRequest, "目标账号不能为空")
+		return
+	}
+	targetUser, err := s.store.GetUserByUID(r.Context(), rawTarget)
+	if err != nil || targetUser == nil {
+		targetUser, err = s.store.GetUserByUsername(r.Context(), strings.TrimPrefix(rawTarget, "@"))
+	}
+	if err != nil || targetUser == nil {
+		writeErr(w, http.StatusNotFound, "目标用户不存在")
+		return
+	}
+	uid := targetUser.UID
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "发电报推送测试"
+	}
+	body := strings.TrimSpace(req.Body)
+	if body == "" {
+		body = "这是一条来自管理后台的测试通知"
+	}
+
+	userTokens, _ := s.store.ListPushDeviceTokens(r.Context(), uid)
+	registeredByType := map[string]int{}
+	for _, t := range userTokens {
+		k := strconv.Itoa(t.TokenType)
+		registeredByType[k]++
+	}
+
+	apnsAttempted := 0
+	apnsDelivered := 0
+	apnsErrors := make([]string, 0)
+	if s.apnsSender != nil {
+		recipientTGID := s.resolveTGUserID(r.Context(), uid)
+		unread, _ := s.store.CountUserTotalUnread(r.Context(), uid)
+		if unread <= 0 {
+			unread = 1
+		}
+		for _, tok := range userTokens {
+			if tok.TokenType != apnsTokenTypeAlert || strings.TrimSpace(tok.Token) == "" {
+				continue
+			}
+			apnsAttempted++
+			err := s.apnsSender.SendMessageAlertPush(r.Context(), tok.Token, tok.AppSandbox, APNSMessageAlert{
+				Title:         title,
+				Body:          body,
+				IsGroup:       false,
+				PeerTGID:      777000,
+				TGMsgID:       0,
+				RecipientTGID: recipientTGID,
+				Badge:         unread,
+				ThreadID:      "admin_test_push",
+			})
+			if err != nil {
+				apnsErrors = append(apnsErrors, err.Error())
+				var apnsErr *APNSError
+				if errors.As(err, &apnsErr) && apnsErr.ShouldRemoveToken() {
+					_ = s.store.DeletePushDeviceToken(r.Context(), uid, tok.TokenType, tok.Token)
+				}
+			} else {
+				apnsDelivered++
+			}
+		}
+	}
+
+	webPushAttempted := 0
+	if subs, subErr := s.store.ListWebPushSubscriptions(r.Context(), uid); subErr == nil && len(subs) > 0 {
+		webPushAttempted = len(subs)
+		if s.webPushEnabled(r.Context()) {
+			s.NotifyWebPushMessageWithOptions(r.Context(), "sys_777000", uid, models.ChannelTypePerson, title, body, false)
+		}
+	}
+
+	s.recordAdminAction(r, "test_push", "user", uid, map[string]any{
+		"apns_attempted":    apnsAttempted,
+		"apns_delivered":    apnsDelivered,
+		"webpush_attempted": webPushAttempted,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                        true,
+		"uid":                       uid,
+		"apns_enabled":              s.apnsSender != nil,
+		"apns_attempted":            apnsAttempted,
+		"apns_delivered":            apnsDelivered,
+		"apns_errors":               apnsErrors,
+		"webpush_enabled":           s.webPushEnabled(r.Context()),
+		"webpush_attempted":         webPushAttempted,
+		"android_oem_enabled":       s.androidPushSender != nil,
+		"registered_tokens_by_type": registeredByType,
+	})
 }

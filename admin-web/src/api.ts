@@ -333,6 +333,7 @@ export interface AdminMiniApp {
   sort_order: number;
   use_compat_proxy?: boolean;
   allow_insecure_ssl?: boolean;
+  pinned_ssl_sha256?: string;
   hosting_mode?: MiniAppHostingMode | string;
   route_mode?: MiniAppRouteMode | string;
   fallback_url?: string;
@@ -367,6 +368,7 @@ export interface UpsertMiniAppPayload {
   sort_order: number;
   use_compat_proxy: boolean;
   allow_insecure_ssl: boolean;
+  pinned_ssl_sha256?: string;
   hosting_mode?: MiniAppHostingMode;
   route_mode?: MiniAppRouteMode;
   fallback_url?: string;
@@ -853,22 +855,45 @@ export interface StoredAdminSession {
   apiBase: string;
   token: string;
   user: AdminUser;
+  remember?: boolean;
 }
 
 export function loadAdminSession(): StoredAdminSession | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as StoredAdminSession) : null;
+    const sessionRaw = sessionStorage.getItem(STORAGE_KEY);
+    if (sessionRaw) {
+      const parsed = JSON.parse(sessionRaw) as StoredAdminSession;
+      return parsed ? { ...parsed, remember: false } : null;
+    }
+    const localRaw = localStorage.getItem(STORAGE_KEY);
+    if (localRaw) {
+      const parsed = JSON.parse(localRaw) as StoredAdminSession;
+      return parsed ? { ...parsed, remember: true } : null;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-export function saveAdminSession(s: StoredAdminSession | null): void {
-  if (!s) {
-    localStorage.removeItem(STORAGE_KEY);
-  } else {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+export function saveAdminSession(s: StoredAdminSession | null, persist?: boolean): void {
+  try {
+    if (!s) {
+      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(STORAGE_KEY);
+      return;
+    }
+    const shouldPersist = persist ?? Boolean(s.remember);
+    const payload = JSON.stringify({ ...s, remember: shouldPersist });
+    if (shouldPersist) {
+      localStorage.setItem(STORAGE_KEY, payload);
+      sessionStorage.removeItem(STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(STORAGE_KEY, payload);
+      localStorage.removeItem(STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / private mode errors
   }
 }
 
@@ -1311,11 +1336,12 @@ export class AdminApiClient {
       offset?: number;
     }>('GET', `/api/v1/admin/messages/search?${qs.toString()}`);
     const list = res.messages || [];
+    const resolvedOffset = typeof res.offset === 'number' ? res.offset : offset;
     return {
       messages: list,
-      total: typeof res.total === 'number' ? res.total : list.length,
+      total: typeof res.total === 'number' ? res.total : resolvedOffset + list.length,
       limit: typeof res.limit === 'number' ? res.limit : limit,
-      offset: typeof res.offset === 'number' ? res.offset : offset,
+      offset: resolvedOffset,
     };
   }
 
@@ -1399,8 +1425,42 @@ export class AdminApiClient {
     }
   }
 
+  private isPresignedUrlExpired(parsed: URL, leewaySec = 60): boolean {
+    const rawExp = parsed.searchParams.get('exp') || parsed.searchParams.get('Expires');
+    if (!rawExp) return false;
+    const exp = Number(rawExp);
+    if (!Number.isFinite(exp) || exp <= 0) return true;
+    return exp <= Math.floor(Date.now() / 1000) + leewaySec;
+  }
+
+  private isProtectedApiMediaPath(pathname: string): boolean {
+    return pathname.startsWith('/api/v1/media/') || pathname.startsWith('/api/v1/admin/');
+  }
+
+  private toAuthenticatedApiMediaUrl(rawUrl: string): string | null {
+    try {
+      const parsed = new URL(rawUrl, window.location.origin);
+      if (!this.isProtectedApiMediaPath(parsed.pathname)) return null;
+      const apiOriginUrl = this.apiBase
+        ? new URL(this.apiBase, window.location.origin)
+        : new URL(window.location.origin);
+      parsed.protocol = apiOriginUrl.protocol;
+      parsed.host = apiOriginUrl.host;
+      parsed.searchParams.delete('sig');
+      parsed.searchParams.delete('exp');
+      parsed.searchParams.delete('Expires');
+      parsed.searchParams.delete('OSSAccessKeyId');
+      parsed.searchParams.delete('Signature');
+      parsed.searchParams.delete('token');
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Returns true if the resolved URL points to a JWT-protected media endpoint
+   * (including expired presigned URLs or CDN-hosted /api/v1/media/* URLs)
    * that should be fetched with an Authorization: Bearer header instead of a direct img/video src.
    */
   requiresBearerAuth(rawUrl?: string): boolean {
@@ -1408,14 +1468,17 @@ export class AdminApiClient {
     if (!resolved || resolved.startsWith('blob:') || resolved.startsWith('data:')) return false;
     try {
       const parsed = new URL(resolved, window.location.origin);
-      if (parsed.searchParams.has('sig')) {
+      if (!this.isProtectedApiMediaPath(parsed.pathname)) {
         return false;
       }
-      const apiOrigin = this.apiBase
-        ? new URL(this.apiBase, window.location.origin).origin
-        : window.location.origin;
-      const isApiPath = parsed.pathname.startsWith('/api/v1/media/') || parsed.pathname.startsWith('/api/v1/admin/');
-      return isApiPath && (parsed.origin === apiOrigin || parsed.origin === window.location.origin);
+      const hasSig = parsed.searchParams.has('sig') || parsed.searchParams.has('Signature');
+      if (hasSig) {
+        if (this.isPresignedUrlExpired(parsed, 60)) {
+          return true;
+        }
+        return false;
+      }
+      return true;
     } catch {
       return resolved.includes('/api/v1/media/');
     }
@@ -1423,6 +1486,7 @@ export class AdminApiClient {
 
   /**
    * Fetches protected media bytes via Authorization: Bearer header and returns the Blob.
+   * Strips expired presigned query parameters and rewrites CDN hostnames to the authenticated API origin.
    */
   async fetchAuthorizedBlob(
     rawUrl: string,
@@ -1432,11 +1496,45 @@ export class AdminApiClient {
     if (!resolved) {
       throw new Error('媒体地址为空');
     }
-    const headers: Record<string, string> = {};
-    if (this.token && this.requiresBearerAuth(resolved)) {
-      headers.Authorization = `Bearer ${this.token}`;
+
+    let fetchTarget = resolved;
+    let useBearer = false;
+    let bearerFallbackTarget: string | null = null;
+    try {
+      const parsed = new URL(resolved, window.location.origin);
+      if (this.isProtectedApiMediaPath(parsed.pathname)) {
+        bearerFallbackTarget = this.toAuthenticatedApiMediaUrl(resolved);
+        const hasSig = parsed.searchParams.has('sig') || parsed.searchParams.has('Signature');
+        const sigExpired = hasSig && this.isPresignedUrlExpired(parsed, 60);
+        const apiOrigin = this.apiBase
+          ? new URL(this.apiBase, window.location.origin).origin
+          : window.location.origin;
+        const isCdnOrForeignHost = parsed.origin !== apiOrigin && parsed.origin !== window.location.origin;
+        if (!hasSig || sigExpired || isCdnOrForeignHost) {
+          if (bearerFallbackTarget) {
+            fetchTarget = bearerFallbackTarget;
+          }
+          useBearer = true;
+        }
+      }
+    } catch {
+      useBearer = this.requiresBearerAuth(resolved);
     }
-    const res = await fetch(resolved, { method: 'GET', headers, signal });
+
+    const doFetch = async (target: string, withBearer: boolean) => {
+      const headers: Record<string, string> = {};
+      if (withBearer && this.token) {
+        headers.Authorization = `Bearer ${this.token}`;
+      }
+      return fetch(target, { method: 'GET', headers, signal });
+    };
+
+    let res = await doFetch(fetchTarget, useBearer);
+    if ((res.status === 401 || res.status === 403) && !useBearer && bearerFallbackTarget) {
+      res = await doFetch(bearerFallbackTarget, true);
+      useBearer = true;
+    }
+
     this.handleRefreshHeader(res);
     if (res.status === 401) {
       this.triggerUnauthorized();
@@ -2080,6 +2178,158 @@ export class AdminApiClient {
       ticket: res?.ticket,
     };
   }
+
+  async getPushStatus(): Promise<AdminPushStatus> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const res = await this.fetchWithTimeout(
+      this.url('/api/v1/admin/push/status'),
+      { method: 'GET', headers },
+      DEFAULT_REQUEST_TIMEOUT_MS,
+    );
+    this.handleRefreshHeader(res);
+    if (res.status === 401) {
+      this.triggerUnauthorized();
+      throw new Error('管理员会话已失效，请重新登录');
+    }
+    if (res.status === 404) {
+      return {
+        supported: false,
+        apns_enabled: false,
+        webpush_enabled: false,
+        android_enabled: false,
+        apns_sandbox: false,
+        apns_bundle_id: '',
+        apns_alert_devices: 0,
+        apns_voip_devices: 0,
+        webpush_devices: 0,
+        android_devices: 0,
+        total_devices: 0,
+      };
+    }
+    const text = await res.text();
+    const data = safeParseJsonObject(text);
+    if (!res.ok) {
+      throw new Error(formatHttpError(res.status, data, '获取推送状态失败'));
+    }
+    const apnsObj = (data.apns && typeof data.apns === 'object' ? data.apns : {}) as Record<string, unknown>;
+    const wpObj = (data.webpush && typeof data.webpush === 'object' ? data.webpush : {}) as Record<string, unknown>;
+    const andObj = (data.android && typeof data.android === 'object' ? data.android : {}) as Record<string, unknown>;
+    const countsObj = (
+      (data.device_counts && typeof data.device_counts === 'object' ? data.device_counts : undefined)
+      || (data.counts && typeof data.counts === 'object' ? data.counts : undefined)
+      || (data.devices && typeof data.devices === 'object' ? data.devices : undefined)
+      || {}
+    ) as Record<string, unknown>;
+    const toNum = (...vals: unknown[]): number => {
+      for (const v of vals) {
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+      }
+      return 0;
+    };
+    const apnsAlertDevices = toNum(
+      data.apns_alert_devices,
+      data.apns_devices,
+      apnsObj.alert_devices,
+      apnsObj.devices,
+      countsObj.apns_alert,
+      countsObj.apns,
+      countsObj.ios_alert,
+      countsObj['1'],
+    );
+    const apnsVoipDevices = toNum(
+      data.apns_voip_devices,
+      apnsObj.voip_devices,
+      countsObj.apns_voip,
+      countsObj.voip,
+      countsObj.ios_voip,
+      countsObj['9'],
+    );
+    const webpushDevices = toNum(
+      data.webpush_devices,
+      wpObj.devices,
+      wpObj.subscriptions,
+      countsObj.webpush,
+      countsObj.web_push,
+      countsObj['10'],
+    );
+    const androidDevices = toNum(
+      data.android_devices,
+      andObj.devices,
+      countsObj.android,
+      countsObj.fcm,
+      countsObj['2'],
+    );
+    const totalDevices = toNum(
+      data.total_devices,
+      countsObj.total,
+    ) || (apnsAlertDevices + apnsVoipDevices + webpushDevices + androidDevices);
+
+    return {
+      supported: true,
+      apns_enabled: Boolean(data.apns_enabled ?? apnsObj.enabled),
+      webpush_enabled: Boolean(data.webpush_enabled ?? wpObj.enabled),
+      android_enabled: Boolean(data.android_enabled ?? andObj.enabled),
+      apns_sandbox: Boolean(data.apns_sandbox ?? apnsObj.sandbox),
+      apns_bundle_id: String(data.apns_bundle_id ?? apnsObj.bundle_id ?? ''),
+      android_provider: String(data.android_provider ?? andObj.provider ?? ''),
+      apns_alert_devices: apnsAlertDevices,
+      apns_voip_devices: apnsVoipDevices,
+      webpush_devices: webpushDevices,
+      android_devices: androidDevices,
+      total_devices: totalDevices,
+      raw: data,
+    };
+  }
+
+  async sendTestPush(payload: {
+    target_uid?: string;
+    username?: string;
+    title?: string;
+    body?: string;
+  }): Promise<AdminPushTestResponse> {
+    const cleanUid = (payload.target_uid || '').trim();
+    const cleanUsername = (payload.username || '').trim();
+    return this.req<AdminPushTestResponse>(
+      'POST',
+      '/api/v1/admin/push/test',
+      {
+        ...(cleanUid ? { target_uid: cleanUid, uid: cleanUid } : {}),
+        ...(cleanUsername ? { username: cleanUsername } : {}),
+        title: (payload.title || '发电报推送测试').trim(),
+        body: (payload.body || '这是一条来自管理后台的锁屏推送连通性测试消息').trim(),
+      },
+      20000,
+    );
+  }
+}
+
+export interface AdminPushStatus {
+  supported: boolean;
+  apns_enabled: boolean;
+  webpush_enabled: boolean;
+  android_enabled: boolean;
+  apns_sandbox?: boolean;
+  apns_bundle_id?: string;
+  android_provider?: string;
+  apns_alert_devices: number;
+  apns_voip_devices: number;
+  webpush_devices: number;
+  android_devices: number;
+  total_devices: number;
+  raw?: Record<string, unknown>;
+}
+
+export interface AdminPushTestResponse {
+  ok?: boolean;
+  sent?: number;
+  failed?: number;
+  status?: string;
+  message?: string;
+  detail?: string;
+  results?: unknown[];
+  [key: string]: unknown;
 }
 
 export interface InspectorSummary {

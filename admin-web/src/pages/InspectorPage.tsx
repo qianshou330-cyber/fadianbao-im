@@ -202,6 +202,7 @@ export default function InspectorPage({
 
   const onSummaryChangeRef = React.useRef(onSummaryChange);
   onSummaryChangeRef.current = onSummaryChange;
+  const reqSeqRef = React.useRef(0);
 
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
@@ -209,6 +210,7 @@ export default function InspectorPage({
   }, []);
 
   const loadAll = useCallback(async (silent = false) => {
+    const seq = ++reqSeqRef.current;
     if (!silent) setLoading(true);
     try {
       const [sum, fRes, jRes] = await Promise.all([
@@ -216,21 +218,27 @@ export default function InspectorPage({
         client.listInspectorFindings({ status: statusFilter }),
         client.listInspectorJobs(30),
       ]);
+      if (seq !== reqSeqRef.current) return;
       setSummary(sum);
       setFindings(fRes.findings || []);
       setJobs(jRes.jobs || []);
       onSummaryChangeRef.current?.(sum);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       if (!silent) {
         showToast('err', `加载自动巡检数据失败：${err instanceof Error ? err.message : '未知错误'}`);
       }
     } finally {
+      if (seq !== reqSeqRef.current) return;
       if (!silent) setLoading(false);
     }
   }, [client, statusFilter, showToast]);
 
   useEffect(() => {
     void loadAll();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [loadAll]);
 
   const handleScanNow = async () => {

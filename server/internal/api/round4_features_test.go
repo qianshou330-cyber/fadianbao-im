@@ -233,6 +233,7 @@ func TestRound4GeminiTranslateGeoFallbackAndTranscribe(t *testing.T) {
 	defer func() { myMemoryTranslateBaseURL = origMM }()
 
 	// Configure Gemini via custom reverse-proxy URL (with trailing slash!) + dummy AQ.* key
+	srv.allowLocalProxyTargetsForTest.Store(true)
 	dummyKey := "AQ.dummy-unit-test-key-never-real"
 	sys, _ := st.GetSettings(ctx)
 	sys.TranslateAPIURL = mockGemini.URL + "/"

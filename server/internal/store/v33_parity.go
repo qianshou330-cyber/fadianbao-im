@@ -372,7 +372,7 @@ func (m *MemoryStore) RecordGroupInviteUse(_ context.Context, slug, groupID, use
 	return nil
 }
 
-func (m *MemoryStore) ListGroupInviteUses(_ context.Context, slug string, limit int) ([]models.GroupInviteUse, error) {
+func (m *MemoryStore) ListGroupInviteUses(_ context.Context, groupID, slug string, limit int) ([]models.GroupInviteUse, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if limit <= 0 || limit > 200 {
@@ -381,6 +381,9 @@ func (m *MemoryStore) ListGroupInviteUses(_ context.Context, slug string, limit 
 	uses := m.groupInviteUses[slug]
 	out := make([]models.GroupInviteUse, 0, len(uses))
 	for _, u := range uses {
+		if groupID != "" && u.GroupID != groupID {
+			continue
+		}
 		cp := u
 		if usr := m.users[u.UserUID]; usr != nil {
 			cp.Username = usr.Username
@@ -1219,7 +1222,7 @@ func (s *PostgresStore) RecordGroupInviteUse(ctx context.Context, slug, groupID,
 	return tx.Commit(ctx)
 }
 
-func (s *PostgresStore) ListGroupInviteUses(ctx context.Context, slug string, limit int) ([]models.GroupInviteUse, error) {
+func (s *PostgresStore) ListGroupInviteUses(ctx context.Context, groupID, slug string, limit int) ([]models.GroupInviteUse, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -1227,10 +1230,10 @@ func (s *PostgresStore) ListGroupInviteUses(ctx context.Context, slug string, li
 		SELECT iu.slug, iu.group_id, iu.user_uid, COALESCE(u.username,''), COALESCE(u.nickname,''), COALESCE(u.avatar_url,''), iu.joined_at
 		FROM group_invite_uses iu
 		LEFT JOIN users u ON u.uid = iu.user_uid
-		WHERE iu.slug = $1
+		WHERE iu.slug = $1 AND iu.group_id = $2
 		ORDER BY iu.joined_at DESC
-		LIMIT $2
-	`, slug, limit)
+		LIMIT $3
+	`, slug, groupID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1360,15 +1363,20 @@ func (s *PostgresStore) ListUserProfilePhotos(ctx context.Context, userUID strin
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := make([]models.UserProfilePhoto, 0)
 	for rows.Next() {
 		var p models.UserProfilePhoto
 		if err := rows.Scan(&p.PhotoID, &p.UserUID, &p.URL, &p.VideoFileID, &p.VideoStartTS, &p.VideoEmojiMarkup, &p.IsPrimary, &p.CreatedAt); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		out = append(out, p)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
 	if len(out) == 0 {
 		if u, err := s.GetUserByUID(ctx, userUID); err == nil && u != nil && (u.AvatarURL != "" || u.VideoFileID != "") {
 			out = append(out, models.UserProfilePhoto{
@@ -1382,7 +1390,7 @@ func (s *PostgresStore) ListUserProfilePhotos(ctx context.Context, userUID strin
 			})
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *PostgresStore) SetPrimaryProfilePhoto(ctx context.Context, userUID, photoID string) (string, error) {
