@@ -139,7 +139,9 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 		if st.ExpiresAt.Before(now) && !st.IsPinned && st.UserUID != uid {
 			continue
 		}
-		if st.MediaFileID == fileID || st.ThumbFileID == fileID || strings.Contains(st.MediaURL, fileID) || strings.Contains(st.ThumbURL, fileID) {
+		if st.MediaFileID == fileID || st.ThumbFileID == fileID ||
+			extractMediaFileIDFromStoreURL(st.MediaURL) == fileID ||
+			extractMediaFileIDFromStoreURL(st.ThumbURL) == fileID {
 			if m.canViewerSeeStoryLocked(st, uid, viewerIsAdmin) {
 				if st.NoForwards && st.UserUID != uid {
 					hasProtectedRef = true
@@ -157,7 +159,7 @@ func (m *MemoryStore) IsMediaFileProtectedForUser(_ context.Context, uid, fileID
 				continue
 			}
 			for _, it := range sp.Items {
-				if it.ID == fileID || strings.Contains(it.MediaURL, fileID) {
+				if strings.TrimSpace(it.ID) == fileID || extractMediaFileIDFromStoreURL(it.MediaURL) == fileID {
 					hasUnprotectedRef = true
 					break
 				}
@@ -380,19 +382,27 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 	}
 
 	// Inspect active/pinned stories referencing fileID visible to uid.
+	mediaURLLike := "%/api/v1/media/" + escapeLikePattern(fileID) + "%"
 	sRows, sErr := s.pool.Query(ctx, `
 		SELECT story_id, user_uid, privacy, COALESCE(allow_user_ids_json,'[]'), COALESCE(block_user_ids_json,'[]'),
-		       is_pinned, expires_at, COALESCE(noforwards, TRUE)
+		       is_pinned, expires_at, COALESCE(noforwards, TRUE),
+		       COALESCE(media_file_id,''), COALESCE(thumb_file_id,''), COALESCE(media_url,''), COALESCE(thumb_url,'')
 		FROM user_stories
-		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 OR thumb_url LIKE $2)
+		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 ESCAPE '\' OR thumb_url LIKE $2 ESCAPE '\')
 		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $3)
 		LIMIT 20
-	`, fileID, like, uid)
+	`, fileID, mediaURLLike, uid)
 	if sErr == nil {
 		for sRows.Next() {
 			var st models.UserStory
 			var allowJSON, blockJSON string
-			if scanErr := sRows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt, &st.NoForwards); scanErr == nil {
+			if scanErr := sRows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt, &st.NoForwards,
+				&st.MediaFileID, &st.ThumbFileID, &st.MediaURL, &st.ThumbURL); scanErr == nil {
+				if st.MediaFileID != fileID && st.ThumbFileID != fileID &&
+					extractMediaFileIDFromStoreURL(st.MediaURL) != fileID &&
+					extractMediaFileIDFromStoreURL(st.ThumbURL) != fileID {
+					continue
+				}
 				st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
 				st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
 				if s.canViewerSeeStoryPG(ctx, &st, uid, false) {
@@ -410,17 +420,23 @@ func (s *PostgresStore) IsMediaFileProtectedForUser(ctx context.Context, uid, fi
 		return false, nil
 	}
 
-	// Public or owned sticker packs remain reusable.
-	var inPublicPack bool
-	_ = s.pool.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM sticker_packs sp
-			WHERE (sp.is_public = TRUE OR sp.owner_uid = $1) AND sp.items_json LIKE $2
-			LIMIT 1
-		)
-	`, uid, like).Scan(&inPublicPack)
-	if inPublicPack {
-		return false, nil
+	// Public or owned sticker packs remain reusable only when items strictly reference fileID via id or /api/v1/media/<id>.
+	spRows, spErr := s.pool.Query(ctx, `
+		SELECT sp.items_json
+		FROM sticker_packs sp
+		WHERE (sp.is_public = TRUE OR sp.owner_uid = $1)
+		  AND sp.items_json LIKE $2 ESCAPE '\'
+		LIMIT 50
+	`, uid, like)
+	if spErr == nil {
+		for spRows.Next() {
+			var itemsJSON string
+			if scanErr := spRows.Scan(&itemsJSON); scanErr == nil && stickerPackItemsReferenceFileID(itemsJSON, fileID) {
+				spRows.Close()
+				return false, nil
+			}
+		}
+		spRows.Close()
 	}
 	return true, nil
 }

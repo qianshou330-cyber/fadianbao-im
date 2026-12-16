@@ -231,6 +231,16 @@ func (s *Server) authorizeMediaRef(ctx context.Context, claims *Claims, explicit
 		return nil, 0, ""
 	}
 	isAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	if fidExplicit != "" && ossKey != "" {
+		mfByKey, kErr := s.store.GetMediaFileByStorageKey(ctx, ossKey)
+		if kErr != nil || mfByKey == nil {
+			if !isAdmin {
+				return nil, http.StatusForbidden, "无权使用未知或无权限的对象存储链接"
+			}
+		} else if mfByKey.FileID != fidExplicit {
+			return nil, http.StatusForbidden, "媒体文件标识与对象存储链接不一致"
+		}
+	}
 	mf := s.resolveStoryMediaFile(ctx, fidExplicit, uTrim)
 	if mf == nil {
 		if !isAdmin {
@@ -278,8 +288,8 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 			}
 			return 0, ""
 		}
-		// Match bare file_id tokens (same shape accepted by store.extractMediaFileIDFromStoreURL / sticker_id / gif_id)
-		// ONLY when they resolve to an actual MediaFile in the store (so builtin sticker/gif IDs still pass).
+		// Match bare file_id tokens ONLY when they resolve to an actual MediaFile in the store
+		// (so builtin sticker/gif IDs still pass while preventing bare-token injection in URL fields).
 		if !strings.Contains(v, "/") && !strings.ContainsAny(v, " \t\r\n") && s.store != nil {
 			if mf, err := s.store.GetMediaFile(ctx, v); err == nil && mf != nil {
 				if _, code, msg := s.authorizeMediaRef(ctx, claims, v, ""); code != 0 {
@@ -312,20 +322,16 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 			if _, code, msg := s.authorizeMediaRef(ctx, claims, fid, rawURL); code != 0 {
 				return code, msg
 			}
-			if strings.TrimSpace(fid) == "" {
-				if code, msg := checkOptionalMediaTokenOrURL(rawURL); code != 0 {
-					return code, msg
-				}
+			if code, msg := checkOptionalMediaTokenOrURL(rawURL); code != 0 {
+				return code, msg
 			}
 		}
 		if strings.TrimSpace(mediaFID) != "" || strings.TrimSpace(mediaURL) != "" {
 			if _, code, msg := s.authorizeMediaRef(ctx, claims, mediaFID, mediaURL); code != 0 {
 				return code, msg
 			}
-			if strings.TrimSpace(mediaFID) == "" {
-				if code, msg := checkOptionalMediaTokenOrURL(mediaURL); code != 0 {
-					return code, msg
-				}
+			if code, msg := checkOptionalMediaTokenOrURL(mediaURL); code != 0 {
+				return code, msg
 			}
 		}
 		if strings.TrimSpace(videoFID) != "" {
@@ -337,10 +343,8 @@ func (s *Server) authorizePayloadMediaRefs(ctx context.Context, claims *Claims, 
 			if _, code, msg := s.authorizeMediaRef(ctx, claims, thumbFID, thumbURL); code != 0 {
 				return code, msg
 			}
-			if strings.TrimSpace(thumbFID) == "" {
-				if code, msg := checkOptionalMediaTokenOrURL(thumbURL); code != 0 {
-					return code, msg
-				}
+			if code, msg := checkOptionalMediaTokenOrURL(thumbURL); code != 0 {
+				return code, msg
 			}
 		}
 		for _, tok := range []string{stickerID, gifID} {

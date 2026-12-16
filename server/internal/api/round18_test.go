@@ -1102,3 +1102,129 @@ func TestRound18GatekeeperFixesP0AndP1(t *testing.T) {
 	}
 }
 
+func TestRound18GatekeeperReAuditP0AAndP0B(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	hub := wshub.NewHub(nil)
+	cfg := config.Config{
+		Port:             "0",
+		ClusterID:        "fdb-r18-p0ab",
+		JWTSecret:        "r18-gk-reaudit-secret-key-at-least-32-bytes!",
+		AdminUsername:    "superadmin",
+		AdminPassword:    "SuperAdmin123!",
+		DefaultRegMode:   models.RegModeOpen,
+		MediaDir:         t.TempDir(),
+		MediaCDNBaseURL:  "https://cdn.aiwl2027.com",
+		RateLimitEnabled: false,
+	}
+	srv := NewServer(cfg, st, hub)
+	if err := srv.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatalf("EnsureDefaultAdmin: %v", err)
+	}
+	h := srv.Handler()
+	superTok := loginTestToken(t, srv, "superadmin", "SuperAdmin123!")
+
+	alice, _ := createAndLoginUser(t, srv, superTok, "r18_p0ab_alice", "13818000601", "AliceP0AB")
+	bob, bobTok := createAndLoginUser(t, srv, superTok, "r18_p0ab_bob", "13818000602", "BobP0AB")
+
+	// Upload Bob's own legit file, Alice's private file, and Alice's protect_content group file.
+	bobOwnFID := "m_r18_bob_own_1"
+	privFID := "m_r18_alice_priv_1"
+	protFID := "m_r18_alice_prot_1"
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: bobOwnFID, UploaderUID: bob.UID, Kind: "image", MimeType: "image/jpeg",
+		StorageKey: "media/" + bobOwnFID + ".jpg", CreatedAt: time.Now(),
+	})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: privFID, UploaderUID: alice.UID, Kind: "image", MimeType: "image/jpeg",
+		StorageKey: "media/" + privFID + ".jpg", CreatedAt: time.Now(),
+	})
+	_ = st.SaveMediaFile(ctx, &models.MediaFile{
+		FileID: protFID, UploaderUID: alice.UID, Kind: "image", MimeType: "image/jpeg",
+		StorageKey: "media/" + protFID + ".jpg", CreatedAt: time.Now(),
+	})
+	protGrp := &models.Group{
+		GroupID: "g_r18_p0ab_prot", Name: "ProtGrp", Kind: models.GroupKindGroup,
+		OwnerUID: alice.UID, ProtectContent: true, MemberUIDs: []string{alice.UID, bob.UID}, CreatedAt: time.Now(),
+	}
+	_ = st.CreateGroup(ctx, protGrp)
+	_ = st.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID: "m_r18_p0ab_prot_seed", ChannelID: protGrp.GroupID, ChannelType: models.ChannelTypeGroup,
+		FromUID: alice.UID, MsgType: models.MsgTypeImage,
+		PayloadJSON: `{"type":2,"file_id":"` + protFID + `","url":"/api/v1/media/` + protFID + `"}`,
+		CreatedAt:   time.Now(),
+	})
+
+	// ==================== P0-A: paired own file_id + bare victim url / mismatched ossKey ====================
+	futureTS := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	for _, targetFID := range []string{privFID, protFID} {
+		pairedPayloads := []struct {
+			name    string
+			payload map[string]any
+		}{
+			{"file_id+bare url", map[string]any{"type": models.MsgTypeImage, "file_id": bobOwnFID, "url": targetFID}},
+			{"media_file_id+bare media_url", map[string]any{"type": models.MsgTypeImage, "media_file_id": bobOwnFID, "media_url": targetFID}},
+			{"thumb_file_id+bare thumb_url", map[string]any{"type": models.MsgTypeImage, "thumb_file_id": bobOwnFID, "thumb_url": targetFID}},
+			{"file_id+mismatched oss-media url", map[string]any{"type": models.MsgTypeImage, "file_id": bobOwnFID, "url": "/oss-media/media/" + targetFID + ".jpg"}},
+		}
+		for _, tc := range pairedPayloads {
+			// 1) /api/v1/messages/send
+			if rec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", bobTok, map[string]any{
+				"channel_id": bob.UID, "channel_type": 1, "payload": tc.payload,
+			}); rec.Code != http.StatusForbidden {
+				t.Fatalf("P0-A REGRESSION [send %s] target=%s: expected 403, got %d %s", tc.name, targetFID, rec.Code, rec.Body.String())
+			}
+			// 2) /api/v1/scheduled
+			if rec := doReq(t, h, http.MethodPost, "/api/v1/scheduled", bobTok, map[string]any{
+				"channel_id": bob.UID, "channel_type": 1, "send_at": futureTS, "payload": tc.payload,
+			}); rec.Code != http.StatusForbidden {
+				t.Fatalf("P0-A REGRESSION [scheduled %s] target=%s: expected 403, got %d %s", tc.name, targetFID, rec.Code, rec.Body.String())
+			}
+		}
+		// 3) /api/v1/messages/forward with paired own file_id + bare victim url/media_url
+		for _, field := range []string{"url", "media_url", "thumb_url"} {
+			if rec := doReq(t, h, http.MethodPost, "/api/v1/messages/forward", bobTok, map[string]any{
+				"targets":  []map[string]any{{"channel_id": bob.UID, "channel_type": 1}},
+				"messages": []map[string]any{{"msg_type": models.MsgTypeImage, "file_id": bobOwnFID, field: targetFID}},
+			}); rec.Code != http.StatusForbidden {
+				t.Fatalf("P0-A REGRESSION [forward file_id+%s] target=%s: expected 403, got %d %s", field, targetFID, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	// Verify privFID remains inaccessible and protFID remains protected for Bob.
+	if ok, _ := st.CanUserAccessMediaFile(ctx, bob.UID, privFID); ok {
+		t.Fatal("P0-A REGRESSION: Bob gained CanUserAccessMediaFile on Alice private file")
+	}
+	if prot, _ := st.IsMediaFileProtectedForUser(ctx, bob.UID, protFID); !prot {
+		t.Fatal("P0-A REGRESSION: Bob cleared IsMediaFileProtectedForUser on Alice protected file")
+	}
+
+	// ==================== P0-B: sticker pack emoji / external URL substring spoof ====================
+	for _, targetFID := range []string{privFID, protFID} {
+		rec := doReq(t, h, http.MethodPost, "/api/v1/stickers/packs", bobTok, map[string]any{
+			"title": "SpoofPack_" + targetFID,
+			"items": []map[string]any{
+				{"id": "st_ok_1", "emoji": targetFID, "media_url": "https://example.com/" + targetFID + ".webp"},
+			},
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("unexpected sticker pack status: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if ok, _ := st.CanUserAccessMediaFile(ctx, bob.UID, privFID); ok {
+		t.Fatal("P0-B REGRESSION: sticker pack emoji/external URL granted CanUserAccessMediaFile on private file")
+	}
+	if prot, _ := st.IsMediaFileProtectedForUser(ctx, bob.UID, protFID); !prot {
+		t.Fatal("P0-B REGRESSION: sticker pack emoji/external URL cleared IsMediaFileProtectedForUser on protected file")
+	}
+	if rec := doReq(t, h, http.MethodGet, "/api/v1/media/"+privFID, bobTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("P0-B REGRESSION: GET /api/v1/media/%s expected 403, got %d", privFID, rec.Code)
+	}
+	if rec := doReq(t, h, http.MethodPost, "/api/v1/account/wallpapers", bobTok, map[string]any{
+		"name": "exfil", "url": "/api/v1/media/" + protFID,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("P0-B REGRESSION: wallpaper re-sign on protected file expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+

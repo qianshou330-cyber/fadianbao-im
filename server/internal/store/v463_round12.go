@@ -55,6 +55,7 @@ func escapeLikePattern(s string) string {
 
 // extractMediaFileIDFromStoreURL extracts the exact <file_id> segment from a local /api/v1/media/<id> URL
 // (stripping trailing variant paths like /m, /x, /poster, /orig, /raw and query/fragment).
+// Non-/api/v1/media/ strings (including bare tokens or external URLs) return "" to prevent URL-field spoofing.
 func extractMediaFileIDFromStoreURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -67,10 +68,25 @@ func extractMediaFileIDFromStoreURL(raw string) string {
 		}
 		return strings.TrimSpace(rest)
 	}
-	if !strings.Contains(s, "/") && !strings.ContainsAny(s, " \t\r\n") {
-		return s
-	}
 	return ""
+}
+
+// stickerPackItemsReferenceFileID verifies that a sticker pack's JSON items strictly reference fileID
+// via item.id or a genuine /api/v1/media/<fileID> item.media_url (never via emoji or external URL substring).
+func stickerPackItemsReferenceFileID(itemsJSON, fileID string) bool {
+	if fileID == "" || !strings.Contains(itemsJSON, fileID) {
+		return false
+	}
+	var items []models.StickerItem
+	if err := json.Unmarshal([]byte(itemsJSON), &items); err != nil {
+		return false
+	}
+	for _, it := range items {
+		if strings.TrimSpace(it.ID) == fileID || extractMediaFileIDFromStoreURL(it.MediaURL) == fileID {
+			return true
+		}
+	}
+	return false
 }
 
 func mediaMapReferencesFileID(obj map[string]any, fileID string) bool {
@@ -414,10 +430,6 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 			  ))
 			LIMIT 1
 		) OR EXISTS(
-			SELECT 1 FROM sticker_packs sp
-			WHERE (sp.is_public = TRUE OR sp.owner_uid = $2) AND sp.items_json LIKE $4 ESCAPE '\'
-			LIMIT 1
-		) OR EXISTS(
 			SELECT 1 FROM user_saved_gifs sg
 			WHERE sg.user_uid = $2 AND (sg.gif_id = $1 OR sg.url LIKE $3 ESCAPE '\' OR sg.thumb_url LIKE $3 ESCAPE '\')
 			LIMIT 1
@@ -430,10 +442,39 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 			WHERE cp.user_uid = $2 AND cp.photo_url LIKE $3 ESCAPE '\'
 			LIMIT 1
 		)
-	`, fileID, uid, mediaURLLike, like).Scan(&allowed)
+	`, fileID, uid, mediaURLLike).Scan(&allowed)
 	if err != nil || allowed {
 		return allowed, err
 	}
+	// Check public or owned sticker packs by strictly parsing items_json (never trusting raw LIKE substring match
+	// on emoji or arbitrary external URLs).
+	spRows, spErr := s.pool.Query(ctx, `
+		SELECT sp.items_json
+		FROM sticker_packs sp
+		WHERE (sp.is_public = TRUE OR sp.owner_uid = $1)
+		  AND sp.items_json LIKE $2 ESCAPE '\'
+		LIMIT 50
+	`, uid, like)
+	if spErr != nil {
+		return false, spErr
+	}
+	for spRows.Next() {
+		var itemsJSON string
+		if sErr := spRows.Scan(&itemsJSON); sErr != nil {
+			spRows.Close()
+			return false, sErr
+		}
+		if stickerPackItemsReferenceFileID(itemsJSON, fileID) {
+			spRows.Close()
+			return true, nil
+		}
+	}
+	if rErr := spRows.Err(); rErr != nil {
+		spRows.Close()
+		return false, rErr
+	}
+	spRows.Close()
+
 	// Check non-text messages in channels user participates in, strictly verifying structured media fields in JSON.
 	msgRows, mErr := s.pool.Query(ctx, `
 		SELECT m.msg_type, m.payload_json
@@ -471,7 +512,9 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 
 	// Check active OR pinned stories referencing this media file with strict D4 privacy rules.
 	rows, qErr := s.pool.Query(ctx, `
-		SELECT story_id, user_uid, privacy, COALESCE(allow_user_ids_json,'[]'), COALESCE(block_user_ids_json,'[]'), is_pinned, expires_at
+		SELECT story_id, user_uid, privacy, COALESCE(allow_user_ids_json,'[]'), COALESCE(block_user_ids_json,'[]'),
+		       is_pinned, expires_at,
+		       COALESCE(media_file_id,''), COALESCE(thumb_file_id,''), COALESCE(media_url,''), COALESCE(thumb_url,'')
 		FROM user_stories
 		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 ESCAPE '\' OR thumb_url LIKE $2 ESCAPE '\')
 		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $3)
@@ -484,8 +527,14 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	for rows.Next() {
 		var st models.UserStory
 		var allowJSON, blockJSON string
-		if sErr := rows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt); sErr != nil {
+		if sErr := rows.Scan(&st.StoryID, &st.UserUID, &st.Privacy, &allowJSON, &blockJSON, &st.IsPinned, &st.ExpiresAt,
+			&st.MediaFileID, &st.ThumbFileID, &st.MediaURL, &st.ThumbURL); sErr != nil {
 			return false, sErr
+		}
+		if st.MediaFileID != fileID && st.ThumbFileID != fileID &&
+			extractMediaFileIDFromStoreURL(st.MediaURL) != fileID &&
+			extractMediaFileIDFromStoreURL(st.ThumbURL) != fileID {
+			continue
 		}
 		st.AllowUserIDs = unmarshalStringSliceJSON(allowJSON)
 		st.BlockUserIDs = unmarshalStringSliceJSON(blockJSON)
