@@ -3224,7 +3224,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	var needAsyncVideo bool
 
 	isVideoPreCheck := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
-	isImagePreCheck := !isVideoPreCheck && kindLower != "sticker" && (isGIFUpload || strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar")
+	isImagePreCheck := !isVideoPreCheck && (isGIFUpload || strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar" || kindLower == "sticker")
 	if isImagePreCheck && mimeLower != "image/svg+xml" {
 		if dimErr := ValidateImageFileDimensions(dstPath); errors.Is(dimErr, ErrImageTooLarge) {
 			safeCleanupOldMediaPath(r.Context(), s.store, storageKey, dstPath, "", "", fileID)

@@ -511,10 +511,43 @@ func validateImageConfigDims(w, h int) error {
 	return nil
 }
 
-// ValidateImageDimensions inspects image headers via image.DecodeConfig without allocating full pixel buffers.
+func parseWebPHeaderDims(raw []byte) (int, int, bool) {
+	if len(raw) < 30 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WEBP" {
+		return 0, 0, false
+	}
+	chunk := string(raw[12:16])
+	switch chunk {
+	case "VP8X":
+		// 24-bit little-endian (width-1) at bytes 24..26, (height-1) at bytes 27..29
+		w := 1 + (int(raw[24]) | (int(raw[25]) << 8) | (int(raw[26]) << 16))
+		h := 1 + (int(raw[27]) | (int(raw[28]) << 8) | (int(raw[29]) << 16))
+		return w, h, true
+	case "VP8 ":
+		// Lossy VP8 bitstream: frame start code 9d 01 2a at offset 23..25, 14-bit w/h at 26..29
+		if raw[23] == 0x9d && raw[24] == 0x01 && raw[25] == 0x2a {
+			w := int(uint16(raw[26])|uint16(raw[27])<<8) & 0x3fff
+			h := int(uint16(raw[28])|uint16(raw[29])<<8) & 0x3fff
+			return w, h, true
+		}
+	case "VP8L":
+		// Lossless VP8L signature byte 0x2f at offset 20, packed 14-bit (w-1)/(h-1) at 21..24
+		if raw[20] == 0x2f {
+			bits := uint32(raw[21]) | (uint32(raw[22]) << 8) | (uint32(raw[23]) << 16) | (uint32(raw[24]) << 24)
+			w := int(bits&0x3fff) + 1
+			h := int((bits>>14)&0x3fff) + 1
+			return w, h, true
+		}
+	}
+	return 0, 0, false
+}
+
+// ValidateImageDimensions inspects image headers via image.DecodeConfig (plus WebP RIFF headers) without allocating pixel buffers.
 func ValidateImageDimensions(raw []byte) error {
 	if len(raw) == 0 {
 		return nil
+	}
+	if w, h, ok := parseWebPHeaderDims(raw); ok {
+		return validateImageConfigDims(w, h)
 	}
 	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
 		return validateImageConfigDims(cfg.Width, cfg.Height)
@@ -522,13 +555,22 @@ func ValidateImageDimensions(raw []byte) error {
 	return nil
 }
 
-// ValidateImageFileDimensions inspects an image file's header via image.DecodeConfig before decoding.
+// ValidateImageFileDimensions inspects an image file's header via image.DecodeConfig (plus WebP RIFF headers) before decoding.
 func ValidateImageFileDimensions(srcPath string) error {
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
+	var head [32]byte
+	if n, rErr := io.ReadFull(f, head[:]); rErr == nil || n >= 30 {
+		if w, h, ok := parseWebPHeaderDims(head[:n]); ok {
+			return validateImageConfigDims(w, h)
+		}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil
+	}
 	if cfg, _, err := image.DecodeConfig(f); err == nil {
 		return validateImageConfigDims(cfg.Width, cfg.Height)
 	}
@@ -544,12 +586,17 @@ func runLimitedFFmpegOutput(cmd *exec.Cmd, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, ErrImageTooLarge
+	}
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return nil, readErr
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, ErrImageTooLarge
 	}
 	if waitErr != nil {
 		return nil, waitErr

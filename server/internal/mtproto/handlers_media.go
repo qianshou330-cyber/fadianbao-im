@@ -862,7 +862,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		var fastStartReady bool
 
 		isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
-		if (kind == "gif" || ((kind == "image" || kind == "avatar") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
+		isImageMime := strings.HasPrefix(strings.ToLower(mimeType), "image/") && !strings.EqualFold(mimeType, "image/svg+xml")
+		if (isImageMime || kind == "gif" || ((kind == "image" || kind == "avatar" || kind == "sticker") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
 			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) {
 				_ = os.Remove(fullPath)
 				return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
@@ -1073,7 +1074,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	var fastStartReady bool
 
 	isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
-	if (kind == "gif" || ((kind == "image" || kind == "avatar") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
+	isImageMime := strings.HasPrefix(strings.ToLower(mimeType), "image/") && !strings.EqualFold(mimeType, "image/svg+xml")
+	if (isImageMime || kind == "gif" || ((kind == "image" || kind == "avatar" || kind == "sticker") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
 		if dimErr := api.ValidateImageDimensions(assembled); errors.Is(dimErr, api.ErrImageTooLarge) {
 			return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
 		}

@@ -596,6 +596,8 @@ class FdbClient {
     });
   }
 
+  private peerProfileRefreshTimers = new Map<string, number>();
+
   private scheduleMeRefresh() {
     if (!this.token) return;
     if (this.meRefreshTimer) window.clearTimeout(this.meRefreshTimer);
@@ -603,6 +605,38 @@ class FdbClient {
       this.meRefreshTimer = undefined;
       void this.refreshCurrentUserMe();
     }, 350);
+  }
+
+  private schedulePeerProfileRefresh(uid: string) {
+    if (!this.token || !uid) return;
+    const prev = this.peerProfileRefreshTimers.get(uid);
+    if (prev) window.clearTimeout(prev);
+    const timer = window.setTimeout(() => {
+      this.peerProfileRefreshTimers.delete(uid);
+      void this.refreshPeerUserProfile(uid);
+    }, 200);
+    this.peerProfileRefreshTimers.set(uid, timer);
+  }
+
+  private async refreshPeerUserProfile(uid: string): Promise<void> {
+    if (!this.token || !uid) return;
+    try {
+      const resp = await this.apiFetch<any>(`/api/v1/users/${encodeURIComponent(uid)}`);
+      const fresh: GoUser | undefined = resp?.user || (resp?.uid ? resp : undefined);
+      if (fresh?.uid) {
+        this.syncUserProfile({
+          ...fresh,
+          avatar_url: fresh.avatar_url || '',
+          avatar_photo_id: fresh.avatar_photo_id || '',
+          avatar_video_url: fresh.avatar_video_url || '',
+          video_file_id: fresh.video_file_id || '',
+          has_video_avatar: Boolean(fresh.has_video_avatar),
+          video_start_ts: fresh.video_start_ts ?? fresh.avatar_video_start_ts ?? 0,
+        });
+      }
+    } catch {
+      // Ignore transient network errors or 403/404 for deleted/blocked peers
+    }
   }
 
   public async refreshCurrentUserMe(): Promise<boolean> {
@@ -2136,6 +2170,8 @@ class FdbClient {
           this.syncUserProfile(u);
           if (this.currentUser && u.uid === this.currentUser.uid) {
             this.scheduleMeRefresh();
+          } else if (this.usersByUid.has(u.uid) || evt.payload?.avatar_updated) {
+            this.schedulePeerProfileRefresh(u.uid);
           }
         }
         break;

@@ -245,8 +245,14 @@ func (g *Gateway) avatarStrippedThumb(ctx context.Context, mf *models.MediaFile)
 		if !ok {
 			continue
 		}
+		if st, sErr := os.Stat(absPath); sErr != nil || st.IsDir() || st.Size() <= 0 || st.Size() > 32<<20 {
+			continue
+		}
 		raw, err := os.ReadFile(absPath)
 		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if api.ValidateImageDimensions(raw) != nil {
 			continue
 		}
 		img, _, err := image.Decode(bytes.NewReader(raw))

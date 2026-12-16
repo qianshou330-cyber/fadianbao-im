@@ -1021,8 +1021,13 @@ func (s *Server) handleAdminPushTest(w http.ResponseWriter, r *http.Request) {
 		"apns_delivered":    apnsDelivered,
 		"webpush_attempted": webPushAttempted,
 	})
+	summaryMsg := fmt.Sprintf("测试推送已执行：APNs 尝试 %d / 成功 %d，WebPush 尝试 %d（已登记设备 %d）", apnsAttempted, apnsDelivered, webPushAttempted, len(userTokens))
+	if s.apnsSender == nil {
+		summaryMsg += "；当前未配置 APNs .p8 私钥"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                        true,
+		"message":                   summaryMsg,
 		"uid":                       uid,
 		"apns_enabled":              s.apnsSender != nil,
 		"apns_attempted":            apnsAttempted,
