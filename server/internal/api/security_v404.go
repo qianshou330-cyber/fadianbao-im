@@ -395,8 +395,8 @@ func (s *Server) handleJoinPublicGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "您已被移出该群组，无法重新加入")
 		return
 	}
-	if strings.TrimSpace(g.PublicUsername) == "" && g.Kind != models.GroupKindChannel && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "私密群组需要通过邀请链接加入")
+	if strings.TrimSpace(g.PublicUsername) == "" && !models.IsAdminRole(claims.Role) {
+		writeErr(w, http.StatusForbidden, "私密群组或频道需要通过邀请链接加入")
 		return
 	}
 	if g.JoinRequestRequired && !models.IsAdminRole(claims.Role) {

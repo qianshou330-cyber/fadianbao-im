@@ -1834,7 +1834,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 			}
 			hostedURL := ""
 			if a.HostingMode == "oss_static" && a.CurrentPkgVersion > 0 {
-				hostedURL = g.resolveMiniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/hosted/", a.ID))
+				hostedURL = g.resolveMiniAppSandboxURL(fmt.Sprintf("/api/v1/mini-apps/%d/hosted/v%d/index.html", a.ID, a.CurrentPkgVersion))
 			}
 			botID := a.BotID
 			if botID <= 0 {

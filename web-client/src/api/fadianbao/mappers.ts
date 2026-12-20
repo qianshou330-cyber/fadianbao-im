@@ -476,43 +476,58 @@ export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | u
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const out: ApiMessageEntity[] = [];
   for (const ent of raw) {
-    if (!ent || typeof ent.offset !== 'number' || typeof ent.length !== 'number' || ent.length <= 0) continue;
-    const rawType = String(ent.type || '');
+    if (!ent || typeof ent !== 'object') continue;
+    const rawOffset = ent.offset ?? ent.o;
+    const rawLength = ent.length ?? ent.l;
+    const offset = typeof rawOffset === 'number' ? rawOffset : Number(rawOffset);
+    const length = typeof rawLength === 'number' ? rawLength : Number(rawLength);
+    if (!Number.isFinite(offset) || !Number.isFinite(length) || offset < 0 || length <= 0) continue;
+    const rawType = String(ent.type ?? ent.t ?? '').trim();
     const apiType = SERVER_TO_API_ENTITY[rawType.toLowerCase()];
     if (!apiType) continue;
+    const rawLang = ent.language ?? ent.lang;
+    const rawDocId = ent.document_id ?? ent.documentId ?? ent.doc_id;
+    const rawUserId = ent.user_id ?? ent.userId ?? ent.uid;
     if (apiType === ApiMessageEntityTypes.TextUrl) {
       out.push({
         type: ApiMessageEntityTypes.TextUrl,
-        offset: ent.offset,
-        length: ent.length,
+        offset,
+        length,
         url: String(ent.url || ''),
       });
     } else if (apiType === ApiMessageEntityTypes.Pre) {
       out.push({
         type: ApiMessageEntityTypes.Pre,
-        offset: ent.offset,
-        length: ent.length,
-        language: ent.language ? String(ent.language) : undefined,
+        offset,
+        length,
+        language: rawLang ? String(rawLang) : undefined,
       });
-    } else if (apiType === ApiMessageEntityTypes.CustomEmoji && (ent.document_id || ent.documentId)) {
+    } else if (apiType === ApiMessageEntityTypes.CustomEmoji && rawDocId !== undefined && rawDocId !== null && String(rawDocId) !== '') {
       out.push({
         type: ApiMessageEntityTypes.CustomEmoji,
-        offset: ent.offset,
-        length: ent.length,
-        documentId: String(ent.document_id || ent.documentId),
+        offset,
+        length,
+        documentId: String(rawDocId),
       });
-    } else if (apiType === ApiMessageEntityTypes.MentionName && (ent.user_id || ent.userId)) {
+    } else if (apiType === ApiMessageEntityTypes.MentionName && rawUserId !== undefined && rawUserId !== null && String(rawUserId) !== '') {
       out.push({
         type: ApiMessageEntityTypes.MentionName,
-        offset: ent.offset,
-        length: ent.length,
-        userId: String(ent.user_id || ent.userId),
+        offset,
+        length,
+        userId: String(rawUserId),
       });
+    } else if (apiType === ApiMessageEntityTypes.Blockquote) {
+      out.push({
+        type: ApiMessageEntityTypes.Blockquote,
+        offset,
+        length,
+        ...(ent.collapsed ? { canCollapse: true } : {}),
+      } as any);
     } else {
       out.push({
         type: apiType as any,
-        offset: ent.offset,
-        length: ent.length,
+        offset,
+        length,
       });
     }
   }

@@ -86,8 +86,52 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "sender muted")
 			continue
 		}
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(sm.PayloadJSON), &payload)
+		if payload == nil {
+			payload = map[string]any{"type": models.MsgTypeText, "text": ""}
+		}
+		normalizeMessageTextPayload(payload)
+		msgType, okType := parseAndValidateClientMsgType(payload)
+		if !okType {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "invalid message type")
+			continue
+		}
+		if code, detail := ValidatePayloadAntiBomb(payload, msgType); code != "" {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", detail)
+			continue
+		}
+		isAnimatedPayload, _ := payload["is_animated"].(bool)
+		payloadMime, _ := payload["mime_type"].(string)
+		payloadKind, _ := payload["kind"].(string)
+		payloadFileID, _ := payload["file_id"].(string)
+		payloadBuiltinGIF, _ := payload["builtin_gif_id"].(string)
+		var attachedMF *models.MediaFile
+		if strings.TrimSpace(payloadFileID) != "" {
+			if mf, mErr := s.store.GetMediaFile(ctx, strings.TrimSpace(payloadFileID)); mErr == nil && mf != nil {
+				attachedMF = mf
+				if strings.EqualFold(mf.Kind, "gif") {
+					isAnimatedPayload = true
+				}
+			}
+		}
+		isGIFPayload := isAnimatedPayload ||
+			strings.EqualFold(strings.TrimSpace(payloadKind), "gif") ||
+			strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") ||
+			strings.TrimSpace(payloadBuiltinGIF) != ""
+
+		senderClaims := &Claims{UID: sender.UID, Role: sender.Role}
 		if sm.ChannelType == models.ChannelTypePerson {
-			if s.store.IsBlocked(ctx, sm.ChannelID, sm.OwnerUID) {
+			if models.IsSystemUser(sm.ChannelID, "") {
+				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "system service channel is read-only")
+				continue
+			}
+			if sm.ChannelID == sender.UID {
+				if !s.checkFeature(ctx, senderClaims, "allow_saved_messages") {
+					_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "saved messages disabled")
+					continue
+				}
+			} else if s.store.IsBlocked(ctx, sm.ChannelID, sm.OwnerUID) {
 				_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", "blocked by recipient")
 				continue
 			}
@@ -98,24 +142,22 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 					continue
 				}
 				if grp, gErr := s.store.GetGroup(ctx, sm.ChannelID); gErr == nil && grp != nil {
-					if code, msg := s.checkGroupSendRestrictions(ctx, &Claims{UID: sender.UID, Role: sender.Role}, grp, models.MsgTypeText, false, false); code != 0 {
+					if code, msg := s.checkGroupSendRestrictions(ctx, senderClaims, grp, msgType, isGIFPayload, false); code != 0 {
 						_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
 						continue
 					}
 				}
 			}
 		}
-
-		var payload map[string]any
-		_ = json.Unmarshal([]byte(sm.PayloadJSON), &payload)
-		if payload == nil {
-			payload = map[string]any{"type": models.MsgTypeText, "text": ""}
-		}
-		if code, msg := s.authorizePayloadMediaRefs(ctx, &Claims{UID: sender.UID, Role: sender.Role}, payload); code != 0 {
+		if code, msg := s.authorizePayloadMediaRefs(ctx, senderClaims, payload); code != 0 {
 			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
 			continue
 		}
-		normalizeMessageTextPayload(payload)
+		if code, msg := s.validatePayloadMediaKindCompatibility(ctx, msgType, isGIFPayload, payload, attachedMF); code != 0 {
+			_ = s.store.MarkScheduledMessageResult(ctx, sm.ID, "failed", msg)
+			continue
+		}
+		sanitizeClientMessagePayload(payload, sender.Nickname)
 		msgID := uuid.NewString()
 		payload["message_id"] = msgID
 		payload["from_uid"] = sm.OwnerUID
@@ -130,10 +172,6 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 		}
 
 		rawBytes, _ := json.Marshal(payload)
-		msgType := models.MsgTypeText
-		if t, ok := payload["type"].(float64); ok {
-			msgType = int(t)
-		}
 		audit := &models.AuditMessage{
 			MessageID:   msgID,
 			ChannelID:   auditChannelKey(sm.OwnerUID, sm.ChannelID, sm.ChannelType),
@@ -929,8 +967,12 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		Payload     map[string]any `json:"payload"`
 		SendAt      string         `json:"send_at"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.ChannelID) == "" || req.Payload == nil {
+		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
 		return
 	}
 	sendAt, err := time.Parse(time.RFC3339, req.SendAt)
@@ -938,21 +980,120 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid send_at RFC3339 timestamp")
 		return
 	}
+	normalizeMessageTextPayload(req.Payload)
+	// P0-SRV-1: Strict client MsgType allowlist — block control-plane (101..107), service (13), call (10), and unknown types!
+	msgType, okType := parseAndValidateClientMsgType(req.Payload)
+	if !okType {
+		writeErr(w, http.StatusBadRequest, "不支持的消息类型")
+		return
+	}
+	if code, detail := ValidatePayloadAntiBomb(req.Payload, msgType); code != "" {
+		writeValidationErr(w, code, detail)
+		return
+	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
-	if req.ChannelType == models.ChannelTypeGroup {
+	if req.ChannelType == models.ChannelTypePerson {
+		if models.IsSystemUser(req.ChannelID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持回复消息")
+			return
+		}
+		if req.ChannelID == claims.UID {
+			if !s.checkFeature(r.Context(), claims, "allow_saved_messages") {
+				writeErr(w, http.StatusForbidden, "管理员已关闭个人收藏夹功能")
+				return
+			}
+		} else {
+			if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "无权向目标非好友创建定时消息")
+				return
+			}
+			if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "对方已拒收您的消息")
+				return
+			}
+		}
+	} else if req.ChannelType == models.ChannelTypeGroup {
 		if !s.requireGroupMember(w, r, req.ChannelID) {
 			return
 		}
-	} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
-		writeErr(w, http.StatusForbidden, "无权向目标非好友创建定时消息")
-		return
 	}
 	if code, msg := s.authorizePayloadMediaRefs(r.Context(), claims, req.Payload); code != 0 {
 		writeErr(w, code, msg)
 		return
 	}
+	isAnimatedPayload, _ := req.Payload["is_animated"].(bool)
+	payloadMime, _ := req.Payload["mime_type"].(string)
+	payloadKind, _ := req.Payload["kind"].(string)
+	payloadFileID, _ := req.Payload["file_id"].(string)
+	payloadBuiltinGIF, _ := req.Payload["builtin_gif_id"].(string)
+	var attachedMF *models.MediaFile
+	if strings.TrimSpace(payloadFileID) != "" {
+		if mf, mErr := s.store.GetMediaFile(r.Context(), strings.TrimSpace(payloadFileID)); mErr == nil && mf != nil {
+			attachedMF = mf
+			if strings.EqualFold(mf.Kind, "gif") {
+				isAnimatedPayload = true
+			}
+		}
+	}
+	isGIFPayload := isAnimatedPayload ||
+		strings.EqualFold(strings.TrimSpace(payloadKind), "gif") ||
+		strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") ||
+		strings.TrimSpace(payloadBuiltinGIF) != ""
+	if code, msg := s.validatePayloadMediaKindCompatibility(r.Context(), msgType, isGIFPayload, req.Payload, attachedMF); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
+	if isGIFPayload {
+		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+			return
+		}
+	} else {
+		switch msgType {
+		case models.MsgTypeImage, models.MsgTypeAlbum:
+			if !s.requireFeature(w, r, "allow_send_image") {
+				return
+			}
+		case models.MsgTypeFile:
+			if !s.requireFeature(w, r, "allow_send_file") {
+				return
+			}
+		case models.MsgTypeVoice:
+			if !s.requireFeature(w, r, "allow_send_voice") {
+				return
+			}
+		case models.MsgTypeVideoNote:
+			if !s.requireFeature(w, r, "allow_send_video") {
+				return
+			}
+		case models.MsgTypeSticker:
+			if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+				return
+			}
+		case models.MsgTypePoll:
+			if !s.requireFeature(w, r, "allow_create_poll") {
+				return
+			}
+		case models.MsgTypeTodoList:
+			if !s.requireFeature(w, r, "allow_todo_lists") {
+				return
+			}
+		}
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if g, gErr := s.store.GetGroup(r.Context(), req.ChannelID); gErr == nil && g != nil {
+			if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, g, msgType, isGIFPayload, false); code != 0 {
+				writeErr(w, code, errMsg)
+				return
+			}
+		}
+	}
+	realNickname := ""
+	if u, uErr := s.store.GetUserByUID(r.Context(), claims.UID); uErr == nil && u != nil {
+		realNickname = u.Nickname
+	}
+	sanitizeClientMessagePayload(req.Payload, realNickname)
 	raw, _ := json.Marshal(req.Payload)
 	sm := &models.ScheduledMessage{
 		ID:          "sch_" + randomHex(6),

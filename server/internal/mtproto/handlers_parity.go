@@ -1815,6 +1815,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.CreateStory(r.ctx, st); err != nil {
 			return nil, true, tgerr.New(500, "STORY_SEND_FAILED")
 		}
+		g.consumeDirectUploadMediaFromInputMedia(me.UID, req.Media)
 		st.StoryIntID = g.idMap.MsgID(st.StoryID)
 		g.fanoutStoryUpdate(r.ctx, r.session.key(), st, "created", false)
 		meTG := g.mapUser(r.ctx, me, me.UID, true)
@@ -1894,6 +1895,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		updated, err := g.store.UpdateStory(r.ctx, st)
 		if err != nil {
 			return nil, true, tgerr.New(500, "STORY_EDIT_FAILED")
+		}
+		if mediaIn, ok := req.GetMedia(); ok && mediaIn != nil {
+			g.consumeDirectUploadMediaFromInputMedia(me.UID, mediaIn)
 		}
 		if updated != nil {
 			st = updated

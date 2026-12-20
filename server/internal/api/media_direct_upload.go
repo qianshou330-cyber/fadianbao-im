@@ -40,13 +40,24 @@ const (
 	DirectUploadDefaultConcurrency       = 4
 	DirectUploadTokenTTL                 = 24 * time.Hour
 	DirectUploadMaxPosterBytes           = 256 << 10 // 256 KB optional client poster JPEG/PNG
+	DirectUploadCompleteCacheTTL         = 2 * time.Minute
+	DirectUploadCompleteCacheMax         = 2048
+	DirectUploadSyncVerifySHA256MaxBytes = int64(8 << 20)  // <= 8 MiB synchronously verified from OSS on /complete
+	DirectUploadAsyncVerifySHA256MaxBytes = int64(64 << 20) // 8..64 MiB verified asynchronously before indexing sha256
 )
 
 // Package-level vars (default 4 MiB / 8 MiB) so unit tests can exercise multi-part flows with small payloads.
 var (
 	directUploadDefaultPartSize int64 = 4 << 20
 	directUploadLargePartSize   int64 = 8 << 20
+	directUploadHashSem               = make(chan struct{}, 2)
 )
+
+type completedDirectUploadEntry struct {
+	UID       string
+	Payload   map[string]any
+	ExpiresAt time.Time
+}
 
 type directUploadedPart struct {
 	PartNumber int
@@ -600,7 +611,8 @@ func (s *Server) cleanupDirectUploadSession(sess *directUploadSession) {
 	sess.ioMu.Unlock()
 }
 
-// SweepStaleDirectUploads aborts and cleans up any direct upload session older than 6 hours.
+// SweepStaleDirectUploads aborts and cleans up any direct upload session older than 6 hours,
+// and prunes expired 2-minute idempotent /complete result cache entries.
 func (s *Server) SweepStaleDirectUploads(now time.Time) int {
 	if s == nil {
 		return 0
@@ -613,11 +625,19 @@ func (s *Server) SweepStaleDirectUploads(now time.Time) int {
 			continue
 		}
 		sess.mu.Lock()
-		expired := !sess.Completing && now.Sub(sess.CreatedAt) > DirectUploadSessionMaxAge
+		expired := !sess.Completing && !sess.Completed && now.Sub(sess.CreatedAt) > DirectUploadSessionMaxAge
+		if expired {
+			sess.Aborted = true
+		}
 		sess.mu.Unlock()
 		if expired {
 			stale = append(stale, sess)
 			delete(s.directUploads, id)
+		}
+	}
+	for id, done := range s.directUploadDone {
+		if now.After(done.ExpiresAt) {
+			delete(s.directUploadDone, id)
 		}
 	}
 	s.directUploadMu.Unlock()
@@ -640,6 +660,222 @@ func (s *Server) deleteDirectUploadSession(uploadID string) *directUploadSession
 	delete(s.directUploads, uploadID)
 	s.directUploadMu.Unlock()
 	return sess
+}
+
+func (s *Server) cacheCompletedDirectUploadAndDelete(uploadID, uid string, resp map[string]any) {
+	if s == nil || uploadID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	cp := make(map[string]any, len(resp)+1)
+	for k, v := range resp {
+		cp[k] = v
+	}
+	s.directUploadMu.Lock()
+	if s.directUploadDone == nil {
+		s.directUploadDone = make(map[string]completedDirectUploadEntry)
+	}
+	if len(s.directUploadDone) >= DirectUploadCompleteCacheMax {
+		for k, v := range s.directUploadDone {
+			if now.After(v.ExpiresAt) {
+				delete(s.directUploadDone, k)
+			}
+		}
+		if len(s.directUploadDone) >= DirectUploadCompleteCacheMax {
+			for k := range s.directUploadDone {
+				delete(s.directUploadDone, k)
+				if len(s.directUploadDone) < DirectUploadCompleteCacheMax-128 {
+					break
+				}
+			}
+		}
+	}
+	s.directUploadDone[uploadID] = completedDirectUploadEntry{
+		UID:       uid,
+		Payload:   cp,
+		ExpiresAt: now.Add(DirectUploadCompleteCacheTTL),
+	}
+	delete(s.directUploads, uploadID)
+	s.directUploadMu.Unlock()
+}
+
+func (s *Server) lookupCompletedDirectUpload(uploadID string) (completedDirectUploadEntry, bool) {
+	if s == nil || uploadID == "" {
+		return completedDirectUploadEntry{}, false
+	}
+	now := time.Now().UTC()
+	s.directUploadMu.Lock()
+	defer s.directUploadMu.Unlock()
+	entry, ok := s.directUploadDone[uploadID]
+	if !ok {
+		return completedDirectUploadEntry{}, false
+	}
+	if now.After(entry.ExpiresAt) {
+		delete(s.directUploadDone, uploadID)
+		return completedDirectUploadEntry{}, false
+	}
+	return entry, true
+}
+
+// validateOSSImageHeader validates image dimensions for a Mode 1 OSS direct upload without downloading
+// the entire file. For JPEGs with large EXIF/ICC/APPn segments exceeding 64 KiB, it jumps segments via
+// bounded OSS Range GETs to locate the SOF frame header; if valid dimensions still cannot be resolved,
+// it refuses to silently pass (returns ErrImageInvalidHeader).
+func validateOSSImageHeader(ctx context.Context, ossStore *MediaObjectStore, storageKey string, sizeBytes int64, headBytes []byte, mimeLower string) (int, int, error) {
+	if len(headBytes) == 0 {
+		return 0, 0, ErrImageInvalidHeader
+	}
+	// 1. WebP (dimensions always inside first 30 bytes)
+	if isWebPMagic(headBytes) {
+		w, h, ok := parseWebPHeaderDims(headBytes)
+		if !ok {
+			return 0, 0, ErrImageInvalidHeader
+		}
+		if err := validateImageConfigDims(w, h); err != nil {
+			return w, h, err
+		}
+		return w, h, nil
+	}
+	// 2. JPEG: walk segments across headBytes and jump past large EXIF/ICC blocks via OSS Range GETs
+	if isJPEGMagic(headBytes) {
+		if w, h, ok := parseJPEGDimsBytes(headBytes); ok {
+			if err := validateImageConfigDims(w, h); err != nil {
+				return w, h, err
+			}
+			return w, h, nil
+		}
+		// Walk marker segments starting at offset 2, fetching 256 KiB windows from OSS on demand.
+		const (
+			windowSize    int64 = 256 << 10
+			maxOSSJumps         = 16
+			maxScanOffset int64 = 16 << 20
+		)
+		buf := headBytes
+		bufStart := int64(0)
+		pos := int64(2)
+		jumps := 0
+
+		ensureAt := func(needPos, needLen int64) error {
+			if needPos < 0 || needPos+needLen > sizeBytes {
+				return io.ErrUnexpectedEOF
+			}
+			if needPos >= bufStart && needPos+needLen <= bufStart+int64(len(buf)) {
+				return nil
+			}
+			if needPos >= maxScanOffset || jumps >= maxOSSJumps || ossStore == nil {
+				return ErrImageInvalidHeader
+			}
+			jumps++
+			end := needPos + windowSize - 1
+			if end >= sizeBytes {
+				end = sizeBytes - 1
+			}
+			if end < needPos+needLen-1 {
+				end = needPos + needLen - 1
+			}
+			chunk, err := ossStore.ReadObjectRange(ctx, storageKey, needPos, end)
+			if err != nil || int64(len(chunk)) < needLen {
+				return ErrImageInvalidHeader
+			}
+			buf = chunk
+			bufStart = needPos
+			return nil
+		}
+		readByteAt := func(p int64) (byte, error) {
+			if err := ensureAt(p, 1); err != nil {
+				return 0, err
+			}
+			return buf[p-bufStart], nil
+		}
+
+		for steps := 0; steps < 512 && pos < sizeBytes; steps++ {
+			b, err := readByteAt(pos)
+			if err != nil || b != 0xff {
+				return 0, 0, ErrImageInvalidHeader
+			}
+			pos++
+			for pos < sizeBytes {
+				b, err = readByteAt(pos)
+				if err != nil {
+					return 0, 0, ErrImageInvalidHeader
+				}
+				if b != 0xff {
+					break
+				}
+				pos++
+			}
+			marker := b
+			pos++
+			if marker == 0xd9 || marker == 0xda {
+				return 0, 0, ErrImageInvalidHeader
+			}
+			if isJPEGStandaloneMarker(marker) {
+				continue
+			}
+			if err := ensureAt(pos, 2); err != nil {
+				return 0, 0, ErrImageInvalidHeader
+			}
+			segLen := int64(binary.BigEndian.Uint16(buf[pos-bufStart : pos-bufStart+2]))
+			if segLen < 2 || pos+segLen > sizeBytes {
+				return 0, 0, ErrImageInvalidHeader
+			}
+			if isJPEGSOFMarker(marker) {
+				if segLen < 7 {
+					return 0, 0, ErrImageInvalidHeader
+				}
+				if err := ensureAt(pos, 7); err != nil {
+					return 0, 0, ErrImageInvalidHeader
+				}
+				off := pos - bufStart
+				h := int(binary.BigEndian.Uint16(buf[off+3 : off+5]))
+				w := int(binary.BigEndian.Uint16(buf[off+5 : off+7]))
+				if err := validateImageConfigDims(w, h); err != nil {
+					return w, h, err
+				}
+				return w, h, nil
+			}
+			pos += segLen
+		}
+		return 0, 0, ErrImageInvalidHeader
+	}
+	// 3. PNG / GIF / other Go-decodable formats
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(headBytes)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		if err := validateImageConfigDims(cfg.Width, cfg.Height); err != nil {
+			return cfg.Width, cfg.Height, err
+		}
+		return cfg.Width, cfg.Height, nil
+	}
+	// Allow ISO-BMFF HEIC/HEIF/AVIF only when valid ftyp box is present (Go stdlib lacks HEIC/AVIF decoder)
+	if (mimeLower == "image/heic" || mimeLower == "image/heif" || mimeLower == "image/avif") &&
+		len(headBytes) >= 12 && string(headBytes[4:8]) == "ftyp" {
+		return 0, 0, nil
+	}
+	return 0, 0, ErrImageInvalidHeader
+}
+
+// computeOSSObjectSHA256 streams an OSS object directly into sha256.New() with O(1) RAM.
+func computeOSSObjectSHA256(ctx context.Context, ossStore *MediaObjectStore, storageKey string, expectedSize int64) (string, int64, error) {
+	if ossStore == nil {
+		return "", 0, errors.New("oss store unavailable")
+	}
+	resp, err := ossStore.GetObject(ctx, storageKey, "")
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("oss get %s status %d", storageKey, resp.StatusCode)
+	}
+	hasher := sha256.New()
+	buf := make([]byte, 64*1024)
+	n, cpErr := io.CopyBuffer(hasher, io.LimitReader(resp.Body, expectedSize+1), buf)
+	if cpErr != nil {
+		return "", n, cpErr
+	}
+	if n != expectedSize {
+		return "", n, fmt.Errorf("oss size mismatch: read=%d expected=%d", n, expectedSize)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), n, nil
 }
 
 func (s *Server) computeDirectUploadLayout(sizeBytes int64) (partSize int64, totalParts int) {
@@ -848,18 +1084,52 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// Enforce per-user active direct upload session cap to prevent FD/memory exhaustion.
+	// Enforce per-user active direct upload session cap atomically (active + pending slot reservation)
+	// so concurrent /init bursts can never TOCTOU-bypass DirectUploadMaxSessionsPerUser (32).
 	s.directUploadMu.Lock()
-	activeForUser := 0
+	activeForUser := s.directUploadPending[claims.UID]
 	for _, existing := range s.directUploads {
 		if existing != nil && existing.UID == claims.UID {
 			activeForUser++
 		}
 	}
-	s.directUploadMu.Unlock()
 	if activeForUser >= DirectUploadMaxSessionsPerUser {
+		s.directUploadMu.Unlock()
 		writeErr(w, http.StatusTooManyRequests, "too many concurrent direct upload sessions")
 		return
+	}
+	if s.directUploadPending == nil {
+		s.directUploadPending = make(map[string]int)
+	}
+	s.directUploadPending[claims.UID]++
+	s.directUploadMu.Unlock()
+
+	pendingCommitted := false
+	defer func() {
+		if pendingCommitted {
+			return
+		}
+		s.directUploadMu.Lock()
+		if s.directUploadPending[claims.UID] <= 1 {
+			delete(s.directUploadPending, claims.UID)
+		} else {
+			s.directUploadPending[claims.UID]--
+		}
+		s.directUploadMu.Unlock()
+	}()
+
+	commitSession := func(sess *directUploadSession) {
+		s.directUploadMu.Lock()
+		s.directUploads[sess.UploadID] = sess
+		if !pendingCommitted {
+			pendingCommitted = true
+			if s.directUploadPending[claims.UID] <= 1 {
+				delete(s.directUploadPending, claims.UID)
+			} else {
+				s.directUploadPending[claims.UID]--
+			}
+		}
+		s.directUploadMu.Unlock()
 	}
 
 	partSize, totalParts := s.computeDirectUploadLayout(req.SizeBytes)
@@ -913,9 +1183,7 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 					ReceivedParts:  make(map[int]directUploadedPart),
 					CreatedAt:      time.Now().UTC(),
 				}
-				s.directUploadMu.Lock()
-				s.directUploads[uploadID] = sess
-				s.directUploadMu.Unlock()
+				commitSession(sess)
 				s.startDirectUploadReaper()
 
 				writeJSON(w, http.StatusOK, map[string]any{
@@ -984,9 +1252,7 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 		ReceivedParts:  make(map[int]directUploadedPart, totalParts),
 		CreatedAt:      time.Now().UTC(),
 	}
-	s.directUploadMu.Lock()
-	s.directUploads[uploadID] = sess
-	s.directUploadMu.Unlock()
+	commitSession(sess)
 	s.startDirectUploadReaper()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1204,6 +1470,20 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	uploadID := strings.TrimSpace(req.UploadID)
 	sess := s.getDirectUploadSession(uploadID)
 	if sess == nil {
+		// P2: 2-minute idempotent /complete result cache so retries after transient response drop succeed cleanly.
+		if done, ok := s.lookupCompletedDirectUpload(uploadID); ok {
+			if done.UID != claims.UID {
+				writeErr(w, http.StatusForbidden, "upload session belongs to another user")
+				return
+			}
+			resp := make(map[string]any, len(done.Payload)+1)
+			for k, v := range done.Payload {
+				resp[k] = v
+			}
+			resp["idempotent"] = true
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		writeErr(w, http.StatusNotFound, "upload session not found")
 		return
 	}
@@ -1219,9 +1499,23 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusConflict, "upload session was aborted")
 		return
 	}
-	if sess.Completed || sess.Completing {
+	if sess.Completed {
 		sess.mu.Unlock()
-		writeErr(w, http.StatusConflict, "upload session already completing or completed")
+		if done, ok := s.lookupCompletedDirectUpload(uploadID); ok && done.UID == claims.UID {
+			resp := make(map[string]any, len(done.Payload)+1)
+			for k, v := range done.Payload {
+				resp[k] = v
+			}
+			resp["idempotent"] = true
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		writeErr(w, http.StatusConflict, "upload session already completed")
+		return
+	}
+	if sess.Completing {
+		sess.mu.Unlock()
+		writeErr(w, http.StatusConflict, "upload session already completing")
 		return
 	}
 	sess.Completing = true
@@ -1234,7 +1528,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	fileName := sess.FileName
 	mimeType := sess.MimeType
 	kind := sess.Kind
-	shaHex := sess.SHA256
+	clientSHA := sess.SHA256
 	width := sess.Width
 	height := sess.Height
 	durationMS := sess.DurationMS
@@ -1255,7 +1549,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	}
 
 	if s2 := normalizeValidSHA256Hex(req.SHA256); s2 != "" {
-		shaHex = s2
+		clientSHA = s2
 	}
 	if req.Width > 0 {
 		width = req.Width
@@ -1318,53 +1612,73 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 			return
 		}
 
-		headSize, _, _, exists, headErr := ossStore.HeadObjectMeta(r.Context(), storageKey)
-		if headErr != nil || !exists || headSize != sizeBytes {
+		abortOSSObject := func(status int, errMsg string) {
 			_ = ossStore.DeleteObject(context.Background(), storageKey)
-			s.deleteDirectUploadSession(uploadID)
 			sess.mu.Lock()
 			sess.Aborted = true
+			sess.Completing = false
 			sess.mu.Unlock()
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("uploaded object size mismatch: oss=%d expected=%d", headSize, sizeBytes))
+			s.deleteDirectUploadSession(uploadID)
+			writeErr(w, status, errMsg)
+		}
+
+		headSize, _, _, exists, headErr := ossStore.HeadObjectMeta(r.Context(), storageKey)
+		if headErr != nil || !exists || headSize != sizeBytes {
+			abortOSSObject(http.StatusBadRequest, fmt.Sprintf("uploaded object size mismatch: oss=%d expected=%d", headSize, sizeBytes))
 			return
 		}
 
-		// Security check (Round 19 parity): inspect first 64 KB directly from OSS via Range GET!
+		// Security check (Round 22 P0-SRV-3): inspect initial 64 KiB directly from OSS via Range GET,
+		// and walk JPEG APPn/EXIF/ICC segments across OSS via bounded Range GETs when needed.
 		rangeEnd := int64(65535)
 		if sizeBytes-1 < rangeEnd {
 			rangeEnd = sizeBytes - 1
 		}
 		headBytes, rangeErr := ossStore.ReadObjectRange(r.Context(), storageKey, 0, rangeEnd)
 		if rangeErr != nil {
-			_ = ossStore.DeleteObject(context.Background(), storageKey)
-			s.deleteDirectUploadSession(uploadID)
-			sess.mu.Lock()
-			sess.Aborted = true
-			sess.mu.Unlock()
-			writeErr(w, http.StatusBadGateway, "failed to verify uploaded object header")
+			abortOSSObject(http.StatusBadGateway, "failed to verify uploaded object header")
 			return
 		}
 
+		hasImgMagic := hasImageHeaderMagic(headBytes)
+		isLottieTGS := mimeLower == "application/x-tgsticker" || strings.HasSuffix(strings.ToLower(storageKey), ".tgs")
 		isVideo := strings.HasPrefix(mimeLower, "video/") || kindLower == "video" || kindLower == "video_note"
-		isImageCheck := !isVideo && mimeLower != "image/svg+xml" &&
+		isDeclaredImage := !isVideo && !isLottieTGS && mimeLower != "image/svg+xml" &&
 			(kindLower == "image" || kindLower == "photo" || kindLower == "sticker" || kindLower == "avatar" || kindLower == "gif" ||
-				strings.HasPrefix(mimeLower, "image/") || hasImageHeaderMagic(headBytes))
-		if isImageCheck {
-			if dimErr := ValidateImageDimensions(headBytes); errors.Is(dimErr, ErrImageTooLarge) {
-				_ = ossStore.DeleteObject(context.Background(), storageKey)
-				s.deleteDirectUploadSession(uploadID)
-				sess.mu.Lock()
-				sess.Aborted = true
-				sess.mu.Unlock()
-				writeErr(w, http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
+				strings.HasPrefix(mimeLower, "image/"))
+		// Always check pixel bombs if raster image magic is present (even when caller lied kind:"video"/"file") OR declared as image!
+		if hasImgMagic || isDeclaredImage {
+			wPx, hPx, dimErr := validateOSSImageHeader(r.Context(), ossStore, storageKey, sizeBytes, headBytes, mimeLower)
+			if dimErr != nil {
+				if errors.Is(dimErr, ErrImageTooLarge) {
+					abortOSSObject(http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
+					return
+				}
+				abortOSSObject(http.StatusBadRequest, "无法解析合法图片尺寸，拒绝上传")
 				return
 			}
-			if width <= 0 || height <= 0 {
-				if pw, ph, ok := parseWebPHeaderDims(headBytes); ok && pw > 0 && ph > 0 {
-					width, height = pw, ph
-				} else if cfg, _, err := image.DecodeConfig(bytes.NewReader(headBytes)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
-					width, height = cfg.Width, cfg.Height
+			if (width <= 0 || height <= 0) && wPx > 0 && hPx > 0 {
+				width, height = wPx, hPx
+			}
+		}
+
+		// P1-SRV-7: Never write unverified client-supplied sha256 straight into media_files.sha256 / ETag!
+		verifiedSHA := ""
+		scheduleAsyncVerifySHA := false
+		if clientSHA != "" {
+			if sizeBytes <= DirectUploadSyncVerifySHA256MaxBytes {
+				computed, _, hErr := computeOSSObjectSHA256(r.Context(), ossStore, storageKey, sizeBytes)
+				if hErr != nil {
+					abortOSSObject(http.StatusBadGateway, "failed to verify uploaded object checksum")
+					return
 				}
+				if !strings.EqualFold(computed, clientSHA) {
+					abortOSSObject(http.StatusBadRequest, "uploaded file sha256 mismatch")
+					return
+				}
+				verifiedSHA = computed
+			} else if sizeBytes <= DirectUploadAsyncVerifySHA256MaxBytes {
+				scheduleAsyncVerifySHA = true
 			}
 		}
 
@@ -1408,7 +1722,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 			FileName:        fileName,
 			MimeType:        mimeType,
 			SizeBytes:       sizeBytes,
-			SHA256:          shaHex,
+			SHA256:          verifiedSHA,
 			StorageKey:      storageKey,
 			PosterKey:       posterKey,
 			PosterSizeBytes: posterSize,
@@ -1422,12 +1736,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 			CreatedAt:       time.Now().UTC(),
 		}
 		if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
-			_ = ossStore.DeleteObject(context.Background(), storageKey)
-			s.deleteDirectUploadSession(uploadID)
-			sess.mu.Lock()
-			sess.Aborted = true
-			sess.mu.Unlock()
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			abortOSSObject(http.StatusInternalServerError, err.Error())
 			return
 		}
 		_ = s.store.MarkMediaLocalEvicted(r.Context(), mf.FileID, true)
@@ -1435,23 +1744,51 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 		s.populateMediaURLs(mf)
 		s.mediaCache.Put(mf)
 
-		sess.mu.Lock()
-		sess.Completed = true
-		sess.mu.Unlock()
-		s.deleteDirectUploadSession(uploadID)
-
-		if mtprotoFileID != 0 {
-			s.notifyDirectUploadReady(claims.UID, mtprotoFileID, mf)
+		if scheduleAsyncVerifySHA {
+			go func(mfSnap models.MediaFile, wantSHA string, storeRef *MediaObjectStore) {
+				select {
+				case directUploadHashSem <- struct{}{}:
+					defer func() { <-directUploadHashSem }()
+				default:
+					return
+				}
+				vctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				computed, _, err := computeOSSObjectSHA256(vctx, storeRef, mfSnap.StorageKey, mfSnap.SizeBytes)
+				if err != nil {
+					return
+				}
+				if !strings.EqualFold(computed, wantSHA) {
+					log.Printf("[direct-upload] async sha256 mismatch ignored file_id=%s", mfSnap.FileID)
+					return
+				}
+				mfSnap.SHA256 = computed
+				if err := s.store.UpdateMediaFileMetadata(vctx, &mfSnap); err == nil {
+					s.populateMediaURLs(&mfSnap)
+					s.mediaCache.Put(&mfSnap)
+				}
+			}(*mf, clientSHA, ossStore)
 		}
 
-		writeJSON(w, http.StatusOK, map[string]any{
+		respPayload := map[string]any{
 			"ok":              true,
 			"file_id":         mf.FileID,
 			"url":             mf.URL,
 			"media":           mf,
 			"file":            mf,
 			"mtproto_file_id": mtprotoFileID,
-		})
+		}
+		sess.mu.Lock()
+		sess.Completed = true
+		sess.Completing = false
+		sess.mu.Unlock()
+		s.cacheCompletedDirectUploadAndDelete(uploadID, claims.UID, respPayload)
+
+		if mtprotoFileID != 0 {
+			s.notifyDirectUploadReady(claims.UID, mtprotoFileID, mf)
+		}
+
+		writeJSON(w, http.StatusOK, respPayload)
 		return
 	}
 
@@ -1488,69 +1825,79 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	}
 	sess.ioMu.Unlock()
 
-	if tmpPath == "" {
+	abortLocalFile := func(pathToRemove string, status int, errMsg string) {
+		if pathToRemove != "" {
+			_ = os.Remove(pathToRemove)
+		}
+		sess.mu.Lock()
+		sess.Aborted = true
+		sess.Completing = false
+		sess.mu.Unlock()
 		s.deleteDirectUploadSession(uploadID)
-		writeErr(w, http.StatusInternalServerError, "missing temporary upload file")
+		writeErr(w, status, errMsg)
+	}
+
+	if tmpPath == "" {
+		abortLocalFile("", http.StatusInternalServerError, "missing temporary upload file")
 		return
 	}
 	st, statErr := os.Stat(tmpPath)
 	if statErr != nil || st.Size() != sizeBytes {
-		_ = os.Remove(tmpPath)
-		s.deleteDirectUploadSession(uploadID)
-		writeErr(w, http.StatusBadRequest, "assembled upload size mismatch")
+		abortLocalFile(tmpPath, http.StatusBadRequest, "assembled upload size mismatch")
 		return
 	}
 
-	if shaHex == "" {
-		if computed, _, hErr := FileSHA256(tmpPath); hErr == nil && computed != "" {
-			shaHex = computed
-		}
+	// P1-SRV-7: Mode 2 ALWAYS computes authoritative server-side SHA-256 from assembled bytes (never trusts client-supplied sha256).
+	computedSHA, _, hErr := FileSHA256(tmpPath)
+	if hErr != nil || computedSHA == "" {
+		abortLocalFile(tmpPath, http.StatusInternalServerError, "failed to compute uploaded file checksum")
+		return
 	}
+	if clientSHA != "" && !strings.EqualFold(clientSHA, computedSHA) {
+		abortLocalFile(tmpPath, http.StatusBadRequest, "uploaded file sha256 mismatch")
+		return
+	}
+	shaHex := computedSHA
 
 	dstPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(storageKey))
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		_ = os.Remove(tmpPath)
-		s.deleteDirectUploadSession(uploadID)
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		abortLocalFile(tmpPath, http.StatusInternalServerError, err.Error())
 		return
 	}
 	_ = os.Chmod(tmpPath, 0o644)
 	if err := os.Rename(tmpPath, dstPath); err != nil {
-		_ = os.Remove(tmpPath)
-		s.deleteDirectUploadSession(uploadID)
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		abortLocalFile(tmpPath, http.StatusInternalServerError, err.Error())
 		return
 	}
 	sess.ioMu.Lock()
 	sess.TmpPath = ""
 	sess.ioMu.Unlock()
 
-	// Security check (Round 19 parity): reject pixel-bombs before pyramid/ffmpeg!
+	// Security check (Round 22 P0-SRV-3): sniff header magic unconditionally and reject pixel bombs / unparseable images
+	// even if caller lied kind:"video" or kind:"file"!
 	isFileKind := kindLower == "file"
 	ext := strings.ToLower(filepath.Ext(storageKey))
+	isLottieTGS := mimeLower == "application/x-tgsticker" || ext == ".tgs"
 	isVideo := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
-	isImage := !isVideo && mimeLower != "image/svg+xml" &&
-		(strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar" || kindLower == "sticker" || kindLower == "gif")
-	if !isImage && !isVideo && mimeLower != "image/svg+xml" {
-		// Also sniff magic bytes to block disguised image bombs.
-		if fSniff, err := os.Open(dstPath); err == nil {
-			var hbuf [32]byte
-			n, _ := fSniff.Read(hbuf[:])
-			_ = fSniff.Close()
-			if hasImageHeaderMagic(hbuf[:n]) {
-				isImage = true
-			}
-		}
+	hasImgMagic := false
+	if fSniff, err := os.Open(dstPath); err == nil {
+		var hbuf [32]byte
+		n, _ := fSniff.Read(hbuf[:])
+		_ = fSniff.Close()
+		hasImgMagic = hasImageHeaderMagic(hbuf[:n])
 	}
-	if isImage {
-		if dimErr := ValidateImageFileDimensions(dstPath); errors.Is(dimErr, ErrImageTooLarge) {
-			_ = os.Remove(dstPath)
-			s.deleteDirectUploadSession(uploadID)
-			sess.mu.Lock()
-			sess.Aborted = true
-			sess.mu.Unlock()
-			writeErr(w, http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
-			return
+	isImage := !isVideo && !isLottieTGS && mimeLower != "image/svg+xml" &&
+		(strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar" || kindLower == "sticker" || kindLower == "gif")
+	if hasImgMagic || isImage {
+		if dimErr := ValidateImageFileDimensions(dstPath); dimErr != nil {
+			if errors.Is(dimErr, ErrImageTooLarge) {
+				abortLocalFile(dstPath, http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
+				return
+			}
+			if errors.Is(dimErr, ErrImageInvalidHeader) {
+				abortLocalFile(dstPath, http.StatusBadRequest, "无法解析合法图片尺寸，拒绝上传")
+				return
+			}
 		}
 	}
 
@@ -1639,9 +1986,7 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	}
 	PopulateMediaDerivativeSizes(s.cfg.MediaDir, mf)
 	if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
-		_ = os.Remove(dstPath)
-		s.deleteDirectUploadSession(uploadID)
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		abortLocalFile(dstPath, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.ensureMTProtoFileIDMapped(r.Context(), mf.FileID)
@@ -1666,23 +2011,25 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 	s.populateMediaURLs(mf)
 	s.mediaCache.Put(mf)
 
-	sess.mu.Lock()
-	sess.Completed = true
-	sess.mu.Unlock()
-	s.deleteDirectUploadSession(uploadID)
-
-	if mtprotoFileID != 0 {
-		s.notifyDirectUploadReady(claims.UID, mtprotoFileID, mf)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
+	respPayload := map[string]any{
 		"ok":              true,
 		"file_id":         mf.FileID,
 		"url":             mf.URL,
 		"media":           mf,
 		"file":            mf,
 		"mtproto_file_id": mtprotoFileID,
-	})
+	}
+	sess.mu.Lock()
+	sess.Completed = true
+	sess.Completing = false
+	sess.mu.Unlock()
+	s.cacheCompletedDirectUploadAndDelete(uploadID, claims.UID, respPayload)
+
+	if mtprotoFileID != 0 {
+		s.notifyDirectUploadReady(claims.UID, mtprotoFileID, mf)
+	}
+
+	writeJSON(w, http.StatusOK, respPayload)
 }
 
 // handleDirectUploadAbort serves POST /api/v1/media/upload/abort.
@@ -1702,16 +2049,42 @@ func (s *Server) handleDirectUploadAbort(w http.ResponseWriter, r *http.Request)
 	uploadID := strings.TrimSpace(req.UploadID)
 	sess := s.getDirectUploadSession(uploadID)
 	if sess == nil {
+		if done, ok := s.lookupCompletedDirectUpload(uploadID); ok {
+			if done.UID != claims.UID {
+				writeErr(w, http.StatusForbidden, "upload session belongs to another user")
+				return
+			}
+			writeErr(w, http.StatusConflict, "upload session already completed")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "aborted": false})
 		return
 	}
+	// P1-SRV-4: Atomic state-machine guard under sess.mu so /abort and /complete can never race.
 	sess.mu.Lock()
-	ownerUID := sess.UID
-	sess.mu.Unlock()
-	if ownerUID != claims.UID {
+	if sess.UID != claims.UID {
+		sess.mu.Unlock()
 		writeErr(w, http.StatusForbidden, "upload session belongs to another user")
 		return
 	}
+	if sess.Completed {
+		sess.mu.Unlock()
+		writeErr(w, http.StatusConflict, "upload session already completed")
+		return
+	}
+	if sess.Completing {
+		sess.mu.Unlock()
+		writeErr(w, http.StatusConflict, "upload session is currently completing")
+		return
+	}
+	if sess.Aborted {
+		sess.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "aborted": false})
+		return
+	}
+	sess.Aborted = true
+	sess.mu.Unlock()
+
 	s.deleteDirectUploadSession(uploadID)
 	s.cleanupDirectUploadSession(sess)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "aborted": true})

@@ -578,7 +578,7 @@ func (s *Server) sendInApp777000OTP(ctx context.Context, clientIP, phone, uid st
 		uid,
 		"登录验证码",
 		fmt.Sprintf("您的发电报登录验证码为：%s（5 分钟内有效）。\n连接方式：安全加密连接\n\n请勿将此验证码告知任何人，如非本人操作请忽略本通知。", code),
-		true,
+		false,
 	); notifyErr != nil {
 		s.sms.mu.Lock()
 		if s.sms.codes[phone] == newEntry {

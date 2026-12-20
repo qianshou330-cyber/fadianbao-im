@@ -191,13 +191,13 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 			}
 		}
 	}
-	// Check user avatars & profile photos (allowed unless blocked by target)
+	// Check user avatars & profile photos (enforce block + PrivacyKeyProfilePhoto rules)
 	for _, u := range m.users {
 		if u == nil {
 			continue
 		}
 		if extractMediaFileIDFromStoreURL(u.AvatarURL) == fileID || u.VideoFileID == fileID {
-			if u.UID == uid || !m.isBlockedLocked(u.UID, uid) {
+			if m.canViewerAccessProfilePhotoLocked(u.UID, uid, viewerIsAdmin) {
 				return true, nil
 			}
 		}
@@ -205,7 +205,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 	for ownerUID, photos := range m.userProfilePhotos {
 		for _, ph := range photos {
 			if extractMediaFileIDFromStoreURL(ph.URL) == fileID || ph.VideoFileID == fileID {
-				if ownerUID == uid || !m.isBlockedLocked(ownerUID, uid) {
+				if m.canViewerAccessProfilePhotoLocked(ownerUID, uid, viewerIsAdmin) {
 					return true, nil
 				}
 			}
@@ -259,6 +259,30 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		}
 	}
 	return false, nil
+}
+
+func (m *MemoryStore) canViewerAccessProfilePhotoLocked(ownerUID, viewerUID string, viewerIsAdmin bool) bool {
+	if ownerUID == "" || viewerUID == "" {
+		return false
+	}
+	if ownerUID == viewerUID || viewerIsAdmin {
+		return true
+	}
+	if m.isBlockedLocked(ownerUID, viewerUID) {
+		return false
+	}
+	isContact := false
+	if fMap, ok := m.friends[ownerUID]; ok {
+		_, isContact = fMap[viewerUID]
+	}
+	var rulePtr *models.PrivacyRule
+	if rules, ok := m.userPrivacy[ownerUID]; ok {
+		if r, has := rules[models.PrivacyKeyProfilePhoto]; has {
+			cp := r
+			rulePtr = &cp
+		}
+	}
+	return models.CanViewUserProfilePhoto(&models.User{UID: viewerUID}, &models.User{UID: ownerUID}, isContact, rulePtr)
 }
 
 func (m *MemoryStore) HasMTProtoFileID(_ context.Context, fileID string) (bool, error) {
@@ -413,16 +437,6 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 		SELECT EXISTS(
 			SELECT 1 FROM media_files WHERE file_id = $1 AND uploader_uid = $2
 		) OR EXISTS(
-			SELECT 1 FROM users u
-			WHERE (u.avatar_url LIKE $3 ESCAPE '\')
-			  AND (u.uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.target_uid = $2))
-			LIMIT 1
-		) OR EXISTS(
-			SELECT 1 FROM user_profile_photos pp
-			WHERE (pp.url LIKE $3 ESCAPE '\' OR pp.video_file_id = $1)
-			  AND (pp.user_uid = $2 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.target_uid = $2))
-			LIMIT 1
-		) OR EXISTS(
 			SELECT 1 FROM groups g
 			WHERE (g.avatar_url LIKE $3 ESCAPE '\' OR g.video_file_id = $1)
 			  AND (COALESCE(g.public_username, '') <> '' OR EXISTS (
@@ -445,6 +459,66 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	`, fileID, uid, mediaURLLike).Scan(&allowed)
 	if err != nil || allowed {
 		return allowed, err
+	}
+	// Check user avatars & profile photos with strict block + PrivacyKeyProfilePhoto enforcement.
+	avRows, avErr := s.pool.Query(ctx, `
+		SELECT DISTINCT owner_uid, COALESCE(privacy_settings_json, '{}')
+		FROM (
+			SELECT u.uid AS owner_uid, u.privacy_settings_json
+			FROM users u
+			WHERE u.avatar_url LIKE $2 ESCAPE '\'
+			  AND (u.uid = $3 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.target_uid = $3))
+			UNION
+			SELECT pp.user_uid AS owner_uid, COALESCE(u.privacy_settings_json, '{}') AS privacy_settings_json
+			FROM user_profile_photos pp
+			LEFT JOIN users u ON u.uid = pp.user_uid
+			WHERE (pp.url LIKE $2 ESCAPE '\' OR pp.video_file_id = $1)
+			  AND (pp.user_uid = $3 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.target_uid = $3))
+		) t
+		LIMIT 20
+	`, fileID, mediaURLLike, uid)
+	if avErr != nil {
+		return false, avErr
+	}
+	type avOwner struct {
+		uid      string
+		privJSON string
+	}
+	var avOwners []avOwner
+	for avRows.Next() {
+		var o avOwner
+		if sErr := avRows.Scan(&o.uid, &o.privJSON); sErr != nil {
+			avRows.Close()
+			return false, sErr
+		}
+		avOwners = append(avOwners, o)
+	}
+	if rErr := avRows.Err(); rErr != nil {
+		avRows.Close()
+		return false, rErr
+	}
+	avRows.Close()
+	for _, o := range avOwners {
+		if o.uid == uid {
+			return true, nil
+		}
+		var rulePtr *models.PrivacyRule
+		if strings.TrimSpace(o.privJSON) != "" && o.privJSON != "{}" {
+			var rules map[string]models.PrivacyRule
+			if jErr := json.Unmarshal([]byte(o.privJSON), &rules); jErr == nil {
+				if r, ok := rules[models.PrivacyKeyProfilePhoto]; ok {
+					cp := r
+					rulePtr = &cp
+				}
+			}
+		}
+		if rulePtr == nil {
+			return true, nil
+		}
+		isContact := s.HasContact(ctx, o.uid, uid)
+		if models.CanViewUserProfilePhoto(&models.User{UID: uid}, &models.User{UID: o.uid}, isContact, rulePtr) {
+			return true, nil
+		}
 	}
 	// Check public or owned sticker packs by strictly parsing items_json (never trusting raw LIKE substring match
 	// on emoji or arbitrary external URLs).

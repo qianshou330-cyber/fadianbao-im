@@ -48,8 +48,8 @@ func TestRound17ScreenshotNotificationAdminBypassAndMemberNotify(t *testing.T) {
 	if v, ok := kv["fdb_enable_screenshot_notify"].(*tg.JSONBool); !ok || !v.Value {
 		t.Fatalf("expected fdb_enable_screenshot_notify=true, got %#v", kv["fdb_enable_screenshot_notify"])
 	}
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.12" {
-		t.Fatalf("expected fdb_version=4.6.12, got %#v", kv["fdb_version"])
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.13" {
+		t.Fatalf("expected fdb_version=4.6.13, got %#v", kv["fdb_version"])
 	}
 	lpRes, err := callRPC(t, gw, s1, &tg.LangpackGetStringsRequest{
 		LangPack: "tdesktop",

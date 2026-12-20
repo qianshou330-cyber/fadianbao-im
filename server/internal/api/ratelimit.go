@@ -324,7 +324,7 @@ func isLargeUploadRoute(p string) bool {
 	return p == "/api/v1/media/upload" ||
 		strings.HasPrefix(p, "/api/v1/media/upload/") ||
 		strings.HasSuffix(p, "/upload-package") ||
-		p == "/api/v1/admin/branding/login-logo"
+		p == "/api/v1/admin/settings/login-logo"
 }
 
 func maxBodyBytesMiddleware(defaultLimit, uploadLimit int64) func(http.Handler) http.Handler {

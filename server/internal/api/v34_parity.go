@@ -746,9 +746,15 @@ func (s *Server) handleDeleteParticipantHistory(w http.ResponseWriter, r *http.R
 	}
 	isSysAdmin := models.IsAdminRole(claims.Role)
 	isOwner := g.OwnerUID == claims.UID
-	if !isOwner && !isSysAdmin && !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可清除成员发言")
-		return
+	if !isOwner && !isSysAdmin {
+		if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) {
+			writeErr(w, http.StatusForbidden, "仅群管理员可清除成员发言")
+			return
+		}
+		if actorInfo, _ := s.store.GetGroupMemberInfo(r.Context(), gid, claims.UID); actorInfo != nil && len(actorInfo.AdminRights) > 0 && !actorInfo.AdminRights["delete_messages"] {
+			writeErr(w, http.StatusForbidden, "您没有清除成员发言（delete_messages）的权限")
+			return
+		}
 	}
 	if !isOwner && !isSysAdmin && targetUID != claims.UID {
 		if targetUID == g.OwnerUID {

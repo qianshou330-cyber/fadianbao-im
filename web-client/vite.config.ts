@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.12';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.13';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.12：默认应用中心域名升级并全面恢复官方非全屏小程序弹窗体验（支持桌面端自由拖拽缩放与退出全屏按钮、手机端一键缩小为悬浮窗且零刷新原态恢复，保留管理后台按需开启全屏能力）',
+          changelog: 'v4.6.13：777000 登录验证码会话列表粒子打码与通知防泄露加固、跨端富文本实体（含防剧透）双向互通、直传安全与多端小程序稳定性全面升级',
         }, null, 2),
       });
     },

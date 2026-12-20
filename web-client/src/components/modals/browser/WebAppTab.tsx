@@ -304,12 +304,14 @@ const WebAppTab = ({
   const failoverTriggeredRef = useRef(false);
   const frameConfirmedLoadedRef = useRef(false);
   const primaryProbeSucceededRef = useRef(false);
+  const frameRespondedRef = useRef(false);
 
   useEffect(() => {
     setActiveRouteId(routeConfig?.initialRoute.id);
     failoverTriggeredRef.current = false;
     frameConfirmedLoadedRef.current = false;
     primaryProbeSucceededRef.current = false;
+    frameRespondedRef.current = false;
   }, [webApp?.botId, routeConfig?.initialRoute.id, routeConfig?.primaryUrl]);
 
   const activeRouteOption = useMemo(() => {
@@ -545,16 +547,17 @@ const WebAppTab = ({
 
     frameConfirmedLoadedRef.current = false;
     primaryProbeSucceededRef.current = false;
+    frameRespondedRef.current = false;
     let cancelled = false;
     const primaryUrl = currentRouteConfig.primaryUrl;
     const hasProbe = typeof fetch === 'function' && Boolean(primaryUrl);
 
     const failoverTimer = window.setTimeout(() => {
-      // Note: Chromium fires iframe.onload even for chrome-error://chromewebdata/, so require
-      // the no-cors reachability probe to have succeeded when a probe is active.
+      // P1-SRV-2: Never kill a slow-loading H5 game once the primary reachability probe has
+      // succeeded OR the iframe has already started communicating over postMessage.
       const primaryHealthy = hasProbe
-        ? (frameConfirmedLoadedRef.current && primaryProbeSucceededRef.current)
-        : frameConfirmedLoadedRef.current;
+        ? (primaryProbeSucceededRef.current || frameRespondedRef.current)
+        : (frameConfirmedLoadedRef.current || frameRespondedRef.current);
       if (!cancelled && !primaryHealthy && !failoverTriggeredRef.current) {
         triggerEnterpriseFailover('timeout_3500ms');
       }
@@ -572,10 +575,12 @@ const WebAppTab = ({
         signal: controller?.signal,
       }).then(() => {
         primaryProbeSucceededRef.current = true;
+        window.clearTimeout(failoverTimer);
+        window.clearTimeout(probeTimer);
       }).catch(() => {
         // no-cors fetch rejects ONLY on genuine DNS/TCP/TLS/abort network failure;
         // always fail over even if Chromium already fired iframe.onload for chrome-error://.
-        if (!cancelled && !failoverTriggeredRef.current) {
+        if (!cancelled && !frameRespondedRef.current && !failoverTriggeredRef.current) {
           triggerEnterpriseFailover('primary_unreachable');
         }
       });
@@ -644,6 +649,7 @@ const WebAppTab = ({
       const expectedOrigin = isSameOriginFrame ? 'null' : getValidatedMiniAppOrigin(effectiveUrl);
       if (!expectedOrigin || event.origin !== expectedOrigin) return;
 
+      frameRespondedRef.current = true;
       let parsed: Record<string, unknown> | undefined;
       if (typeof event.data === 'string') {
         try {

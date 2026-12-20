@@ -114,6 +114,8 @@ type Server struct {
 	qrLocalTokens          map[string]*localQRTokenEntry
 	directUploadMu         sync.Mutex
 	directUploads          map[string]*directUploadSession
+	directUploadPending    map[string]int
+	directUploadDone       map[string]completedDirectUploadEntry
 	directUploadReaperOnce sync.Once
 	directUploadStopCh     chan struct{}
 	directUploadHookMu     sync.RWMutex
@@ -156,6 +158,8 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		transcribeRateMap:   make(map[string][]time.Time),
 		viewsDedupMap:       make(map[string]time.Time),
 		directUploads:       make(map[string]*directUploadSession),
+		directUploadPending: make(map[string]int),
+		directUploadDone:    make(map[string]completedDirectUploadEntry),
 		directUploadStopCh:  make(chan struct{}),
 	}
 	hub.SetPresenceFilter(func(viewerUID, targetUID string) bool {
@@ -342,7 +346,7 @@ func (s *Server) routes() chi.Router {
 		mediaLimiter = NewIPRateLimiterWithCDN(60, 200, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 		miniAppProxyLimiter = NewIPRateLimiterWithCDN(15, 45, s.cfg.TrustedProxyCIDRs, s.cfg.TrustedCDNHeader, s.cfg.OriginAuthSecret)
 	}
-	r.Use(s.miniAppProxyRefererMiddleware)
+	r.Use(s.miniAppProxyRefererMiddlewareWithLimiter(miniAppProxyLimiter))
 
 	// Standalone Admin Console Web UI at /admin/
 	s.mountAdminConsoleStatic(r)
@@ -1518,6 +1522,27 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGroupManager(w, r, groupID) {
 		return
 	}
+	claims := getClaims(r.Context())
+	g, err := s.store.GetGroup(r.Context(), groupID)
+	if err != nil || g == nil {
+		writeErr(w, http.StatusNotFound, "group not found")
+		return
+	}
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	isOwner := g.OwnerUID == claims.UID
+	canUnban := isSysAdmin || isOwner
+	if !isSysAdmin && !isOwner {
+		actorInfo, _ := s.store.GetGroupMemberInfo(r.Context(), groupID, claims.UID)
+		if actorInfo != nil && len(actorInfo.AdminRights) > 0 {
+			if !actorInfo.AdminRights["invite_users"] {
+				writeErr(w, http.StatusForbidden, "您没有邀请成员（invite_users）的权限")
+				return
+			}
+			canUnban = actorInfo.AdminRights["ban_users"]
+		} else {
+			canUnban = true
+		}
+	}
 	var req struct {
 		MemberUIDs []string `json:"member_uids"`
 	}
@@ -1525,8 +1550,17 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	for _, uid := range req.MemberUIDs {
-		_ = s.store.RemoveGroupBan(r.Context(), groupID, uid)
+	if !canUnban {
+		for _, uid := range req.MemberUIDs {
+			if s.store.IsGroupBanned(r.Context(), groupID, uid) {
+				writeErr(w, http.StatusForbidden, "您没有解封黑名单成员（ban_users）的权限")
+				return
+			}
+		}
+	} else {
+		for _, uid := range req.MemberUIDs {
+			_ = s.store.RemoveGroupBan(r.Context(), groupID, uid)
+		}
 	}
 	if err := s.store.AddGroupMembers(r.Context(), groupID, req.MemberUIDs); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1538,13 +1572,222 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	for _, uid := range req.MemberUIDs {
 		s.hub.JoinGroupOnline(uid, groupID)
 	}
-	g, err := s.store.GetGroup(r.Context(), groupID)
+	g, err = s.store.GetGroup(r.Context(), groupID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
 	s.hydrateGroupMedia(g)
 	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+}
+
+// isClientSendableMsgType defines the strict whitelist of user-sendable message types accepted by
+// REST /messages/send and /scheduled endpoints. Control-plane types (101..107), service actions (13),
+// and call records (10) are strictly forbidden from client injection.
+func isClientSendableMsgType(msgType int) bool {
+	switch msgType {
+	case models.MsgTypeText,
+		models.MsgTypeImage,
+		models.MsgTypeFile,
+		models.MsgTypeVoice,
+		models.MsgTypePoll,
+		models.MsgTypeMergedForward,
+		models.MsgTypeSticker,
+		models.MsgTypeAlbum,
+		models.MsgTypeVideoNote,
+		models.MsgTypeTodoList,
+		models.MsgTypeDice:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseAndValidateClientMsgType extracts and strictly validates payload["type"] against isClientSendableMsgType.
+// Missing or nil "type" defaults to MsgTypeText (1). Any control-plane, service, non-integer, or unknown value is rejected.
+func parseAndValidateClientMsgType(payload map[string]any) (int, bool) {
+	if payload == nil {
+		return 0, false
+	}
+	raw, exists := payload["type"]
+	if !exists || raw == nil {
+		payload["type"] = models.MsgTypeText
+		if _, hasAlt := payload["msg_type"]; hasAlt {
+			payload["msg_type"] = models.MsgTypeText
+		}
+		return models.MsgTypeText, true
+	}
+	var msgType int
+	switch v := raw.(type) {
+	case float64:
+		if v != float64(int(v)) {
+			return 0, false
+		}
+		msgType = int(v)
+	case int:
+		msgType = v
+	case int64:
+		msgType = int(v)
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		msgType = int(n)
+	default:
+		return 0, false
+	}
+	if !isClientSendableMsgType(msgType) {
+		return 0, false
+	}
+	payload["type"] = msgType
+	if _, hasAlt := payload["msg_type"]; hasAlt {
+		payload["msg_type"] = msgType
+	}
+	return msgType, true
+}
+
+func sanitizeClientMessagePayload(payload map[string]any, realNickname string) {
+	if payload == nil {
+		return
+	}
+	delete(payload, "service_notif")
+	delete(payload, "service_action")
+	delete(payload, "show_banner")
+	payload["from_name"] = realNickname
+}
+
+func isImageCompatibleMediaFile(mf *models.MediaFile) bool {
+	if mf == nil {
+		return false
+	}
+	k := strings.ToLower(strings.TrimSpace(mf.Kind))
+	m := strings.ToLower(strings.TrimSpace(mf.MimeType))
+	if m == "image/svg+xml" || !strings.HasPrefix(m, "image/") {
+		return false
+	}
+	switch k {
+	case "image", "photo", "avatar", "gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVideoCompatibleMediaFile(mf *models.MediaFile) bool {
+	if mf == nil {
+		return false
+	}
+	k := strings.ToLower(strings.TrimSpace(mf.Kind))
+	m := strings.ToLower(strings.TrimSpace(mf.MimeType))
+	if !strings.HasPrefix(m, "video/") {
+		return false
+	}
+	switch k {
+	case "video", "video_note", "avatar", "gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStickerCompatibleMediaFile(mf *models.MediaFile) bool {
+	if mf == nil {
+		return false
+	}
+	k := strings.ToLower(strings.TrimSpace(mf.Kind))
+	m := strings.ToLower(strings.TrimSpace(mf.MimeType))
+	if k == "sticker" {
+		return true
+	}
+	if (k == "image" || k == "photo") && (m == "image/webp" || m == "image/png") {
+		return true
+	}
+	return false
+}
+
+// validatePayloadMediaKindCompatibility blocks P0-SRV-3 kind-spoofing (e.g. uploading an image bomb
+// with kind:"video"/"file" and broadcasting it as MsgTypeImage or MsgTypeSticker).
+func (s *Server) validatePayloadMediaKindCompatibility(ctx context.Context, msgType int, isGIF bool, payload map[string]any, attachedMF *models.MediaFile) (int, string) {
+	resolveMF := func(m map[string]any) *models.MediaFile {
+		if m == nil {
+			return nil
+		}
+		if fid, _ := m["file_id"].(string); strings.TrimSpace(fid) != "" {
+			if mf, err := s.store.GetMediaFile(ctx, strings.TrimSpace(fid)); err == nil && mf != nil {
+				return mf
+			}
+		}
+		if rawURL, _ := m["url"].(string); strings.TrimSpace(rawURL) != "" {
+			if fid := extractMediaFileIDFromURLAPI(strings.TrimSpace(rawURL)); fid != "" {
+				if mf, err := s.store.GetMediaFile(ctx, fid); err == nil && mf != nil {
+					return mf
+				}
+			}
+		}
+		return nil
+	}
+	if attachedMF == nil {
+		attachedMF = resolveMF(payload)
+	}
+	switch msgType {
+	case models.MsgTypeImage:
+		if !isGIF && attachedMF != nil && !isImageCompatibleMediaFile(attachedMF) {
+			return http.StatusBadRequest, "媒体类型与图片消息不兼容"
+		}
+	case models.MsgTypeSticker:
+		if attachedMF != nil && !isStickerCompatibleMediaFile(attachedMF) {
+			return http.StatusBadRequest, "媒体类型与贴纸消息不兼容"
+		}
+	case models.MsgTypeAlbum:
+		if items, ok := payload["items"].([]any); ok {
+			for _, it := range items {
+				im, ok := it.(map[string]any)
+				if !ok || im == nil {
+					continue
+				}
+				itemMF := resolveMF(im)
+				if itemMF == nil {
+					continue
+				}
+				itemType := intFromAny(im["type"])
+				if itemType == models.MsgTypeImage && !isImageCompatibleMediaFile(itemMF) {
+					return http.StatusBadRequest, "相册媒体类型与图片不兼容"
+				}
+			}
+		}
+	}
+	return 0, ""
+}
+
+// validateAvatarMediaCompatibility enforces P0-SRV-3 on REST user/group avatar endpoints so
+// a media uploaded with kind:"video" or kind:"file" cannot be broadcast as a static image avatar.
+func validateAvatarMediaCompatibility(mf *models.MediaFile, isVideoSlot bool, rawURL string, pairedVideoFileID string) (int, string) {
+	if mf == nil {
+		return 0, ""
+	}
+	if isVideoSlot {
+		if !isVideoCompatibleMediaFile(mf) {
+			return http.StatusBadRequest, "视频头像仅支持合法视频媒体"
+		}
+		return 0, ""
+	}
+	// Static avatar_url slot: allow explicit /poster variant of a video avatar or paired videoFileID
+	// (which the handler normalizes to /poster or clears).
+	lowerURL := strings.ToLower(strings.TrimSpace(rawURL))
+	if strings.Contains(lowerURL, "/poster") || strings.Contains(lowerURL, "variant=poster") {
+		if isVideoCompatibleMediaFile(mf) || isImageCompatibleMediaFile(mf) {
+			return 0, ""
+		}
+		return http.StatusBadRequest, "头像媒体类型不兼容"
+	}
+	if pairedVideoFileID != "" && mf.FileID == pairedVideoFileID && isVideoCompatibleMediaFile(mf) {
+		return 0, ""
+	}
+	if !isImageCompatibleMediaFile(mf) {
+		return http.StatusBadRequest, "头像仅支持合法图片媒体（禁止使用 file/video 类型冒充图片头像）"
+	}
+	return 0, ""
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
@@ -1570,11 +1813,13 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	// P0-2: Always normalize legacy "content"/"caption" into canonical "text" so Windows/Android/iOS MTProto never see blank bubbles.
 	normalizeMessageTextPayload(req.Payload)
-	preMsgType := models.MsgTypeText
-	if t, ok := req.Payload["type"].(float64); ok {
-		preMsgType = int(t)
+	// P0-SRV-1: Strict client MsgType whitelist — reject control-plane (101..107), service (13), call (10), and unknown types!
+	msgType, okType := parseAndValidateClientMsgType(req.Payload)
+	if !okType {
+		writeErr(w, http.StatusBadRequest, "不支持的消息类型")
+		return
 	}
-	if code, detail := ValidatePayloadAntiBomb(req.Payload, preMsgType); code != "" {
+	if code, detail := ValidatePayloadAntiBomb(req.Payload, msgType); code != "" {
 		writeValidationErr(w, code, detail)
 		return
 	}
@@ -1600,11 +1845,6 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	msgType := models.MsgTypeText
-	if t, ok := req.Payload["type"].(float64); ok {
-		msgType = int(t)
-	}
 	// Detect GIF / animated media payloads (whether uploaded via /media/upload with kind=gif,
 	// sent as image/gif, marked is_animated, or referencing a built-in GIF).
 	isAnimatedPayload, _ := req.Payload["is_animated"].(bool)
@@ -1629,6 +1869,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		strings.EqualFold(strings.TrimSpace(payloadKind), "gif") ||
 		strings.EqualFold(strings.TrimSpace(payloadMime), "image/gif") ||
 		strings.TrimSpace(payloadBuiltinGIF) != ""
+	if code, errMsg := s.validatePayloadMediaKindCompatibility(r.Context(), msgType, isGIFPayload, req.Payload, attachedMF); code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
 	if isGIFPayload {
 		req.Payload["is_animated"] = true
 		if attachedMF != nil {
@@ -1691,6 +1935,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			if !s.requireFeature(w, r, "allow_stickers_and_gif") {
 				return
 			}
+		case models.MsgTypePoll:
+			if !s.requireFeature(w, r, "allow_create_poll") {
+				return
+			}
+		case models.MsgTypeTodoList:
+			if !s.requireFeature(w, r, "allow_todo_lists") {
+				return
+			}
 		}
 	}
 	if req.TTLSec > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
@@ -1720,11 +1972,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if _, hasFromName := req.Payload["from_name"]; !hasFromName {
-		if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil {
-			req.Payload["from_name"] = u.Nickname
-		}
+	// P0-SRV-1: Always overwrite from_name with authenticated user's authoritative nickname (never trust client-supplied from_name).
+	realNickname := ""
+	if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil && u != nil {
+		realNickname = u.Nickname
 	}
+	sanitizeClientMessagePayload(req.Payload, realNickname)
 	req.Payload["message_id"] = req.MessageID
 	req.Payload["from_uid"] = claims.UID
 	req.Payload["sent_at"] = time.Now().UTC().Format(time.RFC3339)

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/wshub"
 
@@ -724,6 +725,10 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			Popup   bool   `json:"popup"`
 		}
 		if err := json.Unmarshal(evt.Payload, &p); err == nil && strings.TrimSpace(p.Message) != "" && len(uids) > 0 {
+			// P1-OTP-SRV: Never emit plaintext login OTP as a modal UpdateServiceNotification popup.
+			if api.IsOTPServiceNotification(p.Title, p.Message) {
+				return
+			}
 			now := int(time.Now().Unix())
 			notifType := strings.TrimSpace(p.Type)
 			if notifType == "" {
@@ -1780,6 +1785,9 @@ func (g *Gateway) sendServiceNotification(ctx context.Context, targetUID, title,
 	}
 	if fullText == "" {
 		return
+	}
+	if api.IsOTPServiceNotification(cleanTitle, cleanBody) {
+		showBanner = false
 	}
 	now := time.Now().UTC()
 	shortID := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]

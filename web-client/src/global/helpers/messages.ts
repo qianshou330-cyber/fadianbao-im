@@ -410,6 +410,37 @@ export function mergeIdRanges(ranges: number[][], idsUpdate: number[]): number[]
   return newOutlyingLists;
 }
 
+function findServiceNotificationAuthCode(text: string): { code: string; offset: number } | undefined {
+  // 1. High-precision keyword-anchored match for CN/EN 5-8 digit login/verification codes
+  const strictKeywordRe = /(?:登录验证码|验证码|登录码|动态码|安全码|login\s*code|verification\s*code|auth\s*code|passcode|otp)\s*(?:is|for)?\s*(?:为|是)?\s*[:：]?\s*(\d{5,8})(?:$|[^\d])/i;
+  const strictMatch = strictKeywordRe.exec(text);
+  if (strictMatch?.[1]) {
+    const code = strictMatch[1];
+    const relIdx = strictMatch[0].lastIndexOf(code);
+    return { code, offset: strictMatch.index + relIdx };
+  }
+  // 2. Looser keyword match within 16 non-digit chars (e.g. "【登录验证码】\n123456")
+  const looseKeywordRe = /(?:验证码|登录码|login\s*code|verification\s*code|code)[^\d]{0,16}(\d{5,8})(?:$|[^\d])/i;
+  const looseMatch = looseKeywordRe.exec(text);
+  if (looseMatch?.[1]) {
+    const code = looseMatch[1];
+    const relIdx = looseMatch[0].lastIndexOf(code);
+    return { code, offset: looseMatch.index + relIdx };
+  }
+  // 3. Safe fallback: standalone 5-8 digit run bounded by non-digit/non-hyphen (avoids phones/dates/777000)
+  const fallbackRe = /(?:^|[^\d-])(\d{5,8})(?:$|[^\d-])/g;
+  let m = fallbackRe.exec(text);
+  while (m) {
+    const code = m[1];
+    if (code && code !== SERVICE_NOTIFICATIONS_USER_ID) {
+      const relIdx = m[0].lastIndexOf(code);
+      return { code, offset: m.index + relIdx };
+    }
+    m = fallbackRe.exec(text);
+  }
+  return undefined;
+}
+
 export function extractMessageText(message: ApiMessage | ApiStory, asPreview?: boolean) {
   const contentText = message.content.text;
   if (!contentText) {
@@ -423,17 +454,26 @@ export function extractMessageText(message: ApiMessage | ApiStory, asPreview?: b
 
   if (text && 'chatId' in message) {
     if (message.chatId === SERVICE_NOTIFICATIONS_USER_ID) {
-      const authCode = text.match(/^\D*([\d-]{5,7})\D/)?.[1];
-      if (authCode) {
-        entities = [
-          ...entities || [],
-          {
-            type: asPreview ? ApiMessageEntityTypes.Spoiler : ApiMessageEntityTypes.Code,
-            offset: text.indexOf(authCode),
-            length: authCode.length,
-          },
-        ];
-        entities.sort((a, b) => (a.offset > b.offset ? 1 : -1));
+      const found = findServiceNotificationAuthCode(text);
+      if (found) {
+        const targetType = asPreview ? ApiMessageEntityTypes.Spoiler : ApiMessageEntityTypes.Code;
+        const end = found.offset + found.code.length;
+        const alreadyCovered = Boolean(entities?.some((entity) => (
+          entity.type === targetType
+          && entity.offset <= found.offset
+          && entity.offset + entity.length >= end
+        )));
+        if (!alreadyCovered) {
+          entities = [
+            ...entities || [],
+            {
+              type: targetType,
+              offset: found.offset,
+              length: found.code.length,
+            },
+          ];
+          entities.sort((a, b) => (a.offset > b.offset ? 1 : -1));
+        }
       }
     }
 

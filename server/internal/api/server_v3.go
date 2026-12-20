@@ -807,12 +807,6 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if avatarChanged {
-		if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) != "" {
-			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", *req.AvatarURL); code != 0 {
-				writeErr(w, code, msg)
-				return
-			}
-		}
 		var reqVideoFID, reqVideoURL string
 		if req.VideoFileID != nil {
 			reqVideoFID = strings.TrimSpace(*req.VideoFileID)
@@ -820,9 +814,29 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		if req.AvatarVideoURL != nil {
 			reqVideoURL = strings.TrimSpace(*req.AvatarVideoURL)
 		}
-		if reqVideoFID != "" || reqVideoURL != "" {
-			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL); code != 0 {
+		pairedVideoFID := reqVideoFID
+		if pairedVideoFID == "" && reqVideoURL != "" {
+			pairedVideoFID = extractMediaFileIDFromURLAPI(reqVideoURL)
+		}
+		if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) != "" {
+			avMF, code, msg := s.authorizeMediaRef(r.Context(), claims, "", *req.AvatarURL)
+			if code != 0 {
 				writeErr(w, code, msg)
+				return
+			}
+			if c2, m2 := validateAvatarMediaCompatibility(avMF, false, *req.AvatarURL, pairedVideoFID); c2 != 0 {
+				writeErr(w, c2, m2)
+				return
+			}
+		}
+		if reqVideoFID != "" || reqVideoURL != "" {
+			vidMF, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL)
+			if code != 0 {
+				writeErr(w, code, msg)
+				return
+			}
+			if c2, m2 := validateAvatarMediaCompatibility(vidMF, true, reqVideoURL, pairedVideoFID); c2 != 0 {
+				writeErr(w, c2, m2)
 				return
 			}
 		}
@@ -1524,25 +1538,37 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	var reqVideoFID, reqVideoURL string
+	if req.VideoFileID != nil {
+		reqVideoFID = strings.TrimSpace(*req.VideoFileID)
+	}
+	if req.AvatarVideoURL != nil {
+		reqVideoURL = strings.TrimSpace(*req.AvatarVideoURL)
+	}
+	pairedVideoFID := reqVideoFID
+	if pairedVideoFID == "" && reqVideoURL != "" {
+		pairedVideoFID = extractMediaFileIDFromURLAPI(reqVideoURL)
+	}
 	if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) != "" {
-		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", *req.AvatarURL); code != 0 {
+		avMF, code, msg := s.authorizeMediaRef(r.Context(), claims, "", *req.AvatarURL)
+		if code != 0 {
 			writeErr(w, code, msg)
 			return
 		}
+		if c2, m2 := validateAvatarMediaCompatibility(avMF, false, *req.AvatarURL, pairedVideoFID); c2 != 0 {
+			writeErr(w, c2, m2)
+			return
+		}
 	}
-	if req.VideoFileID != nil || req.AvatarVideoURL != nil {
-		var reqVideoFID, reqVideoURL string
-		if req.VideoFileID != nil {
-			reqVideoFID = strings.TrimSpace(*req.VideoFileID)
+	if reqVideoFID != "" || reqVideoURL != "" {
+		vidMF, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL)
+		if code != 0 {
+			writeErr(w, code, msg)
+			return
 		}
-		if req.AvatarVideoURL != nil {
-			reqVideoURL = strings.TrimSpace(*req.AvatarVideoURL)
-		}
-		if reqVideoFID != "" || reqVideoURL != "" {
-			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL); code != 0 {
-				writeErr(w, code, msg)
-				return
-			}
+		if c2, m2 := validateAvatarMediaCompatibility(vidMF, true, reqVideoURL, pairedVideoFID); c2 != 0 {
+			writeErr(w, c2, m2)
+			return
 		}
 	}
 	updated, err := s.store.UpdateGroupSettings(r.Context(), gid, req.Name, req.Description, req.Announcement, req.InviteSlug, req.SlowModeSec, req.IsMutedAll)

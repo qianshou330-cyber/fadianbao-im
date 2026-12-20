@@ -6613,13 +6613,6 @@ export async function dispatchFdbMethod(
     case 'requestAppWebView': {
       const botId = String(p?.bot?.id || p?.app?.botId || '');
       const app = getMiniAppByBotId(botId);
-      const targetUrl = String(p?.url || app?.url || '').trim();
-      if (!targetUrl) return undefined;
-
-      if (app?.open_mode === 'external_browser' && typeof window !== 'undefined') {
-        window.open(targetUrl, '_blank', 'noopener,noreferrer');
-        return undefined;
-      }
 
       const apiBase = getServerBaseUrl();
       const launch = app?.id !== undefined
@@ -6628,6 +6621,25 @@ export async function dispatchFdbMethod(
           (path, init) => fdbClient.apiFetch(path, init),
         ).catch(() => undefined)
         : undefined;
+
+      if (app && launch) {
+        if (launch.open_mode) app.open_mode = launch.open_mode;
+        if (launch.url) app.url = launch.url;
+        if (launch.route_mode) app.route_mode = launch.route_mode as GoMiniApp['route_mode'];
+        if (launch.hosting_mode) app.hosting_mode = launch.hosting_mode as GoMiniApp['hosting_mode'];
+        if (launch.fallback_url !== undefined) app.fallback_url = launch.fallback_url;
+      }
+
+      const targetUrl = String(p?.url || launch?.url || app?.url || '').trim();
+      if (!targetUrl) return undefined;
+
+      const effectiveOpenMode = String(launch?.open_mode || app?.open_mode || '').trim().toLowerCase();
+      if (effectiveOpenMode === 'external_browser' && typeof window !== 'undefined') {
+        const externalUrl = String(launch?.url || targetUrl).trim();
+        window.open(externalUrl, '_blank', 'noopener,noreferrer');
+        return undefined;
+      }
+
       const routeConfig = resolveMiniAppRoutes(app, targetUrl, apiBase, {
         adminProxyToken: app?.visibility === 'admin_only' ? fdbClient.token : undefined,
         launch,
@@ -6635,7 +6647,7 @@ export async function dispatchFdbMethod(
       const resolvedUrl = routeConfig.initialRoute.url || targetUrl;
       const isSameOrigin = Boolean(routeConfig.initialRoute.isSameOrigin);
 
-      const isFs = isMiniAppFullscreenMode(launch?.open_mode || app?.open_mode);
+      const isFs = isMiniAppFullscreenMode(effectiveOpenMode);
       return {
         url: resolvedUrl,
         originalUrl: targetUrl,

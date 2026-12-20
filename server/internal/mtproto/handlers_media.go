@@ -172,7 +172,32 @@ func (g *Gateway) RegisterDirectUploadMedia(uid string, mtprotoFileID int64, mf 
 	g.ossBackedMu.Unlock()
 }
 
-// consumeDirectUploadMedia atomically pops and returns a valid direct-upload stub strictly owned by uid.
+// peekDirectUploadMedia returns a copy of a valid direct-upload stub owned by uid WITHOUT removing it,
+// so validation failures or transient send/DB errors can retry cleanly (P1-SRV-5).
+func (g *Gateway) peekDirectUploadMedia(uid string, mtprotoFileID int64) *models.MediaFile {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 {
+		return nil
+	}
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	now := time.Now()
+	g.ossBackedMu.Lock()
+	entry, ok := g.ossBackedUploads[key]
+	if ok && (entry.MediaFile == nil || entry.UID != uid || now.After(entry.ExpiresAt)) {
+		if now.After(entry.ExpiresAt) {
+			delete(g.ossBackedUploads, key)
+		}
+		g.ossBackedMu.Unlock()
+		return nil
+	}
+	g.ossBackedMu.Unlock()
+	if !ok {
+		return nil
+	}
+	cp := *entry.MediaFile
+	return &cp
+}
+
+// consumeDirectUploadMedia removes a direct-upload stub strictly owned by uid after send/persist succeeds.
 func (g *Gateway) consumeDirectUploadMedia(uid string, mtprotoFileID int64) *models.MediaFile {
 	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 {
 		return nil
@@ -181,7 +206,7 @@ func (g *Gateway) consumeDirectUploadMedia(uid string, mtprotoFileID int64) *mod
 	now := time.Now()
 	g.ossBackedMu.Lock()
 	entry, ok := g.ossBackedUploads[key]
-	if ok {
+	if ok && entry.UID == uid {
 		delete(g.ossBackedUploads, key)
 	}
 	g.ossBackedMu.Unlock()
@@ -190,6 +215,71 @@ func (g *Gateway) consumeDirectUploadMedia(uid string, mtprotoFileID int64) *mod
 	}
 	cp := *entry.MediaFile
 	return &cp
+}
+
+func (g *Gateway) consumeDirectUploadMediaFromInputMedia(uid string, mediaIn tg.InputMediaClass) {
+	if g == nil || uid == "" || mediaIn == nil {
+		return
+	}
+	switch m := mediaIn.(type) {
+	case *tg.InputMediaUploadedPhoto:
+		if fid := inputFileIDOf(m.File); fid != 0 {
+			g.consumeDirectUploadMedia(uid, fid)
+		}
+	case *tg.InputMediaUploadedDocument:
+		if fid := inputFileIDOf(m.File); fid != 0 {
+			g.consumeDirectUploadMedia(uid, fid)
+		}
+	}
+}
+
+// isDirectUploadCompatible enforces P0-SRV-3: prevents using a direct-uploaded file declared as
+// kind:"video" or kind:"file" (which could otherwise evade image/avatar constraints) as a photo, avatar, or sticker.
+func isDirectUploadCompatible(mf *models.MediaFile, targetKind, targetDefaultMime string) bool {
+	if mf == nil {
+		return false
+	}
+	dk := strings.ToLower(strings.TrimSpace(mf.Kind))
+	dm := strings.ToLower(strings.TrimSpace(mf.MimeType))
+	tk := strings.ToLower(strings.TrimSpace(targetKind))
+	tm := strings.ToLower(strings.TrimSpace(targetDefaultMime))
+
+	switch tk {
+	case "image", "photo":
+		if dm == "image/svg+xml" || !strings.HasPrefix(dm, "image/") {
+			return false
+		}
+		return dk == "image" || dk == "photo" || dk == "avatar" || dk == "gif"
+	case "avatar":
+		if strings.HasPrefix(tm, "video/") {
+			return (dk == "avatar" || dk == "video") && strings.HasPrefix(dm, "video/")
+		}
+		if dm == "image/svg+xml" || !strings.HasPrefix(dm, "image/") {
+			return false
+		}
+		return dk == "avatar" || dk == "image" || dk == "photo"
+	case "sticker":
+		if dk == "sticker" {
+			return true
+		}
+		return (dk == "image" || dk == "photo") && (dm == "image/webp" || dm == "image/png")
+	case "video", "video_note":
+		return (dk == "video" || dk == "video_note" || dk == "gif" || dk == "avatar") && strings.HasPrefix(dm, "video/")
+	case "voice":
+		return (dk == "voice" || dk == "audio") && (strings.HasPrefix(dm, "audio/") || dm == "application/ogg")
+	case "gif":
+		if dk == "gif" {
+			return true
+		}
+		if (dk == "video" || dk == "video_note") && dm == "video/mp4" {
+			return true
+		}
+		return (dk == "image" || dk == "photo") && dm == "image/gif"
+	case "file":
+		return true
+	default:
+		return dk == tk
+	}
 }
 
 func (g *Gateway) maxPerUserUploadBytes(ctx context.Context) int64 {
@@ -858,13 +948,18 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		return nil, 0, 0, errors.New("unsupported input file type")
 	}
 
-	// Round 20 Zero-Copy Direct-OSS Stub Bridge:
-	// If the client already uploaded the binary directly to OSS / ESA chunked upload with this
-	// mtproto_file_id (strictly scoped to uploaderUID), commit immediately with 0 disk I/O and 0 OSS re-upload!
-	if directMF := g.consumeDirectUploadMedia(uploaderUID, fileID); directMF != nil {
+	// Round 20/22 Zero-Copy Direct-OSS Stub Bridge:
+	// Peek without consuming so validation/send retries still hit, and strictly validate kind/MIME compatibility (P0-SRV-3/P1-SRV-5).
+	if directMF := g.peekDirectUploadMedia(uploaderUID, fileID); directMF != nil {
+		if !isDirectUploadCompatible(directMF, kind, defaultMime) {
+			if kind == "image" || kind == "avatar" {
+				return nil, 0, 0, tgerr.New(400, "PHOTO_INVALID")
+			}
+			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
+		}
 		if thumbIn != nil {
 			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && len(tb) > 0 {
-				if dimErr := api.ValidateImageDimensions(tb); !errors.Is(dimErr, api.ErrImageTooLarge) {
+				if dimErr := api.ValidateImageDimensions(tb); dimErr == nil {
 					mediaDir := g.mediaDirPath()
 					if err := os.MkdirAll(mediaDir, 0o755); err == nil {
 						tKey := directMF.FileID + ".thumb.jpg"
@@ -1022,6 +1117,11 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 
 	canReuseExisting := func(existing *models.MediaFile) bool {
 		if existing == nil || strings.EqualFold(kind, "voice") || !strings.EqualFold(existing.Kind, kind) {
+			return false
+		}
+		// P1-SRV-6: Strictly restrict MTProto SHA-256 deduplication to the same uploader account
+		// so cross-user uploads never leak private filenames or overwrite another user's thumbnail.
+		if existing.UploaderUID != uploaderUID {
 			return false
 		}
 		if _, err := os.Stat(filepath.Join(mediaDir, filepath.FromSlash(existing.StorageKey))); err != nil {
@@ -1183,6 +1283,8 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		relKey := goFileID + ext
 		fullPath := filepath.Join(mediaDir, relKey)
 
+		origFullPath := fullPath
+		origSpillPath := ""
 		if canDirectRename {
 			// Atomically truncate, close, and rename direct-layout spill file straight to final m_<uuid><ext> (ZERO 2nd disk write!).
 			renameErr := func() error {
@@ -1202,6 +1304,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				if srcPath == "" {
 					return errors.New("direct spill path missing")
 				}
+				origSpillPath = srcPath
 				_ = os.Chmod(srcPath, 0o644)
 				if err := os.Rename(srcPath, fullPath); err != nil {
 					// Fallback copy if cross-device EXDEV
@@ -1233,6 +1336,22 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				return nil
 			}()
 			if renameErr != nil {
+				// Restore spill file handle if still on disk so retry works; otherwise free upload quota cleanly.
+				restored := false
+				if origSpillPath != "" {
+					if reopened, oErr := os.OpenFile(origSpillPath, os.O_RDWR, 0o600); oErr == nil {
+						buf.ioMu.Lock()
+						buf.mu.Lock()
+						buf.spillFile = reopened
+						buf.spillPath = origSpillPath
+						buf.mu.Unlock()
+						buf.ioMu.Unlock()
+						restored = true
+					}
+				}
+				if !restored {
+					committed = true
+				}
 				return nil, 0, 0, renameErr
 			}
 		} else {
@@ -1255,9 +1374,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		if (isImageMime || kind == "gif" || ((kind == "image" || kind == "avatar" || kind == "sticker") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
 			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) {
 				_ = os.Remove(fullPath)
-				if canDirectRename {
-					committed = true
-				}
+				committed = true
 				return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
 			}
 		}
@@ -1383,7 +1500,32 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		}
 		api.PopulateMediaDerivativeSizes(mediaDir, mf)
 		if err := g.store.SaveMediaFile(ctx, mf); err != nil {
-			_ = os.Remove(fullPath)
+			// P1-SRV-5: On DB failure after canDirectRename, attempt to roll back the spill file so retries
+			// still have all parts intact; if rollback is not possible, mark committed=true to avoid quota leak!
+			if canDirectRename {
+				restored := false
+				if origSpillPath != "" && fullPath == origFullPath {
+					if rErr := os.Rename(fullPath, origSpillPath); rErr == nil {
+						if reopened, oErr := os.OpenFile(origSpillPath, os.O_RDWR, 0o600); oErr == nil {
+							buf.ioMu.Lock()
+							buf.mu.Lock()
+							buf.spillFile = reopened
+							buf.spillPath = origSpillPath
+							buf.mu.Unlock()
+							buf.ioMu.Unlock()
+							restored = true
+						} else {
+							_ = os.Remove(origSpillPath)
+						}
+					}
+				}
+				if !restored {
+					_ = os.Remove(fullPath)
+					committed = true
+				}
+			} else {
+				_ = os.Remove(fullPath)
+			}
 			return nil, 0, 0, err
 		}
 		g.setMediaDims(mf.FileID, w, h)
@@ -1787,6 +1929,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			log.Printf("[mtproto] handleUploadMedia photo commitInputFile failed uid=%s err=%v", me.UID, err)
 			return nil, true, tgerr.New(400, "PHOTO_INVALID")
 		}
+		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(media.File))
 		pid := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
 		return &tg.MessageMediaPhoto{
 			Photo: g.buildPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), dcID),
@@ -1827,6 +1970,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 			log.Printf("[mtproto] handleUploadMedia doc commitInputFile failed uid=%s kind=%s mime=%s err=%v", me.UID, kind, media.MimeType, err)
 			return nil, true, tgerr.New(400, "FILE_INVALID")
 		}
+		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(media.File))
 		// Strictly guarantee returned docID != client's uploaded InputFile.ID so tdesktop clears uploadingData!
 		did := g.idMap.FileIDNotEqual(mf.FileID, inputFileIDOf(media.File))
 		var attrs []tg.DocumentAttributeClass

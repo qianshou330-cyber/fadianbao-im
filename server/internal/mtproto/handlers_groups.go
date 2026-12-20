@@ -795,6 +795,14 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || updated == nil {
 			return nil, true, tgerr.New(500, "CHAT_PHOTO_FAILED")
 		}
+		if ph, ok := req.Photo.(*tg.InputChatUploadedPhoto); ok {
+			if vObj, okV := ph.GetVideo(); okV && vObj != nil {
+				g.consumeDirectUploadMedia(me.UID, inputFileIDOf(vObj))
+			}
+			if fObj, okF := ph.GetFile(); okF && fObj != nil {
+				g.consumeDirectUploadMedia(me.UID, inputFileIDOf(fObj))
+			}
+		}
 		_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
 			GroupID:   gid,
 			ActorUID:  me.UID,

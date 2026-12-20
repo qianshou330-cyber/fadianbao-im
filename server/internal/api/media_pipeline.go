@@ -485,6 +485,10 @@ const (
 // ErrImageTooLarge is returned when an uploaded image exceeds safe dimension or pixel limits.
 var ErrImageTooLarge = errors.New("image dimensions exceed safety limit")
 
+// ErrImageInvalidHeader is returned when an image with raster magic bytes has a truncated,
+// malformed, or unparseable dimension header so pixel-bomb checks cannot be silently bypassed.
+var ErrImageInvalidHeader = errors.New("invalid or truncated image dimension header")
+
 // mediaTranscodeSem bounds concurrent ffmpeg/transcode subprocesses (WebP, GIF, voice) to prevent CPU/RAM exhaustion.
 var mediaTranscodeSem = make(chan struct{}, 4)
 
@@ -503,12 +507,127 @@ func releaseMediaTranscodeSem() {
 
 func validateImageConfigDims(w, h int) error {
 	if w <= 0 || h <= 0 {
-		return nil
+		return ErrImageInvalidHeader
 	}
 	if w > maxDecodeImageDim || h > maxDecodeImageDim || int64(w)*int64(h) > maxDecodeImagePixels {
 		return fmt.Errorf("%w (%dx%d)", ErrImageTooLarge, w, h)
 	}
 	return nil
+}
+
+func isJPEGSOFMarker(m byte) bool {
+	return m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc
+}
+
+func isJPEGStandaloneMarker(m byte) bool {
+	return m == 0x00 || m == 0x01 || (m >= 0xd0 && m <= 0xd8)
+}
+
+func isJPEGMagic(raw []byte) bool {
+	return len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff
+}
+
+// parseJPEGDimsBytes walks JPEG marker segments (skipping APPn/EXIF/ICC/COM blocks)
+// to extract SOF frame dimensions without allocating pixel buffers.
+func parseJPEGDimsBytes(raw []byte) (int, int, bool) {
+	if len(raw) < 4 || raw[0] != 0xff || raw[1] != 0xd8 {
+		return 0, 0, false
+	}
+	i := 2
+	for steps := 0; steps < 512 && i < len(raw); steps++ {
+		if raw[i] != 0xff {
+			return 0, 0, false
+		}
+		for i < len(raw) && raw[i] == 0xff {
+			i++
+		}
+		if i >= len(raw) {
+			return 0, 0, false
+		}
+		marker := raw[i]
+		i++
+		if marker == 0xd9 || marker == 0xda { // EOI or SOS before SOF
+			return 0, 0, false
+		}
+		if isJPEGStandaloneMarker(marker) {
+			continue
+		}
+		if i+2 > len(raw) {
+			return 0, 0, false
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[i : i+2]))
+		if segLen < 2 || i+segLen > len(raw) {
+			return 0, 0, false
+		}
+		if isJPEGSOFMarker(marker) {
+			if segLen < 7 || i+7 > len(raw) {
+				return 0, 0, false
+			}
+			h := int(binary.BigEndian.Uint16(raw[i+3 : i+5]))
+			w := int(binary.BigEndian.Uint16(raw[i+5 : i+7]))
+			if w > 0 && h > 0 {
+				return w, h, true
+			}
+			return 0, 0, false
+		}
+		i += segLen
+	}
+	return 0, 0, false
+}
+
+// parseJPEGDimsReadSeeker seeks past large EXIF/ICC/APPn segments on disk to locate SOF dimensions.
+func parseJPEGDimsReadSeeker(r io.ReadSeeker) (int, int, bool) {
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, 0, false
+	}
+	var soi [2]byte
+	if _, err := io.ReadFull(r, soi[:]); err != nil || soi[0] != 0xff || soi[1] != 0xd8 {
+		return 0, 0, false
+	}
+	var b [1]byte
+	var hdr [7]byte
+	for steps := 0; steps < 512; steps++ {
+		if _, err := io.ReadFull(r, b[:]); err != nil || b[0] != 0xff {
+			return 0, 0, false
+		}
+		for b[0] == 0xff {
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return 0, 0, false
+			}
+		}
+		marker := b[0]
+		if marker == 0xd9 || marker == 0xda {
+			return 0, 0, false
+		}
+		if isJPEGStandaloneMarker(marker) {
+			continue
+		}
+		if _, err := io.ReadFull(r, hdr[:2]); err != nil {
+			return 0, 0, false
+		}
+		segLen := int(binary.BigEndian.Uint16(hdr[:2]))
+		if segLen < 2 {
+			return 0, 0, false
+		}
+		if isJPEGSOFMarker(marker) {
+			if segLen < 7 {
+				return 0, 0, false
+			}
+			if _, err := io.ReadFull(r, hdr[2:7]); err != nil {
+				return 0, 0, false
+			}
+			h := int(binary.BigEndian.Uint16(hdr[3:5]))
+			w := int(binary.BigEndian.Uint16(hdr[5:7]))
+			if w > 0 && h > 0 {
+				return w, h, true
+			}
+			return 0, 0, false
+		}
+		if _, err := r.Seek(int64(segLen-2), io.SeekCurrent); err != nil {
+			return 0, 0, false
+		}
+	}
+	return 0, 0, false
 }
 
 func parseWebPHeaderDims(raw []byte) (int, int, bool) {
@@ -541,21 +660,36 @@ func parseWebPHeaderDims(raw []byte) (int, int, bool) {
 	return 0, 0, false
 }
 
-// ValidateImageDimensions inspects image headers via image.DecodeConfig (plus WebP RIFF headers) without allocating pixel buffers.
+// ValidateImageDimensions inspects image headers via image.DecodeConfig (plus WebP RIFF & JPEG SOF parsers)
+// without allocating pixel buffers. Returns ErrImageInvalidHeader if known raster image magic fails parsing.
 func ValidateImageDimensions(raw []byte) error {
 	if len(raw) == 0 {
 		return nil
 	}
-	if w, h, ok := parseWebPHeaderDims(raw); ok {
-		return validateImageConfigDims(w, h)
+	if isWebPMagic(raw) {
+		if w, h, ok := parseWebPHeaderDims(raw); ok {
+			return validateImageConfigDims(w, h)
+		}
+		return ErrImageInvalidHeader
+	}
+	if isJPEGMagic(raw) {
+		if w, h, ok := parseJPEGDimsBytes(raw); ok {
+			return validateImageConfigDims(w, h)
+		}
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
+			return validateImageConfigDims(cfg.Width, cfg.Height)
+		}
+		return ErrImageInvalidHeader
 	}
 	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
 		return validateImageConfigDims(cfg.Width, cfg.Height)
+	} else if hasImageHeaderMagic(raw) {
+		return ErrImageInvalidHeader
 	}
 	return nil
 }
 
-// ValidateImageFileDimensions inspects an image file's header via image.DecodeConfig (plus WebP RIFF headers) before decoding.
+// ValidateImageFileDimensions inspects an image file's header via image.DecodeConfig (plus WebP RIFF & JPEG SOF segment seeking) before decoding.
 func ValidateImageFileDimensions(srcPath string) error {
 	f, err := os.Open(srcPath)
 	if err != nil {
@@ -563,9 +697,25 @@ func ValidateImageFileDimensions(srcPath string) error {
 	}
 	defer f.Close()
 	var head [32]byte
-	if n, rErr := io.ReadFull(f, head[:]); rErr == nil || n >= 30 {
-		if w, h, ok := parseWebPHeaderDims(head[:n]); ok {
-			return validateImageConfigDims(w, h)
+	n, _ := io.ReadFull(f, head[:])
+	if n > 0 {
+		hSlice := head[:n]
+		if isWebPMagic(hSlice) {
+			if w, h, ok := parseWebPHeaderDims(hSlice); ok {
+				return validateImageConfigDims(w, h)
+			}
+			return ErrImageInvalidHeader
+		}
+		if isJPEGMagic(hSlice) {
+			if w, h, ok := parseJPEGDimsReadSeeker(f); ok {
+				return validateImageConfigDims(w, h)
+			}
+			if _, sErr := f.Seek(0, io.SeekStart); sErr == nil {
+				if cfg, _, dErr := image.DecodeConfig(f); dErr == nil {
+					return validateImageConfigDims(cfg.Width, cfg.Height)
+				}
+			}
+			return ErrImageInvalidHeader
 		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -573,6 +723,8 @@ func ValidateImageFileDimensions(srcPath string) error {
 	}
 	if cfg, _, err := image.DecodeConfig(f); err == nil {
 		return validateImageConfigDims(cfg.Width, cfg.Height)
+	} else if n > 0 && hasImageHeaderMagic(head[:n]) {
+		return ErrImageInvalidHeader
 	}
 	return nil
 }

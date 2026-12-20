@@ -5164,7 +5164,11 @@ func (g *Gateway) handleSendMedia(
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, mediaKindFromMsgType(msgType, payload), false); err != nil {
 			return nil, true, err
 		}
-		return dispatchOrSchedule(msgType, payload)
+		upd, handled, sendErr := dispatchOrSchedule(msgType, payload)
+		if sendErr == nil {
+			g.consumeDirectUploadMediaFromInputMedia(me.UID, req.Media)
+		}
+		return upd, handled, sendErr
 	}
 
 	switch media := req.Media.(type) {
@@ -5415,6 +5419,7 @@ func (g *Gateway) handleSendMultiMedia(
 		if err := g.store.SaveAuditMessage(ctx, audit); err != nil {
 			return nil, true, tgerr.New(500, "MESSAGE_SAVE_FAILED")
 		}
+		g.consumeDirectUploadMediaFromInputMedia(me.UID, item.Media)
 		if audit.TGMsgID > 0 {
 			payload["tg_msg_id"] = audit.TGMsgID
 			if updatedBytes, mErr := json.Marshal(payload); mErr == nil {

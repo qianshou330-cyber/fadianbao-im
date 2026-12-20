@@ -220,6 +220,10 @@ func (s *Server) SendServiceNotification(ctx context.Context, targetUID, title, 
 		fullText = cleanTitle
 	}
 
+	if IsOTPServiceNotification(cleanTitle, cleanBody) {
+		showBanner = false
+	}
+
 	now := time.Now().UTC()
 	msgID := "svc_" + randomHex(8)
 	payloadMap := map[string]any{
@@ -275,12 +279,48 @@ func (s *Server) SendServiceNotification(ctx context.Context, targetUID, title, 
 	}
 
 	pushTitle := models.SystemServiceNickname
-	if cleanTitle != "" {
+	pushBody := cleanBody
+	if IsOTPServiceNotification(cleanTitle, cleanBody) {
+		pushTitle = models.SystemServiceNickname + " · 登录验证码"
+		pushBody = "收到一条登录验证码，点击查看"
+	} else if cleanTitle != "" {
 		pushTitle = models.SystemServiceNickname + " · " + cleanTitle
 	}
-	s.NotifyWebPushMessage(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, pushTitle, cleanBody)
-	s.NotifyMessageAPNs(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, audit.TGMsgID, pushTitle, cleanBody)
+	s.NotifyWebPushMessage(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, pushTitle, pushBody)
+	s.NotifyMessageAPNs(ctx, models.SystemServiceUID, targetUID, models.ChannelTypePerson, audit.TGMsgID, pushTitle, pushBody)
 	return audit, nil
+}
+
+// IsOTPServiceNotification reports whether a 777000 service notification carries a login or verification OTP code.
+func IsOTPServiceNotification(title, body string) bool {
+	titleLower := strings.ToLower(strings.TrimSpace(title))
+	if strings.Contains(titleLower, "验证码") ||
+		strings.Contains(titleLower, "登录码") ||
+		strings.Contains(titleLower, "login code") ||
+		strings.Contains(titleLower, "verification code") {
+		return true
+	}
+	bodyLower := strings.ToLower(strings.TrimSpace(body))
+	hasKeyword := strings.Contains(bodyLower, "验证码") ||
+		strings.Contains(bodyLower, "登录码") ||
+		strings.Contains(bodyLower, "login code") ||
+		strings.Contains(bodyLower, "verification code")
+	if !hasKeyword {
+		return false
+	}
+	// Confirm presence of a 5..8 consecutive digit run so generic security reminders without an OTP are untouched.
+	run := 0
+	for i := 0; i < len(bodyLower); i++ {
+		if bodyLower[i] >= '0' && bodyLower[i] <= '9' {
+			run++
+		} else {
+			if run >= 5 && run <= 8 {
+				return true
+			}
+			run = 0
+		}
+	}
+	return run >= 5 && run <= 8
 }
 
 // pushAdminServiceNotice dispatches an Official 777000 Service Notification to all active admin accounts.

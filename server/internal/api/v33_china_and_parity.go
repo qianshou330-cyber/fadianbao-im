@@ -1023,21 +1023,31 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	videoFileID := strings.TrimSpace(req.VideoFileID)
+	if videoFileID == "" && strings.TrimSpace(req.AvatarVideoURL) != "" {
+		videoFileID = extractMediaFileIDFromURLAPI(strings.TrimSpace(req.AvatarVideoURL))
+	}
 	if strings.TrimSpace(req.URL) != "" {
-		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", req.URL); code != 0 {
+		avMF, code, msg := s.authorizeMediaRef(r.Context(), claims, "", req.URL)
+		if code != 0 {
 			writeErr(w, code, msg)
+			return
+		}
+		if c2, m2 := validateAvatarMediaCompatibility(avMF, false, req.URL, videoFileID); c2 != 0 {
+			writeErr(w, c2, m2)
 			return
 		}
 	}
 	if strings.TrimSpace(req.VideoFileID) != "" || strings.TrimSpace(req.AvatarVideoURL) != "" {
-		if _, code, msg := s.authorizeMediaRef(r.Context(), claims, req.VideoFileID, req.AvatarVideoURL); code != 0 {
+		vidMF, code, msg := s.authorizeMediaRef(r.Context(), claims, req.VideoFileID, req.AvatarVideoURL)
+		if code != 0 {
 			writeErr(w, code, msg)
 			return
 		}
-	}
-	videoFileID := strings.TrimSpace(req.VideoFileID)
-	if videoFileID == "" && strings.TrimSpace(req.AvatarVideoURL) != "" {
-		videoFileID = extractMediaFileIDFromURLAPI(strings.TrimSpace(req.AvatarVideoURL))
+		if c2, m2 := validateAvatarMediaCompatibility(vidMF, true, req.AvatarVideoURL, videoFileID); c2 != 0 {
+			writeErr(w, c2, m2)
+			return
+		}
 	}
 	photoURL := strings.TrimSpace(req.URL)
 	if photoURL == "" && videoFileID != "" {

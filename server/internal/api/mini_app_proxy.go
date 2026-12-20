@@ -347,29 +347,43 @@ func (s *Server) isFdbIssuedJWT(raw string) bool {
 // when they do not collide with FaDianBao's own routes and carry a same-host Referer under
 // `/api/v1/mini-apps/{id}/proxy`.
 func (s *Server) miniAppProxyRefererMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ref := strings.TrimSpace(r.Header.Get("Referer"))
-		if ref == "" || !strings.Contains(ref, "/api/v1/mini-apps/") || isFaDianBaoOwnPath(r.URL.Path) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		refURL, err := url.Parse(ref)
-		if err != nil || !s.sameOriginRefererHost(refURL.Host, r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		m := rxMiniAppProxyRefererPath.FindStringSubmatch(refURL.Path)
-		if len(m) != 2 {
-			next.ServeHTTP(w, r)
-			return
-		}
-		id, err := strconv.ParseInt(m[1], 10, 64)
-		if err != nil || id <= 0 {
-			next.ServeHTTP(w, r)
-			return
-		}
-		s.serveMiniAppProxyByID(w, r, id, r.URL.Path)
-	})
+	return s.miniAppProxyRefererMiddlewareWithLimiter(nil)(next)
+}
+
+func (s *Server) miniAppProxyRefererMiddlewareWithLimiter(limiter *IPRateLimiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ref := strings.TrimSpace(r.Header.Get("Referer"))
+			if ref == "" || !strings.Contains(ref, "/api/v1/mini-apps/") || isFaDianBaoOwnPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			refURL, err := url.Parse(ref)
+			if err != nil || !s.sameOriginRefererHost(refURL.Host, r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			m := rxMiniAppProxyRefererPath.FindStringSubmatch(refURL.Path)
+			if len(m) != 2 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			id, err := strconv.ParseInt(m[1], 10, 64)
+			if err != nil || id <= 0 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if limiter != nil && r.Method != http.MethodOptions {
+				key := "miniapp_proxy:" + limiter.clientIP(r)
+				if ok, retryAfter := limiter.Allow(key); !ok {
+					w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+					writeErr(w, http.StatusTooManyRequests, "请求过于频繁，请稍后重试")
+					return
+				}
+			}
+			s.serveMiniAppProxyByID(w, r, id, r.URL.Path)
+		})
+	}
 }
 
 // handleMiniAppProxy serves ALL /api/v1/mini-apps/{id}/proxy and /api/v1/mini-apps/{id}/proxy/*.

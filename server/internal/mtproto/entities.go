@@ -98,6 +98,8 @@ func encodeMessageEntities(entities []tg.MessageEntityClass) []map[string]any {
 }
 
 // decodeMessageEntities reconstructs MTProto MessageEntityClass items from payload["entities"].
+// Supports both compact MTProto keys (t/o/l/uid/doc_id/url/lang) and verbose Web A keys
+// (type/offset/length/user_id/document_id/url/language) for 100% cross-client rich entity parity.
 func decodeMessageEntities(raw any) []tg.MessageEntityClass {
 	arr, ok := raw.([]any)
 	if !ok || len(arr) == 0 {
@@ -110,48 +112,76 @@ func decodeMessageEntities(raw any) []tg.MessageEntityClass {
 			continue
 		}
 		typ, _ := m["t"].(string)
-		off := int(asFloat(m["o"]))
-		length := int(asFloat(m["l"]))
+		if typ == "" {
+			typ, _ = m["type"].(string)
+		}
+		typ = strings.ToLower(strings.TrimSpace(typ))
+		var off, length int
+		if v, has := m["o"]; has && v != nil {
+			off = int(asFloat(v))
+		} else if v, has := m["offset"]; has && v != nil {
+			off = int(asFloat(v))
+		}
+		if v, has := m["l"]; has && v != nil {
+			length = int(asFloat(v))
+		} else if v, has := m["length"]; has && v != nil {
+			length = int(asFloat(v))
+		}
 		if off < 0 || length <= 0 {
 			continue
 		}
 		switch typ {
-		case "bold":
+		case "bold", "messageentitybold":
 			out = append(out, &tg.MessageEntityBold{Offset: off, Length: length})
-		case "italic":
+		case "italic", "messageentityitalic":
 			out = append(out, &tg.MessageEntityItalic{Offset: off, Length: length})
-		case "code":
+		case "code", "messageentitycode":
 			out = append(out, &tg.MessageEntityCode{Offset: off, Length: length})
-		case "pre":
+		case "pre", "messageentitypre":
 			lang, _ := m["lang"].(string)
+			if lang == "" {
+				lang, _ = m["language"].(string)
+			}
 			out = append(out, &tg.MessageEntityPre{Offset: off, Length: length, Language: lang})
-		case "text_url":
+		case "text_url", "texturl", "messageentitytexturl":
 			u, _ := m["url"].(string)
 			out = append(out, &tg.MessageEntityTextURL{Offset: off, Length: length, URL: u})
-		case "mention":
+		case "mention", "messageentitymention":
 			out = append(out, &tg.MessageEntityMention{Offset: off, Length: length})
-		case "mention_name":
+		case "mention_name", "mentionname", "messageentitymentionname":
 			uid := asInt64(m["uid"])
+			if uid <= 0 {
+				uid = asInt64(m["user_id"])
+			}
+			if uid <= 0 {
+				uid = asInt64(m["userId"])
+			}
 			if uid > 0 {
 				out = append(out, &tg.MessageEntityMentionName{Offset: off, Length: length, UserID: uid})
 			}
-		case "spoiler":
+		case "spoiler", "messageentityspoiler":
 			out = append(out, &tg.MessageEntitySpoiler{Offset: off, Length: length})
-		case "blockquote":
+		case "blockquote", "messageentityblockquote":
 			collapsed, _ := m["collapsed"].(bool)
 			out = append(out, &tg.MessageEntityBlockquote{Offset: off, Length: length, Collapsed: collapsed})
-		case "strike":
+		case "strike", "strikethrough", "messageentitystrike":
 			out = append(out, &tg.MessageEntityStrike{Offset: off, Length: length})
-		case "underline":
+		case "underline", "messageentityunderline":
 			out = append(out, &tg.MessageEntityUnderline{Offset: off, Length: length})
-		case "hashtag":
+		case "hashtag", "messageentityhashtag":
 			out = append(out, &tg.MessageEntityHashtag{Offset: off, Length: length})
-		case "url":
+		case "url", "messageentityurl":
 			out = append(out, &tg.MessageEntityURL{Offset: off, Length: length})
-		case "email":
+		case "email", "messageentityemail":
 			out = append(out, &tg.MessageEntityEmail{Offset: off, Length: length})
-		case "custom_emoji":
+		case "custom_emoji", "customemoji", "messageentitycustomemoji":
 			docID := asInt64(m["doc_id"])
+			if docID <= 0 {
+				docID = asInt64(m["document_id"])
+			}
+			if docID <= 0 {
+				docID = asInt64(m["documentId"])
+			}
 			if docID > 0 {
 				out = append(out, &tg.MessageEntityCustomEmoji{Offset: off, Length: length, DocumentID: docID})
 			}

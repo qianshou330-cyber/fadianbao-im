@@ -382,7 +382,7 @@ func (g *Gateway) resolveMiniAppLaunchURL(app *models.MiniApp) string {
 	}
 	mode := strings.ToLower(strings.TrimSpace(app.RouteMode))
 	proxyPath := fmt.Sprintf("/api/v1/mini-apps/%d/proxy/", app.ID)
-	hostedPath := fmt.Sprintf("/api/v1/mini-apps/%d/hosted/", app.ID)
+	hostedPath := fmt.Sprintf("/api/v1/mini-apps/%d/hosted/v%d/index.html", app.ID, app.CurrentPkgVersion)
 	switch {
 	case app.HostingMode == "oss_static" && app.CurrentPkgVersion > 0:
 		return g.resolveMiniAppSandboxURL(hostedPath)

@@ -425,6 +425,14 @@ export function isMiniAppFullscreenMode(openMode?: string): boolean {
   return openMode === 'fullscreen_webview' || openMode === 'fullscreen';
 }
 
+export function invalidateMiniAppLaunchCache(appId?: string | number): void {
+  if (appId !== undefined && appId !== null && String(appId).trim() !== '') {
+    miniAppLaunchMetaByAppId.delete(String(appId).trim());
+  } else {
+    miniAppLaunchMetaByAppId.clear();
+  }
+}
+
 export function syncMiniAppsCatalog(
   rawApps: GoMiniApp[],
   currentUserRole?: string,
@@ -435,6 +443,7 @@ export function syncMiniAppsCatalog(
 } {
   miniAppsByBotId.clear();
   miniAppsByAppId.clear();
+  miniAppLaunchMetaByAppId.clear();
 
   const isAdmin = currentUserRole === 'admin' || currentUserRole === 'super_admin';
   const sorted = [...rawApps]

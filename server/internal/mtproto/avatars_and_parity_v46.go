@@ -906,7 +906,15 @@ func (g *Gateway) handlePhotosUploadContactProfilePhoto(r *reqCtx) (bin.Encoder,
 
 	customURL := "/api/v1/media/" + mf.FileID
 	if !req.Suggest {
-		_ = g.store.SetContactCustomPhoto(r.ctx, me.UID, target.UID, customURL)
+		if sErr := g.store.SetContactCustomPhoto(r.ctx, me.UID, target.UID, customURL); sErr != nil {
+			return nil, true, tgerr.New(500, "PHOTO_SAVE_FAILED")
+		}
+	}
+	if videoObj, ok := req.GetVideo(); ok && videoObj != nil {
+		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(videoObj))
+	}
+	if fileObj, ok := req.GetFile(); ok && fileObj != nil {
+		g.consumeDirectUploadMedia(me.UID, inputFileIDOf(fileObj))
 	}
 	if w <= 0 || h <= 0 {
 		w, h = 640, 640

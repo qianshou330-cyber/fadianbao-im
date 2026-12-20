@@ -629,6 +629,10 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			})
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
 			if err == nil && updated != nil {
+				g.consumeDirectUploadMedia(me.UID, inputFileIDOf(videoObj))
+				if hasFileObj && fileObj != nil {
+					g.consumeDirectUploadMedia(me.UID, inputFileIDOf(fileObj))
+				}
 				g.broadcastProfileUpdate(r.ctx, updated)
 				pid := g.idMap.FileID(primaryMF.FileID)
 				photo := g.buildAvatarPhotoForDC(pid, primaryMF.CreatedAt, w, h, int(primaryMF.SizeBytes), g.sessionDC(r))
@@ -661,6 +665,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			})
 			updated, err := g.store.UpdateUserProfile(r.ctx, me.UID, nil, nil, &avatarURL, nil)
 			if err == nil && updated != nil {
+				g.consumeDirectUploadMedia(me.UID, inputFileIDOf(fileObj))
 				g.broadcastProfileUpdate(r.ctx, updated)
 				pid := g.idMap.FileID(mf.FileID)
 				photo := g.buildAvatarPhotoForDC(pid, mf.CreatedAt, w, h, int(mf.SizeBytes), g.sessionDC(r))

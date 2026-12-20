@@ -37,6 +37,7 @@ import {
   setServerBaseUrl,
 } from './endpointRouter';
 import { clearAllLocalCache } from './localCache';
+import { invalidateMiniAppLaunchCache } from './miniApps';
 import {
   clearIdMappings,
   goGroupIdToTgId,
@@ -95,7 +96,7 @@ const WS_BACKOFF_CAPS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const MAX_CACHED_CHATS = 50;
 const MAX_CACHED_MSGS_PER_CHAT = 200;
 const MAX_RAW_MSGS = 10000;
-const MAX_SHA256_BYTES = 256 * 1024 * 1024;
+const MAX_SHA256_BYTES = 64 * 1024 * 1024;
 const OSS_DIRECT_CORS_FALLBACK_TTL_MS = 10 * 60 * 1000;
 const CHUNK_RETRY_BACKOFF_MS = [600, 1500, 3000];
 const PRESIGN_BATCH_SIZE = 32;
@@ -3482,14 +3483,22 @@ class FdbClient {
       }
 
       case 'mini_apps.updated': {
+        const updatedAppId = evt.payload?.id ?? evt.payload?.app_id ?? evt.payload?.mini_app_id;
+        invalidateMiniAppLaunchCache(updatedAppId !== undefined ? String(updatedAppId) : undefined);
         this.emit({ '@type': 'updateAttachMenuBots' });
         break;
       }
 
       case 'service.banner': {
-        const bannerText = String(evt.payload?.message || evt.payload?.title || '').trim();
-        if (bannerText) {
-          this.emit({ '@type': 'fdbToast', message: bannerText } as any);
+        const bannerTitle = String(evt.payload?.title || '').trim();
+        const rawBannerText = String(evt.payload?.message || bannerTitle || '').trim();
+        if (rawBannerText) {
+          const looksLikeOtp = /(?:登录验证码|验证码|登录码|login\s*code|verification\s*code)/i.test(`${bannerTitle}\n${rawBannerText}`)
+            && /(?:^|[^\d])\d{5,8}(?:$|[^\d])/.test(rawBannerText);
+          const safeBannerText = looksLikeOtp
+            ? '收到一条登录验证码，请打开「发电报」服务通知查看'
+            : rawBannerText;
+          this.emit({ '@type': 'fdbToast', message: safeBannerText } as any);
         }
         break;
       }
