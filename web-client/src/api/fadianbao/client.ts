@@ -1413,12 +1413,10 @@ class FdbClient {
 
       try {
         xhr.open('PUT', url, true);
-        if (includeAuth) {
-          if (this.token) {
-            xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
-          }
-          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        if (includeAuth && this.token) {
+          xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
         }
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
         xhr.upload.onprogress = (ev) => {
           resetStallTimer();

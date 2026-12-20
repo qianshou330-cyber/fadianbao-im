@@ -727,6 +727,7 @@ func (m *MediaObjectStore) PresignUploadPartURL(objKey, uploadID string, partNum
 		Bucket:          m.cfg.Bucket,
 		ObjectKey:       fullKey,
 		Endpoint:        endpoint,
+		ContentType:     "application/octet-stream",
 		Query:           url.Values{"partNumber": {strconv.Itoa(partNumber)}, "uploadId": {uploadID}},
 		Region:          m.cfg.Region,
 		AccessKeyID:     m.cfg.AccessKeyID,

@@ -413,6 +413,7 @@ type ossV4PresignInput struct {
 	Bucket          string
 	ObjectKey       string
 	Endpoint        string
+	ContentType     string
 	Query           url.Values
 	Region          string
 	AccessKeyID     string
@@ -504,8 +505,12 @@ func buildOSSV4PresignedURL(in ossV4PresignInput) (ossV4PresignResult, error) {
 	// 2. Canonical Query String (sorted, URI-encoded)
 	canonicalQuery := buildOSSQueryString(q)
 
-	// 3. Canonical Headers & Additional Headers
-	canonicalHeaders := "host:" + host + "\n"
+	// 3. Canonical Headers & Additional Headers (OSS V4 default-signs content-type when present; host is in x-oss-additional-headers)
+	canonicalHeaders := ""
+	if ct := strings.TrimSpace(in.ContentType); ct != "" {
+		canonicalHeaders += "content-type:" + ct + "\n"
+	}
+	canonicalHeaders += "host:" + host + "\n"
 	additionalHeaders := "host"
 
 	canonicalRequest := strings.ToUpper(strings.TrimSpace(in.Method)) + "\n" +

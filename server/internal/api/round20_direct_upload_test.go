@@ -161,10 +161,15 @@ func (m *mockOSSV4Server) verifyQueryV4Signature(r *http.Request) error {
 	}
 	canonicalQuery := strings.Join(qParts, "&")
 	host := strings.ToLower(strings.TrimSpace(r.Host))
+	canonHdrs := ""
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		canonHdrs += "content-type:" + ct + "\n"
+	}
+	canonHdrs += "host:" + host + "\n"
 	canonicalReq := strings.ToUpper(r.Method) + "\n" +
 		canonicalURI + "\n" +
 		canonicalQuery + "\n" +
-		"host:" + host + "\n\n" +
+		canonHdrs + "\n" +
 		"host\n" +
 		"UNSIGNED-PAYLOAD"
 
@@ -591,7 +596,7 @@ func TestRound20OSSPresignedDirectUploadAndAccelerateAndDedup(t *testing.T) {
 				errCh <- err
 				return
 			}
-			// Deliberately NO Content-Type header (matches browser/native direct OSS UploadPart PUT).
+			putReq.Header.Set("Content-Type", "application/octet-stream")
 			resp, err := client.Do(putReq)
 			if err != nil {
 				errCh <- err
@@ -954,6 +959,7 @@ func TestRound20DirectUploadPixelBombRejectedAndDeletedFromOSS(t *testing.T) {
 	}
 	client := &http.Client{Transport: mockOSS.newTransport()}
 	putReq, _ := http.NewRequest(http.MethodPut, init1.PresignedURLs["1"], bytes.NewReader(bombPNG))
+	putReq.Header.Set("Content-Type", "application/octet-stream")
 	putResp, err := client.Do(putReq)
 	if err != nil || putResp.StatusCode != http.StatusOK {
 		t.Fatalf("bomb presigned PUT failed: err=%v resp=%v", err, putResp)

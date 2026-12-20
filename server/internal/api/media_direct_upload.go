@@ -926,6 +926,7 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 					"mtproto_file_id":   req.MTProtoFileID,
 					"part_size":         partSize,
 					"total_parts":       totalParts,
+					"part_content_type": "application/octet-stream",
 					"presigned_urls":    presignedURLs,
 					"presign_endpoint":  "/api/v1/media/upload/presign",
 					"complete_endpoint": "/api/v1/media/upload/complete",
