@@ -25,6 +25,7 @@ import type {
   GoUserSession,
 } from './types';
 
+import { ALL_FOLDER_ID } from '../../config';
 import { getGlobal } from '../../global';
 import { fdbClient, FdbApiError } from './client';
 import {
@@ -5018,9 +5019,10 @@ export async function dispatchFdbMethod(
     case 'fetchChatFolders': {
       const res = await fdbClient.apiFetch<{ folders?: GoFolder[] }>('/api/v1/folders').catch(() => ({ folders: [] }));
       const byId: Record<number, ApiChatFolder> = {};
-      const orderedIds: number[] = [];
+      const folders = res?.folders || [];
+      const orderedIds: number[] = folders.length > 0 ? [ALL_FOLDER_ID] : [];
       folderTgToGoId.clear();
-      (res?.folders || []).forEach((f, idx) => {
+      folders.forEach((f, idx) => {
         const id = idx + 2;
         folderTgToGoId.set(id, f.id);
         const includedChatIds = (f.items || []).map((item) => (

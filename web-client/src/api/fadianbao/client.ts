@@ -4144,8 +4144,10 @@ class FdbClient {
     }
     const { tgChatId, groupId } = this.resolveTgChatIdFromEvent(evt);
 
-    // Ensure sender user exists in global store so name/avatar render immediately (never auto-add as contact)
-    const isNewSender = Boolean(evt.from_uid && !this.usersByUid.has(evt.from_uid));
+    // Ensure sender user exists in global store so name/avatar render immediately (never auto-add as contact).
+    // Skip sys_777000 here so the dedicated system-service block below always creates both sysUser AND sysChat.
+    const isSystemServiceSender = evt.from_uid === 'sys_777000' || evt.from_uid === '777000';
+    const isNewSender = Boolean(evt.from_uid && !isSystemServiceSender && !this.usersByUid.has(evt.from_uid));
     if (evt.from_uid && isNewSender) {
       const stub: GoUser = {
         uid: evt.from_uid,
@@ -4369,13 +4371,17 @@ class FdbClient {
     const senderUid = evt.from_uid || payload.from_uid || '';
     if (tgChatId === '777000' || senderUid === 'sys_777000' || senderUid === '777000') {
       const sysUid = 'sys_777000';
-      if (!this.usersByUid.has(sysUid)) {
+      const hasSysChatInRedux = Boolean(getGlobal()?.chats?.byId?.['777000']);
+      if (!this.usersByUid.has(sysUid) || !hasSysChatInRedux) {
+        const existingSys = this.usersByUid.get(sysUid);
         const sysUser: GoUser = {
+          ...(existingSys || {}),
           uid: sysUid,
-          username: 'fadianbao_service',
-          nickname: String(payload.from_name || '发电报 服务通知'),
+          fdb_id: 777000,
+          username: existingSys?.username || 'fadianbao_service',
+          nickname: existingSys?.nickname || String(payload.from_name || '发电报'),
           role: 'system',
-          bio: '发电报官方服务通知与安全提醒',
+          bio: existingSys?.bio || '发电报官方服务通知与安全提醒',
         };
         this.usersByUid.set(sysUid, sysUser);
         const mapped = mapGoUserToApiUser(sysUser, this.currentUser?.uid);
