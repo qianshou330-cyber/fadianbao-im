@@ -26,20 +26,22 @@ import (
 
 const (
 	ossMediaKeyPrefix          = "media/"
-	ossMediaSyncThresholdBytes = 10 << 20        // <= 10MB sync write-through; > 10MB async worker
+	ossMediaSyncThresholdBytes = 1 << 20         // <= 1MB sync write-through; > 1MB async worker (never blocks sendMedia)
 	ossLocalCacheMaxAge        = 7 * 24 * time.Hour
 	ossLocalCacheMaxBytes      = int64(30) << 30 // 30 GB local SSD hot-cache cap
 	ossBackfillMaxConcurrency  = 8
+	ossSyncedKeyCacheCap       = 50000
 )
 
 // Package-level vars (rather than consts) so unit tests can exercise real multipart upload with small payloads.
 var (
 	ossMultipartThresholdBytes int64 = 20 << 20 // >20MB files use Alibaba Cloud OSS Multipart Upload
 	ossMultipartPartSize       int64 = 8 << 20  // 8MB parts (OSS minimum 100KB except last part; 8MB supports up to 80GB)
+	ossMultipartConcurrency    int   = 4        // 4 parallel part upload goroutines
 )
 
 // MediaObjectStore provides pure-Go zero-dependency Alibaba Cloud OSS V4
-// PUT/Multipart/GET/HEAD/DELETE + Range support under the bucket's media/ prefix (and raw keys like branding/).
+// PUT/Multipart/Presign/GET/HEAD/DELETE + Range support under the bucket's media/ prefix (and raw keys like branding/).
 type MediaObjectStore struct {
 	cfg        *ossRuntimeConfig
 	httpClient *http.Client
@@ -50,6 +52,9 @@ type MediaObjectStore struct {
 	backfillMu       sync.Mutex
 	backfillInFlight map[string]struct{}
 	backfillSem      chan struct{}
+
+	syncedKeysMu sync.Mutex
+	syncedKeys   map[string]int64 // oss object key -> uploaded byte size (prevents duplicate StorageKey upload after FastStart)
 }
 
 type ossSyncJob struct {
@@ -70,12 +75,13 @@ type ossInitiateMultipartResult struct {
 
 type ossCompleteMultipartRequest struct {
 	XMLName xml.Name           `xml:"CompleteMultipartUpload"`
-	Parts   []ossCompletedPart `xml:"Part"`
+	Parts   []OSSCompletedPart `xml:"Part"`
 }
 
-type ossCompletedPart struct {
-	PartNumber int    `xml:"PartNumber"`
-	ETag       string `xml:"ETag"`
+// OSSCompletedPart describes a completed multipart upload part (PartNumber 1..10000 and ETag).
+type OSSCompletedPart struct {
+	PartNumber int    `xml:"PartNumber" json:"part_number"`
+	ETag       string `xml:"ETag" json:"etag"`
 }
 
 // NewMediaObjectStore creates a MediaObjectStore directly from config & optional HTTP client (used by tests too).
@@ -106,6 +112,7 @@ func NewMediaObjectStore(cfg *ossRuntimeConfig, client *http.Client) *MediaObjec
 		httpClient:       client,
 		backfillInFlight: make(map[string]struct{}),
 		backfillSem:      make(chan struct{}, ossBackfillMaxConcurrency),
+		syncedKeys:       make(map[string]int64),
 	}
 }
 
@@ -283,9 +290,50 @@ func (m *MediaObjectStore) putRawBytes(ctx context.Context, objKey, contentType 
 	return lastErr
 }
 
+func (m *MediaObjectStore) markKeySynced(relKey string, size int64) {
+	if m == nil || strings.TrimSpace(relKey) == "" || size < 0 {
+		return
+	}
+	objKey := ossMediaObjectKey(relKey)
+	m.syncedKeysMu.Lock()
+	if m.syncedKeys == nil {
+		m.syncedKeys = make(map[string]int64)
+	}
+	if len(m.syncedKeys) >= ossSyncedKeyCacheCap {
+		m.syncedKeys = make(map[string]int64, 1024)
+	}
+	m.syncedKeys[objKey] = size
+	m.syncedKeysMu.Unlock()
+}
+
+func (m *MediaObjectStore) unmarkKeySynced(relKey string) {
+	if m == nil || strings.TrimSpace(relKey) == "" {
+		return
+	}
+	objKey := ossMediaObjectKey(relKey)
+	m.syncedKeysMu.Lock()
+	delete(m.syncedKeys, objKey)
+	m.syncedKeysMu.Unlock()
+}
+
+func (m *MediaObjectStore) isKeyAlreadySynced(relKey string, expectedSize int64) bool {
+	if m == nil || strings.TrimSpace(relKey) == "" {
+		return false
+	}
+	objKey := ossMediaObjectKey(relKey)
+	m.syncedKeysMu.Lock()
+	sz, ok := m.syncedKeys[objKey]
+	m.syncedKeysMu.Unlock()
+	return ok && sz == expectedSize
+}
+
 // PutBytes uploads raw bytes to oss://<bucket>/media/<relKey> with retry.
 func (m *MediaObjectStore) PutBytes(ctx context.Context, relKey, contentType string, data []byte) error {
-	return m.putRawBytes(ctx, ossMediaObjectKey(relKey), contentType, data)
+	if err := m.putRawBytes(ctx, ossMediaObjectKey(relKey), contentType, data); err != nil {
+		return err
+	}
+	m.markKeySynced(relKey, int64(len(data)))
+	return nil
 }
 
 // PutRawBytes uploads raw bytes to an exact bucket key (e.g. branding/<filename>) without adding media/.
@@ -295,7 +343,7 @@ func (m *MediaObjectStore) PutRawBytes(ctx context.Context, rawKey, contentType 
 
 // PutFile streams a local file from disk to oss://<bucket>/media/<relKey> without buffering large videos in RAM.
 // Files larger than ossMultipartThresholdBytes (default 20MB) automatically use Alibaba Cloud OSS Multipart Upload
-// with 8MB parts, per-part retry, and AbortMultipartUpload cleanup on failure.
+// with 4 parallel 8MB part goroutines, per-part retry, and AbortMultipartUpload cleanup on failure.
 func (m *MediaObjectStore) PutFile(ctx context.Context, relKey, absPath, contentType string) error {
 	if m == nil || m.cfg == nil {
 		return errors.New("oss media store not configured")
@@ -309,7 +357,11 @@ func (m *MediaObjectStore) PutFile(ctx context.Context, relKey, absPath, content
 	}
 	objKey := ossMediaObjectKey(relKey)
 	if ossMultipartThresholdBytes > 0 && st.Size() > ossMultipartThresholdBytes {
-		return m.putFileMultipart(ctx, objKey, absPath, st.Size(), contentType)
+		if err := m.putFileMultipart(ctx, objKey, absPath, st.Size(), contentType); err != nil {
+			return err
+		}
+		m.markKeySynced(relKey, st.Size())
+		return nil
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -354,6 +406,7 @@ func (m *MediaObjectStore) PutFile(ctx context.Context, relKey, absPath, content
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		resp.Body.Close()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			m.markKeySynced(relKey, st.Size())
 			return nil
 		}
 		lastErr = fmt.Errorf("OSS PUT file %s failed: HTTP %d: %s", objKey, resp.StatusCode, strings.TrimSpace(string(body)))
@@ -386,23 +439,71 @@ func (m *MediaObjectStore) putFileMultipart(ctx context.Context, objKey, absPath
 	}
 	defer f.Close()
 
-	var parts []ossCompletedPart
+	type partTask struct {
+		partNum int
+		offset  int64
+		length  int64
+	}
+	totalParts := int((totalSize + partSize - 1) / partSize)
+	if totalParts < 1 {
+		totalParts = 1
+	}
+	tasks := make(chan partTask, totalParts)
 	partNum := 1
 	for offset := int64(0); offset < totalSize; offset += partSize {
 		n := partSize
 		if offset+n > totalSize {
 			n = totalSize - offset
 		}
-		etag, upErr := m.uploadMultipartPart(ctx, objKey, uploadID, partNum, f, offset, n)
-		if upErr != nil {
-			m.abortMultipartUpload(objKey, uploadID)
-			return upErr
-		}
-		parts = append(parts, ossCompletedPart{
-			PartNumber: partNum,
-			ETag:       etag,
-		})
+		tasks <- partTask{partNum: partNum, offset: offset, length: n}
 		partNum++
+	}
+	close(tasks)
+
+	workers := ossMultipartConcurrency
+	if workers <= 0 {
+		workers = 4
+	}
+	if workers > totalParts {
+		workers = totalParts
+	}
+
+	// Deterministic pre-sized slice indexed by (partNum - 1); each goroutine writes its own unique index.
+	parts := make([]OSSCompletedPart, totalParts)
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for task := range tasks {
+				if uploadCtx.Err() != nil {
+					return
+				}
+				etag, upErr := m.uploadMultipartPart(uploadCtx, objKey, uploadID, task.partNum, f, task.offset, task.length)
+				if upErr != nil {
+					errOnce.Do(func() {
+						firstErr = upErr
+						cancel()
+					})
+					return
+				}
+				parts[task.partNum-1] = OSSCompletedPart{
+					PartNumber: task.partNum,
+					ETag:       etag,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		m.abortMultipartUpload(objKey, uploadID)
+		return firstErr
 	}
 
 	if err := m.completeMultipartUpload(ctx, objKey, uploadID, parts); err != nil {
@@ -504,7 +605,7 @@ func (m *MediaObjectStore) uploadMultipartPart(ctx context.Context, objKey, uplo
 	return "", lastErr
 }
 
-func (m *MediaObjectStore) completeMultipartUpload(ctx context.Context, objKey, uploadID string, parts []ossCompletedPart) error {
+func (m *MediaObjectStore) completeMultipartUpload(ctx context.Context, objKey, uploadID string, parts []OSSCompletedPart) error {
 	payload, err := xml.Marshal(ossCompleteMultipartRequest{Parts: parts})
 	if err != nil {
 		return err
@@ -584,6 +685,86 @@ func (m *MediaObjectStore) abortMultipartUpload(objKey, uploadID string) {
 	}
 }
 
+// InitiateMultipartUpload starts an OSS multipart upload session for media/<relKey>.
+func (m *MediaObjectStore) InitiateMultipartUpload(ctx context.Context, relKey, contentType string) (string, error) {
+	if m == nil || m.cfg == nil {
+		return "", errors.New("oss media store not configured")
+	}
+	if strings.TrimSpace(contentType) == "" {
+		contentType = detectMediaContentType(relKey)
+	}
+	return m.initiateMultipartUpload(ctx, ossMediaObjectKey(relKey), contentType)
+}
+
+// PresignUploadPartURL generates a pure-Go Alibaba Cloud OSS V4 Query-String presigned PUT URL
+// scoped strictly to media/<objKey>, uploadID, and partNumber.
+// If uploadEndpointOverride is non-empty (e.g. "https://oss-accelerate.aliyuncs.com"), it is strictly
+// validated against SSRF / non-HTTPS / private IPs and used as the virtual-hosted target endpoint.
+func (m *MediaObjectStore) PresignUploadPartURL(objKey, uploadID string, partNumber int, ttl time.Duration, uploadEndpointOverride string) (string, error) {
+	if m == nil || m.cfg == nil {
+		return "", errors.New("oss media store not configured")
+	}
+	if strings.TrimSpace(objKey) == "" {
+		return "", errors.New("empty object key")
+	}
+	if strings.TrimSpace(uploadID) == "" {
+		return "", errors.New("empty upload id")
+	}
+	if partNumber < 1 || partNumber > 10000 {
+		return "", fmt.Errorf("invalid partNumber %d", partNumber)
+	}
+	endpoint := m.cfg.Endpoint
+	if strings.TrimSpace(uploadEndpointOverride) != "" {
+		validated, err := ValidateOSSUploadEndpoint(uploadEndpointOverride)
+		if err != nil {
+			return "", err
+		}
+		endpoint = validated
+	}
+	fullKey := ossMediaObjectKey(objKey)
+	res, err := buildOSSV4PresignedURL(ossV4PresignInput{
+		Method:          http.MethodPut,
+		Bucket:          m.cfg.Bucket,
+		ObjectKey:       fullKey,
+		Endpoint:        endpoint,
+		Query:           url.Values{"partNumber": {strconv.Itoa(partNumber)}, "uploadId": {uploadID}},
+		Region:          m.cfg.Region,
+		AccessKeyID:     m.cfg.AccessKeyID,
+		AccessKeySecret: m.cfg.AccessKeySecret,
+		SecurityToken:   m.cfg.SecurityToken,
+		TimestampUTC:    time.Now().UTC(),
+		Expires:         ttl,
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.URL, nil
+}
+
+// CompleteMultipartUpload finalizes an OSS multipart upload for media/<relKey> in ascending PartNumber order.
+func (m *MediaObjectStore) CompleteMultipartUpload(ctx context.Context, relKey, uploadID string, parts []OSSCompletedPart) error {
+	if m == nil || m.cfg == nil {
+		return errors.New("oss media store not configured")
+	}
+	if len(parts) == 0 {
+		return errors.New("parts list is empty")
+	}
+	sorted := make([]OSSCompletedPart, len(parts))
+	copy(sorted, parts)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].PartNumber < sorted[j].PartNumber
+	})
+	return m.completeMultipartUpload(ctx, ossMediaObjectKey(relKey), uploadID, sorted)
+}
+
+// AbortMultipartUpload cancels an in-progress OSS multipart upload for media/<relKey>.
+func (m *MediaObjectStore) AbortMultipartUpload(relKey, uploadID string) {
+	if m == nil || m.cfg == nil || strings.TrimSpace(relKey) == "" || strings.TrimSpace(uploadID) == "" {
+		return
+	}
+	m.abortMultipartUpload(ossMediaObjectKey(relKey), uploadID)
+}
+
 func (m *MediaObjectStore) getRawObject(ctx context.Context, objKey, rangeHeader string) (*http.Response, error) {
 	if m == nil || m.cfg == nil {
 		return nil, errors.New("oss media store not configured")
@@ -619,17 +800,17 @@ func (m *MediaObjectStore) GetRawObject(ctx context.Context, rawKey, rangeHeader
 	return m.getRawObject(ctx, ossRawObjectKey(rawKey), rangeHeader)
 }
 
-func (m *MediaObjectStore) headRawObject(ctx context.Context, objKey string) (int64, string, bool, error) {
+func (m *MediaObjectStore) headRawObjectMeta(ctx context.Context, objKey string) (int64, string, string, bool, error) {
 	if m == nil || m.cfg == nil {
-		return 0, "", false, errors.New("oss media store not configured")
+		return 0, "", "", false, errors.New("oss media store not configured")
 	}
 	reqURL, host, signed, err := m.signRequest(http.MethodHead, objKey, "", nil)
 	if err != nil {
-		return 0, "", false, err
+		return 0, "", "", false, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, reqURL, nil)
 	if err != nil {
-		return 0, "", false, err
+		return 0, "", "", false, err
 	}
 	req.Host = host
 	req.Header.Set("x-oss-content-sha256", "UNSIGNED-PAYLOAD")
@@ -641,17 +822,22 @@ func (m *MediaObjectStore) headRawObject(ctx context.Context, objKey string) (in
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return 0, "", false, err
+		return 0, "", "", false, err
 	}
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return 0, "", false, nil
+		return 0, "", "", false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, "", false, fmt.Errorf("OSS HEAD %s failed: HTTP %d", objKey, resp.StatusCode)
+		return 0, "", "", false, fmt.Errorf("OSS HEAD %s failed: HTTP %d", objKey, resp.StatusCode)
 	}
 	cl, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-	return cl, resp.Header.Get("Content-Type"), true, nil
+	return cl, resp.Header.Get("Content-Type"), strings.TrimSpace(resp.Header.Get("ETag")), true, nil
+}
+
+func (m *MediaObjectStore) headRawObject(ctx context.Context, objKey string) (int64, string, bool, error) {
+	sz, ct, _, exists, err := m.headRawObjectMeta(ctx, objKey)
+	return sz, ct, exists, err
 }
 
 // HeadObject checks whether media/<relKey> exists in OSS and returns its size & Content-Type.
@@ -659,9 +845,49 @@ func (m *MediaObjectStore) HeadObject(ctx context.Context, relKey string) (int64
 	return m.headRawObject(ctx, ossMediaObjectKey(relKey))
 }
 
+// HeadObjectMeta checks whether media/<relKey> exists in OSS and returns its size, Content-Type, and ETag.
+func (m *MediaObjectStore) HeadObjectMeta(ctx context.Context, relKey string) (size int64, contentType string, etag string, exists bool, err error) {
+	return m.headRawObjectMeta(ctx, ossMediaObjectKey(relKey))
+}
+
 // HeadRawObject checks whether an exact bucket key exists in OSS.
 func (m *MediaObjectStore) HeadRawObject(ctx context.Context, rawKey string) (int64, string, bool, error) {
 	return m.headRawObject(ctx, ossRawObjectKey(rawKey))
+}
+
+// ReadObjectRange fetches inclusive byte range [start, end] from media/<relKey> in OSS
+// (used to read the first 64 KB of direct-OSS uploads for pixel-bomb dimension and MP4 FastStart checks).
+func (m *MediaObjectStore) ReadObjectRange(ctx context.Context, relKey string, start, end int64) ([]byte, error) {
+	if m == nil || m.cfg == nil {
+		return nil, os.ErrNotExist
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end < start {
+		return []byte{}, nil
+	}
+	maxRead := end - start + 1
+	if maxRead > 4<<20 {
+		maxRead = 4 << 20
+		end = start + maxRead - 1
+	}
+	rangeHdr := fmt.Sprintf("bytes=%d-%d", start, end)
+	resp, err := m.GetObject(ctx, relKey, rangeHdr)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		return []byte{}, nil
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, os.ErrNotExist
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return nil, fmt.Errorf("OSS ReadObjectRange %s status %d", relKey, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxRead))
 }
 
 // DeleteObject removes media/<relKey> from OSS (404 treated as idempotent success).
@@ -692,6 +918,7 @@ func (m *MediaObjectStore) DeleteObject(ctx context.Context, relKey string) erro
 	}
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		m.unmarkKeySynced(relKey)
 		return nil
 	}
 	return fmt.Errorf("OSS DELETE %s failed: HTTP %d", objKey, resp.StatusCode)
@@ -836,6 +1063,30 @@ func (m *MediaObjectStore) TriggerLocalCacheBackfillWithCallback(relKey, absPath
 	return true
 }
 
+func (m *MediaObjectStore) uploadKeyIfNeeded(ctx context.Context, relKey, absPath, contentType string) (present bool, err error) {
+	st, statErr := os.Stat(absPath)
+	if statErr != nil {
+		return false, nil
+	}
+	// Skip redundant re-upload when key is already confirmed in OSS (prevents re-uploading StorageKey after FastStart remux).
+	if m.isKeyAlreadySynced(relKey, st.Size()) {
+		return true, nil
+	}
+	if st.Size() > ossMediaSyncThresholdBytes {
+		hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+		headSz, _, exists, hErr := m.HeadObject(hctx, relKey)
+		hcancel()
+		if hErr == nil && exists && headSz == st.Size() {
+			m.markKeySynced(relKey, st.Size())
+			return true, nil
+		}
+	}
+	if err := m.PutFile(ctx, relKey, absPath, contentType); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (m *MediaObjectStore) ensureWorkers() {
 	m.workerOnce.Do(func() {
 		m.asyncQueue = make(chan ossSyncJob, 512)
@@ -847,13 +1098,11 @@ func (m *MediaObjectStore) ensureWorkers() {
 					uploadedAny := false
 					for _, k := range job.keys {
 						abs := filepath.Join(job.mediaDir, filepath.FromSlash(k.relKey))
-						if _, statErr := os.Stat(abs); statErr != nil {
-							continue
-						}
-						if err := m.PutFile(ctx, k.relKey, abs, k.contentType); err != nil {
+						present, err := m.uploadKeyIfNeeded(ctx, k.relKey, abs, k.contentType)
+						if err != nil {
 							log.Printf("[oss-media] async upload failed file_id=%s key=%s: %v", job.fileID, k.relKey, err)
 							allOK = false
-						} else {
+						} else if present {
 							uploadedAny = true
 						}
 					}
@@ -963,7 +1212,7 @@ func (s *Server) getMediaOSS() *MediaObjectStore {
 	return s.MediaObjectStore()
 }
 
-// SyncMediaFileToOSS uploads mf and its derivatives to OSS media/ (sync <= 10MB, async > 10MB)
+// SyncMediaFileToOSS uploads mf and its derivatives to OSS media/ (sync <= 1MB, async > 1MB)
 // and sets media_files.oss_synced = TRUE once all present objects are stored in OSS.
 // Safe under concurrent callers: snapshots all needed fields before launching async workers and NEVER mutates
 // the caller's *models.MediaFile pointer from background goroutines.
@@ -1006,13 +1255,11 @@ func (s *Server) SyncMediaFileToOSS(ctx context.Context, mf *models.MediaFile) {
 		uploadedAny := false
 		for _, k := range keys {
 			abs := filepath.Join(mediaDir, filepath.FromSlash(k.relKey))
-			if _, statErr := os.Stat(abs); statErr != nil {
-				continue
-			}
-			if err := ossStore.PutFile(upCtx, k.relKey, abs, k.contentType); err != nil {
+			present, err := ossStore.uploadKeyIfNeeded(upCtx, k.relKey, abs, k.contentType)
+			if err != nil {
 				log.Printf("[oss-media] sync upload failed file_id=%s key=%s: %v", fileID, k.relKey, err)
 				allOK = false
-			} else {
+			} else if present {
 				uploadedAny = true
 			}
 		}
@@ -1337,17 +1584,22 @@ func (s *Server) handleAdminMediaOSSStatus(w http.ResponseWriter, r *http.Reques
 	if cdnURLs == nil {
 		cdnURLs = []string{}
 	}
+	directOSSUploadEnabled := s.isDirectOSSUploadEnabled(r.Context())
+	ossUploadEndpoint := s.getOSSUploadEndpointOverride(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"oss_enabled":        ossEnabled,
-		"bucket":             bucket,
-		"region":             region,
-		"prefix":             prefix,
-		"total_media":        stats.TotalMedia,
-		"synced_media":       stats.SyncedMedia,
-		"unsynced_media":     stats.UnsyncedMedia,
-		"media_cdn_base_url": baseURL,
-		"media_cdn_urls":     cdnURLs,
-		"direct_oss_enabled": directOSS,
+		"oss_enabled":               ossEnabled,
+		"bucket":                    bucket,
+		"region":                    region,
+		"prefix":                    prefix,
+		"total_media":               stats.TotalMedia,
+		"synced_media":              stats.SyncedMedia,
+		"unsynced_media":            stats.UnsyncedMedia,
+		"media_cdn_base_url":        baseURL,
+		"media_cdn_urls":            cdnURLs,
+		"direct_oss_enabled":        directOSS,
+		"direct_oss_upload_enabled": directOSSUploadEnabled,
+		"oss_upload_endpoint":       ossUploadEndpoint,
+		"oss_upload_accelerated":    isOSSUploadEndpointAccelerated(ossUploadEndpoint),
 	})
 }
 

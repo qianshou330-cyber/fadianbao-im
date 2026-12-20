@@ -381,6 +381,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.DeleteMTProtoKeysByUser(r.Context(), uid)
 	}
+	// Always invalidate MTProto authCache after any admin user mutation (status, role, mute, username_locked, profile, password).
+	s.notifyAuthCacheInvalidateUser(uid)
 	if extraPatch.SetMutedUntil {
 		s.pushUserMutedEvents([]string{uid}, u.MutedUntil, u.MutedReason)
 		if u.MutedUntil != nil && u.MutedUntil.After(time.Now().UTC()) {
@@ -479,6 +481,7 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
+	s.notifyAuthCacheInvalidateUser(uid)
 	if s.hub != nil {
 		s.hub.KickUser(uid, "account_deleted_by_admin")
 	}
@@ -505,6 +508,7 @@ func (s *Server) handleAdminKickUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.RevokeAllUserSessions(r.Context(), uid)
+	s.notifyAuthCacheInvalidateUser(uid)
 	kicked := 0
 	if s.hub != nil {
 		kicked = s.hub.KickUser(uid, "kicked_by_admin")

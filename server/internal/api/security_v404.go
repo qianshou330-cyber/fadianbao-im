@@ -28,6 +28,9 @@ func redactedSettings(s models.SystemSettings) models.SystemSettings {
 	out.SMSPasswordConfigured = false
 	out.SMSTemplate = ""
 	out.SMSExtNo = ""
+	out.OSSUploadEndpoint = ""
+	effDirect := models.EffectiveDirectOSSUploadEnabled(s)
+	out.DirectOSSUploadEnabled = &effDirect
 	return out
 }
 
@@ -59,6 +62,9 @@ func (s *Server) adminViewSettings(cur models.SystemSettings) models.SystemSetti
 	out.SMSExtNo = resolved.ExtNo
 	out.SMSPasswordConfigured = resolved.Password != ""
 	out.SMSPassword = ""
+	effDirect := models.EffectiveDirectOSSUploadEnabled(cur)
+	out.DirectOSSUploadEnabled = &effDirect
+	out.OSSUploadEndpoint = strings.TrimSpace(cur.OSSUploadEndpoint)
 	return out
 }
 

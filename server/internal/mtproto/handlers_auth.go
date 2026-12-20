@@ -546,6 +546,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, cErr
 		}
 		_ = g.store.RevokeOtherSessions(r.ctx, u.UID, keepSid)
+		g.InvalidateAuthCacheForUser(u.UID)
 		if g.hub != nil {
 			g.hub.KickOtherSessions(u.UID, keepSid, "revoked_by_user")
 		}
@@ -907,6 +908,7 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 					}
 				}
 				_ = g.store.RevokeSession(r.ctx, u.UID, s.SessionID)
+				g.InvalidateAuthCacheForSession(s.SessionID)
 				if g.hub != nil {
 					g.hub.KickSession(u.UID, s.SessionID, "revoked_by_user")
 				}

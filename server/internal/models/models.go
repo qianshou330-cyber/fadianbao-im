@@ -427,6 +427,15 @@ type SystemSettings struct {
 	StoryArchiveRetentionDays   int          `json:"story_archive_retention_days"`
 	StoryDefaultNoForwards      bool         `json:"story_default_noforwards"`
 	EnableScreenshotNotify      *bool        `json:"enable_screenshot_notify"`
+	DirectOSSUploadEnabled      *bool        `json:"direct_oss_upload_enabled,omitempty"`
+	OSSUploadEndpoint           string       `json:"oss_upload_endpoint,omitempty"`
+}
+
+func EffectiveDirectOSSUploadEnabled(s SystemSettings) bool {
+	if s.DirectOSSUploadEnabled == nil {
+		return true
+	}
+	return *s.DirectOSSUploadEnabled
 }
 
 const (

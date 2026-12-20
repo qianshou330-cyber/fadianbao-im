@@ -836,6 +836,7 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.notifyAuthCacheInvalidateUser(u.UID)
 	s.broadcastUserUpdated(r.Context(), u)
 	if !isAdmin {
 		s.notifyUsersConfigChanged([]string{u.UID})

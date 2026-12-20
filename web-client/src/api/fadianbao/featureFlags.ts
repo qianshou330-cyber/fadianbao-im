@@ -1,7 +1,7 @@
 // Live Feature Flags Store synchronized with FaDianBao Admin Console via REST + WS `config.updated`
 import { useEffect, useState } from '../../lib/teact/teact';
 
-import { getServerBaseUrl, setMediaCdnBaseUrl, setMediaCdnUrls } from './endpointRouter';
+import { getServerBaseUrl, normalizeBaseUrl, setMediaCdnBaseUrl, setMediaCdnUrls } from './endpointRouter';
 import { setLocalCacheEnabled } from './localCache';
 
 export type VoiceCallPolicy = 'disabled' | 'admin_to_member' | 'all_users';
@@ -169,6 +169,11 @@ export interface FdbFeatureSnapshot {
   storyMaxVideoSec: number;
   storyArchiveRetentionDays: number;
   storyDefaultNoForwards: boolean;
+  directUploadEnabled: boolean;
+  directUploadMinBytes: number;
+  directUploadChunkBytes: number;
+  directUploadConcurrency: number;
+  directUploadBaseUrl: string;
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
@@ -194,6 +199,11 @@ class FdbFeatureFlagStore {
   private storyMaxVideoSec = 30;
   private storyArchiveRetentionDays = 30;
   private storyDefaultNoForwards = true;
+  private directUploadEnabled = true;
+  private directUploadMinBytes = 2 * 1024 * 1024;
+  private directUploadChunkBytes = 4 * 1024 * 1024;
+  private directUploadConcurrency = 4;
+  private directUploadBaseUrl = '';
   private listeners = new Set<Listener>();
 
   public getSnapshot(): FdbFeatureSnapshot {
@@ -217,6 +227,27 @@ class FdbFeatureFlagStore {
       storyMaxVideoSec: this.storyMaxVideoSec,
       storyArchiveRetentionDays: this.storyArchiveRetentionDays,
       storyDefaultNoForwards: this.storyDefaultNoForwards,
+      directUploadEnabled: this.directUploadEnabled,
+      directUploadMinBytes: this.directUploadMinBytes,
+      directUploadChunkBytes: this.directUploadChunkBytes,
+      directUploadConcurrency: this.directUploadConcurrency,
+      directUploadBaseUrl: this.directUploadBaseUrl,
+    };
+  }
+
+  public getDirectUploadConfig(): {
+    enabled: boolean;
+    minBytes: number;
+    chunkBytes: number;
+    concurrency: number;
+    baseUrl: string;
+  } {
+    return {
+      enabled: this.directUploadEnabled,
+      minBytes: this.directUploadMinBytes,
+      chunkBytes: this.directUploadChunkBytes,
+      concurrency: this.directUploadConcurrency,
+      baseUrl: this.directUploadBaseUrl,
     };
   }
 
@@ -318,6 +349,17 @@ class FdbFeatureFlagStore {
     story_max_video_sec?: number;
     story_archive_retention_days?: number;
     story_default_noforwards?: boolean;
+    direct_upload_enabled?: boolean;
+    direct_oss_upload_enabled?: boolean;
+    fdb_direct_upload_enabled?: boolean;
+    direct_upload_min_bytes?: number;
+    fdb_direct_upload_min_bytes?: number;
+    direct_upload_chunk_bytes?: number;
+    fdb_direct_upload_chunk_bytes?: number;
+    direct_upload_concurrency?: number;
+    fdb_direct_upload_concurrency?: number;
+    direct_upload_base_url?: string;
+    fdb_direct_upload_base_url?: string;
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -358,6 +400,29 @@ class FdbFeatureFlagStore {
     }
     if (typeof settings.story_default_noforwards === 'boolean') {
       this.storyDefaultNoForwards = settings.story_default_noforwards;
+    }
+    if (typeof settings.direct_upload_enabled === 'boolean') {
+      this.directUploadEnabled = settings.direct_upload_enabled;
+    } else if (typeof settings.fdb_direct_upload_enabled === 'boolean') {
+      this.directUploadEnabled = settings.fdb_direct_upload_enabled;
+    } else if (typeof settings.direct_oss_upload_enabled === 'boolean') {
+      this.directUploadEnabled = settings.direct_oss_upload_enabled;
+    }
+    const rawMinBytes = settings.direct_upload_min_bytes ?? settings.fdb_direct_upload_min_bytes;
+    if (typeof rawMinBytes === 'number' && Number.isFinite(rawMinBytes) && rawMinBytes >= 256 * 1024) {
+      this.directUploadMinBytes = Math.round(rawMinBytes);
+    }
+    const rawChunkBytes = settings.direct_upload_chunk_bytes ?? settings.fdb_direct_upload_chunk_bytes;
+    if (typeof rawChunkBytes === 'number' && Number.isFinite(rawChunkBytes) && rawChunkBytes >= 256 * 1024) {
+      this.directUploadChunkBytes = Math.min(16 * 1024 * 1024, Math.round(rawChunkBytes));
+    }
+    const rawConcurrency = settings.direct_upload_concurrency ?? settings.fdb_direct_upload_concurrency;
+    if (typeof rawConcurrency === 'number' && Number.isFinite(rawConcurrency) && rawConcurrency >= 1) {
+      this.directUploadConcurrency = Math.min(8, Math.max(1, Math.round(rawConcurrency)));
+    }
+    const rawDirectBase = settings.direct_upload_base_url ?? settings.fdb_direct_upload_base_url;
+    if (typeof rawDirectBase === 'string') {
+      this.directUploadBaseUrl = normalizeBaseUrl(rawDirectBase);
     }
     const parsedPolicy = normalizeVoiceCallPolicy(settings.voice_call_policy ?? settings.features?.voice_call_policy);
     if (parsedPolicy) {
@@ -457,6 +522,17 @@ class FdbFeatureFlagStore {
         story_max_video_sec?: number;
         story_archive_retention_days?: number;
         story_default_noforwards?: boolean;
+        direct_upload_enabled?: boolean;
+        direct_oss_upload_enabled?: boolean;
+        fdb_direct_upload_enabled?: boolean;
+        direct_upload_min_bytes?: number;
+        fdb_direct_upload_min_bytes?: number;
+        direct_upload_chunk_bytes?: number;
+        fdb_direct_upload_chunk_bytes?: number;
+        direct_upload_concurrency?: number;
+        fdb_direct_upload_concurrency?: number;
+        direct_upload_base_url?: string;
+        fdb_direct_upload_base_url?: string;
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
       };
@@ -501,6 +577,33 @@ class FdbFeatureFlagStore {
       }
       if (typeof data?.story_default_noforwards === 'boolean') {
         merged.story_default_noforwards = data.story_default_noforwards;
+      }
+      if (typeof data?.direct_upload_enabled === 'boolean') {
+        merged.direct_upload_enabled = data.direct_upload_enabled;
+      } else if (typeof data?.fdb_direct_upload_enabled === 'boolean') {
+        merged.fdb_direct_upload_enabled = data.fdb_direct_upload_enabled;
+      } else if (typeof data?.direct_oss_upload_enabled === 'boolean') {
+        merged.direct_oss_upload_enabled = data.direct_oss_upload_enabled;
+      }
+      if (typeof data?.direct_upload_min_bytes === 'number') {
+        merged.direct_upload_min_bytes = data.direct_upload_min_bytes;
+      } else if (typeof data?.fdb_direct_upload_min_bytes === 'number') {
+        merged.fdb_direct_upload_min_bytes = data.fdb_direct_upload_min_bytes;
+      }
+      if (typeof data?.direct_upload_chunk_bytes === 'number') {
+        merged.direct_upload_chunk_bytes = data.direct_upload_chunk_bytes;
+      } else if (typeof data?.fdb_direct_upload_chunk_bytes === 'number') {
+        merged.fdb_direct_upload_chunk_bytes = data.fdb_direct_upload_chunk_bytes;
+      }
+      if (typeof data?.direct_upload_concurrency === 'number') {
+        merged.direct_upload_concurrency = data.direct_upload_concurrency;
+      } else if (typeof data?.fdb_direct_upload_concurrency === 'number') {
+        merged.fdb_direct_upload_concurrency = data.fdb_direct_upload_concurrency;
+      }
+      if (typeof data?.direct_upload_base_url === 'string') {
+        merged.direct_upload_base_url = data.direct_upload_base_url;
+      } else if (typeof data?.fdb_direct_upload_base_url === 'string') {
+        merged.fdb_direct_upload_base_url = data.fdb_direct_upload_base_url;
       }
       if (typeof data?.voice_call_policy === 'string') {
         merged.voice_call_policy = data.voice_call_policy;

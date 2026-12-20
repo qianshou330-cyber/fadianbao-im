@@ -3072,28 +3072,53 @@ export async function dispatchFdbMethod(
             }
 
             let videoMeta: { poster?: Blob; width?: number; height?: number; duration?: number } = {};
+            let videoMetaSettled = true;
+            let videoMetaPromise: Promise<{ poster?: Blob; width?: number; height?: number; duration?: number }> | undefined;
             if (isVideo || (isGifFile && rawMime.startsWith('video/'))) {
-              videoMeta = await captureVideoPoster(blob);
+              videoMetaSettled = false;
+              videoMetaPromise = captureVideoPoster(blob)
+                .then((meta) => {
+                  videoMeta = meta || {};
+                  videoMetaSettled = true;
+                  return videoMeta;
+                })
+                .catch(() => {
+                  videoMetaSettled = true;
+                  return videoMeta;
+                });
             }
 
             if (isUploadCanceled()) {
               throw new Error('上传已取消');
             }
 
-            reportProgress(0.05);
+            reportProgress(0.02);
             const uploaded = await fdbClient.uploadFile(
               blob,
               fname,
               kind,
               durationMs,
-              videoMeta.poster,
-              (pct) => reportProgress(0.05 + pct * 0.88),
+              videoMetaPromise,
+              (pct) => reportProgress(0.02 + pct * 0.95),
               onProgress?.abortController?.signal,
             );
             if (isUploadCanceled()) {
               throw new Error('上传已取消');
             }
-            reportProgress(0.95);
+            if (
+              videoMetaPromise
+              && !videoMetaSettled
+              && (!uploaded.width || !uploaded.height)
+              && !attachment.quick?.width
+            ) {
+              await Promise.race([
+                videoMetaPromise,
+                new Promise<void>((resolve) => {
+                  window.setTimeout(resolve, 250);
+                }),
+              ]);
+            }
+            reportProgress(0.98);
 
             payload.file_id = uploaded.file_id;
             payload.url = uploaded.url;
@@ -3143,7 +3168,7 @@ export async function dispatchFdbMethod(
               payload.type = 9;
               payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || 640;
               payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || 360;
-              payload.duration_ms = ((videoMeta.duration || attachment.quick?.duration || 5) * 1000);
+              payload.duration_ms = Number((uploaded as any).duration_ms || ((videoMeta.duration || attachment.quick?.duration || 5) * 1000));
             } else {
               // Uncompressed original image OR arbitrary file (1:1 "Send as File" parity!)
               payload.type = 3;

@@ -485,6 +485,7 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 	}
 	// Module 3: Atomically revoke and kick all OTHER Web + MTProto sessions on password change!
 	_ = s.store.RevokeOtherSessions(r.Context(), claims.UID, claims.SessionID)
+	s.notifyAuthCacheInvalidateUser(claims.UID)
 	if s.hub != nil {
 		s.hub.KickOtherSessions(claims.UID, claims.SessionID, "password_changed")
 	}

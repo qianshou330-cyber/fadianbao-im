@@ -22,13 +22,18 @@ import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
 import {
   discoverHealthyEndpoint,
   getAllCandidateEndpoints,
+  getHealthyMediaCdnUrls,
   getMediaCdnHealthSnapshot,
   getOrCreateInstallId,
   getPlatformTag,
   getServerBaseUrl,
   getWebSocketUrl,
   invokeTauriNativeHttp,
+  isMediaCdnHostTripped,
   isTauriRuntime,
+  normalizeBaseUrl,
+  recordMediaCdnFailure,
+  recordMediaCdnSuccess,
   setServerBaseUrl,
 } from './endpointRouter';
 import { clearAllLocalCache } from './localCache';
@@ -90,6 +95,158 @@ const WS_BACKOFF_CAPS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const MAX_CACHED_CHATS = 50;
 const MAX_CACHED_MSGS_PER_CHAT = 200;
 const MAX_RAW_MSGS = 10000;
+const MAX_SHA256_BYTES = 256 * 1024 * 1024;
+const OSS_DIRECT_CORS_FALLBACK_TTL_MS = 10 * 60 * 1000;
+const CHUNK_RETRY_BACKOFF_MS = [600, 1500, 3000];
+const PRESIGN_BATCH_SIZE = 32;
+
+export interface UploadPosterMeta {
+  poster?: Blob;
+  width?: number;
+  height?: number;
+  duration?: number;
+}
+
+export type UploadPosterInput = Blob | Promise<Blob | UploadPosterMeta | undefined>;
+
+class ChunkedUploadUnsupportedError extends Error {
+  constructor(message = 'chunked upload unsupported') {
+    super(message);
+    this.name = 'ChunkedUploadUnsupportedError';
+  }
+}
+
+async function computeBlobSha256Hex(file: Blob): Promise<string> {
+  if (!file || file.size <= 0 || file.size > MAX_SHA256_BYTES) {
+    return '';
+  }
+  if (typeof crypto === 'undefined' || !crypto.subtle || typeof crypto.subtle.digest !== 'function') {
+    return '';
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    const bytes = new Uint8Array(hashBuf);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return '';
+  }
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  if (!blob || blob.size <= 0) return '';
+  try {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const chunkSize = 0x8000;
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+      let s = '';
+      for (let j = 0; j < sub.length; j += 1) {
+        s += String.fromCharCode(sub[j]);
+      }
+      chunks.push(s);
+    }
+    return btoa(chunks.join(''));
+  } catch {
+    return '';
+  }
+}
+
+function unwrapPosterMeta(val: Blob | UploadPosterMeta | undefined): UploadPosterMeta {
+  if (!val) return {};
+  if (val instanceof Blob) {
+    return { poster: val };
+  }
+  return val;
+}
+
+function normalizeEtagValue(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/^"+|"+$/g, '');
+}
+
+function parsePresignedUrlMap(raw: any): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!raw) return out;
+  if (Array.isArray(raw)) {
+    raw.forEach((item, idx) => {
+      if (typeof item === 'string' && item.trim()) {
+        out.set(idx + 1, item.trim());
+      } else if (item && typeof item === 'object') {
+        const partNum = Number(item.part_number ?? item.part ?? item.partNumber ?? (idx + 1));
+        const url = String(item.url || item.presigned_url || '').trim();
+        if (Number.isFinite(partNum) && partNum >= 1 && url) {
+          out.set(Math.floor(partNum), url);
+        }
+      }
+    });
+    return out;
+  }
+  if (typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) {
+      const partNum = Number(k);
+      const url = typeof v === 'string' ? v.trim() : '';
+      if (Number.isFinite(partNum) && partNum >= 1 && url) {
+        out.set(Math.floor(partNum), url);
+      }
+    }
+  }
+  return out;
+}
+
+function extractUploadedMediaFromPayload(
+  data: any,
+  fallbackName: string,
+  fallbackMime: string,
+  fallbackSize: number,
+): GoUploadedMedia | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const candidate = (data.file && typeof data.file === 'object')
+    ? data.file
+    : (data.media && typeof data.media === 'object')
+      ? data.media
+      : ((data.file_id || data.url) ? data : undefined);
+  if (!candidate || (!candidate.file_id && !candidate.url)) return undefined;
+  return {
+    ...candidate,
+    file_id: String(candidate.file_id || ''),
+    url: String(candidate.url || ''),
+    file_name: String(candidate.file_name || fallbackName),
+    mime_type: String(candidate.mime_type || fallbackMime || 'application/octet-stream'),
+    size_bytes: Number(candidate.size_bytes || fallbackSize || 0),
+  };
+}
+
+function buildCdnChunkPartUrl(
+  uploadBase: string,
+  uploadId: string,
+  partNumber: number,
+  template?: string,
+): string {
+  const cleanBase = normalizeBaseUrl(uploadBase);
+  const rawTpl = String(template || '').trim();
+  if (rawTpl) {
+    let resolved = rawTpl
+      .replace(/\{upload_id\}/gi, encodeURIComponent(uploadId))
+      .replace(/\{part_number\}|\{part\}/gi, String(partNumber));
+    if (resolved.startsWith('/')) {
+      resolved = `${cleanBase}${resolved}`;
+    }
+    if (!/[?&](?:part|part_number)=/i.test(resolved)) {
+      const sep = resolved.includes('?') ? '&' : '?';
+      resolved = `${resolved}${sep}part=${partNumber}`;
+    }
+    return resolved;
+  }
+  return `${cleanBase}/api/v1/media/upload/part?upload_id=${encodeURIComponent(uploadId)}&part=${partNumber}`;
+}
 
 export class FdbApiError extends Error {
   public status: number;
@@ -136,6 +293,7 @@ class FdbClient {
   private closedManually = false;
   private hasConnectedOnce = false;
   private isMarkedConnecting = false;
+  private ossDirectCorsFallbackUntil = 0;
   private pendingClientMsgs = new Map<string, {
     chatId: string;
     localId: number;
@@ -1072,17 +1230,887 @@ class FdbClient {
     });
   }
 
-  public async uploadFile(
+  private adoptRefreshToken(refreshToken?: string) {
+    const nextToken = refreshToken?.trim();
+    if (nextToken && this.token && nextToken !== this.token) {
+      this.token = nextToken;
+      try {
+        localStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('上传已取消'));
+        return;
+      }
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        reject(new Error('上传已取消'));
+      };
+      const timer = window.setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private resolveDirectUploadBases(): string[] {
+    const out: string[] = [];
+    const push = (raw?: string) => {
+      const norm = normalizeBaseUrl(String(raw || ''));
+      if (norm && !out.includes(norm)) {
+        out.push(norm);
+      }
+    };
+    const cfg = fdbFeatureFlags.getDirectUploadConfig();
+    if (cfg.baseUrl && !isMediaCdnHostTripped(cfg.baseUrl)) {
+      push(cfg.baseUrl);
+    }
+    for (const cdnUrl of getHealthyMediaCdnUrls()) {
+      push(cdnUrl);
+    }
+    push(getServerBaseUrl());
+    return out;
+  }
+
+  private async directUploadJsonRequest<T = any>(
+    baseUrl: string,
+    path: string,
+    payload: Record<string, any>,
+    timeoutMs: number,
+    abortSignal?: AbortSignal,
+  ): Promise<{ status: number; ok: boolean; data: T & Record<string, any> }> {
+    if (abortSignal?.aborted) {
+      throw new Error('上传已取消');
+    }
+    const cleanBase = normalizeBaseUrl(baseUrl);
+    const url = `${cleanBase}${path}`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (this.token) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      this.adoptRefreshToken(res.headers.get('X-Fdb-Refresh-Token') || undefined);
+      const text = await res.text();
+      let data: any = {};
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { raw: text };
+        }
+      }
+      const errCode = String(data.code || '');
+      const isExplicitBan = res.status === 403 && (errCode === 'ACCOUNT_FROZEN' || errCode === 'ACCOUNT_BANNED');
+      if ((res.status === 401 || isExplicitBan) && this.token && !this.voluntaryLogoutInFlight) {
+        const kickMsg = data.error || '登录状态已失效，请重新登录';
+        this.forceLocalSignOut(kickMsg);
+        throw new FdbApiError(kickMsg, res.status, errCode, data);
+      }
+      return { status: res.status, ok: res.ok, data };
+    } catch (err: any) {
+      if (err instanceof FdbApiError) throw err;
+      if (abortSignal?.aborted) {
+        throw new Error('上传已取消');
+      }
+      if (timedOut) {
+        throw new Error('上传控制请求超时，请检查网络');
+      }
+      throw err instanceof Error ? err : new Error(String(err || '网络错误'));
+    } finally {
+      window.clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  private uploadChunkViaXhr(params: {
+    url: string;
+    chunk: Blob;
+    includeAuth: boolean;
+    onChunkProgress?: (loadedBytes: number) => void;
+    signal?: AbortSignal;
+  }): Promise<{
+    status: number;
+    ok: boolean;
+    text: string;
+    etagHeader: string;
+    refreshToken?: string;
+    networkError?: boolean;
+    aborted?: boolean;
+  }> {
+    const { url, chunk, includeAuth, onChunkProgress, signal } = params;
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve({ status: 0, ok: false, text: '', etagHeader: '', aborted: true });
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      const stallTimeoutMs = 90_000;
+      let stallTimer: number | undefined;
+      let settled = false;
+
+      const cleanup = () => {
+        if (stallTimer !== undefined) {
+          window.clearTimeout(stallTimer);
+          stallTimer = undefined;
+        }
+        signal?.removeEventListener('abort', handleAbort);
+      };
+
+      const finish = (res: {
+        status: number;
+        ok: boolean;
+        text: string;
+        etagHeader: string;
+        refreshToken?: string;
+        networkError?: boolean;
+        aborted?: boolean;
+      }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+
+      const resetStallTimer = () => {
+        if (stallTimer !== undefined) window.clearTimeout(stallTimer);
+        stallTimer = window.setTimeout(() => {
+          try { xhr.abort(); } catch { /* ignore */ }
+          finish({ status: 408, ok: false, text: '', etagHeader: '', networkError: true });
+        }, stallTimeoutMs);
+      };
+
+      const handleAbort = () => {
+        try { xhr.abort(); } catch { /* ignore */ }
+        finish({ status: 0, ok: false, text: '', etagHeader: '', aborted: true });
+      };
+
+      signal?.addEventListener('abort', handleAbort, { once: true });
+
+      try {
+        xhr.open('PUT', url, true);
+        if (includeAuth) {
+          if (this.token) {
+            xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
+          }
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        }
+
+        xhr.upload.onprogress = (ev) => {
+          resetStallTimer();
+          if (onChunkProgress) {
+            onChunkProgress(Math.min(chunk.size, Math.max(0, ev.loaded)));
+          }
+        };
+
+        xhr.onload = () => {
+          let etagHeader = '';
+          let refreshToken: string | undefined;
+          try {
+            etagHeader = xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag') || '';
+            if (includeAuth) {
+              refreshToken = xhr.getResponseHeader('X-Fdb-Refresh-Token') || undefined;
+            }
+          } catch {
+            // ignore inaccessible CORS headers
+          }
+          finish({
+            status: xhr.status,
+            ok: xhr.status >= 200 && xhr.status < 300,
+            text: xhr.responseText || '',
+            etagHeader,
+            refreshToken,
+          });
+        };
+
+        xhr.onerror = () => {
+          finish({ status: 0, ok: false, text: '', etagHeader: '', networkError: true });
+        };
+
+        xhr.onabort = () => {
+          finish({ status: 0, ok: false, text: '', etagHeader: '', aborted: Boolean(signal?.aborted), networkError: !signal?.aborted });
+        };
+
+        resetStallTimer();
+        xhr.send(chunk);
+      } catch {
+        finish({ status: 0, ok: false, text: '', etagHeader: '', networkError: true });
+      }
+    });
+  }
+
+  private async abortChunkedUpload(uploadBase: string, uploadId: string): Promise<void> {
+    if (!uploadBase || !uploadId) return;
+    const cleanBase = normalizeBaseUrl(uploadBase);
+    if (!cleanBase) return;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+    const timer = window.setTimeout(() => controller?.abort(), 5000);
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (this.token) {
+        headers.Authorization = `Bearer ${this.token}`;
+      }
+      await fetch(`${cleanBase}/api/v1/media/upload/abort`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ upload_id: uploadId }),
+        keepalive: true,
+        signal: controller?.signal,
+      });
+    } catch {
+      // Best-effort abort cleanup; never throw
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  public async uploadMediaChunked(
     file: Blob,
     fileName: string,
     kind = 'file',
     durationMs = 0,
-    poster?: Blob,
+    poster?: UploadPosterInput,
     onProgress?: (fraction: number) => void,
     abortSignal?: AbortSignal,
     extraFields?: Record<string, string | number | undefined>,
   ): Promise<GoUploadedMedia> {
     this.syncFromStorageIfNeeded();
+    if (abortSignal?.aborted) {
+      throw new Error('上传已取消');
+    }
+
+    const mimeType = file.type || 'application/octet-stream';
+    const directCfg = fdbFeatureFlags.getDirectUploadConfig();
+    const serverBaseNorm = normalizeBaseUrl(getServerBaseUrl());
+
+    // Track parallel video poster capture without stalling upload start!
+    let resolvedPosterMeta: UploadPosterMeta | undefined;
+    let posterSettled = false;
+    let posterPromise: Promise<UploadPosterMeta> | undefined;
+    if (poster instanceof Promise) {
+      posterPromise = poster
+        .then((res) => {
+          resolvedPosterMeta = unwrapPosterMeta(res);
+          posterSettled = true;
+          return resolvedPosterMeta;
+        })
+        .catch(() => {
+          resolvedPosterMeta = {};
+          posterSettled = true;
+          return resolvedPosterMeta;
+        });
+    } else {
+      resolvedPosterMeta = unwrapPosterMeta(poster);
+      posterSettled = true;
+    }
+
+    // 1. Compute SHA-256 for <= 256 MB (graceful skip on insecure origin / > 256 MB)
+    onProgress?.(0.01);
+    const sha256Hex = await computeBlobSha256Hex(file);
+    if (abortSignal?.aborted) {
+      throw new Error('上传已取消');
+    }
+
+    const callInitOnBase = async (base: string, preferMode?: 'cdn_chunked') => {
+      const initPayload: Record<string, any> = {
+        file_name: fileName,
+        mime_type: mimeType,
+        size_bytes: file.size,
+        kind,
+        client_platform: getPlatformTag(),
+      };
+      if (sha256Hex) initPayload.sha256 = sha256Hex;
+      if (durationMs > 0) initPayload.duration_ms = Math.round(durationMs);
+      if (preferMode) initPayload.prefer_mode = preferMode;
+      if (extraFields) {
+        for (const [k, v] of Object.entries(extraFields)) {
+          if (v !== undefined && v !== null && String(v).trim() !== '') {
+            initPayload[k] = v;
+          }
+        }
+      }
+      return this.directUploadJsonRequest<any>(base, '/api/v1/media/upload/init', initPayload, 30_000, abortSignal);
+    };
+
+    const isTransientStatus = (status: number) => (
+      status === 0 || status === 408 || status === 425 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504
+    );
+
+    // 2. Select healthy control-plane base (ESA CDN first, falling back to origin API)
+    const candidateBases = this.resolveDirectUploadBases();
+    const initialPreferMode = this.ossDirectCorsFallbackUntil > Date.now() ? 'cdn_chunked' : undefined;
+
+    let uploadBase = '';
+    let initData: any;
+    let sawUnsupported = false;
+    let lastInitErr: Error | undefined;
+
+    for (let i = 0; i < candidateBases.length; i += 1) {
+      const candBase = candidateBases[i];
+      const isLast = i === candidateBases.length - 1;
+      const isCdnCand = candBase !== serverBaseNorm;
+      try {
+        const resp = await callInitOnBase(candBase, initialPreferMode);
+        if (resp.ok) {
+          uploadBase = candBase;
+          initData = resp.data;
+          if (isCdnCand) recordMediaCdnSuccess(candBase);
+          break;
+        }
+        if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+          sawUnsupported = true;
+          if (!isLast) continue;
+          throw new ChunkedUploadUnsupportedError(`chunked upload init HTTP ${resp.status}`);
+        }
+        if (!isTransientStatus(resp.status)) {
+          const msg = resp.data?.error || resp.data?.message || `初始化上传失败 (${resp.status})`;
+          throw new FdbApiError(msg, resp.status, String(resp.data?.code || ''), resp.data);
+        }
+        lastInitErr = new FdbApiError(
+          resp.data?.error || resp.data?.message || `服务器繁忙 (${resp.status})`,
+          resp.status,
+          String(resp.data?.code || ''),
+          resp.data,
+        );
+        if (isCdnCand) recordMediaCdnFailure(candBase, `upload_init_${resp.status}`);
+      } catch (err: any) {
+        if (err instanceof ChunkedUploadUnsupportedError) throw err;
+        if (err instanceof FdbApiError && !isTransientStatus(err.status)) throw err;
+        if (abortSignal?.aborted || String(err?.message || '').includes('已取消')) {
+          throw new Error('上传已取消');
+        }
+        lastInitErr = err instanceof Error ? err : new Error(String(err || '初始化上传失败'));
+        if (isCdnCand) recordMediaCdnFailure(candBase, lastInitErr.message);
+      }
+    }
+
+    if (!initData || !uploadBase) {
+      if (sawUnsupported) {
+        throw new ChunkedUploadUnsupportedError();
+      }
+      throw lastInitErr || new Error('初始化分片上传失败，请检查网络后重试');
+    }
+
+    // 3. Same-account SHA-256 instant-hit dedup (< 0.3s)
+    if (initData.instant_hit) {
+      const hitMedia = extractUploadedMediaFromPayload(initData, fileName, mimeType, file.size);
+      if (hitMedia) {
+        onProgress?.(1);
+        return hitMedia;
+      }
+    }
+
+    let activeUploadId = String(initData.upload_id || '').trim();
+    if (!activeUploadId) {
+      throw new ChunkedUploadUnsupportedError('upload_id missing from init response');
+    }
+
+    let completedSuccessfully = false;
+    try {
+      let currentInit = initData;
+      let didFallbackToCdn = false;
+      let completedPartsList: Array<{ part_number: number; etag: string }> = [];
+
+      while (true) {
+        const mode: 'oss_presigned' | 'cdn_chunked' = currentInit.mode === 'oss_presigned'
+          ? 'oss_presigned'
+          : 'cdn_chunked';
+        activeUploadId = String(currentInit.upload_id || '').trim();
+        if (!activeUploadId) {
+          throw new Error('服务端未返回有效的分片上传会话 ID');
+        }
+
+        const partSize = Math.max(
+          256 * 1024,
+          Number(currentInit.part_size || directCfg.chunkBytes || 4 * 1024 * 1024),
+        );
+        const totalParts = Math.max(
+          1,
+          Number(currentInit.total_parts || Math.ceil(file.size / partSize)),
+        );
+        const concurrency = Math.min(
+          totalParts,
+          Math.max(1, Math.min(8, Number(currentInit.concurrency || directCfg.concurrency || 4))),
+        );
+        const partUrlTemplate = String(
+          currentInit.part_url_template || currentInit.fallback_part_url_template || '',
+        );
+
+        const presignedUrls = parsePresignedUrlMap(currentInit.presigned_urls);
+        let presignInFlight: Promise<void> | undefined;
+
+        const phaseAbortController = new AbortController();
+        const onOuterAbort = () => phaseAbortController.abort();
+        if (abortSignal?.aborted) {
+          phaseAbortController.abort();
+        } else {
+          abortSignal?.addEventListener('abort', onOuterAbort, { once: true });
+        }
+
+        const ensurePresignedUrl = async (partNumber: number, forceRefresh = false): Promise<string> => {
+          if (!forceRefresh) {
+            const existing = presignedUrls.get(partNumber);
+            if (existing) return existing;
+          } else {
+            presignedUrls.delete(partNumber);
+          }
+          while (!presignedUrls.has(partNumber)) {
+            if (presignInFlight) {
+              await presignInFlight;
+              if (presignedUrls.has(partNumber)) break;
+            }
+            const missingBatch: number[] = [];
+            for (let p = partNumber; p <= totalParts && missingBatch.length < PRESIGN_BATCH_SIZE; p += 1) {
+              if (!presignedUrls.has(p)) {
+                missingBatch.push(p);
+              }
+            }
+            if (missingBatch.length === 0) break;
+            const requestBatch = async () => {
+              const resp = await this.directUploadJsonRequest<any>(
+                uploadBase,
+                '/api/v1/media/upload/presign',
+                {
+                  upload_id: activeUploadId,
+                  part_numbers: missingBatch,
+                },
+                30_000,
+                phaseAbortController.signal,
+              );
+              if (!resp.ok) {
+                throw new FdbApiError(
+                  resp.data?.error || resp.data?.message || `签发分片上传地址失败 (${resp.status})`,
+                  resp.status,
+                  String(resp.data?.code || ''),
+                  resp.data,
+                );
+              }
+              const fresh = parsePresignedUrlMap(resp.data?.presigned_urls || resp.data?.urls || resp.data);
+              fresh.forEach((u, k) => presignedUrls.set(k, u));
+            };
+            presignInFlight = requestBatch().finally(() => {
+              presignInFlight = undefined;
+            });
+            await presignInFlight;
+            if (!presignedUrls.has(partNumber)) {
+              throw new Error(`未获取到第 ${partNumber} 片的预签名上传地址`);
+            }
+          }
+          return presignedUrls.get(partNumber)!;
+        };
+
+        const partLoadedBytes = new Array<number>(totalParts).fill(0);
+        const completedEtags = new Map<number, string>();
+        let maxReportedFraction = 0.01;
+        let nextPartCursor = 1;
+        let completedPartsCount = 0;
+        let corsFallbackTriggered = false;
+        let fatalErr: Error | undefined;
+
+        const emitAggregatedProgress = (force = false) => {
+          if (!onProgress || corsFallbackTriggered || phaseAbortController.signal.aborted) return;
+          let sumLoaded = 0;
+          for (let i = 0; i < totalParts; i += 1) {
+            sumLoaded += partLoadedBytes[i];
+          }
+          const rawFraction = file.size > 0 ? (sumLoaded / file.size) * 0.98 : 0.98;
+          const clamped = Math.min(0.98, Math.max(0.01, rawFraction));
+          if (clamped > maxReportedFraction && (force || clamped - maxReportedFraction >= 0.002)) {
+            maxReportedFraction = clamped;
+            onProgress(clamped);
+          }
+        };
+
+        const triggerOssCorsFallback = () => {
+          if (corsFallbackTriggered) return;
+          corsFallbackTriggered = true;
+          this.ossDirectCorsFallbackUntil = Date.now() + OSS_DIRECT_CORS_FALLBACK_TTL_MS;
+          phaseAbortController.abort();
+        };
+
+        const runWorker = async () => {
+          while (!phaseAbortController.signal.aborted && !fatalErr && !corsFallbackTriggered) {
+            const partNumber = nextPartCursor;
+            if (partNumber > totalParts) break;
+            nextPartCursor += 1;
+
+            const partIdx = partNumber - 1;
+            const start = partIdx * partSize;
+            const end = Math.min(file.size, start + partSize);
+            // Empty content-type on slice prevents mismatched Content-Type against V4 presigned OSS PUTs
+            const chunk = file.slice(start, end, '');
+            const maxAttempts = CHUNK_RETRY_BACKOFF_MS.length + 1;
+            let partDone = false;
+            let refreshedExpiredPresign = false;
+            let lastChunkErr: Error | undefined;
+
+            for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+              if (phaseAbortController.signal.aborted || corsFallbackTriggered || fatalErr) break;
+              if (attempt > 0) {
+                partLoadedBytes[partIdx] = 0;
+                const delayMs = CHUNK_RETRY_BACKOFF_MS[Math.min(attempt - 1, CHUNK_RETRY_BACKOFF_MS.length - 1)];
+                try {
+                  await this.waitWithSignal(delayMs, phaseAbortController.signal);
+                } catch {
+                  break;
+                }
+              }
+
+              let targetUrl = '';
+              try {
+                if (mode === 'oss_presigned') {
+                  targetUrl = await ensurePresignedUrl(partNumber, refreshedExpiredPresign);
+                } else {
+                  targetUrl = buildCdnChunkPartUrl(uploadBase, activeUploadId, partNumber, partUrlTemplate);
+                }
+              } catch (urlErr: any) {
+                if (phaseAbortController.signal.aborted) break;
+                if (mode === 'oss_presigned' && completedPartsCount === 0 && !didFallbackToCdn) {
+                  triggerOssCorsFallback();
+                  break;
+                }
+                lastChunkErr = urlErr instanceof Error ? urlErr : new Error(String(urlErr || '获取分片地址失败'));
+                if (urlErr instanceof FdbApiError && !isTransientStatus(urlErr.status)) {
+                  fatalErr = urlErr;
+                  phaseAbortController.abort();
+                  break;
+                }
+                continue;
+              }
+
+              const resp = await this.uploadChunkViaXhr({
+                url: targetUrl,
+                chunk,
+                includeAuth: mode !== 'oss_presigned',
+                signal: phaseAbortController.signal,
+                onChunkProgress: (loaded) => {
+                  partLoadedBytes[partIdx] = loaded;
+                  emitAggregatedProgress(false);
+                },
+              });
+
+              if (resp.aborted || phaseAbortController.signal.aborted) {
+                break;
+              }
+
+              if (mode === 'oss_presigned') {
+                if (resp.ok) {
+                  const etag = normalizeEtagValue(resp.etagHeader);
+                  if (!etag) {
+                    // OSS PUT succeeded but ETag header is unexposed by Bucket CORS -> instant ESA fallback
+                    if (!didFallbackToCdn) {
+                      triggerOssCorsFallback();
+                      break;
+                    }
+                    fatalErr = new Error('对象存储未暴露 ETag 响应头，无法完成分片合并');
+                    phaseAbortController.abort();
+                    break;
+                  }
+                  partLoadedBytes[partIdx] = chunk.size;
+                  completedEtags.set(partNumber, etag);
+                  completedPartsCount += 1;
+                  emitAggregatedProgress(true);
+                  partDone = true;
+                  break;
+                }
+
+                // Zero-config CORS / network / policy auto-fallback on 1st OSS part before any part succeeds
+                if (
+                  completedPartsCount === 0
+                  && !didFallbackToCdn
+                  && (resp.networkError || resp.status === 0 || resp.status === 403)
+                ) {
+                  triggerOssCorsFallback();
+                  break;
+                }
+
+                // Refresh expired presigned URL once if mid-upload hits 403
+                if (resp.status === 403 && completedPartsCount > 0 && !refreshedExpiredPresign) {
+                  refreshedExpiredPresign = true;
+                  lastChunkErr = new Error('分片签名已过期，正在续签');
+                  continue;
+                }
+
+                lastChunkErr = new Error(resp.networkError ? '分片上传网络波动' : `直传分片失败 (${resp.status})`);
+                if (!resp.networkError && !isTransientStatus(resp.status)) {
+                  fatalErr = lastChunkErr;
+                  phaseAbortController.abort();
+                  break;
+                }
+                continue;
+              }
+
+              // cdn_chunked mode
+              this.adoptRefreshToken(resp.refreshToken);
+              let parsed: any = {};
+              if (resp.text) {
+                try {
+                  parsed = JSON.parse(resp.text);
+                } catch {
+                  parsed = {};
+                }
+              }
+              const errCode = String(parsed.code || '');
+              const isExplicitBan = resp.status === 403 && (errCode === 'ACCOUNT_FROZEN' || errCode === 'ACCOUNT_BANNED');
+              if ((resp.status === 401 || isExplicitBan) && this.token && !this.voluntaryLogoutInFlight) {
+                const kickMsg = parsed.error || '登录状态已失效，请重新登录';
+                this.forceLocalSignOut(kickMsg);
+                fatalErr = new FdbApiError(kickMsg, resp.status, errCode, parsed);
+                phaseAbortController.abort();
+                break;
+              }
+
+              if (resp.ok) {
+                const etag = normalizeEtagValue(parsed.etag || parsed.ETag || resp.etagHeader);
+                partLoadedBytes[partIdx] = chunk.size;
+                completedEtags.set(partNumber, etag);
+                completedPartsCount += 1;
+                emitAggregatedProgress(true);
+                partDone = true;
+                break;
+              }
+
+              lastChunkErr = new FdbApiError(
+                parsed.error || parsed.message || (resp.networkError ? '分片上传网络中断' : `分片上传失败 (${resp.status})`),
+                resp.status,
+                errCode,
+                parsed,
+              );
+              if (!resp.networkError && !isTransientStatus(resp.status)) {
+                fatalErr = lastChunkErr;
+                phaseAbortController.abort();
+                break;
+              }
+            }
+
+            if (!partDone && !corsFallbackTriggered && !phaseAbortController.signal.aborted && !fatalErr) {
+              fatalErr = lastChunkErr || new Error(`第 ${partNumber} 片上传失败，已自动重试 3 次，请检查网络后重试`);
+              phaseAbortController.abort();
+              break;
+            }
+          }
+        };
+
+        try {
+          const workers: Array<Promise<void>> = [];
+          for (let w = 0; w < concurrency; w += 1) {
+            workers.push(runWorker());
+          }
+          await Promise.all(workers);
+        } finally {
+          abortSignal?.removeEventListener('abort', onOuterAbort);
+        }
+
+        if (abortSignal?.aborted) {
+          throw new Error('上传已取消');
+        }
+
+        if (corsFallbackTriggered && !didFallbackToCdn) {
+          didFallbackToCdn = true;
+          const staleOssUploadId = activeUploadId;
+          activeUploadId = '';
+          void this.abortChunkedUpload(uploadBase, staleOssUploadId);
+
+          const fallbackResp = await callInitOnBase(uploadBase, 'cdn_chunked');
+          if (!fallbackResp.ok) {
+            const msg = fallbackResp.data?.error || fallbackResp.data?.message || `切换加速通道失败 (${fallbackResp.status})`;
+            throw new FdbApiError(msg, fallbackResp.status, String(fallbackResp.data?.code || ''), fallbackResp.data);
+          }
+          if (fallbackResp.data?.instant_hit) {
+            const hitMedia = extractUploadedMediaFromPayload(fallbackResp.data, fileName, mimeType, file.size);
+            if (hitMedia) {
+              completedSuccessfully = true;
+              onProgress?.(1);
+              return hitMedia;
+            }
+          }
+          currentInit = fallbackResp.data;
+          continue;
+        }
+
+        if (fatalErr) {
+          throw fatalErr;
+        }
+
+        if (completedEtags.size < totalParts) {
+          throw new Error('分片上传未完成，请重试');
+        }
+
+        completedPartsList = [];
+        for (let p = 1; p <= totalParts; p += 1) {
+          completedPartsList.push({
+            part_number: p,
+            etag: completedEtags.get(p) || '',
+          });
+        }
+        break;
+      }
+
+      if (abortSignal?.aborted) {
+        throw new Error('上传已取消');
+      }
+
+      // 4. Finalize upload: emit 0.99, attach captured video poster if ready without stalling
+      onProgress?.(0.99);
+      if (!posterSettled && posterPromise) {
+        await Promise.race([
+          posterPromise,
+          new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 200);
+          }),
+        ]);
+      }
+
+      let posterBase64 = '';
+      if (resolvedPosterMeta?.poster && resolvedPosterMeta.poster.size > 0 && resolvedPosterMeta.poster.size <= 250 * 1024) {
+        posterBase64 = await blobToBase64(resolvedPosterMeta.poster);
+      }
+
+      const effectiveDurationMs = durationMs > 0
+        ? Math.round(durationMs)
+        : (resolvedPosterMeta?.duration && resolvedPosterMeta.duration > 0
+          ? Math.round(resolvedPosterMeta.duration * 1000)
+          : 0);
+
+      const completePayload: Record<string, any> = {
+        upload_id: activeUploadId,
+        parts: completedPartsList,
+      };
+      if (sha256Hex) completePayload.sha256 = sha256Hex;
+      if (effectiveDurationMs > 0) completePayload.duration_ms = effectiveDurationMs;
+      if (resolvedPosterMeta?.width && resolvedPosterMeta.width > 0) {
+        completePayload.width = Math.round(resolvedPosterMeta.width);
+      }
+      if (resolvedPosterMeta?.height && resolvedPosterMeta.height > 0) {
+        completePayload.height = Math.round(resolvedPosterMeta.height);
+      }
+      if (posterBase64) completePayload.poster_base64 = posterBase64;
+      if (extraFields) {
+        for (const [k, v] of Object.entries(extraFields)) {
+          if (v !== undefined && v !== null && String(v).trim() !== '') {
+            completePayload[k] = v;
+          }
+        }
+      }
+
+      const COMPLETE_RETRY_MS = [800, 1600];
+      let completeResp: { status: number; ok: boolean; data: any } | undefined;
+      let lastCompleteErr: Error | undefined;
+
+      for (let attempt = 0; attempt <= COMPLETE_RETRY_MS.length; attempt += 1) {
+        if (abortSignal?.aborted) {
+          throw new Error('上传已取消');
+        }
+        if (attempt > 0) {
+          await this.waitWithSignal(COMPLETE_RETRY_MS[attempt - 1], abortSignal);
+        }
+        try {
+          const resp = await this.directUploadJsonRequest<any>(
+            uploadBase,
+            '/api/v1/media/upload/complete',
+            completePayload,
+            120_000,
+            abortSignal,
+          );
+          if (resp.ok || !isTransientStatus(resp.status) || attempt === COMPLETE_RETRY_MS.length) {
+            completeResp = resp;
+            break;
+          }
+          lastCompleteErr = new FdbApiError(
+            resp.data?.error || resp.data?.message || `完成上传失败 (${resp.status})`,
+            resp.status,
+            String(resp.data?.code || ''),
+            resp.data,
+          );
+        } catch (err: any) {
+          if (err instanceof FdbApiError && !isTransientStatus(err.status)) throw err;
+          if (abortSignal?.aborted || String(err?.message || '').includes('已取消')) {
+            throw new Error('上传已取消');
+          }
+          lastCompleteErr = err instanceof Error ? err : new Error(String(err || '合并分片失败'));
+          if (attempt === COMPLETE_RETRY_MS.length) {
+            throw lastCompleteErr;
+          }
+        }
+      }
+
+      if (!completeResp) {
+        throw lastCompleteErr || new Error('合并分片失败，请重试');
+      }
+      if (!completeResp.ok) {
+        throw new FdbApiError(
+          completeResp.data?.error || completeResp.data?.message || `上传完成确认失败 (${completeResp.status})`,
+          completeResp.status,
+          String(completeResp.data?.code || ''),
+          completeResp.data,
+        );
+      }
+
+      const uploadedMedia = extractUploadedMediaFromPayload(completeResp.data, fileName, mimeType, file.size);
+      if (!uploadedMedia) {
+        throw new Error('媒体上传响应异常');
+      }
+
+      completedSuccessfully = true;
+      activeUploadId = '';
+      onProgress?.(1);
+      return uploadedMedia;
+    } catch (err) {
+      if (!completedSuccessfully && activeUploadId && uploadBase) {
+        void this.abortChunkedUpload(uploadBase, activeUploadId);
+      }
+      throw err;
+    }
+  }
+
+  private async uploadMediaLegacy(
+    file: Blob,
+    fileName: string,
+    kind = 'file',
+    durationMs = 0,
+    poster?: UploadPosterInput,
+    onProgress?: (fraction: number) => void,
+    abortSignal?: AbortSignal,
+    extraFields?: Record<string, string | number | undefined>,
+  ): Promise<GoUploadedMedia> {
+    this.syncFromStorageIfNeeded();
+    let resolvedPosterBlob: Blob | undefined;
+    if (poster instanceof Promise) {
+      const meta = await poster.then((r) => unwrapPosterMeta(r)).catch(() => ({} as UploadPosterMeta));
+      resolvedPosterBlob = meta.poster;
+    } else if (poster) {
+      resolvedPosterBlob = unwrapPosterMeta(poster).poster;
+    }
+    if (abortSignal?.aborted) {
+      throw new Error('上传已取消');
+    }
+
     const buildFd = () => {
       const fd = new FormData();
       fd.append('file', file, fileName);
@@ -1090,8 +2118,8 @@ class FdbClient {
       if (durationMs > 0) {
         fd.append('duration_ms', String(Math.round(durationMs)));
       }
-      if (poster) {
-        fd.append('poster', poster, 'poster.jpg');
+      if (resolvedPosterBlob) {
+        fd.append('poster', resolvedPosterBlob, 'poster.jpg');
       }
       if (extraFields) {
         for (const [k, v] of Object.entries(extraFields)) {
@@ -1120,22 +2148,6 @@ class FdbClient {
       return res.file;
     }
 
-    const waitWithAbort = (ms: number) => new Promise<void>((resolve, reject) => {
-      if (abortSignal?.aborted) {
-        reject(new Error('上传已取消'));
-        return;
-      }
-      const onAbort = () => {
-        window.clearTimeout(timer);
-        reject(new Error('上传已取消'));
-      };
-      const timer = window.setTimeout(() => {
-        abortSignal?.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
-      abortSignal?.addEventListener('abort', onAbort, { once: true });
-    });
-
     let rawResp: { status: number; ok: boolean; text: string; refreshToken?: string; bytesSent: number } | undefined;
     let lastTransientErr: Error | undefined;
 
@@ -1146,7 +2158,7 @@ class FdbClient {
       if (attempt > 0) {
         onProgress?.(0);
         const delayMs = BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)];
-        await waitWithAbort(delayMs);
+        await this.waitWithSignal(delayMs, abortSignal);
         const best = await discoverHealthyEndpoint().catch(() => undefined);
         if (best?.ok && best.url) {
           currentBase = best.url;
@@ -1175,15 +2187,7 @@ class FdbClient {
       throw lastTransientErr || new Error('网络波动导致上传失败，请检查网络后重试');
     }
 
-    const nextToken = rawResp.refreshToken?.trim();
-    if (nextToken && this.token && nextToken !== this.token) {
-      this.token = nextToken;
-      try {
-        localStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
-      } catch {
-        // ignore
-      }
-    }
+    this.adoptRefreshToken(rawResp.refreshToken);
 
     let data: any = {};
     if (rawResp.text) {
@@ -1215,6 +2219,65 @@ class FdbClient {
     }
     onProgress?.(1);
     return res.file;
+  }
+
+  public async uploadFile(
+    file: Blob,
+    fileName: string,
+    kind = 'file',
+    durationMs = 0,
+    poster?: UploadPosterInput,
+    onProgress?: (fraction: number) => void,
+    abortSignal?: AbortSignal,
+    extraFields?: Record<string, string | number | undefined>,
+  ): Promise<GoUploadedMedia> {
+    this.syncFromStorageIfNeeded();
+    const directCfg = fdbFeatureFlags.getDirectUploadConfig();
+    if (
+      directCfg.enabled
+      && file.size >= directCfg.minBytes
+      && typeof XMLHttpRequest !== 'undefined'
+    ) {
+      try {
+        return await this.uploadMediaChunked(
+          file,
+          fileName,
+          kind,
+          durationMs,
+          poster,
+          onProgress,
+          abortSignal,
+          extraFields,
+        );
+      } catch (err) {
+        if (!(err instanceof ChunkedUploadUnsupportedError)) {
+          throw err;
+        }
+      }
+    }
+    return this.uploadMediaLegacy(
+      file,
+      fileName,
+      kind,
+      durationMs,
+      poster,
+      onProgress,
+      abortSignal,
+      extraFields,
+    );
+  }
+
+  public async uploadMedia(
+    file: Blob,
+    fileName: string,
+    kind = 'file',
+    durationMs = 0,
+    poster?: UploadPosterInput,
+    onProgress?: (fraction: number) => void,
+    abortSignal?: AbortSignal,
+    extraFields?: Record<string, string | number | undefined>,
+  ): Promise<GoUploadedMedia> {
+    return this.uploadFile(file, fileName, kind, durationMs, poster, onProgress, abortSignal, extraFields);
   }
 
   public async bootstrapSession() {

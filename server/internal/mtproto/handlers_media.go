@@ -130,7 +130,67 @@ const (
 	maxPerUserUploadBufBytes  = 2 * 1024 * 1024 * 1024 // 2 GB per user hard cap (spilled to temp disk files > 4 MB)
 	maxGlobalUploadBufBytes   = 8 * 1024 * 1024 * 1024 // 8 GB global in-flight disk/RAM cap
 	maxUploadPartIndex        = 65536
+	directUploadPartSize      = 512 * 1024 // standard Telegram saveBigFilePart uniform chunk size
+	directUploadMinParts      = 8          // >= 4 MiB immediately opens direct-offset temp file
+	ossBackedUploadMaxEntries = 4096
 )
+
+// RegisterDirectUploadMedia binds a direct-to-OSS / CDN-chunked MediaFile to an MTProto file_id
+// scoped strictly to uid (15-min TTL) so the immediately-following messages.sendMedia(InputFileBig)
+// commits in <50ms with zero disk I/O and zero OSS re-upload.
+func (g *Gateway) RegisterDirectUploadMedia(uid string, mtprotoFileID int64, mf *models.MediaFile) {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 || mf == nil {
+		return
+	}
+	cp := *mf
+	now := time.Now()
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	g.ossBackedMu.Lock()
+	if g.ossBackedUploads == nil {
+		g.ossBackedUploads = make(map[uploadKey]ossBackedUpload)
+	}
+	if len(g.ossBackedUploads) >= ossBackedUploadMaxEntries {
+		for k, v := range g.ossBackedUploads {
+			if now.After(v.ExpiresAt) {
+				delete(g.ossBackedUploads, k)
+			}
+		}
+		if len(g.ossBackedUploads) >= ossBackedUploadMaxEntries {
+			for k := range g.ossBackedUploads {
+				delete(g.ossBackedUploads, k)
+				if len(g.ossBackedUploads) < ossBackedUploadMaxEntries-64 {
+					break
+				}
+			}
+		}
+	}
+	g.ossBackedUploads[key] = ossBackedUpload{
+		UID:       uid,
+		MediaFile: &cp,
+		ExpiresAt: now.Add(ossBackedUploadTTL),
+	}
+	g.ossBackedMu.Unlock()
+}
+
+// consumeDirectUploadMedia atomically pops and returns a valid direct-upload stub strictly owned by uid.
+func (g *Gateway) consumeDirectUploadMedia(uid string, mtprotoFileID int64) *models.MediaFile {
+	if g == nil || strings.TrimSpace(uid) == "" || mtprotoFileID == 0 {
+		return nil
+	}
+	key := uploadKey{UploaderUID: uid, FileID: mtprotoFileID}
+	now := time.Now()
+	g.ossBackedMu.Lock()
+	entry, ok := g.ossBackedUploads[key]
+	if ok {
+		delete(g.ossBackedUploads, key)
+	}
+	g.ossBackedMu.Unlock()
+	if !ok || entry.MediaFile == nil || entry.UID != uid || now.After(entry.ExpiresAt) {
+		return nil
+	}
+	cp := *entry.MediaFile
+	return &cp
+}
 
 func (g *Gateway) maxPerUserUploadBytes(ctx context.Context) int64 {
 	single := g.maxUploadBytes(ctx)
@@ -157,23 +217,28 @@ func (g *Gateway) decUserUploadCountLocked(uid string) {
 
 func (g *Gateway) cleanupAllUploads() {
 	g.uploadsMu.Lock()
-	defer g.uploadsMu.Unlock()
 	for k, v := range g.uploads {
 		if v != nil {
+			v.ioMu.Lock()
 			v.mu.Lock()
 			v.cleanup()
 			v.mu.Unlock()
+			v.ioMu.Unlock()
 		}
 		delete(g.uploads, k)
 	}
 	g.userUploadBytes = make(map[string]int64)
 	g.userUploadCount = make(map[string]int)
 	g.globalUploadBytes.Store(0)
+	g.uploadsMu.Unlock()
+
+	g.ossBackedMu.Lock()
+	g.ossBackedUploads = make(map[uploadKey]ossBackedUpload)
+	g.ossBackedMu.Unlock()
 }
 
 func (g *Gateway) sweepStaleUploads(now time.Time) {
 	g.uploadsMu.Lock()
-	defer g.uploadsMu.Unlock()
 	for k, v := range g.uploads {
 		if v == nil {
 			delete(g.uploads, k)
@@ -183,6 +248,7 @@ func (g *Gateway) sweepStaleUploads(now time.Time) {
 		if v.committing != 0 || v.inFlight != 0 {
 			continue
 		}
+		v.ioMu.Lock()
 		v.mu.Lock()
 		lastAct := v.lastActiveAt
 		if lastAct.IsZero() {
@@ -192,6 +258,7 @@ func (g *Gateway) sweepStaleUploads(now time.Time) {
 			freed := v.totalBytes
 			v.cleanup()
 			v.mu.Unlock()
+			v.ioMu.Unlock()
 			delete(g.uploads, k)
 			g.decUserUploadCountLocked(k.UploaderUID)
 			if freed > 0 {
@@ -206,17 +273,73 @@ func (g *Gateway) sweepStaleUploads(now time.Time) {
 			continue
 		}
 		v.mu.Unlock()
+		v.ioMu.Unlock()
 	}
+	g.uploadsMu.Unlock()
+
+	g.ossBackedMu.Lock()
+	for k, v := range g.ossBackedUploads {
+		if now.After(v.ExpiresAt) {
+			delete(g.ossBackedUploads, k)
+		}
+	}
+	g.ossBackedMu.Unlock()
 }
 
-func (b *uploadBuffer) spillToDiskLocked(tmpDir string) error {
+func (b *uploadBuffer) openDirectSpillLocked(tmpDir string, fileID int64, totalParts int) error {
 	if b.spillFile != nil {
 		return nil
 	}
 	if strings.TrimSpace(tmpDir) != "" {
 		_ = os.MkdirAll(tmpDir, 0o755)
 	}
-	tmp, err := os.CreateTemp(tmpDir, "fdb-upload-*.tmp")
+	tmp, err := os.CreateTemp(tmpDir, fmt.Sprintf("fdb-upload-direct-%d-*.tmp", fileID))
+	if err != nil {
+		return err
+	}
+	b.spillFile = tmp
+	b.spillPath = tmp.Name()
+	b.directLayout = true
+	b.directPartSz = directUploadPartSize
+	b.irregularPart = false
+	b.spillWriteOff = int64(totalParts) * int64(directUploadPartSize)
+	b.partLocs = make(map[int]uploadPartLoc, totalParts)
+	b.parts = nil
+	return nil
+}
+
+func (b *uploadBuffer) spillToDiskLocked(tmpDir string, fileID int64, maxBytes int64) error {
+	if b.spillFile != nil {
+		return nil
+	}
+	if strings.TrimSpace(tmpDir) != "" {
+		_ = os.MkdirAll(tmpDir, 0o755)
+	}
+	// Check if all existing buffered parts conform to standard 512KB uniform saveBigFilePart layout.
+	canDirect := b.totalParts > 0 && int64(b.totalParts)*int64(directUploadPartSize) <= maxBytes+int64(directUploadPartSize)
+	if canDirect {
+		for idx, chunk := range b.parts {
+			if idx < 0 || idx >= b.totalParts {
+				canDirect = false
+				break
+			}
+			if idx < b.totalParts-1 {
+				if len(chunk) != directUploadPartSize {
+					canDirect = false
+					break
+				}
+			} else if len(chunk) == 0 || len(chunk) > directUploadPartSize {
+				canDirect = false
+				break
+			}
+		}
+	}
+
+	prefix := "fdb-upload-*.tmp"
+	if canDirect {
+		prefix = fmt.Sprintf("fdb-upload-direct-%d-*.tmp", fileID)
+	}
+	tmp, err := os.CreateTemp(tmpDir, prefix)
 	if err != nil {
 		return err
 	}
@@ -229,19 +352,34 @@ func (b *uploadBuffer) spillToDiskLocked(tmpDir string) error {
 	var off int64
 	for _, idx := range idxs {
 		chunk := b.parts[idx]
+		writeOff := off
+		if canDirect {
+			writeOff = int64(idx) * int64(directUploadPartSize)
+		}
 		if len(chunk) > 0 {
-			if _, err := tmp.WriteAt(chunk, off); err != nil {
+			if _, err := tmp.WriteAt(chunk, writeOff); err != nil {
 				_ = tmp.Close()
 				_ = os.Remove(tmp.Name())
 				return err
 			}
 		}
-		locs[idx] = uploadPartLoc{offset: off, length: len(chunk)}
-		off += int64(len(chunk))
+		locs[idx] = uploadPartLoc{offset: writeOff, length: len(chunk)}
+		if !canDirect {
+			off += int64(len(chunk))
+		}
 	}
 	b.spillFile = tmp
 	b.spillPath = tmp.Name()
-	b.spillWriteOff = off
+	if canDirect {
+		b.directLayout = true
+		b.directPartSz = directUploadPartSize
+		b.irregularPart = false
+		b.spillWriteOff = int64(b.totalParts) * int64(directUploadPartSize)
+	} else {
+		b.directLayout = false
+		b.directPartSz = 0
+		b.spillWriteOff = off
+	}
 	b.partLocs = locs
 	b.parts = nil
 	return nil
@@ -304,10 +442,12 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 			}
 		}
 		if evictOversize && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			buf.ioMu.Lock()
 			buf.mu.Lock()
 			freed := buf.totalBytes
 			buf.cleanup()
 			buf.mu.Unlock()
+			buf.ioMu.Unlock()
 			delete(g.uploads, key)
 			g.decUserUploadCountLocked(uploaderUID)
 			if freed > 0 {
@@ -321,10 +461,13 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 		g.uploadsMu.Unlock()
 	}()
 
-	// All part writes & disk spill I/O happen under the per-file mutex so concurrent uploads scale freely!
-	buf.mu.Lock()
-	defer buf.mu.Unlock()
+	// Hold ioMu.RLock across the part write so multiple concurrent parts can execute WriteAt
+	// in parallel while commit/cleanup waits via ioMu.Lock() (strict lock order: ioMu -> mu).
+	// Registered AFTER the outer defer so LIFO guarantees ioMu.RUnlock() runs before evictOversize.
+	buf.ioMu.RLock()
+	defer buf.ioMu.RUnlock()
 
+	buf.mu.Lock()
 	var prevLen int64
 	if buf.spillFile != nil {
 		if loc, exists := buf.partLocs[partIdx]; exists {
@@ -337,48 +480,123 @@ func (g *Gateway) storeUploadPart(ctx context.Context, uploaderUID string, fileI
 	newTotal := buf.totalBytes + delta
 	if newTotal > maxBytes {
 		evictOversize = true
+		buf.mu.Unlock()
 		return tgerr.New(400, "FILE_TOO_BIG")
 	}
 	if curUserBytes+delta > maxUserBytes {
+		buf.mu.Unlock()
 		return tgerr.New(400, "FILE_PART_TOO_BIG")
 	}
 	if g.globalUploadBytes.Load()+delta > maxGlobalUploadBufBytes {
+		buf.mu.Unlock()
 		return tgerr.New(420, "FLOOD_WAIT_10")
 	}
 
 	if totalParts > 0 {
-		buf.totalParts = totalParts
-	}
-	if buf.spillFile == nil && newTotal > uploadSpillThresholdBytes {
-		tmpDir := ""
-		if strings.TrimSpace(g.cfg.MediaDir) != "" {
-			tmpDir = filepath.Join(g.cfg.MediaDir, ".tmp")
-		}
-		if err := buf.spillToDiskLocked(tmpDir); err != nil {
-			return tgerr.New(500, "FILE_PART_WRITE_FAILED")
+		if buf.directLayout && buf.totalParts > 0 && buf.totalParts != totalParts {
+			buf.irregularPart = true
+		} else if buf.totalParts == 0 {
+			buf.totalParts = totalParts
+		} else {
+			buf.totalParts = totalParts
 		}
 	}
-	if buf.spillFile != nil {
-		if buf.spillWriteOff+int64(len(data)) > maxBytes*2+uploadSpillThresholdBytes {
-			return tgerr.New(400, "FILE_TOO_BIG")
-		}
-		off := buf.spillWriteOff
-		if len(data) > 0 {
-			if _, err := buf.spillFile.WriteAt(data, off); err != nil {
+
+	tmpDir := filepath.Join(g.mediaDirPath(), ".tmp")
+
+	if buf.spillFile == nil {
+		// Fast path: uniform 512KB saveBigFilePart with totalParts >= 8 (>= 4 MiB) opens direct-offset temp file immediately!
+		isDirectCandidate := len(buf.parts) == 0 &&
+			buf.totalParts >= directUploadMinParts &&
+			partIdx < buf.totalParts &&
+			int64(buf.totalParts)*int64(directUploadPartSize) <= maxBytes+int64(directUploadPartSize) &&
+			int64(partIdx)*int64(directUploadPartSize)+int64(len(data)) <= maxBytes &&
+			((partIdx < buf.totalParts-1 && len(data) == directUploadPartSize) ||
+				(partIdx == buf.totalParts-1 && len(data) > 0 && len(data) <= directUploadPartSize))
+		if isDirectCandidate {
+			if err := buf.openDirectSpillLocked(tmpDir, fileID, buf.totalParts); err != nil {
+				buf.mu.Unlock()
+				return tgerr.New(500, "FILE_PART_WRITE_FAILED")
+			}
+		} else if newTotal > uploadSpillThresholdBytes {
+			if err := buf.spillToDiskLocked(tmpDir, fileID, maxBytes); err != nil {
+				buf.mu.Unlock()
 				return tgerr.New(500, "FILE_PART_WRITE_FAILED")
 			}
 		}
-		buf.partLocs[partIdx] = uploadPartLoc{offset: off, length: len(data)}
-		buf.spillWriteOff = off + int64(len(data))
-	} else {
-		if buf.parts == nil {
-			buf.parts = make(map[int][]byte)
-		}
-		buf.parts[partIdx] = append([]byte(nil), data...)
 	}
+
+	if buf.spillFile != nil {
+		// Compute write offset under brief buf.mu, then release buf.mu and execute pwrite (WriteAt) lock-free!
+		isRegularDirect := buf.directLayout &&
+			!buf.irregularPart &&
+			buf.directPartSz > 0 &&
+			buf.totalParts > 0 &&
+			partIdx < buf.totalParts &&
+			int64(partIdx)*int64(buf.directPartSz)+int64(len(data)) <= maxBytes &&
+			((partIdx < buf.totalParts-1 && len(data) == buf.directPartSz) ||
+				(partIdx == buf.totalParts-1 && len(data) > 0 && len(data) <= buf.directPartSz))
+
+		var writeOff int64
+		if isRegularDirect {
+			writeOff = int64(partIdx) * int64(buf.directPartSz)
+		} else {
+			if buf.directLayout && !buf.irregularPart {
+				buf.irregularPart = true
+				directEnd := int64(buf.totalParts) * int64(buf.directPartSz)
+				if buf.spillWriteOff < directEnd {
+					buf.spillWriteOff = directEnd
+				}
+			}
+			if buf.spillWriteOff+int64(len(data)) > maxBytes*2+uploadSpillThresholdBytes {
+				buf.mu.Unlock()
+				return tgerr.New(400, "FILE_TOO_BIG")
+			}
+			writeOff = buf.spillWriteOff
+			buf.spillWriteOff = writeOff + int64(len(data))
+		}
+		f := buf.spillFile
+		buf.mu.Unlock()
+
+		// Lock-free parallel WriteAt (protected against close/rename by buf.ioMu.RLock()).
+		if len(data) > 0 {
+			if _, err := f.WriteAt(data, writeOff); err != nil {
+				return tgerr.New(500, "FILE_PART_WRITE_FAILED")
+			}
+		}
+
+		// Re-acquire brief buf.mu to commit exact part location and byte delta.
+		buf.mu.Lock()
+		var curPrev int64
+		if loc, exists := buf.partLocs[partIdx]; exists {
+			curPrev = int64(loc.length)
+		}
+		finalDelta := int64(len(data)) - curPrev
+		if buf.totalBytes+finalDelta > maxBytes {
+			evictOversize = true
+			buf.mu.Unlock()
+			return tgerr.New(400, "FILE_TOO_BIG")
+		}
+		if buf.partLocs == nil {
+			buf.partLocs = make(map[int]uploadPartLoc)
+		}
+		buf.partLocs[partIdx] = uploadPartLoc{offset: writeOff, length: len(data)}
+		buf.totalBytes += finalDelta
+		buf.lastActiveAt = now
+		appliedDelta = finalDelta
+		buf.mu.Unlock()
+		return nil
+	}
+
+	// Fast in-RAM path for small uploads (<= 4 MiB)
+	if buf.parts == nil {
+		buf.parts = make(map[int][]byte)
+	}
+	buf.parts[partIdx] = append([]byte(nil), data...)
 	buf.totalBytes = newTotal
 	buf.lastActiveAt = now
 	appliedDelta = delta
+	buf.mu.Unlock()
 	return nil
 }
 
@@ -448,10 +666,12 @@ func (g *Gateway) readUploadedFileBytes(uploaderUID string, in tg.InputFileClass
 		g.uploadsMu.Lock()
 		buf.committing--
 		if committed && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			buf.ioMu.Lock()
 			buf.mu.Lock()
 			freed := buf.totalBytes
 			buf.cleanup()
 			buf.mu.Unlock()
+			buf.ioMu.Unlock()
 			delete(g.uploads, key)
 			g.decUserUploadCountLocked(uploaderUID)
 			if freed > 0 {
@@ -467,6 +687,8 @@ func (g *Gateway) readUploadedFileBytes(uploaderUID string, in tg.InputFileClass
 		g.uploadsMu.Unlock()
 	}()
 
+	buf.ioMu.RLock()
+	defer buf.ioMu.RUnlock()
 	buf.mu.Lock()
 	defer buf.mu.Unlock()
 	if partsCount <= 0 {
@@ -636,6 +858,40 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		return nil, 0, 0, errors.New("unsupported input file type")
 	}
 
+	// Round 20 Zero-Copy Direct-OSS Stub Bridge:
+	// If the client already uploaded the binary directly to OSS / ESA chunked upload with this
+	// mtproto_file_id (strictly scoped to uploaderUID), commit immediately with 0 disk I/O and 0 OSS re-upload!
+	if directMF := g.consumeDirectUploadMedia(uploaderUID, fileID); directMF != nil {
+		if thumbIn != nil {
+			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && len(tb) > 0 {
+				if dimErr := api.ValidateImageDimensions(tb); !errors.Is(dimErr, api.ErrImageTooLarge) {
+					mediaDir := g.mediaDirPath()
+					if err := os.MkdirAll(mediaDir, 0o755); err == nil {
+						tKey := directMF.FileID + ".thumb.jpg"
+						if wErr := os.WriteFile(filepath.Join(mediaDir, tKey), tb, 0o644); wErr == nil {
+							if directMF.ThumbKey == "" {
+								directMF.ThumbKey = tKey
+								directMF.ThumbSizeBytes = int64(len(tb))
+							}
+							if directMF.PosterKey == "" && strings.EqualFold(directMF.Kind, "video") {
+								directMF.PosterKey = tKey
+								directMF.PosterSizeBytes = int64(len(tb))
+							}
+							_ = g.store.UpdateMediaFileMetadata(ctx, directMF)
+							if g.apiSrv != nil {
+								g.apiSrv.SyncMediaFileToOSS(ctx, directMF)
+							}
+						}
+					}
+				}
+			}
+		}
+		_ = g.idMap.FileID(directMF.FileID)
+		g.setMediaDims(directMF.FileID, directMF.Width, directMF.Height)
+		g.putMediaFileCache(directMF)
+		return directMF, directMF.Width, directMF.Height, nil
+	}
+
 	key := uploadKey{UploaderUID: uploaderUID, FileID: fileID}
 
 	// Acquire buffer reference WITHOUT deleting g.uploads[key] yet so network retries never lose parts on error!
@@ -653,10 +909,12 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		g.uploadsMu.Lock()
 		buf.committing--
 		if committed && buf.committing == 0 && buf.inFlight == 0 && g.uploads[key] == buf {
+			buf.ioMu.Lock()
 			buf.mu.Lock()
 			freed := buf.totalBytes
 			buf.cleanup()
 			buf.mu.Unlock()
+			buf.ioMu.Unlock()
 			delete(g.uploads, key)
 			g.decUserUploadCountLocked(uploaderUID)
 			if freed > 0 {
@@ -672,57 +930,78 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		g.uploadsMu.Unlock()
 	}()
 
-	buf.mu.Lock()
-	isSpilled := buf.spillFile != nil
+	var isSpilled bool
+	var canDirectRename bool
+	var directSpillPath string
 	var memParts [][]byte
 	var diskLocs []uploadPartLoc
-	var spillFile *os.File
 	var totalLen int64
 
-	var actualParts int
-	if isSpilled {
-		actualParts = len(buf.partLocs)
-	} else {
-		actualParts = len(buf.parts)
-	}
-	if partsCount <= 0 || partsCount > maxUploadPartIndex+1 {
-		buf.mu.Unlock()
-		return nil, 0, 0, tgerr.New(400, "FILE_PARTS_INVALID")
-	}
-	if actualParts <= 0 {
-		buf.mu.Unlock()
-		return nil, 0, 0, tgerr.New(400, "FILE_PARTS_INVALID")
-	}
-	// Verify every part index exists BEFORE allocating slice so oversized partsCount > actualParts allocates zero memory.
-	if isSpilled {
-		for i := 0; i < partsCount; i++ {
-			if _, exists := buf.partLocs[i]; !exists {
-				buf.mu.Unlock()
-				return nil, 0, 0, tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
+	snapErr := func() error {
+		buf.ioMu.RLock()
+		defer buf.ioMu.RUnlock()
+		buf.mu.Lock()
+		defer buf.mu.Unlock()
+
+		isSpilled = buf.spillFile != nil
+		var actualParts int
+		if isSpilled {
+			actualParts = len(buf.partLocs)
+		} else {
+			actualParts = len(buf.parts)
+		}
+		if partsCount <= 0 || partsCount > maxUploadPartIndex+1 {
+			return tgerr.New(400, "FILE_PARTS_INVALID")
+		}
+		if actualParts <= 0 {
+			return tgerr.New(400, "FILE_PARTS_INVALID")
+		}
+		// Verify every part index exists BEFORE allocating slice so oversized partsCount > actualParts allocates zero memory.
+		if isSpilled {
+			for i := 0; i < partsCount; i++ {
+				if _, exists := buf.partLocs[i]; !exists {
+					return tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
+				}
+			}
+			diskLocs = make([]uploadPartLoc, partsCount)
+			for i := 0; i < partsCount; i++ {
+				loc := buf.partLocs[i]
+				diskLocs[i] = loc
+				totalLen += int64(loc.length)
+			}
+			if buf.directLayout && !buf.irregularPart && buf.directPartSz > 0 && buf.spillPath != "" {
+				contiguous := true
+				var expectedOff int64
+				for i := 0; i < partsCount; i++ {
+					if diskLocs[i].offset != expectedOff {
+						contiguous = false
+						break
+					}
+					expectedOff += int64(diskLocs[i].length)
+				}
+				if contiguous && expectedOff == totalLen {
+					canDirectRename = true
+					directSpillPath = buf.spillPath
+				}
+			}
+		} else {
+			for i := 0; i < partsCount; i++ {
+				if _, exists := buf.parts[i]; !exists {
+					return tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
+				}
+			}
+			memParts = make([][]byte, partsCount)
+			for i := 0; i < partsCount; i++ {
+				chunk := buf.parts[i]
+				memParts[i] = chunk
+				totalLen += int64(len(chunk))
 			}
 		}
-		spillFile = buf.spillFile
-		diskLocs = make([]uploadPartLoc, partsCount)
-		for i := 0; i < partsCount; i++ {
-			loc := buf.partLocs[i]
-			diskLocs[i] = loc
-			totalLen += int64(loc.length)
-		}
-	} else {
-		for i := 0; i < partsCount; i++ {
-			if _, exists := buf.parts[i]; !exists {
-				buf.mu.Unlock()
-				return nil, 0, 0, tgerr.New(400, fmt.Sprintf("FILE_PART_%d_MISSING", i))
-			}
-		}
-		memParts = make([][]byte, partsCount)
-		for i := 0; i < partsCount; i++ {
-			chunk := buf.parts[i]
-			memParts[i] = chunk
-			totalLen += int64(len(chunk))
-		}
+		return nil
+	}()
+	if snapErr != nil {
+		return nil, 0, 0, snapErr
 	}
-	buf.mu.Unlock()
 
 	if totalLen > g.maxUploadBytes(ctx) {
 		return nil, 0, 0, tgerr.New(400, "FILE_TOO_BIG")
@@ -770,53 +1049,108 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	hasher := sha256.New()
 
 	if isSpilled {
-		stageFile, err := os.CreateTemp(mediaDir, ".fdb-stage-*.tmp")
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		stagingPath = stageFile.Name()
-		cleanupStage := true
-		defer func() {
-			if cleanupStage && stagingPath != "" {
-				_ = os.Remove(stagingPath)
-			}
-		}()
+		var shaHex string
+		var w, h int
+		cleanupStage := false
 
-		copyBuf := make([]byte, 256*1024)
-		mw := io.MultiWriter(stageFile, hasher)
-		for _, loc := range diskLocs {
-			if loc.length == 0 {
-				continue
+		if canDirectRename {
+			// Zero-copy fast path: parts were written lock-free directly at [partIdx*512KB] in spillFile.
+			// Stream-hash once without copying a single byte to a second staging file!
+			hashErr := func() error {
+				buf.ioMu.RLock()
+				defer buf.ioMu.RUnlock()
+				buf.mu.Lock()
+				sf := buf.spillFile
+				buf.mu.Unlock()
+				if sf == nil {
+					return errors.New("spill file closed")
+				}
+				sr := io.NewSectionReader(sf, 0, totalLen)
+				copyBuf := make([]byte, 256*1024)
+				if totalLen > 0 {
+					headLen := totalLen
+					if headLen > 512 {
+						headLen = 512
+					}
+					hb := make([]byte, headLen)
+					if _, err := io.ReadFull(sr, hb); err != nil {
+						return err
+					}
+					headBytes = hb
+					_, _ = hasher.Write(hb)
+				}
+				if _, err := io.CopyBuffer(hasher, sr, copyBuf); err != nil {
+					return err
+				}
+				return nil
+			}()
+			if hashErr != nil {
+				return nil, 0, 0, hashErr
 			}
-			sr := io.NewSectionReader(spillFile, loc.offset, int64(loc.length))
-			if len(headBytes) < 512 {
-				need := 512 - len(headBytes)
-				if loc.length < need {
-					need = loc.length
-				}
-				hb := make([]byte, need)
-				if _, err := io.ReadFull(sr, hb); err != nil {
-					_ = stageFile.Close()
-					return nil, 0, 0, err
-				}
-				headBytes = append(headBytes, hb...)
-				if _, err := mw.Write(hb); err != nil {
-					_ = stageFile.Close()
-					return nil, 0, 0, err
-				}
+			shaHex = hex.EncodeToString(hasher.Sum(nil))
+			if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" || kind == "gif" {
+				w, h = detectImageDimsFromFile(directSpillPath)
 			}
-			if _, err := io.CopyBuffer(mw, sr, copyBuf); err != nil {
-				_ = stageFile.Close()
+		} else {
+			stageFile, err := os.CreateTemp(mediaDir, ".fdb-stage-*.tmp")
+			if err != nil {
 				return nil, 0, 0, err
 			}
-		}
-		if err := stageFile.Close(); err != nil {
-			return nil, 0, 0, err
-		}
-		shaHex := hex.EncodeToString(hasher.Sum(nil))
-		var w, h int
-		if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" || kind == "gif" {
-			w, h = detectImageDimsFromFile(stagingPath)
+			stagingPath = stageFile.Name()
+			cleanupStage = true
+			defer func() {
+				if cleanupStage && stagingPath != "" {
+					_ = os.Remove(stagingPath)
+				}
+			}()
+
+			copyErr := func() error {
+				buf.ioMu.RLock()
+				defer buf.ioMu.RUnlock()
+				buf.mu.Lock()
+				sf := buf.spillFile
+				buf.mu.Unlock()
+				if sf == nil {
+					return errors.New("spill file closed")
+				}
+				copyBuf := make([]byte, 256*1024)
+				mw := io.MultiWriter(stageFile, hasher)
+				for _, loc := range diskLocs {
+					if loc.length == 0 {
+						continue
+					}
+					sr := io.NewSectionReader(sf, loc.offset, int64(loc.length))
+					if len(headBytes) < 512 {
+						need := 512 - len(headBytes)
+						if loc.length < need {
+							need = loc.length
+						}
+						hb := make([]byte, need)
+						if _, err := io.ReadFull(sr, hb); err != nil {
+							return err
+						}
+						headBytes = append(headBytes, hb...)
+						if _, err := mw.Write(hb); err != nil {
+							return err
+						}
+					}
+					if _, err := io.CopyBuffer(mw, sr, copyBuf); err != nil {
+						return err
+					}
+				}
+				return nil
+			}()
+			if copyErr != nil {
+				_ = stageFile.Close()
+				return nil, 0, 0, copyErr
+			}
+			if err := stageFile.Close(); err != nil {
+				return nil, 0, 0, err
+			}
+			shaHex = hex.EncodeToString(hasher.Sum(nil))
+			if kind == "image" || kind == "avatar" || kind == "sticker" || kind == "file" || kind == "gif" {
+				w, h = detectImageDimsFromFile(stagingPath)
+			}
 		}
 
 		// SHA-256 deduplication hit — strictly skipped for voice so every voice message gets a fresh file_id & doc_id!
@@ -848,13 +1182,68 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		goFileID := "m_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 		relKey := goFileID + ext
 		fullPath := filepath.Join(mediaDir, relKey)
-		if err := os.Chmod(stagingPath, 0o644); err != nil {
-			_ = err
+
+		if canDirectRename {
+			// Atomically truncate, close, and rename direct-layout spill file straight to final m_<uuid><ext> (ZERO 2nd disk write!).
+			renameErr := func() error {
+				buf.ioMu.Lock()
+				defer buf.ioMu.Unlock()
+				buf.mu.Lock()
+				sf := buf.spillFile
+				srcPath := buf.spillPath
+				buf.spillFile = nil
+				buf.mu.Unlock()
+				if sf != nil {
+					_ = sf.Truncate(totalLen)
+					if err := sf.Close(); err != nil {
+						return err
+					}
+				}
+				if srcPath == "" {
+					return errors.New("direct spill path missing")
+				}
+				_ = os.Chmod(srcPath, 0o644)
+				if err := os.Rename(srcPath, fullPath); err != nil {
+					// Fallback copy if cross-device EXDEV
+					inF, oErr := os.Open(srcPath)
+					if oErr != nil {
+						return err
+					}
+					outF, cErr := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+					if cErr != nil {
+						_ = inF.Close()
+						return cErr
+					}
+					_, cpErr := io.Copy(outF, io.LimitReader(inF, totalLen))
+					_ = inF.Close()
+					clErr := outF.Close()
+					if cpErr != nil {
+						_ = os.Remove(fullPath)
+						return cpErr
+					}
+					if clErr != nil {
+						_ = os.Remove(fullPath)
+						return clErr
+					}
+					_ = os.Remove(srcPath)
+				}
+				buf.mu.Lock()
+				buf.spillPath = ""
+				buf.mu.Unlock()
+				return nil
+			}()
+			if renameErr != nil {
+				return nil, 0, 0, renameErr
+			}
+		} else {
+			if err := os.Chmod(stagingPath, 0o644); err != nil {
+				_ = err
+			}
+			if err := os.Rename(stagingPath, fullPath); err != nil {
+				return nil, 0, 0, err
+			}
+			cleanupStage = false
 		}
-		if err := os.Rename(stagingPath, fullPath); err != nil {
-			return nil, 0, 0, err
-		}
-		cleanupStage = false
 
 		sizeBytes := totalLen
 		var thumbKey, previewKey, posterKey, thumbDataURI string
@@ -866,6 +1255,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		if (isImageMime || kind == "gif" || ((kind == "image" || kind == "avatar" || kind == "sticker") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
 			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) {
 				_ = os.Remove(fullPath)
+				if canDirectRename {
+					committed = true
+				}
 				return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
 			}
 		}
@@ -1251,6 +1643,8 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 			finalName = "photo.jpg"
 		case "gif":
 			finalName = "animation.mp4"
+		case "video":
+			finalName = "video.mp4"
 		default:
 			finalName = "file.bin"
 		}
@@ -1270,9 +1664,13 @@ func normalizeCommittedMediaMeta(kind, defaultMime, fileName string, headBytes [
 			mimeType = "application/octet-stream"
 		}
 	}
-	ext = filepath.Ext(finalName)
-	if len(ext) > 12 {
-		ext = ""
+	finalName = api.NormalizeMediaFileNameForMIME(finalName, mimeType)
+	ext = api.SanitizeMediaExt(finalName, mimeType)
+	if ext == "" {
+		ext = filepath.Ext(finalName)
+		if len(ext) > 12 {
+			ext = ""
+		}
 	}
 	if ext == "" {
 		switch {

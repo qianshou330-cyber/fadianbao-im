@@ -214,6 +214,12 @@ func (g *Gateway) markRevoked(permKeyID int64, dbSessionID string) {
 			}
 		}
 	}
+	if dbSessionID != "" {
+		g.InvalidateAuthCacheForSession(dbSessionID)
+	}
+	if permKeyID != 0 {
+		g.InvalidateAuthCacheForSession(mtSessionIDForPermKey(permKeyID))
+	}
 }
 
 func (g *Gateway) clearRevoked(permKeyID int64, dbSessionID string) {

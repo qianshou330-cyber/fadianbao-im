@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.10';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.11';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.10：全仓深水区 20 P0 + 25 P1 彻底清零（修复生产 PostgreSQL 媒体鉴权列漂移、封堵上传/图片 OOM 炸弹与跨用户越权、恢复 Web 多标签页实时同步与 Service Worker 防投毒、消除 iOS 刚锁屏 30-120s 推送盲窗并补齐相册推送/角标/后台通道自检、上线企业自签小程序 SHA-256 指纹钉扎与管理后台 CSP/sessionStorage 安全加固）',
+          changelog: 'v4.6.11：大视频与大文件上传全面加速（上线 4 并发 × 4 MB 阿里云 OSS V4 预签名直传与 ESA HTTP/3 分片自动兜底、同账号 SHA-256 零字节秒传、并行视频封面抽帧与平滑进度条消除 92% 假死，支持管理后台零发版热切 OSS 传输加速端点）',
         }, null, 2),
       });
     },

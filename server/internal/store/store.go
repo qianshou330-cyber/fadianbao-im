@@ -187,6 +187,7 @@ type Store interface {
 
 	// v3.2.0: SHA-256 Media Dedup & O(1) Channel Read Watermarks (Double Check ✓✓)
 	GetMediaFileBySHA256(ctx context.Context, sha256 string) (*models.MediaFile, error)
+	FindSyncedMediaByUploaderSHA256(ctx context.Context, uploaderUID, sha256 string, sizeBytes int64) (*models.MediaFile, error)
 	UpsertChannelReadState(ctx context.Context, channelKey string, channelType uint8, readerUID, msgID string, msgTS time.Time, msgSenderUID string) (advancedPeerMax bool, err error)
 	GetChannelLatestMessage(ctx context.Context, channelKey string, channelType uint8) (*models.AuditMessage, error)
 	GetMessageByID(ctx context.Context, messageID string) (*models.AuditMessage, error)
@@ -509,6 +510,7 @@ type Store interface {
 
 func DefaultSettings() models.SystemSettings {
 	defaultScreenshotNotify := true
+	defaultDirectOSSUpload := true
 	return models.SystemSettings{
 		RegistrationMode:            models.RegModeInviteOnly,
 		AntiRecallPolicy:            models.PolicyAllUsers,
@@ -525,6 +527,7 @@ func DefaultSettings() models.SystemSettings {
 		StoryArchiveRetentionDays:   models.DefaultStoryArchiveRetentionDays,
 		StoryDefaultNoForwards:      true,
 		EnableScreenshotNotify:      &defaultScreenshotNotify,
+		DirectOSSUploadEnabled:      &defaultDirectOSSUpload,
 	}
 }
 

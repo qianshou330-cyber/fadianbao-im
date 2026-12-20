@@ -122,6 +122,9 @@ func (g *Gateway) handleDestroyAuthKey(r *reqCtx) error {
 
 	if uid != "" && dbSid != "" {
 		_ = g.store.RevokeSession(r.ctx, uid, dbSid)
+		g.InvalidateAuthCacheForSession(dbSid)
+	} else if uid != "" {
+		g.InvalidateAuthCacheForUser(uid)
 	}
 	if g.store != nil {
 		if permID != 0 && uid != "" {

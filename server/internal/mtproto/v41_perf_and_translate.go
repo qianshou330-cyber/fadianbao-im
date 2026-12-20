@@ -16,10 +16,10 @@ import (
 )
 
 const (
-	mtMediaCacheCapacity      = 50000
-	connMediaWorkerPoolSize   = 6
-	uploadSweepIntervalSec    = 60
-	uploadStaleMaxAge         = 60 * time.Minute
+	mtMediaCacheCapacity    = 50000
+	connMediaWorkerPoolSize = 16
+	uploadSweepIntervalSec  = 60
+	uploadStaleMaxAge       = 60 * time.Minute
 )
 
 // mtMediaMetaCache is a 50,000-entry O(1) LRU cache for MediaFile metadata so

@@ -1393,6 +1393,7 @@ func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request
 		}
 		_, _ = s.store.AdminUpdateUser(r.Context(), rep.TargetUID, nil, nil, &disabled, &banReason, nil)
 		_ = s.store.RevokeAllUserSessions(r.Context(), rep.TargetUID)
+		s.notifyAuthCacheInvalidateUser(rep.TargetUID)
 		if s.hub != nil {
 			s.hub.KickUser(rep.TargetUID, "account_disabled_by_admin")
 		}

@@ -61,6 +61,9 @@ const (
 	maxMTProtoBatchIDs                = 200
 	defaultMaxConcurrentDH            = 128
 	defaultDHSemAcquireWait           = 2 * time.Second
+	authCacheTTL                      = 5 * time.Second
+	authCacheMaxEntries               = 8192
+	ossBackedUploadTTL                = 15 * time.Minute
 )
 
 var errEnvelopeLimitExceeded = errors.New("mtproto envelope limit exceeded")
@@ -102,6 +105,14 @@ type Gateway struct {
 	lastUploadSweep   atomic.Int64
 	mediaDims         map[string][2]int // goFileID -> [width, height] (capped at 10k)
 	mediaMetaCache    *mtMediaMetaCache
+
+	// Round 20: Zero-copy direct-OSS upload stub bridge (uid + mtproto_file_id -> ready MediaFile)
+	ossBackedMu      sync.Mutex
+	ossBackedUploads map[uploadKey]ossBackedUpload
+
+	// Round 20: Short-TTL (5s) positive auth cache eliminating 2x PG queries per saveBigFilePart
+	authCacheMu sync.RWMutex
+	authCache   map[string]cachedAuthEntry // key: dbSid + "|" + uid
 
 	// P1-D3 / P0-D3: sharded bounded rate limiters & negative caches
 	dhLimiter          *shardedRateLimiter
@@ -187,6 +198,19 @@ type Gateway struct {
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
 	editSeq    atomic.Int64
+}
+
+type cachedAuthEntry struct {
+	user      models.User
+	uid       string
+	dbSid     string
+	expiresAt time.Time
+}
+
+type ossBackedUpload struct {
+	UID       string
+	MediaFile *models.MediaFile
+	ExpiresAt time.Time
 }
 
 type cachedPrivacyEntry struct {
@@ -485,12 +509,16 @@ type uploadPartLoc struct {
 }
 
 type uploadBuffer struct {
-	mu            sync.Mutex // protects parts, partLocs, spillFile, spillPath, spillWriteOff, totalParts, totalBytes, lastActiveAt
+	ioMu          sync.RWMutex // RLock for concurrent WriteAt; Lock for Close/Rename/cleanup (strict lock order: ioMu -> mu)
+	mu            sync.Mutex   // protects parts, partLocs, spillFile, spillPath, spillWriteOff, directLayout, totalParts, totalBytes, lastActiveAt
 	parts         map[int][]byte
 	partLocs      map[int]uploadPartLoc
 	spillFile     *os.File
 	spillPath     string
 	spillWriteOff int64
+	directLayout  bool
+	directPartSz  int
+	irregularPart bool
 	totalParts    int
 	totalBytes    int64
 	committing    int // guarded by Gateway.uploadsMu
@@ -602,6 +630,8 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		userUploadCount:    make(map[string]int),
 		mediaDims:          make(map[string][2]int),
 		mediaMetaCache:     newMTMediaMetaCache(mtMediaCacheCapacity),
+		ossBackedUploads:   make(map[uploadKey]ossBackedUpload),
+		authCache:          make(map[string]cachedAuthEntry),
 		dhLimiter:          newShardedRateLimiter(shardedRateLimiterMaxEntries),
 		sendCodeLimiter:    newShardedRateLimiter(shardedRateLimiterMaxEntries),
 		authFailLimiter:    newShardedRateLimiter(shardedRateLimiterMaxEntries),
@@ -659,6 +689,8 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		)
 		apiSrv.SetMTProtoCallBridge(g)
 		apiSrv.SetPrivacyUpdatedHook(g.InvalidatePrivacyCache)
+		apiSrv.SetDirectUploadReadyHook(g.RegisterDirectUploadMedia)
+		apiSrv.SetAuthCacheInvalidator(g.InvalidateAuthCacheForUser, g.InvalidateAuthCacheForSession)
 	}
 	api.RegisterMediaUpdatedHook(g.InvalidateOrUpdateMediaCache)
 	return g, nil
@@ -1021,6 +1053,8 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 			_ = tc.SetKeepAlive(true)
 			_ = tc.SetKeepAlivePeriod(30 * time.Second)
 			_ = tc.SetNoDelay(true)
+			_ = tc.SetReadBuffer(4 << 20)
+			_ = tc.SetWriteBuffer(4 << 20)
 		}
 		// P0-D2: Acquire global (and non-proxy per-IP) slot immediately on Accept BEFORE handshake/goroutine spawn!
 		rawIP := remoteIPFromAddr(raw.RemoteAddr())
@@ -1052,6 +1086,10 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 		g.releaseConnSlot(slotIP)
 		_ = raw.Close()
 	}()
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4 << 20)
+		_ = tc.SetWriteBuffer(4 << 20)
+	}
 
 	conn, protoName, err := acceptMTProtoConnWithOptions(raw, acceptOptions{
 		handshakeTimeout: g.handshakeTimeout,
@@ -1076,7 +1114,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	mediaPool := newConnMediaPool(connMediaWorkerPoolSize)
-	sendMediaPool := newConnMediaPool(1)
+	sendMediaPool := newConnMediaPool(4)
 	connSessions := make(map[sessionKey]struct{})
 	defer func() {
 		cancelConn()
@@ -1247,7 +1285,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 			})
 		} else if isAsyncMediaSendPayload(reqData) {
 			sendMediaPool.submit(func() {
-				sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(connCtx), g.connDC(sess)), 60*time.Second)
+				sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(connCtx), g.connDC(sess)), 180*time.Second)
 				defer sendCancel()
 				rc.ctx = sendCtx
 				if err := g.dispatchEnvelope(rc); err != nil && !errors.Is(err, errRequestCanceled) {
@@ -1799,6 +1837,7 @@ func (g *Gateway) kickUserSessions(ctx context.Context, uid string) int {
 	if uid == "" {
 		return 0
 	}
+	g.InvalidateAuthCacheForUser(uid)
 	var toClose []*liveSession
 	var keyIDs []int64
 	var permIDs []int64
@@ -2119,6 +2158,7 @@ func (g *Gateway) kickOtherUserSessionsByPermKey(ctx context.Context, uid string
 	if uid == "" {
 		return 0
 	}
+	g.InvalidateAuthCacheForUser(uid)
 	var toClose []*liveSession
 	var keyIDs []int64
 	var permIDs []int64
@@ -2775,7 +2815,7 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 				})
 			} else if r.sendMediaPool != nil && isAsyncMediaSendPayload(bodyCopy) {
 				r.sendMediaPool.submit(func() {
-					sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(r.ctx), g.connDC(r.session)), 60*time.Second)
+					sendCtx, sendCancel := context.WithTimeout(withSessionDC(context.WithoutCancel(r.ctx), g.connDC(r.session)), 180*time.Second)
 					defer sendCancel()
 					child.ctx = sendCtx
 					_ = g.dispatchEnvelope(child)
@@ -2996,10 +3036,14 @@ func (g *Gateway) dispatchEnvelope(r *reqCtx) error {
 		}
 	}
 
-	// Acknowledge receipt of client RPC cleanly on originating socket
-	_ = g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageFromServer, false, &mt.MsgsAck{
-		MsgIDs: []int64{r.msgID},
-	})
+	// Acknowledge receipt of client RPC cleanly on originating socket.
+	// Skip redundant standalone MsgsAck for upload.saveFilePart / upload.saveBigFilePart since
+	// the immediate rpc_result(BoolTrue) already confirms receipt, halving per-part AES-IGE write locks!
+	if id != tg.UploadSaveFilePartRequestTypeID && id != tg.UploadSaveBigFilePartRequestTypeID {
+		_ = g.sendEncryptedOnConn(r.ctx, r.session, r.reqConn, proto.MessageFromServer, false, &mt.MsgsAck{
+			MsgIDs: []int64{r.msgID},
+		})
+	}
 
 	obj, err := g.dispatchRPC(r, id)
 	if err != nil {
@@ -3065,6 +3109,34 @@ func (h *initConnectionHeader) decodeHeader(b *bin.Buffer) error {
 	return nil
 }
 
+// InvalidateAuthCacheForUser immediately removes all cached positive auth entries for uid.
+func (g *Gateway) InvalidateAuthCacheForUser(uid string) {
+	if g == nil || strings.TrimSpace(uid) == "" {
+		return
+	}
+	g.authCacheMu.Lock()
+	for k, e := range g.authCache {
+		if e.uid == uid {
+			delete(g.authCache, k)
+		}
+	}
+	g.authCacheMu.Unlock()
+}
+
+// InvalidateAuthCacheForSession immediately removes all cached positive auth entries for dbSid.
+func (g *Gateway) InvalidateAuthCacheForSession(dbSid string) {
+	if g == nil || strings.TrimSpace(dbSid) == "" {
+		return
+	}
+	g.authCacheMu.Lock()
+	for k, e := range g.authCache {
+		if e.dbSid == dbSid {
+			delete(g.authCache, k)
+		}
+	}
+	g.authCacheMu.Unlock()
+}
+
 func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
 	if r == nil || r.session == nil {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
@@ -3075,22 +3147,9 @@ func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
 	_, _, _, _, _, _, dbSid := r.session.getClientMeta()
 	permID := g.permKeyForAuthKey(r.session.AuthKeyID64)
 
-	// 1. Instant revocation check (in-memory revoked map or DB revoked_at).
+	// 1. Instant in-memory revocation check (NEVER bypassed by authCache).
 	if g.isRevokedInMemory(permID, r.session.AuthKeyID64, dbSid) {
 		return nil, tgerr.New(401, "SESSION_REVOKED")
-	}
-	if dbSid != "" && g.store != nil {
-		revoked, err := g.store.IsSessionRevoked(r.ctx, dbSid)
-		if r.ctx != nil && r.ctx.Err() != nil {
-			return nil, errRequestCanceled
-		}
-		if err != nil {
-			return nil, tgerr.New(500, "INTERNAL")
-		}
-		if revoked {
-			g.markRevoked(permID, dbSid)
-			return nil, tgerr.New(401, "SESSION_REVOKED")
-		}
 	}
 
 	// 2. Check bound UID; distinguish unbound PFS temp key (AUTH_KEY_PERM_EMPTY) from unregistered key!
@@ -3105,7 +3164,36 @@ func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 	}
 
-	// 3. Load user; distinguish ErrNotFound from canceled ctx or transient DB failures.
+	// 3. Round 20: Short-TTL (5s) positive auth cache eliminates 2x PG queries per saveBigFilePart.
+	cacheKey := dbSid + "|" + uid
+	now := time.Now()
+	g.authCacheMu.RLock()
+	cached, hit := g.authCache[cacheKey]
+	g.authCacheMu.RUnlock()
+	if hit && now.Before(cached.expiresAt) && cached.user.Status == "active" && !cached.user.IsFrozen() {
+		if dbSid != "" {
+			g.touchSessionThrottled(r.ctx, dbSid)
+		}
+		uCopy := cached.user
+		return &uCopy, nil
+	}
+
+	// 4. DB revocation check on cache miss.
+	if dbSid != "" && g.store != nil {
+		revoked, err := g.store.IsSessionRevoked(r.ctx, dbSid)
+		if r.ctx != nil && r.ctx.Err() != nil {
+			return nil, errRequestCanceled
+		}
+		if err != nil {
+			return nil, tgerr.New(500, "INTERNAL")
+		}
+		if revoked {
+			g.markRevoked(permID, dbSid)
+			return nil, tgerr.New(401, "SESSION_REVOKED")
+		}
+	}
+
+	// 5. Load user; distinguish ErrNotFound from canceled ctx or transient DB failures.
 	u, err := g.store.GetUserByUID(r.ctx, uid)
 	if r.ctx != nil && r.ctx.Err() != nil {
 		return nil, errRequestCanceled
@@ -3119,11 +3207,34 @@ func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
 	if u == nil {
 		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
 	}
-	if u.Status != "active" {
+	if u.Status != "active" || u.IsFrozen() {
 		return nil, tgerr.New(401, "USER_DEACTIVATED_BAN")
 	}
 
-	// 4. Keep session fresh in DB (throttled to once every 5 minutes per session).
+	// Store positive snapshot in bounded 5s authCache.
+	g.authCacheMu.Lock()
+	if g.authCache == nil {
+		g.authCache = make(map[string]cachedAuthEntry, 64)
+	}
+	if len(g.authCache) >= authCacheMaxEntries {
+		for k, e := range g.authCache {
+			if !now.Before(e.expiresAt) {
+				delete(g.authCache, k)
+			}
+		}
+		if len(g.authCache) >= authCacheMaxEntries {
+			g.authCache = make(map[string]cachedAuthEntry, 256)
+		}
+	}
+	g.authCache[cacheKey] = cachedAuthEntry{
+		user:      *u,
+		uid:       uid,
+		dbSid:     dbSid,
+		expiresAt: now.Add(authCacheTTL),
+	}
+	g.authCacheMu.Unlock()
+
+	// 6. Keep session fresh in DB (throttled to once every 5 minutes per session).
 	if dbSid != "" {
 		g.touchSessionThrottled(r.ctx, dbSid)
 	}

@@ -108,10 +108,19 @@ type Server struct {
 	transcribeRateMap             map[string][]time.Time
 	viewsDedupMu                  sync.Mutex
 	viewsDedupMap                 map[string]time.Time
-	qrBridgeMu                    sync.RWMutex
-	qrBridge                      QRLoginBridge
-	qrLocalMu                     sync.Mutex
-	qrLocalTokens                 map[string]*localQRTokenEntry
+	qrBridgeMu             sync.RWMutex
+	qrBridge               QRLoginBridge
+	qrLocalMu              sync.Mutex
+	qrLocalTokens          map[string]*localQRTokenEntry
+	directUploadMu         sync.Mutex
+	directUploads          map[string]*directUploadSession
+	directUploadReaperOnce sync.Once
+	directUploadStopCh     chan struct{}
+	directUploadHookMu     sync.RWMutex
+	onDirectUploadReady    func(uid string, mtprotoFileID int64, mf *models.MediaFile)
+	authInvalidatorMu      sync.RWMutex
+	onInvalidateUserAuth   func(uid string)
+	onInvalidateSessAuth   func(sessionID string)
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -146,6 +155,8 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		translateRateMap:    make(map[string][]time.Time),
 		transcribeRateMap:   make(map[string][]time.Time),
 		viewsDedupMap:       make(map[string]time.Time),
+		directUploads:       make(map[string]*directUploadSession),
+		directUploadStopCh:  make(chan struct{}),
 	}
 	hub.SetPresenceFilter(func(viewerUID, targetUID string) bool {
 		if viewerUID == "" || targetUID == "" {
@@ -289,7 +300,7 @@ func perRouteDeadlineMiddleware(next http.Handler) http.Handler {
 		case isExactWebSocketRoute(p) && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket"):
 			_ = rc.SetReadDeadline(time.Time{})
 			_ = rc.SetWriteDeadline(time.Time{})
-		case p == "/api/v1/media/upload":
+		case p == "/api/v1/media/upload" || strings.HasPrefix(p, "/api/v1/media/upload/"):
 			_ = rc.SetReadDeadline(time.Now().Add(10 * time.Minute))
 			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Minute))
 		case strings.HasPrefix(p, "/api/v1/media/"):
@@ -378,6 +389,19 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/v1/mini-apps/{id}/ws/*", s.handleMiniAppWSRelay)
 	r.Get("/api/v1/cluster/routes", s.handleClusterRoutes)
 	r.Get("/api/v1/updater/check", s.handleUpdaterCheck)
+	// Round 20: Direct-to-OSS / ESA HTTP/3 chunked upload control plane (accepts Bearer JWT OR X-Fdb-Upload-Token).
+	// Registered BEFORE catch-all /api/v1/media/{fileID} routes.
+	r.Group(func(upR chi.Router) {
+		if mediaLimiter != nil {
+			upR.Use(mediaLimiter.Middleware("media_upload"))
+		}
+		upR.Use(s.uploadAuthMiddleware)
+		upR.Post("/api/v1/media/upload/init", s.handleDirectUploadInit)
+		upR.Post("/api/v1/media/upload/presign", s.handleDirectUploadPresign)
+		upR.Put("/api/v1/media/upload/part", s.handleDirectUploadPart)
+		upR.Post("/api/v1/media/upload/complete", s.handleDirectUploadComplete)
+		upR.Post("/api/v1/media/upload/abort", s.handleDirectUploadAbort)
+	})
 	r.Group(func(medR chi.Router) {
 		if mediaLimiter != nil {
 			medR.Use(mediaLimiter.Middleware("media"))
@@ -576,7 +600,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				}
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match, X-Watchdog-Token")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match, X-Watchdog-Token, X-Fdb-Upload-Token")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, ETag, X-Cache-Status, X-Content-SHA256, X-Media-Variant, X-Fdb-Refresh-Token")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
@@ -816,6 +840,9 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	effectiveFeatures.EnableScreenshotNotify = enableScreenshotNotify
 	pubSettings.Features = effectiveFeatures
 
+	directOSSUploadEnabled := models.EffectiveDirectOSSUploadEnabled(settings)
+	ossUploadEndpoint := strings.TrimSpace(settings.OSSUploadEndpoint)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand":                          "发电报",
 		"version":                        models.ServerVersion,
@@ -825,6 +852,12 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"media_cdn_base_url":             cdnBase,
 		"media_cdn_urls":                 cdnURLs,
 		"media_cdn_direct_oss_enabled":   directOSS,
+		"direct_upload_enabled":          true,
+		"direct_oss_upload_enabled":      directOSSUploadEnabled && s.MediaObjectStore() != nil,
+		"direct_upload_min_bytes":        DirectUploadMinBytes,
+		"direct_upload_chunk_bytes":      directUploadDefaultPartSize,
+		"direct_upload_concurrency":      DirectUploadDefaultConcurrency,
+		"oss_upload_accelerated":         isOSSUploadEndpointAccelerated(ossUploadEndpoint),
 		"route_sign_public_key":          s.routeSignPublicKey(),
 		"voice_call_policy":              policy,
 		"allow_incoming_admin_call":      models.CanReceiveAdminVoiceCall(settings),
@@ -1005,6 +1038,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	if claims != nil && claims.SessionID != "" {
 		_ = s.store.RevokeSession(r.Context(), claims.UID, claims.SessionID)
+		s.notifyAuthCacheInvalidateSession(claims.SessionID)
 		if s.hub != nil {
 			s.hub.KickSession(claims.UID, claims.SessionID, "logout")
 		}
@@ -3035,57 +3069,13 @@ func sanitizeMediaExt(filename string) string {
 
 func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	maxBytes := s.cfg.MaxUploadMB << 20
-	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(2<<20))
-	if err := r.ParseMultipartForm(16 << 20); err != nil {
+	maxBytes := s.maxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(4<<20))
+	mr, err := r.MultipartReader()
+	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid or oversized multipart form")
 		return
 	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "missing file field")
-		return
-	}
-	defer file.Close()
-	header.Filename = SanitizeFilename(header.Filename)
-
-	kind := r.FormValue("kind")
-	if kind == "" {
-		kind = "file"
-	}
-	kindLower := strings.ToLower(strings.TrimSpace(kind))
-	switch kindLower {
-	case "image", "photo":
-		if !s.requireFeature(w, r, "allow_send_image") {
-			return
-		}
-	case "voice", "audio":
-		if !s.requireFeature(w, r, "allow_send_voice") {
-			return
-		}
-	case "video", "video_note":
-		if !s.requireFeature(w, r, "allow_send_video") {
-			return
-		}
-	case "sticker", "gif":
-		if !s.requireFeature(w, r, "allow_stickers_and_gif") {
-			return
-		}
-	case "avatar":
-		if !s.requireFeature(w, r, "allow_change_avatar") {
-			return
-		}
-	case "wallpaper":
-		// Wallpaper uploads permitted
-	default:
-		if !s.requireFeature(w, r, "allow_send_file") {
-			return
-		}
-	}
-	durationMS, _ := strconv.Atoi(r.FormValue("duration_ms"))
 
 	tmpDir := filepath.Join(s.cfg.MediaDir, ".tmp")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
@@ -3093,29 +3083,128 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpPath := filepath.Join(tmpDir, "up_"+randomHex(8))
-	dst, err := os.Create(tmpPath)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	formFields := make(map[string]string, 12)
+	var clientPosterBytes []byte
+	var tmpPath string
+	var origFilename string
+	var partContentType string
+	var written int64
+	var shaHex string
+	var hasFile bool
+
+	cleanupTmp := func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+			tmpPath = ""
+		}
 	}
-	h := sha256.New()
-	written, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(file, maxBytes+1))
-	dst.Close()
-	if err != nil {
-		_ = os.Remove(tmpPath)
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+
+	for {
+		part, pErr := mr.NextPart()
+		if errors.Is(pErr, io.EOF) {
+			break
+		}
+		if pErr != nil {
+			cleanupTmp()
+			var maxErr *http.MaxBytesError
+			if errors.As(pErr, &maxErr) {
+				writeErr(w, http.StatusRequestEntityTooLarge, "文件超出大小限制")
+				return
+			}
+			writeErr(w, http.StatusRequestEntityTooLarge, "invalid or oversized multipart form")
+			return
+		}
+		name := part.FormName()
+		switch name {
+		case "file":
+			if hasFile {
+				_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
+				_ = part.Close()
+				continue
+			}
+			hasFile = true
+			origFilename = SanitizeFilename(part.FileName())
+			partContentType = strings.TrimSpace(part.Header.Get("Content-Type"))
+			tmpPath = filepath.Join(tmpDir, "up_"+randomHex(8))
+			dst, cErr := os.Create(tmpPath)
+			if cErr != nil {
+				_ = part.Close()
+				cleanupTmp()
+				writeErr(w, http.StatusInternalServerError, cErr.Error())
+				return
+			}
+			h := sha256.New()
+			n, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(part, maxBytes+1))
+			closeErr := dst.Close()
+			_ = part.Close()
+			if copyErr != nil {
+				cleanupTmp()
+				var maxErr *http.MaxBytesError
+				if errors.As(copyErr, &maxErr) {
+					writeErr(w, http.StatusRequestEntityTooLarge, "文件超出大小限制")
+					return
+				}
+				writeErr(w, http.StatusInternalServerError, copyErr.Error())
+				return
+			}
+			if closeErr != nil {
+				cleanupTmp()
+				writeErr(w, http.StatusInternalServerError, closeErr.Error())
+				return
+			}
+			if n > maxBytes {
+				cleanupTmp()
+				writeErr(w, http.StatusRequestEntityTooLarge, "文件超出大小限制")
+				return
+			}
+			written = n
+			shaHex = hex.EncodeToString(h.Sum(nil))
+		case "poster":
+			if len(clientPosterBytes) == 0 {
+				pb, rErr := io.ReadAll(io.LimitReader(part, 2<<20))
+				if rErr == nil && len(pb) > 0 {
+					clientPosterBytes = pb
+				}
+			}
+			_ = part.Close()
+		default:
+			if name != "" && len(formFields) < 64 {
+				vb, _ := io.ReadAll(io.LimitReader(part, 4096))
+				formFields[name] = string(vb)
+			}
+			_ = part.Close()
+		}
 	}
-	if written > maxBytes {
-		_ = os.Remove(tmpPath)
-		writeErr(w, http.StatusRequestEntityTooLarge, "文件超出大小限制")
+
+	if !hasFile || tmpPath == "" {
+		cleanupTmp()
+		writeErr(w, http.StatusBadRequest, "missing file field")
 		return
 	}
 
-	shaHex := hex.EncodeToString(h.Sum(nil))
+	formVal := func(k string) string {
+		if v, ok := formFields[k]; ok && v != "" {
+			return v
+		}
+		return r.URL.Query().Get(k)
+	}
 
-	mimeType := strings.TrimSpace(header.Header.Get("Content-Type"))
+	if fnOverride := SanitizeFilename(formVal("file_name")); origFilename == "" && fnOverride != "" {
+		origFilename = fnOverride
+	}
+
+	kind := formVal("kind")
+	if kind == "" {
+		kind = "file"
+	}
+	kindLower := strings.ToLower(strings.TrimSpace(kind))
+	if !s.requireMediaKindFeature(w, r, kindLower) {
+		cleanupTmp()
+		return
+	}
+	durationMS, _ := strconv.Atoi(formVal("duration_ms"))
+
+	mimeType := partContentType
 	if mimeType == "" || mimeType == "application/octet-stream" {
 		if fSniff, err := os.Open(tmpPath); err == nil {
 			buf := make([]byte, 512)
@@ -3133,7 +3222,8 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 	}
 	mimeLower := strings.ToLower(mimeType)
-	ext := sanitizeMediaExt(header.Filename)
+	fileName := NormalizeMediaFileNameForMIME(origFilename, mimeType)
+	ext := SanitizeMediaExt(fileName, mimeType)
 
 	isFileKind := kindLower == "file"
 	isGIFUpload := !isFileKind && (kindLower == "gif" || mimeLower == "image/gif" || ext == ".gif")
@@ -3142,8 +3232,8 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		kindLower = "gif"
 	}
 	isVideoAvatarUpload := kindLower == "avatar" && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm" || ext == ".m4v")
-	hasCustomAvatarCrop := r.FormValue("start_sec") != "" || r.FormValue("end_sec") != "" || r.FormValue("cover_sec") != "" ||
-		r.FormValue("crop_x") != "" || r.FormValue("crop_y") != "" || r.FormValue("crop_w") != "" || r.FormValue("crop_h") != ""
+	hasCustomAvatarCrop := formVal("start_sec") != "" || formVal("end_sec") != "" || formVal("cover_sec") != "" ||
+		formVal("crop_x") != "" || formVal("crop_y") != "" || formVal("crop_w") != "" || formVal("crop_h") != ""
 
 	// Layer 1A: SHA-256 Content-Addressed Deduplication (strictly skipped for voice and custom-cropped video avatars).
 	// For cross-user uploads of identical bytes, create a per-uploader media_files row referencing the shared blob
@@ -3153,7 +3243,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
 			_, statErr := os.Stat(existingPath)
 			if statErr == nil || existing.OSSSynced {
-				_ = os.Remove(tmpPath)
+				cleanupTmp()
 				if !existing.OSSSynced && statErr == nil {
 					s.SyncMediaFileToOSS(r.Context(), existing)
 				}
@@ -3167,7 +3257,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 					FileID:           "f_" + randomHex(8),
 					UploaderUID:      claims.UID,
 					Kind:             existing.Kind,
-					FileName:         header.Filename,
+					FileName:         fileName,
 					MimeType:         existing.MimeType,
 					SizeBytes:        existing.SizeBytes,
 					SHA256:           existing.SHA256,
@@ -3293,7 +3383,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	} else if isVideoAvatarUpload {
 		// Dynamic Video Avatar Pipeline: normalize <=10s silent 1:1 <=640x640 30fps H.264 Baseline MP4 + static JPEG poster + _m thumb.
 		parseFloat := func(k string) float64 {
-			v, _ := strconv.ParseFloat(strings.TrimSpace(r.FormValue(k)), 64)
+			v, _ := strconv.ParseFloat(strings.TrimSpace(formVal(k)), 64)
 			return v
 		}
 		avOpts := VideoAvatarOptions{
@@ -3325,7 +3415,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			safeCleanupOldMediaPath(r.Context(), s.store, oldKey, oldAbs, storageKey, dstPath, fileID)
 		} else {
 			// Graceful fallback if ffmpeg unavailable or synthetic unit test payload
-			vres, _ := ProcessUploadedVideoFast(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, header.Filename, false)
+			vres, _ := ProcessUploadedVideoFast(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, fileName, false)
 			if vres != nil {
 				storageKey = vres.StorageKey
 				dstPath = vres.AbsPath
@@ -3353,7 +3443,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		// Layer 1B: Pure-Go 3-Tier Image Pyramid (micro 32px Base64 + m 480px + x 1280px).
 		// Original file at dstPath is NEVER modified; only derivatives (_m.jpg/_x.jpg) are created.
 		isVideo := isVideoPreCheck
-		isImage := isImagePreCheck
+		isImage := isImagePreCheck && kindLower != "sticker"
 		if isImage && mimeLower != "image/svg+xml" {
 			tk, pk, uri, wPx, hPx, ok := GenerateImagePyramid(dstPath, s.cfg.MediaDir, blobBaseRel)
 			if ok {
@@ -3369,25 +3459,21 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		// offloading large (>4MB) MP4 FastStart & MOV/HEVC transcode to bounded async worker queue!
 		if isVideo {
 			// Optional client-captured first-frame video poster (written first so server honors it if supplied)
-			if posterFile, _, pErr := r.FormFile("poster"); pErr == nil {
-				posterBytes, readErr := io.ReadAll(io.LimitReader(posterFile, 2<<20))
-				posterFile.Close()
-				if readErr == nil && len(posterBytes) > 0 {
-					pRel := blobBaseRel + "_poster.jpg"
-					pAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pRel))
-					if err := atomicWriteFile(pAbs, posterBytes); err == nil {
-						posterKey = filepath.ToSlash(pRel)
-						uri, pw, ph := generateMicroThumbFromBytes(posterBytes)
-						if uri != "" {
-							thumbDataURI = uri
-						}
-						if pw > 0 && ph > 0 {
-							width, height = pw, ph
-						}
+			if len(clientPosterBytes) > 0 && ValidateImageDimensions(clientPosterBytes) == nil {
+				pRel := blobBaseRel + "_poster.jpg"
+				pAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pRel))
+				if err := atomicWriteFile(pAbs, clientPosterBytes); err == nil {
+					posterKey = filepath.ToSlash(pRel)
+					uri, pw, ph := generateMicroThumbFromBytes(clientPosterBytes)
+					if uri != "" {
+						thumbDataURI = uri
+					}
+					if pw > 0 && ph > 0 {
+						width, height = pw, ph
 					}
 				}
 			}
-			vres, asyncNeeded := ProcessUploadedVideoFast(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, header.Filename, posterKey != "")
+			vres, asyncNeeded := ProcessUploadedVideoFast(r.Context(), s.cfg.MediaDir, blobBaseRel, storageKey, dstPath, fileName, posterKey != "")
 			needAsyncVideo = asyncNeeded
 			if vres != nil {
 				storageKey = vres.StorageKey
@@ -3420,7 +3506,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 
 		// Layer 1D: Normalize Web voice audio/webm or audio/mp4 -> standard audio/ogg (libopus) for iOS/Android/Windows.
 		if strings.EqualFold(kind, "voice") {
-			if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := TranscodeVoiceToOgg(r.Context(), s.cfg.MediaDir, blobBaseRel, dstPath, mimeType, header.Filename); ok {
+			if oggKey, oggAbs, oggMime, oggSize, oggSHA, ok := TranscodeVoiceToOgg(r.Context(), s.cfg.MediaDir, blobBaseRel, dstPath, mimeType, fileName); ok {
 				oldKey, oldAbs := storageKey, dstPath
 				storageKey = oggKey
 				dstPath = oggAbs
@@ -3442,7 +3528,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		FileID:         fileID,
 		UploaderUID:    claims.UID,
 		Kind:           kind,
-		FileName:       header.Filename,
+		FileName:       fileName,
 		MimeType:       mimeType,
 		SizeBytes:      written,
 		SHA256:         shaHex,
@@ -3470,7 +3556,7 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			BlobBaseRel: blobBaseRel,
 			StorageKey:  storageKey,
 			AbsPath:     dstPath,
-			OrigName:    header.Filename,
+			OrigName:    fileName,
 			Store:       s.store,
 			OnUpdated: func(updated *models.MediaFile) {
 				s.populateMediaURLs(updated)
@@ -4217,6 +4303,8 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		StoryArchiveRetentionDays   *int            `json:"story_archive_retention_days"`
 		StoryDefaultNoForwards      *bool           `json:"story_default_noforwards"`
 		EnableScreenshotNotify      *bool           `json:"enable_screenshot_notify"`
+		DirectOSSUploadEnabled      *bool           `json:"direct_oss_upload_enabled"`
+		OSSUploadEndpoint           *string         `json:"oss_upload_endpoint"`
 	}
 	if err := json.Unmarshal(rawBody, &patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -4321,6 +4409,18 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	if patch.MediaCDNDirectOSSEnabled != nil {
 		cur.MediaCDNDirectOSSEnabled = *patch.MediaCDNDirectOSSEnabled
+	}
+	if patch.DirectOSSUploadEnabled != nil {
+		v := *patch.DirectOSSUploadEnabled
+		cur.DirectOSSUploadEnabled = &v
+	}
+	if patch.OSSUploadEndpoint != nil {
+		validated, epErr := ValidateOSSUploadEndpoint(*patch.OSSUploadEndpoint)
+		if epErr != nil {
+			writeErr(w, http.StatusBadRequest, "OSS 直传加速节点无效："+epErr.Error())
+			return
+		}
+		cur.OSSUploadEndpoint = validated
 	}
 	if patch.StoryDailyLimit != nil {
 		cur.StoryDailyLimit = models.ClampStoryDailyLimit(*patch.StoryDailyLimit)

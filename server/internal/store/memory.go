@@ -555,6 +555,14 @@ func (m *MemoryStore) UpdateSettings(_ context.Context, s models.SystemSettings)
 		m.settings.EnableScreenshotNotify = &v
 		m.settings.Features.EnableScreenshotNotify = v
 	}
+	if s.DirectOSSUploadEnabled != nil {
+		v := *s.DirectOSSUploadEnabled
+		m.settings.DirectOSSUploadEnabled = &v
+	} else {
+		v := models.EffectiveDirectOSSUploadEnabled(m.settings)
+		m.settings.DirectOSSUploadEnabled = &v
+	}
+	m.settings.OSSUploadEndpoint = strings.TrimSpace(s.OSSUploadEndpoint)
 	return nil
 }
 

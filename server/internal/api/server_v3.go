@@ -832,6 +832,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.notifyAuthCacheInvalidateUser(claims.UID)
 	if avatarChanged {
 		var videoFileID string
 		if req.VideoFileID != nil {
@@ -930,6 +931,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
+	s.notifyAuthCacheInvalidateSession(sid)
 	if s.hub != nil {
 		s.hub.KickSession(claims.UID, sid, "revoked_by_user")
 	}
@@ -953,6 +955,7 @@ func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.notifyAuthCacheInvalidateUser(claims.UID)
 	kicked := 0
 	if s.hub != nil {
 		kicked = s.hub.KickOtherSessions(claims.UID, claims.SessionID, "revoked_other_sessions")

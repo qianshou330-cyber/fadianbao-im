@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -345,6 +346,202 @@ func ossVirtualHostedTarget(endpoint, bucket, objectKey string) (scheme, host, r
 	encodedKey := ossV4URIEncode(strings.TrimPrefix(objectKey, "/"), false)
 	reqURL = fmt.Sprintf("%s://%s/%s", scheme, host, encodedKey)
 	return scheme, host, reqURL, nil
+}
+
+// ValidateOSSUploadEndpoint strictly validates an optional custom/accelerated OSS upload endpoint
+// (e.g. "https://oss-accelerate.aliyuncs.com" or "https://oss-cn-hongkong.aliyuncs.com").
+// Rejects non-HTTPS schemes, credentials, paths/queries, IP literals (SSRF/private IPs), and internal hostnames.
+func ValidateOSSUploadEndpoint(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid OSS upload endpoint: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("OSS upload endpoint must use https://")
+	}
+	if u.User != nil {
+		return "", errors.New("OSS upload endpoint must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("OSS upload endpoint must not contain query or fragment")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("OSS upload endpoint must not contain a path")
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return "", errors.New("OSS upload endpoint must use standard HTTPS port 443")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || !strings.Contains(host, ".") || len(host) > 253 {
+		return "", errors.New("OSS upload endpoint must specify a valid public hostname")
+	}
+	if net.ParseIP(host) != nil {
+		return "", errors.New("OSS upload endpoint must not be an IP address")
+	}
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".arpa") ||
+		strings.HasSuffix(host, ".localdomain") {
+		return "", errors.New("OSS upload endpoint host is blocked")
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return "", errors.New("invalid OSS upload endpoint hostname")
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", errors.New("invalid OSS upload endpoint hostname label")
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", errors.New("invalid character in OSS upload endpoint hostname")
+			}
+		}
+	}
+	return "https://" + host, nil
+}
+
+type ossV4PresignInput struct {
+	Method          string
+	Bucket          string
+	ObjectKey       string
+	Endpoint        string
+	Query           url.Values
+	Region          string
+	AccessKeyID     string
+	AccessKeySecret string
+	SecurityToken   string
+	TimestampUTC    time.Time
+	Expires         time.Duration
+}
+
+type ossV4PresignResult struct {
+	URL              string
+	Host             string
+	XOSSDate         string
+	DateStamp        string
+	Scope            string
+	CanonicalRequest string
+	StringToSign     string
+	Signature        string
+	ExpiresSeconds   int64
+}
+
+// buildOSSV4PresignedURL computes an Alibaba Cloud OSS V4 Query-String presigned URL
+// (OSS4-HMAC-SHA256) strictly following the official specification:
+// - x-oss-signature-version=OSS4-HMAC-SHA256
+// - x-oss-credential=<AK>/<YYYYMMDD>/<region>/oss/aliyun_v4_request
+// - x-oss-date=<YYYYMMDDTHHMMSSZ>
+// - x-oss-expires=<sec>
+// - x-oss-additional-headers=host
+// - CanonicalHeaders contains ONLY "host:<virtual-host>\n" (no x-oss-date/x-oss-content-sha256 headers)
+// - HashedPayload is literally "UNSIGNED-PAYLOAD".
+func buildOSSV4PresignedURL(in ossV4PresignInput) (ossV4PresignResult, error) {
+	if strings.TrimSpace(in.Bucket) == "" || strings.TrimSpace(in.AccessKeyID) == "" || strings.TrimSpace(in.AccessKeySecret) == "" {
+		return ossV4PresignResult{}, errors.New("incomplete OSS presign credentials")
+	}
+	_, host, baseURL, err := ossVirtualHostedTarget(in.Endpoint, in.Bucket, in.ObjectKey)
+	if err != nil {
+		return ossV4PresignResult{}, err
+	}
+
+	ts := in.TimestampUTC.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	xOssDate := ts.Format("20060102T150405Z")
+	dateStamp := ts.Format("20060102")
+	region := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(in.Region)), "oss-")
+	if region == "" {
+		return ossV4PresignResult{}, errors.New("missing OSS region for V4 presign")
+	}
+	scope := fmt.Sprintf("%s/%s/oss/aliyun_v4_request", dateStamp, region)
+	credential := fmt.Sprintf("%s/%s", in.AccessKeyID, scope)
+
+	expiresSec := int64(in.Expires / time.Second)
+	if expiresSec < 1 {
+		expiresSec = 900
+	}
+	maxExpires := int64(604800) // 7 days for long-term AK/SK
+	if strings.TrimSpace(in.SecurityToken) != "" {
+		maxExpires = 43200 // 12 hours for STS
+	}
+	if expiresSec > maxExpires {
+		expiresSec = maxExpires
+	}
+
+	// Build canonical query parameters (strictly excluding x-oss-signature).
+	q := url.Values{}
+	for k, vals := range in.Query {
+		if strings.EqualFold(k, "x-oss-signature") {
+			continue
+		}
+		q[k] = append([]string(nil), vals...)
+	}
+	q.Set("x-oss-signature-version", "OSS4-HMAC-SHA256")
+	q.Set("x-oss-credential", credential)
+	q.Set("x-oss-date", xOssDate)
+	q.Set("x-oss-expires", strconv.FormatInt(expiresSec, 10))
+	q.Set("x-oss-additional-headers", "host")
+	if st := strings.TrimSpace(in.SecurityToken); st != "" {
+		q.Set("x-oss-security-token", st)
+	}
+
+	// 1. Canonical URI: /{bucket}/{encodedObjectKey}
+	objKey := strings.TrimPrefix(in.ObjectKey, "/")
+	canonicalURI := "/" + ossV4URIEncode(in.Bucket, true) + "/"
+	if objKey != "" {
+		canonicalURI += ossV4URIEncode(objKey, false)
+	}
+
+	// 2. Canonical Query String (sorted, URI-encoded)
+	canonicalQuery := buildOSSQueryString(q)
+
+	// 3. Canonical Headers & Additional Headers
+	canonicalHeaders := "host:" + host + "\n"
+	additionalHeaders := "host"
+
+	canonicalRequest := strings.ToUpper(strings.TrimSpace(in.Method)) + "\n" +
+		canonicalURI + "\n" +
+		canonicalQuery + "\n" +
+		canonicalHeaders + "\n" +
+		additionalHeaders + "\n" +
+		"UNSIGNED-PAYLOAD"
+
+	crSum := sha256.Sum256([]byte(canonicalRequest))
+	crHash := hex.EncodeToString(crSum[:])
+
+	stringToSign := "OSS4-HMAC-SHA256\n" +
+		xOssDate + "\n" +
+		scope + "\n" +
+		crHash
+
+	dateKey := hmacSHA256Bytes([]byte("aliyun_v4"+in.AccessKeySecret), dateStamp)
+	dateRegionKey := hmacSHA256Bytes(dateKey, region)
+	dateRegionServiceKey := hmacSHA256Bytes(dateRegionKey, "oss")
+	signingKey := hmacSHA256Bytes(dateRegionServiceKey, "aliyun_v4_request")
+	signature := hex.EncodeToString(hmacSHA256Bytes(signingKey, stringToSign))
+
+	finalURL := baseURL + "?" + canonicalQuery + "&x-oss-signature=" + signature
+
+	return ossV4PresignResult{
+		URL:              finalURL,
+		Host:             host,
+		XOSSDate:         xOssDate,
+		DateStamp:        dateStamp,
+		Scope:            scope,
+		CanonicalRequest: canonicalRequest,
+		StringToSign:     stringToSign,
+		Signature:        signature,
+		ExpiresSeconds:   expiresSec,
+	}, nil
 }
 
 // ossV4PutObject uploads an object to Alibaba Cloud OSS using pure-Go OSS4-HMAC-SHA256 signing.

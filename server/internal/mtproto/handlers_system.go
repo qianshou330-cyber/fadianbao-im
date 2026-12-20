@@ -800,6 +800,7 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			curDBSid = mtSessionIDForPermKey(curPermKey)
 		}
 		_ = g.store.RevokeOtherSessions(r.ctx, me.UID, curDBSid)
+		g.InvalidateAuthCacheForUser(me.UID)
 		if g.hub != nil {
 			g.hub.KickOtherSessions(me.UID, curDBSid, "password_changed")
 		}
@@ -1873,6 +1874,27 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		resolvedLogoURL = cdnBase + resolvedLogoURL
 	}
 
+	directUploadBaseURL := cdnBase
+	if directUploadBaseURL == "" {
+		directUploadBaseURL = strings.TrimRight(strings.TrimSpace(g.cfg.PublicAPIURL), "/")
+	}
+	if directUploadBaseURL == "" {
+		directUploadBaseURL = "https://cdn.aiwl2027.com"
+	}
+	directUploadToken := ""
+	if r != nil && r.session != nil {
+		if uid := r.session.getUserUID(); uid != "" && g.apiSrv != nil {
+			_, _, _, _, _, _, dbSid := r.session.getClientMeta()
+			if dbSid == "" {
+				if permID := g.permKeyForAuthKey(r.session.AuthKeyID64); permID != 0 {
+					dbSid = mtSessionIDForPermKey(permID)
+				}
+			}
+			directUploadToken = g.apiSrv.IssueDirectUploadToken(uid, dbSid)
+		}
+	}
+	directUploadEnabled := true
+
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
 		{Key: "premium_purchase_blocked", Value: &tg.JSONBool{Value: true}},
@@ -1957,6 +1979,12 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_media_cdn_base_url", Value: &tg.JSONString{Value: cdnBase}},
 		{Key: "fdb_media_cdn_urls", Value: &tg.JSONArray{Value: cdnURLVals}},
 		{Key: "fdb_media_cdn_direct_oss_enabled", Value: &tg.JSONBool{Value: directOSS}},
+		{Key: "fdb_direct_upload_enabled", Value: &tg.JSONBool{Value: directUploadEnabled}},
+		{Key: "fdb_direct_upload_base_url", Value: &tg.JSONString{Value: directUploadBaseURL}},
+		{Key: "fdb_direct_upload_min_bytes", Value: &tg.JSONNumber{Value: float64(api.DirectUploadMinBytes)}},
+		{Key: "fdb_direct_upload_chunk_bytes", Value: &tg.JSONNumber{Value: 4194304}},
+		{Key: "fdb_direct_upload_concurrency", Value: &tg.JSONNumber{Value: float64(api.DirectUploadDefaultConcurrency)}},
+		{Key: "fdb_direct_upload_token", Value: &tg.JSONString{Value: directUploadToken}},
 		{Key: "fdb_is_admin", Value: &tg.JSONBool{Value: isAdmin}},
 		{Key: "fdb_username_locked", Value: &tg.JSONBool{Value: usernameLocked}},
 		{Key: "fdb_username_one_time_only", Value: &tg.JSONBool{Value: true}},

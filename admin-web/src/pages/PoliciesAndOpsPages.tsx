@@ -184,6 +184,8 @@ function normalizeSettings(raw: SystemSettings): SystemSettings {
       ? raw.media_cdn_urls.map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean)
       : [],
     media_cdn_direct_oss_enabled: Boolean(raw.media_cdn_direct_oss_enabled),
+    direct_oss_upload_enabled: raw.direct_oss_upload_enabled !== false,
+    oss_upload_endpoint: String(raw.oss_upload_endpoint || '').trim().replace(/\/+$/, ''),
   };
 }
 
@@ -249,6 +251,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     sms_extno: '',
     media_cdn_urls: [],
     media_cdn_direct_oss_enabled: false,
+    direct_oss_upload_enabled: true,
+    oss_upload_endpoint: '',
   });
   const [smsPasswordInput, setSmsPasswordInput] = useState('');
   const [translateApiKeyInput, setTranslateApiKeyInput] = useState('');
@@ -555,6 +559,8 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         sms_extno: (settings.sms_extno || '').trim(),
         media_cdn_urls: parsedCdnUrls,
         media_cdn_direct_oss_enabled: Boolean(settings.media_cdn_direct_oss_enabled),
+        direct_oss_upload_enabled: settings.direct_oss_upload_enabled !== false,
+        oss_upload_endpoint: String(settings.oss_upload_endpoint || '').trim().replace(/\/+$/, ''),
       };
       delete payload.sms_password_configured;
       delete payload.translate_api_key_configured;
@@ -2159,6 +2165,52 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
               </div>
             </label>
 
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-950/70 border border-slate-800 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={settings.direct_oss_upload_enabled !== false}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    direct_oss_upload_enabled: e.target.checked,
+                  })
+                }
+                className="mt-0.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-slate-200">
+                  大文件直传 OSS / 分片加速上传（direct_oss_upload_enabled）
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  默认开启。四端上传 ≥ 2 MB 视频与大文件时启用 4 并发 × 4 MB 阿里云 OSS V4 预签名直传、同账号 SHA-256 零字节秒传及 ESA HTTP/3 分片自动兜底。
+                </div>
+              </div>
+            </label>
+
+            <div className="space-y-1.5">
+              <label htmlFor="oss-upload-endpoint-input" className="text-xs font-semibold text-slate-200 block">
+                阿里云 OSS 上传加速端点（可选）
+              </label>
+              <input
+                id="oss-upload-endpoint-input"
+                type="url"
+                value={settings.oss_upload_endpoint || ''}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    oss_upload_endpoint: e.target.value,
+                  })
+                }
+                placeholder="https://oss-accelerate.aliyuncs.com"
+                className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500"
+              />
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                留空默认走香港 OSS；在阿里云控制台开启存储桶传输加速后填入{' '}
+                <code className="text-cyan-300 font-mono">https://oss-accelerate.aliyuncs.com</code> 并配置{' '}
+                <code className="text-slate-300 font-mono">PUT/HEAD + Expose ETag</code> CORS 即可无需发版全端热切传输加速。
+              </p>
+            </div>
+
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
@@ -2242,6 +2294,14 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                       <span className="font-mono text-cyan-300 ml-1">{ossStatus.media_cdn_base_url}</span>
                     </div>
                   )}
+                  <div>
+                    大文件直传上传：
+                    <span className="font-mono text-slate-300 ml-1">
+                      {(ossStatus.direct_oss_upload_enabled ?? settings.direct_oss_upload_enabled) !== false
+                        ? `已开启${(ossStatus.oss_upload_endpoint || settings.oss_upload_endpoint) ? ` · 传输加速 (${ossStatus.oss_upload_endpoint || settings.oss_upload_endpoint})` : ' · 默认香港 OSS + ESA HTTP/3 自动兜底'}`
+                        : '已关闭（回退常规单通道上传）'}
+                    </span>
+                  </div>
                 </div>
               </>
             ) : (

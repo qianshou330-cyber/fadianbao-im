@@ -248,6 +248,7 @@ async function uploadStoryMediaAttachment(
     (fraction) => {
       if (onProgress) onProgress(0.3 + fraction * 0.6);
     },
+    onProgress?.abortController?.signal,
   );
   if (onProgress?.isCanceled) return { canceled: true };
   if (onProgress) onProgress(0.92);

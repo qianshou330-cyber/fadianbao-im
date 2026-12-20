@@ -278,6 +278,8 @@ export interface SystemSettings {
   login_logo_tgs_url?: string;
   media_cdn_urls?: string[];
   media_cdn_direct_oss_enabled?: boolean;
+  direct_oss_upload_enabled?: boolean;
+  oss_upload_endpoint?: string;
 }
 
 export interface MediaOSSStatusResponse {
@@ -291,6 +293,8 @@ export interface MediaOSSStatusResponse {
   media_cdn_base_url: string;
   media_cdn_urls: string[];
   direct_oss_enabled: boolean;
+  direct_oss_upload_enabled?: boolean;
+  oss_upload_endpoint?: string;
 }
 
 export interface MediaOSSRetryResponse {

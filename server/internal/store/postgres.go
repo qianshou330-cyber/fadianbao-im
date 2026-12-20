@@ -55,6 +55,8 @@ func deepCopySystemSettings(in models.SystemSettings) models.SystemSettings {
 	effSN := models.EffectiveEnableScreenshotNotify(in)
 	out.EnableScreenshotNotify = &effSN
 	out.Features.EnableScreenshotNotify = effSN
+	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(in)
+	out.DirectOSSUploadEnabled = &effDirectOSS
 	return out
 }
 
@@ -252,6 +254,7 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		"story_archive_retention_days":   strconv.Itoa(defaults.StoryArchiveRetentionDays),
 		"story_default_noforwards":       strconv.FormatBool(defaults.StoryDefaultNoForwards),
 		"enable_screenshot_notify":       strconv.FormatBool(models.EffectiveEnableScreenshotNotify(defaults)),
+		"direct_oss_upload_enabled":      strconv.FormatBool(models.EffectiveDirectOSSUploadEnabled(defaults)),
 	}
 	for k, v := range pairs {
 		_, err := s.pool.Exec(ctx,
@@ -679,11 +682,18 @@ func (s *PostgresStore) loadSettingsFromDB(ctx context.Context) (models.SystemSe
 		case "enable_screenshot_notify":
 			b := v == "true" || v == "1"
 			out.EnableScreenshotNotify = &b
+		case "direct_oss_upload_enabled":
+			b := v == "true" || v == "1"
+			out.DirectOSSUploadEnabled = &b
+		case "oss_upload_endpoint":
+			out.OSSUploadEndpoint = strings.TrimSpace(v)
 		}
 	}
 	effSN := models.EffectiveEnableScreenshotNotify(out)
 	out.EnableScreenshotNotify = &effSN
 	out.Features.EnableScreenshotNotify = effSN
+	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(out)
+	out.DirectOSSUploadEnabled = &effDirectOSS
 	return out, rows.Err()
 }
 
@@ -698,6 +708,8 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 	effSN := models.EffectiveEnableScreenshotNotify(set)
 	set.EnableScreenshotNotify = &effSN
 	set.Features.EnableScreenshotNotify = effSN
+	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(set)
+	set.DirectOSSUploadEnabled = &effDirectOSS
 	featBytes, _ := json.Marshal(set.Features)
 	cdnURLsBytes, _ := json.Marshal(set.MediaCDNURLs)
 	if len(set.MediaCDNURLs) == 0 {
@@ -742,6 +754,8 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"story_archive_retention_days":   strconv.Itoa(set.StoryArchiveRetentionDays),
 		"story_default_noforwards":       strconv.FormatBool(set.StoryDefaultNoForwards),
 		"enable_screenshot_notify":       strconv.FormatBool(effSN),
+		"direct_oss_upload_enabled":      strconv.FormatBool(effDirectOSS),
+		"oss_upload_endpoint":            strings.TrimSpace(set.OSSUploadEndpoint),
 	}
 	allowEmpty := map[string]bool{
 		"features_json":       true,
@@ -758,6 +772,7 @@ func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSet
 		"sms_extno":           true,
 		"login_logo_tgs_url":  true,
 		"media_cdn_urls_json": true,
+		"oss_upload_endpoint": true,
 	}
 	if s.pool == nil {
 		s.invalidateSettingsCache()
@@ -1365,14 +1380,14 @@ func (s *PostgresStore) SaveMediaFile(ctx context.Context, mf *models.MediaFile)
 			file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
 			transcoded_key, thumb_key, preview_key, poster_key,
 			thumb_size_bytes, preview_size_bytes, poster_size_bytes,
-			oss_synced, thumb_data_uri, width, height, faststart_ready, duration_ms
+			oss_synced, local_evicted, thumb_data_uri, width, height, faststart_ready, duration_ms
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 		RETURNING created_at
 	`, mf.FileID, mf.UploaderUID, mf.Kind, mf.FileName, mf.MimeType, mf.SizeBytes, mf.SHA256, mf.StorageKey,
 		mf.TranscodedKey, mf.ThumbKey, mf.PreviewKey, mf.PosterKey,
 		mf.ThumbSizeBytes, mf.PreviewSizeBytes, mf.PosterSizeBytes,
-		mf.OSSSynced, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
+		mf.OSSSynced, mf.LocalEvicted, mf.ThumbDataURI, mf.Width, mf.Height, mf.FastStartReady, mf.DurationMS).Scan(&mf.CreatedAt)
 }
 
 func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*models.MediaFile, error) {
@@ -1381,7 +1396,7 @@ func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*model
 		SELECT file_id, uploader_uid, kind, file_name, mime_type, size_bytes, sha256, storage_key,
 		       COALESCE(transcoded_key,''), COALESCE(thumb_key,''), COALESCE(preview_key,''), COALESCE(poster_key,''),
 		       COALESCE(thumb_size_bytes,0), COALESCE(preview_size_bytes,0), COALESCE(poster_size_bytes,0),
-		       COALESCE(oss_synced,FALSE),
+		       COALESCE(oss_synced,FALSE), COALESCE(local_evicted,FALSE),
 		       COALESCE(thumb_data_uri,''), COALESCE(width,0), COALESCE(height,0), COALESCE(faststart_ready,FALSE),
 		       duration_ms, created_at
 		FROM media_files WHERE file_id = $1
@@ -1389,7 +1404,7 @@ func (s *PostgresStore) GetMediaFile(ctx context.Context, fileID string) (*model
 		&mf.FileID, &mf.UploaderUID, &mf.Kind, &mf.FileName, &mf.MimeType, &mf.SizeBytes, &mf.SHA256, &mf.StorageKey,
 		&mf.TranscodedKey, &mf.ThumbKey, &mf.PreviewKey, &mf.PosterKey,
 		&mf.ThumbSizeBytes, &mf.PreviewSizeBytes, &mf.PosterSizeBytes,
-		&mf.OSSSynced,
+		&mf.OSSSynced, &mf.LocalEvicted,
 		&mf.ThumbDataURI, &mf.Width, &mf.Height, &mf.FastStartReady,
 		&mf.DurationMS, &mf.CreatedAt,
 	)

@@ -372,6 +372,9 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		affected = n
+		for _, uid := range eligibleUIDs {
+			s.notifyAuthCacheInvalidateUser(uid)
+		}
 		s.pushUserMutedEvents(eligibleUIDs, &until, req.Params.Reason)
 		reasonText := strings.TrimSpace(req.Params.Reason)
 		if reasonText == "" {
@@ -395,6 +398,9 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		affected = n
+		for _, uid := range eligibleUIDs {
+			s.notifyAuthCacheInvalidateUser(uid)
+		}
 		s.pushUserMutedEvents(eligibleUIDs, nil, "")
 		for _, uid := range eligibleUIDs {
 			_, _ = s.SendServiceNotification(
@@ -415,6 +421,7 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		affected = n
 		for _, uid := range eligibleUIDs {
 			_ = s.store.RevokeAllUserSessions(r.Context(), uid)
+			s.notifyAuthCacheInvalidateUser(uid)
 			if s.hub != nil {
 				s.hub.KickUser(uid, "account_frozen_by_admin")
 			}
@@ -429,6 +436,7 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		affected = n
 		for _, uid := range eligibleUIDs {
+			s.notifyAuthCacheInvalidateUser(uid)
 			_, _ = s.SendServiceNotification(
 				r.Context(),
 				uid,
@@ -445,6 +453,9 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		affected = n
+		for _, uid := range eligibleUIDs {
+			s.notifyAuthCacheInvalidateUser(uid)
+		}
 		s.notifyUsersConfigChanged(eligibleUIDs)
 
 	case "unlock_username":
@@ -454,6 +465,9 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		affected = n
+		for _, uid := range eligibleUIDs {
+			s.notifyAuthCacheInvalidateUser(uid)
+		}
 		s.notifyUsersConfigChanged(eligibleUIDs)
 		for _, uid := range eligibleUIDs {
 			_, _ = s.SendServiceNotification(
@@ -468,6 +482,7 @@ func (s *Server) handleAdminBatchUsers(w http.ResponseWriter, r *http.Request) {
 	case "kick":
 		for _, uid := range eligibleUIDs {
 			_ = s.store.RevokeAllUserSessions(r.Context(), uid)
+			s.notifyAuthCacheInvalidateUser(uid)
 			if s.hub != nil {
 				s.hub.KickUser(uid, "kicked_by_admin")
 			}

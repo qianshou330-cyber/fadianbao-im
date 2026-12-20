@@ -1446,6 +1446,7 @@ func (g *Gateway) broadcastProfileUpdate(ctx context.Context, u *models.User) {
 	if u == nil {
 		return
 	}
+	g.InvalidateAuthCacheForUser(u.UID)
 	uCopy := *u
 	uCopy.PasswordHash = ""
 	if g.apiSrv != nil {
