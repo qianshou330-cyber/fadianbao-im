@@ -303,6 +303,7 @@ export async function requestSimpleWebView({
 
   return {
     url: result.url,
+    isFullscreen: Boolean(result.fullscreen),
     isSameOrigin: result.sameOrigin,
   };
 }

@@ -22,14 +22,14 @@ func defaultSeedMiniApp() *models.MiniApp {
 		Title:             "应用中心",
 		ShortName:         "应用中心",
 		BotUsername:       "xwl1287_app_bot",
-		URL:               "https://xwl1287.com",
+		URL:               "https://dasfdjghgkghgd.com",
 		IconEmoji:         "🚀",
 		IconSVG:           "",
 		Description:       "发电报官方应用中心",
 		Enabled:           true,
 		ShowInSideMenu:    true,
 		ShowInAttachMenu:  true,
-		OpenMode:          "fullscreen",
+		OpenMode:          "inline_webview",
 		Visibility:        "all",
 		SortOrder:         10,
 		UseCompatProxy:    true,
@@ -122,7 +122,7 @@ func normalizeMiniAppDefaults(app *models.MiniApp) {
 	case "fullscreen", "fullscreen_webview", "external_browser", "inline_webview":
 		app.OpenMode = strings.ToLower(strings.TrimSpace(app.OpenMode))
 	default:
-		app.OpenMode = "fullscreen"
+		app.OpenMode = "inline_webview"
 	}
 	switch strings.ToLower(strings.TrimSpace(app.Visibility)) {
 	case "admin_only":

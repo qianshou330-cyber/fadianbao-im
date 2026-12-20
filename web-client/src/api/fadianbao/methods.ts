@@ -6635,7 +6635,7 @@ export async function dispatchFdbMethod(
       const resolvedUrl = routeConfig.initialRoute.url || targetUrl;
       const isSameOrigin = Boolean(routeConfig.initialRoute.isSameOrigin);
 
-      const isFs = isMiniAppFullscreenMode(app?.open_mode);
+      const isFs = isMiniAppFullscreenMode(launch?.open_mode || app?.open_mode);
       return {
         url: resolvedUrl,
         originalUrl: targetUrl,

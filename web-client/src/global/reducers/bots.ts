@@ -91,8 +91,7 @@ export function activateBrowserTabIfOpen<T extends GlobalState>(
   const currentTabState = selectTabState(global, tabId);
   const browser = selectTabBrowserState(currentTabState);
 
-  const existingTab = browser.openedTabs[tabKey];
-  if (!existingTab) {
+  if (!browser.openedTabs[tabKey]) {
     return global;
   }
 
@@ -101,7 +100,7 @@ export function activateBrowserTabIfOpen<T extends GlobalState>(
       ...browser,
       isMoreAppsTabActive: false,
       activeTabKey: tabKey,
-      modalState: existingTab.type === 'webApp' ? 'fullScreen' : 'maximized',
+      modalState: 'maximized',
     },
   }, tabId);
 
@@ -131,7 +130,8 @@ export function addBrowserTabToOpenList<T extends GlobalState>(
       activeTabKey: makeActive ? key : browser.activeTabKey,
       isMoreAppsTabActive: false,
       isModalOpen: openModalIfNotOpen || browser.isModalOpen,
-      modalState: tab.type === 'webApp' ? 'fullScreen' : 'maximized',
+      modalState: 'maximized',
+      prevModalState: undefined,
       openedTabs: {
         ...browser.openedTabs,
         [key]: tab,
@@ -252,10 +252,14 @@ export function replaceBrowserModalState<T extends GlobalState>(
 ): T {
   const currentTabState = selectTabState(global, tabId);
   const browser = selectTabBrowserState(currentTabState);
+  const prevModalState = modalState === 'minimized'
+    ? (browser.modalState !== 'minimized' ? browser.modalState : browser.prevModalState)
+    : browser.prevModalState;
   return updateTabState(global, {
     browser: {
       ...browser,
       modalState,
+      prevModalState,
     },
   }, tabId);
 }
@@ -282,6 +286,7 @@ function clearAllOpenedBrowserTabs<T extends GlobalState>(
       ...browser,
       activeTabKey: undefined,
       isMoreAppsTabActive: false,
+      prevModalState: undefined,
       openedTabs: {},
       openedOrderedKeys: [],
       sessionKeys: [],

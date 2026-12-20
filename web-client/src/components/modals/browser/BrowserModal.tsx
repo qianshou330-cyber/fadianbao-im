@@ -853,6 +853,7 @@ const BrowserModal = ({
               round
               color="translucent"
               size="tiny"
+              ariaLabel="全屏显示"
               onClick={handleFullscreenClick}
               iconName="expand-modal"
               iconClassName={styles.stateIcon}
@@ -867,6 +868,7 @@ const BrowserModal = ({
             round
             color="translucent"
             size="tiny"
+            ariaLabel="缩小为悬浮窗"
             onClick={handleCollapseClick}
             iconClassName={styles.stateIcon}
             iconName="collapse-modal"
@@ -918,6 +920,16 @@ const BrowserModal = ({
             新窗口打开
           </Button>
         )}
+        <Button
+          className={styles.moreButton}
+          round
+          color="translucent"
+          size="smaller"
+          ariaLabel="缩小为悬浮窗"
+          onClick={handleCollapseClick}
+          iconName="collapse-modal"
+          iconClassName={styles.stateIcon}
+        />
         {!isMoreAppsTabActive && activeWebApp && renderDropdownMoreMenu()}
       </div>
     );

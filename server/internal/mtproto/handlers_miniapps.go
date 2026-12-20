@@ -396,9 +396,11 @@ func (g *Gateway) resolveMiniAppLaunchURL(app *models.MiniApp) string {
 }
 
 func (g *Gateway) buildWebViewResult(app *models.MiniApp, withQueryID bool) *tg.WebViewResultURL {
+	isFullscreen := app != nil && (strings.EqualFold(app.OpenMode, "fullscreen") ||
+		strings.EqualFold(app.OpenMode, "fullscreen_webview"))
 	res := &tg.WebViewResultURL{
-		Fullsize:   true,
-		Fullscreen: true,
+		Fullsize:   isFullscreen,
+		Fullscreen: isFullscreen,
 		URL:        g.resolveMiniAppLaunchURL(app),
 	}
 	if withQueryID {

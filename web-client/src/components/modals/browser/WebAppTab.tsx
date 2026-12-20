@@ -55,6 +55,7 @@ import { reportClientAnomaly } from '../../../utils/telemetry';
 import { REM } from '../../common/helpers/mediaDimensions';
 import renderText from '../../common/helpers/renderText';
 
+import useAppLayout from '../../../hooks/useAppLayout';
 import useCurrentOrPrev from '../../../hooks/useCurrentOrPrev';
 import useEffectWithPrevDeps from '../../../hooks/useEffectWithPrevDeps';
 import useFlag from '../../../hooks/useFlag';
@@ -214,6 +215,7 @@ const WebAppTab = ({
 
   const headerButtonCaptionRef = useRef<HTMLDivElement>();
 
+  const { isMobile } = useAppLayout();
   const isFullscreen = modalState === 'fullScreen';
   const isMinimizedState = modalState === 'minimized';
   const isInForeground = isActive && !isMinimizedState;
@@ -1586,6 +1588,10 @@ const WebAppTab = ({
     changeBrowserModalState({ state: 'minimized' });
   });
 
+  const handleExitFullscreenClick = useLastCallback(() => {
+    changeBrowserModalState({ state: 'maximized' });
+  });
+
   const handleCloseFullscreenClick = useLastCallback(() => {
     sendFullScreenChanged(false);
     if (modal && Object.keys(modal.openedTabs).length > 1 && webAppKey) {
@@ -1680,6 +1686,28 @@ const WebAppTab = ({
               <circle cx="13" cy="8" r="1.4" />
             </svg>
           </button>
+          {!isMobile && isFullscreen && (
+            <>
+              <span className={styles.capsuleDivider} aria-hidden="true" />
+              <button
+                type="button"
+                className={styles.capsuleBtn}
+                aria-label="退出全屏"
+                title="退出全屏（恢复小窗）"
+                onClick={handleExitFullscreenClick}
+              >
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path
+                    d="M5.5 2V5.5H2M8.5 2V5.5H12M5.5 12V8.5H2M8.5 12V8.5H12"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </>
+          )}
           <span className={styles.capsuleDivider} aria-hidden="true" />
           <button
             type="button"

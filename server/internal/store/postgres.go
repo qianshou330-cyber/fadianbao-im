@@ -235,6 +235,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V4610Round19IntegrityAndIndexesSQL); err != nil {
 		return fmt.Errorf("init v4.6.10 round19 integrity & indexes schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V4612Round21MiniAppDefaultURLAndInlineSQL); err != nil {
+		return fmt.Errorf("init v4.6.12 round21 miniapp default url & inline schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{

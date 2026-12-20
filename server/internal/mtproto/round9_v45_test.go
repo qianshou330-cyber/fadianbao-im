@@ -551,26 +551,99 @@ func TestRound9MTProtoProxyV2RoutesMergeMTProtoWSSVoiceCallsAndFullscreenMiniApp
 		t.Fatalf("PhoneDiscardCall: %v", err)
 	}
 
-	// 5. Fullscreen MiniApp WebViewResultURL
+	// 5. Round 21: MiniApp WebViewResultURL honors open_mode (inline_webview default -> non-fullscreen;
+	// explicit fullscreen_webview / fullscreen -> Fullscreen=true && Fullsize=true) & fdb_miniapp_routes exposes open_mode.
 	app := &models.MiniApp{
-		BotUsername: "r9_fs_bot", Title: "全屏应用", ShortName: "fsapp",
+		Slug: "r9_mode_app", BotUsername: "r9_fs_bot", Title: "模式切换应用", ShortName: "fsapp",
 		URL: "https://mini.example.invalid/app", Enabled: true,
 	}
 	if err := st.CreateMiniApp(ctx, app); err != nil || app.ID == 0 {
 		t.Fatalf("create mini app: err=%v id=%d", err, app.ID)
 	}
-	botTGID := miniAppBotID(app.ID)
-	wvRes, err := callRPC(t, gw, sAdmin, &tg.MessagesRequestWebViewRequest{
-		Peer: &tg.InputPeerSelf{},
-		Bot:  &tg.InputUser{UserID: botTGID, AccessHash: gw.idMap.AccessHash("user", botTGID)},
-		URL:  app.URL,
-	})
-	if err != nil {
-		t.Fatalf("MessagesRequestWebView: %v", err)
+	if app.OpenMode != "inline_webview" {
+		t.Fatalf("expected omitted OpenMode to normalize to inline_webview, got %q", app.OpenMode)
 	}
-	wv := wvRes.(*tg.WebViewResultURL)
-	if !wv.Fullscreen {
-		t.Fatalf("expected WebViewResultURL.Fullscreen=true in v4.5, got false")
+	botTGID := miniAppBotID(app.ID)
+	botInput := &tg.InputUser{UserID: botTGID, AccessHash: gw.idMap.AccessHash("user", botTGID)}
+
+	assertWebViewFullscreen := func(want bool, label string) {
+		t.Helper()
+		sRes, err := callRPC(t, gw, sAdmin, &tg.MessagesRequestSimpleWebViewRequest{Bot: botInput, URL: app.URL})
+		if err != nil {
+			t.Fatalf("%s RequestSimpleWebView: %v", label, err)
+		}
+		if got := sRes.(*tg.WebViewResultURL); got.Fullscreen != want || got.Fullsize != want {
+			t.Fatalf("%s RequestSimpleWebView: expected Fullscreen=%v Fullsize=%v, got %+v", label, want, want, got)
+		}
+		wRes, err := callRPC(t, gw, sAdmin, &tg.MessagesRequestWebViewRequest{Peer: &tg.InputPeerSelf{}, Bot: botInput, URL: app.URL})
+		if err != nil {
+			t.Fatalf("%s RequestWebView: %v", label, err)
+		}
+		if got := wRes.(*tg.WebViewResultURL); got.Fullscreen != want || got.Fullsize != want {
+			t.Fatalf("%s RequestWebView: expected Fullscreen=%v Fullsize=%v, got %+v", label, want, want, got)
+		}
+		mRes, err := callRPC(t, gw, sAdmin, &tg.MessagesRequestMainWebViewRequest{Peer: &tg.InputPeerSelf{}, Bot: botInput})
+		if err != nil {
+			t.Fatalf("%s RequestMainWebView: %v", label, err)
+		}
+		if got := mRes.(*tg.WebViewResultURL); got.Fullscreen != want || got.Fullsize != want {
+			t.Fatalf("%s RequestMainWebView: expected Fullscreen=%v Fullsize=%v, got %+v", label, want, want, got)
+		}
+	}
+
+	assertWebViewFullscreen(false, "inline_webview default")
+
+	for _, fsMode := range []string{"fullscreen_webview", "fullscreen"} {
+		app.OpenMode = fsMode
+		if _, err := st.UpdateMiniApp(ctx, app); err != nil {
+			t.Fatalf("UpdateMiniApp(%s): %v", fsMode, err)
+		}
+		assertWebViewFullscreen(true, fsMode)
+	}
+
+	// Verify help.getAppConfig fdb_miniapp_routes exposes open_mode for both seeded xwl1287 & custom app
+	appCfgRes, err := callRPC(t, gw, sAdmin, &tg.HelpGetAppConfigRequest{})
+	if err != nil {
+		t.Fatalf("HelpGetAppConfig: %v", err)
+	}
+	var routesObj *tg.JSONObject
+	for _, kv := range appCfgRes.(*tg.HelpAppConfig).Config.(*tg.JSONObject).Value {
+		if kv.Key == "fdb_miniapp_routes" {
+			routesObj, _ = kv.Value.(*tg.JSONObject)
+			break
+		}
+	}
+	if routesObj == nil {
+		t.Fatalf("expected fdb_miniapp_routes in help.getAppConfig")
+	}
+	openModesByBot := map[string]string{}
+	for _, entry := range routesObj.Value {
+		sub, ok := entry.Value.(*tg.JSONObject)
+		if !ok {
+			continue
+		}
+		var bUser, oMode string
+		for _, f := range sub.Value {
+			if f.Key == "bot_username" {
+				if s, ok := f.Value.(*tg.JSONString); ok {
+					bUser = s.Value
+				}
+			}
+			if f.Key == "open_mode" {
+				if s, ok := f.Value.(*tg.JSONString); ok {
+					oMode = s.Value
+				}
+			}
+		}
+		if bUser != "" {
+			openModesByBot[bUser] = oMode
+		}
+	}
+	if openModesByBot["xwl1287_app_bot"] != "inline_webview" {
+		t.Fatalf("expected fdb_miniapp_routes xwl1287_app_bot open_mode=inline_webview, got %q (all=%+v)", openModesByBot["xwl1287_app_bot"], openModesByBot)
+	}
+	if openModesByBot["r9_fs_bot"] != "fullscreen" {
+		t.Fatalf("expected fdb_miniapp_routes r9_fs_bot open_mode=fullscreen, got %q (all=%+v)", openModesByBot["r9_fs_bot"], openModesByBot)
 	}
 }
 

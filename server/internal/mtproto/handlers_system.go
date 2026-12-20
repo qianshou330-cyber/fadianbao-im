@@ -1840,6 +1840,10 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 			if botID <= 0 {
 				botID = miniAppBotID(a.ID)
 			}
+			openMode := strings.ToLower(strings.TrimSpace(a.OpenMode))
+			if openMode == "" {
+				openMode = "inline_webview"
+			}
 			miniAppRouteEntries = append(miniAppRouteEntries, tg.JSONObjectValue{
 				Key: strconv.FormatInt(a.ID, 10),
 				Value: &tg.JSONObject{Value: []tg.JSONObjectValue{
@@ -1847,6 +1851,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 					{Key: "url", Value: &tg.JSONString{Value: g.resolveMiniAppLaunchURL(&a)}},
 					{Key: "fallback_url", Value: &tg.JSONString{Value: g.resolveMiniAppSandboxURL(a.FallbackURL)}},
 					{Key: "route_mode", Value: &tg.JSONString{Value: routeMode}},
+					{Key: "open_mode", Value: &tg.JSONString{Value: openMode}},
 					{Key: "hosted_url", Value: &tg.JSONString{Value: hostedURL}},
 					{Key: "pinned_ssl_sha256", Value: &tg.JSONString{Value: strings.ToLower(strings.TrimSpace(a.PinnedSSLSHA256))}},
 					{Key: "allow_insecure_ssl", Value: &tg.JSONBool{Value: a.AllowInsecureSSL}},

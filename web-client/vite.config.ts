@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.11';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.12';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.11：大视频与大文件上传全面加速（上线 4 并发 × 4 MB 阿里云 OSS V4 预签名直传与 ESA HTTP/3 分片自动兜底、同账号 SHA-256 零字节秒传、并行视频封面抽帧与平滑进度条消除 92% 假死，支持管理后台零发版热切 OSS 传输加速端点）',
+          changelog: 'v4.6.12：默认应用中心域名升级并全面恢复官方非全屏小程序弹窗体验（支持桌面端自由拖拽缩放与退出全屏按钮、手机端一键缩小为悬浮窗且零刷新原态恢复，保留管理后台按需开启全屏能力）',
         }, null, 2),
       });
     },

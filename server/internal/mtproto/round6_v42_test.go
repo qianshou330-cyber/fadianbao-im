@@ -467,23 +467,31 @@ func TestRound6MiniAppsAttachMenuIconsWebViewAndResolveUsername(t *testing.T) {
 		_ = gz.Close()
 	}
 
-	// 3. WebView & BotApp RPCs return https://xwl1287.com
+	// 3. WebView & BotApp RPCs return https://dasfdjghgkghgd.com and honor open_mode (inline_webview -> non-fullscreen)
 	botInUser := &tg.InputUser{UserID: bot.BotID, AccessHash: gw.idMap.AccessHash("user", bot.BotID)}
 	simpleRes, err := callRPC(t, gw, sessMember, &tg.MessagesRequestSimpleWebViewRequest{Bot: botInUser, Platform: "tdesktop"})
-	if err != nil || simpleRes.(*tg.WebViewResultURL).URL != "https://xwl1287.com" {
-		t.Fatalf("RequestSimpleWebView failed: %#v err=%v", simpleRes, err)
+	if err != nil {
+		t.Fatalf("RequestSimpleWebView failed: %v", err)
+	}
+	simpleWV := simpleRes.(*tg.WebViewResultURL)
+	if simpleWV.URL != "https://dasfdjghgkghgd.com" || simpleWV.Fullscreen || simpleWV.Fullsize {
+		t.Fatalf("unexpected RequestSimpleWebView result (expected https://dasfdjghgkghgd.com & non-fullscreen): %+v", simpleWV)
 	}
 	wvRes, err := callRPC(t, gw, sessMember, &tg.MessagesRequestWebViewRequest{Peer: &tg.InputPeerSelf{}, Bot: botInUser, Platform: "tdesktop"})
 	if err != nil {
 		t.Fatalf("RequestWebView: %v", err)
 	}
 	wv := wvRes.(*tg.WebViewResultURL)
-	if wv.URL != "https://xwl1287.com" || wv.QueryID == 0 {
+	if wv.URL != "https://dasfdjghgkghgd.com" || wv.QueryID == 0 || wv.Fullscreen || wv.Fullsize {
 		t.Fatalf("unexpected RequestWebView result: %+v", wv)
 	}
 	mainRes, err := callRPC(t, gw, sessMember, &tg.MessagesRequestMainWebViewRequest{Peer: &tg.InputPeerSelf{}, Bot: botInUser, Platform: "tdesktop"})
-	if err != nil || mainRes.(*tg.WebViewResultURL).URL != "https://xwl1287.com" {
-		t.Fatalf("RequestMainWebView failed: %#v err=%v", mainRes, err)
+	if err != nil {
+		t.Fatalf("RequestMainWebView failed: %v", err)
+	}
+	mainWV := mainRes.(*tg.WebViewResultURL)
+	if mainWV.URL != "https://dasfdjghgkghgd.com" || mainWV.Fullscreen || mainWV.Fullsize {
+		t.Fatalf("unexpected RequestMainWebView result: %+v", mainWV)
 	}
 	botAppRes, err := callRPC(t, gw, sessMember, &tg.MessagesGetBotAppRequest{
 		App: &tg.InputBotAppShortName{BotID: botInUser, ShortName: "xwl1287"},
@@ -497,9 +505,32 @@ func TestRound6MiniAppsAttachMenuIconsWebViewAndResolveUsername(t *testing.T) {
 		App:      &tg.InputBotAppID{ID: ba.ID, AccessHash: ba.AccessHash},
 		Platform: "tdesktop",
 	})
-	if err != nil || appWVRes.(*tg.WebViewResultURL).URL != "https://xwl1287.com" {
-		t.Fatalf("RequestAppWebView failed: %#v err=%v", appWVRes, err)
+	if err != nil {
+		t.Fatalf("RequestAppWebView failed: %v", err)
 	}
+	appWV := appWVRes.(*tg.WebViewResultURL)
+	if appWV.URL != "https://dasfdjghgkghgd.com" || appWV.Fullscreen || appWV.Fullsize {
+		t.Fatalf("unexpected RequestAppWebView result: %+v", appWV)
+	}
+	// Explicit fullscreen_webview app (admin_ops) still returns Fullscreen=true && Fullsize=true
+	var adminOpsBotID int64
+	for _, ab := range ambAdminRes.(*tg.AttachMenuBots).Bots {
+		if ab.ShortName == "运维" {
+			adminOpsBotID = ab.BotID
+		}
+	}
+	if adminOpsBotID == 0 {
+		t.Fatalf("expected admin_ops bot in admin attach menu")
+	}
+	adminOpsInUser := &tg.InputUser{UserID: adminOpsBotID, AccessHash: gw.idMap.AccessHash("user", adminOpsBotID)}
+	fsRes, err := callRPC(t, gw, sessAdmin, &tg.MessagesRequestSimpleWebViewRequest{Bot: adminOpsInUser, Platform: "tdesktop"})
+	if err != nil {
+		t.Fatalf("RequestSimpleWebView(admin_ops): %v", err)
+	}
+	if fsWV := fsRes.(*tg.WebViewResultURL); !fsWV.Fullscreen || !fsWV.Fullsize {
+		t.Fatalf("expected fullscreen_webview app to return Fullscreen=true && Fullsize=true, got %+v", fsWV)
+	}
+
 	if togRes, err := callRPC(t, gw, sessMember, &tg.MessagesToggleBotInAttachMenuRequest{Bot: botInUser, Enabled: true}); err != nil {
 		t.Fatalf("ToggleBotInAttachMenu: %v", err)
 	} else if _, ok := togRes.(*tg.BoolTrue); !ok {
@@ -528,8 +559,8 @@ func TestRound6MiniAppsAttachMenuIconsWebViewAndResolveUsername(t *testing.T) {
 		t.Fatalf("expected BotInfo on Mini App bot FullUser")
 	}
 	mb, hasMB := bi.GetMenuButton()
-	if !hasMB || mb.(*tg.BotMenuButton).URL != "https://xwl1287.com" {
-		t.Fatalf("expected BotMenuButton with URL https://xwl1287.com, got %#v (%v)", mb, hasMB)
+	if !hasMB || mb.(*tg.BotMenuButton).URL != "https://dasfdjghgkghgd.com" {
+		t.Fatalf("expected BotMenuButton with URL https://dasfdjghgkghgd.com, got %#v (%v)", mb, hasMB)
 	}
 }
 

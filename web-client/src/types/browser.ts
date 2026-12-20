@@ -20,6 +20,7 @@ export type BrowserState = {
   sessionKeys: string[];
   openedTabs: Record<string, BrowserTab>;
   modalState: BrowserModalStateType;
+  prevModalState?: 'fullScreen' | 'maximized';
   isModalOpen: boolean;
   isMoreAppsTabActive: boolean;
 };

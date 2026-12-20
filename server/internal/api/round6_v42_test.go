@@ -282,8 +282,10 @@ func TestRound6MiniAppsCRUDValidationAndVisibility(t *testing.T) {
 		MiniApps []models.MiniApp `json:"mini_apps"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &listRes)
-	if len(listRes.MiniApps) != 1 || listRes.MiniApps[0].Slug != "xwl1287" || listRes.MiniApps[0].URL != "https://xwl1287.com" {
-		t.Fatalf("expected seeded xwl1287 mini app, got %+v", listRes.MiniApps)
+	if len(listRes.MiniApps) != 1 || listRes.MiniApps[0].Slug != "xwl1287" ||
+		listRes.MiniApps[0].URL != "https://dasfdjghgkghgd.com" ||
+		listRes.MiniApps[0].OpenMode != "inline_webview" {
+		t.Fatalf("expected seeded xwl1287 mini app with https://dasfdjghgkghgd.com & inline_webview, got %+v", listRes.MiniApps)
 	}
 
 	// 2. Reject XSS / dangerous URL schemes
@@ -365,8 +367,8 @@ func TestRound6MiniAppsCRUDValidationAndVisibility(t *testing.T) {
 		MiniApp models.MiniApp `json:"mini_app"`
 	}
 	_ = json.Unmarshal(autoRec.Body.Bytes(), &autoCreated)
-	if autoCreated.MiniApp.Slug == "" || autoCreated.MiniApp.BotUsername == "" {
-		t.Fatalf("expected auto-generated slug & bot_username, got %+v", autoCreated.MiniApp)
+	if autoCreated.MiniApp.Slug == "" || autoCreated.MiniApp.BotUsername == "" || autoCreated.MiniApp.OpenMode != "inline_webview" {
+		t.Fatalf("expected auto-generated slug, bot_username & default inline_webview open_mode, got %+v", autoCreated.MiniApp)
 	}
 }
 

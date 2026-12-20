@@ -84,6 +84,8 @@ import {
   getPeerStarsForMessage, getStarsToPay, handlePaidMessageSendError, sendEphemeralMessages,
 } from './messages';
 
+import { getIsWebAppsFullscreenSupported } from '../../../hooks/useAppLayout';
+
 const runDebouncedForSearch = debounce((cb) => cb(), 500, false);
 let botFatherId: string | null;
 
@@ -734,7 +736,7 @@ addActionHandler('requestSimpleWebView', async (global, actions, payload): Promi
     return;
   }
 
-  const { url: webViewUrl, isSameOrigin } = result;
+  const { url: webViewUrl, isSameOrigin, isFullscreen } = result;
 
   global = getGlobal();
   const newActiveApp: WebApp = {
@@ -747,12 +749,19 @@ addActionHandler('requestSimpleWebView', async (global, actions, payload): Promi
   };
   global = addBrowserTabToOpenList(global, { type: 'webApp', webApp: newActiveApp }, true, true, tabId);
   setGlobal(global);
-  actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+
+  const shouldOpenSimpleFullscreen = Boolean(
+    isFullscreen || (result as { isFullScreen?: boolean }).isFullScreen,
+  );
+  if (shouldOpenSimpleFullscreen && getIsWebAppsFullscreenSupported()) {
+    actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  }
 });
 
 addActionHandler('requestWebView', async (global, actions, payload): Promise<void> => {
   const {
-    url, botId, peerId, threadId, theme, isSilent, buttonText, isFromBotMenu, startParam, isFullscreen,
+    url, botId, peerId, threadId, theme, isSilent, buttonText, isFromBotMenu, startParam,
+    isFullscreen = false,
     tabId = getCurrentTabId(),
   } = payload;
 
@@ -794,14 +803,14 @@ addActionHandler('requestWebView', async (global, actions, payload): Promise<voi
     isFromBotMenu,
     startParam,
     sendAs,
-    isFullscreen: isFullscreen ?? true,
+    isFullscreen,
   });
   if (!result) {
     return;
   }
 
   const {
-    url: webViewUrl, queryId, isSameOrigin,
+    url: webViewUrl, queryId, isFullScreen, isSameOrigin,
   } = result;
 
   global = getGlobal();
@@ -820,12 +829,17 @@ addActionHandler('requestWebView', async (global, actions, payload): Promise<voi
   global = addBrowserTabToOpenList(global, { type: 'webApp', webApp: newActiveApp }, true, true, tabId);
   setGlobal(global);
 
-  actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  const shouldOpenWebViewFullscreen = Boolean(
+    isFullScreen || (result as { isFullscreen?: boolean }).isFullscreen || isFullscreen,
+  );
+  if (shouldOpenWebViewFullscreen && getIsWebAppsFullscreenSupported()) {
+    actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  }
 });
 
 addActionHandler('openChatInviteWebView', (global, actions, payload): ActionReturnType => {
   const {
-    botId, url, queryId, peerId, isSameOrigin, isBroadcast,
+    botId, url, queryId, peerId, isFullscreen, isSameOrigin, isBroadcast,
     tabId = getCurrentTabId(),
   } = payload;
 
@@ -864,7 +878,9 @@ addActionHandler('openChatInviteWebView', (global, actions, payload): ActionRetu
   global = addBrowserTabToOpenList(global, { type: 'webApp', webApp: newActiveApp }, true, true, tabId);
   setGlobal(global);
 
-  actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  if (isFullscreen && getIsWebAppsFullscreenSupported()) {
+    actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  }
 });
 
 addActionHandler('requestAgeVerification', async (global, actions, payload): Promise<void> => {
@@ -963,7 +979,7 @@ addActionHandler('requestMainWebView', async (global, actions, payload): Promise
   }
 
   const {
-    url: webViewUrl, queryId, isSameOrigin,
+    url: webViewUrl, queryId, isFullscreen, isSameOrigin,
   } = result;
 
   global = getGlobal();
@@ -980,7 +996,12 @@ addActionHandler('requestMainWebView', async (global, actions, payload): Promise
   setGlobal(global);
   actions.bumpTopPeerRating({ category: 'botsApp', peerId: botId });
 
-  actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  const shouldOpenMainFullscreen = Boolean(
+    isFullscreen || (result as { isFullScreen?: boolean }).isFullScreen || mode === 'fullscreen',
+  );
+  if (shouldOpenMainFullscreen && getIsWebAppsFullscreenSupported()) {
+    actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  }
 });
 
 addActionHandler('loadPreviewMedias', async (global, actions, payload): Promise<void> => {
@@ -1121,7 +1142,7 @@ addActionHandler('requestAppWebView', async (global, actions, payload): Promise<
 
   if (!result) return;
 
-  const { url, isSameOrigin } = result;
+  const { url, isFullscreen, isSameOrigin } = result;
 
   global = getGlobal();
 
@@ -1138,7 +1159,12 @@ addActionHandler('requestAppWebView', async (global, actions, payload): Promise<
   global = addBrowserTabToOpenList(global, { type: 'webApp', webApp: newActiveApp }, true, true, tabId);
   setGlobal(global);
 
-  actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  const shouldOpenAppFullscreen = Boolean(
+    isFullscreen || (result as { isFullScreen?: boolean }).isFullScreen || mode === 'fullscreen',
+  );
+  if (shouldOpenAppFullscreen && getIsWebAppsFullscreenSupported()) {
+    actions.changeBrowserModalState({ state: 'fullScreen', tabId });
+  }
 });
 
 addActionHandler('prolongWebView', async (global, actions, payload): Promise<void> => {

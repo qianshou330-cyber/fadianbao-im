@@ -261,7 +261,7 @@ const MinimizedBrowserModal = ({
     }
 
     if (!cancelled) {
-      changeBrowserModalState({ state: 'fullScreen' });
+      changeBrowserModalState({ state: browser.prevModalState || 'maximized' });
     }
   });
 

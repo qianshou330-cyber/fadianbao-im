@@ -222,7 +222,7 @@ func TestRound17ScreenshotConfigAndAntiDeleteREST(t *testing.T) {
 	memCfgRec := doReq(t, h, http.MethodGet, "/api/v1/config/public", aliceTok, nil)
 	var memCfg map[string]any
 	_ = json.Unmarshal(memCfgRec.Body.Bytes(), &memCfg)
-	if memCfg["version"] != "4.6.11" || memCfg["enable_screenshot_notify"] != true || memCfg["is_admin"] != false {
+	if memCfg["version"] != "4.6.12" || memCfg["enable_screenshot_notify"] != true || memCfg["is_admin"] != false {
 		t.Fatalf("unexpected member public config: %+v", memCfg)
 	}
 	feats, _ := memCfg["features"].(map[string]any)
