@@ -180,6 +180,29 @@ func TestRound22_MTProto_P1_ENT_SYNC_ShortAndLongKeys(t *testing.T) {
 	}
 }
 
+// TestRound22_MTProto_P1_NEW1_TextUrlSchemeGuard verifies decodeMessageEntities
+// refuses to construct MessageEntityTextURL for javascript:/file:/data: or empty URLs.
+func TestRound22_MTProto_P1_NEW1_TextUrlSchemeGuard(t *testing.T) {
+	raw := []any{
+		map[string]any{"type": "MessageEntityTextUrl", "offset": 0, "length": 4, "url": "javascript:alert(1)"},
+		map[string]any{"type": "text_url", "offset": 5, "length": 4, "url": "file:///etc/passwd"},
+		map[string]any{"t": "MessageEntityTextUrl", "o": 10, "l": 4, "url": "data:text/html,<script>alert(1)</script>"},
+		map[string]any{"type": "MessageEntityTextUrl", "offset": 15, "length": 4, "url": ""},
+		map[string]any{"type": "MessageEntityTextUrl", "offset": 20, "length": 4, "url": "https://safe.example.com"},
+		map[string]any{"type": "text_url", "offset": 25, "length": 4, "url": "mailto:support@example.com"},
+	}
+	ents := decodeMessageEntities(raw)
+	if len(ents) != 2 {
+		t.Fatalf("P1-NEW-1: expected only 2 safe TextURL entities, got %d (%#v)", len(ents), ents)
+	}
+	if u0, ok := ents[0].(*tg.MessageEntityTextURL); !ok || u0.URL != "https://safe.example.com" {
+		t.Fatalf("unexpected entity[0]: %#v", ents[0])
+	}
+	if u1, ok := ents[1].(*tg.MessageEntityTextURL); !ok || u1.URL != "mailto:support@example.com" {
+		t.Fatalf("unexpected entity[1]: %#v", ents[1])
+	}
+}
+
 // TestRound22_MTProto_P1_SRV1_OSSStaticHostedURL verifies both resolveMiniAppLaunchURL
 // and help.getAppConfig emit /api/v1/mini-apps/{id}/hosted/v{ver}/index.html for oss_static apps.
 func TestRound22_MTProto_P1_SRV1_OSSStaticHostedURL(t *testing.T) {

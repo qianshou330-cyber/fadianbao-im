@@ -7,10 +7,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -997,3 +1000,123 @@ func TestRound22_P1_SRV10_MediaACLAvatarPrivacyAndRateLimitTypo(t *testing.T) {
 		t.Fatalf("P2: expected isLargeUploadRoute('/api/v1/admin/settings/login-logo') == true")
 	}
 }
+
+// TestRound22_P1_NEW1_TextUrlAliasSchemeReject verifies MessageEntityTextUrl & MessageEntityUrl
+// aliases cannot bypass ValidateTextURLScheme (blocking javascript:/file:/data: and empty URLs).
+func TestRound22_P1_NEW1_TextUrlAliasSchemeReject(t *testing.T) {
+	srv, st, adminTok := newV341TestEnv(t, t.TempDir())
+	h := srv.Handler()
+	ctx := context.Background()
+
+	alice, aliceTok := createAndLoginUser(t, srv, adminTok, "r22_new1_alice", "13922000081", "New1Alice")
+	bob, _ := createAndLoginUser(t, srv, adminTok, "r22_new1_bob", "13922000082", "New1Bob")
+	_ = st.AddFriend(ctx, alice.UID, bob.UID, "")
+	_ = st.AddFriend(ctx, bob.UID, alice.UID, "")
+
+	badCases := []struct {
+		name   string
+		entity map[string]any
+	}{
+		{"MessageEntityTextUrl javascript:", map[string]any{"type": "MessageEntityTextUrl", "offset": 0, "length": 5, "url": "javascript:alert(1)"}},
+		{"MessageEntityTextUrl file://", map[string]any{"type": "MessageEntityTextUrl", "offset": 0, "length": 5, "url": "file:///etc/passwd"}},
+		{"MessageEntityTextUrl empty url", map[string]any{"type": "MessageEntityTextUrl", "offset": 0, "length": 5, "url": ""}},
+		{"MessageEntityTextUrl missing url", map[string]any{"type": "MessageEntityTextUrl", "offset": 0, "length": 5}},
+		{"MessageEntityUrl javascript:", map[string]any{"type": "MessageEntityUrl", "offset": 0, "length": 5, "url": "javascript:void(0)"}},
+		{"short key t=MessageEntityTextUrl", map[string]any{"t": "MessageEntityTextUrl", "o": 0, "l": 5, "url": "javascript:alert(2)"}},
+	}
+	for _, tc := range badCases {
+		rec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+			"channel_id":   bob.UID,
+			"channel_type": 1,
+			"payload": map[string]any{
+				"type":     models.MsgTypeText,
+				"text":     "click here now",
+				"entities": []any{tc.entity},
+			},
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("P1-NEW-1 [%s]: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Valid https:// link with MessageEntityTextUrl alias MUST succeed
+	okRec := doReq(t, h, http.MethodPost, "/api/v1/messages/send", aliceTok, map[string]any{
+		"channel_id":   bob.UID,
+		"channel_type": 1,
+		"payload": map[string]any{
+			"type": models.MsgTypeText,
+			"text": "click here now",
+			"entities": []any{
+				map[string]any{"type": "MessageEntityTextUrl", "offset": 0, "length": 5, "url": "https://example.com/safe"},
+			},
+		},
+	})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("P1-NEW-1: valid https MessageEntityTextUrl expected 200, got %d (%s)", okRec.Code, okRec.Body.String())
+	}
+}
+
+// TestRound22_P1_NEW2_JPEGFillBytesDoSGuard verifies all 3 JPEG marker walkers
+// (parseJPEGDimsBytes, ValidateImageFileDimensions/parseJPEGDimsReadSeeker, validateOSSImageHeader)
+// abort in <10ms on >64 consecutive 0xFF fill bytes while accepting valid JPEGs with <=64 fill bytes.
+func TestRound22_P1_NEW2_JPEGFillBytesDoSGuard(t *testing.T) {
+	// 1. Construct a 2 MiB pathological JPEG with 2 MiB of consecutive 0xFF fill bytes
+	var dosBuf bytes.Buffer
+	dosBuf.Write([]byte{0xFF, 0xD8})
+	dosBuf.Write(bytes.Repeat([]byte{0xFF}, 2<<20))
+	dosBuf.Write([]byte{0xC0, 0x00, 0x0B, 0x08, 0x00, 0x64, 0x00, 0x64, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9})
+	dosJPEG := dosBuf.Bytes()
+
+	t0 := time.Now()
+	if _, _, ok := parseJPEGDimsBytes(dosJPEG); ok {
+		t.Fatalf("P1-NEW-2: parseJPEGDimsBytes must reject >64 consecutive 0xFF fill bytes")
+	}
+	if d := time.Since(t0); d > 10*time.Millisecond {
+		t.Fatalf("P1-NEW-2: parseJPEGDimsBytes took %v (>10ms) on 0xFF flood", d)
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "dos_ff_flood.jpg")
+	if err := os.WriteFile(tmpPath, dosJPEG, 0o600); err != nil {
+		t.Fatalf("write dos jpeg: %v", err)
+	}
+	t1 := time.Now()
+	err := ValidateImageFileDimensions(tmpPath)
+	if !errors.Is(err, ErrImageInvalidHeader) {
+		t.Fatalf("P1-NEW-2: ValidateImageFileDimensions expected ErrImageInvalidHeader, got %v", err)
+	}
+	if d := time.Since(t1); d > 10*time.Millisecond {
+		t.Fatalf("P1-NEW-2: ValidateImageFileDimensions took %v (>10ms) on 2MiB 0xFF flood", d)
+	}
+
+	// OSS walker check
+	mockOSS := newMockOSSV4Server(t, "fdb-r22-dos", "cn-hongkong", "AK_DOS", "SK_DOS")
+	ossStore := mockOSS.newStore("https://oss-cn-hongkong.aliyuncs.com")
+	const relKey = "blobs/dos/ff_flood.jpg"
+	mockOSS.mu.Lock()
+	mockOSS.objects[ossMediaObjectKey(relKey)] = dosJPEG
+	mockOSS.mu.Unlock()
+	t2 := time.Now()
+	_, _, ossErr := validateOSSImageHeader(context.Background(), ossStore, relKey, int64(len(dosJPEG)), dosJPEG[:65536], "image/jpeg")
+	if !errors.Is(ossErr, ErrImageInvalidHeader) {
+		t.Fatalf("P1-NEW-2: validateOSSImageHeader expected ErrImageInvalidHeader, got %v", ossErr)
+	}
+	if d := time.Since(t2); d > 10*time.Millisecond {
+		t.Fatalf("P1-NEW-2: validateOSSImageHeader took %v (>10ms) on 0xFF flood", d)
+	}
+
+	// 2. Valid JPEG with 10 consecutive 0xFF fill bytes (<= 64) MUST still parse cleanly
+	var okBuf bytes.Buffer
+	okBuf.Write([]byte{0xFF, 0xD8})
+	okBuf.Write(bytes.Repeat([]byte{0xFF}, 11)) // 1 marker prefix + 10 fill bytes
+	okBuf.Write([]byte{0xC0, 0x00, 0x0B, 0x08, 0x01, 0x00, 0x02, 0x00, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9})
+	okJPEG := okBuf.Bytes()
+	if w, h, ok := parseJPEGDimsBytes(okJPEG); !ok || w != 512 || h != 256 {
+		t.Fatalf("expected valid 512x256 JPEG with 10 fill bytes to parse, got %dx%d ok=%v", w, h, ok)
+	}
+	okPath := filepath.Join(t.TempDir(), "ok_fill.jpg")
+	_ = os.WriteFile(okPath, okJPEG, 0o600)
+	if err := ValidateImageFileDimensions(okPath); err != nil {
+		t.Fatalf("expected ValidateImageFileDimensions nil for valid JPEG with 10 fill bytes, got %v", err)
+	}
+}
+

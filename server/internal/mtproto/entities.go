@@ -145,7 +145,9 @@ func decodeMessageEntities(raw any) []tg.MessageEntityClass {
 			out = append(out, &tg.MessageEntityPre{Offset: off, Length: length, Language: lang})
 		case "text_url", "texturl", "messageentitytexturl":
 			u, _ := m["url"].(string)
-			out = append(out, &tg.MessageEntityTextURL{Offset: off, Length: length, URL: u})
+			if strings.TrimSpace(u) != "" && api.ValidateTextURLScheme(u) {
+				out = append(out, &tg.MessageEntityTextURL{Offset: off, Length: length, URL: u})
+			}
 		case "mention", "messageentitymention":
 			out = append(out, &tg.MessageEntityMention{Offset: off, Length: length})
 		case "mention_name", "mentionname", "messageentitymentionname":

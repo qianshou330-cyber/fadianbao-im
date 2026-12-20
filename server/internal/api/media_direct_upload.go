@@ -794,6 +794,7 @@ func validateOSSImageHeader(ctx context.Context, ossStore *MediaObjectStore, sto
 				return 0, 0, ErrImageInvalidHeader
 			}
 			pos++
+			fill := 0
 			for pos < sizeBytes {
 				b, err = readByteAt(pos)
 				if err != nil {
@@ -802,7 +803,14 @@ func validateOSSImageHeader(ctx context.Context, ossStore *MediaObjectStore, sto
 				if b != 0xff {
 					break
 				}
+				fill++
+				if fill > maxJPEGFillBytes {
+					return 0, 0, ErrImageInvalidHeader
+				}
 				pos++
+			}
+			if pos >= sizeBytes {
+				return 0, 0, ErrImageInvalidHeader
 			}
 			marker := b
 			pos++

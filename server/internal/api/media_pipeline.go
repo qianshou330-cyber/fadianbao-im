@@ -527,6 +527,8 @@ func isJPEGMagic(raw []byte) bool {
 	return len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff
 }
 
+const maxJPEGFillBytes = 64
+
 // parseJPEGDimsBytes walks JPEG marker segments (skipping APPn/EXIF/ICC/COM blocks)
 // to extract SOF frame dimensions without allocating pixel buffers.
 func parseJPEGDimsBytes(raw []byte) (int, int, bool) {
@@ -538,7 +540,13 @@ func parseJPEGDimsBytes(raw []byte) (int, int, bool) {
 		if raw[i] != 0xff {
 			return 0, 0, false
 		}
+		i++
+		fill := 0
 		for i < len(raw) && raw[i] == 0xff {
+			fill++
+			if fill > maxJPEGFillBytes {
+				return 0, 0, false
+			}
 			i++
 		}
 		if i >= len(raw) {
@@ -590,8 +598,16 @@ func parseJPEGDimsReadSeeker(r io.ReadSeeker) (int, int, bool) {
 		if _, err := io.ReadFull(r, b[:]); err != nil || b[0] != 0xff {
 			return 0, 0, false
 		}
-		for b[0] == 0xff {
+		fill := 0
+		for {
 			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return 0, 0, false
+			}
+			if b[0] != 0xff {
+				break
+			}
+			fill++
+			if fill > maxJPEGFillBytes {
 				return 0, 0, false
 			}
 		}
@@ -676,9 +692,6 @@ func ValidateImageDimensions(raw []byte) error {
 		if w, h, ok := parseJPEGDimsBytes(raw); ok {
 			return validateImageConfigDims(w, h)
 		}
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
-			return validateImageConfigDims(cfg.Width, cfg.Height)
-		}
 		return ErrImageInvalidHeader
 	}
 	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
@@ -709,11 +722,6 @@ func ValidateImageFileDimensions(srcPath string) error {
 		if isJPEGMagic(hSlice) {
 			if w, h, ok := parseJPEGDimsReadSeeker(f); ok {
 				return validateImageConfigDims(w, h)
-			}
-			if _, sErr := f.Seek(0, io.SeekStart); sErr == nil {
-				if cfg, _, dErr := image.DecodeConfig(f); dErr == nil {
-					return validateImageConfigDims(cfg.Width, cfg.Height)
-				}
 			}
 			return ErrImageInvalidHeader
 		}

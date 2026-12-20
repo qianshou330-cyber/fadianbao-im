@@ -489,11 +489,13 @@ export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | u
     const rawDocId = ent.document_id ?? ent.documentId ?? ent.doc_id;
     const rawUserId = ent.user_id ?? ent.userId ?? ent.uid;
     if (apiType === ApiMessageEntityTypes.TextUrl) {
+      const url = String(ent.url || '').trim();
+      if (!url || !/^(?:https?|mailto|fdb):/i.test(url)) continue;
       out.push({
         type: ApiMessageEntityTypes.TextUrl,
         offset,
         length,
-        url: String(ent.url || ''),
+        url,
       });
     } else if (apiType === ApiMessageEntityTypes.Pre) {
       out.push({
@@ -502,14 +504,16 @@ export function serverEntitiesToApiEntities(raw?: any[]): ApiMessageEntity[] | u
         length,
         language: rawLang ? String(rawLang) : undefined,
       });
-    } else if (apiType === ApiMessageEntityTypes.CustomEmoji && rawDocId !== undefined && rawDocId !== null && String(rawDocId) !== '') {
+    } else if (apiType === ApiMessageEntityTypes.CustomEmoji) {
+      if (rawDocId === undefined || rawDocId === null || String(rawDocId) === '') continue;
       out.push({
         type: ApiMessageEntityTypes.CustomEmoji,
         offset,
         length,
         documentId: String(rawDocId),
       });
-    } else if (apiType === ApiMessageEntityTypes.MentionName && rawUserId !== undefined && rawUserId !== null && String(rawUserId) !== '') {
+    } else if (apiType === ApiMessageEntityTypes.MentionName) {
+      if (rawUserId === undefined || rawUserId === null || String(rawUserId) === '') continue;
       out.push({
         type: ApiMessageEntityTypes.MentionName,
         offset,

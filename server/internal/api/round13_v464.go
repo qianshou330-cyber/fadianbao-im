@@ -200,12 +200,12 @@ func ValidateEntityList(rawEntities []any, text string) (string, string) {
 			rawType = m["t"]
 		}
 		et := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rawType)))
-		if et == "text_url" || et == "texturl" || et == "url" {
+		if et == "text_url" || et == "texturl" || et == "messageentitytexturl" || et == "url" || et == "messageentityurl" {
 			if rawURL, ok := m["url"].(string); ok && strings.TrimSpace(rawURL) != "" {
 				if !ValidateTextURLScheme(rawURL) {
 					return "MESSAGE_TOO_LONG", "链接协议不受支持（仅允许 http/https/fdb/mailto）"
 				}
-			} else if et == "text_url" || et == "texturl" {
+			} else if et == "text_url" || et == "texturl" || et == "messageentitytexturl" {
 				return "MESSAGE_TOO_LONG", "text_url 实体缺少合法链接"
 			}
 		}
