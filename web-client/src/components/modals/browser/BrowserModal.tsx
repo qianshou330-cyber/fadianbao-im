@@ -896,7 +896,12 @@ const BrowserModal = ({
         >
           <div className={backButtonClassName} />
         </Button>
-        <div className="modal-title">{getBrowserTabTitle(activeTab, attachBot)}</div>
+        <div
+          className="modal-title"
+          style="flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-header-text);"
+        >
+          {getBrowserTabTitle(activeTab, attachBot)}
+        </div>
         {!isMoreAppsTabActive && activeWebApp && activeRouteInfo && activeRouteInfo.routeCount > 1 && (
           <Button
             className={styles.routeSwitchButton}
@@ -906,19 +911,19 @@ const BrowserModal = ({
             ariaLabel={`切换线路（当前：${activeRouteInfo.activeLabel}）`}
             onClick={handleSwitchRouteClick}
           >
-            切换线路
+            切线
           </Button>
         )}
         {!isMoreAppsTabActive && activeWebApp?.url && (
           <Button
+            className={styles.moreButton}
+            round
             color="translucent"
-            size="tiny"
-            isText
+            size="smaller"
             ariaLabel="新窗口打开"
             onClick={handleOpenWebAppExternal}
-          >
-            新窗口打开
-          </Button>
+            iconName="open-in-new-tab"
+          />
         )}
         <Button
           className={styles.moreButton}
