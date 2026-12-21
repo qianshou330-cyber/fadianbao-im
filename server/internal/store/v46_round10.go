@@ -1140,7 +1140,11 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeysetForViewer(ctx context.Co
 		limit = 50
 	}
 	filterSet := buildTopicFilterSet(topicID, aliases)
-	conds := []string{"m.channel_id = $1", "m.channel_type = $2"}
+	conds := []string{
+		"m.channel_id = $1",
+		"m.channel_type = $2",
+		"(m.expires_at IS NULL OR m.expires_at > NOW())",
+	}
 	args := []any{channelID, int(channelType)}
 	idx := 3
 	if viewerUID != "" {
@@ -1148,6 +1152,7 @@ func (s *PostgresStore) ListChannelMessagesByTopicKeysetForViewer(ctx context.Co
 		conds = append(conds,
 			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = %s AND uh.channel_id = $1 AND uh.message_id = m.message_id)", vParam),
 			sqlClearWatermarkOrScreenshot(fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = %s AND cw.channel_id = $1), to_timestamp(0))", vParam), vParam),
+			sqlPreHistoryVisibleCond(vParam),
 		)
 		args = append(args, viewerUID)
 		idx++

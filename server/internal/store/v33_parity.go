@@ -807,7 +807,7 @@ func (m *MemoryStore) ListUnreadMentions(_ context.Context, userUID, username, c
 	out := make([]models.AuditMessage, 0)
 	for i := len(msgs) - 1; i >= 0 && len(out) < limit; i-- {
 		msg := msgs[i]
-		if msg.IsRecalled || msg.FromUID == userUID || !msg.CreatedAt.After(mark) {
+		if msg.IsRecalled || msg.FromUID == userUID || !msg.CreatedAt.After(mark) || m.isHiddenForViewerLocked(userUID, channelKey, msg) {
 			continue
 		}
 		if strings.Contains(strings.ToLower(msg.PayloadJSON), needle) {
@@ -835,7 +835,7 @@ func (m *MemoryStore) ListUnreadReactions(_ context.Context, userUID, channelKey
 	out := make([]models.AuditMessage, 0)
 	for i := len(msgs) - 1; i >= 0 && len(out) < limit; i-- {
 		msg := msgs[i]
-		if msg.IsRecalled || msg.FromUID != userUID || !msg.CreatedAt.After(mark) {
+		if msg.IsRecalled || msg.FromUID != userUID || !msg.CreatedAt.After(mark) || m.isHiddenForViewerLocked(userUID, channelKey, msg) {
 			continue
 		}
 		if reacts := m.reactions[msg.MessageID]; len(reacts) > 0 {
@@ -1619,6 +1619,7 @@ func (s *PostgresStore) ListUnreadMentions(ctx context.Context, userUID, usernam
 	`, userUID, channelKey, channelType).Scan(&mark)
 
 	pattern := "%@" + strings.ToLower(username) + "%"
+	wmCond := sqlClearWatermarkOrScreenshot("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $3 AND cw.channel_id = $1), to_timestamp(0))", "$3")
 	rows, err := s.pool.Query(ctx, `
 		SELECT m.message_id, COALESCE(mi.tg_msg_id, 0), m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json,
 		       m.is_edited, COALESCE(m.edit_history_json,'[]'), m.is_recalled, COALESCE(m.recalled_by,''), m.recalled_at,
@@ -1627,6 +1628,10 @@ func (s *PostgresStore) ListUnreadMentions(ctx context.Context, userUID, usernam
 		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 		WHERE m.channel_id = $1 AND m.channel_type = $2
 		  AND m.is_recalled = FALSE AND m.from_uid <> $3
+		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
+		  AND NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $3 AND uh.channel_id = $1 AND uh.message_id = m.message_id)
+		  AND `+wmCond+`
+		  AND `+sqlPreHistoryVisibleCond("$3")+`
 		  AND m.created_at > $4
 		  AND LOWER(m.payload_json) LIKE $5
 		ORDER BY m.created_at DESC
@@ -1668,6 +1673,7 @@ func (s *PostgresStore) ListUnreadReactions(ctx context.Context, userUID, channe
 		WHERE user_uid = $1 AND channel_key = $2 AND channel_type = $3
 	`, userUID, channelKey, channelType).Scan(&mark)
 
+	wmCond := sqlClearWatermarkOrScreenshot("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $3 AND cw.channel_id = $1), to_timestamp(0))", "$3")
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT m.message_id, COALESCE(mi.tg_msg_id, 0), m.channel_id, m.channel_type, m.from_uid, m.msg_type, m.payload_json,
 		       m.is_edited, COALESCE(m.edit_history_json,'[]'), m.is_recalled, COALESCE(m.recalled_by,''), m.recalled_at,
@@ -1677,6 +1683,10 @@ func (s *PostgresStore) ListUnreadReactions(ctx context.Context, userUID, channe
 		INNER JOIN message_reactions r ON r.message_id = m.message_id
 		WHERE m.channel_id = $1 AND m.channel_type = $2
 		  AND m.is_recalled = FALSE AND m.from_uid = $3
+		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
+		  AND NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $3 AND uh.channel_id = $1 AND uh.message_id = m.message_id)
+		  AND `+wmCond+`
+		  AND `+sqlPreHistoryVisibleCond("$3")+`
 		  AND m.created_at > $4
 		ORDER BY m.created_at DESC
 		LIMIT $5

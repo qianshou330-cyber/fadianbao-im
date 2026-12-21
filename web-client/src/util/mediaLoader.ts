@@ -52,7 +52,7 @@ let memoryCacheGeneration = 0;
 
 function isOggAudioMime(mime?: string): boolean {
   const lower = String(mime || '').trim().toLowerCase();
-  return /^audio\/ogg(?:\s*;|$)/i.test(lower) || lower.includes('audio/opus');
+  return /^(?:audio|application)\/ogg(?:\s*;|$)/i.test(lower) || lower.includes('audio/opus');
 }
 
 function isDirtyHtmlMime(mime?: string): boolean {

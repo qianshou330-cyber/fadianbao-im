@@ -3,6 +3,8 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +16,7 @@ import (
 )
 
 func TestRound23MTProtoP0SearchChannelDiffTTLStickersAndLangpack(t *testing.T) {
-	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	gw, st, srv, _, _, _, cleanup := newTestGateway(t)
 	defer cleanup()
 	ctx := context.Background()
 
@@ -31,6 +33,21 @@ func TestRound23MTProtoP0SearchChannelDiffTTLStickersAndLangpack(t *testing.T) {
 				t.Fatalf("R23 branding: paper_plane sticker must be removed, found %+v", item)
 			}
 		}
+	}
+	if checked, missing := gw.CheckBuiltinStickersIntegrity(); checked == 0 || len(missing) > 0 {
+		t.Fatalf("R23 branding: CheckBuiltinStickersIntegrity expected 0 missing, got checked=%d missing=%v", checked, missing)
+	}
+	// Verify paper_plane.tgs is physically removed from embedded FS and returns HTTP 404 on /api/v1/stickers/builtin/paper_plane.tgs
+	srv.SetBuiltinStickers(BuiltinStickersFS(), BuiltinStickerPacksForAPI)
+	ppRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(ppRec, httptest.NewRequest(http.MethodGet, "/api/v1/stickers/builtin/paper_plane.tgs", nil))
+	if ppRec.Code != http.StatusNotFound {
+		t.Fatalf("R23 P1 branding: GET /api/v1/stickers/builtin/paper_plane.tgs expected 404, got %d", ppRec.Code)
+	}
+	okRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(okRec, httptest.NewRequest(http.MethodGet, "/api/v1/stickers/builtin/noto_rocket.tgs", nil))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("R23 P1 branding: GET /api/v1/stickers/builtin/noto_rocket.tgs expected 200, got %d", okRec.Code)
 	}
 
 	if fdbLangPackVersion < 9 {
@@ -257,5 +274,138 @@ func TestRound23MTProtoP0SearchChannelDiffTTLStickersAndLangpack(t *testing.T) {
 	}
 	if _, err := callRPC(t, gw, s2, &tg.ChannelsEditTitleRequest{Channel: inputCh, Title: "Hijacked"}); err == nil {
 		t.Fatalf("P1 #8: admin without change_info must NOT edit channel title")
+	}
+
+	// ==================== 6. P0 fetchMessagesByInputIDs (channels.getMessages & messages.getMessages) ====================
+	// Seed locally-hidden, recalled, and reply-to-prehistory messages in PreHistoryHidden group, plus cleared DM message.
+	hidMsg := &models.AuditMessage{
+		MessageID:   "msg_r23_mt_hid",
+		ChannelID:   grp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     u1.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"locally_hidden_secret"}`,
+		CreatedAt:   time.Now().Add(4 * time.Second),
+	}
+	_ = st.SaveAuditMessage(ctx, hidMsg)
+	_ = st.HideMessageForUser(ctx, u2.UID, grp.GroupID, hidMsg.MessageID)
+
+	recMsg := &models.AuditMessage{
+		MessageID:   "msg_r23_mt_recalled",
+		ChannelID:   grp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     u1.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"recalled_secret_msg"}`,
+		IsRecalled:  true,
+		CreatedAt:   time.Now().Add(5 * time.Second),
+	}
+	_ = st.SaveAuditMessage(ctx, recMsg)
+
+	// Visible child message replying to pre-join oldMsg -> InputMessageReplyTo MUST NOT leak oldMsg!
+	replyToPreMsg := &models.AuditMessage{
+		MessageID:   "msg_r23_mt_reply_pre",
+		ChannelID:   grp.GroupID,
+		ChannelType: models.ChannelTypeGroup,
+		FromUID:     u1.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"visible_reply_child","reply_to_msg_id":"msg_r23_mt_old"}`,
+		CreatedAt:   time.Now().Add(6 * time.Second),
+	}
+	_ = st.SaveAuditMessage(ctx, replyToPreMsg)
+
+	// Cleared-before DM message fetched via messages.getMessages MUST NOT leak to u2!
+	dmKey := auditChannelKey(u1.UID, u2.UID, models.ChannelTypePerson)
+	clearedDM := &models.AuditMessage{
+		MessageID:   "msg_r23_mt_dm_cleared",
+		ChannelID:   dmKey,
+		ChannelType: models.ChannelTypePerson,
+		FromUID:     u1.UID,
+		MsgType:     models.MsgTypeText,
+		PayloadJSON: `{"type":1,"text":"cleared_dm_secret"}`,
+		CreatedAt:   time.Now().Add(-30 * time.Minute),
+	}
+	_ = st.SaveAuditMessage(ctx, clearedDM)
+	_ = st.SetUserChannelClearWatermark(ctx, u2.UID, dmKey, time.Now().Add(-5*time.Minute))
+
+	oldTGID := gw.idMap.MsgID(oldMsg.MessageID)
+	expTGID := gw.idMap.MsgID(expMsg.MessageID)
+	hidTGID := gw.idMap.MsgID(hidMsg.MessageID)
+	recTGID := gw.idMap.MsgID(recMsg.MessageID)
+	replyChildTGID := gw.idMap.MsgID(replyToPreMsg.MessageID)
+	visTGID := gw.idMap.MsgID(visMsg.MessageID)
+	clearedDMTGID := gw.idMap.MsgID(clearedDM.MessageID)
+
+	// channels.getMessages: u2 requests pre-join, expired, hidden, recalled, reply-to-prejoin parent, and visible msg.
+	chGetRes, err := callRPC(t, gw, s2, &tg.ChannelsGetMessagesRequest{
+		Channel: inputCh,
+		ID: []tg.InputMessageClass{
+			&tg.InputMessageID{ID: oldTGID},
+			&tg.InputMessageID{ID: expTGID},
+			&tg.InputMessageID{ID: hidTGID},
+			&tg.InputMessageID{ID: recTGID},
+			&tg.InputMessageReplyTo{ID: replyChildTGID},
+			&tg.InputMessageID{ID: visTGID},
+		},
+	})
+	if err != nil {
+		t.Fatalf("channels.getMessages failed: %v", err)
+	}
+	var chGot []string
+	switch cr := chGetRes.(type) {
+	case *tg.MessagesMessages:
+		for _, m := range cr.Messages {
+			if msg, ok := m.(*tg.Message); ok {
+				chGot = append(chGot, msg.Message)
+			}
+		}
+	case *tg.MessagesChannelMessages:
+		for _, m := range cr.Messages {
+			if msg, ok := m.(*tg.Message); ok {
+				chGot = append(chGot, msg.Message)
+			}
+		}
+	}
+	chJoined := strings.Join(chGot, "|")
+	for _, forbidden := range []string{"secret_prejoin_token", "expired_token_mt", "locally_hidden_secret", "recalled_secret_msg"} {
+		if strings.Contains(chJoined, forbidden) {
+			t.Fatalf("P0 fetchMessagesByInputIDs (channels.getMessages) leaked %q to u2: %v", forbidden, chGot)
+		}
+	}
+	if !strings.Contains(chJoined, "visible_token_mt") {
+		t.Fatalf("P0 fetchMessagesByInputIDs (channels.getMessages) missing valid visible_token_mt: %v", chGot)
+	}
+
+	// messages.getMessages: u2 requests cleared DM, pre-join, expired, hidden, recalled, reply-to-prejoin parent, and visible msg.
+	msgGetRes, err := callRPC(t, gw, s2, &tg.MessagesGetMessagesRequest{
+		ID: []tg.InputMessageClass{
+			&tg.InputMessageID{ID: clearedDMTGID},
+			&tg.InputMessageID{ID: oldTGID},
+			&tg.InputMessageID{ID: expTGID},
+			&tg.InputMessageID{ID: hidTGID},
+			&tg.InputMessageID{ID: recTGID},
+			&tg.InputMessageReplyTo{ID: replyChildTGID},
+			&tg.InputMessageID{ID: visTGID},
+		},
+	})
+	if err != nil {
+		t.Fatalf("messages.getMessages failed: %v", err)
+	}
+	var mGot []string
+	if mm, ok := msgGetRes.(*tg.MessagesMessages); ok {
+		for _, m := range mm.Messages {
+			if msg, ok := m.(*tg.Message); ok {
+				mGot = append(mGot, msg.Message)
+			}
+		}
+	}
+	mJoined := strings.Join(mGot, "|")
+	for _, forbidden := range []string{"cleared_dm_secret", "secret_prejoin_token", "expired_token_mt", "locally_hidden_secret", "recalled_secret_msg"} {
+		if strings.Contains(mJoined, forbidden) {
+			t.Fatalf("P0 fetchMessagesByInputIDs (messages.getMessages) leaked %q to u2: %v", forbidden, mGot)
+		}
+	}
+	if !strings.Contains(mJoined, "visible_token_mt") {
+		t.Fatalf("P0 fetchMessagesByInputIDs (messages.getMessages) missing valid visible_token_mt: %v", mGot)
 	}
 }

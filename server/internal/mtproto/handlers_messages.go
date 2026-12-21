@@ -6542,6 +6542,11 @@ func (g *Gateway) fetchMessagesByInputIDs(ctx context.Context, me *models.User, 
 	if len(ids) > maxMTProtoBatchIDs {
 		ids = ids[:maxMTProtoBatchIDs]
 	}
+	settings, _ := g.store.GetSettings(ctx)
+	retainRecalled := g.shouldRetainRecalledForViewer(ctx, settings, me.UID)
+	hiddenCache := make(map[string]map[string]struct{})
+	clearCache := make(map[string]*time.Time)
+
 	type msgLookupKey struct {
 		id        int
 		isReplyTo bool
@@ -6583,6 +6588,9 @@ func (g *Gateway) fetchMessagesByInputIDs(ctx context.Context, me *models.User, 
 		if !g.canAccessChannel(ctx, me.UID, audit.ChannelID, audit.ChannelType) {
 			continue
 		}
+		if (audit.IsRecalled && !retainRecalled) || g.isAuditHiddenForViewer(ctx, me.UID, audit, hiddenCache, clearCache) {
+			continue
+		}
 		if isReplyTo {
 			var pm map[string]any
 			if json.Unmarshal([]byte(audit.PayloadJSON), &pm) != nil || pm == nil {
@@ -6600,6 +6608,9 @@ func (g *Gateway) fetchMessagesByInputIDs(ctx context.Context, me *models.User, 
 				continue
 			}
 			if !g.canAccessChannel(ctx, me.UID, parentAudit.ChannelID, parentAudit.ChannelType) {
+				continue
+			}
+			if (parentAudit.IsRecalled && !retainRecalled) || g.isAuditHiddenForViewer(ctx, me.UID, parentAudit, hiddenCache, clearCache) {
 				continue
 			}
 			audit = parentAudit

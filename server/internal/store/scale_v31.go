@@ -1155,8 +1155,10 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 				WHERE m.channel_id = c.audit_channel_id
 				  AND m.channel_type = c.channel_type
+				  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 				  AND ($5 OR m.is_recalled = FALSE)
 				  AND ` + sqlClearWatermarkOrScreenshot("(cw.cleared_before IS NULL OR m.created_at > cw.cleared_before)", "$1") + `
+				  AND ` + sqlPreHistoryVisibleCond("$1") + `
 				  AND NOT EXISTS (
 					SELECT 1 FROM user_hidden_messages uh
 					WHERE uh.user_uid = $1 AND uh.channel_id = c.audit_channel_id AND uh.message_id = m.message_id
@@ -1208,8 +1210,10 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				WHERE m.channel_id = e.audit_channel_id
 				  AND m.channel_type = e.channel_type
 				  AND m.from_uid <> $1
+				  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 				  AND ($5 OR m.is_recalled = FALSE)
 				  AND ` + sqlClearWatermarkOrScreenshot("(cw2.cleared_before IS NULL OR m.created_at > cw2.cleared_before)", "$1") + `
+				  AND ` + sqlPreHistoryVisibleCond("$1") + `
 				  AND NOT EXISTS (
 					SELECT 1 FROM user_hidden_messages uh
 					WHERE uh.user_uid = $1 AND uh.channel_id = e.audit_channel_id AND uh.message_id = m.message_id
