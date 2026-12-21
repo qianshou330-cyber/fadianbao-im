@@ -612,10 +612,6 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.BoolTrue{}, true, nil
 
 	case 0x637ea878: // Legacy Android tgnet ConnectionTypePush account.registerDevice#637ea878 token_type:int token:string = Bool
-		me, err := g.requireAuth(r)
-		if err != nil {
-			return nil, true, err
-		}
 		if err := r.buf.ConsumeID(0x637ea878); err != nil {
 			return nil, true, err
 		}
@@ -627,8 +623,17 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
-		// Skip ephemeral tgnet internal push socket token_type=7 while persisting real push tokens.
-		if trimmedTok := strings.TrimSpace(token); trimmedTok != "" && tokenType != 7 && g.store != nil {
+		// Android tgnet ConnectionTypePush sends internal socket keepalive token_type=7 immediately after DH
+		// (often racing ahead of ConnectionTypeGeneric's auth.bindTempAuthKey). It never persists to DB, so
+		// returning BoolTrue directly avoids spurious 401 AUTH_KEY_PERM_EMPTY -> authKeyTemp destruction loops!
+		if tokenType == 7 {
+			return &tg.BoolTrue{}, true, nil
+		}
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if trimmedTok := strings.TrimSpace(token); trimmedTok != "" && g.store != nil {
 			devModel, sysVer := r.session.getDeviceInfo()
 			_ = g.store.UpsertPushDeviceToken(r.ctx, &models.PushDeviceToken{
 				UID:           me.UID,

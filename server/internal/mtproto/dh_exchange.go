@@ -25,6 +25,8 @@ const (
 	dhExchangeStepTimeout   = 15 * time.Second
 	maxDHMsgsAckSkip        = 3
 	maxDHResPQRetries       = 2
+	maxDHConcurrentNonces   = maxDHResPQRetries + 1 // 3 concurrent nonces: Perm + Temp + MediaTemp (4th unprogressed req_pq rejected)
+	maxDHTotalReqPQPerBatch = 6
 	dhOfficialPrimeHex      = "C71CAEB9C6B1C9048E6C522F70F13F73980D40238E3E21C14934D037563D930F" +
 		"48198A0AA7C14058229493D22530F4DBFA336F6E0AC925139543AED44CCE7C37" +
 		"20FD51F69458705AC68CD4FE6B6B13ABDC9746512969328454F18FAF8C595F64" +
@@ -127,44 +129,84 @@ func (r *dhReqPQ) Decode(b *bin.Buffer) error {
 	}
 }
 
-type dhReqOrDH struct {
-	Type uint32
-	DH   mt.ReqDHParamsRequest
-	Req  dhReqPQ
-}
-
-func (r *dhReqOrDH) Decode(b *bin.Buffer) error {
-	id, err := b.PeekID()
-	if err != nil {
-		return err
-	}
-	r.Type = id
-	switch id {
-	case r.DH.TypeID():
-		return r.DH.Decode(b)
-	default:
-		return r.Req.Decode(b)
-	}
-}
-
-type dhReqOrSetClient struct {
+type dhUnencryptedMsg struct {
 	Type   uint32
-	Client mt.SetClientDHParamsRequest
 	Req    dhReqPQ
+	DH     mt.ReqDHParamsRequest
+	Client mt.SetClientDHParamsRequest
 }
 
-func (r *dhReqOrSetClient) Decode(b *bin.Buffer) error {
+func (m *dhUnencryptedMsg) Decode(b *bin.Buffer) error {
 	id, err := b.PeekID()
 	if err != nil {
 		return err
 	}
-	r.Type = id
+	m.Type = id
 	switch id {
-	case r.Client.TypeID():
-		return r.Client.Decode(b)
+	case mt.ReqPqRequestTypeID, mt.ReqPqMultiRequestTypeID:
+		return m.Req.Decode(b)
+	case mt.ReqDHParamsRequestTypeID:
+		return m.DH.Decode(b)
+	case mt.SetClientDHParamsRequestTypeID:
+		return m.Client.Decode(b)
 	default:
-		return r.Req.Decode(b)
+		return bin.NewUnexpectedID(id)
 	}
+}
+
+type dhStage uint8
+
+const (
+	dhStageWaitReqDH dhStage = iota + 1
+	dhStageWaitSetClient
+)
+
+var errDHRateLimitExceeded = errors.New("dh rate limit exceeded")
+
+type dhPendingState struct {
+	nonce        bin.Int128
+	serverNonce  bin.Int128
+	newNonce     bin.Int256
+	stage        dhStage
+	retries      int
+	createdAt    time.Time
+	negotiatedDC int
+	isTemp       bool
+	expiresIn    int
+	a            *big.Int
+	aesKey       []byte
+	aesIV        []byte
+}
+
+// connDHState persists in-flight multi-nonce DH handshakes across interleaved encrypted frames
+// on a single TCP connection (e.g. Android tgnet sending auth.bindTempAuthKey on Temp while
+// MediaTemp DH is still in flight on the same socket). Owned exclusively by handleRawConn goroutine.
+type connDHState struct {
+	states            map[bin.Int128]*dhPendingState
+	unprogressedReqPQ int
+	lastReqPQAt       time.Time
+}
+
+func (s *connDHState) pruneExpired(now time.Time) {
+	if s == nil {
+		return
+	}
+	for k, st := range s.states {
+		if !st.createdAt.IsZero() && now.Sub(st.createdAt) > dhExchangeTotalTimeout {
+			delete(s.states, k)
+		}
+	}
+	if len(s.states) == 0 && !s.lastReqPQAt.IsZero() && now.Sub(s.lastReqPQAt) > dhExchangeTotalTimeout {
+		s.unprogressedReqPQ = 0
+	}
+}
+
+func (s *connDHState) hasPending() bool {
+	if s == nil || len(s.states) == 0 {
+		return false
+	}
+	s.pruneExpired(time.Now())
+	return len(s.states) > 0
 }
 
 func writeDHUnencrypted(ctx context.Context, conn transport.Conn, b *bin.Buffer, data bin.Encoder) error {
@@ -208,7 +250,7 @@ func readDHUnencrypted(ctx context.Context, conn transport.Conn, b *bin.Buffer, 
 			continue
 		}
 
-		// Surface encrypted frames to caller (e.g. tdesktop fake req_pq liveness probe).
+		// Surface encrypted frames to caller (e.g. tdesktop fake req_pq liveness probe or post-DH traffic).
 		var keyID [8]byte
 		if err := b.PeekN(keyID[:], len(keyID)); err == nil && keyID != ([8]byte{}) {
 			return &exchange.UnexpectedEncryptedError{
@@ -260,7 +302,7 @@ func generateDHGA(g int, dhPrime *big.Int) (a, ga *big.Int, err error) {
 
 // runServerDHExchange executes MTProto 2.0 server-side RSA-2048 + DH key exchange
 // with full compatibility across Windows tdesktop, Android tgnet (unencrypted
-// msgs_ack + negative media-temp DC IDs + random obfs2 DC bytes), and iOS MTProtoKit.
+// msgs_ack + negative media-temp DC IDs + pipelined multi-nonce handshakes + random obfs2 DC bytes), and iOS MTProtoKit.
 func (g *Gateway) runServerDHExchange(ctx context.Context, conn transport.Conn, defaultDC int) (dhExchangeResult, error) {
 	return g.runServerDHExchangeForIP(ctx, conn, defaultDC, "")
 }
@@ -292,9 +334,28 @@ func (g *Gateway) acquireDHSlot(ctx context.Context) (func(), bool) {
 }
 
 func (g *Gateway) runServerDHExchangeForIP(ctx context.Context, conn transport.Conn, defaultDC int, clientIP string) (dhExchangeResult, error) {
+	var last dhExchangeResult
+	err := g.runServerDHExchangeBatchForIP(ctx, conn, defaultDC, clientIP, nil, true, func(res dhExchangeResult) {
+		last = res
+	})
+	return last, err
+}
+
+// runServerDHExchangeBatchForIP supports both single-handshake clients and Android tgnet's
+// beginHandshake(HandshakeTypeAll) which pipelines up to 3 concurrent handshakes (Perm + Temp + MediaTemp)
+// over a single TCP connection, routing each step by Nonce while strictly bounding retries and state count.
+func (g *Gateway) runServerDHExchangeBatchForIP(
+	ctx context.Context,
+	conn transport.Conn,
+	defaultDC int,
+	clientIP string,
+	connState *connDHState,
+	firstReqPQPreCharged bool,
+	onKey func(dhExchangeResult),
+) error {
 	releaseDH, ok := g.acquireDHSlot(ctx)
 	if !ok {
-		return dhExchangeResult{}, errors.New("dh concurrency limit exceeded")
+		return errors.New("dh concurrency limit exceeded")
 	}
 	defer releaseDH()
 
@@ -305,185 +366,227 @@ func (g *Gateway) runServerDHExchangeForIP(ctx context.Context, conn transport.C
 		return &exchange.ServerExchangeError{Code: codec.CodeAuthKeyNotFound, Err: err}
 	}
 	key := exchange.PrivateKey{RSA: g.rsaKey}
-
-	var req dhReqPQ
-	b := new(bin.Buffer)
-	if err := readDHUnencrypted(dhCtx, conn, b, &req); err != nil {
-		return dhExchangeResult{}, err
-	}
-
-	serverNonce, err := crypto.RandInt128(rand.Reader)
-	if err != nil {
-		return dhExchangeResult{}, fmt.Errorf("generate server nonce: %w", err)
-	}
 	pq := big.NewInt(0x17ED48941A08F981)
-	retries := 0
+	b := new(bin.Buffer)
 
-SendResPQ:
-	if err := writeDHUnencrypted(dhCtx, conn, b, &mt.ResPQ{
-		Pq:          pq.Bytes(),
-		Nonce:       req.Nonce,
-		ServerNonce: serverNonce,
-		ServerPublicKeyFingerprints: []int64{
-			key.Fingerprint(),
-		},
-	}); err != nil {
-		return dhExchangeResult{}, err
+	if connState == nil {
+		connState = &connDHState{}
 	}
-
-	var dhParams dhReqOrDH
-	if err := readDHUnencrypted(dhCtx, conn, b, &dhParams); err != nil {
-		return dhExchangeResult{}, err
+	if connState.states == nil {
+		connState.states = make(map[bin.Int128]*dhPendingState, maxDHConcurrentNonces)
 	}
-	switch dhParams.Type {
-	case mt.ReqPqRequestTypeID, mt.ReqPqMultiRequestTypeID:
-		retries++
-		if retries > maxDHResPQRetries || (clientIP != "" && !g.allowDHExchange(clientIP)) {
-			return dhExchangeResult{}, errors.New("dh exchange retry limit exceeded")
-		}
-		req = dhParams.Req
-		goto SendResPQ
-	}
+	states := connState.states
+	totalReqPQ := 0
+	completedAny := false
 
-	negotiatedDC := defaultDC
-	if negotiatedDC < 1 || negotiatedDC > 5 {
-		negotiatedDC = g.dcID
-	}
-	isTempKey := false
-	tempExpiresIn := 0
-
-	var innerData mt.PQInnerData
-	{
-		r, err := crypto.DecodeRSAPad(dhParams.DH.EncryptedData, key.RSA)
-		if err != nil {
-			return dhExchangeResult{}, wrapKeyNotFound(err)
-		}
-		b.ResetTo(r)
-
-		d, err := mt.DecodePQInnerData(b)
-		if err != nil {
-			return dhExchangeResult{}, err
+	for {
+		var msg dhUnencryptedMsg
+		if err := readDHUnencrypted(dhCtx, conn, b, &msg); err != nil {
+			return err
 		}
 
-		switch innerDataDC := d.(type) {
-		case *mt.PQInnerDataDC:
-			ndc := normalizeClientDC(innerDataDC.DC)
-			if ndc == 0 {
-				return dhExchangeResult{}, &exchange.ServerExchangeError{
-					Code: codec.CodeWrongDC,
-					Err:  fmt.Errorf("wrong DC ID: %d", innerDataDC.DC),
-				}
+		now := time.Now()
+		connState.pruneExpired(now)
+
+		switch msg.Type {
+		case mt.ReqPqRequestTypeID, mt.ReqPqMultiRequestTypeID:
+			totalReqPQ++
+			connState.unprogressedReqPQ++
+			connState.lastReqPQAt = now
+			if totalReqPQ > maxDHTotalReqPQPerBatch || connState.unprogressedReqPQ > maxDHConcurrentNonces {
+				return errors.New("dh exchange retry limit exceeded")
 			}
-			negotiatedDC = ndc
-		case *mt.PQInnerDataTempDC:
-			ndc := normalizeClientDC(innerDataDC.DC)
-			if ndc == 0 {
-				return dhExchangeResult{}, &exchange.ServerExchangeError{
-					Code: codec.CodeWrongDC,
-					Err:  fmt.Errorf("wrong temp DC ID: %d", innerDataDC.DC),
-				}
+			// If handleRawConn pre-charged the first req_pq, skip double-charging it; charge every other req_pq.
+			needCharge := !(firstReqPQPreCharged && totalReqPQ == 1)
+			if needCharge && clientIP != "" && !g.allowDHExchange(clientIP) {
+				return errDHRateLimitExceeded
 			}
-			negotiatedDC = ndc
-			isTempKey = true
-			tempExpiresIn = innerDataDC.ExpiresIn
+			st, exists := states[msg.Req.Nonce]
+			if exists {
+				st.retries++
+				if st.retries > maxDHResPQRetries {
+					return errors.New("dh exchange retry limit exceeded")
+				}
+				st.createdAt = now
+				st.stage = dhStageWaitReqDH
+			} else {
+				if len(states) >= maxDHConcurrentNonces {
+					return errors.New("dh exchange retry limit exceeded")
+				}
+				serverNonce, err := crypto.RandInt128(rand.Reader)
+				if err != nil {
+					return fmt.Errorf("generate server nonce: %w", err)
+				}
+				st = &dhPendingState{
+					nonce:       msg.Req.Nonce,
+					serverNonce: serverNonce,
+					stage:       dhStageWaitReqDH,
+					createdAt:   now,
+				}
+				states[msg.Req.Nonce] = st
+			}
+			if err := writeDHUnencrypted(dhCtx, conn, b, &mt.ResPQ{
+				Pq:          pq.Bytes(),
+				Nonce:       st.nonce,
+				ServerNonce: st.serverNonce,
+				ServerPublicKeyFingerprints: []int64{
+					key.Fingerprint(),
+				},
+			}); err != nil {
+				return err
+			}
+
+		case mt.ReqDHParamsRequestTypeID:
+			st, exists := states[msg.DH.Nonce]
+			if !exists || st.stage != dhStageWaitReqDH || msg.DH.ServerNonce != st.serverNonce {
+				return wrapKeyNotFound(errors.New("pq_inner_data nonce/server_nonce mismatch"))
+			}
+
+			negotiatedDC := defaultDC
+			if negotiatedDC < 1 || negotiatedDC > 5 {
+				negotiatedDC = g.dcID
+			}
+			isTempKey := false
+			tempExpiresIn := 0
+
+			r, err := crypto.DecodeRSAPad(msg.DH.EncryptedData, key.RSA)
+			if err != nil {
+				return wrapKeyNotFound(err)
+			}
+			b.ResetTo(r)
+
+			d, err := mt.DecodePQInnerData(b)
+			if err != nil {
+				return err
+			}
+			switch innerDataDC := d.(type) {
+			case *mt.PQInnerDataDC:
+				ndc := normalizeClientDC(innerDataDC.DC)
+				if ndc == 0 {
+					return &exchange.ServerExchangeError{
+						Code: codec.CodeWrongDC,
+						Err:  fmt.Errorf("wrong DC ID: %d", innerDataDC.DC),
+					}
+				}
+				negotiatedDC = ndc
+			case *mt.PQInnerDataTempDC:
+				ndc := normalizeClientDC(innerDataDC.DC)
+				if ndc == 0 {
+					return &exchange.ServerExchangeError{
+						Code: codec.CodeWrongDC,
+						Err:  fmt.Errorf("wrong temp DC ID: %d", innerDataDC.DC),
+					}
+				}
+				negotiatedDC = ndc
+				isTempKey = true
+				tempExpiresIn = innerDataDC.ExpiresIn
+			}
+			if d.GetNonce() != st.nonce || d.GetServerNonce() != st.serverNonce {
+				return wrapKeyNotFound(errors.New("pq_inner_data nonce/server_nonce mismatch"))
+			}
+
+			dhG := 3
+			a, ga, err := generateDHGA(dhG, dhOfficialPrime)
+			if err != nil {
+				return fmt.Errorf("generate g_a: %w", err)
+			}
+			data := mt.ServerDHInnerData{
+				Nonce:       st.nonce,
+				ServerNonce: st.serverNonce,
+				G:           dhG,
+				GA:          ga.Bytes(),
+				DhPrime:     dhOfficialPrime.Bytes(),
+				ServerTime:  int(clock.System.Now().Unix()),
+			}
+			b.Reset()
+			if err := data.Encode(b); err != nil {
+				return err
+			}
+
+			newNonce := d.GetNewNonce()
+			aesKey, aesIV := crypto.TempAESKeys(newNonce.BigInt(), st.serverNonce.BigInt())
+			answer, err := crypto.EncryptExchangeAnswer(rand.Reader, b.Raw(), aesKey, aesIV)
+			if err != nil {
+				return err
+			}
+
+			st.newNonce = newNonce
+			st.negotiatedDC = negotiatedDC
+			st.isTemp = isTempKey
+			st.expiresIn = tempExpiresIn
+			st.a = a
+			st.aesKey = aesKey
+			st.aesIV = aesIV
+			st.stage = dhStageWaitSetClient
+			connState.unprogressedReqPQ = 0
+
+			if err := writeDHUnencrypted(dhCtx, conn, b, &mt.ServerDHParamsOk{
+				Nonce:           st.nonce,
+				ServerNonce:     st.serverNonce,
+				EncryptedAnswer: answer,
+			}); err != nil {
+				return err
+			}
+
+		case mt.SetClientDHParamsRequestTypeID:
+			st, exists := states[msg.Client.Nonce]
+			if !exists || st.stage != dhStageWaitSetClient || msg.Client.ServerNonce != st.serverNonce {
+				return wrapKeyNotFound(errors.New("client_dh_inner_data nonce/server_nonce mismatch"))
+			}
+
+			decrypted, err := crypto.DecryptExchangeAnswer(msg.Client.EncryptedData, st.aesKey, st.aesIV)
+			if err != nil {
+				return wrapKeyNotFound(fmt.Errorf("decrypt exchange answer: %w", err))
+			}
+			b.ResetTo(decrypted)
+
+			var clientInnerData mt.ClientDHInnerData
+			if err := clientInnerData.Decode(b); err != nil {
+				return wrapKeyNotFound(err)
+			}
+			if clientInnerData.Nonce != st.nonce || clientInnerData.ServerNonce != st.serverNonce {
+				return wrapKeyNotFound(errors.New("client_dh_inner_data nonce/server_nonce mismatch"))
+			}
+
+			gB := new(big.Int).SetBytes(clientInnerData.GB)
+			if !isSafeDHPublicValue(gB, dhOfficialPrime) {
+				return wrapKeyNotFound(errors.New("unsafe g_b outside MTProto DH security range"))
+			}
+			var authKey crypto.Key
+			if !crypto.FillBytes(new(big.Int).Exp(gB, st.a, dhOfficialPrime), authKey[:]) {
+				return wrapKeyNotFound(errors.New("auth_key is too big"))
+			}
+
+			if err := writeDHUnencrypted(dhCtx, conn, b, &mt.DhGenOk{
+				Nonce:         st.nonce,
+				ServerNonce:   st.serverNonce,
+				NewNonceHash1: crypto.NonceHash1(st.newNonce, authKey),
+			}); err != nil {
+				return err
+			}
+
+			res := dhExchangeResult{
+				Key:          authKey.WithID(),
+				ServerSalt:   crypto.ServerSalt(st.newNonce, st.serverNonce),
+				NegotiatedDC: st.negotiatedDC,
+				IsTemp:       st.isTemp,
+				ExpiresIn:    st.expiresIn,
+			}
+			delete(states, st.nonce)
+			completedAny = true
+			connState.unprogressedReqPQ = 0
+			if onKey != nil {
+				onKey(res)
+			}
+			if len(states) == 0 {
+				return nil
+			}
+
+		default:
+			if completedAny && len(states) == 0 {
+				return nil
+			}
+			return bin.NewUnexpectedID(msg.Type)
 		}
-
-		innerData = mt.PQInnerData{
-			Pq:          d.GetPq(),
-			P:           d.GetP(),
-			Q:           d.GetQ(),
-			Nonce:       d.GetNonce(),
-			ServerNonce: d.GetServerNonce(),
-			NewNonce:    d.GetNewNonce(),
-		}
-		if innerData.Nonce != req.Nonce || innerData.ServerNonce != serverNonce {
-			return dhExchangeResult{}, wrapKeyNotFound(errors.New("pq_inner_data nonce/server_nonce mismatch"))
-		}
 	}
-
-	dhG := 3
-	a, ga, err := generateDHGA(dhG, dhOfficialPrime)
-	if err != nil {
-		return dhExchangeResult{}, fmt.Errorf("generate g_a: %w", err)
-	}
-
-	data := mt.ServerDHInnerData{
-		Nonce:       req.Nonce,
-		ServerNonce: serverNonce,
-		G:           dhG,
-		GA:          ga.Bytes(),
-		DhPrime:     dhOfficialPrime.Bytes(),
-		ServerTime:  int(clock.System.Now().Unix()),
-	}
-	b.Reset()
-	if err := data.Encode(b); err != nil {
-		return dhExchangeResult{}, err
-	}
-
-	aesKey, aesIV := crypto.TempAESKeys(innerData.NewNonce.BigInt(), serverNonce.BigInt())
-	answer, err := crypto.EncryptExchangeAnswer(rand.Reader, b.Raw(), aesKey, aesIV)
-	if err != nil {
-		return dhExchangeResult{}, err
-	}
-
-	if err := writeDHUnencrypted(dhCtx, conn, b, &mt.ServerDHParamsOk{
-		Nonce:           req.Nonce,
-		ServerNonce:     serverNonce,
-		EncryptedAnswer: answer,
-	}); err != nil {
-		return dhExchangeResult{}, err
-	}
-
-	var nextMsg dhReqOrSetClient
-	if err := readDHUnencrypted(dhCtx, conn, b, &nextMsg); err != nil {
-		return dhExchangeResult{}, err
-	}
-	switch nextMsg.Type {
-	case mt.ReqPqRequestTypeID, mt.ReqPqMultiRequestTypeID:
-		retries++
-		if retries > maxDHResPQRetries || (clientIP != "" && !g.allowDHExchange(clientIP)) {
-			return dhExchangeResult{}, errors.New("dh exchange retry limit exceeded")
-		}
-		req = nextMsg.Req
-		goto SendResPQ
-	}
-
-	decrypted, err := crypto.DecryptExchangeAnswer(nextMsg.Client.EncryptedData, aesKey, aesIV)
-	if err != nil {
-		return dhExchangeResult{}, wrapKeyNotFound(fmt.Errorf("decrypt exchange answer: %w", err))
-	}
-	b.ResetTo(decrypted)
-
-	var clientInnerData mt.ClientDHInnerData
-	if err := clientInnerData.Decode(b); err != nil {
-		return dhExchangeResult{}, wrapKeyNotFound(err)
-	}
-	if clientInnerData.Nonce != req.Nonce || clientInnerData.ServerNonce != serverNonce {
-		return dhExchangeResult{}, wrapKeyNotFound(errors.New("client_dh_inner_data nonce/server_nonce mismatch"))
-	}
-
-	gB := new(big.Int).SetBytes(clientInnerData.GB)
-	if !isSafeDHPublicValue(gB, dhOfficialPrime) {
-		return dhExchangeResult{}, wrapKeyNotFound(errors.New("unsafe g_b outside MTProto DH security range"))
-	}
-	var authKey crypto.Key
-	if !crypto.FillBytes(new(big.Int).Exp(gB, a, dhOfficialPrime), authKey[:]) {
-		return dhExchangeResult{}, wrapKeyNotFound(errors.New("auth_key is too big"))
-	}
-
-	if err := writeDHUnencrypted(dhCtx, conn, b, &mt.DhGenOk{
-		Nonce:         req.Nonce,
-		ServerNonce:   serverNonce,
-		NewNonceHash1: crypto.NonceHash1(innerData.NewNonce, authKey),
-	}); err != nil {
-		return dhExchangeResult{}, err
-	}
-
-	return dhExchangeResult{
-		Key:          authKey.WithID(),
-		ServerSalt:   crypto.ServerSalt(innerData.NewNonce, serverNonce),
-		NegotiatedDC: negotiatedDC,
-		IsTemp:       isTempKey,
-		ExpiresIn:    tempExpiresIn,
-	}, nil
 }

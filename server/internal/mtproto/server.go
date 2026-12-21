@@ -249,6 +249,8 @@ type authKeyEntry struct {
 	PermAuthKeyID int64 // non-zero when this is a PFS temporary key bound to a permanent key
 	IsTemp        bool
 	ExpiresIn     int
+	CreatedAt     time.Time
+	bindCh        chan struct{} // closed under g.mu once temp key binds or authenticates
 	UserUID       string
 	Layer         int
 	Salt          int64
@@ -258,6 +260,13 @@ type authKeyEntry struct {
 	AppVersion    string
 	LangPack      string
 	Platform      string
+}
+
+func closeTempBindLocked(e *authKeyEntry) {
+	if e != nil && e.bindCh != nil {
+		close(e.bindCh)
+		e.bindCh = nil
+	}
 }
 
 type liveSession struct {
@@ -1129,6 +1138,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 	buffered := newBufferedConn(conn)
 	b := new(bin.Buffer)
 	unknownKeyHits := 0
+	dhState := &connDHState{}
 	for {
 		b.Reset()
 		if err := buffered.Recv(connCtx, b); err != nil {
@@ -1152,22 +1162,37 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 			if isUnencryptedMsgsAck(b.Buf) {
 				continue
 			}
-			if !g.allowDHExchange(clientIP) {
-				log.Printf("[mtproto] dh rate limit exceeded remote=%s", clientIP)
-				return
+			preCharged := false
+			if !dhState.hasPending() {
+				if !g.allowDHExchange(clientIP) {
+					log.Printf("[mtproto] dh rate limit exceeded remote=%s", clientIP)
+					return
+				}
+				preCharged = true
 			}
-			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange (P0-D1 bounded retries & 15s timeout)
+			// Unencrypted MTProto 2.0 Diffie-Hellman + RSA-2048 key exchange (P0-D1 bounded retries & 15s timeout,
+			// supporting Android tgnet pipelined multi-nonce Perm + Temp + MediaTemp handshakes).
 			connDC := conn.dcID
 			if connDC <= 0 {
 				connDC = g.dcID
 			}
 			buffered.push(b.Copy())
-			res, err := g.runServerDHExchangeForIP(connCtx, buffered, connDC, clientIP)
+			err := g.runServerDHExchangeBatchForIP(connCtx, buffered, connDC, clientIP, dhState, preCharged, func(res dhExchangeResult) {
+				if conn.dcID <= 0 && res.NegotiatedDC >= 1 && res.NegotiatedDC <= 5 {
+					conn.dcID = res.NegotiatedDC
+				}
+				entry := g.saveAuthKeyWithMeta(connCtx, res.Key, res.ServerSalt, res.IsTemp, res.ExpiresIn)
+				log.Printf("[mtproto] dh ok remote=%s proto=%s dc=%d key=%d is_temp=%v", conn.RemoteAddr(), protoName, res.NegotiatedDC, entry.KeyID64, entry.IsTemp)
+			})
 			if err != nil {
 				var unexp *exchange.UnexpectedEncryptedError
 				if errors.As(err, &unexp) {
 					buffered.push(unexp.Frame)
 					continue
+				}
+				if errors.Is(err, errDHRateLimitExceeded) {
+					log.Printf("[mtproto] dh rate limit exceeded remote=%s", clientIP)
+					return
 				}
 				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || connCtx.Err() != nil {
 					return
@@ -1190,11 +1215,6 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 				}
 				return
 			}
-			if conn.dcID <= 0 && res.NegotiatedDC >= 1 && res.NegotiatedDC <= 5 {
-				conn.dcID = res.NegotiatedDC
-			}
-			entry := g.saveAuthKeyWithMeta(connCtx, res.Key, res.ServerSalt, res.IsTemp, res.ExpiresIn)
-			log.Printf("[mtproto] dh ok remote=%s proto=%s dc=%d key=%d is_temp=%v", conn.RemoteAddr(), protoName, res.NegotiatedDC, entry.KeyID64, entry.IsTemp)
 			continue
 		}
 
@@ -1431,8 +1451,12 @@ func (g *Gateway) saveAuthKeyWithMeta(_ context.Context, k crypto.AuthKey, salt 
 		KeyID64:   id64,
 		IsTemp:    isTemp,
 		ExpiresIn: expiresIn,
+		CreatedAt: time.Now(),
 		Layer:     tg.Layer,
 		Salt:      salt,
+	}
+	if isTemp {
+		entry.bindCh = make(chan struct{})
 	}
 	g.mu.Lock()
 	if g.unboundAuthKeys == nil {
@@ -1531,6 +1555,7 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 	var inheritedUID string
 	var propagateToPermUID string
 	var persistList []*authKeyEntry
+	var syncedSessions []*liveSession
 
 	g.mu.Lock()
 	tempEntry := g.getAuthKeyReadLocked(tempKeyID)
@@ -1544,7 +1569,13 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 		}
 		g.permAuthKeys[permKeyID][tempKeyID] = struct{}{}
 	}
+	if lockedPerm := g.getAuthKeyReadLocked(permKeyID); lockedPerm != nil {
+		permEntry = lockedPerm
+	}
 	curUID := sess.getUserUID()
+	if curUID == "" && tempEntry != nil && tempEntry.UserUID != "" {
+		curUID = tempEntry.UserUID
+	}
 	if permEntry != nil {
 		if permEntry.UserUID != "" && curUID == "" {
 			inheritedUID = permEntry.UserUID
@@ -1552,22 +1583,29 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 			propagateToPermUID = curUID
 		}
 	}
+	effectiveUID := inheritedUID
+	if effectiveUID == "" {
+		effectiveUID = propagateToPermUID
+	}
+	if effectiveUID == "" && curUID != "" {
+		effectiveUID = curUID
+	}
+	if effectiveUID == "" && permEntry != nil && permEntry.UserUID != "" {
+		effectiveUID = permEntry.UserUID
+	}
+
 	if inheritedUID != "" {
-		sess.setUserUID(inheritedUID)
 		if promotedTemp := g.promoteAuthKeyLocked(tempKeyID); promotedTemp != nil {
 			promotedTemp.PermAuthKeyID = permKeyID
 			promotedTemp.UserUID = inheritedUID
 			g.indexAuthKeyLocked(promotedTemp)
 			persistList = append(persistList, promotedTemp)
+			tempEntry = promotedTemp
 		}
 		if promotedPerm := g.promoteAuthKeyLocked(permKeyID); promotedPerm != nil {
 			promotedPerm.UserUID = inheritedUID
 			g.indexAuthKeyLocked(promotedPerm)
 		}
-		if g.sessionsByUser[inheritedUID] == nil {
-			g.sessionsByUser[inheritedUID] = make(map[sessionKey]*liveSession)
-		}
-		g.sessionsByUser[inheritedUID][sess.key()] = sess
 	} else if propagateToPermUID != "" {
 		if promotedPerm := g.promoteAuthKeyLocked(permKeyID); promotedPerm != nil {
 			promotedPerm.UserUID = propagateToPermUID
@@ -1579,8 +1617,90 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 			promotedTemp.UserUID = propagateToPermUID
 			g.indexAuthKeyLocked(promotedTemp)
 			persistList = append(persistList, promotedTemp)
+			tempEntry = promotedTemp
+		}
+	} else if effectiveUID != "" {
+		if promotedTemp := g.promoteAuthKeyLocked(tempKeyID); promotedTemp != nil {
+			promotedTemp.PermAuthKeyID = permKeyID
+			if promotedTemp.UserUID == "" {
+				promotedTemp.UserUID = effectiveUID
+			}
+			g.indexAuthKeyLocked(promotedTemp)
+			persistList = append(persistList, promotedTemp)
+			tempEntry = promotedTemp
+		}
+		if promotedPerm := g.promoteAuthKeyLocked(permKeyID); promotedPerm != nil {
+			if promotedPerm.UserUID == "" {
+				promotedPerm.UserUID = effectiveUID
+			}
+			g.indexAuthKeyLocked(promotedPerm)
 		}
 	}
+
+	// Propagate effectiveUID across ALL live sessions sharing tempKeyID, permKeyID, or sibling temp keys
+	// under permKeyID (e.g. Android tgnet ConnectionTypePush/Download sharing authKeyTemp with Generic).
+	relatedKeyIDs := []int64{tempKeyID}
+	if permKeyID != tempKeyID {
+		relatedKeyIDs = append(relatedKeyIDs, permKeyID)
+	}
+	if siblings := g.permAuthKeys[permKeyID]; siblings != nil {
+		for kid := range siblings {
+			if kid != tempKeyID && kid != permKeyID {
+				relatedKeyIDs = append(relatedKeyIDs, kid)
+			}
+		}
+	}
+	seenSess := make(map[*liveSession]struct{}, 4)
+	addSynced := func(ls *liveSession) {
+		if ls == nil {
+			return
+		}
+		if _, dup := seenSess[ls]; dup {
+			return
+		}
+		seenSess[ls] = struct{}{}
+		syncedSessions = append(syncedSessions, ls)
+	}
+	addSynced(sess)
+	if effectiveUID != "" {
+		if g.sessionsByUser[effectiveUID] == nil {
+			g.sessionsByUser[effectiveUID] = make(map[sessionKey]*liveSession)
+		}
+		syncSessionUID := func(ls *liveSession) {
+			if ls == nil {
+				return
+			}
+			addSynced(ls)
+			prev := ls.getUserUID()
+			if prev != "" && prev != effectiveUID {
+				if m := g.sessionsByUser[prev]; m != nil {
+					delete(m, ls.key())
+					if len(m) == 0 {
+						delete(g.sessionsByUser, prev)
+					}
+				}
+			}
+			ls.setUserUID(effectiveUID)
+			sk := ls.key()
+			if ls == sess || g.liveSessions[sk] == ls {
+				g.sessionsByUser[effectiveUID][sk] = ls
+			}
+		}
+		syncSessionUID(sess)
+		for _, kid := range relatedKeyIDs {
+			for _, ls := range g.sessionsByAuthKey[kid] {
+				syncSessionUID(ls)
+			}
+		}
+	} else {
+		for _, kid := range relatedKeyIDs {
+			for _, ls := range g.sessionsByAuthKey[kid] {
+				addSynced(ls)
+			}
+		}
+	}
+	// Wake any sibling liveSession goroutine waiting in requireAuth for this temp key to bind.
+	closeTempBindLocked(tempEntry)
 	g.mu.Unlock()
 
 	if g.store != nil {
@@ -1588,10 +1708,12 @@ func (g *Gateway) linkTempToPermKey(ctx context.Context, sess *liveSession, perm
 			g.persistBoundAuthKey(ctx, pe)
 		}
 	}
-	// Restore canonical DB session ID for this permanent auth key if it exists in store.
+	// Restore canonical DB session ID for this permanent auth key across sess + all sibling sessions.
 	if sid := mtSessionIDForPermKey(permKeyID); sid != "" && g.store != nil {
 		if dbSess, err := g.store.GetSessionByID(ctx, sid); err == nil && dbSess != nil {
-			sess.setDBSessionID(sid)
+			for _, ls := range syncedSessions {
+				ls.setDBSessionID(sid)
+			}
 		}
 	}
 }
@@ -1637,6 +1759,7 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 			g.indexAuthKeyLocked(entry)
 			persistEntries = append(persistEntries, entry)
 		}
+		closeTempBindLocked(entry)
 	}
 	effectivePermLocked := permKeyID
 	if effectivePermLocked == 0 {
@@ -1691,6 +1814,7 @@ func (g *Gateway) bindSessionUser(ctx context.Context, sess *liveSession, uid st
 					g.indexAuthKeyLocked(ke)
 					persistEntries = append(persistEntries, ke)
 				}
+				closeTempBindLocked(ke)
 			}
 		}
 	}
@@ -3152,16 +3276,115 @@ func (g *Gateway) requireAuth(r *reqCtx) (*models.User, error) {
 		return nil, tgerr.New(401, "SESSION_REVOKED")
 	}
 
-	// 2. Check bound UID; distinguish unbound PFS temp key (AUTH_KEY_PERM_EMPTY) from unregistered key!
+	// 2. Check bound UID; lazily inherit from authKeyEntry / permEntry and wait briefly (<=400ms)
+	// on freshly negotiated (<2s) unbound PFS temp keys so concurrent sessions sharing authKeyTemp
+	// don't race ahead of auth.bindTempAuthKey and trigger 401 AUTH_KEY_PERM_EMPTY destroy loops.
 	uid := r.session.getUserUID()
 	if uid == "" {
-		g.mu.RLock()
-		entry := g.getAuthKeyReadLocked(r.session.AuthKeyID64)
-		g.mu.RUnlock()
-		if entry != nil && entry.IsTemp && entry.PermAuthKeyID == 0 {
-			return nil, tgerr.New(401, "AUTH_KEY_PERM_EMPTY")
+		tryResolveUID := func() (resolved string, bindCh chan struct{}, isUnboundTemp bool, shouldWait bool) {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if cur := r.session.getUserUID(); cur != "" {
+				return cur, nil, false, false
+			}
+			entry := g.getAuthKeyReadLocked(r.session.AuthKeyID64)
+			if entry == nil {
+				return "", nil, false, false
+			}
+			resolved = entry.UserUID
+			if resolved == "" && entry.PermAuthKeyID != 0 {
+				if pe := g.getAuthKeyReadLocked(entry.PermAuthKeyID); pe != nil && pe.UserUID != "" {
+					resolved = pe.UserUID
+					entry.UserUID = resolved
+				}
+			}
+			if resolved != "" {
+				r.session.setUserUID(resolved)
+				sk := r.session.key()
+				if g.liveSessions[sk] == r.session {
+					if g.sessionsByUser[resolved] == nil {
+						g.sessionsByUser[resolved] = make(map[sessionKey]*liveSession)
+					}
+					g.sessionsByUser[resolved][sk] = r.session
+				}
+				return resolved, nil, false, false
+			}
+			if entry.IsTemp && entry.PermAuthKeyID == 0 {
+				fresh := !entry.CreatedAt.IsZero() && time.Since(entry.CreatedAt) < 2*time.Second
+				return "", entry.bindCh, true, fresh
+			}
+			return "", nil, false, false
 		}
-		return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+
+		resolved, bindCh, isUnboundTemp, shouldWait := tryResolveUID()
+		if resolved == "" && shouldWait {
+			const maxTempBindWait = 400 * time.Millisecond
+			if bindCh != nil {
+				timer := time.NewTimer(maxTempBindWait)
+				if r.ctx != nil {
+					select {
+					case <-bindCh:
+					case <-timer.C:
+					case <-r.ctx.Done():
+						timer.Stop()
+						return nil, errRequestCanceled
+					}
+				} else {
+					select {
+					case <-bindCh:
+					case <-timer.C:
+					}
+				}
+				timer.Stop()
+			} else {
+				deadline := time.Now().Add(maxTempBindWait)
+				ticker := time.NewTicker(20 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if r.ctx != nil {
+						select {
+						case <-ticker.C:
+						case <-r.ctx.Done():
+							ticker.Stop()
+							return nil, errRequestCanceled
+						}
+					} else {
+						<-ticker.C
+					}
+					resolved, _, isUnboundTemp, _ = tryResolveUID()
+					if resolved != "" || !isUnboundTemp {
+						break
+					}
+				}
+				ticker.Stop()
+			}
+			if resolved == "" {
+				resolved, _, isUnboundTemp, _ = tryResolveUID()
+			}
+		}
+		if resolved == "" {
+			if isUnboundTemp {
+				return nil, tgerr.New(401, "AUTH_KEY_PERM_EMPTY")
+			}
+			return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		}
+		uid = resolved
+		permID = g.permKeyForAuthKey(r.session.AuthKeyID64)
+		_, _, _, _, _, _, dbSid = r.session.getClientMeta()
+		if dbSid == "" && permID != 0 && g.store != nil {
+			if sid := mtSessionIDForPermKey(permID); sid != "" {
+				qctx := r.ctx
+				if qctx == nil {
+					qctx = context.Background()
+				}
+				if dbSess, err := g.store.GetSessionByID(qctx, sid); err == nil && dbSess != nil {
+					r.session.setDBSessionID(sid)
+					dbSid = sid
+				}
+			}
+		}
+		if g.isRevokedInMemory(permID, r.session.AuthKeyID64, dbSid) {
+			return nil, tgerr.New(401, "SESSION_REVOKED")
+		}
 	}
 
 	// 3. Round 20: Short-TTL (5s) positive auth cache eliminates 2x PG queries per saveBigFilePart.

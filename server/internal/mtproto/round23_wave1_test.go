@@ -2,8 +2,12 @@ package mtproto
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,9 +18,12 @@ import (
 	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
+	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 func TestRound23MTProtoP0SearchChannelDiffTTLStickersAndLangpack(t *testing.T) {
@@ -510,4 +517,386 @@ func TestRound23AndroidColdBootDHLimitLegacyRegisterDeviceAndContainer(t *testin
 		}
 	}
 }
+
+func TestRound23MTProtoPipelined3WayDHExchange(t *testing.T) {
+	gw, _, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	// Use real local TCP loopback so 3 pipelined frames buffer cleanly just like Android tgnet beginHandshake(HandshakeTypeAll).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		gw.HandleRawConn(srvCtx, conn)
+	}()
+
+	clientRaw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientRaw.Close()
+	if _, err := clientRaw.Write(codec.IntermediateClientStart[:]); err != nil {
+		t.Fatalf("write intermediate header: %v", err)
+	}
+	clientMC := newMTConn(clientRaw, clientRaw, clientRaw, serverIntermediateCodec{})
+
+	readUnenc := func(out bin.Decoder) {
+		t.Helper()
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rcancel()
+		b := &bin.Buffer{}
+		if err := clientMC.Recv(rctx, b); err != nil {
+			t.Fatalf("client Recv failed: %v", err)
+		}
+		var umsg proto.UnencryptedMessage
+		if err := umsg.Decode(b); err != nil {
+			t.Fatalf("decode UnencryptedMessage: %v", err)
+		}
+		b.ResetTo(umsg.MessageData)
+		if err := out.Decode(b); err != nil {
+			t.Fatalf("decode payload %T: %v", out, err)
+		}
+	}
+
+	type hs struct {
+		name        string
+		dc          int
+		isTemp      bool
+		expiresIn   int
+		nonce       bin.Int128
+		serverNonce bin.Int128
+		newNonce    bin.Int256
+		pqBytes     []byte
+		aesKey      []byte
+		aesIV       []byte
+		authKey     crypto.AuthKey
+	}
+	handshakes := []*hs{
+		{name: "Perm", dc: 1, isTemp: false},
+		{name: "Temp", dc: 1, isTemp: true, expiresIn: 86400},
+		{name: "MediaTemp", dc: -1, isTemp: true, expiresIn: 86400},
+	}
+	byNonce := make(map[bin.Int128]*hs, len(handshakes))
+	for i, h := range handshakes {
+		_, _ = rand.Read(h.nonce[:])
+		h.nonce[0] = byte(0xA0 + i)
+		_, _ = rand.Read(h.newNonce[:])
+		byNonce[h.nonce] = h
+	}
+
+	// Step 1: Pipeline ALL 3 req_pq_multi back-to-back BEFORE reading any ResPQ!
+	for _, h := range handshakes {
+		if err := writeIntermediateUnencrypted(t, clientMC, &mt.ReqPqMultiRequest{Nonce: h.nonce}); err != nil {
+			t.Fatalf("send req_pq_multi (%s): %v", h.name, err)
+		}
+	}
+	for i := 0; i < len(handshakes); i++ {
+		var res mt.ResPQ
+		readUnenc(&res)
+		h, ok := byNonce[res.Nonce]
+		if !ok {
+			t.Fatalf("unexpected ResPQ nonce %x", res.Nonce)
+		}
+		h.serverNonce = res.ServerNonce
+		h.pqBytes = append([]byte(nil), res.Pq...)
+	}
+
+	// Factor fixed PQ = 0x17ED48941A08F981 = 0x494C553B * 0x53911073
+	pVal := big.NewInt(0x494C553B)
+	qVal := big.NewInt(0x53911073)
+	if new(big.Int).Mul(pVal, qVal).Cmp(big.NewInt(0x17ED48941A08F981)) != 0 {
+		t.Fatalf("invalid test pq factors")
+	}
+
+	// Step 2: Send all 3 req_DH_params in interleaved order (MediaTemp, Perm, Temp)
+	reqDHOrder := []*hs{handshakes[2], handshakes[0], handshakes[1]}
+	for _, h := range reqDHOrder {
+		innerBuf := &bin.Buffer{}
+		if h.isTemp {
+			if err := (&mt.PQInnerDataTempDC{
+				Pq:          h.pqBytes,
+				P:           pVal.Bytes(),
+				Q:           qVal.Bytes(),
+				Nonce:       h.nonce,
+				ServerNonce: h.serverNonce,
+				NewNonce:    h.newNonce,
+				DC:          h.dc,
+				ExpiresIn:   h.expiresIn,
+			}).Encode(innerBuf); err != nil {
+				t.Fatalf("encode PQInnerDataTempDC (%s): %v", h.name, err)
+			}
+		} else {
+			if err := (&mt.PQInnerDataDC{
+				Pq:          h.pqBytes,
+				P:           pVal.Bytes(),
+				Q:           qVal.Bytes(),
+				Nonce:       h.nonce,
+				ServerNonce: h.serverNonce,
+				NewNonce:    h.newNonce,
+				DC:          h.dc,
+			}).Encode(innerBuf); err != nil {
+				t.Fatalf("encode PQInnerDataDC (%s): %v", h.name, err)
+			}
+		}
+		encRSA, err := crypto.RSAPad(innerBuf.Raw(), &gw.rsaKey.PublicKey, rand.Reader)
+		if err != nil {
+			t.Fatalf("RSAPad (%s): %v", h.name, err)
+		}
+		if err := writeIntermediateUnencrypted(t, clientMC, &mt.ReqDHParamsRequest{
+			Nonce:                h.nonce,
+			ServerNonce:          h.serverNonce,
+			P:                    pVal.Bytes(),
+			Q:                    qVal.Bytes(),
+			PublicKeyFingerprint: crypto.RSAFingerprint(&gw.rsaKey.PublicKey),
+			EncryptedData:        encRSA,
+		}); err != nil {
+			t.Fatalf("send req_DH_params (%s): %v", h.name, err)
+		}
+	}
+
+	// Read all 3 ServerDHParamsOk and prepare client DH replies
+	clientReplies := make(map[*hs]*mt.SetClientDHParamsRequest, len(handshakes))
+	for i := 0; i < len(handshakes); i++ {
+		var okResp mt.ServerDHParamsOk
+		readUnenc(&okResp)
+		h, ok := byNonce[okResp.Nonce]
+		if !ok || okResp.ServerNonce != h.serverNonce {
+			t.Fatalf("unexpected ServerDHParamsOk nonce/server_nonce")
+		}
+		h.aesKey, h.aesIV = crypto.TempAESKeys(h.newNonce.BigInt(), h.serverNonce.BigInt())
+		plain, err := crypto.DecryptExchangeAnswer(okResp.EncryptedAnswer, h.aesKey, h.aesIV)
+		if err != nil {
+			t.Fatalf("decrypt ServerDHParamsOk (%s): %v", h.name, err)
+		}
+		var inner mt.ServerDHInnerData
+		if err := inner.Decode(&bin.Buffer{Buf: plain}); err != nil {
+			t.Fatalf("decode ServerDHInnerData (%s): %v", h.name, err)
+		}
+		dhPrime := new(big.Int).SetBytes(inner.DhPrime)
+		gA := new(big.Int).SetBytes(inner.GA)
+		bPriv, gB, err := generateDHGA(inner.G, dhPrime)
+		if err != nil {
+			t.Fatalf("generateDHGA (%s): %v", h.name, err)
+		}
+		var rawAuth crypto.Key
+		if !crypto.FillBytes(new(big.Int).Exp(gA, bPriv, dhPrime), rawAuth[:]) {
+			t.Fatalf("FillBytes authKey (%s)", h.name)
+		}
+		h.authKey = rawAuth.WithID()
+
+		cInner := &bin.Buffer{}
+		if err := (&mt.ClientDHInnerData{
+			Nonce:       h.nonce,
+			ServerNonce: h.serverNonce,
+			RetryID:     0,
+			GB:          gB.Bytes(),
+		}).Encode(cInner); err != nil {
+			t.Fatalf("encode ClientDHInnerData (%s): %v", h.name, err)
+		}
+		encClient, err := crypto.EncryptExchangeAnswer(rand.Reader, cInner.Raw(), h.aesKey, h.aesIV)
+		if err != nil {
+			t.Fatalf("EncryptExchangeAnswer (%s): %v", h.name, err)
+		}
+		clientReplies[h] = &mt.SetClientDHParamsRequest{
+			Nonce:         h.nonce,
+			ServerNonce:   h.serverNonce,
+			EncryptedData: encClient,
+		}
+	}
+
+	// Step 3: Send all 3 set_client_DH_params in another interleaved order (Temp, MediaTemp, Perm)
+	setOrder := []*hs{handshakes[1], handshakes[2], handshakes[0]}
+	for _, h := range setOrder {
+		if err := writeIntermediateUnencrypted(t, clientMC, clientReplies[h]); err != nil {
+			t.Fatalf("send set_client_DH_params (%s): %v", h.name, err)
+		}
+	}
+	for i := 0; i < len(handshakes); i++ {
+		var genOK mt.DhGenOk
+		readUnenc(&genOK)
+		h, ok := byNonce[genOK.Nonce]
+		if !ok || genOK.ServerNonce != h.serverNonce {
+			t.Fatalf("unexpected DhGenOk nonce/server_nonce")
+		}
+		wantHash := crypto.NonceHash1(h.newNonce, h.authKey.Value)
+		if genOK.NewNonceHash1 != wantHash {
+			t.Fatalf("DhGenOk (%s) NewNonceHash1 mismatch", h.name)
+		}
+	}
+
+	_ = clientRaw.Close()
+	select {
+	case <-srvDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("HandleRawConn did not exit cleanly after 3-way pipelined DH")
+	}
+
+	// Verify ALL 3 keys (Perm + Temp + MediaTemp) were persisted into Gateway with exact IsTemp flags!
+	ctx := context.Background()
+	for _, h := range handshakes {
+		id64 := int64(binary.LittleEndian.Uint64(h.authKey.ID[:]))
+		entry, ok, lerr := gw.lookupAuthKey(ctx, id64)
+		if lerr != nil || !ok || entry == nil {
+			t.Fatalf("pipelined DH key %s (id=%d) missing from gateway: ok=%v err=%v", h.name, id64, ok, lerr)
+		}
+		if entry.IsTemp != h.isTemp {
+			t.Fatalf("pipelined DH key %s IsTemp=%v, want %v", h.name, entry.IsTemp, h.isTemp)
+		}
+	}
+}
+
+func TestRound23MTProtoSameTempKeyDualSessionBindRace(t *testing.T) {
+	gw, _, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. Authenticated permanent key (with recorded DB session)
+	sPerm, u1 := signInTestSession(t, gw, 99291, "test01", "Test123456!")
+	permEntry, ok, err := gw.lookupAuthKey(ctx, sPerm.AuthKeyID64)
+	if err != nil || !ok || permEntry == nil {
+		t.Fatalf("lookup perm key failed: ok=%v err=%v", ok, err)
+	}
+	_, _, _, _, _, _, wantDBSid := sPerm.getClientMeta()
+	if wantDBSid == "" {
+		t.Fatalf("expected non-empty dbSid on signed-in perm session")
+	}
+
+	// 2. Fresh PFS temp key shared by TWO distinct liveSessions: S1 (Generic) and S2 (Push/Download)
+	var rawTemp crypto.Key
+	_, _ = rand.Read(rawTemp[:])
+	entryTemp := gw.saveAuthKeyWithMeta(ctx, rawTemp.WithID(), 0, true, int(time.Now().Add(time.Hour).Unix()))
+	sGeneric, _ := gw.ensureLiveSession(77001, entryTemp, nil)
+	sPush, _ := gw.ensureLiveSession(77002, entryTemp, nil)
+
+	// 3. S2 races ~40ms AHEAD of S1's auth.bindTempAuthKey and calls an authenticated RPC
+	type raceResult struct {
+		res bin.Encoder
+		err error
+	}
+	raceCh := make(chan raceResult, 1)
+	go func() {
+		res, rpcErr := callRPC(t, gw, sPush, &tg.UsersGetUsersRequest{
+			ID: []tg.InputUserClass{&tg.InputUserSelf{}},
+		})
+		raceCh <- raceResult{res: res, err: rpcErr}
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// 4. S1 calls auth.bindTempAuthKey linking entryTemp -> permEntry
+	expiresAt := int(time.Now().Add(time.Hour).Unix())
+	encBind, err := crypto.EncryptBindMessage(rand.Reader, permEntry.Key, time.Now().Unix()<<32, &crypto.BindAuthKeyInner{
+		Nonce:         556677,
+		TempAuthKeyID: entryTemp.KeyID64,
+		PermAuthKeyID: permEntry.KeyID64,
+		TempSessionID: sGeneric.SessionID,
+		ExpiresAt:     expiresAt,
+	})
+	if err != nil {
+		t.Fatalf("EncryptBindMessage: %v", err)
+	}
+	bindRes, err := callRPC(t, gw, sGeneric, &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    permEntry.KeyID64,
+		Nonce:            556677,
+		ExpiresAt:        expiresAt,
+		EncryptedMessage: encBind,
+	})
+	if err != nil {
+		t.Fatalf("S1 auth.bindTempAuthKey failed: %v", err)
+	}
+	if _, ok := bindRes.(*tg.BoolTrue); !ok {
+		t.Fatalf("expected BoolTrue from auth.bindTempAuthKey, got %T", bindRes)
+	}
+
+	// 5. S2 MUST wake seamlessly, inherit UserUID + DBSessionID, and succeed WITHOUT 401 AUTH_KEY_PERM_EMPTY!
+	select {
+	case rr := <-raceCh:
+		if rr.err != nil {
+			t.Fatalf("REGRESSION: S2 racing ahead of S1 bindTempAuthKey failed (must NOT return 401 AUTH_KEY_PERM_EMPTY): %v", rr.err)
+		}
+		uv, ok := rr.res.(*tg.UserClassVector)
+		if !ok || len(uv.Elems) != 1 {
+			t.Fatalf("expected 1 self user from S2 UsersGetUsersRequest, got %T", rr.res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("S2 requireAuth timed out waiting for S1 bindTempAuthKey")
+	}
+
+	if gotUID := sPush.getUserUID(); gotUID != u1.UID {
+		t.Fatalf("expected S2 to inherit UserUID=%q, got %q", u1.UID, gotUID)
+	}
+	_, _, _, _, _, _, gotSid := sPush.getClientMeta()
+	if gotSid != wantDBSid {
+		t.Fatalf("expected S2 to inherit DBSessionID=%q, got %q", wantDBSid, gotSid)
+	}
+	gw.mu.RLock()
+	_, indexed := gw.sessionsByUser[u1.UID][sPush.key()]
+	gw.mu.RUnlock()
+	if !indexed {
+		t.Fatalf("expected S2 to be indexed in gw.sessionsByUser[%q]", u1.UID)
+	}
+
+	// 6. Negative control: an unbound temp key that NEVER calls bindTempAuthKey MUST still return 401 AUTH_KEY_PERM_EMPTY!
+	var rawUnbound crypto.Key
+	_, _ = rand.Read(rawUnbound[:])
+	entryUnbound := gw.saveAuthKeyWithMeta(ctx, rawUnbound.WithID(), 0, true, int(time.Now().Add(time.Hour).Unix()))
+	sUnbound, _ := gw.ensureLiveSession(77003, entryUnbound, nil)
+	_, unboundErr := callRPC(t, gw, sUnbound, &tg.UsersGetUsersRequest{
+		ID: []tg.InputUserClass{&tg.InputUserSelf{}},
+	})
+	if rpcErr, ok := tgerr.As(unboundErr); !ok || rpcErr.Code != 401 || rpcErr.Message != "AUTH_KEY_PERM_EMPTY" {
+		t.Fatalf("negative control: truly unbound temp key must still return 401 AUTH_KEY_PERM_EMPTY, got %v", unboundErr)
+	}
+}
+
+func TestRound23MTProtoLegacyPushRegisterDeviceType7OnUnboundTempKey(t *testing.T) {
+	gw, _, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	var rawTemp crypto.Key
+	_, _ = rand.Read(rawTemp[:])
+	entryTemp := gw.saveAuthKeyWithMeta(ctx, rawTemp.WithID(), 0, true, int(time.Now().Add(time.Hour).Unix()))
+	sPush, _ := gw.ensureLiveSession(77009, entryTemp, nil)
+
+	// 1. Legacy 0x637ea878 token_type=7 on unbound temp key MUST return BoolTrue immediately (never 401 AUTH_KEY_PERM_EMPTY)
+	start := time.Now()
+	b := &bin.Buffer{}
+	b.PutID(0x637ea878)
+	b.PutInt(7)
+	b.PutString("tgnet_push_socket_heartbeat")
+	res, err := gw.dispatchRPC(&reqCtx{ctx: ctx, session: sPush, msgID: 1, buf: b}, 0x637ea878)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("0x637ea878 token_type=7 on unbound temp key must NOT fail, got %v", err)
+	}
+	if _, ok := res.(*tg.BoolTrue); !ok {
+		t.Fatalf("expected *tg.BoolTrue, got %T", res)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("0x637ea878 token_type=7 should return immediately without waiting on requireAuth, took %v", elapsed)
+	}
+
+	// 2. Real external token_type=2 on unbound temp key MUST still enforce requireAuth -> 401 AUTH_KEY_PERM_EMPTY
+	b2 := &bin.Buffer{}
+	b2.PutID(0x637ea878)
+	b2.PutInt(2)
+	b2.PutString("real_fcm_token_must_auth")
+	_, err2 := gw.dispatchRPC(&reqCtx{ctx: ctx, session: sPush, msgID: 2, buf: b2}, 0x637ea878)
+	if rpcErr, ok := tgerr.As(err2); !ok || rpcErr.Code != 401 || rpcErr.Message != "AUTH_KEY_PERM_EMPTY" {
+		t.Fatalf("0x637ea878 token_type=2 on unbound temp key must return 401 AUTH_KEY_PERM_EMPTY, got %v", err2)
+	}
+}
+
 
