@@ -484,7 +484,7 @@ func TestRound14AntiDDoS_V7_ContainerDepthGzipAndFullCodecBombs(t *testing.T) {
 		})
 	}
 
-	// 7a. MessageContainer with 200 items (> maxContainerMessages = 64)
+	// 7a. MessageContainer with 200 items (> maxContainerMessages = 160)
 	{
 		b := &bin.Buffer{}
 		b.PutID(proto.MessageContainerTypeID)

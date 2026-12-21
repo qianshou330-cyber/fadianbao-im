@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,9 @@ import (
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/wshub"
 
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
 
@@ -409,3 +413,101 @@ func TestRound23MTProtoP0SearchChannelDiffTTLStickersAndLangpack(t *testing.T) {
 		t.Fatalf("P0 fetchMessagesByInputIDs (messages.getMessages) missing valid visible_token_mt: %v", mGot)
 	}
 }
+
+func TestRound23AndroidColdBootDHLimitLegacyRegisterDeviceAndContainer(t *testing.T) {
+	gw, st, _, _, _, _, cleanup := newTestGateway(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	s1, u1 := signInTestSession(t, gw, 99288, "test01", "Test123456!")
+
+	// 1. Legacy Android tgnet ConnectionTypePush account.registerDevice#637ea878 (token_type=7 internal push socket) -> BoolTrue, no DB bloat
+	{
+		b := &bin.Buffer{}
+		b.PutID(0x637ea878)
+		b.PutInt(7)
+		b.PutString("ephemeral_push_session_7")
+		res, err := gw.dispatchRPC(&reqCtx{ctx: ctx, session: s1, msgID: 1, buf: b}, 0x637ea878)
+		if err != nil {
+			t.Fatalf("legacy account.registerDevice#637ea878 (type=7) failed: %v", err)
+		}
+		if _, ok := res.(*tg.BoolTrue); !ok {
+			t.Fatalf("expected *tg.BoolTrue, got %T", res)
+		}
+		toks, _ := st.ListPushDeviceTokens(ctx, u1.UID)
+		for _, tk := range toks {
+			if tk.TokenType == 7 {
+				t.Fatalf("ephemeral internal push token_type=7 should not be persisted: %+v", tk)
+			}
+		}
+	}
+
+	// 2. Legacy account.registerDevice#637ea878 with real FCM token_type=2 -> BoolTrue and persisted
+	{
+		b := &bin.Buffer{}
+		b.PutID(0x637ea878)
+		b.PutInt(2)
+		b.PutString("fcm_legacy_android_tok_r23")
+		res, err := gw.dispatchRPC(&reqCtx{ctx: ctx, session: s1, msgID: 2, buf: b}, 0x637ea878)
+		if err != nil {
+			t.Fatalf("legacy account.registerDevice#637ea878 (type=2) failed: %v", err)
+		}
+		if _, ok := res.(*tg.BoolTrue); !ok {
+			t.Fatalf("expected *tg.BoolTrue, got %T", res)
+		}
+		toks, _ := st.ListPushDeviceTokens(ctx, u1.UID)
+		found := false
+		for _, tk := range toks {
+			if tk.TokenType == 2 && tk.Token == "fcm_legacy_android_tok_r23" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected legacy type=2 push token to be persisted, got %+v", toks)
+		}
+	}
+
+	// 3. Single IP 60 consecutive DH handshakes (Android cold-boot + NAT) MUST NOT be blocked, while #241 MUST be rate-limited!
+	testIP := "198.51.100.42"
+	for i := 1; i <= 60; i++ {
+		if !gw.allowDHExchange(testIP) {
+			t.Fatalf("DH rate limit falsely rejected legitimate handshake #%d/60 on single IP", i)
+		}
+	}
+	for i := 61; i <= maxDHExchangesPerIPMin; i++ {
+		if !gw.allowDHExchange(testIP) {
+			t.Fatalf("DH rate limit rejected handshake #%d <= maxDHExchangesPerIPMin (%d)", i, maxDHExchangesPerIPMin)
+		}
+	}
+	if gw.allowDHExchange(testIP) {
+		t.Fatalf("DH rate limit failed to reject handshake #%d (> maxDHExchangesPerIPMin=%d)", maxDHExchangesPerIPMin+1, maxDHExchangesPerIPMin)
+	}
+
+	// 4. Container limit: 100 small RPCs allowed (legacy Android cold login), 200 still rejected with errEnvelopeLimitExceeded
+	{
+		b := &bin.Buffer{}
+		b.PutID(proto.MessageContainerTypeID)
+		b.PutInt(100)
+		for i := 0; i < 100; i++ {
+			inner := &bin.Buffer{}
+			_ = (&mt.PingRequest{PingID: int64(i + 1)}).Encode(inner)
+			b.PutLong(time.Now().UnixNano() + int64(i*4))
+			b.PutInt(i*2 + 1)
+			b.PutInt(len(inner.Buf))
+			b.Put(inner.Buf)
+		}
+		if err := gw.dispatchEnvelope(&reqCtx{ctx: ctx, session: s1, msgID: time.Now().UnixNano(), buf: b}); err != nil {
+			t.Fatalf("100-item MessageContainer should be allowed (<= maxContainerMessages=160), got %v", err)
+		}
+	}
+	{
+		b := &bin.Buffer{}
+		b.PutID(proto.MessageContainerTypeID)
+		b.PutInt(200)
+		if err := gw.dispatchEnvelope(&reqCtx{ctx: ctx, session: s1, msgID: time.Now().UnixNano(), buf: b}); !errors.Is(err, errEnvelopeLimitExceeded) {
+			t.Fatalf("200-item MessageContainer must still return errEnvelopeLimitExceeded, got %v", err)
+		}
+	}
+}
+

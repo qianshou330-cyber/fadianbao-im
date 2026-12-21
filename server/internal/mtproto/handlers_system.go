@@ -611,6 +611,35 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		return &tg.BoolTrue{}, true, nil
 
+	case 0x637ea878: // Legacy Android tgnet ConnectionTypePush account.registerDevice#637ea878 token_type:int token:string = Bool
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := r.buf.ConsumeID(0x637ea878); err != nil {
+			return nil, true, err
+		}
+		tokenType, err := r.buf.Int()
+		if err != nil {
+			return nil, true, err
+		}
+		token, err := r.buf.String()
+		if err != nil {
+			return nil, true, err
+		}
+		// Skip ephemeral tgnet internal push socket token_type=7 while persisting real push tokens.
+		if trimmedTok := strings.TrimSpace(token); trimmedTok != "" && tokenType != 7 && g.store != nil {
+			devModel, sysVer := r.session.getDeviceInfo()
+			_ = g.store.UpsertPushDeviceToken(r.ctx, &models.PushDeviceToken{
+				UID:           me.UID,
+				TokenType:     tokenType,
+				Token:         trimmedTok,
+				DeviceModel:   devModel,
+				SystemVersion: sysVer,
+			})
+		}
+		return &tg.BoolTrue{}, true, nil
+
 	case tg.AccountUnregisterDeviceRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {

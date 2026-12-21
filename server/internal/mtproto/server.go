@@ -51,7 +51,7 @@ const (
 	maxSessionsPerConn                = 8
 	maxLiveSessionsPerAuthKey         = 16
 	maxEnvelopeRecursionDepth         = 6
-	maxContainerMessages              = 64
+	maxContainerMessages              = 160
 	maxInvokeAfterMsgs                = 64
 	maxFrameDecompressedBytes         = 12 << 20 // 12 MiB per frame cumulative decompression cap
 	maxMediaDimsEntries               = 10000

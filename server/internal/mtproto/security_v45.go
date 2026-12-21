@@ -25,7 +25,7 @@ var errRequestCanceled = errors.New("mtproto request canceled")
 const (
 	defaultKickFlushDelay    = 350 * time.Millisecond
 	sessionTouchInterval     = 5 * time.Minute
-	maxDHExchangesPerIPMin   = 30
+	maxDHExchangesPerIPMin   = 240
 	revokedEntryTTL          = 24 * time.Hour
 	routeReloadCheckInterval = 5 * time.Second
 )
