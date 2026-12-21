@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,9 @@ import (
 	"fadianbao/server/internal/wshub"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/clock"
 	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/proto/codec"
@@ -898,5 +901,144 @@ func TestRound23MTProtoLegacyPushRegisterDeviceType7OnUnboundTempKey(t *testing.
 		t.Fatalf("0x637ea878 token_type=2 on unbound temp key must return 401 AUTH_KEY_PERM_EMPTY, got %v", err2)
 	}
 }
+
+func TestRound23MTProtoZeroSaltMediaDownloadNoBadServerSalt(t *testing.T) {
+	// 1. Pure classifier unit checks (iOS/Windows ping probes vs Android ConnectionTypeDownload RPCs).
+	encodeObj := func(enc bin.Encoder) []byte {
+		var b bin.Buffer
+		if err := enc.Encode(&b); err != nil {
+			t.Fatalf("encode %T: %v", enc, err)
+		}
+		return b.Copy()
+	}
+	if !shouldRejectZeroSaltWithBadServerSalt(encodeObj(&mt.PingRequest{PingID: 1})) {
+		t.Fatalf("bare mt.PingRequest with Salt=0 must trigger BadServerSalt for iOS/Windows time-fix")
+	}
+	if !shouldRejectZeroSaltWithBadServerSalt(encodeObj(&mt.PingDelayDisconnectRequest{PingID: 2, DisconnectDelay: 75})) {
+		t.Fatalf("bare mt.PingDelayDisconnectRequest with Salt=0 must trigger BadServerSalt")
+	}
+	pingBody := encodeObj(&mt.PingRequest{PingID: 3})
+	ackBody := encodeObj(&mt.MsgsAck{MsgIDs: []int64{1}})
+	pingAckContainer := encodeObj(&proto.MessageContainer{
+		Messages: []proto.Message{
+			{ID: 4, SeqNo: 0, Bytes: len(pingBody), Body: pingBody},
+			{ID: 8, SeqNo: 0, Bytes: len(ackBody), Body: ackBody},
+		},
+	})
+	if !shouldRejectZeroSaltWithBadServerSalt(pingAckContainer) {
+		t.Fatalf("msg_container([ping, msgs_ack]) with Salt=0 must trigger BadServerSalt")
+	}
+	mediaReq := encodeObj(&tg.InvokeWithoutUpdatesRequest{
+		Query: &tg.HelpGetConfigRequest{},
+	})
+	if shouldRejectZeroSaltWithBadServerSalt(mediaReq) {
+		t.Fatalf("invokeWithoutUpdates RPC with Salt=0 must NOT trigger BadServerSalt")
+	}
+	mixedContainer := encodeObj(&proto.MessageContainer{
+		Messages: []proto.Message{
+			{ID: 4, SeqNo: 1, Bytes: len(mediaReq), Body: mediaReq},
+			{ID: 8, SeqNo: 0, Bytes: len(ackBody), Body: ackBody},
+		},
+	})
+	if shouldRejectZeroSaltWithBadServerSalt(mixedContainer) {
+		t.Fatalf("msg_container containing RPC with Salt=0 must NOT trigger BadServerSalt")
+	}
+
+	// 2. Full wire-level TCP test: after DH, sending Salt=0 invokeWithoutUpdates(help.getConfig)
+	// (modeling Android ConnectionTypeDownload with empty mediaServerSalts) MUST receive
+	// NewSessionCreated(ServerSalt!=0) + RPC result, NEVER mt.BadServerSalt!
+	_, _, _, privKey, host, port, cleanup := newTestGateway(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	pubKeys := []exchange.PublicKey{{RSA: &privKey.PublicKey}}
+	cip := crypto.NewClientCipher(rand.Reader)
+	msgIDGen := proto.NewMessageIDGen(clock.System.Now)
+
+	conn := dialObfs2Abridged(t, addr, 2)
+	defer conn.Close()
+	dhRes, err := exchange.NewExchanger(conn, 2).
+		WithClock(clock.System).
+		WithRand(rand.Reader).
+		WithTempMode(86400).
+		Client(pubKeys).
+		Run(ctx)
+	if err != nil {
+		t.Fatalf("temp DH failed: %v", err)
+	}
+
+	// Send invokeWithoutUpdates(help.getConfig) with Salt=0 on a fresh download-like session.
+	sessID := int64(0x5152535455565758)
+	reqMsgID := msgIDGen.New(proto.MessageFromClient)
+	var out bin.Buffer
+	if err := cip.Encrypt(dhRes.AuthKey, crypto.EncryptedMessageData{
+		SessionID:              sessID,
+		Salt:                   0, // Android ConnectionTypeDownload empty mediaServerSalts
+		MessageID:              reqMsgID,
+		SeqNo:                  1,
+		MessageDataLen:         int32(len(mediaReq)),
+		MessageDataWithPadding: mediaReq,
+	}, &out); err != nil {
+		t.Fatalf("encrypt salt=0 rpc: %v", err)
+	}
+	if err := conn.Send(ctx, &out); err != nil {
+		t.Fatalf("send salt=0 rpc: %v", err)
+	}
+
+	var gotNewSessionSalt int64
+	var gotConfig bool
+	for i := 0; i < 6 && (!gotConfig || gotNewSessionSalt == 0); i++ {
+		var respBuf bin.Buffer
+		if err := conn.Recv(ctx, &respBuf); err != nil {
+			t.Fatalf("recv frame %d: %v", i, err)
+		}
+		enc := &crypto.EncryptedMessage{}
+		if err := enc.DecodeWithoutCopy(&respBuf); err != nil {
+			t.Fatalf("decode enc frame %d: %v", i, err)
+		}
+		plain, err := cip.Decrypt(dhRes.AuthKey, enc)
+		if err != nil {
+			t.Fatalf("decrypt frame %d: %v", i, err)
+		}
+		pb := &bin.Buffer{Buf: plain.Data()}
+		id, err := pb.PeekID()
+		if err != nil {
+			t.Fatalf("peek frame %d: %v", i, err)
+		}
+		switch id {
+		case mt.BadServerSaltTypeID:
+			t.Fatalf("server MUST NOT return mt.BadServerSalt for Android ConnectionTypeDownload Salt=0 RPC!")
+		case mt.NewSessionCreatedTypeID:
+			var nsc mt.NewSessionCreated
+			if err := nsc.Decode(pb); err != nil {
+				t.Fatalf("decode NewSessionCreated: %v", err)
+			}
+			gotNewSessionSalt = nsc.ServerSalt
+		case proto.ResultTypeID:
+			var res proto.Result
+			if err := res.Decode(pb); err != nil {
+				t.Fatalf("decode rpc_result: %v", err)
+			}
+			if res.RequestMessageID != reqMsgID {
+				t.Fatalf("rpc_result req_msg_id mismatch: got %d want %d", res.RequestMessageID, reqMsgID)
+			}
+			var cfg tg.Config
+			if err := cfg.Decode(&bin.Buffer{Buf: res.Result}); err != nil {
+				t.Fatalf("decode help.Config from Salt=0 RPC: %v", err)
+			}
+			gotConfig = true
+		}
+	}
+	if gotNewSessionSalt == 0 {
+		t.Fatalf("expected mt.NewSessionCreated with non-zero ServerSalt to populate mediaServerSalts")
+	}
+	if !gotConfig {
+		t.Fatalf("expected help.getConfig RPC result on Salt=0 ConnectionTypeDownload frame")
+	}
+}
+
 
 

@@ -1259,7 +1259,7 @@ func (g *Gateway) handleRawConn(ctx context.Context, raw net.Conn, trackedIP str
 		}
 		connSessions[sess.key()] = struct{}{}
 
-		if plain.Salt == 0 && sess.Salt != 0 {
+		if plain.Salt == 0 && sess.Salt != 0 && shouldRejectZeroSaltWithBadServerSalt(plain.Data()) {
 			_ = g.sendEncryptedOnConn(connCtx, sess, conn, proto.MessageServerResponse, false, &mt.BadServerSalt{
 				BadMsgID:      plain.MessageID,
 				BadMsgSeqno:   int(plain.SeqNo),
@@ -2866,6 +2866,65 @@ func (g *Gateway) sendBool(r *reqCtx, v bool) error {
 		return g.sendResult(r, &tg.BoolTrue{})
 	}
 	return g.sendResult(r, &tg.BoolFalse{})
+}
+
+// shouldRejectZeroSaltWithBadServerSalt reports whether an encrypted frame carrying Salt==0
+// is a salt-bootstrap ping probe (iOS MTProtoKit _bindMtProto time-fix ping or Windows tdesktop
+// authKeyChecked ping) that expects mt.BadServerSalt (error 48) to adopt sess.Salt.
+//
+// Android tgnet ConnectionTypeDownload (when hasMediaAddress()==false on single-edge deployments)
+// has an empty mediaServerSalts table on cold start and sends its initial media download RPC
+// (upload.getFile wrapped in invokeWithLayer/initConnection/invokeWithoutUpdates or msg_container)
+// with Salt==0. Replying mt.BadServerSalt causes tgnet to enqueue TL_get_future_salts on
+// ConnectionTypeGenericMedia (which lacks authKeyMediaTemp), livelocking HandshakeTypeTemp every
+// ~2s on Android v4.0.13+. Letting non-ping Salt==0 RPCs proceed emits mt.NewSessionCreated{ServerSalt}
+// (populating mediaServerSalts cleanly via ConnectionsManager.cpp:1525) and completes the RPC in 1 RTT.
+func shouldRejectZeroSaltWithBadServerSalt(raw []byte) bool {
+	if len(raw) < 4 {
+		return false
+	}
+	b := &bin.Buffer{Buf: raw}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	switch id {
+	case mt.PingRequestTypeID, mt.PingDelayDisconnectRequestTypeID:
+		return true
+	case proto.MessageContainerTypeID:
+		if len(raw) < 8 {
+			return false
+		}
+		cnt := int32(binary.LittleEndian.Uint32(raw[4:8]))
+		if cnt <= 0 || cnt > maxContainerMessages {
+			return false
+		}
+		var container proto.MessageContainer
+		if err := container.Decode(&bin.Buffer{Buf: raw}); err != nil || len(container.Messages) == 0 {
+			return false
+		}
+		hasPing := false
+		for _, m := range container.Messages {
+			if len(m.Body) < 4 {
+				return false
+			}
+			mid, err := (&bin.Buffer{Buf: m.Body}).PeekID()
+			if err != nil {
+				return false
+			}
+			switch mid {
+			case mt.PingRequestTypeID, mt.PingDelayDisconnectRequestTypeID:
+				hasPing = true
+			case mt.MsgsAckTypeID:
+				// Allowed alongside ping in salt-bootstrap container
+			default:
+				return false
+			}
+		}
+		return hasPing
+	default:
+		return false
+	}
 }
 
 func isPureMediaRPC(id uint32) bool {
