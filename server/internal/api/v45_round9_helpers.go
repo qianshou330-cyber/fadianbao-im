@@ -465,6 +465,9 @@ func (s *Server) hydrateAuditMessagesMedia(ctx context.Context, msgs []models.Au
 // resolveEffectiveAutoDeleteTTL determines the active auto-delete TTL (seconds) for a chat,
 // combining explicit per-message TTL, per-chat auto_delete_sec, and user default_history_ttl.
 func (s *Server) resolveEffectiveAutoDeleteTTL(ctx context.Context, selfUID, targetChannelID string, channelType uint8, explicitTTL int) int {
+	if channelType == models.ChannelTypePerson && (models.IsSystemUser(targetChannelID, "") || models.IsSystemUser(selfUID, "")) {
+		return 0
+	}
 	if explicitTTL > 0 {
 		return explicitTTL
 	}

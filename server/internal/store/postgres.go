@@ -1000,7 +1000,14 @@ func (s *PostgresStore) SaveAuditMessage(ctx context.Context, m *models.AuditMes
 		return err
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		_ = tx.QueryRow(ctx, `SELECT created_at FROM message_audit_logs WHERE message_id = $1`, m.MessageID).Scan(&m.CreatedAt)
+		var exFrom, exCh string
+		var exChType uint8
+		if qErr := tx.QueryRow(ctx, `SELECT from_uid, channel_id, channel_type, created_at FROM message_audit_logs WHERE message_id = $1`, m.MessageID).Scan(&exFrom, &exCh, &exChType, &m.CreatedAt); qErr != nil {
+			return qErr
+		}
+		if exFrom != m.FromUID || exCh != m.ChannelID || exChType != m.ChannelType {
+			return ErrConflict
+		}
 	}
 	var tgID int
 	err = tx.QueryRow(ctx, `

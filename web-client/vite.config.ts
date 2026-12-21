@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.13';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.14';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.13：777000 登录验证码会话列表粒子打码与通知防泄露加固、跨端富文本实体（含防剧透）双向互通、直传安全与多端小程序稳定性全面升级',
+          changelog: 'v4.6.14：深度安全与稳定性全面加固（跨会话隔离/1v1投票同步/搜索历史权限过滤）、小程序悬浮球与确认弹窗全中文化、文件夹排序与Safari音频体验优化',
         }, null, 2),
       });
     },

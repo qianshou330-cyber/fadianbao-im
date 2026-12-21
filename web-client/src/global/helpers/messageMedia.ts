@@ -456,6 +456,22 @@ export function getMediaFormat(
       return ApiMediaFormat.BlobUrl;
     }
 
+    // On Safari / iOS (or any browser lacking native Opus-in-Ogg playback), force BlobUrl for
+    // .ogg/.opus audio attachments so the client reuses oggToWav transcoding instead of failing silently.
+    if (isAudio && (!IS_OPUS_SUPPORTED || IS_SAFARI)) {
+      const mime = (media.mimeType || '').toLowerCase();
+      const fileName = ('fileName' in media && typeof media.fileName === 'string' ? media.fileName : '').toLowerCase();
+      if (
+        mime.includes('ogg')
+        || mime.includes('opus')
+        || fileName.endsWith('.ogg')
+        || fileName.endsWith('.oga')
+        || fileName.endsWith('.opus')
+      ) {
+        return ApiMediaFormat.BlobUrl;
+      }
+    }
+
     return ApiMediaFormat.Progressive;
   }
 

@@ -463,8 +463,10 @@ const Auth = (_props: StateProps) => {
   useEffect(() => {
     if (authMode !== 'qr' || qrStatus !== 'ready' || !qrToken) return undefined;
     let stopped = false;
+    let pollingInFlight = false;
     const timer = window.setInterval(() => {
-      if (stopped) return;
+      if (stopped || pollingInFlight) return;
+      pollingInFlight = true;
       void fdbClient.pollQrLoginStatus(qrToken, getServerBaseUrl())
         .then((res) => {
           if (stopped) return;
@@ -477,10 +479,14 @@ const Auth = (_props: StateProps) => {
           if (err instanceof FdbApiError && (err.status === 404 || err.status === 410)) {
             setQrStatus('expired');
           }
+        })
+        .finally(() => {
+          pollingInFlight = false;
         });
     }, 2000);
     return () => {
       stopped = true;
+      pollingInFlight = false;
       window.clearInterval(timer);
     };
   }, [authMode, qrStatus, qrToken]);

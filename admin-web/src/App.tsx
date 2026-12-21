@@ -25,6 +25,7 @@ import {
   formatClusterNodeLabel,
   InspectorSummary,
   loadAdminSession,
+  safeHttpHref,
   saveAdminSession,
   StoredAdminSession,
 } from './api';
@@ -162,7 +163,7 @@ export default function App() {
     );
   }
 
-  const webChatHref = `${session.apiBase.replace(/\/+$/, '')}/`;
+  const webChatHref = safeHttpHref(`${session.apiBase.replace(/\/+$/, '')}/`, '/');
   const inspectorOpenCount = inspectorSummary?.open_count ?? 0;
   const inspectorRepairable = inspectorSummary?.auto_repairable_count ?? 0;
   const inspectorCodeDefects = inspectorSummary?.code_defect_count ?? 0;
@@ -390,6 +391,7 @@ export default function App() {
             <UsersPage
               client={client}
               currentUserRole={session.user.role}
+              currentUserUid={session.user.uid}
               autoOpenBatch={autoOpenBatch}
               onConsumedAutoOpen={() => setAutoOpenBatch(false)}
             />

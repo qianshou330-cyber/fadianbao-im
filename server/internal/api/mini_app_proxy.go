@@ -6,7 +6,10 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,33 +130,74 @@ func (s *Server) proxyDialContext(ctx context.Context, network, addr string) (ne
 	return nil, errors.New("upstream dial failed")
 }
 
-func (s *Server) getMiniAppProxyClient(allowInsecureSSL bool) *http.Client {
-	s.miniAppProxyOnce.Do(func() {
-		makeClient := func(insecure bool) *http.Client {
-			tr := &http.Transport{
-				DialContext:           s.proxyDialContext,
-				MaxIdleConns:          100,
-				MaxIdleConnsPerHost:   20,
-				IdleConnTimeout:       60 * time.Second,
-				TLSHandshakeTimeout:   12 * time.Second,
-				ResponseHeaderTimeout: 25 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
-				DisableCompression:    true, // We explicitly manage gzip/deflate so non-HTML streams zero-copy
+func buildMiniAppTLSConfig(allowInsecureSSL bool, pinnedSSLSHA256 string) *tls.Config {
+	pin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinnedSSLSHA256), ":", ""))
+	if !allowInsecureSSL && pin == "" {
+		return nil
+	}
+	cfg := &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // Explicitly opt-in per admin-whitelisted Mini App; pin verified below when configured.
+	}
+	if pin != "" {
+		expectedBytes := []byte(pin)
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("upstream presented no TLS certificate for pinned verification")
 			}
-			if insecure {
-				tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // Explicitly opt-in per admin-whitelisted Mini App
+			sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+			actualHex := hex.EncodeToString(sum[:])
+			if subtle.ConstantTimeCompare([]byte(actualHex), expectedBytes) != 1 {
+				return fmt.Errorf("upstream TLS certificate SHA-256 fingerprint mismatch")
 			}
-			return &http.Client{
-				Transport: tr,
-				Timeout:   miniAppProxyTimeout,
-				CheckRedirect: func(*http.Request, []*http.Request) error {
-					return http.ErrUseLastResponse
-				},
-			}
+			return nil
 		}
-		s.miniAppProxySafeClient = makeClient(false)
-		s.miniAppProxyInsecureClient = makeClient(true)
+	}
+	return cfg
+}
+
+func (s *Server) makeMiniAppProxyClient(allowInsecureSSL bool, pinnedSSLSHA256 string) *http.Client {
+	tr := &http.Transport{
+		DialContext:           s.proxyDialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   12 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    true, // We explicitly manage gzip/deflate so non-HTML streams zero-copy
+		TLSClientConfig:       buildMiniAppTLSConfig(allowInsecureSSL, pinnedSSLSHA256),
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   miniAppProxyTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (s *Server) getMiniAppProxyClient(allowInsecureSSL bool, pinnedSSLSHA256 string) *http.Client {
+	s.miniAppProxyOnce.Do(func() {
+		s.miniAppProxySafeClient = s.makeMiniAppProxyClient(false, "")
+		s.miniAppProxyInsecureClient = s.makeMiniAppProxyClient(true, "")
 	})
+	pin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinnedSSLSHA256), ":", ""))
+	if pin != "" {
+		s.miniAppProxyPinnedMu.Lock()
+		defer s.miniAppProxyPinnedMu.Unlock()
+		if s.miniAppProxyPinnedClients == nil {
+			s.miniAppProxyPinnedClients = make(map[string]*http.Client)
+		}
+		if cli, ok := s.miniAppProxyPinnedClients[pin]; ok {
+			return cli
+		}
+		cli := s.makeMiniAppProxyClient(true, pin)
+		if len(s.miniAppProxyPinnedClients) >= 64 {
+			s.miniAppProxyPinnedClients = make(map[string]*http.Client)
+		}
+		s.miniAppProxyPinnedClients[pin] = cli
+		return cli
+	}
 	if allowInsecureSSL {
 		return s.miniAppProxyInsecureClient
 	}
@@ -619,7 +663,7 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 	}
 	upReq.Header.Set("Referer", rewriteIncomingReferer(r.Header.Get("Referer"), proxyPrefix, targetOrigin, targetPath))
 
-	client := s.getMiniAppProxyClient(app.AllowInsecureSSL)
+	client := s.getMiniAppProxyClient(app.AllowInsecureSSL, app.PinnedSSLSHA256)
 	resp, err := client.Do(upReq)
 	if err != nil {
 		if errors.Is(err, errProxySSRFBlocked) {

@@ -1896,7 +1896,10 @@ export async function dispatchFdbV34Method(
       const numId = Number(p?.storyId || 0);
       const username = peer?.usernames?.find((u: any) => u.isActive)?.username || peer?.username || '';
       if (!username || !Number.isFinite(numId) || numId <= 0) return { handled: true, value: undefined };
-      return { handled: true, value: `https://aiwl2027.com/u/${encodeURIComponent(username)}/s/${Math.trunc(numId)}` };
+      const origin = (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || ''))
+        ? window.location.origin.replace(/\/+$/, '')
+        : 'https://aiwl2027.com';
+      return { handled: true, value: `${origin}/u/${encodeURIComponent(username)}/s/${Math.trunc(numId)}` };
     }
 
     case 'viewStory':

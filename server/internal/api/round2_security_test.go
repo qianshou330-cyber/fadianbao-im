@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -174,7 +176,9 @@ func TestRound2SecurityAndHardening(t *testing.T) {
 	}
 
 	// Orthogonal separation: allow_media_download=false still allows inline image viewing, blocks ?download=1!
-	pngFile := uploadTestMedia(t, h, aliceToken, "photo.png", "image", []byte("\x89PNG\r\n\x1a\nfake-png-bytes"))
+	var validPNG bytes.Buffer
+	_ = png.Encode(&validPNG, image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	pngFile := uploadTestMedia(t, h, aliceToken, "photo.png", "image", validPNG.Bytes())
 	settings, _ = st.GetSettings(context.Background())
 	settings.Features.AllowMediaDownload = false
 	_ = st.UpdateSettings(context.Background(), settings)

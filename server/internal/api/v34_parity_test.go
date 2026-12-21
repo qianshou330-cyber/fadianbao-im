@@ -268,7 +268,7 @@ func TestV34FullOfficialParityP0AndP1(t *testing.T) {
 
 	// 9. Multi-Person Group Call (default hidden in v4.2 -> enable via admin -> Start -> Join -> Signal -> Discard)
 	reqJSON("PATCH", "/api/v1/admin/settings", admTok, map[string]any{
-		"features": map[string]any{"allow_group_call": true},
+		"features": map[string]any{"allow_group_call": true, "allow_video_call": true},
 	})
 	stCode, callRes := reqJSON("POST", "/api/v1/groups/g_fdb_test_room/call", tok1, map[string]any{"title": "全员语音例会", "is_video": true})
 	if stCode != 200 {

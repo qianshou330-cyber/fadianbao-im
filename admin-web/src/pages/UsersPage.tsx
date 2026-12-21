@@ -9,12 +9,13 @@ import {
   EyeOff,
   Dices,
 } from 'lucide-react';
-import { AdminApiClient, AdminGroup, AdminUser, BatchCreatedAccount, copyTextToClipboard } from '../api';
+import { AdminApiClient, AdminGroup, AdminUser, BatchCreatedAccount, copyTextToClipboard, isValidFdbUsername } from '../api';
 import UserCRMWorkbench from './UserCRM';
 
 interface Props {
   client: AdminApiClient;
   currentUserRole?: string;
+  currentUserUid?: string;
   autoOpenBatch?: boolean;
   onConsumedAutoOpen?: () => void;
 }
@@ -45,7 +46,8 @@ function generateStrongPassword(length = 12): string {
   return chars.join('');
 }
 
-export default function UsersPage({ client, currentUserRole, autoOpenBatch, onConsumedAutoOpen }: Props) {
+export default function UsersPage({ client, currentUserRole, currentUserUid, autoOpenBatch, onConsumedAutoOpen }: Props) {
+  const isSuperAdmin = currentUserRole === 'super_admin';
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [groups, setGroups] = useState<AdminGroup[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
@@ -129,6 +131,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
   }, [autoOpenBatch, onConsumedAutoOpen]);
 
   const openSingleModal = (presetRole: 'member' | 'admin') => {
+    const effectiveRole = presetRole === 'admin' && !isSuperAdmin ? 'member' : presetRole;
     setCreatedCard(null);
     setCopiedSingleCard(false);
     setShowPassword(true);
@@ -136,7 +139,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
       username: '',
       nickname: '',
       password: generateStrongPassword(12),
-      role: presetRole,
+      role: effectiveRole,
       phone: '',
       bio: '',
       bind_admin_uid: '',
@@ -217,6 +220,12 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
 
   const handleSingleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanUsername = newUser.username.trim().replace(/^@/, '');
+    if (!isValidFdbUsername(cleanUsername)) {
+      showToast('用户名需以字母开头，5–32 位字母、数字或下划线', 'err');
+      return;
+    }
+    const effectiveRole = isSuperAdmin ? newUser.role : 'member';
     setSingleBusy(true);
     try {
       const payload: {
@@ -230,14 +239,14 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         join_group_id?: string;
         username_locked?: boolean;
       } = {
-        username: newUser.username.trim(),
-        nickname: newUser.nickname.trim() || newUser.username.trim(),
+        username: cleanUsername,
+        nickname: newUser.nickname.trim() || cleanUsername,
         password: newUser.password,
-        role: newUser.role,
+        role: effectiveRole,
       };
       if (newUser.phone.trim()) payload.phone = newUser.phone.trim();
       if (newUser.bio.trim()) payload.bio = newUser.bio.trim();
-      if (newUser.role === 'member') {
+      if (effectiveRole === 'member') {
         if (newUser.bind_admin_uid) payload.bind_admin_uid = newUser.bind_admin_uid;
         if (newUser.username_locked) payload.username_locked = true;
       }
@@ -298,14 +307,16 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
             <UserPlus className="w-4 h-4" />
             + 新增普通账号
           </button>
-          <button
-            data-action="create-admin"
-            onClick={() => openSingleModal('admin')}
-            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-lg shadow-indigo-600/20"
-          >
-            <ShieldPlus className="w-4 h-4" />
-            + 新增管理员账号
-          </button>
+          {isSuperAdmin && (
+            <button
+              data-action="create-admin"
+              onClick={() => openSingleModal('admin')}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-lg shadow-indigo-600/20"
+            >
+              <ShieldPlus className="w-4 h-4" />
+              + 新增管理员账号
+            </button>
+          )}
           <button
             data-action="batch-test"
             onClick={() => {
@@ -320,7 +331,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
         </div>
       </div>
 
-      <UserCRMWorkbench client={client} currentUserRole={currentUserRole} reloadKey={reloadKey} />
+      <UserCRMWorkbench client={client} currentUserRole={currentUserRole} currentUserUid={currentUserUid} reloadKey={reloadKey} />
 
       {/* Batch Test Account Modal */}
       {showBatch && (
@@ -479,7 +490,7 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
             {!createdCard ? (
               <form onSubmit={handleSingleCreate} className="space-y-3.5">
                 {/* Role selector cards */}
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className={`grid gap-2.5 ${isSuperAdmin ? 'grid-cols-2' : 'grid-cols-1'}`}>
                   <button
                     type="button"
                     onClick={() => setNewUser({ ...newUser, role: 'member' })}
@@ -495,21 +506,23 @@ export default function UsersPage({ client, currentUserRole, autoOpenBatch, onCo
                     </div>
                     <div className="text-[11px] opacity-80 mt-0.5">受后台 48 项功能开关管控</div>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setNewUser({ ...newUser, role: 'admin', bind_admin_uid: '', username_locked: false })}
-                    className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                      newUser.role === 'admin' || newUser.role === 'super_admin'
-                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold flex items-center gap-1.5">
-                      <ShieldPlus className="w-3.5 h-3.5" />
-                      管理员账号
-                    </div>
-                    <div className="text-[11px] opacity-80 mt-0.5">自动生成 6 位专属邀请码 + 可登后台</div>
-                  </button>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setNewUser({ ...newUser, role: 'admin', bind_admin_uid: '', username_locked: false })}
+                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                        newUser.role === 'admin' || newUser.role === 'super_admin'
+                          ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold flex items-center gap-1.5">
+                        <ShieldPlus className="w-3.5 h-3.5" />
+                        管理员账号
+                      </div>
+                      <div className="text-[11px] opacity-80 mt-0.5">自动生成 6 位专属邀请码 + 可登后台</div>
+                    </button>
+                  )}
                 </div>
 
                 {currentUserRole === 'super_admin' && (newUser.role === 'admin' || newUser.role === 'super_admin') && (

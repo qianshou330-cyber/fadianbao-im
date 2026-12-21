@@ -1122,9 +1122,22 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		if isPinned {
 			pins, _ := g.store.ListChannelPins(r.ctx, rp.ChannelKey, rp.ChannelType)
+			settings, _ := g.store.GetSettings(r.ctx)
+			retainRecalled := g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
+			hiddenCache := map[string]map[string]struct{}{}
+			clearCache := map[string]*time.Time{}
 			var pinnedMsgs []models.AuditMessage
 			for _, p := range pins {
 				if am, err := g.store.GetAuditMessage(r.ctx, p.MessageID); err == nil && am != nil {
+					if am.ChannelID != rp.ChannelKey || am.ChannelType != rp.ChannelType {
+						continue
+					}
+					if am.IsRecalled && !retainRecalled {
+						continue
+					}
+					if g.isAuditHiddenForViewer(r.ctx, me.UID, am, hiddenCache, clearCache) {
+						continue
+					}
 					pinnedMsgs = append(pinnedMsgs, *am)
 				}
 			}
@@ -3027,9 +3040,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			if err != nil || grp == nil {
 				return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 			}
-			if !g.isGroupManager(r.ctx, grp, me) {
+			if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
+		} else if models.IsSystemUser(rp.TargetID, "") {
+			return nil, true, tgerr.New(400, "PEER_ID_INVALID")
 		}
 		ttl := req.Period
 		if ttl < 0 {
@@ -3763,6 +3778,9 @@ func (g *Gateway) checkGroupEditAllowed(ctx context.Context, me *models.User, gr
 
 func (g *Gateway) resolveAutoDeleteExpiresAt(ctx context.Context, selfUID string, rp *resolvedPeer) *time.Time {
 	if rp == nil || g.store == nil || rp.TargetID == "" {
+		return nil
+	}
+	if rp.ChannelType == models.ChannelTypePerson && (models.IsSystemUser(rp.TargetID, "") || models.IsSystemUser(selfUID, "")) {
 		return nil
 	}
 	prefTTL := func(p models.ChannelPref) int {
@@ -4544,6 +4562,9 @@ func (g *Gateway) persistAndFanoutMessage(
 				}
 			}
 		}
+		if g.apiSrv.ShouldRedactPushPreview(ctx, me.UID, rp.TargetID, rp.ChannelType, payload) {
+			preview = "您有一条新消息"
+		}
 		silent, _ := payload["silent"].(bool)
 		g.apiSrv.NotifyWebPushMessageWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview, silent)
 		g.apiSrv.NotifyMessageAPNsWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, audit.TGMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: silent})
@@ -5227,7 +5248,7 @@ func (g *Gateway) handleSendMedia(
 		poll := &models.Poll{
 			PollID:        "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
 			MessageID:     msgID,
-			ChannelID:     rp.TargetID,
+			ChannelID:     rp.ChannelKey,
 			ChannelType:   rp.ChannelType,
 			CreatorUID:    me.UID,
 			Question:      media.Poll.Question.Text,
@@ -5331,6 +5352,7 @@ func (g *Gateway) handleSendMultiMedia(
 	var albumPushPreview string
 	var albumPushMsgID int
 	var albumFirstKind string
+	albumHasSpoiler := false
 
 	for i, item := range req.MultiMedia {
 		// Pre-check granular group banned rights per album item before committing media.
@@ -5396,6 +5418,9 @@ func (g *Gateway) handleSendMultiMedia(
 		}
 		if ents := encodeMessageEntities(item.Entities); len(ents) > 0 {
 			payload["entities"] = ents
+		}
+		if api.PayloadHasSpoiler(payload) {
+			albumHasSpoiler = true
 		}
 		if albumPushPreview == "" {
 			if txt, _ := payload["text"].(string); strings.TrimSpace(txt) != "" {
@@ -5469,6 +5494,9 @@ func (g *Gateway) handleSendMultiMedia(
 			default:
 				preview = "[图片]"
 			}
+		}
+		if albumHasSpoiler || g.apiSrv.ShouldRedactPushPreview(ctx, me.UID, rp.TargetID, rp.ChannelType, nil) {
+			preview = "您有一条新消息"
 		}
 		g.apiSrv.NotifyWebPushMessageWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, me.Nickname, preview, req.Silent)
 		g.apiSrv.NotifyMessageAPNsWithOptions(ctx, me.UID, rp.TargetID, rp.ChannelType, albumPushMsgID, me.Nickname, preview, api.APNSNotifyOptions{Silent: req.Silent})
@@ -5574,6 +5602,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		}
 		// P0-1 IDOR fix + Round 9: block forwarding recalled messages or unauthorized channels.
 		if srcAudit.IsRecalled ||
+			(srcAudit.ExpiresAt != nil && !srcAudit.ExpiresAt.IsZero() && !srcAudit.ExpiresAt.After(time.Now().UTC())) ||
 			srcAudit.ChannelID != fromRP.ChannelKey || srcAudit.ChannelType != fromRP.ChannelType ||
 			!g.canAccessChannel(ctx, me.UID, srcAudit.ChannelID, srcAudit.ChannelType) {
 			denied++
@@ -5644,7 +5673,7 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 				clonedPoll := &models.Poll{
 					PollID:        "poll_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
 					MessageID:     newMsgID,
-					ChannelID:     toRP.TargetID,
+					ChannelID:     toRP.ChannelKey,
 					ChannelType:   toRP.ChannelType,
 					CreatorUID:    me.UID,
 					Question:      srcPoll.Question,
@@ -5736,6 +5765,9 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 				default:
 					preview = "转发了一条消息"
 				}
+			}
+			if g.apiSrv.ShouldRedactPushPreview(ctx, me.UID, toRP.TargetID, toRP.ChannelType, fwdPayload) {
+				preview = "您有一条新消息"
 			}
 			pushMsgID := newAudit.TGMsgID
 			if pushMsgID <= 0 && tgMsg != nil {

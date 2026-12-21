@@ -20,6 +20,7 @@ import {
 import buildClassName from '../../util/buildClassName';
 import captureKeyboardListeners from '../../util/captureKeyboardListeners';
 import { isUserId } from '../../util/entities/ids';
+import { isImeEvent } from '../../util/ime';
 import { formatStarsAsIcon, formatStarsAsText } from '../../util/localization/format';
 
 import { useShallowSelector } from '../../hooks/data/useSelector';
@@ -271,7 +272,7 @@ const ForwardRecipientPicker = ({
   });
 
   const handleEnterShortcut = useLastCallback((e: KeyboardEvent) => {
-    if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
+    if (isImeEvent(e) || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
       return false;
     }
 

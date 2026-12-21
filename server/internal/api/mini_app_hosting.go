@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1673,9 +1672,7 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 	wsTransport := &http.Transport{
 		DialContext:         s.proxyDialContext,
 		TLSHandshakeTimeout: 12 * time.Second,
-	}
-	if app.AllowInsecureSSL {
-		wsTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // Explicitly opt-in per admin-whitelisted Mini App
+		TLSClientConfig:     buildMiniAppTLSConfig(app.AllowInsecureSSL, app.PinnedSSLSHA256),
 	}
 	defer wsTransport.CloseIdleConnections()
 

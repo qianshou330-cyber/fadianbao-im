@@ -88,14 +88,31 @@ func sqlClearWatermarkOrScreenshot(watermarkExpr, viewerParam string) string {
 		watermarkExpr, sqlScreenshotEvidenceExpr, viewerParam)
 }
 
+func sqlPreHistoryVisibleCond(viewerParam string) string {
+	return fmt.Sprintf(`(m.channel_type <> 2 OR EXISTS (SELECT 1 FROM users vu WHERE vu.uid = %s AND vu.role IN ('super_admin', 'admin')) OR NOT EXISTS (
+		SELECT 1 FROM groups g
+		JOIN group_members gm ON gm.group_id = g.group_id AND gm.user_uid = %s
+		WHERE g.group_id = m.channel_id
+		  AND g.pre_history_hidden = TRUE
+		  AND g.owner_uid <> %s
+		  AND gm.joined_at > m.created_at
+	))`, viewerParam, viewerParam, viewerParam)
+}
+
 func (m *MemoryStore) isHiddenForViewerLocked(viewerUID, channelID string, msg *models.AuditMessage) bool {
-	if viewerUID == "" || msg == nil {
+	if msg == nil {
 		return false
 	}
+	if msg.ExpiresAt != nil && !msg.ExpiresAt.IsZero() && !msg.ExpiresAt.After(time.Now().UTC()) {
+		return true
+	}
+	if viewerUID == "" {
+		return false
+	}
+	viewer := m.users[viewerUID]
+	viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 	k := userChannelKey(viewerUID, channelID)
 	if ts, ok := m.userChannelClearWatermarks[k]; ok && !ts.IsZero() && !msg.CreatedAt.After(ts) {
-		viewer := m.users[viewerUID]
-		viewerIsAdmin := viewer != nil && models.IsAdminRole(viewer.Role)
 		if viewerIsAdmin || !models.IsScreenshotTakenServiceMessage(msg) {
 			return true
 		}
@@ -103,6 +120,15 @@ func (m *MemoryStore) isHiddenForViewerLocked(viewerUID, channelID string, msg *
 	if hs := m.userHiddenMessages[k]; len(hs) > 0 {
 		if _, hidden := hs[msg.MessageID]; hidden {
 			return true
+		}
+	}
+	if msg.ChannelType == models.ChannelTypeGroup && !viewerIsAdmin {
+		if g := m.groups[msg.ChannelID]; g != nil && g.PreHistoryHidden && g.OwnerUID != viewerUID {
+			if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
+				if joinedAt, ok := jm[viewerUID]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -432,8 +458,10 @@ func (s *PostgresStore) ListChannelMessagesKeysetForViewer(ctx context.Context, 
 	conds := []string{
 		"m.channel_id = $1",
 		"m.channel_type = $2",
+		"(m.expires_at IS NULL OR m.expires_at > NOW())",
 		"NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $3 AND uh.channel_id = $1 AND uh.message_id = m.message_id)",
 		sqlClearWatermarkOrScreenshot("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = $3 AND cw.channel_id = $1), to_timestamp(0))", "$3"),
+		sqlPreHistoryVisibleCond("$3"),
 	}
 	idx := 4
 	order := "DESC"
@@ -509,8 +537,10 @@ func (s *PostgresStore) ListChannelMessagesAfterTGIDForViewer(ctx context.Contex
 		FROM message_audit_logs m
 		JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 		WHERE m.channel_id = $1 AND m.channel_type = $2 AND mi.tg_msg_id > $3
+		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 		  AND NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = $4 AND uh.channel_id = $1 AND uh.message_id = m.message_id)
 		  AND `+wmCond+`
+		  AND `+sqlPreHistoryVisibleCond("$4")+`
 		ORDER BY mi.tg_msg_id ASC
 		LIMIT $5
 	`, channelID, int(channelType), afterTGID, viewerUID, limit)

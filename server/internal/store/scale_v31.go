@@ -545,6 +545,12 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 			t := *um[uid]
 			bannedUntil = &t
 		}
+		joinedAt := g.CreatedAt
+		if jm := m.groupMemberJoinedAt[groupID]; jm != nil {
+			if jt, ok := jm[uid]; ok && !jt.IsZero() {
+				joinedAt = jt
+			}
+		}
 		info := models.GroupMemberInfo{
 			UID:              uid,
 			Role:             role,
@@ -554,7 +560,7 @@ func (m *MemoryStore) ListGroupMembersPaginated(_ context.Context, groupID, quer
 			PromotedBy:       promotedBy,
 			BannedRightsJSON: bannedJSON,
 			BannedUntil:      bannedUntil,
-			JoinedAt:         g.CreatedAt,
+			JoinedAt:         joinedAt,
 		}
 		if u != nil {
 			info.Username = u.Username
@@ -647,6 +653,12 @@ func (m *MemoryStore) GetGroupMemberInfo(_ context.Context, groupID, uid string)
 		t := *um[uid]
 		bannedUntil = &t
 	}
+	joinedAt := g.CreatedAt
+	if jm := m.groupMemberJoinedAt[groupID]; jm != nil {
+		if jt, ok := jm[uid]; ok && !jt.IsZero() {
+			joinedAt = jt
+		}
+	}
 	info := &models.GroupMemberInfo{
 		UID:              uid,
 		Role:             role,
@@ -656,7 +668,7 @@ func (m *MemoryStore) GetGroupMemberInfo(_ context.Context, groupID, uid string)
 		PromotedBy:       promotedBy,
 		BannedRightsJSON: bannedJSON,
 		BannedUntil:      bannedUntil,
-		JoinedAt:         g.CreatedAt,
+		JoinedAt:         joinedAt,
 	}
 	if u := m.users[uid]; u != nil {
 		info.Username = u.Username

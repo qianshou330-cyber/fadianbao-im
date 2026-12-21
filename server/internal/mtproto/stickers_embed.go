@@ -74,7 +74,7 @@ type builtinStickerPackDef struct {
 	Items         []builtinStickerDef
 }
 
-// 9 themed Chinese animated sticker packs (196 unique 512x512 60fps .tgs stickers).
+// 9 themed Chinese animated sticker packs (195 unique 512x512 60fps .tgs stickers).
 // Existing DocIDs 900101..900110, 900201..900210, 900301..900310 are strictly preserved.
 var builtinStickerPacks = []builtinStickerPackDef{
 	{
@@ -92,7 +92,6 @@ var builtinStickerPacks = []builtinStickerPackDef{
 			{DocID: 900108, SetID: 9001, FileName: "robot.tgs", Emoji: "🤖", ShortName: "fadianbao_official_anim"},
 			{DocID: 900109, SetID: 9001, FileName: "palette.tgs", Emoji: "🎨", ShortName: "fadianbao_official_anim"},
 			{DocID: 900110, SetID: 9001, FileName: "writing.tgs", Emoji: "✍️", ShortName: "fadianbao_official_anim"},
-			{DocID: 900111, SetID: 9001, FileName: "paper_plane.tgs", Emoji: "✈️", ShortName: "fadianbao_official_anim"},
 			{DocID: 900112, SetID: 9001, FileName: "golden_key.tgs", Emoji: "🔑", ShortName: "fadianbao_official_anim"},
 			{DocID: 900113, SetID: 9001, FileName: "crystal_gem.tgs", Emoji: "💠", ShortName: "fadianbao_official_anim"},
 			{DocID: 900114, SetID: 9001, FileName: "five_stars.tgs", Emoji: "🌟", ShortName: "fadianbao_official_anim"},
@@ -146,7 +145,7 @@ var builtinStickerPacks = []builtinStickerPackDef{
 	{
 		SetID:     9004,
 		ShortName: "fadianbao_utya_duck",
-		Title:     "官方萌鸭 Utya",
+		Title:     "官方萌鸭动图",
 		Items: []builtinStickerDef{
 			{DocID: 900401, SetID: 9004, FileName: "utya_party.tgs", Emoji: "🥳", ShortName: "fadianbao_utya_duck"},
 			{DocID: 900402, SetID: 9004, FileName: "utya_saved.tgs", Emoji: "⭐", ShortName: "fadianbao_utya_duck"},

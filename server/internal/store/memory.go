@@ -47,8 +47,9 @@ type MemoryStore struct {
 	usersByPhone      map[string]string                       // phone -> uid
 	msgsByChannel     map[string][]*models.AuditMessage       // "type:channelID" -> chronological slice
 	userGroups        map[string]map[string]struct{}          // uid -> groupIDs
-	groupMemberSet    map[string]map[string]struct{}          // groupID -> memberUIDs
-	groupMutedMembers map[string]map[string]bool              // groupID -> uid -> muted
+	groupMemberSet      map[string]map[string]struct{}          // groupID -> memberUIDs
+	groupMemberJoinedAt map[string]map[string]time.Time         // groupID -> uid -> joinedAt
+	groupMutedMembers   map[string]map[string]bool              // groupID -> uid -> muted
 	drafts            map[string]models.UserDraft             // "uid:type:channelID" -> draft
 	blocks            map[string]map[string]time.Time         // uid -> targetUID -> blockedAt
 	readReceipts      map[string]map[string]time.Time         // messageID -> readerUID -> readAt
@@ -164,6 +165,7 @@ func NewMemoryStore() *MemoryStore {
 		msgsByChannel:           make(map[string][]*models.AuditMessage),
 		userGroups:              make(map[string]map[string]struct{}),
 		groupMemberSet:          make(map[string]map[string]struct{}),
+		groupMemberJoinedAt:     make(map[string]map[string]time.Time),
 		groupMutedMembers:       make(map[string]map[string]bool),
 		drafts:                  make(map[string]models.UserDraft),
 		blocks:                  make(map[string]map[string]time.Time),
@@ -623,8 +625,15 @@ func (m *MemoryStore) CreateGroup(_ context.Context, g *models.Group) error {
 	if m.groupMemberSet[g.GroupID] == nil {
 		m.groupMemberSet[g.GroupID] = make(map[string]struct{}, len(cp.MemberUIDs))
 	}
+	if m.groupMemberJoinedAt == nil {
+		m.groupMemberJoinedAt = make(map[string]map[string]time.Time)
+	}
+	if m.groupMemberJoinedAt[g.GroupID] == nil {
+		m.groupMemberJoinedAt[g.GroupID] = make(map[string]time.Time, len(cp.MemberUIDs))
+	}
 	for _, uid := range cp.MemberUIDs {
 		m.groupMemberSet[g.GroupID][uid] = struct{}{}
+		m.groupMemberJoinedAt[g.GroupID][uid] = g.CreatedAt
 		if m.userGroups[uid] == nil {
 			m.userGroups[uid] = make(map[string]struct{})
 		}
@@ -648,6 +657,13 @@ func (m *MemoryStore) AddGroupMembers(_ context.Context, groupID string, memberU
 		}
 		m.groupMemberSet[groupID] = set
 	}
+	if m.groupMemberJoinedAt == nil {
+		m.groupMemberJoinedAt = make(map[string]map[string]time.Time)
+	}
+	if m.groupMemberJoinedAt[groupID] == nil {
+		m.groupMemberJoinedAt[groupID] = make(map[string]time.Time)
+	}
+	now := time.Now()
 	for _, u := range memberUIDs {
 		if u == "" {
 			continue
@@ -655,6 +671,7 @@ func (m *MemoryStore) AddGroupMembers(_ context.Context, groupID string, memberU
 		if _, exists := set[u]; !exists {
 			g.MemberUIDs = append(g.MemberUIDs, u)
 			set[u] = struct{}{}
+			m.groupMemberJoinedAt[groupID][u] = now
 			if m.userGroups[u] == nil {
 				m.userGroups[u] = make(map[string]struct{})
 			}
@@ -733,6 +750,9 @@ func (m *MemoryStore) SaveAuditMessage(_ context.Context, msg *models.AuditMessa
 	defer m.mu.Unlock()
 	if existing, exists := m.messages[msg.MessageID]; exists {
 		if existing != nil {
+			if existing.FromUID != msg.FromUID || existing.ChannelID != msg.ChannelID || existing.ChannelType != msg.ChannelType {
+				return ErrConflict
+			}
 			msg.CreatedAt = existing.CreatedAt
 			msg.TGMsgID = m.mtprotoMsgGoToTG[msg.MessageID]
 		}

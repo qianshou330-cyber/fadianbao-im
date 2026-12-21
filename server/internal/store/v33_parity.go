@@ -197,6 +197,13 @@ func (m *MemoryStore) ReviewGroupJoinRequest(_ context.Context, groupID, userUID
 			m.groupMemberSet[groupID][userUID] = struct{}{}
 			g.MemberUIDs = append(g.MemberUIDs, userUID)
 			g.MemberCount = len(g.MemberUIDs)
+			if m.groupMemberJoinedAt == nil {
+				m.groupMemberJoinedAt = make(map[string]map[string]time.Time)
+			}
+			if m.groupMemberJoinedAt[groupID] == nil {
+				m.groupMemberJoinedAt[groupID] = make(map[string]time.Time)
+			}
+			m.groupMemberJoinedAt[groupID][userUID] = now
 		}
 		if m.userGroups[userUID] == nil {
 			m.userGroups[userUID] = make(map[string]struct{})
@@ -234,6 +241,13 @@ func (m *MemoryStore) ReviewAllGroupJoinRequests(_ context.Context, groupID, rev
 				m.groupMemberSet[groupID][uid] = struct{}{}
 				g.MemberUIDs = append(g.MemberUIDs, uid)
 				g.MemberCount = len(g.MemberUIDs)
+				if m.groupMemberJoinedAt == nil {
+					m.groupMemberJoinedAt = make(map[string]map[string]time.Time)
+				}
+				if m.groupMemberJoinedAt[groupID] == nil {
+					m.groupMemberJoinedAt[groupID] = make(map[string]time.Time)
+				}
+				m.groupMemberJoinedAt[groupID][uid] = now
 			}
 			if m.userGroups[uid] == nil {
 				m.userGroups[uid] = make(map[string]struct{})

@@ -175,6 +175,9 @@ func (m *MemoryStore) ListChannelMessagesByTGID(_ context.Context, q models.TGHi
 		if q.ExcludeRecalled && msg.IsRecalled {
 			continue
 		}
+		if msg.ExpiresAt != nil && !msg.ExpiresAt.IsZero() && !msg.ExpiresAt.After(time.Now().UTC()) {
+			continue
+		}
 		if hasTopicFilter && !matchesTopicFilter(msg.TopicID, filterSet, q.IncludeUntagged) {
 			continue
 		}
@@ -959,6 +962,7 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 		conds := []string{fmt.Sprintf("m.channel_id = $%d", startIdx), fmt.Sprintf("m.channel_type = $%d", startIdx+1)}
 		args := []any{q.ChannelID, int(q.ChannelType)}
 		idx := startIdx + 2
+		conds = append(conds, "(m.expires_at IS NULL OR m.expires_at > NOW())")
 		if q.ExcludeRecalled {
 			conds = append(conds, "m.is_recalled = FALSE")
 		}
@@ -967,6 +971,7 @@ func (s *PostgresStore) ListChannelMessagesByTGID(ctx context.Context, q models.
 			conds = append(conds,
 				fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = %s AND uh.channel_id = $%d AND uh.message_id = m.message_id)", vParam, startIdx),
 				sqlClearWatermarkOrScreenshot(fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = %s AND cw.channel_id = $%d), to_timestamp(0))", vParam, startIdx), vParam),
+				sqlPreHistoryVisibleCond(vParam),
 			)
 			args = append(args, q.ViewerUID)
 			idx++

@@ -1353,7 +1353,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		newKind := models.GroupKindGroup
@@ -2541,11 +2541,50 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}, true, nil
 
 	case tg.StoriesReportRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_user_reports") {
+			return nil, true, tgerr.New(403, "REPORTS_DISABLED_BY_ADMIN")
+		}
 		var req tg.StoriesReportRequest
-		_ = req.Decode(r.buf)
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		reason := strings.TrimSpace(string(req.Option))
+		if reason == "" {
+			reason = "spam"
+		}
+		ids := capDedupIntIDs(req.ID, 20)
+		for _, sid := range ids {
+			goID := g.idMap.ResolveGoMsgID(sid)
+			if goID == "" {
+				continue
+			}
+			st, sErr := g.store.GetStory(r.ctx, goID)
+			if sErr != nil || st == nil || !g.canViewerSeeStory(r.ctx, st, me.UID) {
+				continue
+			}
+			snippet := "[动态] " + st.StoryID
+			if strings.TrimSpace(st.Caption) != "" {
+				snippet = "[动态] " + strings.TrimSpace(st.Caption)
+			}
+			if len([]rune(snippet)) > 200 {
+				snippet = string([]rune(snippet)[:200]) + "..."
+			}
+			_ = g.store.CreateModerationReport(r.ctx, &models.ModerationReport{
+				ReportID:       "rep_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+				ReporterUID:    me.UID,
+				TargetUID:      st.UserUID,
+				ChannelID:      st.UserUID,
+				ChannelType:    models.ChannelTypePerson,
+				MessageID:      "story:" + st.StoryID,
+				Reason:         reason,
+				Comment:        strings.TrimSpace(req.Message),
+				MessageSnippet: snippet,
+			})
+		}
 		return &tg.ReportResultReported{}, true, nil
 
 	// ==================== 4. Wallpapers, Chat Themes & Birthday ====================

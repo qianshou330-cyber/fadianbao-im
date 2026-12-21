@@ -397,7 +397,12 @@ export const RE_TG_LINK = /^tg:(\/\/)?/i;
 export const RE_FDB_LINK = /^fdb:\/\//i;
 export const RE_TME_LINK = /^(https?:\/\/)?(?:www\.)?aiwl2027\.com(?=[:/?#]|$)/i;
 export const RE_TELEGRAM_LINK = /^(https?:\/\/)?telegram\.org\//i;
-export const TME_LINK_PREFIX = 'https://aiwl2027.com/u/';
+export const FDB_PUBLIC_ORIGIN = (
+  typeof window !== 'undefined'
+  && window.location?.origin
+  && /^https?:\/\//i.test(window.location.origin)
+) ? window.location.origin.replace(/\/+$/, '') : 'https://aiwl2027.com';
+export const TME_LINK_PREFIX = `${FDB_PUBLIC_ORIGIN}/u/`;
 export const BOT_FATHER_USERNAME = 'botfather';
 // Gram Wallet
 export const WALLET_BOT_USERNAME = 'walt';

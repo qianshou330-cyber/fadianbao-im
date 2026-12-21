@@ -86,6 +86,8 @@ type Server struct {
 	miniAppProxyOnce              sync.Once
 	miniAppProxySafeClient        *http.Client
 	miniAppProxyInsecureClient    *http.Client
+	miniAppProxyPinnedMu          sync.Mutex
+	miniAppProxyPinnedClients     map[string]*http.Client
 	allowLocalProxyTargetsForTest atomic.Bool
 	watchdogAlertMu               sync.Mutex
 	watchdogLastAlert             map[string]time.Time
@@ -106,6 +108,8 @@ type Server struct {
 	translateRateMap              map[string][]time.Time
 	transcribeRateMu              sync.Mutex
 	transcribeRateMap             map[string][]time.Time
+	viewsRateMu                   sync.Mutex
+	viewsRateMap                  map[string][]time.Time
 	viewsDedupMu                  sync.Mutex
 	viewsDedupMap                 map[string]time.Time
 	qrBridgeMu             sync.RWMutex
@@ -156,6 +160,7 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		mediaOSS:            NewMediaObjectStoreFromEnvFile(cfg.OSSSyncEnvFile),
 		translateRateMap:    make(map[string][]time.Time),
 		transcribeRateMap:   make(map[string][]time.Time),
+		viewsRateMap:        make(map[string][]time.Time),
 		viewsDedupMap:       make(map[string]time.Time),
 		directUploads:       make(map[string]*directUploadSession),
 		directUploadPending: make(map[string]int),
@@ -1390,11 +1395,14 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	sanitized := make([]models.Group, 0, len(groups))
 	for i := range groups {
-		s.hydrateGroupMedia(&groups[i])
-		s.attachGroupViewerRights(r.Context(), &groups[i], claims.UID)
+		gCopy := s.sanitizeGroupForViewer(r.Context(), claims, &groups[i])
+		s.hydrateGroupMedia(gCopy)
+		s.attachGroupViewerRights(r.Context(), gCopy, claims.UID)
+		sanitized = append(sanitized, *gCopy)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+	writeJSON(w, http.StatusOK, map[string]any{"groups": sanitized})
 }
 
 func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
@@ -1577,8 +1585,9 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
-	s.hydrateGroupMedia(g)
-	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+	gCopy := s.sanitizeGroupForViewer(r.Context(), claims, g)
+	s.hydrateGroupMedia(gCopy)
+	writeJSON(w, http.StatusOK, map[string]any{"group": gCopy})
 }
 
 // isClientSendableMsgType defines the strict whitelist of user-sendable message types accepted by
@@ -1963,13 +1972,18 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			// Zero 50k member scan: Hub already tracks onlineGroupMembers on WS connect!
 		}
 	}
+	expectedAuditKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	if req.MessageID == "" {
 		req.MessageID = uuid.NewString()
-	} else if existing, err := s.store.GetAuditMessage(r.Context(), req.MessageID); err == nil && existing != nil && existing.FromUID == claims.UID {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"message":    existing,
-			"idempotent": true,
-		})
+	} else if existing, err := s.store.GetAuditMessage(r.Context(), req.MessageID); err == nil && existing != nil {
+		if existing.FromUID == claims.UID && existing.ChannelID == expectedAuditKey && existing.ChannelType == req.ChannelType {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"message":    existing,
+				"idempotent": true,
+			})
+			return
+		}
+		writeErr(w, http.StatusConflict, "message_id 已被占用")
 		return
 	}
 	// P0-SRV-1: Always overwrite from_name with authenticated user's authoritative nickname (never trust client-supplied from_name).
@@ -1985,7 +1999,6 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		req.Payload["topic_id"] = req.TopicID
 	}
 
-	expectedAuditKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	if rawReplyID, ok := req.Payload["reply_to_msg_id"].(string); ok {
 		replyID := strings.TrimSpace(rawReplyID)
 		if replyID != "" {
@@ -2039,6 +2052,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:   expiresAt,
 	}
 	if err := s.store.SaveAuditMessage(r.Context(), audit); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "message_id 已被占用")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -2175,6 +2192,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 				previewText = "您有一条新消息"
 			}
 		}
+	}
+	if s.ShouldRedactPushPreview(r.Context(), claims.UID, req.ChannelID, req.ChannelType, req.Payload) {
+		previewText = "您有一条新消息"
 	}
 	s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, fromName, previewText)
 	s.NotifyMessageAPNs(r.Context(), claims.UID, req.ChannelID, req.ChannelType, audit.TGMsgID, fromName, previewText)
@@ -2551,6 +2571,7 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 		ChannelType       uint8    `json:"channel_type"`
 		LastMsgID         string   `json:"last_msg_id"`
 		LastReadMessageID string   `json:"last_read_message_id"`
+		MessageID         string   `json:"message_id"`
 		MessageIDs        []string `json:"message_ids"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
@@ -2561,9 +2582,33 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 		req.ChannelType = models.ChannelTypePerson
 	}
 	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	if req.ChannelID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id required")
+		return
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if !models.IsAdminRole(claims.Role) {
+			if !s.store.IsGroupMember(r.Context(), req.ChannelID, claims.UID) || s.store.IsGroupBanned(r.Context(), req.ChannelID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "仅非封禁群成员可标记该群已读")
+				return
+			}
+		}
+	} else if req.ChannelID != claims.UID && !models.IsAdminRole(claims.Role) {
+		if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "对方已屏蔽您的已读回执")
+			return
+		}
+		if !models.IsSystemUser(req.ChannelID, "") && !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "无权访问该私聊已读状态")
+			return
+		}
+	}
 	lastMsgID := strings.TrimSpace(req.LastMsgID)
 	if lastMsgID == "" {
 		lastMsgID = strings.TrimSpace(req.LastReadMessageID)
+	}
+	if lastMsgID == "" {
+		lastMsgID = strings.TrimSpace(req.MessageID)
 	}
 	if lastMsgID == "" && len(req.MessageIDs) > 0 {
 		for i := len(req.MessageIDs) - 1; i >= 0; i-- {
@@ -2579,14 +2624,20 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	msgSenderUID := ""
 	tgMsgID := 0
 	if lastMsgID != "" {
+		var resolvedMsg *models.AuditMessage
 		if msg, err := s.store.GetAuditMessage(r.Context(), lastMsgID); err == nil && msg != nil {
-			msgTS = msg.CreatedAt
-			msgSenderUID = msg.FromUID
-			tgMsgID = msg.TGMsgID
+			resolvedMsg = msg
 		} else if msg2, err2 := s.store.GetMessageByID(r.Context(), lastMsgID); err2 == nil && msg2 != nil {
-			msgTS = msg2.CreatedAt
-			msgSenderUID = msg2.FromUID
-			tgMsgID = msg2.TGMsgID
+			resolvedMsg = msg2
+		}
+		if resolvedMsg != nil {
+			if resolvedMsg.ChannelID != auditKey || resolvedMsg.ChannelType != req.ChannelType {
+				writeErr(w, http.StatusForbidden, "消息不属于目标会话")
+				return
+			}
+			msgTS = resolvedMsg.CreatedAt
+			msgSenderUID = resolvedMsg.FromUID
+			tgMsgID = resolvedMsg.TGMsgID
 		}
 	} else if req.ChannelID != "" {
 		if latest, err := s.store.GetChannelLatestMessage(r.Context(), auditKey, req.ChannelType); err == nil && latest != nil {
@@ -2621,7 +2672,14 @@ func (s *Server) handleReadReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	if allowReceipts {
 		for _, mid := range req.MessageIDs {
-			if mid != "" && mid != lastMsgID {
+			mid = strings.TrimSpace(mid)
+			if mid == "" || mid == lastMsgID {
+				continue
+			}
+			if mObj, mErr := s.store.GetMessageByID(r.Context(), mid); mErr == nil && mObj != nil {
+				if mObj.ChannelID != auditKey || mObj.ChannelType != req.ChannelType {
+					continue
+				}
 				_ = s.store.RecordMessageRead(r.Context(), mid, req.ChannelID, req.ChannelType, claims.UID)
 			}
 		}
@@ -2997,9 +3055,11 @@ func (s *Server) broadcastMediaFeatureFlag(msgType int) string {
 	case models.MsgTypeFile:
 		return "allow_send_file"
 	case models.MsgTypeSticker:
-		return "allow_send_sticker"
+		return "allow_stickers_and_gif"
 	case models.MsgTypePoll:
-		return "allow_send_poll"
+		return "allow_create_poll"
+	case models.MsgTypeTodoList:
+		return "allow_todo_lists"
 	default:
 		return ""
 	}
@@ -3052,13 +3112,22 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 		ThrottleMS   int                    `json:"throttle_ms"`
 		Targets      []broadcastTargetInput `json:"targets"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	req.MediaFileID = strings.TrimSpace(req.MediaFileID)
+	req.Title = strings.TrimSpace(req.Title)
+	if len([]rune(req.Title)) > 200 {
+		writeValidationErr(w, "MESSAGE_TOO_LONG", "群发任务标题不能超过 200 字")
+		return
+	}
 	if strings.TrimSpace(req.TemplateText) == "" && req.MediaFileID == "" {
 		writeErr(w, http.StatusBadRequest, "群发内容和附件不能同时为空")
+		return
+	}
+	if code, msg := ValidateMessageLength(req.TemplateText, req.MediaFileID != ""); code != "" {
+		writeValidationErr(w, code, msg)
 		return
 	}
 	if len(req.Targets) == 0 {
@@ -3076,6 +3145,10 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 	}
 	if req.MediaType == 0 {
 		req.MediaType = models.MsgTypeText
+	}
+	if !isClientSendableMsgType(req.MediaType) {
+		writeErr(w, http.StatusBadRequest, "不支持的群发消息类型")
+		return
 	}
 	if feat := s.broadcastMediaFeatureFlag(req.MediaType); feat != "" {
 		if !s.requireFeature(w, r, feat) {
@@ -3113,12 +3186,19 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 			writeErr(w, code, msg)
 			return
 		}
-		name := t.TargetName
+		name := strings.TrimSpace(t.TargetName)
 		if name == "" {
 			name = t.ChannelID
 		}
+		if len([]rune(name)) > 120 {
+			name = string([]rune(name)[:120])
+		}
 		rendered := strings.ReplaceAll(req.TemplateText, "{nickname}", name)
 		rendered = strings.ReplaceAll(rendered, "{昵称}", name)
+		if code, msg := ValidateMessageLength(rendered, req.MediaFileID != ""); code != "" {
+			writeValidationErr(w, code, msg)
+			return
+		}
 		targets = append(targets, models.BroadcastTarget{
 			ChannelID:    t.ChannelID,
 			ChannelType:  chType,
@@ -3147,13 +3227,16 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 	failed := 0
 	owner, _ := s.store.GetUserByUID(ctx, task.OwnerUID)
 	ownerClaims := &Claims{UID: task.OwnerUID}
+	ownerNickname := ""
 	if owner != nil {
 		ownerClaims.Role = owner.Role
 		ownerClaims.Username = owner.Username
+		ownerNickname = owner.Nickname
 	}
 	settings, _ := s.store.GetSettings(ctx)
 	ownerMutedOrInactive := owner == nil || owner.Status != "active" || owner.IsMuted(time.Now().UTC()) ||
-		(settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(ownerClaims.Role))
+		(settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(ownerClaims.Role)) ||
+		!isClientSendableMsgType(task.MediaType)
 	if !ownerMutedOrInactive {
 		if feat := s.broadcastMediaFeatureFlag(task.MediaType); feat != "" && !s.checkFeature(ctx, ownerClaims, feat) {
 			ownerMutedOrInactive = true
@@ -3204,6 +3287,7 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 			"type":         task.MediaType,
 			"message_id":   msgID,
 			"from_uid":     task.OwnerUID,
+			"from_name":    ownerNickname,
 			"text":         tg.RenderedText,
 			"broadcast_id": task.ID,
 			"sent_at":      time.Now().UTC().Format(time.RFC3339),
@@ -3216,16 +3300,30 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 				payload["url"] = strings.TrimRight(s.cfg.PublicAPIURL, "/") + "/api/v1/media/" + task.MediaFileID
 			}
 		}
+		var expiresAt *time.Time
+		if effectiveTTL := s.resolveEffectiveAutoDeleteTTL(ctx, task.OwnerUID, tg.ChannelID, tg.ChannelType, 0); effectiveTTL > 0 {
+			exp := time.Now().Add(time.Duration(effectiveTTL) * time.Second)
+			expiresAt = &exp
+			payload["expires_at"] = exp.UTC().Format(time.RFC3339)
+		}
 		payloadBytes, _ := json.Marshal(payload)
 		// Save audit message BEFORE sending so live MTProto bridge / replies can resolve it immediately.
-		_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
+		audit := &models.AuditMessage{
 			MessageID:   msgID,
 			ChannelID:   auditChannelKey(task.OwnerUID, tg.ChannelID, tg.ChannelType),
 			ChannelType: tg.ChannelType,
 			FromUID:     task.OwnerUID,
 			MsgType:     task.MediaType,
 			PayloadJSON: string(payloadBytes),
-		})
+			ExpiresAt:   expiresAt,
+		}
+		_ = s.store.SaveAuditMessage(ctx, audit)
+		if audit.TGMsgID > 0 {
+			payload["tg_msg_id"] = audit.TGMsgID
+			if updatedBytes, mErr := json.Marshal(payload); mErr == nil {
+				payloadBytes = updatedBytes
+			}
+		}
 		var sendErr error
 		if s.messenger != nil {
 			sendErr = s.messenger.SendMessage(ctx, task.OwnerUID, tg.ChannelID, tg.ChannelType, payloadBytes)
@@ -3458,15 +3556,19 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	durationMS, _ := strconv.Atoi(formVal("duration_ms"))
 
 	mimeType := partContentType
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if fSniff, err := os.Open(tmpPath); err == nil {
-			buf := make([]byte, 512)
-			n, _ := fSniff.Read(buf)
-			fSniff.Close()
-			if n > 0 {
+	hasImgMagic := false
+	if fSniff, err := os.Open(tmpPath); err == nil {
+		buf := make([]byte, 512)
+		n, _ := fSniff.Read(buf)
+		_ = fSniff.Close()
+		if n > 0 {
+			hasImgMagic = hasImageHeaderMagic(buf[:n])
+			if mimeType == "" || mimeType == "application/octet-stream" || hasImgMagic {
 				detected := http.DetectContentType(buf[:n])
 				if detected != "" && detected != "application/octet-stream" {
-					mimeType = detected
+					if mimeType == "" || mimeType == "application/octet-stream" || (hasImgMagic && strings.HasPrefix(strings.ToLower(detected), "image/")) {
+						mimeType = detected
+					}
 				}
 			}
 		}
@@ -3567,12 +3669,21 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	var needAsyncVideo bool
 
 	isVideoPreCheck := !isFileKind && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".mkv" || kindLower == "video" || kindLower == "video_note")
-	isImagePreCheck := !isVideoPreCheck && (isGIFUpload || strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar" || kindLower == "sticker")
-	if isImagePreCheck && mimeLower != "image/svg+xml" {
-		if dimErr := ValidateImageFileDimensions(dstPath); errors.Is(dimErr, ErrImageTooLarge) {
-			safeCleanupOldMediaPath(r.Context(), s.store, storageKey, dstPath, "", "", fileID)
-			writeErr(w, http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
-			return
+	isLottiePreCheck := mimeLower == "application/x-tgsticker" || ext == ".tgs"
+	isImagePreCheck := !isVideoPreCheck && !isLottiePreCheck && mimeLower != "image/svg+xml" &&
+		(isGIFUpload || strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "photo" || kindLower == "avatar" || kindLower == "sticker")
+	if hasImgMagic || isImagePreCheck {
+		if dimErr := ValidateImageFileDimensions(dstPath); dimErr != nil {
+			if errors.Is(dimErr, ErrImageTooLarge) {
+				safeCleanupOldMediaPath(r.Context(), s.store, storageKey, dstPath, "", "", fileID)
+				writeErr(w, http.StatusBadRequest, "图片尺寸过大，拒绝解码处理")
+				return
+			}
+			if errors.Is(dimErr, ErrImageInvalidHeader) {
+				safeCleanupOldMediaPath(r.Context(), s.store, storageKey, dstPath, "", "", fileID)
+				writeErr(w, http.StatusBadRequest, "无法解析合法图片尺寸，拒绝上传")
+				return
+			}
 		}
 	}
 
@@ -4372,6 +4483,10 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	password := strings.TrimSpace(req.Password)
 	if username == "" || len(password) < 6 {
 		writeErr(w, http.StatusBadRequest, "用户名不能为空且密码至少 6 位")
+		return
+	}
+	if !models.IsValidUsername(username) {
+		writeErr(w, http.StatusBadRequest, "用户名须以字母开头，长度 5-32 位，仅支持字母、数字和下划线")
 		return
 	}
 	nickname := strings.TrimSpace(req.Nickname)

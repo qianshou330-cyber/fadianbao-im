@@ -111,16 +111,16 @@ func (s *Server) canAccessChannel(ctx context.Context, claims *Claims, targetCha
 	if channelType == models.ChannelTypeGroup {
 		return s.store.IsGroupMember(ctx, targetChannelID, claims.UID)
 	}
-	// Person / DM channel
+	// Person / DM channel: MUST use canonical "p:<u1>:<u2>" key to prove participation.
+	// Bare peer UIDs without "p:" prefix cannot verify membership and are denied by default.
 	if strings.HasPrefix(targetChannelID, "p:") {
 		parts := strings.Split(targetChannelID, ":")
-		if len(parts) == 3 {
+		if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
 			return parts[1] == claims.UID || parts[2] == claims.UID
 		}
 		return false
 	}
-	// Raw peer UID: self (Saved Messages) or interacting peer
-	return true
+	return false
 }
 
 func (s *Server) requireGroupMember(w http.ResponseWriter, r *http.Request, groupID string) bool {
@@ -496,4 +496,182 @@ func (s *Server) resolvePublicDownloadURL(r *http.Request, rawURL string) string
 	}
 	return raw
 }
+
+// hasGroupAdminRight checks whether claims holds the specified granular Telegram ChatAdminRight
+// ("change_info", "delete_messages", "ban_users", "invite_users", "pin_messages", "manage_call", "add_admins").
+// System admins and group owners always hold all rights; legacy admins with an empty AdminRights map
+// retain default rights except "add_admins" (matching MTProto Gateway.hasGroupAdminRight).
+func (s *Server) hasGroupAdminRight(ctx context.Context, claims *Claims, groupID, right string) bool {
+	if claims == nil || strings.TrimSpace(groupID) == "" {
+		return false
+	}
+	if models.IsAdminRole(claims.Role) {
+		return true
+	}
+	g, err := s.store.GetGroup(ctx, groupID)
+	if err != nil || g == nil {
+		return false
+	}
+	if g.OwnerUID == claims.UID {
+		return true
+	}
+	if !s.store.IsGroupAdminOrOwner(ctx, groupID, claims.UID) {
+		return false
+	}
+	info, err := s.store.GetGroupMemberInfo(ctx, groupID, claims.UID)
+	if err != nil || info == nil {
+		return right != "add_admins"
+	}
+	if len(info.AdminRights) == 0 {
+		return right != "add_admins"
+	}
+	return info.AdminRights[right]
+}
+
+func (s *Server) requireGroupAdminRight(w http.ResponseWriter, r *http.Request, groupID, right, errMsg string) bool {
+	claims := getClaims(r.Context())
+	if claims == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	if s.hasGroupAdminRight(r.Context(), claims, groupID, right) {
+		return true
+	}
+	if strings.TrimSpace(errMsg) == "" {
+		errMsg = "仅拥有对应权限的群主或管理员可执行此操作"
+	}
+	writeErr(w, http.StatusForbidden, errMsg)
+	return false
+}
+
+// sanitizeGroupForViewer returns a shallow copy of g with sensitive management fields
+// (InviteSlug, BannedUIDs, and MemberUIDs for non-members) redacted according to caller privilege.
+func (s *Server) sanitizeGroupForViewer(ctx context.Context, claims *Claims, g *models.Group) *models.Group {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	if len(g.MemberUIDs) > 0 {
+		cp.MemberUIDs = append([]string(nil), g.MemberUIDs...)
+	}
+	if len(g.BannedUIDs) > 0 {
+		cp.BannedUIDs = append([]string(nil), g.BannedUIDs...)
+	}
+	isSysAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	isOwner := claims != nil && g.OwnerUID == claims.UID
+	if isSysAdmin || isOwner {
+		return &cp
+	}
+	isMember := claims != nil && s.store.IsGroupMember(ctx, g.GroupID, claims.UID)
+	if !isMember {
+		cp.MemberUIDs = nil
+		cp.BannedUIDs = nil
+		cp.InviteSlug = ""
+		return &cp
+	}
+	if !s.hasGroupAdminRight(ctx, claims, g.GroupID, "invite_users") {
+		cp.InviteSlug = ""
+	}
+	if !s.hasGroupAdminRight(ctx, claims, g.GroupID, "ban_users") {
+		cp.BannedUIDs = nil
+	}
+	return &cp
+}
+
+// PayloadHasSpoiler returns true when a message payload marks media spoiler=true
+// or includes any Spoiler rich-text entity (supporting both MTProto short keys and Web A long keys).
+func PayloadHasSpoiler(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	if sp, ok := payload["spoiler"].(bool); ok && sp {
+		return true
+	}
+	if sp, ok := payload["has_spoiler"].(bool); ok && sp {
+		return true
+	}
+	rawEnts, ok := payload["entities"]
+	if !ok || rawEnts == nil {
+		return false
+	}
+	checkEnt := func(t string) bool {
+		low := strings.ToLower(strings.TrimSpace(t))
+		return low == "spoiler" || low == "messageentityspoiler"
+	}
+	switch list := rawEnts.(type) {
+	case []any:
+		for _, item := range list {
+			if em, ok := item.(map[string]any); ok {
+				if t, _ := em["t"].(string); checkEnt(t) {
+					return true
+				}
+				if t, _ := em["type"].(string); checkEnt(t) {
+					return true
+				}
+			}
+		}
+	case []map[string]any:
+		for _, em := range list {
+			if t, _ := em["t"].(string); checkEnt(t) {
+				return true
+			}
+			if t, _ := em["type"].(string); checkEnt(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ShouldRedactPushPreview returns true if lock-screen push notifications must redact plaintext
+// (message contains Spoiler entity/media, global protect_content is enabled, group has protect_content,
+// or either side of a 1v1 conversation enabled protect_content).
+func (s *Server) ShouldRedactPushPreview(ctx context.Context, fromUID, targetChannelID string, channelType uint8, payload map[string]any) bool {
+	if PayloadHasSpoiler(payload) {
+		return true
+	}
+	if s == nil || s.store == nil {
+		return false
+	}
+	if settings, err := s.store.GetSettings(ctx); err == nil && settings.Features.GlobalProtectContent {
+		return true
+	}
+	if channelType == models.ChannelTypeGroup {
+		if g, err := s.store.GetGroup(ctx, targetChannelID); err == nil && g != nil && g.ProtectContent {
+			return true
+		}
+		return false
+	}
+	if fromUID != "" && targetChannelID != "" && fromUID != targetChannelID {
+		myProt, peerProt := s.get1v1ProtectContentFlags(ctx, fromUID, targetChannelID)
+		if myProt || peerProt {
+			return true
+		}
+	}
+	return false
+}
+
+// isSafeHTTPOrRelativeURL allows only http://, https://, or single-slash relative paths ("/...")
+// and rejects javascript:, data:, vbscript:, file:, protocol-relative "//", or control chars.
+func isSafeHTTPOrRelativeURL(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return false
+	}
+	for _, r := range u {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(u, "/") {
+		return !strings.HasPrefix(u, "//") && !strings.HasPrefix(u, "/\\")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	return (scheme == "http" || scheme == "https") && strings.TrimSpace(parsed.Host) != ""
+}
+
 

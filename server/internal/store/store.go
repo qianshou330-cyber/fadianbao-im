@@ -309,6 +309,7 @@ type Store interface {
 	UpsertWebPushSubscription(ctx context.Context, sub *models.WebPushSubscription) error
 	DeleteWebPushSubscription(ctx context.Context, userUID, endpoint string) error
 	ListWebPushSubscriptions(ctx context.Context, userUID string) ([]models.WebPushSubscription, error)
+	CountWebPushSubscriptions(ctx context.Context) (int, error)
 	GetSystemKV(ctx context.Context, key string) (string, error)
 	SetSystemKV(ctx context.Context, key, val string) error
 

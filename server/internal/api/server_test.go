@@ -150,7 +150,7 @@ func TestEndToEndBusinessFlows(t *testing.T) {
 
 	// 4. Admin creates Bob directly
 	rec = doReq(t, h, http.MethodPost, "/api/v1/admin/users", adminLogin.Token, map[string]any{
-		"username": "bob",
+		"username": "bob_u1",
 		"nickname": "陈安",
 		"password": "password123",
 		"role":     "member",
@@ -165,7 +165,7 @@ func TestEndToEndBusinessFlows(t *testing.T) {
 
 	// Bob login
 	rec = doReq(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
-		"login":    "bob",
+		"login":    "bob_u1",
 		"password": "password123",
 	})
 	var bobAuth struct {

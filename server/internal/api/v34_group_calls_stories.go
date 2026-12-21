@@ -195,6 +195,9 @@ func (s *Server) authorizeStoryMediaRef(
 	}
 	isLocalRef := fidExplicit != "" || fidFromURL != "" || hasLocalPath
 	if !isLocalRef {
+		if uTrim != "" && !isSafeHTTPOrRelativeURL(uTrim) {
+			return nil, "", "", http.StatusBadRequest, "不支持的媒体链接协议"
+		}
 		return nil, "", uTrim, 0, ""
 	}
 
@@ -454,6 +457,9 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_stories") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	settings, _ := s.store.GetSettings(r.Context())
 
@@ -679,6 +685,9 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_stories") {
+		return
+	}
+	if s.rejectIfMuted(w, r) {
 		return
 	}
 	claims := getClaims(r.Context())
@@ -1391,24 +1400,40 @@ func (s *Server) handleStartGroupCall(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_group_call") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.isUserInGroup(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群成员可发起群通话")
+	isSysAdmin := models.IsAdminRole(claims.Role)
+	if !isSysAdmin {
+		if !s.isUserInGroup(r.Context(), gid, claims.UID) || s.store.IsGroupBanned(r.Context(), gid, claims.UID) {
+			writeErr(w, http.StatusForbidden, "仅群成员可发起群通话")
+			return
+		}
+	}
+	g, gErr := s.store.GetGroup(r.Context(), gid)
+	if gErr != nil || g == nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
 		return
+	}
+	if !isSysAdmin && g.Kind == models.GroupKindChannel {
+		if !s.hasGroupAdminRight(r.Context(), claims, gid, "manage_call") && !s.hasGroupAdminRight(r.Context(), claims, gid, "post_messages") {
+			writeErr(w, http.StatusForbidden, "仅频道主或拥有直播/管理权限的管理员可发起频道直播通话")
+			return
+		}
 	}
 	var req struct {
 		Title   string `json:"title"`
 		IsVideo bool   `json:"is_video"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req)
+	if req.IsVideo && !s.requireFeature(w, r, "allow_video_call") {
+		return
+	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
-		if g, err := s.store.GetGroup(r.Context(), gid); err == nil {
-			title = g.Name + " 语音房"
-		} else {
-			title = "群组语音通话"
-		}
+		title = g.Name + " 语音房"
 	}
 	gc, err := s.store.CreateOrGetGroupCall(r.Context(), gid, claims.UID, title, req.IsVideo)
 	if err != nil {
@@ -1464,7 +1489,7 @@ func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
 		IsMuted   bool `json:"is_muted"`
 		IsVideoOn bool `json:"is_video_on"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req)
 	if req.IsVideoOn && !s.requireFeature(w, r, "allow_video_call") {
 		return
 	}
@@ -1518,7 +1543,7 @@ func (s *Server) handleUpdateGroupCallParticipant(w http.ResponseWriter, r *http
 		IsPresenting *bool `json:"is_presenting"`
 		IsVideoOn    *bool `json:"is_video_on"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1556,8 +1581,23 @@ func (s *Server) handleGroupCallSignal(w http.ResponseWriter, r *http.Request) {
 		SignalType string          `json:"signal_type"` // offer | answer | ice | speaking
 		Payload    json.RawMessage `json:"payload"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ToUID) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || strings.TrimSpace(req.ToUID) == "" {
 		writeErr(w, http.StatusBadRequest, "to_uid and signal_type are required")
+		return
+	}
+	req.ToUID = strings.TrimSpace(req.ToUID)
+	senderInCall := false
+	targetInCall := false
+	for _, p := range gc.Participants {
+		if p.UID == claims.UID {
+			senderInCall = true
+		}
+		if p.UID == req.ToUID {
+			targetInCall = true
+		}
+	}
+	if !senderInCall || !targetInCall {
+		writeErr(w, http.StatusForbidden, "仅通话房间内的双方成员可互发群通话信令")
 		return
 	}
 	evBytes, _ := json.Marshal(map[string]any{

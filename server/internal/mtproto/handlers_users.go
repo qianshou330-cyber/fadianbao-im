@@ -300,6 +300,7 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		ttlPeriod := 0
 		var dmPref models.ChannelPref
 		var peerPref models.ChannelPref
+		isTargetSys := models.IsSystemUser(target.UID, target.Role)
 		if target.UID != me.UID {
 			dmPref = g.loadChannelPref(r.ctx, me.UID, target.UID, models.ChannelTypePerson)
 			peerPref = g.loadChannelPref(r.ctx, target.UID, me.UID, models.ChannelTypePerson)
@@ -309,15 +310,17 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 			} else if dmPref.IsMuted {
 				notify.SetMuteUntil(2147483647)
 			}
-			ttlPeriod = dmPref.HistoryTTLSec
-			if ttlPeriod <= 0 {
-				ttlPeriod = g.effectiveDefaultHistoryTTL(r.ctx, me.UID)
-			} else {
-				if ttlPeriod >= 28*86400 && ttlPeriod <= 30*86400 {
-					ttlPeriod = 31 * 86400
-				}
-				if siteTTL := g.sitePrivateRetentionSec(r.ctx); siteTTL > 0 && ttlPeriod > siteTTL {
-					ttlPeriod = siteTTL
+			if !isTargetSys {
+				ttlPeriod = dmPref.HistoryTTLSec
+				if ttlPeriod <= 0 {
+					ttlPeriod = g.effectiveDefaultHistoryTTL(r.ctx, me.UID)
+				} else {
+					if ttlPeriod >= 28*86400 && ttlPeriod <= 30*86400 {
+						ttlPeriod = 31 * 86400
+					}
+					if siteTTL := g.sitePrivateRetentionSec(r.ctx); siteTTL > 0 && ttlPeriod > siteTTL {
+						ttlPeriod = siteTTL
+					}
 				}
 			}
 		} else {
@@ -325,7 +328,6 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		}
 		allowVoice := g.isFeatureAllowed(r.ctx, me, "allow_voice_call")
 		allowVideo := g.isFeatureAllowed(r.ctx, me, "allow_video_call")
-		isTargetSys := models.IsSystemUser(target.UID, target.Role)
 		full := tg.UserFull{
 			ID:               tgUser.ID,
 			About:            target.Bio,

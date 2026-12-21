@@ -446,6 +446,10 @@ const WebAppTab = ({
   useEffect(() => {
     bridgePortRef.current?.close();
     bridgePortRef.current = undefined;
+    return () => {
+      bridgePortRef.current?.close();
+      bridgePortRef.current = undefined;
+    };
   }, [isOpen, effectiveUrl]);
 
   const postNetworkBridgeToFrame = useLastCallback((options?: {
@@ -801,12 +805,24 @@ const WebAppTab = ({
     secondaryButton.iconCustomEmojiId,
   );
 
+  const closeWebAppTimeoutRef = useRef<number>();
+  useEffect(() => () => {
+    if (closeWebAppTimeoutRef.current) {
+      window.clearTimeout(closeWebAppTimeoutRef.current);
+      closeWebAppTimeoutRef.current = undefined;
+    }
+  }, []);
+
   const handleHideCloseModal = useLastCallback(() => {
     updateCurrentWebApp({ isCloseModalOpen: false });
   });
   const handleConfirmCloseModal = useLastCallback(() => {
     updateCurrentWebApp({ shouldConfirmClosing: false, isCloseModalOpen: false });
-    setTimeout(() => {
+    if (closeWebAppTimeoutRef.current) {
+      window.clearTimeout(closeWebAppTimeoutRef.current);
+    }
+    closeWebAppTimeoutRef.current = window.setTimeout(() => {
+      closeWebAppTimeoutRef.current = undefined;
       closeCurrentWebApp();
     }, ANIMATION_WAIT);
   });
@@ -1448,13 +1464,16 @@ const WebAppTab = ({
   const [backButtonTextWidth, setBackButtonTextWidth] = useState(0);
 
   // Notify view that height changed
-  useSyncEffect(() => {
-    setTimeout(() => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
       sendViewport();
       sendSafeArea();
     }, isTransforming ? 0 : ANIMATION_WAIT);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [shouldShowSecondaryButton, shouldHideSecondaryButton,
-    shouldShowMainButton, shouldShowMainButton,
+    shouldShowMainButton,
     renderingSecondaryButton?.position, sendViewport, isTransforming, modalHeight,
     sendSafeArea]);
 

@@ -1660,6 +1660,16 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			targets := append([]string(nil), uids...)
 			if poll.ChannelType == models.ChannelTypeGroup && poll.ChannelID != "" {
 				targets = append(targets, g.groupMemberUIDs(ctx, poll.ChannelID, nil)...)
+			} else if poll.ChannelType == models.ChannelTypePerson && strings.HasPrefix(poll.ChannelID, "p:") {
+				parts := strings.Split(poll.ChannelID, ":")
+				if len(parts) == 3 {
+					if parts[1] != "" {
+						targets = append(targets, parts[1])
+					}
+					if parts[2] != "" {
+						targets = append(targets, parts[2])
+					}
+				}
 			}
 			orig := g.originForMsg("poll:" + pollID)
 			g.pushUpdatesToUsers(targets, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
@@ -1683,20 +1693,27 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		default:
 			msgIDStr, _ := payload["message_id"].(string)
 			orig := g.originForMsg(msgIDStr)
+			expectedChKey := evt.ChannelID
+			if evt.ChannelType != models.ChannelTypeGroup && evt.FromUID != "" && evt.ChannelID != "" && !strings.HasPrefix(evt.ChannelID, "p:") {
+				expectedChKey = auditChannelKey(evt.FromUID, evt.ChannelID, models.ChannelTypePerson)
+			}
 			var audit *models.AuditMessage
 			if msgIDStr != "" {
 				if m, err := g.store.GetAuditMessage(ctx, msgIDStr); err == nil && m != nil {
+					// P0-R23-SRV-1: Strictly verify fetched audit record belongs to the exact event channel/sender
+					// so a colliding message_id can NEVER leak foreign chat plaintext or media into another session.
+					if m.ChannelType != evt.ChannelType ||
+						(expectedChKey != "" && m.ChannelID != expectedChKey) ||
+						(evt.FromUID != "" && m.FromUID != "" && m.FromUID != evt.FromUID) {
+						return
+					}
 					audit = m
 				}
 			}
 			if audit == nil {
-				chKey := evt.ChannelID
-				if evt.ChannelType != models.ChannelTypeGroup && evt.FromUID != "" && evt.ChannelID != "" && !strings.HasPrefix(evt.ChannelID, "p:") {
-					chKey = auditChannelKey(evt.FromUID, evt.ChannelID, models.ChannelTypePerson)
-				}
 				audit = &models.AuditMessage{
 					MessageID:   msgIDStr,
-					ChannelID:   chKey,
+					ChannelID:   expectedChKey,
 					ChannelType: evt.ChannelType,
 					FromUID:     evt.FromUID,
 					MsgType:     msgType,

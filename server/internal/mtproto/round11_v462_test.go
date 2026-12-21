@@ -280,18 +280,18 @@ func TestRound11V462PtsPaginationBrandingLangpackAndEmojiGroups(t *testing.T) {
 		}
 	}
 
-	// 4. Pixel-Verified Langpack: Version == 8 across ALL platforms & 0 leftover brand strings
-	if fdbLangPackVersion != 8 {
-		t.Fatalf("expected fdbLangPackVersion == 8, got %d", fdbLangPackVersion)
+	// 4. Pixel-Verified Langpack: Version == 9 across ALL platforms & 0 leftover brand strings
+	if fdbLangPackVersion != 9 {
+		t.Fatalf("expected fdbLangPackVersion == 9, got %d", fdbLangPackVersion)
 	}
 	for _, plat := range []string{"tdesktop", "android", "ios"} {
 		lp := buildLangPackResponse(plat, "zh-hans")
-		if lp.Version != 8 {
-			t.Fatalf("expected langpack %q Version=8, got %d", plat, lp.Version)
+		if lp.Version != fdbLangPackVersion {
+			t.Fatalf("expected langpack %q Version=%d, got %d", plat, fdbLangPackVersion, lp.Version)
 		}
 		ld := buildLangPackDifferenceResponse(plat, "zh-hans", 0)
-		if ld.Version != 8 {
-			t.Fatalf("expected langpack diff %q Version=8, got %d", plat, ld.Version)
+		if ld.Version != fdbLangPackVersion {
+			t.Fatalf("expected langpack diff %q Version=%d, got %d", plat, fdbLangPackVersion, ld.Version)
 		}
 	}
 	initLangPack()

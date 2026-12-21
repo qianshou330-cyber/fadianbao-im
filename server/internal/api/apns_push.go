@@ -432,13 +432,22 @@ func (s *Server) notifyMessageAPNsSyncWithOptions(ctx context.Context, fromUID, 
 	}
 
 	finalTitle := strings.TrimSpace(title)
-	if finalTitle == "" {
-		if isGroup {
-			if grp, gErr := s.store.GetGroup(ctx, targetChannelID); gErr == nil && grp != nil && strings.TrimSpace(grp.Name) != "" {
+	isBroadcastChannel := false
+	if isGroup {
+		if grp, gErr := s.store.GetGroup(ctx, targetChannelID); gErr == nil && grp != nil {
+			if grp.Kind == models.GroupKindChannel {
+				isBroadcastChannel = true
+			}
+			if finalTitle == "" && strings.TrimSpace(grp.Name) != "" {
 				finalTitle = grp.Name
 			}
-		} else if u, uErr := s.store.GetUserByUID(ctx, fromUID); uErr == nil && u != nil && strings.TrimSpace(u.Nickname) != "" {
-			finalTitle = u.Nickname
+		}
+	}
+	if finalTitle == "" {
+		if !isGroup {
+			if u, uErr := s.store.GetUserByUID(ctx, fromUID); uErr == nil && u != nil && strings.TrimSpace(u.Nickname) != "" {
+				finalTitle = u.Nickname
+			}
 		}
 		if strings.TrimSpace(finalTitle) == "" {
 			finalTitle = "发电报"
@@ -474,6 +483,14 @@ func (s *Server) notifyMessageAPNsSyncWithOptions(ctx context.Context, fromUID, 
 		if len(toks) == 0 {
 			continue
 		}
+		if recipUser, uErr := s.store.GetUserByUID(ctx, uid); uErr == nil && recipUser != nil {
+			if recipUser.Status != "" && recipUser.Status != "active" {
+				continue
+			}
+			if recipUser.IsFrozen() {
+				continue
+			}
+		}
 		if !isGroup && s.store.IsBlocked(ctx, uid, fromUID) {
 			continue
 		}
@@ -500,7 +517,11 @@ func (s *Server) notifyMessageAPNsSyncWithOptions(ctx context.Context, fromUID, 
 		if ns, nErr := s.store.GetUserNotificationSettings(ctx, uid); nErr == nil {
 			scope := ns.Private
 			if isGroup {
-				scope = ns.Group
+				if isBroadcastChannel {
+					scope = ns.Channels
+				} else {
+					scope = ns.Group
+				}
 			}
 			if scope.Silent || scope.MuteUntil > nowUnix {
 				continue
@@ -567,7 +588,12 @@ func (s *Server) notifyMessageAPNsSyncWithOptions(ctx context.Context, fromUID, 
 	var wg sync.WaitGroup
 	for _, t := range tasks {
 		task := t
-		apnsMsgWorkerSem <- struct{}{}
+		select {
+		case apnsMsgWorkerSem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

@@ -284,6 +284,38 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 	})
 }
 
+// publicMiniAppDTO exposes only client-facing Mini App fields on GET /api/v1/mini-apps,
+// concealing internal WebSocket upstream URLs, quota usage counters, connection limits, and package history.
+type publicMiniAppDTO struct {
+	ID                int64     `json:"id"`
+	Slug              string    `json:"slug"`
+	Title             string    `json:"title"`
+	ShortName         string    `json:"short_name"`
+	BotUsername       string    `json:"bot_username"`
+	URL               string    `json:"url"`
+	IconEmoji         string    `json:"icon_emoji"`
+	IconSVG           string    `json:"icon_svg"`
+	Description       string    `json:"description"`
+	Enabled           bool      `json:"enabled"`
+	ShowInSideMenu    bool      `json:"show_in_side_menu"`
+	ShowInAttachMenu  bool      `json:"show_in_attach_menu"`
+	OpenMode          string    `json:"open_mode"`
+	Visibility        string    `json:"visibility"`
+	SortOrder         int       `json:"sort_order"`
+	UseCompatProxy    bool      `json:"use_compat_proxy"`
+	AllowInsecureSSL  bool      `json:"allow_insecure_ssl"`
+	PinnedSSLSHA256   string    `json:"pinned_ssl_sha256"`
+	BotID             int64     `json:"bot_id"`
+	HostingMode       string    `json:"hosting_mode"`
+	RouteMode         string    `json:"route_mode"`
+	FallbackURL       string    `json:"fallback_url"`
+	CurrentPkgVersion int       `json:"current_pkg_version"`
+	WSRelayEnabled    bool      `json:"ws_relay_enabled"`
+	WSRelayURL        string    `json:"ws_relay_url,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
 // handleListMiniApps serves GET /api/v1/mini-apps (optional auth; filters admin_only visibility).
 func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
 	claims, hasAuth := s.parseOptionalMediaClaims(r)
@@ -294,7 +326,7 @@ func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	visible := make([]models.MiniApp, 0, len(apps))
+	visible := make([]publicMiniAppDTO, 0, len(apps))
 	for _, app := range apps {
 		if !app.Enabled {
 			continue
@@ -302,11 +334,39 @@ func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(app.Visibility, "admin_only") && !isAdmin {
 			continue
 		}
-		app.WSActiveConns = s.getMiniAppWSActiveConns(app.ID)
+		wsRelayURL := ""
 		if app.WSRelayEnabled && strings.TrimSpace(app.WSUpstreamURL) != "" {
-			app.WSRelayURL = fmt.Sprintf("/api/v1/mini-apps/%d/ws/", app.ID)
+			wsRelayURL = fmt.Sprintf("/api/v1/mini-apps/%d/ws/", app.ID)
 		}
-		visible = append(visible, app)
+		visible = append(visible, publicMiniAppDTO{
+			ID:                app.ID,
+			Slug:              app.Slug,
+			Title:             app.Title,
+			ShortName:         app.ShortName,
+			BotUsername:       app.BotUsername,
+			URL:               app.URL,
+			IconEmoji:         app.IconEmoji,
+			IconSVG:           app.IconSVG,
+			Description:       app.Description,
+			Enabled:           app.Enabled,
+			ShowInSideMenu:    app.ShowInSideMenu,
+			ShowInAttachMenu:  app.ShowInAttachMenu,
+			OpenMode:          app.OpenMode,
+			Visibility:        app.Visibility,
+			SortOrder:         app.SortOrder,
+			UseCompatProxy:    app.UseCompatProxy,
+			AllowInsecureSSL:  app.AllowInsecureSSL,
+			PinnedSSLSHA256:   app.PinnedSSLSHA256,
+			BotID:             app.BotID,
+			HostingMode:       app.HostingMode,
+			RouteMode:         app.RouteMode,
+			FallbackURL:       app.FallbackURL,
+			CurrentPkgVersion: app.CurrentPkgVersion,
+			WSRelayEnabled:    app.WSRelayEnabled,
+			WSRelayURL:        wsRelayURL,
+			CreatedAt:         app.CreatedAt,
+			UpdatedAt:         app.UpdatedAt,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mini_apps": visible})
 }

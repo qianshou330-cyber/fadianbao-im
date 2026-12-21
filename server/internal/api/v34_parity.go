@@ -640,30 +640,24 @@ func (s *Server) handleGetGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "无权访问该私密群组")
 		return
 	}
-	gCopy := *grp
-	if !isSysAdmin && !isMember {
-		gCopy.MemberUIDs = nil
-		gCopy.BannedUIDs = nil
-		gCopy.InviteSlug = ""
-	}
-	s.hydrateGroupMedia(&gCopy)
+	gCopy := s.sanitizeGroupForViewer(r.Context(), claims, grp)
+	s.hydrateGroupMedia(gCopy)
 	if claims != nil {
-		s.attachGroupViewerRights(r.Context(), &gCopy, claims.UID)
+		s.attachGroupViewerRights(r.Context(), gCopy, claims.UID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"group": &gCopy})
+	writeJSON(w, http.StatusOK, map[string]any{"group": gCopy})
 }
 
 func (s *Server) handleSetGroupUsername(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群主或管理员可修改公开群链接")
+	if !s.requireGroupAdminRight(w, r, gid, "change_info", "仅群主或拥有修改群信息权限的管理员可修改公开群链接") {
 		return
 	}
 	var req struct {
 		Username string `json:"username"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -684,14 +678,15 @@ func (s *Server) handleSetGroupUsername(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusConflict, "更新公开群链接失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+	gCopy := s.sanitizeGroupForViewer(r.Context(), claims, g)
+	s.hydrateGroupMedia(gCopy)
+	writeJSON(w, http.StatusOK, map[string]any{"group": gCopy})
 }
 
 func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可修改群设置")
+	if !s.requireGroupAdminRight(w, r, gid, "change_info", "仅群主或拥有修改群信息权限的管理员可修改群设置") {
 		return
 	}
 	var req struct {
@@ -701,7 +696,7 @@ func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Req
 		JoinToSend              *bool   `json:"join_to_send"`
 		ViewForumAsMessages     *bool   `json:"view_forum_as_messages"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -710,7 +705,9 @@ func (s *Server) handleUpdateGroupV34Settings(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"group": g})
+	gCopy := s.sanitizeGroupForViewer(r.Context(), claims, g)
+	s.hydrateGroupMedia(gCopy)
+	writeJSON(w, http.StatusOK, map[string]any{"group": gCopy})
 }
 
 func (s *Server) handleOwnerDeleteGroup(w http.ResponseWriter, r *http.Request) {
@@ -725,11 +722,27 @@ func (s *Server) handleOwnerDeleteGroup(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusForbidden, "仅群主可解散该群组")
 		return
 	}
+	memberUIDs := s.groupMemberUIDs(r.Context(), gid)
 	if err := s.store.DeleteGroup(r.Context(), gid); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if s.hub != nil {
+		if len(memberUIDs) > 0 {
+			delPayload, _ := json.Marshal(map[string]any{
+				"group_id":   gid,
+				"deleted":    true,
+				"deleted_by": claims.UID,
+			})
+			s.hub.PushToUIDs(memberUIDs, wshub.Event{
+				Type:        "group.deleted",
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+				FromUID:     claims.UID,
+				Payload:     delPayload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
 		s.hub.RemoveGroup(gid)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "group_id": gid})
@@ -807,9 +820,12 @@ func (s *Server) handleDeleteParticipantReaction(w http.ResponseWriter, r *http.
 	msgID := chi.URLParam(r, "messageID")
 	targetUID := chi.URLParam(r, "uid")
 	emoji := strings.TrimSpace(r.URL.Query().Get("emoji"))
+	origMsg, ok := s.requireMessageAccess(w, r, msgID)
+	if !ok {
+		return
+	}
 	if targetUID != claims.UID && !models.IsAdminRole(claims.Role) {
-		msg, err := s.store.GetMessageByID(r.Context(), msgID)
-		if err != nil || msg.ChannelType != models.ChannelTypeGroup || !s.store.IsGroupAdminOrOwner(r.Context(), msg.ChannelID, claims.UID) {
+		if origMsg.ChannelType != models.ChannelTypeGroup || !s.hasGroupAdminRight(r.Context(), claims, origMsg.ChannelID, "delete_messages") {
 			writeErr(w, http.StatusForbidden, "无权移除他人回应")
 			return
 		}
@@ -818,15 +834,41 @@ func (s *Server) handleDeleteParticipantReaction(w http.ResponseWriter, r *http.
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	reactions, _ := s.store.GetReactions(r.Context(), msgID)
+	if s.messenger != nil {
+		cmd, _ := json.Marshal(map[string]any{
+			"type":              models.MsgTypeReaction,
+			"target_msg_id":     msgID,
+			"target_message_id": msgID,
+			"emoji":             emoji,
+			"reactions":         reactions,
+			"operator_uid":      claims.UID,
+			"removed_uid":       targetUID,
+		})
+		if origMsg.ChannelType == models.ChannelTypeGroup {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, origMsg.ChannelID, models.ChannelTypeGroup, cmd)
+		} else if peer := personChannelPeerUID(origMsg.ChannelID, claims.UID); peer != "" {
+			_ = s.messenger.SendMessage(r.Context(), claims.UID, peer, models.ChannelTypePerson, cmd)
+		} else if a, b, pOk := parsePersonChannelParticipants(origMsg.ChannelID); pOk {
+			_ = s.messenger.SendMessage(r.Context(), a, b, models.ChannelTypePerson, cmd)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reactions": reactions})
 }
 
 func (s *Server) handleFetchAndIncrementMessageViews(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
+	if claims != nil && !models.IsAdminRole(claims.Role) {
+		if !allowSlidingWindowRate(&s.viewsRateMu, &s.viewsRateMap, claims.UID, 120, time.Minute) {
+			writeErr(w, http.StatusTooManyRequests, "浏览量查询过于频繁，请稍后再试")
+			return
+		}
+	}
 	var req struct {
 		MessageIDs []string `json:"message_ids"`
 		Increment  bool     `json:"increment"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -834,16 +876,25 @@ func (s *Server) handleFetchAndIncrementMessageViews(w http.ResponseWriter, r *h
 		req.MessageIDs = req.MessageIDs[:100]
 	}
 	views := make(map[string]int, len(req.MessageIDs))
-	for _, id := range req.MessageIDs {
-		if req.Increment {
-			if cnt, err := s.store.IncrementMessageViews(r.Context(), id); err == nil {
+	for _, rawID := range req.MessageIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		m, err := s.store.GetMessageByID(r.Context(), id)
+		if err != nil || m == nil {
+			continue
+		}
+		if !s.canAccessChannel(r.Context(), claims, m.ChannelID, m.ChannelType) {
+			continue
+		}
+		if req.Increment && claims != nil && s.allowViewIncrement(claims.UID, id) {
+			if cnt, incErr := s.store.IncrementMessageViews(r.Context(), id); incErr == nil {
 				views[id] = maxIntAPI(cnt, 1)
 				continue
 			}
 		}
-		if m, err := s.store.GetMessageByID(r.Context(), id); err == nil && m != nil {
-			views[id] = maxIntAPI(m.ViewsCount, 1)
-		}
+		views[id] = maxIntAPI(m.ViewsCount, 1)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"views": views})
 }
@@ -983,9 +1034,19 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 		if !s.requireGroupMember(w, r, req.ChannelID) {
 			return
 		}
-	} else if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
-		writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发送待办清单")
-		return
+	} else {
+		if models.IsSystemUser(req.ChannelID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持发送待办清单")
+			return
+		}
+		if req.ChannelID != claims.UID && (s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID)) {
+			writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法发送待办清单")
+			return
+		}
+		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发送待办清单")
+			return
+		}
 	}
 	msgID := uuid.NewString()
 	todoItems := make([]models.TodoItem, 0, len(req.Items))
@@ -999,6 +1060,10 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 			Title:     clean,
 			SortOrder: i,
 		})
+	}
+	if len(todoItems) == 0 {
+		writeErr(w, http.StatusBadRequest, "至少需要一项有效的待办内容")
+		return
 	}
 	canAppend := true
 	if req.OthersCanAppend != nil {
@@ -1039,6 +1104,11 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 	}
 	payloadBytes, _ := json.Marshal(payloadMap)
 	channelKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	var expiresAt *time.Time
+	if ttl := s.resolveEffectiveAutoDeleteTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, 0); ttl > 0 {
+		exp := time.Now().UTC().Add(time.Duration(ttl) * time.Second)
+		expiresAt = &exp
+	}
 	audit := &models.AuditMessage{
 		MessageID:   msgID,
 		ChannelID:   channelKey,
@@ -1046,6 +1116,7 @@ func (s *Server) handleCreateTodoList(w http.ResponseWriter, r *http.Request) {
 		FromUID:     claims.UID,
 		MsgType:     models.MsgTypeTodoList,
 		PayloadJSON: string(payloadBytes),
+		ExpiresAt:   expiresAt,
 	}
 	_ = s.store.SaveAuditMessage(r.Context(), audit)
 	if audit.TGMsgID > 0 {
@@ -1103,6 +1174,9 @@ func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_todo_lists") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	msgID := chi.URLParam(r, "messageID")
 	msg, ok := s.requireMessageAccess(w, r, msgID)
@@ -1127,7 +1201,7 @@ func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {
 		Items       []models.TodoItem `json:"items"`
 		AppendItems []string          `json:"append_items"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1216,6 +1290,9 @@ func (s *Server) handleToggleTodoItem(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_todo_lists") {
 		return
 	}
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	msgID := chi.URLParam(r, "messageID")
 	if _, ok := s.requireMessageAccess(w, r, msgID); !ok {
@@ -1236,7 +1313,7 @@ func (s *Server) handleToggleTodoItem(w http.ResponseWriter, r *http.Request) {
 		CompletedIDs []int `json:"completed_ids"`
 		Incompleted  []int `json:"incompleted_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}

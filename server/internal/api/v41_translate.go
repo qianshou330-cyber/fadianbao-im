@@ -628,7 +628,7 @@ func (s *Server) handleTranslateMessageV41(w http.ResponseWriter, r *http.Reques
 		TargetLang string          `json:"target_lang"`
 		To         string          `json:"to"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}

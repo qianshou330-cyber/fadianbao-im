@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"fadianbao/server/internal/models"
@@ -298,11 +299,21 @@ func (s *Server) isWebPushMutedForUser(ctx context.Context, uid, peerChannelID s
 		}
 	}
 
-	// 2. Check global scope notification settings
+	// 2. Check global scope notification settings (distinguish broadcast channels vs groups).
+	isBroadcastChannel := false
+	if channelType == models.ChannelTypeGroup && peerChannelID != "" {
+		if g, gErr := s.store.GetGroup(ctx, peerChannelID); gErr == nil && g != nil && g.Kind == models.GroupKindChannel {
+			isBroadcastChannel = true
+		}
+	}
 	if ns, err := s.store.GetUserNotificationSettings(ctx, uid); err == nil {
 		var scope models.NotificationScopeSetting
 		if channelType == models.ChannelTypeGroup {
-			scope = ns.Group
+			if isBroadcastChannel {
+				scope = ns.Channels
+			} else {
+				scope = ns.Group
+			}
 		} else {
 			scope = ns.Private
 		}
@@ -334,8 +345,12 @@ func (s *Server) buildWebPushTasks(bgCtx context.Context, fromUID, targetChannel
 
 	var recipients []string
 	var peerForMute string
+	isBroadcastChannel := false
 	if channelType == models.ChannelTypeGroup {
 		peerForMute = targetChannelID
+		if g, gErr := s.store.GetGroup(bgCtx, targetChannelID); gErr == nil && g != nil && g.Kind == models.GroupKindChannel {
+			isBroadcastChannel = true
+		}
 		if memberUIDs, err := s.store.ListGroupMemberUIDs(bgCtx, targetChannelID); err == nil {
 			recipients = make([]string, 0, len(memberUIDs))
 			for _, mUID := range memberUIDs {
@@ -381,6 +396,14 @@ func (s *Server) buildWebPushTasks(bgCtx context.Context, fromUID, targetChannel
 		if len(subs) == 0 {
 			continue
 		}
+		if recipUser, uErr := s.store.GetUserByUID(bgCtx, uid); uErr == nil && recipUser != nil {
+			if recipUser.Status != "" && recipUser.Status != "active" {
+				continue
+			}
+			if recipUser.IsFrozen() {
+				continue
+			}
+		}
 		if fromUID != "" && s.store.IsBlocked(bgCtx, uid, fromUID) {
 			continue
 		}
@@ -390,7 +413,11 @@ func (s *Server) buildWebPushTasks(bgCtx context.Context, fromUID, targetChannel
 		showPreviews := true
 		if ns, nErr := s.store.GetUserNotificationSettings(bgCtx, uid); nErr == nil {
 			if channelType == models.ChannelTypeGroup {
-				showPreviews = ns.Group.ShowPreviews
+				if isBroadcastChannel {
+					showPreviews = ns.Channels.ShowPreviews
+				} else {
+					showPreviews = ns.Group.ShowPreviews
+				}
 			} else {
 				showPreviews = ns.Private.ShowPreviews
 			}
@@ -456,12 +483,20 @@ func (s *Server) NotifyWebPushMessage(ctx context.Context, fromUID, targetChanne
 			return
 		}
 
+		var wg sync.WaitGroup
 		for _, t := range tasks {
 			task := t
-			webPushWorkerSem <- struct{}{}
+			select {
+			case webPushWorkerSem <- struct{}{}:
+			case <-bgCtx.Done():
+				wg.Wait()
+				return
+			}
+			wg.Add(1)
 			go func() {
+				defer wg.Done()
 				defer func() { <-webPushWorkerSem }()
-				pushCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				pushCtx, pCancel := context.WithTimeout(bgCtx, 5*time.Second)
 				status, sendErr := s.SendWebPush(pushCtx, task.sub, task.payloadJSON)
 				pCancel()
 				if sendErr != nil && (status == http.StatusNotFound || status == http.StatusGone) {
@@ -469,5 +504,6 @@ func (s *Server) NotifyWebPushMessage(ctx context.Context, fromUID, targetChanne
 				}
 			}()
 		}
+		wg.Wait()
 	}()
 }

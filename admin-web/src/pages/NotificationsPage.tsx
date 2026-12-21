@@ -352,6 +352,14 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
       const sent = res.sent_count ?? res.task?.sent_count ?? effectiveSendCount;
       const failed = res.failed_count ?? res.task?.failed_count ?? 0;
       const matched = res.matched_count ?? res.task?.matched_count ?? effectiveSendCount;
+      if (targetMode === 'uids' && res.task?.id && effectiveUids && effectiveUids.length > 0) {
+        try {
+          const fullSnapshot = effectiveUids.map((id) => manualSelectedMap[id] || { uid: id, username: id, nickname: id });
+          localStorage.setItem(`fdb_admin_notif_uids_${res.task.id}`, JSON.stringify(fullSnapshot));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
       showToast(
         `官方通知已成功投递至「发电报 服务通知 (777000)」：精准命中 ${matched} 人，成功送达 ${sent} 人${failed > 0 ? `，失败 ${failed} 人` : ''}`,
       );
@@ -380,12 +388,31 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     setPreviewTotal(0);
     setExcludedUids(new Set());
     setExcludeAll(false);
+    setErrorMsg('');
 
+    let truncatedNote = '';
     if (mode === 'uids') {
       const restored: Record<string, NotificationRecipient> = {};
+      if (task.id) {
+        try {
+          const cachedRaw = localStorage.getItem(`fdb_admin_notif_uids_${task.id}`);
+          if (cachedRaw) {
+            const cachedList = JSON.parse(cachedRaw);
+            if (Array.isArray(cachedList)) {
+              for (const item of cachedList) {
+                if (item && typeof item === 'object' && typeof item.uid === 'string' && item.uid) {
+                  restored[item.uid] = item as NotificationRecipient;
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore malformed cache
+        }
+      }
       const explicitUids = task.uids || task.target_uids || task.recipient_uids || [];
       for (const uid of explicitUids) {
-        if (uid) {
+        if (uid && !restored[uid]) {
           restored[uid] = { uid, username: uid, nickname: uid };
         }
       }
@@ -414,12 +441,18 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
           // ignore malformed preview json
         }
       }
-      if (Object.keys(restored).length > 0) {
-        setManualSelectedMap(restored);
+      const restoredCount = Object.keys(restored).length;
+      setManualSelectedMap(restored);
+      const expectedTotal = Math.max(task.matched_count || 0, task.sent_count || 0);
+      if (expectedTotal > restoredCount) {
+        truncatedNote = `注意：原任务共指定 ${expectedTotal} 人，但历史预览仅保留前 ${restoredCount} 人（超 20 人部分未随服务端摘要返回），请补全其余名单后再发送！`;
+        setErrorMsg(truncatedNote);
       }
     }
 
-    showToast('已一键复用历史模板，请点击「预览受众名单」确认后发送');
+    showToast(
+      truncatedNote || '已一键复用历史模板，请点击「预览受众名单」确认后发送',
+    );
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 

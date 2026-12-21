@@ -214,6 +214,9 @@ func (s *Server) DispatchDueScheduled(ctx context.Context) int {
 			})
 		}
 		pushPreview, _ := payload["text"].(string)
+		if s.ShouldRedactPushPreview(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, payload) {
+			pushPreview = "您有一条新消息"
+		}
 		s.NotifyWebPushMessage(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, sender.Nickname, pushPreview)
 		s.NotifyMessageAPNs(ctx, sm.OwnerUID, sm.ChannelID, sm.ChannelType, audit.TGMsgID, sender.Nickname, pushPreview)
 		dispatched++
@@ -235,7 +238,7 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 		MessageID   string `json:"message_id"`
 		PreviewText string `json:"preview_text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -253,8 +256,12 @@ func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if req.ChannelID != "" && req.ChannelID != claims.UID {
-		if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) {
-			writeErr(w, http.StatusForbidden, "对方已屏蔽您的操作")
+		if models.IsSystemUser(req.ChannelID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持置顶操作")
+			return
+		}
+		if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法置顶消息")
 			return
 		}
 		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
@@ -304,7 +311,7 @@ func (s *Server) handleUnpinMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := getClaims(r.Context())
-	chID := r.URL.Query().Get("channel_id")
+	chID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
 	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
@@ -313,8 +320,16 @@ func (s *Server) handleUnpinMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if uint8(chTypeInt) == models.ChannelTypePerson && chID != "" && chID != claims.UID {
+		if models.IsSystemUser(chID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持取消置顶")
+			return
+		}
 		if s.store.IsBlocked(r.Context(), chID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, chID) {
 			writeErr(w, http.StatusForbidden, "已被对方拉黑或已拉黑对方，无法取消置顶")
+			return
+		}
+		if !s.canInteractWithUser(r.Context(), claims, chID) {
+			writeErr(w, http.StatusForbidden, "无权操作该私聊置顶")
 			return
 		}
 	}
@@ -373,7 +388,7 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 		ChannelType uint8  `json:"channel_type"`
 		Emoji       string `json:"emoji"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -386,9 +401,15 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if origMsg.ChannelType == models.ChannelTypePerson {
-		if peer := personChannelPeerUID(origMsg.ChannelID, claims.UID); peer != "" && s.store.IsBlocked(r.Context(), peer, claims.UID) {
-			writeErr(w, http.StatusForbidden, "对方已屏蔽您的互动")
-			return
+		if peer := personChannelPeerUID(origMsg.ChannelID, claims.UID); peer != "" && peer != claims.UID {
+			if models.IsSystemUser(peer, "") {
+				writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持互动回应")
+				return
+			}
+			if s.store.IsBlocked(r.Context(), peer, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, peer) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法互动回应")
+				return
+			}
 		}
 	} else if origMsg.ChannelType == models.ChannelTypeGroup {
 		if s.store.IsGroupBanned(r.Context(), origMsg.ChannelID, claims.UID) {
@@ -465,7 +486,7 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		TargetChannelID   string   `json:"target_channel_id"`
 		TargetChannelType uint8    `json:"target_channel_type"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -480,6 +501,23 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			ChannelID:   strings.TrimSpace(req.TargetChannelID),
 			ChannelType: tType,
 		}}
+	}
+
+	const (
+		maxForwardTargets  = 50
+		maxForwardMessages = 100
+	)
+	if len(req.Targets) > maxForwardTargets {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("单次转发目标不能超过 %d 个", maxForwardTargets))
+		return
+	}
+	if len(req.MessageIDs) > maxForwardMessages || len(req.Messages) > maxForwardMessages {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("单次转发消息条数不能超过 %d 条", maxForwardMessages))
+		return
+	}
+	if len([]rune(strings.TrimSpace(req.SourceTitle))) > 200 {
+		writeValidationErr(w, "MESSAGE_TOO_LONG", "合并转发标题不能超过 200 字")
+		return
 	}
 
 	settings, _ := s.store.GetSettings(r.Context())
@@ -560,6 +598,10 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusForbidden, "已撤回的消息不允许转发")
 				return
 			}
+			if audit.ExpiresAt != nil && !audit.ExpiresAt.IsZero() && !audit.ExpiresAt.After(time.Now().UTC()) {
+				writeErr(w, http.StatusForbidden, "已过期的消息不允许转发")
+				return
+			}
 			if !s.canAccessChannel(r.Context(), claims, audit.ChannelID, audit.ChannelType) {
 				writeErr(w, http.StatusForbidden, "无权转发该消息")
 				return
@@ -608,10 +650,30 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// P0-2: Validate every media reference in req.Messages (file_id, media_url, url, thumb_url)
-	// before persisting or forwarding to prevent forged media oracle / protect_content exfiltration.
+	if len(req.Targets) == 0 || len(req.Messages) == 0 {
+		writeErr(w, http.StatusBadRequest, "targets and messages required")
+		return
+	}
+	if len(req.Messages) > maxForwardMessages {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("单次转发消息条数不能超过 %d 条", maxForwardMessages))
+		return
+	}
+
+	// P0-R23-SRV-3: Validate every req.Messages entry against strict client MsgType allowlist,
+	// anti-bomb payload rules, feature flags, and media ownership/protect_content authorization.
 	for i := range req.Messages {
 		m := &req.Messages[i]
+		typeCheckMap := map[string]any{}
+		if m.MsgType != 0 {
+			typeCheckMap["type"] = m.MsgType
+		}
+		validatedType, okType := parseAndValidateClientMsgType(typeCheckMap)
+		if !okType {
+			writeErr(w, http.StatusBadRequest, "不支持转发该消息类型")
+			return
+		}
+		m.MsgType = validatedType
+
 		if strings.TrimSpace(m.MediaURL) == "" && strings.TrimSpace(m.URL) != "" {
 			m.MediaURL = m.URL
 		}
@@ -622,18 +684,38 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		checkPayload := map[string]any{
+			"type":      m.MsgType,
+			"text":      m.Text,
+			"file_name": m.FileName,
 			"file_id":   m.FileID,
 			"media_url": m.MediaURL,
 			"url":       m.URL,
 			"thumb_url": m.ThumbURL,
 		}
+		if code, msg := ValidatePayloadAntiBomb(checkPayload, m.MsgType); code != "" {
+			writeValidationErr(w, code, msg)
+			return
+		}
 		if code, msg := s.authorizePayloadMediaRefs(r.Context(), claims, checkPayload); code != 0 {
 			writeErr(w, code, msg)
 			return
 		}
+		if !req.MergeCard {
+			if feat := s.broadcastMediaFeatureFlag(m.MsgType); feat != "" {
+				if !s.requireFeature(w, r, feat) {
+					return
+				}
+			}
+		}
 	}
 
-	for _, t := range req.Targets {
+	for i := range req.Targets {
+		req.Targets[i].ChannelID = strings.TrimSpace(req.Targets[i].ChannelID)
+		t := req.Targets[i]
+		if t.ChannelID == "" {
+			writeErr(w, http.StatusBadRequest, "目标会话 channel_id 不能为空")
+			return
+		}
 		chType := t.ChannelType
 		if chType == 0 {
 			chType = models.ChannelTypePerson
@@ -644,18 +726,14 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			}
 			if grp, err := s.store.GetGroup(r.Context(), t.ChannelID); err == nil && grp != nil {
 				for _, m := range req.Messages {
-					mType := m.MsgType
-					if mType == 0 {
-						mType = models.MsgTypeText
-					}
 					isGIF := strings.EqualFold(m.MimeType, "image/gif")
-					if code, msg := s.checkGroupSendRestrictions(r.Context(), claims, grp, mType, isGIF, false); code != 0 {
+					if code, msg := s.checkGroupSendRestrictions(r.Context(), claims, grp, m.MsgType, isGIF, false); code != 0 {
 						writeErr(w, code, msg)
 						return
 					}
 				}
 			}
-		} else if t.ChannelID != "" {
+		} else {
 			if models.IsSystemUser(t.ChannelID, "") {
 				writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持转发消息")
 				return
@@ -664,15 +742,16 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusForbidden, "当前暂不支持向非好友转发消息")
 				return
 			}
-			if s.store.IsBlocked(r.Context(), t.ChannelID, claims.UID) {
+			if t.ChannelID != claims.UID && (s.store.IsBlocked(r.Context(), t.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, t.ChannelID)) {
 				writeErr(w, http.StatusForbidden, "对方已拒收您的消息")
 				return
 			}
 		}
 	}
-	if len(req.Targets) == 0 || len(req.Messages) == 0 {
-		writeErr(w, http.StatusBadRequest, "targets and messages required")
-		return
+
+	realNickname := ""
+	if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil && u != nil {
+		realNickname = u.Nickname
 	}
 
 	sentIDs := make([]string, 0)
@@ -680,6 +759,11 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		chType := tg.ChannelType
 		if chType == 0 {
 			chType = models.ChannelTypePerson
+		}
+		var expiresAt *time.Time
+		if effectiveTTL := s.resolveEffectiveAutoDeleteTTL(r.Context(), claims.UID, tg.ChannelID, chType, 0); effectiveTTL > 0 {
+			exp := time.Now().Add(time.Duration(effectiveTTL) * time.Second)
+			expiresAt = &exp
 		}
 		if req.MergeCard {
 			msgID := uuid.NewString()
@@ -695,7 +779,7 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 					"msg_type":  m.MsgType,
 				})
 			}
-			title := req.SourceTitle
+			title := strings.TrimSpace(req.SourceTitle)
 			if title == "" {
 				title = "聊天记录"
 			}
@@ -703,22 +787,40 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				"type":           models.MsgTypeMergedForward,
 				"message_id":     msgID,
 				"from_uid":       claims.UID,
+				"from_name":      realNickname,
 				"text":           title + "的聊天记录",
 				"merged_records": records,
 				"sent_at":        time.Now().UTC().Format(time.RFC3339),
 			}
+			if expiresAt != nil {
+				payload["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+			}
 			raw, _ := json.Marshal(payload)
-			_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+			audit := &models.AuditMessage{
 				MessageID:   msgID,
 				ChannelID:   auditChannelKey(claims.UID, tg.ChannelID, chType),
 				ChannelType: chType,
 				FromUID:     claims.UID,
 				MsgType:     models.MsgTypeMergedForward,
 				PayloadJSON: string(raw),
-			})
+				ExpiresAt:   expiresAt,
+			}
+			_ = s.store.SaveAuditMessage(r.Context(), audit)
+			if audit.TGMsgID > 0 {
+				payload["tg_msg_id"] = audit.TGMsgID
+				if upd, mErr := json.Marshal(payload); mErr == nil {
+					raw = upd
+				}
+			}
 			if s.messenger != nil {
 				_ = s.messenger.SendMessage(r.Context(), claims.UID, tg.ChannelID, chType, raw)
 			}
+			pushPreview := title + "的聊天记录"
+			if s.ShouldRedactPushPreview(r.Context(), claims.UID, tg.ChannelID, chType, payload) {
+				pushPreview = "您有一条新消息"
+			}
+			s.NotifyWebPushMessage(r.Context(), claims.UID, tg.ChannelID, chType, realNickname, pushPreview)
+			s.NotifyMessageAPNs(r.Context(), claims.UID, tg.ChannelID, chType, audit.TGMsgID, realNickname, pushPreview)
 			sentIDs = append(sentIDs, msgID)
 			continue
 		}
@@ -726,13 +828,11 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 		for _, m := range req.Messages {
 			msgID := uuid.NewString()
 			mType := m.MsgType
-			if mType == 0 {
-				mType = models.MsgTypeText
-			}
 			payload := map[string]any{
 				"type":       mType,
 				"message_id": msgID,
 				"from_uid":   claims.UID,
+				"from_name":  realNickname,
 				"text":       m.Text,
 				"url":        m.MediaURL,
 				"file_name":  m.FileName,
@@ -747,22 +847,92 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 			if !req.HideSender && m.FromName != "" {
 				payload["forwarded_from"] = m.FromName
 			}
+			if expiresAt != nil {
+				payload["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+			}
 			raw, _ := json.Marshal(payload)
-			_ = s.store.SaveAuditMessage(r.Context(), &models.AuditMessage{
+			audit := &models.AuditMessage{
 				MessageID:   msgID,
 				ChannelID:   auditChannelKey(claims.UID, tg.ChannelID, chType),
 				ChannelType: chType,
 				FromUID:     claims.UID,
 				MsgType:     mType,
 				PayloadJSON: string(raw),
-			})
+				ExpiresAt:   expiresAt,
+			}
+			_ = s.store.SaveAuditMessage(r.Context(), audit)
+			if audit.TGMsgID > 0 {
+				payload["tg_msg_id"] = audit.TGMsgID
+				if upd, mErr := json.Marshal(payload); mErr == nil {
+					raw = upd
+				}
+			}
 			if s.messenger != nil {
 				_ = s.messenger.SendMessage(r.Context(), claims.UID, tg.ChannelID, chType, raw)
 			}
+			pushPreview := strings.TrimSpace(m.Text)
+			if pushPreview == "" {
+				switch mType {
+				case models.MsgTypeImage, models.MsgTypeAlbum:
+					pushPreview = "[图片]"
+				case models.MsgTypeVoice:
+					pushPreview = "[语音消息]"
+				case models.MsgTypeVideoNote:
+					pushPreview = "[视频消息]"
+				case models.MsgTypeSticker:
+					pushPreview = "[贴纸]"
+				case models.MsgTypeFile:
+					pushPreview = "[文件]"
+				default:
+					pushPreview = "转发了一条消息"
+				}
+			}
+			if s.ShouldRedactPushPreview(r.Context(), claims.UID, tg.ChannelID, chType, payload) {
+				pushPreview = "您有一条新消息"
+			}
+			s.NotifyWebPushMessage(r.Context(), claims.UID, tg.ChannelID, chType, realNickname, pushPreview)
+			s.NotifyMessageAPNs(r.Context(), claims.UID, tg.ChannelID, chType, audit.TGMsgID, realNickname, pushPreview)
 			sentIDs = append(sentIDs, msgID)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"forwarded_ids": sentIDs})
+}
+
+func pollCanonicalChannelID(p *models.Poll) string {
+	if p == nil {
+		return ""
+	}
+	chID := strings.TrimSpace(p.ChannelID)
+	if chID == "" {
+		return ""
+	}
+	if p.ChannelType == models.ChannelTypePerson && !strings.HasPrefix(chID, "p:") {
+		if strings.TrimSpace(p.CreatorUID) != "" {
+			return canonicalPersonChannel(p.CreatorUID, chID)
+		}
+		return ""
+	}
+	return chID
+}
+
+func pollDeliveryTargetID(p *models.Poll, actorUID string) string {
+	canon := pollCanonicalChannelID(p)
+	if canon == "" {
+		return ""
+	}
+	if p.ChannelType == models.ChannelTypeGroup {
+		return canon
+	}
+	if peer := personChannelPeerUID(canon, actorUID); peer != "" {
+		return peer
+	}
+	if a, b, ok := parsePersonChannelParticipants(canon); ok {
+		if a != actorUID {
+			return a
+		}
+		return b
+	}
+	return ""
 }
 
 func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
@@ -785,45 +955,84 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if strings.TrimSpace(req.Question) == "" || len(req.Options) < 2 {
+	req.ChannelID = strings.TrimSpace(req.ChannelID)
+	if req.ChannelID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id 不能为空")
+		return
+	}
+	question := strings.TrimSpace(req.Question)
+	if question == "" {
 		writeErr(w, http.StatusBadRequest, "投票主题不能为空且至少包含 2 个选项")
 		return
 	}
-	if len(req.Options) > MaxPollOptions {
-		writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("投票选项超过上限（最多 %d 个）", MaxPollOptions))
+	if code, msg := ValidateMessageLength(question, false); code != "" {
+		writeValidationErr(w, code, msg)
 		return
 	}
-	if code, msg := ValidateMessageLength(req.Question, false); code != "" {
-		writeValidationErr(w, code, msg)
+	opts := make([]models.PollOption, 0, len(req.Options))
+	for _, text := range req.Options {
+		t := strings.TrimSpace(text)
+		if t == "" {
+			continue
+		}
+		if len([]rune(t)) > 200 {
+			writeValidationErr(w, "MESSAGE_TOO_LONG", "单个投票选项不能超过 200 字")
+			return
+		}
+		opts = append(opts, models.PollOption{Index: len(opts), Text: t, VoterUIDs: []string{}})
+	}
+	if len(opts) < 2 {
+		writeErr(w, http.StatusBadRequest, "投票主题不能为空且至少包含 2 个有效选项")
+		return
+	}
+	if len(opts) > MaxPollOptions {
+		writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("投票选项超过上限（最多 %d 个）", MaxPollOptions))
 		return
 	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypeGroup
 	}
-	if req.ChannelType == models.ChannelTypeGroup && req.ChannelID != "" {
+	if req.ChannelType != models.ChannelTypeGroup && req.ChannelType != models.ChannelTypePerson {
+		writeErr(w, http.StatusBadRequest, "无效的会话类型")
+		return
+	}
+	if req.ChannelType == models.ChannelTypeGroup {
 		if !s.requireGroupMember(w, r, req.ChannelID) {
 			return
 		}
-	} else if req.ChannelType == models.ChannelTypePerson && req.ChannelID != "" && !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
-		writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发送投票")
-		return
-	}
-	msgID := uuid.NewString()
-	pollID := "poll_" + randomHex(6)
-	opts := make([]models.PollOption, 0, len(req.Options))
-	for i, text := range req.Options {
-		t := strings.TrimSpace(text)
-		if t != "" {
-			opts = append(opts, models.PollOption{Index: i, Text: t, VoterUIDs: []string{}})
+		grp, err := s.store.GetGroup(r.Context(), req.ChannelID)
+		if err != nil || grp == nil {
+			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, grp, models.MsgTypePoll, false, true); code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
+	} else {
+		if models.IsSystemUser(req.ChannelID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号为只读通道，不支持发起投票")
+			return
+		}
+		if req.ChannelID != claims.UID && (s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID)) {
+			writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法发起投票")
+			return
+		}
+		if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+			writeErr(w, http.StatusForbidden, "当前暂不支持向非好友发送投票")
+			return
 		}
 	}
+	canonChannelID := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	msgID := uuid.NewString()
+	pollID := "poll_" + randomHex(6)
 	poll := &models.Poll{
 		PollID:        pollID,
 		MessageID:     msgID,
-		ChannelID:     req.ChannelID,
+		ChannelID:     canonChannelID,
 		ChannelType:   req.ChannelType,
 		CreatorUID:    claims.UID,
-		Question:      strings.TrimSpace(req.Question),
+		Question:      question,
 		AllowMultiple: req.AllowMultiple,
 		IsAnonymous:   req.IsAnonymous,
 		Options:       opts,
@@ -832,22 +1041,34 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	realNickname := ""
+	if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil && u != nil {
+		realNickname = u.Nickname
+	}
 	payload := map[string]any{
 		"type":       models.MsgTypePoll,
 		"message_id": msgID,
 		"from_uid":   claims.UID,
+		"from_name":  realNickname,
 		"text":       "[投票] " + poll.Question,
 		"poll":       poll,
 		"sent_at":    time.Now().UTC().Format(time.RFC3339),
 	}
+	var expiresAt *time.Time
+	if effectiveTTL := s.resolveEffectiveAutoDeleteTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, 0); effectiveTTL > 0 {
+		exp := time.Now().Add(time.Duration(effectiveTTL) * time.Second)
+		expiresAt = &exp
+		payload["expires_at"] = exp.UTC().Format(time.RFC3339)
+	}
 	raw, _ := json.Marshal(payload)
 	audit := &models.AuditMessage{
 		MessageID:   msgID,
-		ChannelID:   auditChannelKey(claims.UID, req.ChannelID, req.ChannelType),
+		ChannelID:   canonChannelID,
 		ChannelType: req.ChannelType,
 		FromUID:     claims.UID,
 		MsgType:     models.MsgTypePoll,
 		PayloadJSON: string(raw),
+		ExpiresAt:   expiresAt,
 	}
 	_ = s.store.SaveAuditMessage(r.Context(), audit)
 	if audit.TGMsgID > 0 {
@@ -856,12 +1077,16 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 			raw = upd
 		}
 	}
-	if s.messenger != nil && req.ChannelID != "" {
+	if s.messenger != nil {
 		_ = s.messenger.SendMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, raw)
 	}
-	if req.ChannelID != "" {
-		s.clearUserDraftOnSend(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
+	s.clearUserDraftOnSend(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
+	pushPreview := "[投票] " + poll.Question
+	if s.ShouldRedactPushPreview(r.Context(), claims.UID, req.ChannelID, req.ChannelType, payload) {
+		pushPreview = "您有一条新消息"
 	}
+	s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, realNickname, pushPreview)
+	s.NotifyMessageAPNs(r.Context(), claims.UID, req.ChannelID, req.ChannelType, audit.TGMsgID, realNickname, pushPreview)
 	writeJSON(w, http.StatusCreated, map[string]any{"poll": poll, "message_id": msgID})
 }
 
@@ -869,11 +1094,12 @@ func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	pollID := chi.URLParam(r, "pollID")
 	poll, err := s.store.GetPoll(r.Context(), pollID)
-	if err != nil {
+	if err != nil || poll == nil {
 		writeErr(w, http.StatusNotFound, "poll not found")
 		return
 	}
-	if poll.ChannelID != "" && !s.canAccessChannel(r.Context(), claims, poll.ChannelID, poll.ChannelType) {
+	canonChID := pollCanonicalChannelID(poll)
+	if canonChID == "" || !s.canAccessChannel(r.Context(), claims, canonChID, poll.ChannelType) {
 		writeErr(w, http.StatusForbidden, "无权查看该投票")
 		return
 	}
@@ -881,21 +1107,40 @@ func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfMuted(w, r) {
+		return
+	}
 	claims := getClaims(r.Context())
 	pollID := chi.URLParam(r, "pollID")
 	existing, err := s.store.GetPoll(r.Context(), pollID)
-	if err != nil {
+	if err != nil || existing == nil {
 		writeErr(w, http.StatusNotFound, "poll not found")
 		return
 	}
-	if existing.ChannelID != "" && !s.canAccessChannel(r.Context(), claims, existing.ChannelID, existing.ChannelType) {
+	canonChID := pollCanonicalChannelID(existing)
+	if canonChID == "" || !s.canAccessChannel(r.Context(), claims, canonChID, existing.ChannelType) {
 		writeErr(w, http.StatusForbidden, "无权参与该投票")
 		return
+	}
+	if existing.ChannelType == models.ChannelTypeGroup {
+		if !models.IsAdminRole(claims.Role) && s.store.IsGroupBanned(r.Context(), canonChID, claims.UID) {
+			writeErr(w, http.StatusForbidden, "您已被移出或封禁于该群组")
+			return
+		}
+	} else if peer := personChannelPeerUID(canonChID, claims.UID); peer != "" && peer != claims.UID {
+		if models.IsSystemUser(peer, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持投票互动")
+			return
+		}
+		if s.store.IsBlocked(r.Context(), peer, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, peer) {
+			writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法参与投票")
+			return
+		}
 	}
 	var req struct {
 		OptionIndices []int `json:"option_indices"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -912,11 +1157,12 @@ func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd, _ := json.Marshal(map[string]any{
-		"type": models.MsgTypePollVote,
-		"poll": poll,
+		"type":    models.MsgTypePollVote,
+		"poll_id": poll.PollID,
+		"poll":    poll,
 	})
-	if s.messenger != nil && poll.ChannelID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, poll.ChannelID, poll.ChannelType, cmd)
+	if targetID := pollDeliveryTargetID(poll, claims.UID); s.messenger != nil && targetID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, targetID, poll.ChannelType, cmd)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
 }
@@ -929,13 +1175,14 @@ func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "poll not found")
 		return
 	}
-	if existing.ChannelID != "" && !s.canAccessChannel(r.Context(), claims, existing.ChannelID, existing.ChannelType) && !models.IsAdminRole(claims.Role) {
+	canonChID := pollCanonicalChannelID(existing)
+	if (canonChID == "" || !s.canAccessChannel(r.Context(), claims, canonChID, existing.ChannelType)) && !models.IsAdminRole(claims.Role) {
 		writeErr(w, http.StatusForbidden, "无权访问该投票所在会话")
 		return
 	}
 	canClose := existing.CreatorUID == claims.UID || models.IsAdminRole(claims.Role)
-	if !canClose && existing.ChannelType == models.ChannelTypeGroup && existing.ChannelID != "" {
-		canClose = s.store.IsGroupAdminOrOwner(r.Context(), existing.ChannelID, claims.UID)
+	if !canClose && existing.ChannelType == models.ChannelTypeGroup && canonChID != "" {
+		canClose = s.store.IsGroupAdminOrOwner(r.Context(), canonChID, claims.UID)
 	}
 	if !canClose {
 		writeErr(w, http.StatusForbidden, "仅投票发起人或管理员可结束投票")
@@ -947,11 +1194,12 @@ func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd, _ := json.Marshal(map[string]any{
-		"type": models.MsgTypePollVote,
-		"poll": poll,
+		"type":    models.MsgTypePollVote,
+		"poll_id": poll.PollID,
+		"poll":    poll,
 	})
-	if s.messenger != nil && poll.ChannelID != "" {
-		_ = s.messenger.SendMessage(r.Context(), claims.UID, poll.ChannelID, poll.ChannelType, cmd)
+	if targetID := pollDeliveryTargetID(poll, claims.UID); s.messenger != nil && targetID != "" {
+		_ = s.messenger.SendMessage(r.Context(), claims.UID, targetID, poll.ChannelType, cmd)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"poll": poll})
 }
@@ -1146,7 +1394,7 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 		ThemeEmoticon    *string         `json:"theme_emoticon"`
 		HistoryTTLSec    *int            `json:"history_ttl_sec"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1158,6 +1406,62 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypePerson
 	}
+
+	wantsTTL := req.AutoDeleteTTLSec != nil || req.HistoryTTLSec != nil
+	wantsProtect := req.ProtectContent != nil
+	if req.ChannelType == models.ChannelTypePerson && models.IsSystemUser(req.ChannelID, "") {
+		if wantsTTL || wantsProtect {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持设置自动删除或防转发保护")
+			return
+		}
+	}
+	if wantsTTL {
+		requestedTTL := 0
+		if req.AutoDeleteTTLSec != nil && *req.AutoDeleteTTLSec > requestedTTL {
+			requestedTTL = *req.AutoDeleteTTLSec
+		}
+		if req.HistoryTTLSec != nil && *req.HistoryTTLSec > requestedTTL {
+			requestedTTL = *req.HistoryTTLSec
+		}
+		if requestedTTL > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
+			return
+		}
+		if req.ChannelType == models.ChannelTypeGroup {
+			if !s.requireGroupAdminRight(w, r, req.ChannelID, "change_info", "仅群主或拥有修改群信息权限的管理员可设置自动删除") {
+				return
+			}
+		} else if req.ChannelID != claims.UID {
+			if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法修改自动删除设置")
+				return
+			}
+			if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "无权修改该会话的自动删除设置")
+				return
+			}
+		}
+	}
+	if wantsProtect {
+		if req.ChannelType == models.ChannelTypeGroup {
+			if !s.requireGroupAdminRight(w, r, req.ChannelID, "change_info", "仅群主或管理员可设置群防转发保护") {
+				return
+			}
+		} else {
+			if req.ChannelID == claims.UID {
+				writeErr(w, http.StatusBadRequest, "不支持对个人收藏夹开启防转发")
+				return
+			}
+			if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法修改防转发保护")
+				return
+			}
+			if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {
+				writeErr(w, http.StatusForbidden, "无权修改该会话的防转发保护")
+				return
+			}
+		}
+	}
+
 	pref, found, err := s.store.GetChannelPref(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1170,6 +1474,7 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 			ChannelType: req.ChannelType,
 		}
 	}
+	prevProtect := pref.ProtectContent
 	if req.IsMuted != nil {
 		pref.IsMuted = *req.IsMuted
 	}
@@ -1223,6 +1528,56 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if wantsProtect {
+		if req.ChannelType == models.ChannelTypeGroup {
+			enabled := *req.ProtectContent
+			if updated, gErr := s.store.UpdateGroupExtra(r.Context(), req.ChannelID, nil, nil, &enabled); gErr == nil && updated != nil {
+				s.broadcastGroupUpdated(r.Context(), updated)
+			}
+		} else if s.hub != nil && req.ChannelID != claims.UID {
+			_, peerEnabled := s.get1v1ProtectContentFlags(r.Context(), claims.UID, req.ChannelID)
+			nowMS := time.Now().UnixMilli()
+			actorPayload, _ := json.Marshal(map[string]any{
+				"channel_id":               req.ChannelID,
+				"channel_type":             models.ChannelTypePerson,
+				"actor_uid":                claims.UID,
+				"peer_uid":                 req.ChannelID,
+				"prev_value":               prevProtect,
+				"enabled":                  *req.ProtectContent,
+				"no_forwards_my_enabled":   *req.ProtectContent,
+				"no_forwards_peer_enabled": peerEnabled,
+			})
+			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+				Type:        "noforwards.updated",
+				ChannelID:   req.ChannelID,
+				ChannelType: models.ChannelTypePerson,
+				FromUID:     claims.UID,
+				TargetUID:   req.ChannelID,
+				Payload:     actorPayload,
+				Timestamp:   nowMS,
+			})
+			peerPayload, _ := json.Marshal(map[string]any{
+				"channel_id":               claims.UID,
+				"channel_type":             models.ChannelTypePerson,
+				"actor_uid":                claims.UID,
+				"peer_uid":                 req.ChannelID,
+				"prev_value":               prevProtect,
+				"enabled":                  *req.ProtectContent,
+				"no_forwards_my_enabled":   peerEnabled,
+				"no_forwards_peer_enabled": *req.ProtectContent,
+				"skip_mtproto_bridge":      true,
+			})
+			s.hub.PushToUIDs([]string{req.ChannelID}, wshub.Event{
+				Type:        "noforwards.updated",
+				ChannelID:   claims.UID,
+				ChannelType: models.ChannelTypePerson,
+				FromUID:     claims.UID,
+				TargetUID:   req.ChannelID,
+				Payload:     peerPayload,
+				Timestamp:   nowMS,
+			})
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"pref": pref})
 }
 
@@ -1232,6 +1587,13 @@ func (s *Server) handleListChannelPrefs(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// Never expose auto-delete TTL on 777000 official service channel.
+	for i := range prefs {
+		if prefs[i].ChannelType == models.ChannelTypePerson && models.IsSystemUser(prefs[i].ChannelID, "") {
+			prefs[i].AutoDeleteTTLSec = 0
+			prefs[i].HistoryTTLSec = 0
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"prefs": prefs})
 }
@@ -1349,7 +1711,7 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 		AppendItems   bool                 `json:"append_items"`
 		Items         []models.StickerItem `json:"items"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1362,15 +1724,21 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 	var existingPack *models.StickerPack
 	if packID == "" {
 		packID = "sp_" + uuid.NewString()[:8]
-	} else if ep, err := s.store.GetStickerPackByID(r.Context(), packID); err == nil && ep != nil {
-		// P0-SRV-4: Reject overwriting another user's or official sticker pack unless owner or admin.
-		if ep.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
-			writeErr(w, http.StatusForbidden, "无权修改或覆盖他人贴纸包")
+	} else {
+		if strings.HasPrefix(strings.ToLower(packID), "fadianbao_") && !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "无权覆盖官方内置贴纸包")
 			return
 		}
-		existingPack = ep
-		if ep.OwnerUID != "" {
-			ownerUID = ep.OwnerUID
+		if ep, err := s.store.GetStickerPackByID(r.Context(), packID); err == nil && ep != nil {
+			// P0-SRV-4: Reject overwriting another user's or official sticker pack unless owner or admin.
+			if ep.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) {
+				writeErr(w, http.StatusForbidden, "无权修改或覆盖他人贴纸包")
+				return
+			}
+			existingPack = ep
+			if ep.OwnerUID != "" {
+				ownerUID = ep.OwnerUID
+			}
 		}
 	}
 	isPub := false
@@ -1383,7 +1751,12 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	items := normalizeStickerItems(req.Items)
-	for _, it := range items {
+	for i := range items {
+		it := &items[i]
+		if !isSafeHTTPOrRelativeURL(it.MediaURL) {
+			writeErr(w, http.StatusBadRequest, "贴纸资源链接协议不合法")
+			return
+		}
 		if strings.TrimSpace(it.MediaURL) != "" {
 			if _, code, msg := s.authorizeMediaRef(r.Context(), claims, "", it.MediaURL); code != 0 {
 				writeErr(w, code, msg)
@@ -1419,10 +1792,19 @@ func (s *Server) handleUpsertStickerPack(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if pack.IsPublic {
-		s.broadcastStickerPackEvent("sticker_pack.updated", pack.PackID, pack)
+	respPack := *pack
+	if len(pack.Items) > 0 {
+		signedItems := make([]models.StickerItem, len(pack.Items))
+		copy(signedItems, pack.Items)
+		for i := range signedItems {
+			signedItems[i].MediaURL = s.SignMediaURLIfLocal(signedItems[i].MediaURL)
+		}
+		respPack.Items = signedItems
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"pack": pack})
+	if pack.IsPublic {
+		s.broadcastStickerPackEvent("sticker_pack.updated", pack.PackID, &respPack)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"pack": &respPack})
 }
 
 func (s *Server) handleDeleteStickerPack(w http.ResponseWriter, r *http.Request) {

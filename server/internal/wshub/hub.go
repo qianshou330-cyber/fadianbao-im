@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fadianbao/server/internal/wukong"
@@ -62,9 +63,11 @@ type ClientConn struct {
 	writeMu   sync.Mutex
 	closed    bool
 	sendCh    chan []byte
-	done      chan struct{}
-	closeOnce sync.Once
-	cancel    context.CancelFunc
+	done         chan struct{}
+	closeOnce    sync.Once
+	cancel       context.CancelFunc
+	registered   atomic.Bool
+	unregistered atomic.Bool
 
 	signalMu     sync.Mutex
 	signalTokens float64
@@ -731,6 +734,8 @@ func (h *Hub) registerConn(cc *ClientConn, groupIDs []string, enforceLimits bool
 	// without closing earlier tabs with "replaced".
 	if _, exists := h.byUID[cc.UID][cc.SessionID][cc]; !exists {
 		h.byUID[cc.UID][cc.SessionID][cc] = struct{}{}
+		cc.registered.Store(true)
+		cc.unregistered.Store(false)
 		h.totalConns++
 	}
 
@@ -754,20 +759,30 @@ func (h *Hub) registerConn(cc *ClientConn, groupIDs []string, enforceLimits bool
 	return wasEmpty, true
 }
 
+func (h *Hub) releaseConnCountLocked(cc *ClientConn) {
+	if cc == nil || !cc.registered.Load() {
+		return
+	}
+	if cc.unregistered.CompareAndSwap(false, true) {
+		if h.totalConns > 0 {
+			h.totalConns--
+		}
+	}
+}
+
 func (h *Hub) unregisterConn(cc *ClientConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if cc == nil {
+		return false
+	}
+	defer h.releaseConnCountLocked(cc)
 	m := h.byUID[cc.UID]
 	if m == nil {
 		return false
 	}
 	if tabSet, ok := m[cc.SessionID]; ok {
-		if _, exists := tabSet[cc]; exists {
-			delete(tabSet, cc)
-			if h.totalConns > 0 {
-				h.totalConns--
-			}
-		}
+		delete(tabSet, cc)
 		if len(tabSet) == 0 {
 			delete(m, cc.SessionID)
 		}
@@ -1056,6 +1071,11 @@ func (h *Hub) KickUser(uid, reason string) int {
 	h.mu.Lock()
 	listeners := append([]func(uids []string, evt Event){}, h.eventListeners...)
 	sessions := h.byUID[uid]
+	for _, tabSet := range sessions {
+		for cc := range tabSet {
+			h.releaseConnCountLocked(cc)
+		}
+	}
 	delete(h.byUID, uid)
 	h.detachOnlineIndexesLocked(uid)
 	h.mu.Unlock()
@@ -1089,6 +1109,7 @@ func (h *Hub) KickSession(uid, sessionID, reason string) bool {
 	if m != nil {
 		if tabSet, ok := m[sessionID]; ok {
 			for cc := range tabSet {
+				h.releaseConnCountLocked(cc)
 				targets = append(targets, cc)
 			}
 			delete(m, sessionID)
@@ -1130,6 +1151,7 @@ func (h *Hub) KickOtherSessions(uid, keepSessionID, reason string) int {
 				continue
 			}
 			for cc := range tabSet {
+				h.releaseConnCountLocked(cc)
 				kicked = append(kicked, cc)
 			}
 			delete(m, sid)
@@ -1147,6 +1169,12 @@ func (h *Hub) KickOtherSessions(uid, keepSessionID, reason string) int {
 		fn([]string{uid}, evt)
 	}
 	return len(kicked)
+}
+
+func (h *Hub) TotalConns() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.totalConns
 }
 
 func (h *Hub) IsOnline(uid string) bool {

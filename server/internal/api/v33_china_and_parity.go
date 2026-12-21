@@ -243,10 +243,8 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 // ==================== 3. Group Join Approval Queue ====================
 
 func (s *Server) handleListJoinRequests(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可查看入群审批")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可查看入群审批") {
 		return
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
@@ -267,8 +265,7 @@ func (s *Server) handleReviewJoinRequests(w http.ResponseWriter, r *http.Request
 	}
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可处理入群审批")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可处理入群审批") {
 		return
 	}
 	var req struct {
@@ -276,7 +273,7 @@ func (s *Server) handleReviewJoinRequests(w http.ResponseWriter, r *http.Request
 		Approve bool   `json:"approve"`
 		All     bool   `json:"all"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -316,10 +313,8 @@ func (s *Server) handleReviewJoinRequests(w http.ResponseWriter, r *http.Request
 // ==================== 4. Multi-Link Group Invites ====================
 
 func (s *Server) handleListGroupInvites(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可管理邀请链接")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可管理邀请链接") {
 		return
 	}
 	incRevoked := strings.EqualFold(r.URL.Query().Get("revoked"), "true") || r.URL.Query().Get("revoked") == "1"
@@ -357,8 +352,7 @@ func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request)
 	}
 	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可创建邀请链接")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可创建邀请链接") {
 		return
 	}
 	var req struct {
@@ -367,7 +361,7 @@ func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request)
 		ExpireDateSec int64  `json:"expire_date"`
 		RequestNeeded bool   `json:"request_needed"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req)
 	var exp *time.Time
 	if req.ExpireDateSec > 0 {
 		t := time.Unix(req.ExpireDateSec, 0)
@@ -390,11 +384,9 @@ func (s *Server) handleCreateGroupInvite(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateGroupInvite(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	slug := chi.URLParam(r, "slug")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可修改邀请链接")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可修改邀请链接") {
 		return
 	}
 	var req struct {
@@ -404,7 +396,7 @@ func (s *Server) handleUpdateGroupInvite(w http.ResponseWriter, r *http.Request)
 		RequestNeeded *bool   `json:"request_needed"`
 		IsRevoked     *bool   `json:"is_revoked"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -422,11 +414,9 @@ func (s *Server) handleUpdateGroupInvite(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteGroupInvite(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	slug := chi.URLParam(r, "slug")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可删除邀请链接")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可删除邀请链接") {
 		return
 	}
 	if err := s.store.DeleteGroupInvite(r.Context(), gid, slug); err != nil {
@@ -437,10 +427,8 @@ func (s *Server) handleDeleteGroupInvite(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteRevokedGroupInvites(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可清理已失效链接")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可清理已失效链接") {
 		return
 	}
 	_ = s.store.DeleteRevokedGroupInvites(r.Context(), gid)
@@ -448,11 +436,9 @@ func (s *Server) handleDeleteRevokedGroupInvites(w http.ResponseWriter, r *http.
 }
 
 func (s *Server) handleListGroupInviteImporters(w http.ResponseWriter, r *http.Request) {
-	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
 	slug := chi.URLParam(r, "slug")
-	if !s.store.IsGroupAdminOrOwner(r.Context(), gid, claims.UID) && !models.IsAdminRole(claims.Role) {
-		writeErr(w, http.StatusForbidden, "仅群管理员可查看入群记录")
+	if !s.requireGroupAdminRight(w, r, gid, "invite_users", "仅群主或拥有邀请成员权限的管理员可查看入群记录") {
 		return
 	}
 	inv, err := s.store.GetGroupInviteBySlug(r.Context(), slug)
@@ -1250,19 +1236,25 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TargetType  string `json:"target_type"`
 		TargetID    string `json:"target_id"`
+		StoryID     string `json:"story_id"`
 		TargetUID   string `json:"target_uid"`
 		ChannelID   string `json:"channel_id"`
 		ChannelType uint8  `json:"channel_type"`
 		MessageID   string `json:"message_id"`
 		Reason      string `json:"reason"`
 		Comment     string `json:"comment"`
+		Detail      string `json:"detail"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.Reason == "" {
+	if strings.TrimSpace(req.Reason) == "" {
 		req.Reason = "spam"
+	}
+	comment := strings.TrimSpace(req.Comment)
+	if comment == "" {
+		comment = strings.TrimSpace(req.Detail)
 	}
 	if req.ChannelType != models.ChannelTypeGroup {
 		req.ChannelType = models.ChannelTypePerson
@@ -1270,25 +1262,36 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 	snippet := ""
 	targetUID := strings.TrimSpace(req.TargetUID)
 	msgID := strings.TrimSpace(req.MessageID)
-	if strings.EqualFold(strings.TrimSpace(req.TargetType), "story") && strings.TrimSpace(req.TargetID) != "" {
-		sid := strings.TrimSpace(req.TargetID)
-		if msgID == "" {
-			msgID = "story:" + sid
+	storyID := strings.TrimSpace(req.StoryID)
+	if storyID == "" && strings.EqualFold(strings.TrimSpace(req.TargetType), "story") {
+		storyID = strings.TrimSpace(req.TargetID)
+	}
+	if storyID == "" && strings.HasPrefix(msgID, "story:") {
+		storyID = strings.TrimSpace(strings.TrimPrefix(msgID, "story:"))
+	}
+	if storyID != "" || strings.EqualFold(strings.TrimSpace(req.TargetType), "story") {
+		if storyID == "" {
+			writeErr(w, http.StatusBadRequest, "story_id is required")
+			return
 		}
-		if st, sErr := s.store.GetStory(r.Context(), sid); sErr == nil && st != nil && s.canViewerSeeStoryREST(r.Context(), st, claims) {
-			if targetUID == "" {
-				targetUID = st.UserUID
-			}
-			if st.Caption != "" {
-				snippet = "[动态] " + st.Caption
-			} else {
-				snippet = "[动态] " + sid
-			}
-			if len([]rune(snippet)) > 200 {
-				snippet = string([]rune(snippet)[:200]) + "..."
-			}
-		} else if snippet == "" {
-			snippet = "[动态] " + sid
+		st, sErr := s.store.GetStory(r.Context(), storyID)
+		if sErr != nil || st == nil {
+			writeErr(w, http.StatusNotFound, "动态不存在")
+			return
+		}
+		if !s.canViewerSeeStoryREST(r.Context(), st, claims) {
+			writeErr(w, http.StatusForbidden, "无权举报不可见的动态")
+			return
+		}
+		msgID = "story:" + st.StoryID
+		targetUID = st.UserUID
+		if st.Caption != "" {
+			snippet = "[动态] " + st.Caption
+		} else {
+			snippet = "[动态] " + st.StoryID
+		}
+		if len([]rune(snippet)) > 200 {
+			snippet = string([]rune(snippet)[:200]) + "..."
 		}
 	}
 	if msgID != "" && !strings.HasPrefix(msgID, "story:") {
@@ -1297,7 +1300,7 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusForbidden, "无权举报非本会话消息")
 				return
 			}
-			if targetUID == "" {
+			if msg.FromUID != "" {
 				targetUID = msg.FromUID
 			}
 			var pm map[string]any
@@ -1322,7 +1325,7 @@ func (s *Server) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 		ChannelType:    req.ChannelType,
 		MessageID:      msgID,
 		Reason:         strings.TrimSpace(req.Reason),
-		Comment:        strings.TrimSpace(req.Comment),
+		Comment:        comment,
 		MessageSnippet: snippet,
 	}
 	if err := s.store.CreateModerationReport(r.Context(), rep); err != nil {
@@ -1352,7 +1355,7 @@ func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request
 		Action string `json:"action"` // dismiss | delete_message | ban_user | delete_and_ban
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1390,7 +1393,15 @@ func (s *Server) handleAdminResolveReport(w http.ResponseWriter, r *http.Request
 	}
 
 	if (action == "delete_message" || action == "delete_and_ban") && rep.MessageID != "" {
-		if deleted, err := s.store.HardDeleteAuditMessage(r.Context(), rep.MessageID); err == nil && deleted != nil {
+		if strings.HasPrefix(rep.MessageID, "story:") {
+			sid := strings.TrimSpace(strings.TrimPrefix(rep.MessageID, "story:"))
+			if sid != "" {
+				st, _ := s.store.GetStory(r.Context(), sid)
+				if delErr := s.store.DeleteStory(r.Context(), "", sid); delErr == nil && st != nil {
+					s.broadcastStoryUpdate(r.Context(), st.UserUID, "deleted", st)
+				}
+			}
+		} else if deleted, err := s.store.HardDeleteAuditMessage(r.Context(), rep.MessageID); err == nil && deleted != nil {
 			s.broadcastDeletedMessages(r.Context(), []models.AuditMessage{*deleted}, "moderation_report_delete")
 		}
 	}
@@ -2197,16 +2208,33 @@ func (s *Server) handleTranscribeMessage(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "消息不存在")
 		return
 	}
+	isSysAdmin := claims != nil && models.IsAdminRole(claims.Role)
+	if msg.IsRecalled && !isSysAdmin {
+		writeErr(w, http.StatusNotFound, "消息已撤回，无法转文字")
+		return
+	}
+	if msg.ExpiresAt != nil && !msg.ExpiresAt.IsZero() && !msg.ExpiresAt.After(time.Now().UTC()) && !isSysAdmin {
+		writeErr(w, http.StatusNotFound, "消息已过期自毁，无法转文字")
+		return
+	}
 	// Channel ACL verification
 	if msg.ChannelType == models.ChannelTypeGroup {
-		if !s.store.IsGroupMember(r.Context(), msg.ChannelID, claims.UID) && !models.IsAdminRole(claims.Role) {
-			writeErr(w, http.StatusForbidden, "无权访问该群消息")
-			return
+		if !isSysAdmin {
+			if !s.store.IsGroupMember(r.Context(), msg.ChannelID, claims.UID) || s.store.IsGroupBanned(r.Context(), msg.ChannelID, claims.UID) {
+				writeErr(w, http.StatusForbidden, "无权访问该群消息")
+				return
+			}
+			if grp, gErr := s.store.GetGroup(r.Context(), msg.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && grp.OwnerUID != claims.UID {
+				if mi, miErr := s.store.GetGroupMemberInfo(r.Context(), msg.ChannelID, claims.UID); miErr == nil && mi != nil && !mi.JoinedAt.IsZero() && msg.CreatedAt.Before(mi.JoinedAt) {
+					writeErr(w, http.StatusForbidden, "无权转写入群前的历史语音消息")
+					return
+				}
+			}
 		}
 	} else {
 		// Person channel key is "p:<uidA>:<uidB>"
 		parts := strings.Split(msg.ChannelID, ":")
-		allowed := models.IsAdminRole(claims.Role) || msg.FromUID == claims.UID
+		allowed := isSysAdmin || msg.FromUID == claims.UID
 		if !allowed && len(parts) == 3 && parts[0] == "p" && (parts[1] == claims.UID || parts[2] == claims.UID) {
 			allowed = true
 		}

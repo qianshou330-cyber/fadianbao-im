@@ -320,7 +320,7 @@ const MiddleSearch = ({
   }, [savedTags]);
 
   const hasSavedTags = Boolean(savedTagsArray?.length);
-  const areSavedTagsDisabled = hasSavedTags && !isCurrentUserPremium;
+  const areSavedTagsDisabled = false;
 
   useEffect(() => {
     if (isSavedMessages && isActive) loadSavedReactionTags();

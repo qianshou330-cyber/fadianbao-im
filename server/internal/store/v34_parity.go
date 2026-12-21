@@ -92,9 +92,17 @@ func (s *MemoryStore) SearchMessagesV34(_ context.Context, f models.MessageSearc
 	}
 	var anchorTime *time.Time
 	if anchorID != "" {
-		if am, ok := s.messages[anchorID]; ok {
-			t := am.CreatedAt
-			anchorTime = &t
+		if am, ok := s.messages[anchorID]; ok && am != nil {
+			anchorAllowed := true
+			if f.ChannelKey != "" {
+				anchorAllowed = am.ChannelID == f.ChannelKey && am.ChannelType == f.ChannelType
+			} else if f.AllowedKeys != nil {
+				_, anchorAllowed = f.AllowedKeys[fmt.Sprintf("%d:%s", am.ChannelType, am.ChannelID)]
+			}
+			if anchorAllowed && !am.IsRecalled && !s.isHiddenForViewerLocked(f.UserUID, am.ChannelID, am) {
+				t := am.CreatedAt
+				anchorTime = &t
+			}
 		}
 	}
 
@@ -128,6 +136,9 @@ func (s *MemoryStore) SearchMessagesV34(_ context.Context, f models.MessageSearc
 	for i := len(candidates) - 1; i >= 0; i-- {
 		m := candidates[i]
 		if m == nil || m.IsRecalled {
+			continue
+		}
+		if s.isHiddenForViewerLocked(f.UserUID, m.ChannelID, m) {
 			continue
 		}
 		if f.FromUID != "" && m.FromUID != f.FromUID {
@@ -1138,6 +1149,12 @@ func (s *MemoryStore) ListWebPushSubscriptions(_ context.Context, userUID string
 	return out, nil
 }
 
+func (s *MemoryStore) CountWebPushSubscriptions(_ context.Context) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.webPushSubs), nil
+}
+
 func (s *MemoryStore) GetSystemKV(_ context.Context, key string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1181,9 +1198,9 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		return p
 	}
 
-	conds = append(conds, "is_recalled = FALSE")
+	conds = append(conds, "m.is_recalled = FALSE", "(m.expires_at IS NULL OR m.expires_at > NOW())")
 	if f.ChannelKey != "" {
-		conds = append(conds, fmt.Sprintf("channel_id = %s AND channel_type = %s", addArg(f.ChannelKey), addArg(f.ChannelType)))
+		conds = append(conds, fmt.Sprintf("m.channel_id = %s AND m.channel_type = %s", addArg(f.ChannelKey), addArg(f.ChannelType)))
 	} else if f.AllowedKeys != nil {
 		if len(f.AllowedKeys) == 0 {
 			return []models.AuditMessage{}, 0, nil
@@ -1198,48 +1215,60 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 			if parts[0] == "2" {
 				ct = 2
 			}
-			pairConds = append(pairConds, fmt.Sprintf("(channel_type = %s AND channel_id = %s)", addArg(ct), addArg(parts[1])))
+			pairConds = append(pairConds, fmt.Sprintf("(m.channel_type = %s AND m.channel_id = %s)", addArg(ct), addArg(parts[1])))
 		}
 		if len(pairConds) > 0 {
 			conds = append(conds, "("+strings.Join(pairConds, " OR ")+")")
 		}
 	}
+	if strings.TrimSpace(f.UserUID) != "" {
+		vParam := addArg(strings.TrimSpace(f.UserUID))
+		conds = append(conds,
+			fmt.Sprintf("NOT EXISTS (SELECT 1 FROM user_hidden_messages uh WHERE uh.user_uid = %s AND uh.channel_id = m.channel_id AND uh.message_id = m.message_id)", vParam),
+			sqlClearWatermarkOrScreenshot(fmt.Sprintf("m.created_at > COALESCE((SELECT cw.cleared_before FROM user_channel_clear_watermarks cw WHERE cw.user_uid = %s AND cw.channel_id = m.channel_id), to_timestamp(0))", vParam), vParam),
+			sqlPreHistoryVisibleCond(vParam),
+		)
+	}
+	// Snapshot base access conditions (channel scope + viewer privacy) for anchorID ownership check.
+	anchorBaseConds := append([]string(nil), conds...)
+	anchorBaseArgs := append([]any(nil), args...)
+
 	if f.FromUID != "" {
-		conds = append(conds, fmt.Sprintf("from_uid = %s", addArg(f.FromUID)))
+		conds = append(conds, fmt.Sprintf("m.from_uid = %s", addArg(f.FromUID)))
 	}
 	if f.MinDate != nil {
-		conds = append(conds, fmt.Sprintf("created_at >= %s", addArg(*f.MinDate)))
+		conds = append(conds, fmt.Sprintf("m.created_at >= %s", addArg(*f.MinDate)))
 	}
 	if f.MaxDate != nil {
-		conds = append(conds, fmt.Sprintf("created_at <= %s", addArg(*f.MaxDate)))
+		conds = append(conds, fmt.Sprintf("m.created_at <= %s", addArg(*f.MaxDate)))
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		conds = append(conds, fmt.Sprintf("payload_json ILIKE %s", addArg("%"+q+"%")))
+		conds = append(conds, fmt.Sprintf("m.payload_json ILIKE %s", addArg("%"+q+"%")))
 	}
 	switch strings.ToLower(f.MediaFilter) {
 	case "photo":
-		conds = append(conds, fmt.Sprintf("(msg_type = %d OR (msg_type = %d AND payload_json NOT ILIKE '%%\"video/%%'))", models.MsgTypeImage, models.MsgTypeAlbum))
+		conds = append(conds, fmt.Sprintf("(m.msg_type = %d OR (m.msg_type = %d AND m.payload_json NOT ILIKE '%%\"video/%%'))", models.MsgTypeImage, models.MsgTypeAlbum))
 	case "video":
-		conds = append(conds, fmt.Sprintf("(msg_type = %d OR payload_json ILIKE '%%\"mime_type\":\"video/%%' OR payload_json ILIKE '%%\"video/%%')", models.MsgTypeVideoNote))
+		conds = append(conds, fmt.Sprintf("(m.msg_type = %d OR m.payload_json ILIKE '%%\"mime_type\":\"video/%%' OR m.payload_json ILIKE '%%\"video/%%')", models.MsgTypeVideoNote))
 	case "media":
-		conds = append(conds, fmt.Sprintf("(msg_type IN (%d, %d, %d) OR payload_json ILIKE '%%\"mime_type\":\"video/%%')", models.MsgTypeImage, models.MsgTypeAlbum, models.MsgTypeVideoNote))
+		conds = append(conds, fmt.Sprintf("(m.msg_type IN (%d, %d, %d) OR m.payload_json ILIKE '%%\"mime_type\":\"video/%%')", models.MsgTypeImage, models.MsgTypeAlbum, models.MsgTypeVideoNote))
 	case "document", "file", "documents":
-		conds = append(conds, fmt.Sprintf("(msg_type = %d AND payload_json NOT ILIKE '%%\"mime_type\":\"video/%%' AND payload_json NOT ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
+		conds = append(conds, fmt.Sprintf("(m.msg_type = %d AND m.payload_json NOT ILIKE '%%\"mime_type\":\"video/%%' AND m.payload_json NOT ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
 	case "audio", "music":
-		conds = append(conds, fmt.Sprintf("(msg_type = %d AND payload_json ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
+		conds = append(conds, fmt.Sprintf("(m.msg_type = %d AND m.payload_json ILIKE '%%\"mime_type\":\"audio/%%')", models.MsgTypeFile))
 	case "voice":
-		conds = append(conds, fmt.Sprintf("msg_type = %d", models.MsgTypeVoice))
+		conds = append(conds, fmt.Sprintf("m.msg_type = %d", models.MsgTypeVoice))
 	case "round":
-		conds = append(conds, fmt.Sprintf("msg_type = %d", models.MsgTypeVideoNote))
+		conds = append(conds, fmt.Sprintf("m.msg_type = %d", models.MsgTypeVideoNote))
 	case "link", "links":
-		conds = append(conds, "(payload_json ILIKE '%http://%' OR payload_json ILIKE '%https://%' OR link_preview_json <> '')")
+		conds = append(conds, "(m.payload_json ILIKE '%http://%' OR m.payload_json ILIKE '%https://%' OR m.link_preview_json <> '')")
 	case "chat_photos":
-		conds = append(conds, fmt.Sprintf(`(msg_type = %d AND LOWER(payload_json) LIKE '%%"service_action":"chat_edit_photo"%%')`, models.MsgTypeService))
+		conds = append(conds, fmt.Sprintf(`(m.msg_type = %d AND LOWER(m.payload_json) LIKE '%%"service_action":"chat_edit_photo"%%')`, models.MsgTypeService))
 	}
 
 	whereSQL := strings.Join(conds, " AND ")
 	var total int
-	_ = s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM message_audit_logs WHERE "+whereSQL, args...).Scan(&total)
+	_ = s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM message_audit_logs m WHERE "+whereSQL, args...).Scan(&total)
 
 	scanMsgs := func(querySQL string, qArgs []any) ([]models.AuditMessage, error) {
 		rows, err := s.pool.Query(ctx, querySQL, qArgs...)
@@ -1271,26 +1300,28 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 
 	var anchorTime *time.Time
 	if anchorID != "" {
+		anchorQArgs := append(append([]any(nil), anchorBaseArgs...), anchorID)
+		anchorQConds := append(append([]string(nil), anchorBaseConds...), fmt.Sprintf("m.message_id = $%d", len(anchorQArgs)))
 		var ts time.Time
-		if err := s.pool.QueryRow(ctx, `SELECT created_at FROM message_audit_logs WHERE message_id = $1 LIMIT 1`, anchorID).Scan(&ts); err == nil {
+		if err := s.pool.QueryRow(ctx, `SELECT m.created_at FROM message_audit_logs m WHERE `+strings.Join(anchorQConds, " AND ")+` LIMIT 1`, anchorQArgs...).Scan(&ts); err == nil {
 			anchorTime = &ts
 		}
 	}
 
 	const selectCols = `
-		SELECT message_id,
-		       COALESCE((SELECT mi.tg_msg_id FROM mtproto_msg_ids mi WHERE mi.message_id = message_audit_logs.message_id), 0),
-		       channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
-		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
-		       views_count, comment_count, link_preview_json, created_at
-		FROM message_audit_logs`
+		SELECT m.message_id,
+		       COALESCE((SELECT mi.tg_msg_id FROM mtproto_msg_ids mi WHERE mi.message_id = m.message_id), 0),
+		       m.channel_id, m.channel_type, m.topic_id, m.from_uid, m.msg_type, m.payload_json,
+		       m.is_edited, m.edit_history_json, m.is_recalled, m.recalled_by, m.recalled_at, m.expires_at,
+		       m.views_count, m.comment_count, m.link_preview_json, m.created_at
+		FROM message_audit_logs m`
 
 	if anchorTime != nil && direction == "after" {
 		pageConds := append([]string(nil), conds...)
 		pageArgs := append([]any(nil), args...)
 		pageArgs = append(pageArgs, *anchorTime, anchorID, limit)
-		pageConds = append(pageConds, fmt.Sprintf("(created_at > $%d OR (created_at = $%d AND message_id > $%d))", len(pageArgs)-2, len(pageArgs)-2, len(pageArgs)-1))
-		querySQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at ASC, message_id ASC LIMIT $%d`,
+		pageConds = append(pageConds, fmt.Sprintf("(m.created_at > $%d OR (m.created_at = $%d AND m.message_id > $%d))", len(pageArgs)-2, len(pageArgs)-2, len(pageArgs)-1))
+		querySQL := fmt.Sprintf(`%s WHERE %s ORDER BY m.created_at ASC, m.message_id ASC LIMIT $%d`,
 			selectCols, strings.Join(pageConds, " AND "), len(pageArgs))
 		out, err := scanMsgs(querySQL, pageArgs)
 		if err != nil {
@@ -1309,8 +1340,8 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		upConds := append([]string(nil), conds...)
 		upArgs := append([]any(nil), args...)
 		upArgs = append(upArgs, *anchorTime, half)
-		upConds = append(upConds, fmt.Sprintf("created_at >= $%d", len(upArgs)-1))
-		upSQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at ASC, message_id ASC LIMIT $%d`,
+		upConds = append(upConds, fmt.Sprintf("m.created_at >= $%d", len(upArgs)-1))
+		upSQL := fmt.Sprintf(`%s WHERE %s ORDER BY m.created_at ASC, m.message_id ASC LIMIT $%d`,
 			selectCols, strings.Join(upConds, " AND "), len(upArgs))
 		upMsgs, err := scanMsgs(upSQL, upArgs)
 		if err != nil {
@@ -1328,8 +1359,8 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 		downConds := append([]string(nil), conds...)
 		downArgs := append([]any(nil), args...)
 		downArgs = append(downArgs, *anchorTime, downLimit)
-		downConds = append(downConds, fmt.Sprintf("created_at < $%d", len(downArgs)-1))
-		downSQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at DESC, message_id DESC LIMIT $%d`,
+		downConds = append(downConds, fmt.Sprintf("m.created_at < $%d", len(downArgs)-1))
+		downSQL := fmt.Sprintf(`%s WHERE %s ORDER BY m.created_at DESC, m.message_id DESC LIMIT $%d`,
 			selectCols, strings.Join(downConds, " AND "), len(downArgs))
 		downMsgs, err := scanMsgs(downSQL, downArgs)
 		if err != nil {
@@ -1365,10 +1396,10 @@ func (s *PostgresStore) SearchMessagesV34(ctx context.Context, f models.MessageS
 	pageArgs := append([]any(nil), args...)
 	if anchorTime != nil {
 		pageArgs = append(pageArgs, *anchorTime, anchorID)
-		pageConds = append(pageConds, fmt.Sprintf("(created_at < $%d OR (created_at = $%d AND message_id < $%d))", len(pageArgs)-1, len(pageArgs)-1, len(pageArgs)))
+		pageConds = append(pageConds, fmt.Sprintf("(m.created_at < $%d OR (m.created_at = $%d AND m.message_id < $%d))", len(pageArgs)-1, len(pageArgs)-1, len(pageArgs)))
 	}
 	pageArgs = append(pageArgs, limit)
-	querySQL := fmt.Sprintf(`%s WHERE %s ORDER BY created_at DESC, message_id DESC LIMIT $%d`,
+	querySQL := fmt.Sprintf(`%s WHERE %s ORDER BY m.created_at DESC, m.message_id DESC LIMIT $%d`,
 		selectCols, strings.Join(pageConds, " AND "), len(pageArgs))
 	out, err := scanMsgs(querySQL, pageArgs)
 	if err != nil {
@@ -2376,6 +2407,14 @@ func (s *PostgresStore) ListWebPushSubscriptions(ctx context.Context, userUID st
 		out = append(out, sub)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) CountWebPushSubscriptions(ctx context.Context) (int, error) {
+	var cnt int
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM web_push_subscriptions`).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
 }
 
 func (s *PostgresStore) GetSystemKV(ctx context.Context, key string) (string, error) {

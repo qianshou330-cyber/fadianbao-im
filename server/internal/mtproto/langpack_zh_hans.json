@@ -12529,7 +12529,7 @@
   },
   "lng_notification_groups": {
     "plural": false,
-    "zh": "共同群组"
+    "zh": "群组"
   },
   "lng_notification_hide_all": {
     "plural": false,
@@ -12549,11 +12549,11 @@
   },
   "lng_notification_preview_text": {
     "plural": false,
-    "zh": "东京早上好 😎"
+    "zh": "早上好，今天也要元气满满 😊"
   },
   "lng_notification_preview_title": {
     "plural": false,
-    "zh": "恐龙雷克斯"
+    "zh": "林小雨"
   },
   "lng_notification_private_chats": {
     "plural": false,
@@ -13905,7 +13905,7 @@
   },
   "lng_profile_action_short_message": {
     "plural": false,
-    "zh": "输入消息…"
+    "zh": "发消息"
   },
   "lng_profile_action_short_more": {
     "plural": false,
@@ -17793,7 +17793,7 @@
   },
   "lng_settings_theme_day": {
     "plural": false,
-    "zh": "日"
+    "zh": "日间"
   },
   "lng_settings_theme_name_color": {
     "plural": false,
@@ -19610,6 +19610,18 @@
   "lng_tray_icon_text": {
     "plural": false,
     "zh": "发电报仍在后台运行，\n您可以在“设置”中更改此选项。\n如果托盘图标消失，\n可从隐藏的图标中将其拖回。"
+  },
+  "lng_ttl_about_tooltip": {
+    "plural": false,
+    "zh": "此会话中的新消息将在 {duration} 后自动删除。"
+  },
+  "lng_ttl_about_tooltip_channel": {
+    "plural": false,
+    "zh": "此频道中的新消息将在 {duration} 后自动删除。"
+  },
+  "lng_ttl_about_tooltip_off": {
+    "plural": false,
+    "zh": "已关闭消息自动删除。"
   },
   "lng_ttl_voice_close_in": {
     "plural": false,

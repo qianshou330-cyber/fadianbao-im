@@ -419,8 +419,7 @@ func (s *Server) handleToggleNoForwards(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusNotFound, "群组不存在")
 			return
 		}
-		if grp.OwnerUID != claims.UID && !models.IsAdminRole(claims.Role) && !s.store.IsGroupAdminOrOwner(r.Context(), grp.GroupID, claims.UID) {
-			writeErr(w, http.StatusForbidden, "仅群主或管理员可设置防转发保护")
+		if !s.requireGroupAdminRight(w, r, grp.GroupID, "change_info", "仅群主或拥有修改群信息权限的管理员可设置防转发保护") {
 			return
 		}
 		enabled := req.Enabled
@@ -441,6 +440,14 @@ func (s *Server) handleToggleNoForwards(w http.ResponseWriter, r *http.Request) 
 	// 1v1 private chat protect_content
 	if req.ChannelID == claims.UID {
 		writeErr(w, http.StatusBadRequest, "不支持对个人收藏夹开启防转发")
+		return
+	}
+	if models.IsSystemUser(req.ChannelID, "") {
+		writeErr(w, http.StatusForbidden, "官方服务通知账号不支持防转发保护设置")
+		return
+	}
+	if s.store.IsBlocked(r.Context(), req.ChannelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, req.ChannelID) {
+		writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法修改防转发保护")
 		return
 	}
 	if !s.canInteractWithUser(r.Context(), claims, req.ChannelID) {

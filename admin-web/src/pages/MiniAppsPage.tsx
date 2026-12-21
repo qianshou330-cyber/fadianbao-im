@@ -37,6 +37,7 @@ import {
   MiniAppPkgHistoryItem,
   MiniAppRouteMode,
   MiniAppVisibility,
+  safeHttpHref,
   UpsertMiniAppPayload,
 } from '../api';
 
@@ -669,15 +670,21 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                               </span>
                             )}
                           </div>
-                          <a
-                            href={app.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-xs text-sky-400 hover:text-sky-300 inline-flex items-center gap-1 mt-0.5 break-all"
-                          >
-                            <span className="truncate max-w-[220px]" title={app.url}>{app.url}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                          </a>
+                          {safeHttpHref(app.url, '') ? (
+                            <a
+                              href={safeHttpHref(app.url)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-xs text-sky-400 hover:text-sky-300 inline-flex items-center gap-1 mt-0.5 break-all"
+                            >
+                              <span className="truncate max-w-[220px]" title={app.url}>{app.url}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ) : (
+                            <span className="text-xs text-rose-400 inline-flex items-center gap-1 mt-0.5 break-all" title="不安全的链接协议已拦截">
+                              <span className="truncate max-w-[220px]">{app.url}</span>
+                            </span>
+                          )}
                           {app.fallback_url && (
                             <div
                               className="text-[11px] text-teal-400/90 mt-0.5 truncate max-w-[240px] font-mono"
@@ -860,15 +867,24 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                       >
                         <Package className="w-3.5 h-3.5" />
                       </button>
-                      <a
-                        href={app.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="新窗口测试打开"
-                        className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
+                      {safeHttpHref(app.url, '') ? (
+                        <a
+                          href={safeHttpHref(app.url)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="新窗口测试打开"
+                          className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      ) : (
+                        <span
+                          title="不安全的链接协议已拦截"
+                          className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-900 text-slate-600 cursor-not-allowed"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => openEditModal(app)}

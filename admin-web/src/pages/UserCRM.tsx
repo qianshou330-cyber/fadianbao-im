@@ -29,7 +29,7 @@ import {
   Eye,
   EyeOff,
 } from 'lucide-react';
-import { copyTextToClipboard } from '../api';
+import { copyTextToClipboard, isValidFdbUsername } from '../api';
 import type {
   AdminApiClient,
   AdminUserCRMRow,
@@ -45,6 +45,7 @@ import ConfirmActionModal from '../components/ConfirmActionModal';
 interface Props {
   client: AdminApiClient;
   currentUserRole?: string;
+  currentUserUid?: string;
   reloadKey: number;
 }
 
@@ -451,7 +452,8 @@ const ACTION_LABEL: Record<BatchAction, string> = {
   kick: '强制下线',
 };
 
-export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }: Props) {
+export default function UserCRMWorkbench({ client, currentUserRole, currentUserUid, reloadKey }: Props) {
+  const isSuperAdmin = currentUserRole === 'super_admin';
   const [queryInput, setQueryInput] = useState('');
   const [filter, setFilter] = useState<CRMFilter>({
     q: '',
@@ -1484,44 +1486,60 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
                     </td>
                     <td className="pl-2 pr-3 py-2.5 whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          title="编辑资料"
-                          data-testid="row-edit"
-                          onClick={() => setEditRow(u)}
-                          className="px-2 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <UserCog className="w-3.5 h-3.5 shrink-0" />
-                          <span>编辑</span>
-                        </button>
-                        <button
-                          type="button"
-                          title="重置密码"
-                          onClick={() => void resetPassword(u)}
-                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 shrink-0 cursor-pointer"
-                        >
-                          <KeyRound className="w-3.5 h-3.5" />
-                        </button>
-                        {u.role !== 'super_admin' && (
-                          <>
-                            <button
-                              type="button"
-                              title={u.role === 'admin' ? '降级为普通成员' : '升级为管理员'}
-                              onClick={() => void toggleAdmin(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 shrink-0 cursor-pointer"
-                            >
-                              <Shield className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              title="永久删除账号"
-                              onClick={() => void deleteUser(u)}
-                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 shrink-0 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        )}
+                        {(() => {
+                          const isTargetSuperAdmin = u.role === 'super_admin';
+                          const isTargetAdmin = u.role === 'admin' || isTargetSuperAdmin;
+                          const isSelf = Boolean(currentUserUid && u.uid === currentUserUid);
+                          const canEditOrReset = !isTargetSuperAdmin || isSuperAdmin || isSelf;
+                          const canToggleAdmin = isSuperAdmin && !isTargetSuperAdmin && !isSelf;
+                          const canDelete = !isTargetSuperAdmin && !isSelf && (isSuperAdmin || !isTargetAdmin);
+                          return (
+                            <>
+                              {canEditOrReset && (
+                                <button
+                                  type="button"
+                                  title="编辑资料"
+                                  data-testid="row-edit"
+                                  onClick={() => setEditRow(u)}
+                                  className="px-2 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  <UserCog className="w-3.5 h-3.5 shrink-0" />
+                                  <span>编辑</span>
+                                </button>
+                              )}
+                              {canEditOrReset && (
+                                <button
+                                  type="button"
+                                  title="重置密码"
+                                  onClick={() => void resetPassword(u)}
+                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 shrink-0 cursor-pointer"
+                                >
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {canToggleAdmin && (
+                                <button
+                                  type="button"
+                                  title={u.role === 'admin' ? '降级为普通成员' : '升级为管理员'}
+                                  onClick={() => void toggleAdmin(u)}
+                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 shrink-0 cursor-pointer"
+                                >
+                                  <Shield className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  title="永久删除账号"
+                                  onClick={() => void deleteUser(u)}
+                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 shrink-0 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                     </td>
                   </tr>
@@ -1858,6 +1876,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, reloadKey }:
           client={client}
           row={editRow}
           currentUserRole={currentUserRole}
+          currentUserUid={currentUserUid}
           onClose={() => setEditRow(null)}
           onSaved={async (msg) => {
             setEditRow(null);
@@ -1875,6 +1894,7 @@ function UserEditDrawer({
   client,
   row,
   currentUserRole,
+  currentUserUid,
   onClose,
   onSaved,
   onError,
@@ -1882,6 +1902,7 @@ function UserEditDrawer({
   client: AdminApiClient;
   row: AdminUserCRMRow;
   currentUserRole?: string;
+  currentUserUid?: string;
   onClose: () => void;
   onSaved: (msg: string) => void | Promise<void>;
   onError: (msg: string) => void;
@@ -1899,15 +1920,17 @@ function UserEditDrawer({
   const [mutedReason, setMutedReason] = useState(row.muted_reason || '');
   const [saving, setSaving] = useState(false);
   const admin = isAdminRole(row.role);
-  const canEditStatus = row.role !== 'super_admin' || currentUserRole === 'super_admin';
+  const isSelf = Boolean(currentUserUid && row.uid === currentUserUid);
+  const isSuperAdmin = currentUserRole === 'super_admin';
+  const canEditStatus = !isSelf && row.role !== 'super_admin' && (isSuperAdmin || row.role !== 'admin');
 
   const save = async () => {
     const payload: Record<string, unknown> = {};
     if (nickname.trim() && nickname.trim() !== (row.nickname || '')) payload.nickname = nickname.trim();
     const uname = username.trim().replace(/^@/, '');
     if (uname !== row.username) {
-      if (!/^[a-zA-Z0-9_]{3,32}$/.test(uname)) {
-        onError('用户名需为 3~32 位字母、数字或下划线');
+      if (!isValidFdbUsername(uname)) {
+        onError('用户名需以字母开头，5–32 位字母、数字或下划线');
         return;
       }
       payload.username = uname;

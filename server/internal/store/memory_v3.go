@@ -184,17 +184,21 @@ func (m *MemoryStore) EnableSnapshot(path string) error {
 	}
 	m.userGroups = make(map[string]map[string]struct{})
 	m.groupMemberSet = make(map[string]map[string]struct{})
+	m.groupMemberJoinedAt = make(map[string]map[string]time.Time)
 	for gid, g := range m.groups {
 		g.MemberCount = len(g.MemberUIDs)
 		set := make(map[string]struct{}, len(g.MemberUIDs))
+		jm := make(map[string]time.Time, len(g.MemberUIDs))
 		for _, uid := range g.MemberUIDs {
 			set[uid] = struct{}{}
+			jm[uid] = g.CreatedAt
 			if m.userGroups[uid] == nil {
 				m.userGroups[uid] = make(map[string]struct{})
 			}
 			m.userGroups[uid][gid] = struct{}{}
 		}
 		m.groupMemberSet[gid] = set
+		m.groupMemberJoinedAt[gid] = jm
 	}
 	return nil
 }
@@ -580,6 +584,9 @@ func (m *MemoryStore) RemoveGroupMember(_ context.Context, groupID, uid string) 
 	if set := m.groupMemberSet[groupID]; set != nil {
 		delete(set, uid)
 	}
+	if jm := m.groupMemberJoinedAt[groupID]; jm != nil {
+		delete(jm, uid)
+	}
 	if ug := m.userGroups[uid]; ug != nil {
 		delete(ug, groupID)
 	}
@@ -599,6 +606,7 @@ func (m *MemoryStore) DeleteGroup(_ context.Context, groupID string) error {
 		}
 	}
 	delete(m.groupMemberSet, groupID)
+	delete(m.groupMemberJoinedAt, groupID)
 	delete(m.groupMutedMembers, groupID)
 	delete(m.groupMemberBannedRights, groupID)
 	delete(m.groupMemberBannedUntil, groupID)

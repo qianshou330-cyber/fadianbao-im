@@ -982,7 +982,9 @@ export function mapGoGroupToApiChat(
     linkedChatId: g.linked_discussion_group_id ? goGroupIdToTgId(g.linked_discussion_group_id) : undefined,
     canViewStatistics: isAdmin ? true : undefined,
     statisticsDcId: 1,
-    inviteLink: g.invite_slug ? `https://aiwl2027.com/join/${g.invite_slug}` : undefined,
+    inviteLink: g.invite_slug
+      ? `${(typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '') ? window.location.origin.replace(/\/+$/, '') : 'https://aiwl2027.com')}/join/${g.invite_slug}`
+      : undefined,
     slowMode: g.slow_mode_sec ? { seconds: g.slow_mode_sec } : undefined,
     enabledReactions: parseEnabledReactions(g.enabled_reactions_json),
   };

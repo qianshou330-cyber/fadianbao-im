@@ -629,6 +629,9 @@ func (g *Gateway) isAuditHiddenForViewer(
 	if g.store == nil || viewerUID == "" || audit == nil || audit.ChannelID == "" {
 		return false
 	}
+	if audit.ExpiresAt != nil && !audit.ExpiresAt.IsZero() && !audit.ExpiresAt.After(time.Now().UTC()) {
+		return true
+	}
 	hiddenSet, ok := hiddenCache[audit.ChannelID]
 	if !ok {
 		var err error
@@ -651,6 +654,19 @@ func (g *Gateway) isAuditHiddenForViewer(
 	}
 	if clearedBefore != nil && !audit.CreatedAt.After(*clearedBefore) {
 		return true
+	}
+	if audit.ChannelType == models.ChannelTypeGroup {
+		if grp, gErr := g.store.GetGroup(ctx, audit.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && grp.OwnerUID != viewerUID {
+			isSysAdmin := false
+			if u, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
+				isSysAdmin = true
+			}
+			if !isSysAdmin {
+				if mi, mErr := g.store.GetGroupMemberInfo(ctx, audit.ChannelID, viewerUID); mErr == nil && mi != nil && !mi.JoinedAt.IsZero() && audit.CreatedAt.Before(mi.JoinedAt) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }

@@ -35,6 +35,8 @@ type BubblePos = {
 };
 
 const EDGE_MARGIN = 14;
+const MOBILE_VIEWPORT_MAX_WIDTH = 600;
+const MOBILE_BOTTOM_COMPOSER_CLEARANCE = 76;
 const DRAG_THRESHOLD_PX = 6;
 const DEFAULT_PILL_WIDTH = 164;
 const DEFAULT_PILL_HEIGHT = 44;
@@ -73,10 +75,11 @@ function clampPos(x: number, y: number, width: number, height: number, el?: HTML
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
   const insets = getSafeAreaInsets(el);
+  const mobileBottomClearance = vw <= MOBILE_VIEWPORT_MAX_WIDTH ? MOBILE_BOTTOM_COMPOSER_CLEARANCE : 0;
   const minX = EDGE_MARGIN + insets.left;
   const minY = EDGE_MARGIN + insets.top;
   const maxX = Math.max(minX, vw - width - EDGE_MARGIN - insets.right);
-  const maxY = Math.max(minY, vh - height - EDGE_MARGIN - insets.bottom);
+  const maxY = Math.max(minY, vh - height - EDGE_MARGIN - insets.bottom - mobileBottomClearance);
   return {
     x: Math.min(Math.max(minX, x), maxX),
     y: Math.min(Math.max(minY, y), maxY),
@@ -108,9 +111,10 @@ function loadInitialPos(): BubblePos {
   } catch {
     // ignore storage errors
   }
+  const defaultYRatio = vw <= MOBILE_VIEWPORT_MAX_WIDTH ? 0.58 : 0.68;
   return snapToHorizontalEdge(
     vw - DEFAULT_PILL_WIDTH - EDGE_MARGIN,
-    Math.round(vh * 0.68),
+    Math.round(vh * defaultYRatio),
     DEFAULT_PILL_WIDTH,
     DEFAULT_PILL_HEIGHT,
   );

@@ -20,6 +20,7 @@ import type { GlobalState } from '../types';
 import { ApiMessageEntityTypes, MAIN_THREAD_ID } from '../../api/types';
 
 import {
+  FDB_PUBLIC_ORIGIN,
   LOCAL_MESSAGES_LIMIT,
   LOTTIE_STICKER_MIME_TYPE,
   NSFW_RESTRICTION_REASON,
@@ -538,10 +539,12 @@ export function getMessageLink(peer: ApiPeer, topicId?: ThreadId, messageId?: nu
 
   const normalizedId = getRawPeerId(peer.id).toString();
 
-  const chatPart = chatUsername || `c/${normalizedId}`;
   const topicPart = topicId && topicId !== MAIN_THREAD_ID ? `/${topicId}` : '';
   const messagePart = messageId ? `/${messageId}` : '';
-  return `${TME_LINK_PREFIX}${chatPart}${topicPart}${messagePart}`;
+  if (chatUsername) {
+    return `${TME_LINK_PREFIX}${chatUsername}${topicPart}${messagePart}`;
+  }
+  return `${FDB_PUBLIC_ORIGIN}/c/${normalizedId}${topicPart}${messagePart}`;
 }
 
 export function splitMessagesForForwarding(messages: ApiMessage[], limit: number): ApiMessage[][] {

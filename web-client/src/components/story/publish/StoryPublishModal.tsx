@@ -18,6 +18,7 @@ import { isApiPeerChat } from '../../../global/helpers/peers';
 import { getStoryPostingBlocker, getStoryPostingCheck } from '../../../global/helpers/stories';
 import buildClassName from '../../../util/buildClassName';
 import { getHours } from '../../../util/dates/units';
+import { isImeEvent } from '../../../util/ime';
 import stopEvent from '../../../util/stopEvent';
 import { showStoryPostingRefusal } from '../../../util/storyPosting';
 import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
@@ -371,7 +372,7 @@ const StoryPublishModal = ({
   }
 
   const handleKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (activeScreen !== Screens.Privacy || e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    if (activeScreen !== Screens.Privacy || e.key !== 'Enter' || e.shiftKey || isImeEvent(e)) return;
     // Enter on a link-like control is meant for that control, not for posting
     if ((e.target as HTMLElement).closest('[role="button"]')) return;
 
@@ -674,7 +675,7 @@ export default memo(withGlobal<OwnProps>((global): Complete<StateProps> => ({
   usersById: global.users.byId,
   chatsById: global.chats.byId,
   currentUserId: global.currentUserId!,
-  isFormattingLocked: global.appConfig.storiesEntities === 'disabled',
+  isFormattingLocked: false,
 }))(StoryPublishModal));
 
 // Remembered people may be gone from the account by now

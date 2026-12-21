@@ -2359,7 +2359,10 @@ export async function dispatchFdbMethod(
         method: 'POST',
       });
       const slug = res?.invite_slug || '';
-      const link = `https://aiwl2027.com/join/${slug}`;
+      const origin = (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || ''))
+        ? window.location.origin.replace(/\/+$/, '')
+        : 'https://aiwl2027.com';
+      const link = `${origin}/join/${slug}`;
       return { link, isPermanent: true, date: Math.floor(Date.now() / 1000), adminId: fdbClient.currentUser?.uid || '' };
     }
 

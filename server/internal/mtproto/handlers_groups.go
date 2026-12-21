@@ -669,7 +669,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "ban_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		mutedAll := req.BannedRights.SendMessages || req.BannedRights.SendPlain
@@ -1264,7 +1264,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		if !g.isFeatureAllowed(r.ctx, me, "allow_group_invite_link") {
@@ -1325,7 +1325,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		list, _ := g.store.ListGroupInvites(r.ctx, grp.GroupID, req.Revoked)
@@ -1366,7 +1366,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		slug := extractInviteSlug(req.Link)
@@ -1423,7 +1423,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		slug := extractInviteSlug(req.Link)
@@ -1567,7 +1567,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if err != nil || grp == nil {
 				return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 			}
-			if !g.isGroupManager(r.ctx, grp, me) {
+			if !g.hasGroupAdminRight(r.ctx, grp, me, "change_info") {
 				return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 			}
 			enabled := req.Enabled
@@ -1576,7 +1576,10 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if updated != nil {
 				chats = append(chats, g.mapChannel(r.ctx, updated, me.UID))
 				if g.hub != nil {
-					if gb, jErr := json.Marshal(map[string]any{"group": updated}); jErr == nil {
+					gCopy := *updated
+					gCopy.InviteSlug = ""
+					gCopy.BannedUIDs = nil
+					if gb, jErr := json.Marshal(map[string]any{"group": &gCopy}); jErr == nil {
 						g.hub.PushToGroupOnline(updated.GroupID, "", wshub.Event{
 							Type:        "group.updated",
 							ChannelID:   updated.GroupID,
@@ -1963,7 +1966,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		limit := req.Limit
@@ -2054,7 +2057,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		targetUID, _, uErr := g.checkUserAccessHash(r.ctx, me, req.UserID)
@@ -2063,6 +2066,10 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		if err := g.store.ReviewGroupJoinRequest(r.ctx, grp.GroupID, targetUID, me.UID, req.Approved); err != nil {
 			return nil, true, tgerr.New(400, "HIDE_REQUESTER_MISSING")
+		}
+		if req.Approved && g.hub != nil {
+			g.hub.JoinGroupOnline(targetUID, grp.GroupID)
+			_ = g.hub.AddSubscribers(r.ctx, grp.GroupID, models.ChannelTypeGroup, []string{targetUID})
 		}
 		updatedGrp, _ := g.store.GetGroup(r.ctx, grp.GroupID)
 		if updatedGrp == nil {
@@ -2093,10 +2100,19 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
+		pending, _ := g.store.ListGroupJoinRequests(r.ctx, grp.GroupID, "pending", 200)
 		_, _ = g.store.ReviewAllGroupJoinRequests(r.ctx, grp.GroupID, me.UID, req.Approved)
+		if req.Approved && g.hub != nil && len(pending) > 0 {
+			uids := make([]string, 0, len(pending))
+			for _, pr := range pending {
+				g.hub.JoinGroupOnline(pr.UserUID, grp.GroupID)
+				uids = append(uids, pr.UserUID)
+			}
+			_ = g.hub.AddSubscribers(r.ctx, grp.GroupID, models.ChannelTypeGroup, uids)
+		}
 		updatedGrp, _ := g.store.GetGroup(r.ctx, grp.GroupID)
 		if updatedGrp == nil {
 			updatedGrp = grp
@@ -2126,7 +2142,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil || grp == nil {
 			return nil, true, tgerr.New(400, "CHANNEL_INVALID")
 		}
-		if !g.isGroupManager(r.ctx, grp, me) {
+		if !g.hasGroupAdminRight(r.ctx, grp, me, "invite_users") {
 			return nil, true, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 		}
 		_ = g.store.DeleteRevokedGroupInvites(r.ctx, grp.GroupID)

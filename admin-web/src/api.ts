@@ -2418,3 +2418,39 @@ export interface InspectorTicketResponse {
   markdown: string;
   ticket?: any;
 }
+
+/**
+ * Validates href values to strictly allow only http(s):// URLs or safe single-slash relative paths,
+ * neutralizing javascript:, data:, vbscript:, and protocol-relative // DOM XSS vectors.
+ */
+export function safeHttpHref(raw?: string | null, fallback = '#'): string {
+  const s = (raw || '').trim();
+  if (!s) return fallback;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return fallback;
+  }
+  if (s.startsWith('/')) {
+    return s.startsWith('//') || s.startsWith('/\\') ? fallback : s;
+  }
+  if (s.startsWith('./') || s.startsWith('../')) {
+    return s;
+  }
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return fallback;
+}
+
+/** Matches backend authoritative models.IsValidUsername: starts with ASCII letter, 5-32 chars [a-zA-Z0-9_]. */
+export const FDB_USERNAME_REGEX = /^[a-zA-Z][a-zA-Z0-9_]{4,31}$/;
+
+export function isValidFdbUsername(raw: string): boolean {
+  return FDB_USERNAME_REGEX.test(raw.trim().replace(/^@/, ''));
+}
+

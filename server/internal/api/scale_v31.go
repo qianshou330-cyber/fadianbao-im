@@ -408,21 +408,48 @@ func (s *Server) handleDeleteGroupByOwner(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handlePreviewGroupInvite(w http.ResponseWriter, r *http.Request) {
-	slug := chi.URLParam(r, "inviteSlug")
-	g, err := s.store.GetGroupByInviteSlug(r.Context(), slug)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "邀请链接无效或已失效")
-		return
+	slug := strings.TrimSpace(chi.URLParam(r, "inviteSlug"))
+	var g *models.Group
+	var requestNeeded bool
+	if inv, err := s.store.GetGroupInviteBySlug(r.Context(), slug); err == nil && inv != nil {
+		if inv.IsRevoked {
+			writeErr(w, http.StatusGone, "该邀请链接已被撤销")
+			return
+		}
+		if inv.ExpiresAt != nil && time.Now().After(*inv.ExpiresAt) {
+			writeErr(w, http.StatusGone, "该邀请链接已过期")
+			return
+		}
+		if inv.UsageLimit > 0 && inv.UsageCount >= inv.UsageLimit {
+			writeErr(w, http.StatusGone, "该邀请链接已达使用人数上限")
+			return
+		}
+		grp, gErr := s.store.GetGroup(r.Context(), inv.GroupID)
+		if gErr != nil || grp == nil {
+			writeErr(w, http.StatusNotFound, "群组不存在")
+			return
+		}
+		g = grp
+		requestNeeded = inv.RequestNeeded || grp.JoinRequestRequired
+	} else {
+		grp, gErr := s.store.GetGroupByInviteSlug(r.Context(), slug)
+		if gErr != nil || grp == nil {
+			writeErr(w, http.StatusNotFound, "邀请链接无效或已失效")
+			return
+		}
+		g = grp
+		requestNeeded = grp.JoinRequestRequired
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"group": map[string]any{
-			"group_id":     g.GroupID,
-			"name":         g.Name,
-			"kind":         g.Kind,
-			"description":  g.Description,
-			"avatar_url":   s.SignMediaURLIfLocal(g.AvatarURL),
-			"member_count": g.MemberCount,
-			"invite_slug":  g.InviteSlug,
+			"group_id":       g.GroupID,
+			"name":           g.Name,
+			"kind":           g.Kind,
+			"description":    g.Description,
+			"avatar_url":     s.SignMediaURLIfLocal(g.AvatarURL),
+			"member_count":   g.MemberCount,
+			"invite_slug":    slug,
+			"request_needed": requestNeeded,
 		},
 	})
 }
@@ -609,8 +636,7 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "群组不存在")
 			return
 		}
-		if g.OwnerUID != claims.UID && !s.store.IsGroupAdminOrOwner(r.Context(), req.ChannelID, claims.UID) && !models.IsAdminRole(claims.Role) {
-			writeErr(w, http.StatusForbidden, "仅群主或管理员可清空群历史消息")
+		if !s.requireGroupAdminRight(w, r, req.ChannelID, "delete_messages", "仅群主或拥有删除消息权限的管理员可清空群历史消息") {
 			return
 		}
 	}

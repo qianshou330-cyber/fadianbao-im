@@ -909,6 +909,7 @@ func (s *Server) handleAdminPushStatus(w http.ResponseWriter, r *http.Request) {
 		apnsBundleID = s.apnsSender.bundleID
 		apnsSandbox = s.apnsSender.sandbox
 	}
+	webPushDevices, _ := s.store.CountWebPushSubscriptions(r.Context())
 	androidEnabled := s.androidPushSender != nil
 	writeJSON(w, http.StatusOK, map[string]any{
 		"apns_enabled":         apnsEnabled,
@@ -917,13 +918,13 @@ func (s *Server) handleAdminPushStatus(w http.ResponseWriter, r *http.Request) {
 		"apns_alert_devices":   apnsAlertDevices,
 		"apns_voip_devices":    apnsVoIPDevices,
 		"webpush_enabled":      s.webPushEnabled(r.Context()),
-		"webpush_devices":      0,
+		"webpush_devices":      webPushDevices,
 		"android_enabled":      androidEnabled,
 		"android_oem_enabled":  androidEnabled,
 		"android_devices":      androidDevices,
 		"token_counts_by_type": byType,
 		"total_tokens":         totalTokens,
-		"total_devices":        totalTokens,
+		"total_devices":        totalTokens + webPushDevices,
 	})
 }
 
