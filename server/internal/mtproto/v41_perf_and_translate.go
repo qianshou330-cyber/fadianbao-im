@@ -372,6 +372,14 @@ func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, acto
 	if pts <= 0 {
 		pts = g.currentUserPts(viewerUID)
 	}
+	viewerUser, otherUser := actorU, peerU
+	if viewerUID == peerUID {
+		viewerUser, otherUser = peerU, actorU
+	}
+	var peerSettings tg.PeerSettings
+	if viewerUser != nil && otherUser != nil {
+		peerSettings = g.buildPeerSettings(ctx, viewerUser, otherUser)
+	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
 			&tg.UpdateNewMessage{
@@ -384,7 +392,7 @@ func (g *Gateway) build1v1NoForwardsUpdates(ctx context.Context, viewerUID, acto
 			},
 			&tg.UpdatePeerSettings{
 				Peer:     &tg.PeerUser{UserID: otherID},
-				Settings: tg.PeerSettings{},
+				Settings: peerSettings,
 			},
 		},
 		Users: users,

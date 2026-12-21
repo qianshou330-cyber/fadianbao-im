@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io/fs"
@@ -26,6 +27,7 @@ import (
 
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/routesign"
+	"fadianbao/server/internal/store"
 )
 
 const (
@@ -84,6 +86,7 @@ var inspectorAllProbeKeys = []string{
 	"rest_mtproto_text_parity",
 	"reconnect_device_metadata",
 	"media_oss_cdn_and_assets",
+	"client_telemetry",
 }
 
 var repairActionToProbes = map[string][]string{
@@ -142,7 +145,7 @@ func (s *Server) StartInspectorLoop(ctx context.Context) {
 	}
 }
 
-// RunAllInspectorProbes runs all 13 synthetic probes (or selected subset if probeKeys non-empty).
+// RunAllInspectorProbes runs all registered synthetic probes (or selected subset if probeKeys non-empty).
 func (s *Server) RunAllInspectorProbes(ctx context.Context, probeKeys ...string) ([]InspectorProbeResult, error) {
 	targets := probeKeys
 	if len(targets) == 0 {
@@ -170,6 +173,30 @@ func (s *Server) RunAllInspectorProbes(ctx context.Context, probeKeys ...string)
 // RunInspectorProbe runs one synthetic probe, upserts active findings, and auto-resolves cleared findings.
 func (s *Server) RunInspectorProbe(ctx context.Context, probeKey string) InspectorProbeResult {
 	start := time.Now()
+	if probeKey == "client_telemetry" {
+		// W24-03: Reconcile open telemetry_issues with mirrored inspector_findings without bumping occurrences.
+		openIssues, _ := s.store.ListTelemetryIssues(ctx, "open", "", "", 500)
+		activeFPs := make([]string, 0, len(openIssues))
+		for _, it := range openIssues {
+			if strings.TrimSpace(it.Fingerprint) != "" {
+				activeFPs = append(activeFPs, "telemetry:"+it.Fingerprint)
+			}
+		}
+		_, _ = s.store.ResolveInspectorFindingsByProbe(ctx, "client_telemetry", activeFPs, "resolved")
+		openFindings, _ := s.store.ListInspectorFindings(ctx, "open", "client_telemetry", "", 500)
+		detail := "client telemetry synced (0 open)"
+		if len(openFindings) > 0 {
+			detail = fmt.Sprintf("%d open client telemetry finding(s)", len(openFindings))
+		}
+		return InspectorProbeResult{
+			ProbeKey:      probeKey,
+			Passed:        len(openFindings) == 0,
+			DurationMS:    time.Since(start).Milliseconds(),
+			FindingsCount: len(openFindings),
+			Findings:      openFindings,
+			Detail:        detail,
+		}
+	}
 	var drafts []models.InspectorFinding
 	var detail string
 
@@ -441,7 +468,7 @@ func (s *Server) probeStickersIntegrity(ctx context.Context) ([]models.Inspector
 					continue
 				}
 				absPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(mf.StorageKey))
-				if _, statErr := os.Stat(absPath); statErr != nil {
+				if _, statErr := os.Stat(absPath); statErr != nil && !mf.OSSSynced {
 					missingDB = append(missingDB, fid)
 				}
 			}
@@ -1005,9 +1032,29 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 				continue
 			}
 			absPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(rel))
+			tmpDownloadPath := ""
 			if _, stErr := os.Stat(absPath); stErr != nil {
-				skipped++
-				continue
+				// W24-04: If local file was evicted/missing but OSSSynced, download from OSS to a temp file,
+				// generate derivatives, upload derivatives to OSS, and clean up temp files!
+				ossStore := s.getMediaOSS()
+				if !mf.OSSSynced || ossStore == nil {
+					skipped++
+					continue
+				}
+				ext := filepath.Ext(rel)
+				tmpF, tErr := os.CreateTemp("", "fdb-repair-*"+ext)
+				if tErr != nil {
+					failed++
+					continue
+				}
+				tmpDownloadPath = tmpF.Name()
+				_ = tmpF.Close()
+				if dlErr := ossStore.DownloadToLocalCache(ctx, rel, tmpDownloadPath); dlErr != nil {
+					_ = os.Remove(tmpDownloadPath)
+					failed++
+					continue
+				}
+				absPath = tmpDownloadPath
 			}
 			ext := filepath.Ext(rel)
 			blobBaseRel := strings.TrimSuffix(rel, ext)
@@ -1016,14 +1063,23 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 			changed := false
 			isVideo := strings.HasPrefix(mimeLower, "video/") || kindLower == "video" || kindLower == "video_note"
 			isImage := !isVideo && (strings.HasPrefix(mimeLower, "image/") || kindLower == "image" || kindLower == "avatar") && mimeLower != "image/gif" && mimeLower != "image/svg+xml"
+			var newlyGeneratedKeys []string
 			if isImage {
 				if tk, pk, uri, wPx, hPx, ok := GenerateImagePyramid(absPath, s.cfg.MediaDir, blobBaseRel); ok {
 					if tk != "" && mf.ThumbKey == "" {
 						mf.ThumbKey = tk
+						if st, sErr := os.Stat(filepath.Join(s.cfg.MediaDir, filepath.FromSlash(tk))); sErr == nil {
+							mf.ThumbSizeBytes = st.Size()
+						}
+						newlyGeneratedKeys = append(newlyGeneratedKeys, tk)
 						changed = true
 					}
 					if pk != "" && mf.PreviewKey == "" {
 						mf.PreviewKey = pk
+						if st, sErr := os.Stat(filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pk))); sErr == nil {
+							mf.PreviewSizeBytes = st.Size()
+						}
+						newlyGeneratedKeys = append(newlyGeneratedKeys, pk)
 						changed = true
 					}
 					if uri != "" && mf.ThumbDataURI == "" {
@@ -1047,6 +1103,7 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 				if vres != nil {
 					if vres.StorageKey != "" && vres.StorageKey != mf.StorageKey && vres.StorageKey != mf.TranscodedKey {
 						mf.TranscodedKey = vres.StorageKey
+						newlyGeneratedKeys = append(newlyGeneratedKeys, vres.StorageKey)
 						changed = true
 					}
 					if vres.Width > 0 && mf.Width <= 0 {
@@ -1063,6 +1120,10 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 					}
 					if vres.PosterKey != "" && mf.PosterKey == "" {
 						mf.PosterKey = vres.PosterKey
+						if st, sErr := os.Stat(filepath.Join(s.cfg.MediaDir, filepath.FromSlash(vres.PosterKey))); sErr == nil {
+							mf.PosterSizeBytes = st.Size()
+						}
+						newlyGeneratedKeys = append(newlyGeneratedKeys, vres.PosterKey)
 						changed = true
 					}
 					if vres.ThumbDataURI != "" && mf.ThumbDataURI == "" {
@@ -1074,27 +1135,33 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 						changed = true
 					}
 				}
-				if changed {
-					if uErr := s.store.UpdateMediaFileMetadata(ctx, &mf); uErr != nil {
-						failed++
-						continue
-					}
-					s.populateMediaURLs(&mf)
-					s.mediaCache.Put(&mf)
-					BroadcastMediaUpdated(&mf)
-					s.SyncMediaFileToOSS(ctx, &mf)
-					updated++
-					continue
-				}
 			} else if kindLower == "voice" && mf.DurationMS <= 0 {
 				if dur := ProbeAudioDurationMS(absPath); dur > 0 {
 					mf.DurationMS = dur
 					changed = true
 				}
 			}
+			if tmpDownloadPath != "" {
+				_ = os.Remove(tmpDownloadPath)
+			}
 			if !changed {
 				skipped++
 				continue
+			}
+			// Upload newly generated derivatives to OSS synchronously when repaired from an OSS-backed source.
+			if tmpDownloadPath != "" {
+				if ossStore := s.getMediaOSS(); ossStore != nil {
+					for _, dk := range newlyGeneratedKeys {
+						dAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(dk))
+						ct := "image/jpeg"
+						if strings.HasSuffix(strings.ToLower(dk), ".mp4") {
+							ct = "video/mp4"
+						}
+						if pErr := ossStore.PutFile(ctx, dk, dAbs, ct); pErr == nil && mf.LocalEvicted {
+							_ = os.Remove(dAbs)
+						}
+					}
+				}
 			}
 			if uErr := s.store.UpdateMediaFileMetadata(ctx, &mf); uErr != nil {
 				failed++
@@ -1103,7 +1170,9 @@ func (s *Server) executeRepairAction(ctx context.Context, action string, dryRun 
 			s.populateMediaURLs(&mf)
 			s.mediaCache.Put(&mf)
 			BroadcastMediaUpdated(&mf)
-			s.SyncMediaFileToOSS(ctx, &mf)
+			if tmpDownloadPath == "" {
+				s.SyncMediaFileToOSS(ctx, &mf)
+			}
 			updated++
 		}
 		return preview, map[string]any{"scanned": len(files), "updated": updated, "skipped": skipped, "failed": failed}, nil
@@ -1275,7 +1344,7 @@ func (s *Server) buildInspectorSummary(ctx context.Context) models.InspectorSumm
 		} else {
 			codeDefects++
 		}
-		if f.ProbeKey != "" && f.ProbeKey != "client_telemetry" {
+		if f.ProbeKey != "" {
 			failingProbes[f.ProbeKey] = struct{}{}
 		}
 	}
@@ -1356,6 +1425,52 @@ func (s *Server) handleAdminInspectorFindings(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]any{
 		"findings": findings,
 		"summary":  s.buildInspectorSummary(r.Context()),
+	})
+}
+
+// POST /api/v1/admin/inspector/findings/{id}/status
+// W24-03: Allows Admin Console to resolve, ignore, or reopen any inspector finding (including client_telemetry),
+// syncing mirrored telemetry_issues rows cleanly.
+func (s *Server) handleAdminInspectorFindingStatus(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid finding id")
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status != "resolved" && status != "ignored" && status != "open" {
+		writeErr(w, http.StatusBadRequest, "status 仅支持 resolved / ignored / open")
+		return
+	}
+	updated, err := s.store.UpdateInspectorFindingStatus(r.Context(), id, status)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "finding not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if strings.HasPrefix(updated.Fingerprint, "telemetry:") {
+		tfp := strings.TrimPrefix(updated.Fingerprint, "telemetry:")
+		_, _ = s.store.UpdateTelemetryIssueStatusByFingerprint(r.Context(), tfp, status)
+	}
+	s.recordAdminAction(r, "update_inspector_finding_status", "inspector_finding", strconv.FormatInt(id, 10), map[string]any{
+		"status":      updated.Status,
+		"probe_key":   updated.ProbeKey,
+		"fingerprint": updated.Fingerprint,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"finding": updated,
+		"summary": s.buildInspectorSummary(r.Context()),
 	})
 }
 

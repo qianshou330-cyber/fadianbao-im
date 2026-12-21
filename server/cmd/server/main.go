@@ -148,6 +148,7 @@ func main() {
 	go srv.StartScheduler(ctx)
 	go srv.StartExpirySweeper(ctx)
 	go srv.StartInspectorLoop(ctx)
+	go srv.StartHousekeepingLoop(ctx)
 	go srv.StartLocalMediaCacheEvictionLoop(ctx)
 	go srv.StartOSSRetryLoop(ctx)
 

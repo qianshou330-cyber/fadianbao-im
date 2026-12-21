@@ -570,6 +570,7 @@ type Group struct {
 	InviteSlug              string            `json:"invite_slug"`
 	PublicUsername          string            `json:"public_username,omitempty"`
 	SlowModeSec             int               `json:"slow_mode_sec"`
+	HistoryTTLSec           int               `json:"history_ttl_sec,omitempty"`
 	IsMutedAll              bool              `json:"is_muted_all"`
 	ProtectContent          bool              `json:"protect_content"`
 	ParticipantsHidden      bool              `json:"participants_hidden"`
@@ -645,6 +646,7 @@ type DialogSummary struct {
 	IsPinned            bool          `json:"is_pinned"`
 	IsArchived          bool          `json:"is_archived"`
 	IsMuted             bool          `json:"is_muted"`
+	MuteUntil           *time.Time    `json:"mute_until,omitempty"`
 	MarkedUnread        bool          `json:"marked_unread"`
 	ProtectContent      bool          `json:"protect_content"`
 	DraftText           string        `json:"draft_text,omitempty"`
@@ -1251,8 +1253,9 @@ type MTProtoAuthKey struct {
 	PermAuthKeyID int64     `json:"perm_auth_key_id"`
 	IsTemp        bool      `json:"is_temp"`
 	UserUID       string    `json:"user_uid"`
-	Layer         int       `json:"layer"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	Layer         int        `json:"layer"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // ChannelAdminLog records group/channel administrative actions served via channels.getAdminLog.

@@ -436,10 +436,14 @@ func (g *Gateway) InvalidatePrivacyCache(uid string) {
 // ==================== MsgTypeService Mapping (without changing mapAuditMessage signature) ====================
 
 func (g *Gateway) mapAuditMessageClass(ctx context.Context, audit *models.AuditMessage, viewerUID string) (tg.MessageClass, []tg.UserClass, []tg.ChatClass) {
+	return g.mapAuditMessageClassWithBatch(ctx, audit, viewerUID, nil)
+}
+
+func (g *Gateway) mapAuditMessageClassWithBatch(ctx context.Context, audit *models.AuditMessage, viewerUID string, bc *auditMessageBatchCtx) (tg.MessageClass, []tg.UserClass, []tg.ChatClass) {
 	if audit != nil && audit.MsgType == models.MsgTypeService {
 		return g.mapServiceAuditMessage(ctx, audit, viewerUID)
 	}
-	return g.mapAuditMessage(ctx, audit, viewerUID)
+	return g.mapAuditMessageWithBatch(ctx, audit, viewerUID, bc)
 }
 
 func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.AuditMessage, viewerUID string) (*tg.MessageService, []tg.UserClass, []tg.ChatClass) {
@@ -509,6 +513,12 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 		action = &tg.MessageActionChatAddUser{Users: addedIDs}
 	case "screenshot_taken":
 		action = &tg.MessageActionScreenshotTaken{}
+	case "set_chat_ttl":
+		period := int(asFloat(payload["period"]))
+		if period < 0 {
+			period = 0
+		}
+		action = &tg.MessageActionSetMessagesTTL{Period: period}
 	case "chat_edit_photo":
 		var photo tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
 		avatarURLStr, _ := payload["avatar_url"].(string)
@@ -652,7 +662,7 @@ func (g *Gateway) finalizeGroupCreation(
 	if kind != models.GroupKindChannel && kind != models.GroupKindForum {
 		kind = models.GroupKindGroup
 	}
-	// Ensure creator is first and deduplicate members
+	// Ensure creator is first, deduplicate members, and enforce invite ACL (SRV-11)
 	seen := map[string]struct{}{me.UID: {}}
 	cleanMembers := []string{me.UID}
 	for _, uid := range memberUIDs {
@@ -661,6 +671,9 @@ func (g *Gateway) finalizeGroupCreation(
 			continue
 		}
 		if _, dup := seen[uid]; dup {
+			continue
+		}
+		if ok, _ := g.canInviteUserToGroup(ctx, me, uid); !ok {
 			continue
 		}
 		seen[uid] = struct{}{}
@@ -957,7 +970,7 @@ func (g *Gateway) handleChannelsInviteToChannel(
 	if err != nil || grp == nil {
 		return nil, tgerr.New(400, "CHANNEL_INVALID")
 	}
-	if !g.isGroupManager(ctx, grp, me) {
+	if !g.hasGroupAdminRight(ctx, grp, me, "invite_users") {
 		return nil, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
 	}
 
@@ -965,10 +978,14 @@ func (g *Gateway) handleChannelsInviteToChannel(
 	for _, u := range g.groupMemberUIDs(ctx, gid, grp.MemberUIDs) {
 		existingSet[u] = struct{}{}
 	}
-	isAdmin := models.IsAdminRole(me.Role)
+	canUnban := g.hasGroupAdminRight(ctx, grp, me, "ban_users")
 	seenAdd := make(map[string]struct{}, len(usersIn))
 	var addUIDs []string
+	var unbanUIDs []string
 	blockedCount := 0
+	privacyCount := 0
+	invalidCount := 0
+	bannedDeniedCount := 0
 	for _, in := range usersIn {
 		uid, _, hashErr := g.checkUserAccessHash(ctx, me, in)
 		if hashErr != nil || uid == "" {
@@ -980,15 +997,40 @@ func (g *Gateway) handleChannelsInviteToChannel(
 		if _, dup := seenAdd[uid]; dup {
 			continue
 		}
-		if !isAdmin && g.store.IsBlocked(ctx, uid, me.UID) {
-			blockedCount++
+		if ok, reason := g.canInviteUserToGroup(ctx, me, uid); !ok {
+			switch reason {
+			case "USER_IS_BLOCKED":
+				blockedCount++
+			case "USER_PRIVACY_RESTRICTED":
+				privacyCount++
+			default:
+				invalidCount++
+			}
 			continue
+		}
+		if g.store.IsGroupBanned(ctx, gid, uid) {
+			if !canUnban {
+				bannedDeniedCount++
+				continue
+			}
+			unbanUIDs = append(unbanUIDs, uid)
 		}
 		seenAdd[uid] = struct{}{}
 		addUIDs = append(addUIDs, uid)
 	}
-	if len(addUIDs) == 0 && blockedCount > 0 {
-		return nil, tgerr.New(403, "USER_IS_BLOCKED")
+	if len(addUIDs) == 0 {
+		if bannedDeniedCount > 0 {
+			return nil, tgerr.New(403, "CHAT_ADMIN_REQUIRED")
+		}
+		if blockedCount > 0 {
+			return nil, tgerr.New(403, "USER_IS_BLOCKED")
+		}
+		if privacyCount > 0 {
+			return nil, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+		}
+		if invalidCount > 0 {
+			return nil, tgerr.New(400, "USER_ID_INVALID")
+		}
 	}
 
 	now := time.Now()
@@ -1005,7 +1047,7 @@ func (g *Gateway) handleChannelsInviteToChannel(
 		}, nil
 	}
 
-	for _, u := range addUIDs {
+	for _, u := range unbanUIDs {
 		_ = g.store.RemoveGroupBan(ctx, gid, u)
 	}
 	_ = g.store.AddGroupMembers(ctx, gid, addUIDs)

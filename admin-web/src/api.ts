@@ -473,6 +473,7 @@ export interface HealthOverview {
   open_p2: number;
   total_open_issues: number;
   unread_alerts_count?: number;
+  alerts_read_at?: string;
   recent_alerts?: HealthAlertItem[];
   latest_protocol_run?: HealthProbeRun | null;
   latest_playwright_run?: HealthProbeRun | null;
@@ -1087,6 +1088,7 @@ export class AdminApiClient {
         this.url('/api/v1/auth/logout'),
         {
           method: 'POST',
+          keepalive: true,
           headers: {
             Authorization: `Bearer ${this.token}`,
             'Content-Type': 'application/json',
@@ -1252,7 +1254,7 @@ export class AdminApiClient {
   }
 
   deleteUser(uid: string) {
-    return this.req<{ ok: boolean }>('DELETE', `/api/v1/admin/users/${uid}`);
+    return this.req<{ ok: boolean }>('DELETE', `/api/v1/admin/users/${encodeURIComponent(uid)}`);
   }
 
   batchTestUsers(payload: {
@@ -1271,11 +1273,11 @@ export class AdminApiClient {
   }
 
   updateUser(uid: string, payload: Record<string, unknown>) {
-    return this.req<{ user: AdminUser }>('PATCH', `/api/v1/admin/users/${uid}`, payload);
+    return this.req<{ user: AdminUser }>('PATCH', `/api/v1/admin/users/${encodeURIComponent(uid)}`, payload);
   }
 
   kickUser(uid: string) {
-    return this.req<{ kicked_sessions: number }>('POST', `/api/v1/admin/users/${uid}/kick`);
+    return this.req<{ kicked_sessions: number }>('POST', `/api/v1/admin/users/${encodeURIComponent(uid)}/kick`);
   }
 
   listGroups(q = '') {
@@ -1283,11 +1285,11 @@ export class AdminApiClient {
   }
 
   updateGroup(groupId: string, payload: Record<string, unknown>) {
-    return this.req<{ group: AdminGroup }>('PATCH', `/api/v1/admin/groups/${groupId}`, payload);
+    return this.req<{ group: AdminGroup }>('PATCH', `/api/v1/admin/groups/${encodeURIComponent(groupId)}`, payload);
   }
 
   deleteGroup(groupId: string) {
-    return this.req('DELETE', `/api/v1/admin/groups/${groupId}`);
+    return this.req('DELETE', `/api/v1/admin/groups/${encodeURIComponent(groupId)}`);
   }
 
   sendAnnouncement(payload: AnnouncementPayload) {
@@ -1921,7 +1923,7 @@ export class AdminApiClient {
   }
 
   markHealthAlertsRead() {
-    return this.req<{ ok?: boolean; marked?: number; unread_alerts_count?: number }>(
+    return this.req<{ ok?: boolean; marked?: number; read_at?: string; unread_alerts_count?: number }>(
       'POST',
       '/api/v1/admin/health/mark-read',
       {},
@@ -2181,6 +2183,18 @@ export class AdminApiClient {
       markdown,
       ticket: res?.ticket,
     };
+  }
+
+  async updateInspectorFindingStatus(
+    id: number,
+    status: 'resolved' | 'ignored' | 'open',
+  ): Promise<{ ok: boolean; finding?: InspectorFinding; summary?: InspectorSummary }> {
+    return this.req<{ ok: boolean; finding?: InspectorFinding; summary?: InspectorSummary }>(
+      'POST',
+      `/api/v1/admin/inspector/findings/${encodeURIComponent(String(id))}/status`,
+      { status },
+      15000,
+    );
   }
 
   async getPushStatus(): Promise<AdminPushStatus> {

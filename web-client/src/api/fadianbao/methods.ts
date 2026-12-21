@@ -3709,8 +3709,37 @@ export async function dispatchFdbMethod(
       return undefined;
     }
 
-    case 'markMessageListRead':
     case 'markMessagesRead': {
+      const chat: ApiChat = p?.chat;
+      const messageIds: number[] = Array.isArray(p?.messageIds)
+        ? p.messageIds
+          .map((id: unknown) => Number(id))
+          .filter((id: number) => Number.isFinite(id) && id > 0)
+        : [];
+      if (!chat?.id || !messageIds.length) return undefined;
+      const cachedMap = fdbClient.messagesByChatTgId.get(chat.id);
+      if (cachedMap) {
+        for (const mid of messageIds) {
+          const cached = cachedMap.get(mid);
+          if (cached) {
+            cachedMap.set(mid, { ...cached, isMediaUnread: false, hasUnreadMention: false });
+          }
+        }
+      }
+      // Mark only the played/opened message contents as read without zeroing chat unreadCount or advancing read cursor
+      fdbClient.emit({
+        '@type': 'updateChannelMessages',
+        channelId: chat.id,
+        ids: messageIds,
+        messageUpdate: {
+          hasUnreadMention: false,
+          isMediaUnread: false,
+        },
+      });
+      return undefined;
+    }
+
+    case 'markMessageListRead': {
       const chat: ApiChat = p?.chat;
       if (!chat?.id) return undefined;
       let maxId = Number(p?.maxId || (Array.isArray(p?.messageIds) && p.messageIds.length ? Math.max(...p.messageIds) : 0));
@@ -4330,6 +4359,7 @@ export async function dispatchFdbMethod(
         }
 
         let computedFullSize = dataBuf.byteLength;
+        let outBuf = dataBuf;
         if (status === 206) {
           if (!contentRangeHeader) {
             return { rejectReason: 'missing_content_range' };
@@ -4364,6 +4394,18 @@ export async function dispatchFdbMethod(
           if (Number.isFinite(contentLengthHeader) && contentLengthHeader > computedFullSize) {
             computedFullSize = contentLengthHeader;
           }
+          if (rangeStart !== undefined) {
+            if (rangeStart >= dataBuf.byteLength) {
+              return { rejectReason: 'range_start_out_of_bounds' };
+            }
+            const sliceEnd = rangeEnd !== undefined && rangeEnd >= rangeStart
+              ? Math.min(dataBuf.byteLength, rangeEnd + 1)
+              : dataBuf.byteLength;
+            if (sliceEnd <= rangeStart) {
+              return { rejectReason: 'range_slice_empty' };
+            }
+            outBuf = dataBuf.slice(rangeStart, sliceEnd);
+          }
         }
 
         // Never overwrite a real response Content-Type with expected MIME to disguise error payloads
@@ -4378,7 +4420,7 @@ export async function dispatchFdbMethod(
           : respContentType;
 
         return {
-          buf: dataBuf,
+          buf: outBuf,
           detectedMime: finalMime,
           fullSize: computedFullSize,
         };
@@ -5092,11 +5134,11 @@ export async function dispatchFdbMethod(
     // --- Profile, Username, Online Status & Active Sessions ---
     case 'checkUsername': {
       const username = String(p?.username || p || '').replace(/^@/, '').trim();
-      if (!/^[a-zA-Z0-9_]{3,32}$/.test(username)) {
-        return { result: false, error: '用户名需为 3~32 位字母、数字或下划线', locked: false };
+      if (!/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(username)) {
+        return { result: false, error: 'USERNAME_INVALID', locked: false };
       }
       try {
-        const res = await fdbClient.apiFetch<{ available?: boolean; locked?: boolean; error?: string }>(
+        const res = await fdbClient.apiFetch<{ available?: boolean; locked?: boolean; error?: string; reason?: string }>(
           `/api/v1/account/username/check?username=${encodeURIComponent(username)}`,
         );
         if (res?.locked) {
@@ -5109,10 +5151,17 @@ export async function dispatchFdbMethod(
             error: 'USERNAME_CHANGE_LOCKED',
           };
         }
+        const reasonStr = String(res?.reason || '').trim();
+        const mappedError = res?.available
+          ? undefined
+          : (res?.error
+            || (reasonStr && /格式|字母|长度|位|非法|无效|invalid/i.test(reasonStr) ? 'USERNAME_INVALID' : undefined)
+            || reasonStr
+            || 'USERNAME_OCCUPIED');
         return {
           result: Boolean(res?.available),
           locked: Boolean(res?.locked),
-          error: res?.available ? undefined : (res?.error || 'USERNAME_OCCUPIED'),
+          error: mappedError,
         };
       } catch (err: any) {
         const errCode = err instanceof FdbApiError ? err.code : String(err?.code || '');
@@ -5132,8 +5181,8 @@ export async function dispatchFdbMethod(
         return false;
       }
       const username = String(p?.username || p || '').replace(/^@/, '').trim();
-      if (!/^[a-zA-Z0-9_]{3,32}$/.test(username)) {
-        fdbClient.emit({ '@type': 'error', error: { message: '用户名需为 3~32 位字母、数字或下划线', isSlowMode: false } });
+      if (!/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(username)) {
+        fdbClient.emit({ '@type': 'error', error: { message: '用户名需为 5~32 位，以字母开头，仅含字母、数字或下划线', isSlowMode: false } });
         return false;
       }
       try {

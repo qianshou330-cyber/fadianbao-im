@@ -4,7 +4,7 @@ import { getActions, withGlobal } from '../../../global';
 import type { ApiStealthMode } from '../../../api/types';
 import type { TabState } from '../../../global/types';
 
-import { selectIsCurrentUserPremium, selectIsStoryViewerOpen } from '../../../global/selectors';
+import { selectIsStoryViewerOpen } from '../../../global/selectors';
 import buildClassName from '../../../util/buildClassName';
 import { getServerTime } from '../../../util/serverTime';
 
@@ -25,17 +25,15 @@ export type OwnProps = {
 type StateProps = {
   isStoryViewerOpen?: boolean;
   stealthMode?: ApiStealthMode;
-  isCurrentUserPremium?: boolean;
 };
 
 const StealthModeModal = ({
-  modal, isStoryViewerOpen, stealthMode, isCurrentUserPremium,
+  modal, isStoryViewerOpen, stealthMode,
 }: OwnProps & StateProps) => {
   const {
     closeStealthModal,
     activateStealthMode,
     showNotification,
-    openPremiumModal,
     openStoryViewer,
   } = getActions();
 
@@ -58,12 +56,6 @@ const StealthModeModal = ({
   });
 
   const handleActivate = useLastCallback(() => {
-    if (!isCurrentUserPremium) {
-      openPremiumModal({ initialSection: 'stories' });
-      handleClose();
-      return;
-    }
-
     activateStealthMode();
     showNotification({
       title: {
@@ -84,11 +76,11 @@ const StealthModeModal = ({
       <>
         <h3 className={styles.title}>{lang('StealthModeTitle')}</h3>
         <div className={styles.description}>
-          {lang(isCurrentUserPremium ? 'StealthModeDescription' : 'StealthModeDescriptionPremium')}
+          {lang('StealthModeDescription')}
         </div>
       </>
     );
-  }, [lang, isCurrentUserPremium]);
+  }, [lang]);
 
   const listItemData = useMemo(() => {
     return [
@@ -98,7 +90,6 @@ const StealthModeModal = ({
   }, [lang]);
 
   const buttonText = useMemo(() => {
-    if (!isCurrentUserPremium) return lang('StealthModeButtonPremium');
     if (isOnCooldown) {
       return lang('StealthModeButtonRecharge', {
         timer: <TextTimer endsAt={stealthMode!.cooldownUntil!} onEnd={handleTimerEnds} />,
@@ -106,7 +97,7 @@ const StealthModeModal = ({
     }
     if (targetPeerId) return lang('StealthModeButtonToStory');
     return lang('StealthModeButton');
-  }, [isCurrentUserPremium, isOnCooldown, lang, stealthMode, targetPeerId]);
+  }, [isOnCooldown, lang, stealthMode, targetPeerId]);
 
   return (
     <TableAboutModal
@@ -126,6 +117,5 @@ export default memo(withGlobal((global): Complete<StateProps> => {
   return {
     isStoryViewerOpen: selectIsStoryViewerOpen(global),
     stealthMode: global.stories.stealthMode,
-    isCurrentUserPremium: selectIsCurrentUserPremium(global),
   };
 })(StealthModeModal));

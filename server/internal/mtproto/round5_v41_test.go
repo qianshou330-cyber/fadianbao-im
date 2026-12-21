@@ -245,6 +245,7 @@ func TestAdminPhoneUsernameBypassPrivacy(t *testing.T) {
 	_ = st.SetUserPrivacyRule(ctx, u1.UID, models.PrivacyKeyPhoneNumber, models.PrivacyRule{
 		Visibility: "contacts",
 	})
+	gw.invalidateUserPrivacyCache(u1.UID)
 	tgContactOK := gw.mapUser(ctx, u1Fresh, u2.UID, false)
 	if phone, hasPhone := tgContactOK.GetPhone(); !hasPhone || phone != "8613800000001" {
 		t.Fatalf("contacts rule should allow contact u2 to see phone, got (%q, %v)", phone, hasPhone)
@@ -253,6 +254,7 @@ func TestAdminPhoneUsernameBypassPrivacy(t *testing.T) {
 		Visibility:   "contacts",
 		BlockUserIDs: []string{u2.UID},
 	})
+	gw.invalidateUserPrivacyCache(u1.UID)
 	tgContactBlocked := gw.mapUser(ctx, u1Fresh, u2.UID, false)
 	if phone, hasPhone := tgContactBlocked.GetPhone(); hasPhone || phone != "" {
 		t.Fatalf("block_user_ids should hide phone even from contact, got (%q, %v)", phone, hasPhone)

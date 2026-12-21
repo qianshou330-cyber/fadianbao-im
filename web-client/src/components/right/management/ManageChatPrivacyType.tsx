@@ -311,6 +311,7 @@ const ManageChatPrivacyType = ({
                   chatId={chat.id}
                   currentUsername={currentUsername}
                   isLoading={isLoading}
+                  externalError={error !== USERNAME_PURCHASE_ERROR ? error : undefined}
                   isUsernameAvailable={isUsernameAvailable}
                   checkedUsername={checkedUsername}
                   onChange={handleUsernameChange}

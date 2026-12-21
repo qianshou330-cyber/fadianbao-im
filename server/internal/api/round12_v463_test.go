@@ -533,8 +533,8 @@ func TestRound12SecuritySSRFMediaIDORAdminHierarchyAndEndpoints(t *testing.T) {
 		Results []InspectorProbeResult `json:"results"`
 	}
 	_ = json.Unmarshal(scanRec.Body.Bytes(), &scanResp)
-	if len(scanResp.Results) != 13 {
-		t.Fatalf("expected 13 Round 12 inspector probes, got %d (%s)", len(scanResp.Results), scanRec.Body.String())
+	if len(scanResp.Results) != len(inspectorAllProbeKeys) {
+		t.Fatalf("expected %d inspector probes, got %d (%s)", len(inspectorAllProbeKeys), len(scanResp.Results), scanRec.Body.String())
 	}
 	markReadRec := doReq(t, h, http.MethodPost, "/api/v1/admin/health/mark-read", adminTok, nil)
 	if markReadRec.Code != http.StatusOK {

@@ -1008,15 +1008,15 @@ func sanitizeDeviceModel(raw string) string {
 
 // resolveAuthorizationBranding maps platform/device metadata to distinct accurate APIIDs
 // (preserving Windows 2040, macOS 2834, Android 21724, iOS 10840, Web 2496),
-// localized FaDianBao AppName, accurate AppVersion (4.6.3), and sanitized DeviceModel.
+// localized FaDianBao AppName, accurate AppVersion (models.ServerVersion), and sanitized DeviceModel.
 func resolveAuthorizationBranding(apiID int, platform, deviceModel, appVersion string) (outAPIID int, appName, outAppVer, cleanDevice string) {
 	cleanDevice, cleanPlat := api.SanitizeDeviceDisplay(deviceModel, "", platform)
 	outAppVer = strings.TrimSpace(appVersion)
-	if outAppVer == "" || outAppVer == "4.5.0" || outAppVer == "4.6.2" {
-		outAppVer = "4.6.3"
+	if outAppVer == "" || outAppVer == "4.5.0" || outAppVer == "4.6.2" || outAppVer == "4.6.3" {
+		outAppVer = models.ServerVersion
 	}
 	pLow := strings.ToLower(strings.TrimSpace(cleanPlat + " " + platform))
-	dLow := strings.ToLower(cleanDevice)
+	dLow := strings.ToLower(strings.TrimSpace(cleanDevice + " " + deviceModel))
 
 	switch {
 	case strings.Contains(pLow, "android") || strings.Contains(dLow, "android"):
@@ -1025,7 +1025,11 @@ func resolveAuthorizationBranding(apiID int, platform, deviceModel, appVersion s
 	case strings.Contains(pLow, "ios") || strings.Contains(dLow, "iphone") || strings.Contains(dLow, "ipad"):
 		appName = "发电报 iOS"
 		outAPIID = 10840
-	case strings.Contains(pLow, "web") || strings.Contains(pLow, "网页") || strings.Contains(dLow, "chrome") || strings.Contains(dLow, "safari") || strings.Contains(dLow, "browser") || strings.Contains(dLow, "firefox") || strings.Contains(dLow, "edge"):
+	case apiID == 2496 ||
+		strings.Contains(pLow, "web") || strings.Contains(pLow, "网页") ||
+		strings.Contains(dLow, "web") || strings.Contains(dLow, "网页") ||
+		strings.Contains(dLow, "chrome") || strings.Contains(dLow, "safari") ||
+		strings.Contains(dLow, "browser") || strings.Contains(dLow, "firefox") || strings.Contains(dLow, "edge"):
 		appName = "发电报网页端"
 		outAPIID = 2496
 	case strings.Contains(pLow, "mac") || strings.Contains(pLow, "darwin") || strings.Contains(dLow, "macbook") || strings.Contains(dLow, "imac"):
@@ -1048,8 +1052,8 @@ func (g *Gateway) ProbeReconnectDeviceMeta(_ context.Context) (bool, string) {
 	if winAPI != 2040 {
 		return false, fmt.Sprintf("Windows apiID=2040 was overwritten to %d", winAPI)
 	}
-	if winVer != "4.6.3" {
-		return false, fmt.Sprintf("expected default AppVersion 4.6.3, got %q", winVer)
+	if winVer != models.ServerVersion {
+		return false, fmt.Sprintf("expected default AppVersion %s, got %q", models.ServerVersion, winVer)
 	}
 	andAPI, _, _, andDev := resolveAuthorizationBranding(0, "android", "unknownAndroid SDK built for x86_64", "")
 	if andAPI != 21724 || strings.Contains(strings.ToLower(andDev), "unknown") || strings.Contains(strings.ToLower(andDev), "sdk built") {
@@ -1455,7 +1459,7 @@ func (g *Gateway) mapUser(ctx context.Context, u *models.User, viewerUID string,
 	var phoneRule, lastSeenRule, profilePhotoRule *models.PrivacyRule
 	canContactCheck := isSelf || targetHasViewer
 	if !isSelf && !isAdminViewer && g.store != nil {
-		if rules, err := g.store.GetUserPrivacySettings(ctx, u.UID); err == nil && rules != nil {
+		if rules := g.getUserPrivacyCached(ctx, u.UID); rules != nil {
 			if r, ok := rules[models.PrivacyKeyPhoneNumber]; ok {
 				cp := r
 				phoneRule = &cp

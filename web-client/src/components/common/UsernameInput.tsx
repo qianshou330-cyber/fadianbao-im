@@ -27,7 +27,15 @@ type OwnProps = {
   onChange: (value: string) => void;
 };
 
-const LINK_PREFIX_REGEX = /https:\/\/t\.me\/?/i;
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const ESCAPED_TME_PREFIX = escapeRegExp(TME_LINK_PREFIX.replace(/\/+$/, ''));
+const LINK_PREFIX_REGEX = new RegExp(
+  `^(?:${ESCAPED_TME_PREFIX}\\/?|https?:\\/\\/(?:www\\.)?(?:t\\.me|aiwl2027\\.com)(?:\\/u)?\\/?)`,
+  'i',
+);
 const USERNAME_LOCKED_TEXT = '用户名仅支持设置一次，已锁定不可修改；如需变更请联系管理员';
 
 const runDebouncedForCheckUsername = debounce((cb) => cb(), 250, false);
@@ -85,9 +93,11 @@ const UsernameInput = ({
         ? (asLink ? lang('SetUrlAvailable', { url: label }) : lang('UsernameAvailable', { username: label }))
         : undefined,
       renderingIsUsernameAvailable === false
-        ? (externalError && externalError !== 'USERNAME_OCCUPIED'
-          ? externalError
-          : lang(asLink ? 'SetUrlInUse' : 'UsernameInUse'))
+        ? (externalError === 'USERNAME_INVALID'
+          ? lang(asLink ? 'SetUrlInvalid' : 'UsernameInvalid')
+          : (externalError && externalError !== 'USERNAME_OCCUPIED'
+            ? externalError
+            : lang(asLink ? 'SetUrlInUse' : 'UsernameInUse')))
         : undefined,
     ];
   }, [disabled, externalError, username, renderingIsUsernameAvailable, isChecking, lang, asLink, label]);
@@ -100,14 +110,18 @@ const UsernameInput = ({
     if (disabled) return;
     const value = e.target.value.trim();
     // Prevent prefix editing
-    if (asLink && !value.match(LINK_PREFIX_REGEX)) {
+    if (asLink && !LINK_PREFIX_REGEX.test(value)) {
       if (!value.length) {
         setUsername('');
         onChange?.('');
       }
       return;
     }
-    const newUsername = value.replace(LINK_PREFIX_REGEX, '');
+    const newUsername = (
+      asLink
+        ? value.replace(LINK_PREFIX_REGEX, '').replace(LINK_PREFIX_REGEX, '')
+        : value.replace(LINK_PREFIX_REGEX, '')
+    ).replace(/^@/, '');
 
     setUsername(newUsername);
 

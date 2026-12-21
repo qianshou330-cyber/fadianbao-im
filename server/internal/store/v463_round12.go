@@ -153,15 +153,52 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		return true, nil
 	}
 	// Check non-text messages in channels user participates in (structured media fields only).
+	// SRV-08: Enforce is_recalled=FALSE, expires_at, user_hidden_messages, clear watermarks,
+	// pre_history_hidden (joined_at), and public channel preview (non-banned).
+	now := time.Now().UTC()
 	for _, msg := range m.messages {
+		if msg == nil || msg.IsRecalled {
+			continue
+		}
+		if msg.ExpiresAt != nil && !msg.ExpiresAt.After(now) {
+			continue
+		}
 		if !auditMessageReferencesMediaFile(msg, fileID) {
 			continue
 		}
+		if hidden := m.userHiddenMessages[userChannelKey(uid, msg.ChannelID)]; hidden != nil {
+			if _, isHidden := hidden[msg.MessageID]; isHidden {
+				continue
+			}
+		}
+		if cb, hasClear := m.userChannelClearWatermarks[userChannelKey(uid, msg.ChannelID)]; hasClear && !msg.CreatedAt.After(cb) {
+			continue
+		}
 		if msg.ChannelType == models.ChannelTypeGroup {
+			grp := m.groups[msg.ChannelID]
+			isMember := false
 			if mems := m.groupMemberSet[msg.ChannelID]; mems != nil {
-				if _, ok := mems[uid]; ok {
-					return true, nil
+				_, isMember = mems[uid]
+			}
+			if isMember {
+				if grp != nil && grp.PreHistoryHidden && grp.OwnerUID != uid && msg.FromUID != uid {
+					if roles := m.groupMemberRoles[msg.ChannelID]; roles[uid] != "admin" {
+						if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
+							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
+								continue
+							}
+						}
+					}
 				}
+				return true, nil
+			}
+			if grp != nil && strings.TrimSpace(grp.PublicUsername) != "" {
+				if banned := m.groupBannedUIDs[msg.ChannelID]; banned != nil {
+					if _, isBanned := banned[uid]; isBanned {
+						continue
+					}
+				}
+				return true, nil
 			}
 			continue
 		}
@@ -175,7 +212,6 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		}
 	}
 	// Check active OR pinned stories with strict D4 privacy enforcement
-	now := time.Now().UTC()
 	for _, st := range m.stories {
 		if st == nil {
 			continue
@@ -549,16 +585,45 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	}
 	spRows.Close()
 
-	// Check non-text messages in channels user participates in, strictly verifying structured media fields in JSON.
+	// Check non-text messages in channels user participates in (or public channels), strictly verifying structured media fields in JSON.
+	// SRV-08: Enforce is_recalled=FALSE, expires_at, user_hidden_messages, clear watermarks,
+	// pre_history_hidden (joined_at), and public channel preview (non-banned).
 	msgRows, mErr := s.pool.Query(ctx, `
 		SELECT m.msg_type, m.payload_json
 		FROM message_audit_logs m
 		WHERE m.msg_type <> $1
+		  AND m.is_recalled = FALSE
+		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 		  AND m.payload_json LIKE $2 ESCAPE '\'
+		  AND NOT EXISTS (
+			SELECT 1 FROM user_hidden_messages uh
+			WHERE uh.user_uid = $5 AND uh.channel_id = m.channel_id AND uh.message_id = m.message_id
+		  )
+		  AND m.created_at > COALESCE((
+			SELECT cw.cleared_before FROM user_channel_clear_watermarks cw
+			WHERE cw.user_uid = $5 AND cw.channel_id = m.channel_id
+		  ), to_timestamp(0))
 		  AND (
 			(m.channel_type = 1 AND (m.channel_id LIKE $3 ESCAPE '\' OR m.channel_id LIKE $4 ESCAPE '\' OR m.from_uid = $5))
-			OR (m.channel_type = 2 AND EXISTS (
-				SELECT 1 FROM group_members gm WHERE gm.group_id = m.channel_id AND gm.user_uid = $5
+			OR (m.channel_type = 2 AND (
+				(EXISTS (
+					SELECT 1 FROM group_members gm
+					JOIN groups g ON g.group_id = gm.group_id
+					WHERE gm.group_id = m.channel_id AND gm.user_uid = $5
+					  AND (
+						NOT COALESCE(g.pre_history_hidden, FALSE)
+						OR g.owner_uid = $5
+						OR gm.role IN ('owner', 'admin')
+						OR m.from_uid = $5
+						OR m.created_at >= gm.joined_at
+					  )
+				))
+				OR EXISTS (
+					SELECT 1 FROM groups g
+					WHERE g.group_id = m.channel_id
+					  AND COALESCE(g.public_username, '') <> ''
+					  AND NOT (COALESCE(g.banned_uids_json, '[]') LIKE '%' || '"' || $5 || '"' || '%')
+				)
 			))
 		  )
 		LIMIT 50

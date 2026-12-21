@@ -2350,7 +2350,7 @@ func (g *Gateway) serveUploadGetFileForViewer(ctx context.Context, viewerUID str
 				allowed = true
 			} else if u, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
 				allowed = true
-			} else if canAccess, cErr := g.store.CanUserAccessMediaFile(ctx, viewerUID, goFileID); cErr == nil && canAccess {
+			} else if g.canUserAccessMediaCached(ctx, viewerUID, goFileID) {
 				allowed = true
 			}
 		}

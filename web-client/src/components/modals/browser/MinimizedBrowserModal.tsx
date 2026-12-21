@@ -277,6 +277,15 @@ const MinimizedBrowserModal = ({
     finishPointerInteraction(e, true);
   });
 
+  const handleKeyDown = useLastCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-bubble-close="true"]')) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      changeBrowserModalState({ state: browser.prevModalState || 'maximized' });
+    }
+  });
+
   if (!isMinimizedState || isScreenLocked) return undefined;
 
   const activeName = activeWebAppName || activeTabBot?.firstName || getWebPageTitle(activeWebPage) || '小程序';
@@ -298,6 +307,7 @@ const MinimizedBrowserModal = ({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
+        onKeyDown={handleKeyDown}
       >
         <span className={styles.liveDot} aria-hidden="true" />
         {peers.length ? (

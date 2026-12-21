@@ -952,6 +952,30 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				Users: []tg.UserClass{botUser},
 			}, true, nil
 		}
+		// SRV-05: Support u_<uid> / UID fallback exported by StoriesExportStoryLink when story owner has no username.
+		if strings.HasPrefix(uname, "u_") && !models.IsSystemUser(uname, "") {
+			u, err := g.store.GetUserByUID(r.ctx, uname)
+			if (err != nil || u == nil) && len(uname) > 2 {
+				altUID := strings.TrimPrefix(uname, "u_")
+				if !models.IsSystemUser(altUID, "") {
+					u, err = g.store.GetUserByUID(r.ctx, altUID)
+				}
+			}
+			if err == nil && u != nil {
+				isAdminViewer := models.IsAdminRole(me.Role)
+				if !isAdminViewer && (u.Status != "active" || u.IsFrozen()) {
+					return nil, true, tgerr.New(400, "USERNAME_NOT_OCCUPIED")
+				}
+				if u.UID != me.UID && !isAdminViewer && g.store.IsBlocked(r.ctx, u.UID, me.UID) {
+					return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
+				}
+				tu := g.mapUser(r.ctx, u, me.UID, u.UID == me.UID)
+				return &tg.ContactsResolvedPeer{
+					Peer:  &tg.PeerUser{UserID: tu.ID},
+					Users: []tg.UserClass{tu},
+				}, true, nil
+			}
+		}
 		// P0-1: Strict username validation & username-only lookup (NEVER falls back to phone!)
 		if !models.IsValidUsername(uname) {
 			return nil, true, tgerr.New(400, "USERNAME_INVALID")

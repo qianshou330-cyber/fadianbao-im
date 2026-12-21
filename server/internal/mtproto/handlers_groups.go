@@ -957,6 +957,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			kickedUID = targetRP.TargetID
 			_ = g.store.RemoveGroupMember(r.ctx, gid, kickedUID)
 			_ = g.store.AddGroupBan(r.ctx, gid, kickedUID)
+			g.invalidateMediaACLForUser(kickedUID)
 			_ = g.store.AppendChannelAdminLog(r.ctx, &models.ChannelAdminLog{
 				GroupID:   gid,
 				ActorUID:  me.UID,
@@ -1152,6 +1153,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		grpBefore, _ := g.store.GetGroup(r.ctx, gid)
 		newOwnerUID, dissolved, _ := g.store.LeaveGroupWithSuccession(r.ctx, gid, me.UID)
+		g.invalidateMediaACLForUser(me.UID)
 		if g.hub != nil {
 			g.hub.LeaveGroupOnline(me.UID, gid)
 			g.hub.RemoveSubscriber(gid, models.ChannelTypeGroup, me.UID)
@@ -1757,6 +1759,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			_ = g.store.ClearChannelHistory(r.ctx, rp.ChannelKey, rp.ChannelType)
 		}
 		if revokeAllowed {
+			g.invalidateMediaACLCache()
 			peerUID := rp.TargetID
 			if peerUID != "" && peerUID != me.UID {
 				g.pushDMUpdatesSerialized(r.ctx, []string{peerUID}, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
@@ -1791,6 +1794,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			}
 		} else {
 			_ = g.store.SetUserChannelClearWatermark(r.ctx, me.UID, rp.ChannelKey, time.Now())
+			g.invalidateMediaACLForUser(me.UID)
 			if g.hub != nil {
 				evPayload, _ := json.Marshal(map[string]any{
 					"channel_id":   rp.ChannelKey,
@@ -1859,6 +1863,7 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		delTGIDs := g.collectChannelTGMsgIDsForDelete(r.ctx, "", gid, models.ChannelTypeGroup, 5000)
 		_ = g.store.ClearChannelHistory(r.ctx, gid, models.ChannelTypeGroup)
+		g.invalidateMediaACLCache()
 		chPts := g.logChannelPtsDelete(r.ctx, gid, delTGIDs, 1)
 		upds := []tg.UpdateClass{&tg.UpdateChannel{ChannelID: ic.ChannelID}}
 		if len(delTGIDs) > 0 {

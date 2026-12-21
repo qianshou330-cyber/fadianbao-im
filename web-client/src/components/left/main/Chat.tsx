@@ -626,8 +626,7 @@ export default memo(withGlobal<OwnProps>(
     }
 
     const { areTagsEnabled } = global.chatFolders;
-    const isPremium = selectIsCurrentUserPremium(global);
-    const isTagsMode = withTags && areTagsEnabled && isPremium;
+    const isTagsMode = withTags && areTagsEnabled;
 
     const isCommunity = isChatCommunity(chat);
 
@@ -672,7 +671,7 @@ export default memo(withGlobal<OwnProps>(
       chatFolderIds: isTagsMode ? getChatFolderIds(chatId) : undefined,
       orderedFolderIds: isTagsMode ? global.chatFolders.orderedIds : undefined,
       chatFoldersById: isTagsMode ? global.chatFolders.byId : undefined,
-      areTagsEnabled: areTagsEnabled && isPremium,
+      areTagsEnabled,
     };
   },
 )(Chat));

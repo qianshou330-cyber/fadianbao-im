@@ -42,7 +42,7 @@ const AttachBotIcon: FC<OwnProps> = ({
       path.style.strokeWidth = ADDITIONAL_STROKE_WIDTH;
     });
 
-    return `data:image/svg+xml;utf8,${doc.documentElement.outerHTML}`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(doc.documentElement.outerHTML)}`;
   }, [mediaData, theme]);
 
   return (

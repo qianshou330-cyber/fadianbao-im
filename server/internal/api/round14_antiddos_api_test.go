@@ -308,6 +308,8 @@ func TestRound14MediaPrivacyAndHistoryAudit(t *testing.T) {
 			StorageKey:  "r14_img.jpg",
 			ThumbKey:    "r14_img_m.jpg",
 			PreviewKey:  "r14_img_x.jpg",
+			Width:       2048,
+			Height:      1536,
 			SizeBytes:   8,
 			CreatedAt:   time.Now(),
 		})

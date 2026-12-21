@@ -575,6 +575,9 @@ func (s *Server) sanitizeGroupForViewer(ctx context.Context, claims *Claims, g *
 	if !s.hasGroupAdminRight(ctx, claims, g.GroupID, "ban_users") {
 		cp.BannedUIDs = nil
 	}
+	if g.ParticipantsHidden && !s.store.IsGroupAdminOrOwner(ctx, g.GroupID, claims.UID) {
+		cp.MemberUIDs = nil
+	}
 	return &cp
 }
 

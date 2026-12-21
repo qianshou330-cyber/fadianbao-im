@@ -1,7 +1,7 @@
-export const MIN_USERNAME_LENGTH = 3;
-export const MIN_UPDATE_USERNAME_LENGTH = 3;
+export const MIN_USERNAME_LENGTH = 5;
+export const MIN_UPDATE_USERNAME_LENGTH = 5;
 export const MAX_USERNAME_LENGTH = 32;
-export const USERNAME_REGEX = /^[a-zA-Z0-9_]+$/;
+export const USERNAME_REGEX = /^[A-Za-z][A-Za-z0-9_]{4,31}$/;
 
 export function isUsernameValid(username: string, isUpdating?: boolean) {
   const minUsernameLength = isUpdating ? MIN_UPDATE_USERNAME_LENGTH : MIN_USERNAME_LENGTH;

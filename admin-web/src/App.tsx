@@ -102,10 +102,10 @@ export default function App() {
     setSession(null);
   }, []);
 
-  const handleLogout = useCallback(async () => {
+  const handleLogout = useCallback(() => {
     const activeClient = clientRef.current;
     if (activeClient) {
-      await activeClient.post('/api/v1/auth/logout').catch(() => {});
+      void activeClient.logout();
     }
     clearLocalSession();
   }, [clearLocalSession]);
@@ -124,11 +124,19 @@ export default function App() {
       try {
         const overview = await client.getHealthOverview();
         if (!cancelled) {
+          const readWatermarkMs = overview.alerts_read_at ? Date.parse(overview.alerts_read_at) : NaN;
           const count =
             typeof overview.unread_alerts_count === 'number'
               ? overview.unread_alerts_count
               : Array.isArray(overview.recent_alerts)
-                ? overview.recent_alerts.filter((a) => a.read !== true).length
+                ? overview.recent_alerts.filter((a) => {
+                    if (typeof a.read === 'boolean') return !a.read;
+                    if (Number.isFinite(readWatermarkMs)) {
+                      const ts = Date.parse(a.created_at || a.timestamp || '');
+                      if (Number.isFinite(ts) && ts <= readWatermarkMs) return false;
+                    }
+                    return true;
+                  }).length
                 : 0;
           setUnreadHealthAlerts(Math.max(0, count));
         }

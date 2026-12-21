@@ -361,6 +361,7 @@ func (s *Server) routes() chi.Router {
 	s.mountDownloadsStatic(r)
 	// Unified branded deep-link redirects (https://aiwl2027.com/u/..., /join/..., /contact/..., /+86...)
 	r.Get("/u/{username}", s.handleDeepLinkRedirect)
+	r.Get("/u/{username}/s/{storyID}", s.handleDeepLinkRedirect)
 	r.Get("/join/{slug}", s.handleDeepLinkRedirect)
 	r.Get("/contact/{token}", s.handleDeepLinkRedirect)
 	r.Get("/{plusPhone:\\+[0-9]{6,20}}", s.handleDeepLinkRedirect)
@@ -562,6 +563,7 @@ func (s *Server) routes() chi.Router {
 			ar.Post("/api/v1/admin/inspector/scan", s.handleAdminInspectorScan)
 			ar.Post("/api/v1/admin/inspector/repair", s.handleAdminInspectorRepair)
 			ar.Get("/api/v1/admin/inspector/jobs", s.handleAdminInspectorJobs)
+			ar.Post("/api/v1/admin/inspector/findings/{id}/status", s.handleAdminInspectorFindingStatus)
 			ar.Post("/api/v1/admin/inspector/findings/{id}/ticket", s.handleAdminInspectorFindingTicket)
 			ar.Post("/api/v1/admin/notifications/preview", s.handleAdminPreviewNotification)
 			ar.Post("/api/v1/admin/notifications/send", s.handleAdminSendNotification)
@@ -1444,7 +1446,17 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	if slug == "" {
 		slug = "join-" + randomHex(4)
 	}
-	members := append([]string{claims.UID}, req.MemberUIDs...)
+	actor := s.viewerUser(r.Context(), claims)
+	members := []string{claims.UID}
+	for _, rawUID := range dedupStrings(req.MemberUIDs) {
+		uid := strings.TrimSpace(rawUID)
+		if uid == "" || uid == claims.UID {
+			continue
+		}
+		if ok, _ := s.canInviteUserToGroup(r.Context(), actor, uid); ok {
+			members = append(members, uid)
+		}
+	}
 	unique := dedupStrings(members)
 	now := time.Now()
 	g := &models.Group{
@@ -1525,6 +1537,54 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
 }
 
+// CanInviteUserToGroup (SRV-11) is the single shared invitation guard enforcing:
+// non-system target (!IsSystemUser), active/non-frozen account, !IsBlocked(target, actor),
+// and target's chatInvite privacy rule (sysadmins bypass block/privacy, never system/inactive targets).
+func (s *Server) canInviteUserToGroup(ctx context.Context, actor *models.User, targetUID string) (bool, string) {
+	targetUID = strings.TrimSpace(targetUID)
+	if targetUID == "" {
+		return false, "USER_ID_INVALID"
+	}
+	if models.IsSystemUser(targetUID, "") {
+		return false, "USER_ID_INVALID"
+	}
+	target, err := s.store.GetUserByUID(ctx, targetUID)
+	if err != nil || target == nil {
+		return false, "USER_ID_INVALID"
+	}
+	if models.IsSystemUser(target.UID, target.Role) {
+		return false, "USER_ID_INVALID"
+	}
+	if target.Status != "" && target.Status != "active" {
+		return false, "USER_ID_INVALID"
+	}
+	if target.IsFrozen() {
+		return false, "USER_ID_INVALID"
+	}
+	isSysAdmin := actor != nil && models.IsAdminRole(actor.Role)
+	actorUID := ""
+	if actor != nil {
+		actorUID = actor.UID
+	}
+	if actorUID != "" && actorUID != target.UID && !isSysAdmin {
+		if s.store.IsBlocked(ctx, target.UID, actorUID) {
+			return false, "USER_IS_BLOCKED"
+		}
+		var rulePtr *models.PrivacyRule
+		if rules, rErr := s.store.GetUserPrivacySettings(ctx, target.UID); rErr == nil && rules != nil {
+			if r, ok := rules[models.PrivacyKeyChatInvite]; ok {
+				cp := r
+				rulePtr = &cp
+			}
+		}
+		isContact := s.store.HasContact(ctx, target.UID, actorUID)
+		if !models.CanInviteUserToGroup(actor, target, isContact, rulePtr) {
+			return false, "USER_PRIVACY_RESTRICTED"
+		}
+	}
+	return true, ""
+}
+
 func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 	groupID := chi.URLParam(r, "groupID")
 	if !s.requireGroupManager(w, r, groupID) {
@@ -1558,26 +1618,54 @@ func (s *Server) handleAddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	actor := s.viewerUser(r.Context(), claims)
+	allowedUIDs := make([]string, 0, len(req.MemberUIDs))
+	var deniedReason string
+	for _, rawUID := range dedupStrings(req.MemberUIDs) {
+		uid := strings.TrimSpace(rawUID)
+		if uid == "" {
+			continue
+		}
+		ok, reason := s.canInviteUserToGroup(r.Context(), actor, uid)
+		if !ok {
+			if deniedReason == "" {
+				deniedReason = reason
+			}
+			continue
+		}
+		allowedUIDs = append(allowedUIDs, uid)
+	}
+	if len(allowedUIDs) == 0 && len(req.MemberUIDs) > 0 {
+		switch deniedReason {
+		case "USER_IS_BLOCKED":
+			writeErr(w, http.StatusForbidden, "对方已将您拉黑，无法邀请入群")
+		case "USER_PRIVACY_RESTRICTED":
+			writeErr(w, http.StatusForbidden, "对方隐私设置不允许被拉入群聊")
+		default:
+			writeErr(w, http.StatusForbidden, "目标账号不可邀请入群")
+		}
+		return
+	}
 	if !canUnban {
-		for _, uid := range req.MemberUIDs {
+		for _, uid := range allowedUIDs {
 			if s.store.IsGroupBanned(r.Context(), groupID, uid) {
 				writeErr(w, http.StatusForbidden, "您没有解封黑名单成员（ban_users）的权限")
 				return
 			}
 		}
 	} else {
-		for _, uid := range req.MemberUIDs {
+		for _, uid := range allowedUIDs {
 			_ = s.store.RemoveGroupBan(r.Context(), groupID, uid)
 		}
 	}
-	if err := s.store.AddGroupMembers(r.Context(), groupID, req.MemberUIDs); err != nil {
+	if err := s.store.AddGroupMembers(r.Context(), groupID, allowedUIDs); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.messenger != nil && len(req.MemberUIDs) > 0 {
-		_ = s.messenger.AddSubscribers(r.Context(), groupID, models.ChannelTypeGroup, req.MemberUIDs)
+	if s.messenger != nil && len(allowedUIDs) > 0 {
+		_ = s.messenger.AddSubscribers(r.Context(), groupID, models.ChannelTypeGroup, allowedUIDs)
 	}
-	for _, uid := range req.MemberUIDs {
+	for _, uid := range allowedUIDs {
 		s.hub.JoinGroupOnline(uid, groupID)
 	}
 	g, err = s.store.GetGroup(r.Context(), groupID)
@@ -4056,7 +4144,7 @@ func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "x":
-			if m.PreviewKey != "" {
+			if (m.Width > 1280 || m.Height > 1280) && m.PreviewKey != "" {
 				relKey = m.PreviewKey
 				contentType = "image/jpeg"
 				etagSuffix = "x"

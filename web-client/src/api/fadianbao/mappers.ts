@@ -1225,18 +1225,18 @@ export function mapGoStoryToApiStory(st: any, currentUid?: string): ApiStory {
     };
   }
   if (st.caption) {
-    let entities: any[] | undefined;
+    let entities: ApiMessageEntity[] | undefined;
     if (typeof st.entities_json === 'string' && st.entities_json.trim()) {
       try {
         const parsed = JSON.parse(st.entities_json);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          entities = parsed;
-        }
+        entities = serverEntitiesToApiEntities(parsed);
       } catch {
         // ignore invalid entities json
       }
+    } else if (Array.isArray(st.entities)) {
+      entities = serverEntitiesToApiEntities(st.entities);
     }
-    content.text = entities ? { text: String(st.caption), entities } : { text: String(st.caption) };
+    content.text = entities?.length ? { text: String(st.caption), entities } : { text: String(st.caption) };
   }
 
   const allowUserIds = Array.isArray(st.allow_user_ids)
@@ -1748,8 +1748,10 @@ export function mapGoAuditMessageToApiMessage(
       || (msgType === 13 ? '[系统通知]' : '')
       || (fileName && fileName !== 'file' ? `[文件] ${fileName}` : '')
       || '[消息]';
-    const finalText = String(fallbackTextCandidate).trim() || '[消息]';
-    content.text = parsedEntities && !msg.is_recalled
+    const rawCandidateStr = String(fallbackTextCandidate);
+    const hasNonWhitespace = Boolean(rawCandidateStr.trim());
+    const finalText = hasNonWhitespace ? rawCandidateStr : '[消息]';
+    content.text = hasNonWhitespace && parsedEntities && !msg.is_recalled
       ? { text: finalText, entities: parsedEntities }
       : { text: finalText };
   }

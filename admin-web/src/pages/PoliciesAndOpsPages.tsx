@@ -264,6 +264,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [customCode, setCustomCode] = useState('');
   const [maxUses, setMaxUses] = useState(999999);
   const [creatingInvite, setCreatingInvite] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [savingSection, setSavingSection] = useState<'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'media_cdn' | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
   const [retentionSavedMsg, setRetentionSavedMsg] = useState('');
@@ -273,6 +274,19 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   const [mediaCdnSavedMsg, setMediaCdnSavedMsg] = useState('');
   const [saveErr, setSaveErr] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
+  const feedbackTimersRef = useRef<Record<string, number>>({});
+
+  const scheduleFeedbackClear = (key: string, setter: (v: string) => void, msg: string, ms: number) => {
+    const prev = feedbackTimersRef.current[key];
+    if (prev !== undefined) {
+      window.clearTimeout(prev);
+    }
+    setter(msg);
+    feedbackTimersRef.current[key] = window.setTimeout(() => {
+      setter('');
+      delete feedbackTimersRef.current[key];
+    }, ms);
+  };
 
   // Media CDN & Aliyun OSS acceleration state
   const [mediaCdnUrlsText, setMediaCdnUrlsText] = useState('');
@@ -330,8 +344,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       } else {
         setSettings((prev) => ({ ...prev, login_logo_tgs_url: res.login_logo_tgs_url }));
       }
-      setLoginLogoMsg('动态 Logo 已上传并实时推送，四端登录页刷新后立即生效');
-      setTimeout(() => setLoginLogoMsg(''), 4000);
+      scheduleFeedbackClear('loginLogo', setLoginLogoMsg, '动态 Logo 已上传并实时推送，四端登录页刷新后立即生效', 4000);
     } catch (err) {
       setLoginLogoErr(err instanceof Error ? err.message : '上传动态 Logo 失败');
     } finally {
@@ -351,8 +364,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       } else {
         setSettings((prev) => ({ ...prev, login_logo_tgs_url: '' }));
       }
-      setLoginLogoMsg('已恢复内置「凌空掠影」默认动态 Logo');
-      setTimeout(() => setLoginLogoMsg(''), 4000);
+      scheduleFeedbackClear('loginLogo', setLoginLogoMsg, '已恢复内置「凌空掠影」默认动态 Logo', 4000);
     } catch (err) {
       setResetLogoConfirmOpen(false);
       setLoginLogoErr(err instanceof Error ? err.message : '恢复默认 Logo 失败');
@@ -481,6 +493,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       if (seq !== reqSeqRef.current) return;
       const normalized = normalizeSettings(s.settings);
       setSettings(normalized);
+      setSettingsLoaded(true);
       const initialCdnList =
         normalized.media_cdn_urls && normalized.media_cdn_urls.length > 0
           ? normalized.media_cdn_urls
@@ -510,11 +523,14 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
   };
 
   useEffect(() => {
+    setSettingsLoaded(false);
     void load();
     return () => {
       reqSeqRef.current += 1;
       smsLogsReqSeqRef.current += 1;
       ossReqSeqRef.current += 1;
+      Object.values(feedbackTimersRef.current).forEach((t) => window.clearTimeout(t));
+      feedbackTimersRef.current = {};
     };
   }, [client]);
 
@@ -522,92 +538,101 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     section: 'policy' | 'retention' | 'stories' | 'sms' | 'translate' | 'media_cdn',
     successText: string,
   ) => {
+    if (!settingsLoaded) {
+      setSaveErr('配置尚未加载完成，请稍候再保存');
+      return;
+    }
     setSavingSection(section);
     setSaveErr('');
     try {
-      const effectiveAntiRecallMode = resolveAntiRecallMode(settings);
-      const normalizedAntiRecallPolicy =
-        (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
-        (!settings.anti_recall_policy || settings.anti_recall_policy === 'disabled')
-          ? 'all_users'
-          : settings.anti_recall_policy;
+      let payload: Partial<SystemSettings>;
       const parsedCdnUrls = parseCdnUrlsText(mediaCdnUrlsText);
-      const payload: SystemSettings = {
-        ...settings,
-        anti_recall_policy: normalizedAntiRecallPolicy,
-        anti_recall_mode: effectiveAntiRecallMode,
-        features: settings.features
-          ? {
-              ...settings.features,
-              anti_recall_mode: effectiveAntiRecallMode,
-            }
-          : settings.features,
-        translate_api_url: (settings.translate_api_url || '').trim(),
-        translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
-        group_message_retention_days: normalizeRetentionDays(settings.group_message_retention_days, 3),
-        private_message_retention_days: normalizeRetentionDays(settings.private_message_retention_days, 30),
-        story_daily_limit: clampPolicyInt(settings.story_daily_limit, 5, 1, 50),
-        story_max_video_sec: clampPolicyInt(settings.story_max_video_sec, 30, 5, 120),
-        story_archive_retention_days: clampPolicyInt(settings.story_archive_retention_days, 30, 1, 365),
-        story_default_noforwards: settings.story_default_noforwards !== false,
-        sms_gateway_url: (settings.sms_gateway_url || '').trim(),
-        sms_status_url: (settings.sms_status_url || '').trim(),
-        sms_call_url: (settings.sms_call_url || '').trim(),
-        sms_userid: (settings.sms_userid || '').trim(),
-        sms_account: (settings.sms_account || '').trim(),
-        sms_template: (settings.sms_template || '').trim(),
-        sms_extno: (settings.sms_extno || '').trim(),
-        media_cdn_urls: parsedCdnUrls,
-        media_cdn_direct_oss_enabled: Boolean(settings.media_cdn_direct_oss_enabled),
-        direct_oss_upload_enabled: settings.direct_oss_upload_enabled !== false,
-        oss_upload_endpoint: String(settings.oss_upload_endpoint || '').trim().replace(/\/+$/, ''),
-      };
-      delete payload.sms_password_configured;
-      delete payload.translate_api_key_configured;
 
-      const trimmedPassword = smsPasswordInput.trim();
-      if (trimmedPassword) {
-        payload.sms_password = trimmedPassword;
+      if (section === 'policy') {
+        const effectiveAntiRecallMode = resolveAntiRecallMode(settings);
+        const normalizedAntiRecallPolicy =
+          (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
+          (!settings.anti_recall_policy || settings.anti_recall_policy === 'disabled')
+            ? 'all_users'
+            : settings.anti_recall_policy;
+        // Patch only policy-section fields so unrelated feature flags or concurrent edits are never overwritten
+        payload = {
+          registration_mode: settings.registration_mode,
+          broadcast_policy: settings.broadcast_policy,
+          anti_recall_mode: effectiveAntiRecallMode,
+          anti_recall_policy: normalizedAntiRecallPolicy,
+          invite_greeting_template: settings.invite_greeting_template,
+        };
+      } else if (section === 'retention') {
+        payload = {
+          group_message_retention_days: normalizeRetentionDays(settings.group_message_retention_days, 3),
+          private_message_retention_days: normalizeRetentionDays(settings.private_message_retention_days, 30),
+        };
+      } else if (section === 'stories') {
+        payload = {
+          story_daily_limit: clampPolicyInt(settings.story_daily_limit, 5, 1, 50),
+          story_max_video_sec: clampPolicyInt(settings.story_max_video_sec, 30, 5, 120),
+          story_archive_retention_days: clampPolicyInt(settings.story_archive_retention_days, 30, 1, 365),
+          story_default_noforwards: settings.story_default_noforwards !== false,
+        };
+      } else if (section === 'sms') {
+        const trimmedPassword = smsPasswordInput.trim();
+        payload = {
+          sms_enabled: Boolean(settings.sms_enabled),
+          sms_gateway_url: (settings.sms_gateway_url || '').trim(),
+          sms_status_url: (settings.sms_status_url || '').trim(),
+          sms_call_url: (settings.sms_call_url || '').trim(),
+          sms_userid: (settings.sms_userid || '').trim(),
+          sms_account: (settings.sms_account || '').trim(),
+          sms_template: (settings.sms_template || '').trim(),
+          sms_extno: (settings.sms_extno || '').trim(),
+          ...(trimmedPassword ? { sms_password: trimmedPassword } : {}),
+        };
+      } else if (section === 'translate') {
+        const trimmedTranslateKey = translateApiKeyInput.trim();
+        payload = {
+          translate_api_url: (settings.translate_api_url || '').trim(),
+          translate_model: (settings.translate_model || '').trim() || DEFAULT_TRANSLATE_MODEL,
+          ...(trimmedTranslateKey ? { translate_api_key: trimmedTranslateKey } : {}),
+        };
       } else {
-        delete payload.sms_password;
-      }
-
-      const trimmedTranslateKey = translateApiKeyInput.trim();
-      if (trimmedTranslateKey) {
-        payload.translate_api_key = trimmedTranslateKey;
-      } else {
-        delete payload.translate_api_key;
+        payload = {
+          media_cdn_urls: parsedCdnUrls,
+          media_cdn_direct_oss_enabled: Boolean(settings.media_cdn_direct_oss_enabled),
+          direct_oss_upload_enabled: settings.direct_oss_upload_enabled !== false,
+          oss_upload_endpoint: String(settings.oss_upload_endpoint || '').trim().replace(/\/+$/, ''),
+        };
       }
 
       const res = await client.updateSettings(payload);
       const normalized = normalizeSettings(res.settings);
       setSettings(normalized);
-      setMediaCdnUrlsText((normalized.media_cdn_urls || parsedCdnUrls).join('\n'));
-      setSmsPasswordInput('');
-      setTranslateApiKeyInput('');
-      setUseCustomTranslateModel(
-        Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
-      );
+      if (section === 'media_cdn') {
+        setMediaCdnUrlsText((normalized.media_cdn_urls || parsedCdnUrls).join('\n'));
+      }
+      if (section === 'sms') {
+        setSmsPasswordInput('');
+      }
+      if (section === 'translate') {
+        setTranslateApiKeyInput('');
+        setUseCustomTranslateModel(
+          Boolean(normalized.translate_model && !isPresetTranslateModel(normalized.translate_model)),
+        );
+      }
 
       if (section === 'policy') {
-        setSavedMsg(successText);
-        setTimeout(() => setSavedMsg(''), 3000);
+        scheduleFeedbackClear('policy', setSavedMsg, successText, 3000);
       } else if (section === 'retention') {
-        setRetentionSavedMsg(successText);
-        setTimeout(() => setRetentionSavedMsg(''), 3000);
+        scheduleFeedbackClear('retention', setRetentionSavedMsg, successText, 3000);
       } else if (section === 'stories') {
-        setStoriesSavedMsg(successText);
-        setTimeout(() => setStoriesSavedMsg(''), 3500);
+        scheduleFeedbackClear('stories', setStoriesSavedMsg, successText, 3500);
       } else if (section === 'translate') {
-        setTranslateSavedMsg(successText);
-        setTimeout(() => setTranslateSavedMsg(''), 3500);
+        scheduleFeedbackClear('translate', setTranslateSavedMsg, successText, 3500);
       } else if (section === 'media_cdn') {
-        setMediaCdnSavedMsg(successText);
-        setTimeout(() => setMediaCdnSavedMsg(''), 4000);
+        scheduleFeedbackClear('media_cdn', setMediaCdnSavedMsg, successText, 4000);
         void loadOssStatus();
       } else {
-        setSmsSavedMsg(successText);
-        setTimeout(() => setSmsSavedMsg(''), 3000);
+        scheduleFeedbackClear('sms', setSmsSavedMsg, successText, 3000);
       }
     } catch (err) {
       setSaveErr(`保存失败：${err instanceof Error ? err.message : '请重试'}`);
@@ -916,7 +941,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         <div className="flex items-center gap-3">
           <button
             type="button"
-            disabled={savingSection !== null}
+            disabled={!settingsLoaded || savingSection !== null}
             onClick={() =>
               void persistSettings('policy', '全局安全策略与自动打招呼文案已保存并实时生效！')
             }
@@ -1058,7 +1083,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         <div className="flex items-center gap-3">
           <button
             type="button"
-            disabled={savingSection !== null}
+            disabled={!settingsLoaded || savingSection !== null}
             onClick={() =>
               void persistSettings(
                 'retention',
@@ -1259,7 +1284,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
           <button
             type="button"
             data-testid="policies-save-stories-btn"
-            disabled={savingSection !== null}
+            disabled={!settingsLoaded || savingSection !== null}
             onClick={() =>
               void persistSettings(
                 'stories',
@@ -1424,7 +1449,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={savingSection !== null}
+            disabled={!settingsLoaded || savingSection !== null}
             onClick={() =>
               void persistSettings('sms', '短信网关配置已保存（密码留空保持原值）并实时生效！')
             }
@@ -1765,7 +1790,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={savingSection !== null}
+            disabled={!settingsLoaded || savingSection !== null}
             onClick={() =>
               void persistSettings(
                 'translate',
@@ -2214,7 +2239,7 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                disabled={savingSection !== null}
+                disabled={!settingsLoaded || savingSection !== null}
                 onClick={() =>
                   void persistSettings(
                     'media_cdn',
@@ -2530,6 +2555,18 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const objectUrlsRef = useRef<Set<string>>(new Set());
+  const successTimerRef = useRef<number | null>(null);
+
+  const showSuccessMsg = (text: string, ms = 4000) => {
+    if (successTimerRef.current !== null) {
+      window.clearTimeout(successTimerRef.current);
+    }
+    setSuccessMsg(text);
+    successTimerRef.current = window.setTimeout(() => {
+      setSuccessMsg('');
+      successTimerRef.current = null;
+    }, ms);
+  };
 
   const revokeObjectUrl = (url?: string) => {
     if (url && objectUrlsRef.current.has(url)) {
@@ -2540,6 +2577,9 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
 
   useEffect(() => {
     return () => {
+      if (successTimerRef.current !== null) {
+        window.clearTimeout(successTimerRef.current);
+      }
       objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       objectUrlsRef.current.clear();
     };
@@ -2726,8 +2766,7 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
       setTitle('');
       setShortName('');
       setIsCustomEmoji(false);
-      setSuccessMsg(`贴纸包「${cleanTitle}」已发布成功，并向全站客户端同步！`);
-      setTimeout(() => setSuccessMsg(''), 4000);
+      showSuccessMsg(`贴纸包「${cleanTitle}」已发布成功，并向全站客户端同步！`, 4000);
       await load();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '发布贴纸包失败');
@@ -2749,8 +2788,7 @@ export function StickersPage({ client }: { client: AdminApiClient }) {
     try {
       await client.deleteStickerPack(pack.pack_id);
       setDeletePackTarget(null);
-      setSuccessMsg(`已删除公共贴纸包「${pack.title}」`);
-      setTimeout(() => setSuccessMsg(''), 3500);
+      showSuccessMsg(`已删除公共贴纸包「${pack.title}」`, 3500);
       await load();
     } catch (err) {
       setDeletePackTarget(null);

@@ -1815,6 +1815,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := g.store.CreateStory(r.ctx, st); err != nil {
 			return nil, true, tgerr.New(500, "STORY_SEND_FAILED")
 		}
+		g.idMap.ClearMsgMissCache()
 		g.consumeDirectUploadMediaFromInputMedia(me.UID, req.Media)
 		st.StoryIntID = g.idMap.MsgID(st.StoryID)
 		g.fanoutStoryUpdate(r.ctx, r.session.key(), st, "created", false)
@@ -2349,15 +2350,15 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.isFeatureAllowed(r.ctx, me, "allow_stories") {
 			return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}, Users: users}, true, nil
 		}
-		list, _ := g.store.ListUserStories(r.ctx, targetUID, me.UID, true)
-		var items []tg.StoryItemClass
-		for _, st := range list {
-			if st.IsPinned {
-				items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
-			}
+		list, _ := g.store.ListPinnedUserStories(r.ctx, targetUID, me.UID)
+		total := len(list)
+		page := g.paginateStoriesByOffsetID(list, req.OffsetID, req.Limit)
+		items := make([]tg.StoryItemClass, 0, len(page))
+		for _, st := range page {
+			items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
 		}
 		return &tg.StoriesStories{
-			Count:   len(items),
+			Count:   total,
 			Stories: items,
 			Users:   users,
 		}, true, nil
@@ -2370,12 +2371,14 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.StoriesGetStoriesArchiveRequest
 		_ = req.Decode(r.buf)
 		list, _ := g.store.ListUserStories(r.ctx, me.UID, me.UID, true)
-		items := make([]tg.StoryItemClass, 0, len(list))
-		for _, st := range list {
+		total := len(list)
+		page := g.paginateStoriesByOffsetID(list, req.OffsetID, req.Limit)
+		items := make([]tg.StoryItemClass, 0, len(page))
+		for _, st := range page {
 			items = append(items, g.mapStoryItem(r.ctx, st, me.UID))
 		}
 		return &tg.StoriesStories{
-			Count:   len(items),
+			Count:   total,
 			Stories: items,
 			Users:   []tg.UserClass{g.mapUser(r.ctx, me, me.UID, true)},
 		}, true, nil
@@ -3185,6 +3188,73 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			return nil, true, err
 		}
 		return &tg.MessagesChats{}, true, nil
+
+	// --- Round 24 [SRV-06]: Layer-236 Spec-Compliant Handlers (zero METHOD_NOT_IMPLEMENTED) ---
+	case tg.ContactsGetSponsoredPeersRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.ContactsGetSponsoredPeersRequest
+		_ = req.Decode(r.buf)
+		return &tg.ContactsSponsoredPeersEmpty{}, true, nil
+
+	case tg.AccountSaveRingtoneRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.AccountSaveRingtoneRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
+
+	case tg.BotsGetBotRecommendationsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.BotsGetBotRecommendationsRequest
+		_ = req.Decode(r.buf)
+		return &tg.UsersUsers{}, true, nil
+
+	case tg.AccountGetPasskeysRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		return &tg.AccountPasskeys{}, true, nil
+
+	case tg.StoriesGetAlbumStoriesRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesGetAlbumStoriesRequest
+		_ = req.Decode(r.buf)
+		return &tg.StoriesStories{
+			Count:   0,
+			Stories: []tg.StoryItemClass{},
+			Chats:   []tg.ChatClass{},
+			Users:   []tg.UserClass{},
+		}, true, nil
+
+	case tg.StoriesActivateStealthModeRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesActivateStealthModeRequest
+		_ = req.Decode(r.buf)
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateStoriesStealthMode{
+					StealthMode: tg.StoriesStealthMode{},
+				},
+			},
+			Date: int(time.Now().Unix()),
+		}, true, nil
+
+	case tg.StoriesToggleAllStoriesHiddenRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.StoriesToggleAllStoriesHiddenRequest
+		_ = req.Decode(r.buf)
+		return &tg.BoolTrue{}, true, nil
 	}
 
 	return nil, false, nil

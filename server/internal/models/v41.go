@@ -16,6 +16,8 @@ const (
 	PrivacyKeyLastSeen = "lastSeen"
 	// PrivacyKeyProfilePhoto is the privacy_settings_json key controlling profile photo visibility.
 	PrivacyKeyProfilePhoto = "profilePhoto"
+	// PrivacyKeyChatInvite is the privacy_settings_json key controlling who may invite a user to groups/channels.
+	PrivacyKeyChatInvite = "chatInvite"
 
 	ContactRemarkMaxRunes = 128
 	ContactNoteMaxRunes   = 256
@@ -198,6 +200,56 @@ func CanViewUserProfilePhoto(viewer, target *User, isContact bool, rule *Privacy
 		}
 		for _, uid := range rule.AllowUserIDs {
 			if uid == viewerUID {
+				return true
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(rule.Visibility)) {
+	case "nobody":
+		return false
+	case "contacts":
+		return isContact
+	default:
+		return true
+	}
+}
+
+// CanInviteUserToGroup enforces chatInvite privacy for group/channel invitations.
+// Admins and self always bypass; system users and inactive/frozen accounts can never be invited;
+// regular actors follow target's chatInvite rule (block list > allow list > visibility).
+func CanInviteUserToGroup(actor, target *User, isContact bool, rule *PrivacyRule) bool {
+	if target == nil {
+		return false
+	}
+	if IsSystemUser(target.UID, target.Role) {
+		return false
+	}
+	if target.Status != "" && target.Status != "active" {
+		return false
+	}
+	if target.IsFrozen() {
+		return false
+	}
+	if actor != nil {
+		if actor.UID == target.UID || IsAdminRole(actor.Role) {
+			return true
+		}
+	}
+	if rule == nil {
+		return true
+	}
+	actorUID := ""
+	if actor != nil {
+		actorUID = actor.UID
+	}
+	if actorUID != "" {
+		for _, uid := range rule.BlockUserIDs {
+			if uid == actorUID {
+				return false
+			}
+		}
+		for _, uid := range rule.AllowUserIDs {
+			if uid == actorUID {
 				return true
 			}
 		}

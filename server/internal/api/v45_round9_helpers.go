@@ -491,6 +491,12 @@ func (s *Server) resolveEffectiveAutoDeleteTTL(ctx context.Context, selfUID, tar
 		}
 		return 0
 	}
+	if channelType == models.ChannelTypeGroup {
+		if grp, err := s.store.GetGroup(ctx, targetChannelID); err == nil && grp != nil && grp.HistoryTTLSec > 0 {
+			return grp.HistoryTTLSec
+		}
+		return 0
+	}
 	if ttl := findPrefTTL(selfUID, targetChannelID, channelType); ttl > 0 {
 		return ttl
 	}

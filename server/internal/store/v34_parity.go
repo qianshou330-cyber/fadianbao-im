@@ -728,6 +728,7 @@ func (s *MemoryStore) CreateStory(_ context.Context, st *models.UserStory) error
 	cp.AllowUserIDs = append([]string(nil), st.AllowUserIDs...)
 	cp.BlockUserIDs = append([]string(nil), st.BlockUserIDs...)
 	s.stories[st.StoryID] = &cp
+	s.allocMTProtoMsgIDLocked(st.StoryID)
 	return nil
 }
 
@@ -800,14 +801,14 @@ func (s *MemoryStore) ListUserStories(_ context.Context, targetUID, viewerUID st
 			continue
 		}
 		if !isOwnerOrAdmin {
-			// Non-owners can never see expired non-pinned stories or stories failing D4 privacy.
-			if !st.ExpiresAt.After(now) && !st.IsPinned {
+			// Strategy 1A (SRV-05): Active feeds strictly require expires_at > NOW(); pinned archive uses ListPinnedUserStories.
+			if !st.ExpiresAt.After(now) {
 				continue
 			}
 			if !s.canViewerSeeStoryLocked(st, viewerUID, viewerIsAdmin) {
 				continue
 			}
-		} else if !includeExpired && !st.ExpiresAt.After(now) && !st.IsPinned {
+		} else if !includeExpired && !st.ExpiresAt.After(now) {
 			continue
 		}
 		out = append(out, s.hydrateStoryLocked(st, viewerUID))
@@ -1941,6 +1942,7 @@ func (s *PostgresStore) CreateStory(ctx context.Context, st *models.UserStory) e
 		st.DurationMS, st.Width, st.Height, st.NoForwards, st.Caption, st.EntitiesJSON,
 		st.Privacy, allowJSON, blockJSON, st.IsPinned, st.ExpiresAt).Scan(&st.CreatedAt)
 	if err == nil {
+		_, _ = s.pool.Exec(ctx, `INSERT INTO mtproto_msg_ids (message_id) VALUES ($1) ON CONFLICT (message_id) DO NOTHING`, st.StoryID)
 		s.invalidateActiveStoryOwnersCache()
 	}
 	return err
@@ -1997,7 +1999,8 @@ func (s *PostgresStore) ListActiveStories(ctx context.Context, viewerUID string)
 func (s *PostgresStore) ListUserStories(ctx context.Context, targetUID, viewerUID string, includeExpired bool) ([]models.UserStory, error) {
 	viewerIsAdmin := s.isUserAdminPG(ctx, viewerUID)
 	isOwnerOrAdmin := viewerUID != "" && (viewerUID == targetUID || viewerIsAdmin)
-	filter := "AND (s.expires_at > NOW() OR s.is_pinned = TRUE)"
+	// Strategy 1A (SRV-05): Active feeds strictly require expires_at > NOW(); pinned archive uses ListPinnedUserStories.
+	filter := "AND s.expires_at > NOW()"
 	if includeExpired && isOwnerOrAdmin {
 		filter = ""
 	}

@@ -257,12 +257,14 @@ func (s *Server) populateMediaURLs(mf *models.MediaFile) {
 				mf.PreviewURL = s.signMediaURL(mf.FileID, "m")
 			}
 		}
-		if mf.PreviewKey != "" {
+		if (mf.Width > 1280 || mf.Height > 1280) && mf.PreviewKey != "" {
 			if u := directOSSObjectURL(cdnBase, mf.PreviewKey); u != "" {
 				mf.DisplayURL = u
 			} else {
 				mf.DisplayURL = s.signMediaURL(mf.FileID, "x")
 			}
+		} else if mf.ThumbKey != "" || strings.HasPrefix(strings.ToLower(mf.MimeType), "image/") {
+			mf.DisplayURL = mf.URL
 		}
 		if mf.PosterKey != "" {
 			if u := directOSSObjectURL(cdnBase, mf.PosterKey); u != "" {
@@ -277,8 +279,10 @@ func (s *Server) populateMediaURLs(mf *models.MediaFile) {
 	if mf.ThumbKey != "" {
 		mf.PreviewURL = s.signMediaURL(mf.FileID, "m")
 	}
-	if mf.PreviewKey != "" {
+	if (mf.Width > 1280 || mf.Height > 1280) && mf.PreviewKey != "" {
 		mf.DisplayURL = s.signMediaURL(mf.FileID, "x")
+	} else if mf.ThumbKey != "" || strings.HasPrefix(strings.ToLower(mf.MimeType), "image/") {
+		mf.DisplayURL = mf.URL
 	}
 	if mf.PosterKey != "" {
 		mf.PosterURL = s.signMediaURL(mf.FileID, "poster")
@@ -903,18 +907,20 @@ func generateImagePyramid(srcPath, mediaDir, blobBaseRel string) (thumbKey, prev
 		thumbKey = mRel
 	}
 
-	// 3. HD Lightbox preview x (1280px max, JPG Q84 ~80-160KB)
-	xRel := blobBaseRel + "_x.jpg"
-	xAbs := filepath.Join(mediaDir, xRel)
-	if _, statErr := os.Stat(xAbs); statErr != nil {
-		xImg := resizeImageAspect(img, 1280)
-		if xBytes, err := encodeJPEGBytes(xImg, 84); err == nil {
-			if err := atomicWriteFile(xAbs, xBytes); err == nil {
-				previewKey = xRel
+	// 3. HD Lightbox preview x (1280px max, JPG Q84 ~80-160KB) — only when original exceeds 1280px (SRV-04)
+	if width > 1280 || height > 1280 {
+		xRel := blobBaseRel + "_x.jpg"
+		xAbs := filepath.Join(mediaDir, xRel)
+		if _, statErr := os.Stat(xAbs); statErr != nil {
+			xImg := resizeImageAspect(img, 1280)
+			if xBytes, err := encodeJPEGBytes(xImg, 84); err == nil {
+				if err := atomicWriteFile(xAbs, xBytes); err == nil {
+					previewKey = xRel
+				}
 			}
+		} else {
+			previewKey = xRel
 		}
-	} else {
-		previewKey = xRel
 	}
 
 	return thumbKey, previewKey, thumbDataURI, width, height, true

@@ -73,14 +73,33 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     });
   }, [groups, searchQuery, kindFilter]);
 
+  const msgTimerRef = React.useRef<number | null>(null);
+  const showMsg = (text: string, durationMs = 3500) => {
+    if (msgTimerRef.current !== null) {
+      window.clearTimeout(msgTimerRef.current);
+    }
+    setMsg(text);
+    msgTimerRef.current = window.setTimeout(() => {
+      setMsg('');
+      msgTimerRef.current = null;
+    }, durationMs);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (msgTimerRef.current !== null) {
+        window.clearTimeout(msgTimerRef.current);
+      }
+    };
+  }, []);
+
   const toggleMuteAll = async (g: AdminGroup) => {
     if (busyGroupId) return;
     setBusyGroupId(g.group_id);
     setErrMsg('');
     try {
       await client.updateGroup(g.group_id, { is_muted_all: !g.is_muted_all });
-      setMsg(`群组「${g.name}」已${g.is_muted_all ? '解除全员禁言' : '开启全员禁言'}`);
-      setTimeout(() => setMsg(''), 3500);
+      showMsg(`群组「${g.name}」已${g.is_muted_all ? '解除全员禁言' : '开启全员禁言'}`, 3500);
       await load();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '更新全员禁言状态失败');
@@ -96,8 +115,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     setErrMsg('');
     try {
       await client.updateGroup(g.group_id, { kind: nextKind });
-      setMsg(`群组「${g.name}」已切换为${nextKind === 'forum' ? '话题论坛模式' : '普通群组模式'}`);
-      setTimeout(() => setMsg(''), 3500);
+      showMsg(`群组「${g.name}」已切换为${nextKind === 'forum' ? '话题论坛模式' : '普通群组模式'}`, 3500);
       await load();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '切换话题论坛模式失败');
@@ -114,8 +132,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     try {
       await client.deleteGroup(g.group_id);
       setDissolveTarget(null);
-      setMsg(`已解散「${g.name}」`);
-      setTimeout(() => setMsg(''), 3500);
+      showMsg(`已解散「${g.name}」`, 3500);
       await load();
     } catch (err) {
       setDissolveTarget(null);
@@ -158,8 +175,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       if (typeof res.sent_groups === 'number' && res.sent_groups > 0) {
         parts.push(`${res.sent_groups} 个群组/频道`);
       }
-      setMsg(parts.length > 0 ? `已成功下发系统公告至 ${parts.join(' 及 ')}` : '系统公告已下发');
-      setTimeout(() => setMsg(''), 4000);
+      showMsg(parts.length > 0 ? `已成功下发系统公告至 ${parts.join(' 及 ')}` : '系统公告已下发', 4000);
     } catch (err) {
       setAnnounceConfirmOpen(false);
       setErrMsg(err instanceof Error ? err.message : '公告下发失败');

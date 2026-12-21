@@ -73,3 +73,7 @@ var V4610Round19IntegrityAndIndexesSQL string
 
 //go:embed 024_round21_miniapp_default_url_and_inline.sql
 var V4612Round21MiniAppDefaultURLAndInlineSQL string
+
+//go:embed 025_round24_ttl_indexes_and_cleanup.sql
+var V4615Round24TTLIndexesAndCleanupSQL string
+

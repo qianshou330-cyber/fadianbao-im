@@ -123,6 +123,13 @@ export async function respondForProgressive(e: FetchEvent) {
     });
   }
 
+  if (start > 0 && arrayBuffer.byteLength > fullSize - start) {
+    return new Response('', {
+      status: 502,
+      statusText: 'Invalid ranged media payload',
+    });
+  }
+
   const partSize = Math.min(end - start + 1, arrayBuffer.byteLength, fullSize - start);
   if (partSize <= 0) {
     return new Response('', {

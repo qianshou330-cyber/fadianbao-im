@@ -1452,10 +1452,11 @@ func (s *Server) EvictOldLocalMediaCache(ctx context.Context, maxAge time.Durati
 		}
 		allEvicted := true
 		for _, k := range mediaKeysForOSS(&mf) {
-			if refs, err := s.store.CountMediaStorageKeyRefs(ctx, k.relKey, mf.FileID); err != nil {
+			if refs, err := s.store.CountUnsyncedMediaStorageKeyRefs(ctx, k.relKey, mf.FileID); err != nil {
 				allEvicted = false
 				continue
 			} else if refs > 0 {
+				allEvicted = false
 				continue
 			}
 			abs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(k.relKey))

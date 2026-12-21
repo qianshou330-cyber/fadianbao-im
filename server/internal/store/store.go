@@ -507,6 +507,17 @@ type Store interface {
 	SearchAllMessagesPaginated(ctx context.Context, query, fromUID, channelID string, limit, offset int) ([]models.AuditMessage, int, error)
 	CountPushDeviceTokensByType(ctx context.Context) (map[int]int, error)
 	CountUserTotalUnread(ctx context.Context, uid string) (int, error)
+
+	// v4.6.15 (Round 24): Pinned stories separation, group-level history_ttl_sec, fast group video avatar lookup,
+	// unsynced media refcount, viewer-scoped by-date lookup, safe housekeeping, and telemetry/inspector finding sync.
+	ListPinnedUserStories(ctx context.Context, targetUID, viewerUID string) ([]models.UserStory, error)
+	UpdateGroupHistoryTTL(ctx context.Context, groupID string, ttlSec int) error
+	FindGroupVideoAvatarByStaticFileID(ctx context.Context, staticFileID string) (string, error)
+	CountUnsyncedMediaStorageKeyRefs(ctx context.Context, storageKey, excludeFileID string) (int, error)
+	FindFirstMessageAfterDateForViewer(ctx context.Context, viewerUID, channelID string, channelType uint8, after time.Time) (*models.AuditMessage, error)
+	RunSafeHousekeepingBatch(ctx context.Context, now time.Time, batchLimit int) (models.HousekeepingResult, error)
+	UpdateInspectorFindingStatusByFingerprint(ctx context.Context, fingerprint, status string) (bool, error)
+	UpdateTelemetryIssueStatusByFingerprint(ctx context.Context, fingerprint, status string) (bool, error)
 }
 
 func DefaultSettings() models.SystemSettings {

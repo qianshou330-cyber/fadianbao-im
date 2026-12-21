@@ -359,10 +359,40 @@ export default function HealthWatchdogPage({
   const overviewReqSeqRef = useRef(0);
   const issuesReqSeqRef = useRef(0);
   const pushReqSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    window.setTimeout(() => setToast(''), 4200);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast('');
+      toastTimerRef.current = null;
+    }, 4200);
+  };
+
+  const isAlertMarkedRead = (
+    alert: { read?: boolean; created_at?: string; timestamp?: string },
+    alertsReadAt?: string,
+  ): boolean => {
+    if (typeof alert.read === 'boolean') return alert.read;
+    if (alertsReadAt) {
+      const readMs = Date.parse(alertsReadAt);
+      const alertMs = Date.parse(alert.created_at || alert.timestamp || '');
+      if (Number.isFinite(readMs) && Number.isFinite(alertMs)) {
+        return alertMs <= readMs;
+      }
+    }
+    return false;
   };
 
   const loadOverview = async () => {
@@ -376,7 +406,7 @@ export default function HealthWatchdogPage({
         typeof data.unread_alerts_count === 'number'
           ? data.unread_alerts_count
           : Array.isArray(data.recent_alerts)
-            ? data.recent_alerts.filter((a) => a.read !== true).length
+            ? data.recent_alerts.filter((a) => !isAlertMarkedRead(a, data.alerts_read_at)).length
             : 0;
       onUnreadAlertsChange?.(Math.max(0, unread));
       setErrorMsg('');
@@ -440,12 +470,14 @@ export default function HealthWatchdogPage({
     setMarkingAlertsRead(true);
     setErrorMsg('');
     try {
-      await client.markHealthAlertsRead();
+      const res = await client.markHealthAlertsRead();
+      const persistedReadAt = res.read_at || new Date().toISOString();
       setOverview((prev) =>
         prev
           ? {
               ...prev,
               unread_alerts_count: 0,
+              alerts_read_at: persistedReadAt,
               recent_alerts: Array.isArray(prev.recent_alerts)
                 ? prev.recent_alerts.map((a) => ({ ...a, read: true }))
                 : prev.recent_alerts,
@@ -715,14 +747,22 @@ export default function HealthWatchdogPage({
             <div className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-rose-400" />
               <h3 className="text-sm font-semibold text-white">最新巡检与配额告警（仅后台可见）</h3>
-              {(overview.unread_alerts_count ?? 0) > 0 && (
-                <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[11px] font-bold">
-                  未读 {overview.unread_alerts_count}
-                </span>
-              )}
+              {(() => {
+                const effectiveUnread =
+                  typeof overview.unread_alerts_count === 'number'
+                    ? overview.unread_alerts_count
+                    : overview.recent_alerts.filter((a) => !isAlertMarkedRead(a, overview.alerts_read_at)).length;
+                return effectiveUnread > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[11px] font-bold">
+                    未读 {effectiveUnread}
+                  </span>
+                ) : null;
+              })()}
             </div>
             <div className="flex items-center gap-2.5">
-              {(overview.unread_alerts_count ?? 0) > 0 && (
+              {((typeof overview.unread_alerts_count === 'number'
+                ? overview.unread_alerts_count
+                : overview.recent_alerts.filter((a) => !isAlertMarkedRead(a, overview.alerts_read_at)).length) > 0) && (
                 <button
                   type="button"
                   data-testid="health-mark-all-read-btn"
@@ -745,7 +785,9 @@ export default function HealthWatchdogPage({
               >
                 <div className="space-y-1 min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
-                    {alert.read !== true && <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />}
+                    {!isAlertMarkedRead(alert, overview.alerts_read_at) && (
+                      <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+                    )}
                     {alert.severity && (
                       <span
                         className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${severityBadgeClass(alert.severity)}`}

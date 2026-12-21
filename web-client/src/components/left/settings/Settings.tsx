@@ -438,7 +438,7 @@ const Settings = ({
           <SettingsPrivacyVisibilityExceptionList
             isAllowList
             usersOnly={currentScreen === SettingsScreens.PrivacyNoPaidMessages}
-            withPremiumCategory={currentScreen === SettingsScreens.PrivacyGroupChatsAllowedContacts}
+            withPremiumCategory={false}
             withMiniAppsCategory={currentScreen === SettingsScreens.PrivacyGiftsAllowedContacts}
             screen={currentScreen}
             isActive={isScreenActive || privacyAllowScreens[currentScreen]}

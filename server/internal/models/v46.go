@@ -169,3 +169,12 @@ type SessionConsistencyStats struct {
 	OrphanAuthKeys           int `json:"orphan_auth_keys"`
 	ConfirmedSessions        int `json:"confirmed_sessions"`
 }
+
+// HousekeepingResult reports counts pruned by one bounded safe housekeeping pass (Round 24 / SRV-21).
+// Housekeeping ONLY touches expired temp auth keys, revoked/inactive (>30d) user sessions, and old (>14d) watchdog runs.
+type HousekeepingResult struct {
+	PrunedTempAuthKeys int `json:"pruned_temp_auth_keys"`
+	PrunedUserSessions int `json:"pruned_user_sessions"`
+	PrunedWatchdogRuns int `json:"pruned_watchdog_runs"`
+}
+

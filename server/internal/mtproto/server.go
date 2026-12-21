@@ -194,10 +194,21 @@ type Gateway struct {
 	statusPushMu       sync.Mutex
 	statusLastPush     map[string]statusThrottleEntry
 
+	// v4.6.15 (Round 24): bounded 30s media ACL cache (SRV-08) & 60s group video avatar negative cache (SRV-09)
+	mediaACLMu            sync.RWMutex
+	mediaACLCache         map[string]cachedMediaACLEntry
+	videoAvatarMissMu     sync.RWMutex
+	videoAvatarMissCache  map[string]time.Time
+
 	ptsCounter atomic.Int64
 	seqCounter atomic.Int64
 	qtsCounter atomic.Int64
 	editSeq    atomic.Int64
+}
+
+type cachedMediaACLEntry struct {
+	allowed   bool
+	expiresAt time.Time
 }
 
 type cachedAuthEntry struct {
@@ -1429,6 +1440,14 @@ func (g *Gateway) persistBoundAuthKey(ctx context.Context, entry *authKeyEntry) 
 		IsTemp:        entry.IsTemp,
 		UserUID:       entry.UserUID,
 		Layer:         layer,
+	}
+	if entry.IsTemp && entry.ExpiresIn > 0 {
+		created := entry.CreatedAt
+		if created.IsZero() {
+			created = time.Now().UTC()
+		}
+		exp := created.UTC().Add(time.Duration(entry.ExpiresIn) * time.Second)
+		rec.ExpiresAt = &exp
 	}
 	retryDBOnce("UpsertMTProtoAuthKey", func() error {
 		return g.store.UpsertMTProtoAuthKey(ctx, rec)

@@ -491,10 +491,17 @@ func (s *Server) handleDeepLinkRedirect(w http.ResponseWriter, r *http.Request) 
 			http.Redirect(w, r, "https://dl.aiwl2027.com/", http.StatusFound)
 			return
 		}
-		schemeURI = "fdb://resolve?domain=" + url.QueryEscape(u)
-		webHash = "/#/u/" + url.PathEscape(u)
-		title = "@" + u + " · 发电报"
-		subtitle = "点击下方按钮在发电报客户端中打开 @" + u
+		if storyID := strings.TrimSpace(chi.URLParam(r, "storyID")); storyID != "" {
+			schemeURI = "fdb://resolve?domain=" + url.QueryEscape(u) + "&story=" + url.QueryEscape(storyID)
+			webHash = "/#/u/" + url.PathEscape(u) + "/s/" + url.PathEscape(storyID)
+			title = "@" + u + " 的动态 · 发电报"
+			subtitle = "点击下方按钮在发电报客户端中查看 @" + u + " 的动态"
+		} else {
+			schemeURI = "fdb://resolve?domain=" + url.QueryEscape(u)
+			webHash = "/#/u/" + url.PathEscape(u)
+			title = "@" + u + " · 发电报"
+			subtitle = "点击下方按钮在发电报客户端中打开 @" + u
+		}
 	case strings.HasPrefix(r.URL.Path, "/join/"):
 		slug := strings.TrimSpace(chi.URLParam(r, "slug"))
 		if slug == "" {

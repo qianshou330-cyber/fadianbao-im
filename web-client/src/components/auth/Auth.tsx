@@ -375,9 +375,13 @@ const Auth = (_props: StateProps) => {
       return;
     }
 
-    const cleanUsername = username.trim();
+    const cleanUsername = username.trim().replace(/^@/, '');
     if (!cleanUsername) {
       setErrorMsg('请输入账号或用户名');
+      return;
+    }
+    if (!/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(cleanUsername)) {
+      setErrorMsg('用户名需为 5~32 位，以字母开头，仅含字母、数字或下划线');
       return;
     }
     if (!password) {
@@ -420,7 +424,7 @@ const Auth = (_props: StateProps) => {
         return;
       }
       setQrToken(tok);
-      setQrUrl(String(res?.qr_url || '').trim() || `tg://login?token=${encodeURIComponent(tok)}`);
+      setQrUrl(String(res?.qr_url || '').trim() || `fdb://login?token=${encodeURIComponent(tok)}`);
       setQrStatus('ready');
     } catch (err: any) {
       if (err instanceof FdbApiError && err.status === 404) {

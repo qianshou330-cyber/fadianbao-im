@@ -156,6 +156,11 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 		WHERE message_id NOT IN (SELECT message_id FROM mtproto_msg_ids)
 		ORDER BY created_at ASC, message_id ASC
 		ON CONFLICT (message_id) DO NOTHING;
+		INSERT INTO mtproto_msg_ids (message_id)
+		SELECT story_id FROM user_stories
+		WHERE story_id NOT IN (SELECT message_id FROM mtproto_msg_ids)
+		ORDER BY created_at ASC, story_id ASC
+		ON CONFLICT (message_id) DO NOTHING;
 		CREATE TABLE IF NOT EXISTS mtproto_file_ids (
 			tg_file_id BIGINT PRIMARY KEY,
 			file_id TEXT UNIQUE NOT NULL
@@ -237,6 +242,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	}
 	if _, err := s.pool.Exec(ctx, migrations.V4612Round21MiniAppDefaultURLAndInlineSQL); err != nil {
 		return fmt.Errorf("init v4.6.12 round21 miniapp default url & inline schema: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, migrations.V4615Round24TTLIndexesAndCleanupSQL); err != nil {
+		return fmt.Errorf("init v4.6.15 round24 ttl, indexes & cleanup schema: %w", err)
 	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
@@ -907,7 +915,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 		SELECT g.group_id, g.name, g.kind, g.description, g.avatar_url,
 		       COALESCE(g.video_file_id,''), COALESCE(g.video_start_ts,0), COALESCE(g.video_emoji_markup::text,''),
 		       g.owner_uid,
-		       g.announcement, g.invite_slug, g.public_username, g.slow_mode_sec, g.is_muted_all, g.protect_content,
+		       g.announcement, g.invite_slug, g.public_username, g.slow_mode_sec, COALESCE(g.history_ttl_sec, 0), g.is_muted_all, g.protect_content,
 		       g.participants_hidden, g.signatures_enabled, g.join_request_required,
 		       g.pre_history_hidden, g.enabled_reactions_json, g.linked_discussion_group_id,
 		       g.join_to_send, g.view_forum_as_messages, COALESCE(g.default_banned_rights_json, ''),
@@ -927,7 +935,7 @@ func (s *PostgresStore) ListGroupsForUser(ctx context.Context, userUID string) (
 		if err := rows.Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
 			&g.VideoFileID, &g.VideoStartTS, &g.VideoEmojiMarkup,
 			&g.OwnerUID,
-			&g.Announcement, &g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+			&g.Announcement, &g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.HistoryTTLSec, &g.IsMutedAll, &g.ProtectContent,
 			&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 			&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
 			&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON,
@@ -945,7 +953,7 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 		SELECT group_id, name, kind, description, avatar_url,
 		       COALESCE(video_file_id,''), COALESCE(video_start_ts,0), COALESCE(video_emoji_markup::text,''),
 		       owner_uid, announcement,
-		       invite_slug, public_username, slow_mode_sec, is_muted_all, protect_content,
+		       invite_slug, public_username, slow_mode_sec, COALESCE(history_ttl_sec, 0), is_muted_all, protect_content,
 		       participants_hidden, signatures_enabled, join_request_required,
 		       pre_history_hidden, enabled_reactions_json, linked_discussion_group_id,
 		       join_to_send, view_forum_as_messages, COALESCE(default_banned_rights_json, ''), member_count, created_at
@@ -953,7 +961,7 @@ func (s *PostgresStore) GetGroup(ctx context.Context, groupID string) (*models.G
 	`, groupID).Scan(&g.GroupID, &g.Name, &g.Kind, &g.Description, &g.AvatarURL,
 		&g.VideoFileID, &g.VideoStartTS, &g.VideoEmojiMarkup,
 		&g.OwnerUID, &g.Announcement,
-		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.IsMutedAll, &g.ProtectContent,
+		&g.InviteSlug, &g.PublicUsername, &g.SlowModeSec, &g.HistoryTTLSec, &g.IsMutedAll, &g.ProtectContent,
 		&g.ParticipantsHidden, &g.SignaturesEnabled, &g.JoinRequestRequired,
 		&g.PreHistoryHidden, &g.EnabledReactionsJSON, &g.LinkedDiscussionGroupID,
 		&g.JoinToSend, &g.ViewForumAsMessages, &g.DefaultBannedRightsJSON, &g.MemberCount, &g.CreatedAt)
@@ -1449,25 +1457,26 @@ func (s *PostgresStore) UpsertMTProtoAuthKey(ctx context.Context, k *models.MTPr
 		k.Layer = 236
 	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, perm_auth_key_id, is_temp, user_uid, layer, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW())
+		INSERT INTO mtproto_auth_keys (auth_key_id, auth_key, perm_auth_key_id, is_temp, user_uid, layer, expires_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
 		ON CONFLICT (auth_key_id) DO UPDATE SET
 			auth_key = EXCLUDED.auth_key,
 			perm_auth_key_id = CASE WHEN EXCLUDED.perm_auth_key_id <> 0 THEN EXCLUDED.perm_auth_key_id ELSE mtproto_auth_keys.perm_auth_key_id END,
 			is_temp = mtproto_auth_keys.is_temp OR EXCLUDED.is_temp,
 			user_uid = CASE WHEN EXCLUDED.user_uid <> '' THEN EXCLUDED.user_uid ELSE mtproto_auth_keys.user_uid END,
 			layer = EXCLUDED.layer,
+			expires_at = COALESCE(EXCLUDED.expires_at, mtproto_auth_keys.expires_at),
 			updated_at = NOW()
 		RETURNING updated_at
-	`, k.AuthKeyID, k.AuthKey, k.PermAuthKeyID, k.IsTemp, k.UserUID, k.Layer).Scan(&k.UpdatedAt)
+	`, k.AuthKeyID, k.AuthKey, k.PermAuthKeyID, k.IsTemp, k.UserUID, k.Layer, k.ExpiresAt).Scan(&k.UpdatedAt)
 }
 
 func (s *PostgresStore) GetMTProtoAuthKey(ctx context.Context, authKeyID int64) (*models.MTProtoAuthKey, error) {
 	var k models.MTProtoAuthKey
 	err := s.pool.QueryRow(ctx, `
-		SELECT auth_key_id, auth_key, perm_auth_key_id, COALESCE(is_temp, FALSE), user_uid, layer, updated_at
+		SELECT auth_key_id, auth_key, perm_auth_key_id, COALESCE(is_temp, FALSE), user_uid, layer, expires_at, updated_at
 		FROM mtproto_auth_keys WHERE auth_key_id = $1
-	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.PermAuthKeyID, &k.IsTemp, &k.UserUID, &k.Layer, &k.UpdatedAt)
+	`, authKeyID).Scan(&k.AuthKeyID, &k.AuthKey, &k.PermAuthKeyID, &k.IsTemp, &k.UserUID, &k.Layer, &k.ExpiresAt, &k.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

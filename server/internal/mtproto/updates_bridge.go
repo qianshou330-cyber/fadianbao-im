@@ -443,6 +443,8 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 	shardKey := evt.Type
 	if evt.ChannelType == models.ChannelTypeGroup && evt.ChannelID != "" {
 		shardKey = "g:" + evt.ChannelID
+	} else if strings.HasPrefix(evt.ChannelID, "p:") {
+		shardKey = evt.ChannelID
 	} else if evt.ChannelID != "" && evt.FromUID != "" {
 		shardKey = auditChannelKey(evt.FromUID, evt.ChannelID, models.ChannelTypePerson)
 	} else if evt.TargetUID != "" {
@@ -457,9 +459,12 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 }
 
 func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
-	// Skip fast if no live MTProto sessions exist (still log PTS for offline users on message.event/deleted below?
-	// Wait: offline users only need pts_log for DM/group events so getDifference replays cleanly on reconnect!)
-	isPtsCritical := evt.Type == "message.event" || evt.Type == "message.deleted"
+	// Offline users need pts_log persisted for all PTS-bearing events so getDifference replays cleanly on reconnect!
+	isPtsCritical := evt.Type == "message.event" ||
+		evt.Type == "message.deleted" ||
+		evt.Type == "history.cleared" ||
+		evt.Type == "noforwards.updated" ||
+		evt.Type == "todo.updated"
 	g.mu.RLock()
 	hasLive := len(g.liveSessions) > 0
 	g.mu.RUnlock()
@@ -636,6 +641,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		if p.OwnerUID == "" || p.StoryID == "" {
 			return
 		}
+		g.idMap.ClearMsgMissCache()
 		ownerTGID := g.idMap.UserID(ctx, g.store, p.OwnerUID)
 		if ownerTGID == 0 {
 			return
@@ -762,6 +768,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Origin == "mtproto" {
 			return
 		}
+		g.invalidateMediaACLCache()
 		tgIDs := make([]int, 0, len(p.MessageIDs))
 		for _, mid := range p.MessageIDs {
 			if id := g.idMap.MsgID(mid); id > 0 {
@@ -1218,11 +1225,12 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		if len(ids) == 0 {
 			return
 		}
+		g.invalidateMediaACLCache()
 		orig := g.originForMsg("del:" + firstGoID)
 		ptsCount := maxInt(len(ids), 1)
-		chPts := 0
-		chPtsCount := ptsCount
 		if evt.ChannelType == models.ChannelTypeGroup {
+			chPts := 0
+			chPtsCount := ptsCount
 			if p.LocalOnly {
 				// P0-SYNC-1: Local-only group delete MUST NOT advance shared channel PTS or write mtproto_pts_log!
 				chPts = g.currentChannelPts(evt.ChannelID)
@@ -1232,26 +1240,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			} else {
 				chPts = g.logChannelPtsDelete(ctx, evt.ChannelID, ids, ptsCount)
 			}
-		}
-		// Ensure offline DM users also get delete_messages recorded in mtproto_pts_log
-		userPtsMap := make(map[string]int, len(uids))
-		if evt.ChannelType != models.ChannelTypeGroup {
-			for _, u := range uids {
-				if u == "" {
-					continue
-				}
-				if _, done := userPtsMap[u]; done {
-					continue
-				}
-				if orig.Key != (sessionKey{}) && u == evt.FromUID && orig.ChannelPts > 0 {
-					userPtsMap[u] = orig.ChannelPts
-				} else {
-					userPtsMap[u] = g.logUserPtsDelete(ctx, u, ids, ptsCount)
-				}
-			}
-		}
-		g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
-			if evt.ChannelType == models.ChannelTypeGroup {
+			g.pushUpdatesToUsers(uids, orig.Key, func(sessCtx context.Context, _ string) tg.UpdatesClass {
 				gid := g.idMap.GroupID(sessCtx, g.store, evt.ChannelID)
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
@@ -1265,10 +1254,20 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 					Date: int(time.Now().Unix()),
 					Seq:  0,
 				}
-			}
-			uPts := userPtsMap[viewerUID]
-			if uPts == 0 {
+			})
+			return
+		}
+		// SRV-13: Serialize per-viewer DM PTS allocation + write inside lockUserPush(viewerUID),
+		// ensuring offline users still get delete_messages recorded in mtproto_pts_log cleanly.
+		g.pushDMUpdatesSerialized(ctx, uids, orig.Key, func(sessCtx context.Context, viewerUID string, hasLive bool) tg.UpdatesClass {
+			var uPts int
+			if orig.Key != (sessionKey{}) && viewerUID == evt.FromUID && orig.ChannelPts > 0 {
+				uPts = orig.ChannelPts
+			} else {
 				uPts = g.logUserPtsDelete(sessCtx, viewerUID, ids, ptsCount)
+			}
+			if !hasLive {
+				return nil
 			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{

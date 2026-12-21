@@ -426,36 +426,55 @@ func (s *PostgresStore) ListChannelPins(ctx context.Context, channelID string, c
 	return out, rows.Err()
 }
 
-func (s *PostgresStore) cleanupDeletedMessages(ctx context.Context, out []models.AuditMessage) {
+func (s *PostgresStore) populateDeletedTGMsgIDs(ctx context.Context, out []models.AuditMessage) {
 	if len(out) == 0 {
 		return
 	}
 	deletedIDs := make([]string, 0, len(out))
 	for _, m := range out {
-		deletedIDs = append(deletedIDs, m.MessageID)
+		if m.TGMsgID <= 0 && m.MessageID != "" {
+			deletedIDs = append(deletedIDs, m.MessageID)
+		}
 	}
-	// Resolve existing tg_msg_id BEFORE deleting mtproto_msg_ids!
+	if len(deletedIDs) == 0 {
+		return
+	}
 	tgByMsg := make(map[string]int, len(deletedIDs))
 	if rows, err := s.pool.Query(ctx, `SELECT message_id, tg_msg_id FROM mtproto_msg_ids WHERE message_id = ANY($1)`, deletedIDs); err == nil {
 		for rows.Next() {
 			var mid string
 			var tid int
-			if rows.Scan(&mid, &tid) == nil {
+			if rows.Scan(&mid, &tid) == nil && tid > 0 {
 				tgByMsg[mid] = tid
 			}
 		}
 		rows.Close()
 	}
 	for i := range out {
-		if tid, ok := tgByMsg[out[i].MessageID]; ok {
-			out[i].TGMsgID = tid
+		if out[i].TGMsgID <= 0 {
+			if tid, ok := tgByMsg[out[i].MessageID]; ok {
+				out[i].TGMsgID = tid
+			}
 		}
+	}
+}
+
+func (s *PostgresStore) cleanupDeletedMessages(ctx context.Context, out []models.AuditMessage) {
+	if len(out) == 0 {
+		return
+	}
+	// Resolve any remaining unpopulated tg_msg_id BEFORE deleting mtproto_msg_ids!
+	s.populateDeletedTGMsgIDs(ctx, out)
+	deletedIDs := make([]string, 0, len(out))
+	for _, m := range out {
+		deletedIDs = append(deletedIDs, m.MessageID)
 	}
 	_, _ = s.pool.Exec(ctx, `DELETE FROM pinned_messages WHERE message_id = ANY($1)`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM channel_pins WHERE message_id = ANY($1)`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM message_reactions WHERE message_id = ANY($1)`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM channel_comments WHERE post_msg_id = ANY($1)`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM message_read_receipts WHERE message_id = ANY($1)`, deletedIDs)
+	_, _ = s.pool.Exec(ctx, `DELETE FROM user_hidden_messages WHERE message_id = ANY($1)`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM poll_votes WHERE poll_id IN (SELECT poll_id FROM polls WHERE message_id = ANY($1))`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM poll_options WHERE poll_id IN (SELECT poll_id FROM polls WHERE message_id = ANY($1))`, deletedIDs)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM polls WHERE message_id = ANY($1)`, deletedIDs)
@@ -489,6 +508,7 @@ func (s *PostgresStore) DeleteExpiredMessages(ctx context.Context, now time.Time
 		return nil, err
 	}
 	rows.Close()
+	s.populateDeletedTGMsgIDs(ctx, out)
 	s.cleanupDeletedMessages(ctx, out)
 	return out, nil
 }
@@ -528,6 +548,7 @@ func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.
 		return nil, err
 	}
 	rows.Close()
+	s.populateDeletedTGMsgIDs(ctx, out)
 	s.cleanupDeletedMessages(ctx, out)
 	return out, nil
 }

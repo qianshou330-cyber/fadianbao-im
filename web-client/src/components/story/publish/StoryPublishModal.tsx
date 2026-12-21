@@ -5,7 +5,7 @@ import {
 import { getActions, getGlobal, withGlobal } from '../../../global';
 
 import type {
-  ApiChat, ApiFormattedText, ApiStoryAlbum, ApiStoryPostingCheck, ApiUser,
+  ApiChat, ApiFormattedText, ApiStoryPostingCheck, ApiUser,
 } from '../../../api/types';
 import type {
   StoryPostSettings, StoryPrivacyChoice, StoryPrivacyVisibility, StoryPublishSettings,
@@ -37,7 +37,6 @@ import Island, { IslandDescription, IslandTitle } from '../../gili/layout/Island
 import Switch from '../../gili/primitives/Switch';
 import Button from '../../ui/Button';
 import ConfirmDialog from '../../ui/ConfirmDialog';
-import InputText from '../../ui/InputText';
 import ListItem from '../../ui/ListItem';
 import Modal from '../../ui/Modal';
 import Transition from '../../ui/Transition';
@@ -64,7 +63,6 @@ type StateProps = {
   storyPostSettings?: StoryPostSettings;
   chatsToPostIds?: string[];
   postingCheckByPeerId?: Record<string, { check: ApiStoryPostingCheck; date: number }>;
-  albumsByPeerId: Record<string, ApiStoryAlbum[]>;
   usersById: Record<string, ApiUser>;
   chatsById: Record<string, ApiChat>;
   currentUserId: string;
@@ -78,7 +76,6 @@ enum Screens {
   CloseFriendsList,
   HiddenFromList,
   PostAsList,
-  AlbumList,
 }
 
 const FORMATTING_ENTITY_TYPES = new Set<string>([
@@ -110,7 +107,6 @@ const StoryPublishModal = ({
   storyPostSettings,
   chatsToPostIds,
   postingCheckByPeerId,
-  albumsByPeerId,
   usersById,
   chatsById,
   currentUserId,
@@ -120,7 +116,6 @@ const StoryPublishModal = ({
 }: OwnProps & StateProps) => {
   const {
     saveStoriesBlocklist, checkCanPostStory, showNotification,
-    loadStoryAlbums, createStoryAlbum,
   } = getActions();
 
   const lang = useLang();
@@ -141,9 +136,6 @@ const StoryPublishModal = ({
   const [hiddenMentions, setHiddenMentions] = useState<string[] | undefined>();
   const [postAsId, setPostAsId] = useState(peerId);
   const [postAsCandidateId, setPostAsCandidateId] = useState<string | undefined>();
-  const [albumIds, setAlbumIds] = useState<number[]>([]);
-  const [newAlbumTitle, setNewAlbumTitle] = useState<string | undefined>();
-  const [isAlbumCreating, markAlbumCreating, unmarkAlbumCreating] = useFlag();
   const isBackButton = activeScreen !== Screens.Privacy;
   useScrollableHint(screenRef, { isDisabled: !isOpen || isBackButton });
   const isSelf = postAsId === currentUserId;
@@ -171,7 +163,6 @@ const StoryPublishModal = ({
     setPostAsCandidateId(undefined);
     if (check.type === 'allowed') {
       setPostAsId(postAsCandidateId);
-      setAlbumIds([]);
     } else {
       showStoryPostingRefusal(check, postAsCandidateId);
     }
@@ -284,41 +275,6 @@ const StoryPublishModal = ({
     setIsNoForwards((current) => !current);
   });
 
-  const albums = albumsByPeerId[postAsId];
-
-  useEffect(() => {
-    if (isOpen && !albumsByPeerId[postAsId]) loadStoryAlbums({ peerId: postAsId });
-  }, [isOpen, postAsId, albumsByPeerId]);
-
-  const handleAlbumToggle = useLastCallback((albumId: number) => {
-    setAlbumIds((current) => (current.includes(albumId)
-      ? current.filter((id) => id !== albumId)
-      : [...current, albumId]));
-  });
-
-  const handleAlbumCreated = useLastCallback((albumPeerId: string, albumId: number) => {
-    unmarkAlbumCreating();
-    setNewAlbumTitle(undefined);
-    if (albumPeerId === postAsId) setAlbumIds((ids) => [...ids, albumId]);
-  });
-
-  const handleNewAlbumCreate = useLastCallback(() => {
-    const albumPeerId = postAsId;
-    markAlbumCreating();
-    createStoryAlbum({
-      peerId: albumPeerId,
-      title: newAlbumTitle!.trim(),
-      onSuccess: (albumId) => handleAlbumCreated(albumPeerId, albumId),
-      onError: unmarkAlbumCreating,
-    });
-  });
-
-  const handleNewAlbumTitleChange = useLastCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    setNewAlbumTitle(e.target.value);
-  });
-
-  const closeNewAlbumDialog = useLastCallback(() => setNewAlbumTitle(undefined));
-
   const submit = useLastCallback(() => {
     setHiddenMentions(undefined);
     markSubmitted();
@@ -328,12 +284,11 @@ const StoryPublishModal = ({
       isPinned,
       isNoForwards: forceNoForwards ? true : isNoForwards,
       period,
-      albumIds: isPinned && albumIds.length ? albumIds : undefined,
     });
   });
 
   const handlePost = useLastCallback(() => {
-    if (isSubmitted || postAsCandidateId || isAlbumCreating) return;
+    if (isSubmitted || postAsCandidateId) return;
 
     if (isFormattingLocked && caption?.entities?.some(({ type }) => FORMATTING_ENTITY_TYPES.has(type))) {
       showNotification({ message: { key: 'StoryEntitiesPremium' } });
@@ -394,8 +349,6 @@ const StoryPublishModal = ({
         return lang('StoryBlocklistTitle');
       case Screens.PostAsList:
         return lang('StoryPostAs');
-      case Screens.AlbumList:
-        return lang('Album');
     }
   }
 
@@ -462,28 +415,6 @@ const StoryPublishModal = ({
             </Island>
           </div>
         );
-      case Screens.AlbumList:
-        return (
-          <div key="album-list" className={buildClassName(settingsStyles.screen, 'custom-scroll')}>
-            <div className={settingsStyles.screenContent}>
-              <Island className={styles.screenIsland}>
-                <ListItem icon="add" onClick={() => setNewAlbumTitle('')}>{lang('StoryNewAlbum')}</ListItem>
-                {albums?.map(({ albumId, title }) => (
-                  <ListItem
-                    key={albumId}
-                    rightElement={albumIds.includes(albumId)
-                      ? <Icon name="check" className={styles.albumCheck} />
-                      : undefined}
-                    onClick={() => handleAlbumToggle(albumId)}
-                  >
-                    <span className={styles.albumLabel}>{title}</span>
-                  </ListItem>
-                ))}
-              </Island>
-              {renderSaveButton()}
-            </div>
-          </div>
-        );
     }
   }
 
@@ -502,13 +433,6 @@ const StoryPublishModal = ({
         <Button className={settingsStyles.submitButton} onClick={handleBack}>{lang('Save')}</Button>
       </div>
     );
-  }
-
-  function getAlbumsValue() {
-    if (!albumIds.length) return lang('StoryAlbumsAll');
-    if (albumIds.length === 1) return albums?.find(({ albumId }) => albumId === albumIds[0])?.title;
-
-    return lang('StoryAlbumsCount', { count: albumIds.length }, { pluralValue: albumIds.length });
   }
 
   function renderPrivacyScreen() {
@@ -560,18 +484,12 @@ const StoryPublishModal = ({
               <span>{lang(keepKey)}</span>
               <Switch checked={isPinned} />
             </ListItem>
-            {isPinned && (
-              <ListItem onClick={() => setActiveScreen(Screens.AlbumList)}>
-                <span className={styles.albumLabel}>{lang('Album')}</span>
-                <span className={styles.albumValue}>{getAlbumsValue()}</span>
-              </ListItem>
-            )}
           </Island>
           <IslandDescription>{lang(keepInfoKey, { count: hours }, { pluralValue: hours })}</IslandDescription>
           <div className={settingsStyles.submit}>
             <Button
               className={settingsStyles.submitButton}
-              disabled={isSubmitted || Boolean(postAsCandidateId) || isAlbumCreating}
+              disabled={isSubmitted || Boolean(postAsCandidateId)}
               onClick={handlePost}
             >
               {lang('StoryPost')}
@@ -634,24 +552,6 @@ const StoryPublishModal = ({
         {renderContent}
       </Transition>
       <ConfirmDialog
-        isOpen={newAlbumTitle !== undefined}
-        className="component-theme-dark"
-        title={lang('StoryNewAlbumTitle')}
-        confirmLabel={lang('StoryNewAlbumCreate')}
-        isConfirmDisabled={!newAlbumTitle?.trim()}
-        isConfirmLoading={isAlbumCreating}
-        confirmHandler={handleNewAlbumCreate}
-        onClose={closeNewAlbumDialog}
-      >
-        <p>{lang('StoryNewAlbumText')}</p>
-        <InputText
-          value={newAlbumTitle}
-          placeholder={lang('StoryNewAlbumPlaceholder')}
-          autoFocus
-          onChange={handleNewAlbumTitleChange}
-        />
-      </ConfirmDialog>
-      <ConfirmDialog
         isOpen={Boolean(hiddenMentions)}
         className="component-theme-dark"
         title={lang('StoryMentionHiddenTitle')}
@@ -671,7 +571,6 @@ export default memo(withGlobal<OwnProps>((global): Complete<StateProps> => ({
   storyPostSettings: global.settings.storyPostSettings,
   chatsToPostIds: global.stories.chatsToPostIds,
   postingCheckByPeerId: global.stories.postingCheckByPeerId,
-  albumsByPeerId: global.stories.albumsByPeerId,
   usersById: global.users.byId,
   chatsById: global.chats.byId,
   currentUserId: global.currentUserId!,

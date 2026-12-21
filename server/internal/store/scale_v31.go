@@ -143,6 +143,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				IsPinned:       pref.IsPinned,
 				IsArchived:     pref.IsArchived,
 				IsMuted:        pref.IsMuted,
+				MuteUntil:      pref.MuteUntil,
 				MarkedUnread:   pref.MarkedUnread,
 				ProtectContent: pref.ProtectContent || g.ProtectContent,
 				DraftText:      d.Text,
@@ -200,6 +201,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				IsPinned:       pref.IsPinned,
 				IsArchived:     pref.IsArchived,
 				IsMuted:        pref.IsMuted,
+				MuteUntil:      pref.MuteUntil,
 				MarkedUnread:   pref.MarkedUnread,
 				ProtectContent: pref.ProtectContent,
 				DraftText:      d.Text,
@@ -278,6 +280,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 			IsPinned:       pref.IsPinned,
 			IsArchived:     pref.IsArchived,
 			IsMuted:        pref.IsMuted,
+			MuteUntil:      pref.MuteUntil,
 			MarkedUnread:   pref.MarkedUnread,
 			ProtectContent: pref.ProtectContent,
 			DraftText:      d.Text,
@@ -359,6 +362,7 @@ func (m *MemoryStore) ListDialogs(_ context.Context, userUID string, archived bo
 				IsPinned:       pref.IsPinned,
 				IsArchived:     pref.IsArchived,
 				IsMuted:        pref.IsMuted,
+				MuteUntil:      pref.MuteUntil,
 				MarkedUnread:   pref.MarkedUnread,
 				ProtectContent: pref.ProtectContent,
 			})
@@ -852,20 +856,7 @@ func (m *MemoryStore) ListChannelMessagesKeyset(_ context.Context, channelID str
 }
 
 func (m *MemoryStore) FindFirstMessageAfterDate(_ context.Context, channelID string, channelType uint8, after time.Time) (*models.AuditMessage, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	bucket := m.msgsByChannel[memChannelKey(channelID, channelType)]
-	if len(bucket) == 0 {
-		return nil, ErrNotFound
-	}
-	idx := sort.Search(len(bucket), func(i int) bool {
-		return !bucket[i].CreatedAt.Before(after)
-	})
-	if idx >= len(bucket) {
-		idx = len(bucket) - 1
-	}
-	cp := *bucket[idx]
-	return &cp, nil
+	return m.FindFirstMessageAfterDateForViewer(context.Background(), "", channelID, channelType, after)
 }
 
 func (m *MemoryStore) ClearChannelHistory(_ context.Context, channelID string, channelType uint8) error {
@@ -873,10 +864,15 @@ func (m *MemoryStore) ClearChannelHistory(_ context.Context, channelID string, c
 	defer m.mu.Unlock()
 	ck := memChannelKey(channelID, channelType)
 	bucket := m.msgsByChannel[ck]
+	removed := make([]models.AuditMessage, 0, len(bucket))
 	for _, msg := range bucket {
-		delete(m.messages, msg.MessageID)
+		if msg != nil {
+			removed = append(removed, *msg)
+			delete(m.messages, msg.MessageID)
+		}
 	}
 	delete(m.msgsByChannel, ck)
+	m.finalizeMemoryDeletionsLocked(removed)
 	return nil
 }
 
@@ -1095,10 +1091,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			WHERE f.user_uid = $1
 			UNION ALL
 			SELECT
-				CASE
-					WHEN split_part(m.channel_id, ':', 2) = $1 THEN split_part(m.channel_id, ':', 3)
-					ELSE split_part(m.channel_id, ':', 2)
-				END AS channel_id,
+				split_part(m.channel_id, ':', 3) AS channel_id,
 				1::smallint AS channel_type,
 				m.channel_id AS audit_channel_id,
 				MAX(m.created_at) AS base_ts,
@@ -1106,8 +1099,19 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				2 AS prio
 			FROM message_audit_logs m
 			WHERE m.channel_type = 1
-			  AND (m.channel_id LIKE 'p:' || $1 || ':%' OR m.channel_id LIKE 'p:%:' || $1)
-			  AND (split_part(m.channel_id, ':', 2) = $1 OR split_part(m.channel_id, ':', 3) = $1)
+			  AND split_part(m.channel_id, ':', 2) = $1
+			GROUP BY m.channel_id
+			UNION ALL
+			SELECT
+				split_part(m.channel_id, ':', 2) AS channel_id,
+				1::smallint AS channel_type,
+				m.channel_id AS audit_channel_id,
+				MAX(m.created_at) AS base_ts,
+				FALSE AS group_protect,
+				2 AS prio
+			FROM message_audit_logs m
+			WHERE m.channel_type = 1
+			  AND split_part(m.channel_id, ':', 3) = $1
 			GROUP BY m.channel_id
 		),
 		candidates AS (
@@ -1126,6 +1130,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 				COALESCE(p.is_pinned, FALSE) AS is_pinned,
 				COALESCE(p.is_archived, FALSE) AS is_archived,
 				COALESCE(p.is_muted, FALSE) AS is_muted,
+				p.mute_until AS mute_until,
 				COALESCE(p.marked_unread, FALSE) AS marked_unread,
 				COALESCE(p.protect_content, FALSE) AS pref_protect,
 				COALESCE(d.text, '') AS draft_text,
@@ -1175,7 +1180,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			LIMIT $3 OFFSET $4
 		)
 		SELECT
-			e.channel_id, e.audit_channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.marked_unread,
+			e.channel_id, e.audit_channel_id, e.channel_type, e.is_pinned, e.is_archived, e.is_muted, e.mute_until, e.marked_unread,
 			(e.pref_protect OR e.group_protect) AS protect_content,
 			e.draft_text, e.draft_reply_to, e.sort_ts,
 			e.lm_id, e.lm_tg_id, e.lm_from, e.lm_type, e.lm_payload, e.lm_edited, e.lm_recalled, e.lm_created,
@@ -1254,7 +1259,7 @@ func (s *PostgresStore) ListDialogs(ctx context.Context, userUID string, archive
 			gCreated                                          *time.Time
 		)
 		if err := rows.Scan(
-			&d.ChannelID, &auditChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MarkedUnread,
+			&d.ChannelID, &auditChannelID, &d.ChannelType, &d.IsPinned, &d.IsArchived, &d.IsMuted, &d.MuteUntil, &d.MarkedUnread,
 			&d.ProtectContent, &d.DraftText, &d.DraftReplyTo, &d.LastMessageAt,
 			&lmID, &lmTGID, &lmFrom, &lmType, &lmPayload, &lmEdited, &lmRecalled, &lmCreated,
 			&d.LastReadOutboxMsgID, &d.LastReadOutboxTGMsgID, &d.LastReadOutboxMsgAt,
@@ -1686,27 +1691,36 @@ func (s *PostgresStore) ListChannelMessagesKeyset(ctx context.Context, channelID
 }
 
 func (s *PostgresStore) FindFirstMessageAfterDate(ctx context.Context, channelID string, channelType uint8, after time.Time) (*models.AuditMessage, error) {
-	var m models.AuditMessage
-	err := s.pool.QueryRow(ctx, `
-		SELECT message_id, channel_id, channel_type, topic_id, from_uid, msg_type, payload_json,
-		       is_edited, edit_history_json, is_recalled, recalled_by, recalled_at, expires_at,
-		       views_count, comment_count, link_preview_json, created_at
-		FROM message_audit_logs
-		WHERE channel_id = $1 AND channel_type = $2 AND created_at >= $3
-		ORDER BY created_at ASC, message_id ASC
-		LIMIT 1
-	`, channelID, channelType, after).Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.TopicID, &m.FromUID, &m.MsgType, &m.PayloadJSON,
-		&m.IsEdited, &m.EditHistoryJSON, &m.IsRecalled, &m.RecalledBy, &m.RecalledAt, &m.ExpiresAt,
-		&m.ViewsCount, &m.CommentCount, &m.LinkPreviewJSON, &m.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	return &m, err
+	return s.FindFirstMessageAfterDateForViewer(ctx, "", channelID, channelType, after)
 }
 
 func (s *PostgresStore) ClearChannelHistory(ctx context.Context, channelID string, channelType uint8) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM message_audit_logs WHERE channel_id = $1 AND channel_type = $2`, channelID, channelType)
-	return err
+	rows, err := s.pool.Query(ctx, `
+		DELETE FROM message_audit_logs
+		WHERE channel_id = $1 AND channel_type = $2
+		RETURNING message_id, channel_id, channel_type, from_uid, msg_type, payload_json, created_at
+	`, channelID, channelType)
+	if err != nil {
+		return err
+	}
+	var removed []models.AuditMessage
+	for rows.Next() {
+		var m models.AuditMessage
+		if sErr := rows.Scan(&m.MessageID, &m.ChannelID, &m.ChannelType, &m.FromUID, &m.MsgType, &m.PayloadJSON, &m.CreatedAt); sErr != nil {
+			rows.Close()
+			return sErr
+		}
+		removed = append(removed, m)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return rErr
+	}
+	rows.Close()
+	if len(removed) > 0 {
+		s.cleanupDeletedMessages(ctx, removed)
+	}
+	return nil
 }
 
 func (s *PostgresStore) ClearAllChannelPins(ctx context.Context, channelID string, channelType uint8) error {

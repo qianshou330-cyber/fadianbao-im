@@ -214,7 +214,8 @@ func GenerateImagePyramid(srcPath, mediaDir, blobBaseRel string) (thumbKey, prev
 
 // BuildTelegramStrippedThumb encodes img into Telegram's PhotoStrippedSize ("i") binary format:
 // [0x01, height, width, ...JPEG SOS scan data without trailing EOI 0xFF 0xD9].
-// Using standard Annex-K Quality=50 4:2:0 JPEG encoding matches Telegram clients' built-in stripped JPEG header.
+// Using standard Annex-K Quality=20 4:2:0 JPEG encoding matches Telegram Android/iOS/Desktop clients'
+// hardcoded Quality=20 stripped JPEG DQT header byte-for-byte.
 func BuildTelegramStrippedThumb(img image.Image) []byte {
 	if img == nil {
 		return nil
@@ -226,7 +227,7 @@ func BuildTelegramStrippedThumb(img image.Image) []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, small, &jpeg.Options{Quality: 50}); err != nil {
+	if err := jpeg.Encode(&buf, small, &jpeg.Options{Quality: 20}); err != nil {
 		return nil
 	}
 	return stripJPEGToTelegramBytes(buf.Bytes(), w, h)
@@ -236,20 +237,46 @@ func stripJPEGToTelegramBytes(rawJPEG []byte, w, h int) []byte {
 	if len(rawJPEG) < 16 || w <= 0 || h <= 0 || w > 255 || h > 255 {
 		return nil
 	}
-	// Locate SOS marker (0xFF 0xDA) and extract entropy-coded scan body without trailing EOI (0xFF 0xD9).
-	sosIdx := -1
-	for i := 2; i+4 < len(rawJPEG); i++ {
-		if rawJPEG[i] == 0xFF && rawJPEG[i+1] == 0xDA {
-			sosIdx = i
-			break
-		}
-	}
-	if sosIdx < 0 || sosIdx+4 > len(rawJPEG) {
+	// Verify SOI marker (0xFF 0xD8).
+	if rawJPEG[0] != 0xFF || rawJPEG[1] != 0xD8 {
 		return nil
 	}
-	sosLen := int(binary.BigEndian.Uint16(rawJPEG[sosIdx+2 : sosIdx+4]))
-	scanStart := sosIdx + 2 + sosLen
-	if scanStart >= len(rawJPEG) {
+	// Walk JPEG markers cleanly using each segment's 2-byte big-endian length until SOS (0xFF 0xDA).
+	scanStart := -1
+	for i := 2; i < len(rawJPEG); {
+		if rawJPEG[i] != 0xFF {
+			return nil
+		}
+		for i < len(rawJPEG) && rawJPEG[i] == 0xFF {
+			i++
+		}
+		if i >= len(rawJPEG) {
+			return nil
+		}
+		marker := rawJPEG[i]
+		i++
+		// Standalone markers with no payload length field.
+		if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		// EOI reached before SOS.
+		if marker == 0xD9 {
+			return nil
+		}
+		if i+2 > len(rawJPEG) {
+			return nil
+		}
+		segLen := int(binary.BigEndian.Uint16(rawJPEG[i : i+2]))
+		if segLen < 2 || i+segLen > len(rawJPEG) {
+			return nil
+		}
+		if marker == 0xDA { // SOS
+			scanStart = i + segLen
+			break
+		}
+		i += segLen
+	}
+	if scanStart < 0 || scanStart >= len(rawJPEG) {
 		return nil
 	}
 	scanEnd := len(rawJPEG)

@@ -28,6 +28,7 @@ import {
   tgMsgNumToGoId,
 } from './idMap';
 import {
+  apiEntitiesToServerEntities,
   buildAvatarApiPhoto,
   buildVersionedAvatarId,
   isoToUnixSec,
@@ -790,14 +791,34 @@ export async function dispatchFdbV34Method(
     case 'checkChatUsername': {
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       const username = String(p?.username || '').replace(/^@/, '').trim();
-      const res = await fdbClient.apiFetch<{ available?: boolean; reason?: string }>(
+      if (!/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(username)) {
+        return {
+          handled: true,
+          value: {
+            result: false,
+            error: 'USERNAME_INVALID',
+          },
+        };
+      }
+      const res: { available?: boolean; reason?: string; error?: string } = await fdbClient.apiFetch<{
+        available?: boolean;
+        reason?: string;
+        error?: string;
+      }>(
         `/api/v1/groups/check-username?username=${encodeURIComponent(username)}${groupId ? `&group_id=${encodeURIComponent(groupId)}` : ''}`,
       ).catch(() => ({ available: false, reason: 'check_failed' }));
+      const reasonStr = String(res?.reason || '').trim();
+      const mappedError = res?.available
+        ? undefined
+        : (res?.error
+          || (reasonStr && /格式|字母|长度|位|非法|无效|invalid/i.test(reasonStr) ? 'USERNAME_INVALID' : undefined)
+          || (reasonStr === 'check_failed' ? '检查公开链接失败，请稍后重试' : undefined)
+          || 'USERNAME_OCCUPIED');
       return {
         handled: true,
         value: {
           result: Boolean(res?.available),
-          error: res?.available ? undefined : 'USERNAME_OCCUPIED',
+          error: mappedError,
         },
       };
     }
@@ -1660,8 +1681,11 @@ export async function dispatchFdbV34Method(
       const noForwards = forceNoForwards
         ? true
         : (p?.isNoForwards !== undefined ? Boolean(p.isNoForwards) : fdbFeatureFlags.getStoryDefaultNoForwards());
-      const entitiesJson = Array.isArray(p?.caption?.entities) && p.caption.entities.length > 0
-        ? JSON.stringify(p.caption.entities)
+      const serverEntities = Array.isArray(p?.caption?.entities) && p.caption.entities.length > 0
+        ? apiEntitiesToServerEntities(p.caption.entities)
+        : [];
+      const entitiesJson = serverEntities.length > 0
+        ? JSON.stringify(serverEntities)
         : undefined;
       const rawFwdPeerId = String(p?.fwdFrom?.peer?.id || p?.forwardFromId || '').trim();
       const fwdFromUid = rawFwdPeerId
@@ -1808,8 +1832,11 @@ export async function dispatchFdbV34Method(
       }
       if (p?.caption !== undefined) {
         body.caption = p.caption?.text ?? '';
-        body.entities_json = Array.isArray(p.caption?.entities) && p.caption.entities.length > 0
-          ? JSON.stringify(p.caption.entities)
+        const editServerEntities = Array.isArray(p.caption?.entities) && p.caption.entities.length > 0
+          ? apiEntitiesToServerEntities(p.caption.entities)
+          : [];
+        body.entities_json = editServerEntities.length > 0
+          ? JSON.stringify(editServerEntities)
           : '';
       }
       if (p?.isPinned !== undefined) body.is_pinned = Boolean(p.isPinned);

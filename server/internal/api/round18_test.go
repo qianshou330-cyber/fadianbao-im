@@ -335,18 +335,25 @@ func TestRound18PeerAdminProtectionAndMiniAppSandboxCSP(t *testing.T) {
 	if annRec.Code != http.StatusOK {
 		t.Fatalf("announcement failed: %d %s", annRec.Code, annRec.Body.String())
 	}
-	select {
-	case raw := <-memCh:
-		var env struct {
-			Type    string         `json:"type"`
-			Payload map[string]any `json:"payload"`
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-memCh:
+			var env struct {
+				Type    string         `json:"type"`
+				Payload map[string]any `json:"payload"`
+			}
+			_ = json.Unmarshal(raw, &env)
+			if env.Type == "user.updated" {
+				continue
+			}
+			if tid, ok := env.Payload["tg_msg_id"].(float64); !ok || tid <= 0 {
+				t.Fatalf("P2 REGRESSION: expected tg_msg_id > 0 in announcement WS payload, got %+v", env.Payload)
+			}
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for announcement WS event")
 		}
-		_ = json.Unmarshal(raw, &env)
-		if tid, ok := env.Payload["tg_msg_id"].(float64); !ok || tid <= 0 {
-			t.Fatalf("P2 REGRESSION: expected tg_msg_id > 0 in announcement WS payload, got %+v", env.Payload)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for announcement WS event")
 	}
 }
 

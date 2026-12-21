@@ -325,6 +325,7 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 			openP2++
 		}
 		if (sev == "P0" || sev == "P1") && len(recentAlerts) < 20 {
+			isRead := !alertsReadAt.IsZero() && !it.LastSeenAt.After(alertsReadAt)
 			recentAlerts = append(recentAlerts, map[string]any{
 				"source":      "telemetry",
 				"id":          it.ID,
@@ -334,6 +335,7 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 				"title":       fmt.Sprintf("[%s] %s/%s", sev, it.Platform, it.Category),
 				"message":     truncateUTF8(it.Message, 240),
 				"occurrences": it.Occurrences,
+				"read":        isRead,
 				"created_at":  it.LastSeenAt,
 			})
 		}
@@ -352,7 +354,8 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 				okRuns24h++
 			} else {
 				alertRuns24h++
-				if alertsReadAt.IsZero() || run.CreatedAt.After(alertsReadAt) {
+				isRead := !alertsReadAt.IsZero() && !run.CreatedAt.After(alertsReadAt)
+				if !isRead {
 					unreadWatchdogRuns++
 				}
 				if len(recentAlerts) < 30 {
@@ -369,6 +372,7 @@ func (s *Server) handleAdminHealthOverview(w http.ResponseWriter, r *http.Reques
 						"title":      fmt.Sprintf("巡检告警 [%s] %s", strings.ToUpper(run.Status), run.ProbeType),
 						"message":    truncateUTF8(run.Summary, 240),
 						"latency_ms": run.LatencyMS,
+						"read":       isRead,
 						"created_at": run.CreatedAt,
 					})
 				}
@@ -515,6 +519,10 @@ func (s *Server) handleAdminUpdateTelemetryIssue(w http.ResponseWriter, r *http.
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// W24-03: Cascade telemetry issue status to mirrored inspector_findings row so Admin Console banner clears cleanly.
+	if strings.TrimSpace(updated.Fingerprint) != "" {
+		_, _ = s.store.UpdateInspectorFindingStatusByFingerprint(r.Context(), "telemetry:"+updated.Fingerprint, updated.Status)
 	}
 	s.recordAdminAction(r, "update_telemetry_issue", "telemetry_issue", strconv.FormatInt(id, 10), map[string]any{
 		"status": updated.Status,

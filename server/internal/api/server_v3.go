@@ -193,6 +193,65 @@ func (s *Server) StartExpirySweeper(ctx context.Context) {
 	}
 }
 
+// StartHousekeepingLoop (SRV-21 Strategy 2A) runs a safe low-load background housekeeping job
+// once 5 minutes after boot and daily thereafter, pruning ONLY:
+// (a) expired temporary MTProto auth keys;
+// (b) revoked or >30-day inactive user_sessions (never touching active sessions within 30 days);
+// (c) watchdog_runs older than 14 days.
+// NEVER touches messages, users, groups, or stories.
+func (s *Server) StartHousekeepingLoop(ctx context.Context) {
+	if s == nil || s.store == nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(5 * time.Minute):
+	}
+	s.RunSafeHousekeeping(ctx, time.Now().UTC())
+
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.RunSafeHousekeeping(ctx, now.UTC())
+		}
+	}
+}
+
+// RunSafeHousekeeping drains up to 20 bounded batches (500 rows/batch) of safe housekeeping deletions.
+func (s *Server) RunSafeHousekeeping(ctx context.Context, now time.Time) models.HousekeepingResult {
+	var total models.HousekeepingResult
+	if s == nil || s.store == nil {
+		return total
+	}
+	const batchLimit = 500
+	for i := 0; i < 20; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		res, err := s.store.RunSafeHousekeepingBatch(ctx, now, batchLimit)
+		if err != nil {
+			log.Printf("[housekeeping] batch %d error: %v", i+1, err)
+			break
+		}
+		total.PrunedTempAuthKeys += res.PrunedTempAuthKeys
+		total.PrunedUserSessions += res.PrunedUserSessions
+		total.PrunedWatchdogRuns += res.PrunedWatchdogRuns
+		if res.PrunedTempAuthKeys < batchLimit && res.PrunedUserSessions < batchLimit && res.PrunedWatchdogRuns < batchLimit {
+			break
+		}
+	}
+	if total.PrunedTempAuthKeys > 0 || total.PrunedUserSessions > 0 || total.PrunedWatchdogRuns > 0 {
+		log.Printf("[housekeeping] pruned temp_auth_keys=%d user_sessions=%d watchdog_runs=%d",
+			total.PrunedTempAuthKeys, total.PrunedUserSessions, total.PrunedWatchdogRuns)
+	}
+	return total
+}
+
 // CleanupExpiredArchiveStories deletes non-pinned stories whose expires_at is older than
 // story_archive_retention_days (default 30) and reclaims any unreferenced local + OSS media objects.
 // Pinned profile stories (is_pinned = TRUE) are NEVER deleted.
@@ -725,35 +784,61 @@ func (s *Server) broadcastUserUpdated(ctx context.Context, u *models.User) {
 		Payload:   payload,
 		Timestamp: time.Now().UnixMilli(),
 	}
-	targets := []string{u.UID}
-	if contacts, err := s.store.ListContacts(ctx, u.UID); err == nil {
-		for _, c := range contacts {
-			if c.UID != "" {
-				targets = append(targets, c.UID)
+	uid := u.UID
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		targets := []string{uid}
+		if contacts, err := s.store.ListContacts(bgCtx, uid); err == nil {
+			for _, c := range contacts {
+				if c.UID != "" {
+					targets = append(targets, c.UID)
+				}
 			}
 		}
-	}
-	if groupIDs, err := s.store.ListGroupIDsForUser(ctx, u.UID); err == nil {
-		for _, gid := range groupIDs {
-			if memberUIDs, mErr := s.store.ListGroupMemberUIDs(ctx, gid); mErr == nil {
-				targets = append(targets, memberUIDs...)
+		if groupIDs, err := s.store.ListGroupIDsForUser(bgCtx, uid); err == nil {
+			for _, gid := range groupIDs {
+				if memberUIDs, mErr := s.store.ListGroupMemberUIDs(bgCtx, gid); mErr == nil {
+					targets = append(targets, memberUIDs...)
+				}
 			}
 		}
-	}
-	deduped := dedupStrings(targets)
-	filtered := make([]string, 0, len(deduped))
-	for _, t := range deduped {
-		if t == "" {
-			continue
+		deduped := dedupStrings(targets)
+		// Only push user profile updates to currently online peers (WS or MTProto, plus self if online).
+		onlinePeers := make([]string, 0, len(deduped))
+		for _, t := range deduped {
+			if t == "" {
+				continue
+			}
+			if s.isUserOnline(t) {
+				onlinePeers = append(onlinePeers, t)
+			}
 		}
-		if t != u.UID && s.store.IsBlocked(ctx, u.UID, t) {
-			continue
+		if len(onlinePeers) == 0 {
+			return
 		}
-		filtered = append(filtered, t)
-	}
-	if len(filtered) > 0 {
-		s.hub.PushToUIDs(filtered, evt)
-	}
+		// Single batched block lookup instead of O(N) sequential IsBlocked DB calls.
+		blockedSet := make(map[string]struct{})
+		if blockedUsers, bErr := s.store.ListBlockedUsers(bgCtx, uid); bErr == nil {
+			for _, bu := range blockedUsers {
+				if bu.UID != "" {
+					blockedSet[bu.UID] = struct{}{}
+				}
+			}
+		}
+		filtered := make([]string, 0, len(onlinePeers))
+		for _, t := range onlinePeers {
+			if t != uid {
+				if _, isBlocked := blockedSet[t]; isBlocked {
+					continue
+				}
+			}
+			filtered = append(filtered, t)
+		}
+		if len(filtered) > 0 {
+			s.hub.PushToUIDs(filtered, evt)
+		}
+	}()
 }
 
 func (s *Server) broadcastGroupUpdated(ctx context.Context, g *models.Group) {
@@ -1292,29 +1377,99 @@ func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
 	if req.AutoDeleteTTLSec < 0 {
 		req.AutoDeleteTTLSec = 0
 	}
-	// Load existing ChannelPref so Pinned/MutedUntil/Archived/FolderID/ProtectContent are NEVER zeroed.
-	pref := models.ChannelPref{
-		UserUID:     claims.UID,
-		ChannelID:   req.ChannelID,
-		ChannelType: req.ChannelType,
-	}
-	if existingPrefs, err := s.store.ListChannelPrefs(r.Context(), claims.UID); err == nil {
-		for _, ep := range existingPrefs {
-			if ep.ChannelID == req.ChannelID && ep.ChannelType == req.ChannelType {
-				pref = ep
-				break
-			}
-		}
-	}
-	pref.AutoDeleteTTLSec = req.AutoDeleteTTLSec
-	if req.ProtectContent != nil {
-		pref.ProtectContent = *req.ProtectContent
-	}
-	if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
+	// SRV-07: Use SetChannelThemeAndTTL so groups update groups.history_ttl_sec and 1v1 DMs atomically
+	// update BOTH (me, peer) and (peer, me) rows with both history_ttl_sec & auto_delete_ttl_sec.
+	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, nil, &req.AutoDeleteTTLSec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if req.ChannelType == models.ChannelTypeGroup {
+		if req.ProtectContent != nil {
+			if updatedGrp, gErr := s.store.UpdateGroupExtra(r.Context(), req.ChannelID, nil, nil, req.ProtectContent); gErr == nil && updatedGrp != nil {
+				s.hydrateGroupMedia(updatedGrp)
+				s.broadcastGroupUpdated(r.Context(), updatedGrp)
+			}
+		}
+	} else if req.ProtectContent != nil {
+		pref := models.ChannelPref{
+			UserUID:     claims.UID,
+			ChannelID:   req.ChannelID,
+			ChannelType: req.ChannelType,
+		}
+		if existing, ok, pErr := s.store.GetChannelPref(r.Context(), claims.UID, req.ChannelID, req.ChannelType); pErr == nil && ok {
+			pref = existing
+		}
+		pref.AutoDeleteTTLSec = req.AutoDeleteTTLSec
+		pref.HistoryTTLSec = req.AutoDeleteTTLSec
+		pref.ProtectContent = *req.ProtectContent
+		if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.emitSetChatTTLServiceMessage(r.Context(), claims, req.ChannelID, req.ChannelType, req.AutoDeleteTTLSec)
+	pref, _, _ := s.store.GetChannelPref(r.Context(), claims.UID, req.ChannelID, req.ChannelType)
+	pref.UserUID = claims.UID
+	pref.ChannelID = req.ChannelID
+	pref.ChannelType = req.ChannelType
+	pref.AutoDeleteTTLSec = req.AutoDeleteTTLSec
+	pref.HistoryTTLSec = req.AutoDeleteTTLSec
+	if req.ProtectContent != nil {
+		pref.ProtectContent = *req.ProtectContent
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"pref": pref})
+}
+
+func (s *Server) emitSetChatTTLServiceMessage(ctx context.Context, claims *Claims, channelID string, channelType uint8, ttlSec int) {
+	if s == nil || s.store == nil || claims == nil || channelID == "" {
+		return
+	}
+	if channelType == models.ChannelTypePerson && (models.IsSystemUser(channelID, "") || channelID == claims.UID) {
+		return
+	}
+	now := time.Now().UTC()
+	svcMsgID := "svc_ttl_" + randomHex(8)
+	tgMsgID, _ := s.store.GetOrCreateMTProtoMsgID(ctx, svcMsgID)
+	actorName := claims.Username
+	if u, err := s.store.GetUserByUID(ctx, claims.UID); err == nil && u != nil && u.Nickname != "" {
+		actorName = u.Nickname
+	}
+	var text string
+	if ttlSec <= 0 {
+		text = "已关闭消息自动删除计时器"
+	} else if ttlSec%86400 == 0 {
+		text = fmt.Sprintf("已将消息自动删除设为 %d 天", ttlSec/86400)
+	} else if ttlSec%3600 == 0 {
+		text = fmt.Sprintf("已将消息自动删除设为 %d 小时", ttlSec/3600)
+	} else {
+		text = fmt.Sprintf("已将消息自动删除设为 %d 秒", ttlSec)
+	}
+	key := auditChannelKey(claims.UID, channelID, channelType)
+	payloadMap := map[string]any{
+		"type":           models.MsgTypeService,
+		"message_id":     svcMsgID,
+		"tg_msg_id":      tgMsgID,
+		"from_uid":       claims.UID,
+		"from_name":      actorName,
+		"service_action": "set_chat_ttl",
+		"period":         ttlSec,
+		"text":           text,
+		"sent_at":        now.Format(time.RFC3339),
+	}
+	payloadBytes, _ := json.Marshal(payloadMap)
+	_ = s.store.SaveAuditMessage(ctx, &models.AuditMessage{
+		MessageID:   svcMsgID,
+		ChannelID:   key,
+		ChannelType: channelType,
+		FromUID:     claims.UID,
+		MsgType:     models.MsgTypeService,
+		PayloadJSON: string(payloadBytes),
+		TGMsgID:     tgMsgID,
+		CreatedAt:   now,
+	})
+	if s.messenger != nil {
+		_ = s.messenger.SendMessage(ctx, claims.UID, channelID, channelType, payloadBytes)
+	}
 }
 
 // --- SSRF-Safe Link Rich Preview ---
@@ -1724,6 +1879,7 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 	s.hydrateGroupMedia(updated)
 	s.broadcastGroupUpdated(r.Context(), updated)
 	s.attachGroupViewerRights(r.Context(), updated, claims.UID)
+	updated = s.sanitizeGroupForViewer(r.Context(), claims, updated)
 	writeJSON(w, http.StatusOK, map[string]any{"group": updated})
 }
 

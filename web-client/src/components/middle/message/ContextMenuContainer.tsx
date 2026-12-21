@@ -735,15 +735,9 @@ const ContextMenuContainer = ({
   });
 
   const handleToggleReaction = useLastCallback((reaction: ApiReaction) => {
-    if (isInSavedMessages && !isCurrentUserPremium) {
-      openPremiumModal({
-        initialSection: 'saved_tags',
-      });
-    } else {
-      toggleReaction({
-        chatId: message.chatId, messageId: message.id, reaction, shouldAddToRecent: true,
-      });
-    }
+    toggleReaction({
+      chatId: message.chatId, messageId: message.id, reaction, shouldAddToRecent: true,
+    });
     closeMenu();
   });
 

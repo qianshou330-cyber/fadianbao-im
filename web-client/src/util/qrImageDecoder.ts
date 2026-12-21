@@ -12,7 +12,7 @@ const RESERVED_ROOT_SEGMENTS = new Set([
   'addemoji', 'addtheme', 'login', 'auth', 'ws', 'media', 'oss-media',
 ]);
 const BRANDED_HOST_REGEX = /^(?:www\.)?(?:aiwl2027\.com|fdb\.im|fadianbao\.im)$/i;
-const VALID_USERNAME_REGEX = /^[a-zA-Z][a-zA-Z0-9_]{3,31}$/;
+const VALID_USERNAME_REGEX = /^[A-Za-z][A-Za-z0-9_]{4,31}$/;
 
 type NativeBarcodeDetector = {
   detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;

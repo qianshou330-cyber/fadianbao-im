@@ -591,6 +591,16 @@ func (m *IDMapper) ResolveGoMsgID(tgMsgID int) string {
 	return ""
 }
 
+// ClearMsgMissCache evicts all negative msg-ID lookup entries so freshly created stories/messages
+// are immediately resolvable by numeric ID without waiting for the 30s negative cache TTL (SRV-05).
+func (m *IDMapper) ClearMsgMissCache() {
+	m.mu.Lock()
+	if len(m.msgMissCache) > 0 {
+		clear(m.msgMissCache)
+	}
+	m.mu.Unlock()
+}
+
 // DeterministicFileID returns the canonical MTProto 64-bit file/document ID for a Go media file_id.
 func DeterministicFileID(goFileID string) int64 {
 	if goFileID == "" {

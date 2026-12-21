@@ -22,7 +22,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var rxGroupUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{3,31}$`)
+var rxGroupUsername = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{4,31}$`)
 
 func (s *Server) mountPublicV34Routes(r chi.Router) {
 	r.Get("/api/v1/push/vapid-key", s.handleGetVAPIDPublicKey)
@@ -589,8 +589,12 @@ func (s *Server) handleSetContactCustomPhoto(w http.ResponseWriter, r *http.Requ
 func (s *Server) handleCheckGroupUsername(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("username")), "@")
 	exclude := strings.TrimSpace(r.URL.Query().Get("group_id"))
-	if !rxGroupUsername.MatchString(username) {
-		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "用户名需为 4-32 位字母/数字/下划线且以字母开头"})
+	if !models.IsValidUsername(username) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": false,
+			"reason":    "USERNAME_INVALID",
+			"message":   "用户名需为 5-32 位字母开头，可含字母、数字或下划线",
+		})
 		return
 	}
 	ok, err := s.store.IsGroupUsernameAvailable(r.Context(), username, exclude)
@@ -598,13 +602,19 @@ func (s *Server) handleCheckGroupUsername(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"available": ok})
+	resp := map[string]any{"available": ok}
+	if !ok {
+		resp["reason"] = "USERNAME_OCCUPIED"
+		resp["message"] = "该公开链接已被占用"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleResolveGroupUsername(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFeature(w, r, "allow_global_search") {
 		return
 	}
+	claims := getClaims(r.Context())
 	username := strings.TrimPrefix(strings.TrimSpace(chi.URLParam(r, "username")), "@")
 	g, err := s.store.GetGroupByPublicUsername(r.Context(), username)
 	if err != nil || g == nil {
@@ -616,7 +626,8 @@ func (s *Server) handleResolveGroupUsername(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.hydrateGroupMedia(g)
-	writeJSON(w, http.StatusOK, map[string]any{"group": g, "found": true})
+	gCopy := s.sanitizeGroupForViewer(r.Context(), claims, g)
+	writeJSON(w, http.StatusOK, map[string]any{"group": gCopy, "found": true})
 }
 
 // handleGetGroup serves GET /api/v1/groups/{groupID} returning hydrated group metadata and
@@ -1144,8 +1155,15 @@ func (s *Server) handleGetTodoList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) broadcastTodoUpdated(ctx context.Context, actorUID string, t *models.TodoList) {
+	chanID := t.ChannelID
+	chanType := t.ChannelType
+	var msgAuditChannelID string
 	// Update stored message payload JSON so history fetches also get latest todo state
 	if msg, err := s.store.GetMessageByID(ctx, t.MessageID); err == nil && msg != nil {
+		msgAuditChannelID = msg.ChannelID
+		if msg.ChannelType > 0 {
+			chanType = msg.ChannelType
+		}
 		var pm map[string]any
 		if json.Unmarshal([]byte(msg.PayloadJSON), &pm) == nil {
 			pm["todo"] = t
@@ -1155,19 +1173,40 @@ func (s *Server) broadcastTodoUpdated(ctx context.Context, actorUID string, t *m
 			}
 		}
 	}
+	if msgAuditChannelID != "" {
+		chanID = msgAuditChannelID
+	} else if chanType != models.ChannelTypeGroup && chanID != "" && !strings.HasPrefix(chanID, "p:") {
+		chanID = auditChannelKey(actorUID, chanID, models.ChannelTypePerson)
+	}
 	evBytes, _ := json.Marshal(map[string]any{
 		"type":       models.MsgTypeTodoUpdate,
 		"message_id": t.MessageID,
 		"todo":       t,
 	})
-	ev := wshub.Event{Type: "todo.updated", Payload: evBytes, Timestamp: time.Now().UnixMilli()}
-	if t.ChannelType == models.ChannelTypeGroup {
-		if uids := s.groupMemberUIDs(ctx, t.ChannelID); len(uids) > 0 {
+	ev := wshub.Event{
+		Type:        "todo.updated",
+		ChannelID:   chanID,
+		ChannelType: chanType,
+		FromUID:     actorUID,
+		Payload:     evBytes,
+		Timestamp:   time.Now().UnixMilli(),
+	}
+	if chanType == models.ChannelTypeGroup {
+		if uids := s.groupMemberUIDs(ctx, chanID); len(uids) > 0 {
 			s.hub.PushToUIDs(uids, ev)
 			return
 		}
 	}
-	s.hub.PushToUIDs([]string{actorUID, t.CreatorUID, t.ChannelID}, ev)
+	targets := []string{actorUID, t.CreatorUID}
+	if strings.HasPrefix(chanID, "p:") {
+		parts := strings.Split(chanID, ":")
+		if len(parts) == 3 {
+			targets = append(targets, parts[1], parts[2])
+		}
+	} else if t.ChannelID != "" {
+		targets = append(targets, t.ChannelID)
+	}
+	s.hub.PushToUIDs(dedupStrings(targets), ev)
 }
 
 func (s *Server) handleUpdateTodoList(w http.ResponseWriter, r *http.Request) {

@@ -937,10 +937,12 @@ func (s *Server) handleListCommonChats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	sanitized := make([]*models.Group, 0, len(groups))
 	for i := range groups {
 		s.hydrateGroupMedia(&groups[i])
+		sanitized = append(sanitized, s.sanitizeGroupForViewer(r.Context(), claims, &groups[i]))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+	writeJSON(w, http.StatusOK, map[string]any{"groups": sanitized})
 }
 
 func (s *Server) handleListProfilePhotos(w http.ResponseWriter, r *http.Request) {
@@ -2300,8 +2302,23 @@ func (s *Server) handleSetChannelTheme(w http.ResponseWriter, r *http.Request) {
 	}
 	channelID := strings.TrimSpace(req.ChannelID)
 	if req.ChannelType == models.ChannelTypeGroup {
-		if !s.requireGroupMember(w, r, channelID) {
+		if !s.requireGroupAdminRight(w, r, channelID, "change_info", "仅群主或拥有修改群信息权限的管理员可修改群主题或自动删除设置") {
 			return
+		}
+	} else {
+		if models.IsSystemUser(channelID, "") {
+			writeErr(w, http.StatusForbidden, "官方服务通知账号不支持修改会话主题或自动删除设置")
+			return
+		}
+		if channelID != claims.UID {
+			if s.store.IsBlocked(r.Context(), channelID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, channelID) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法修改会话设置")
+				return
+			}
+			if !s.canInteractWithUser(r.Context(), claims, channelID) {
+				writeErr(w, http.StatusForbidden, "无权修改该会话的主题或自动删除设置")
+				return
+			}
 		}
 	}
 	if req.HistoryTTLSec != nil && *req.HistoryTTLSec > 0 {
@@ -2309,9 +2326,16 @@ func (s *Server) handleSetChannelTheme(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.HistoryTTLSec != nil && *req.HistoryTTLSec < 0 {
+		zero := 0
+		req.HistoryTTLSec = &zero
+	}
 	if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, channelID, req.ChannelType, req.ThemeEmoticon, req.HistoryTTLSec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if req.HistoryTTLSec != nil {
+		s.emitSetChatTTLServiceMessage(r.Context(), claims, channelID, req.ChannelType, *req.HistoryTTLSec)
 	}
 	// Broadcast theme change to own sessions (and peer if private chat)
 	if req.ThemeEmoticon != nil {

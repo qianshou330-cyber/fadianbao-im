@@ -997,6 +997,7 @@ func (s *PostgresStore) BatchClearUserChatHistory(ctx context.Context, uids []st
 	}
 	accums := make(map[string]*chAccum)
 	groupIDs := make(map[string]struct{})
+	var allDeleted []models.AuditMessage
 	for rows.Next() {
 		var msgID, chID, fromUID string
 		var chType uint8
@@ -1004,6 +1005,12 @@ func (s *PostgresStore) BatchClearUserChatHistory(ctx context.Context, uids []st
 			rows.Close()
 			return nil, err
 		}
+		allDeleted = append(allDeleted, models.AuditMessage{
+			MessageID:   msgID,
+			ChannelID:   chID,
+			ChannelType: chType,
+			FromUID:     fromUID,
+		})
 		k := fmt.Sprintf("%d:%s", chType, chID)
 		ac, ok := accums[k]
 		if !ok {
@@ -1057,6 +1064,10 @@ func (s *PostgresStore) BatchClearUserChatHistory(ctx context.Context, uids []st
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	// SRV-20: Cascade-clean pins, reactions, comments, read receipts, hidden records, polls & mtproto_msg_ids.
+	if len(allDeleted) > 0 {
+		s.cleanupDeletedMessages(ctx, allDeleted)
 	}
 
 	out := make([]models.ClearedChannel, 0, len(accums))

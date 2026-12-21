@@ -164,10 +164,11 @@ export default function InspectorPage({
   const [jobs, setJobs] = useState<InspectorRepairJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<'open' | 'verified_fixed' | 'all'>('open');
+  const [statusFilter, setStatusFilter] = useState<'open' | 'verified_fixed' | 'resolved' | 'all'>('open');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'P0' | 'P1' | 'P2'>('all');
   const [query, setQuery] = useState('');
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [updatingFindingId, setUpdatingFindingId] = useState<number | null>(null);
 
   // Dry-run & Execute modal state
   const [repairModal, setRepairModal] = useState<{
@@ -203,10 +204,25 @@ export default function InspectorPage({
   const onSummaryChangeRef = React.useRef(onSummaryChange);
   onSummaryChangeRef.current = onSummaryChange;
   const reqSeqRef = React.useRef(0);
+  const toastTimerRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ type, text });
-    window.setTimeout(() => setToast(null), 5000);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 5000);
   }, []);
 
   const loadAll = useCallback(async (silent = false) => {
@@ -252,6 +268,28 @@ export default function InspectorPage({
       showToast('err', `触发全面巡检失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleUpdateFindingStatus = async (
+    finding: InspectorFinding,
+    nextStatus: 'resolved' | 'ignored',
+  ) => {
+    if (updatingFindingId !== null) return;
+    setUpdatingFindingId(finding.id);
+    try {
+      await client.updateInspectorFindingStatus(finding.id, nextStatus);
+      await loadAll(true);
+      showToast(
+        'ok',
+        nextStatus === 'resolved'
+          ? `已将「${finding.title}」标记为已处理，巡检横幅与统计已实时更新`
+          : `已忽略「${finding.title}」，巡检横幅与统计已实时更新`,
+      );
+    } catch (err) {
+      showToast('err', `更新异常状态失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      setUpdatingFindingId(null);
     }
   };
 
@@ -387,7 +425,7 @@ export default function InspectorPage({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const filteredFindings = useMemo(() => {
@@ -622,6 +660,7 @@ export default function InspectorPage({
               [
                 { k: 'open', label: '待处理异常' },
                 { k: 'verified_fixed', label: '已复验转绿' },
+                { k: 'resolved', label: '已人工处理' },
                 { k: 'all', label: '全部记录' },
               ] as const
             ).map((opt) => (
@@ -704,6 +743,7 @@ export default function InspectorPage({
                     const actionMeta = isRepairable ? REPAIR_ACTION_LABELS[finding.repair_action.trim()] : undefined;
                     const platforms = parsePlatforms(finding.affected_platforms);
                     const stMeta = findingStatusMeta(finding.status);
+                    const isUpdatingThis = updatingFindingId === finding.id;
                     return (
                       <div
                         key={finding.id}
@@ -755,6 +795,30 @@ export default function InspectorPage({
                                 <Play className="w-3.5 h-3.5" />
                                 Dry-Run 预览并修复
                               </button>
+                            )}
+                            {finding.status === 'open' && (
+                              <>
+                                <button
+                                  type="button"
+                                  data-testid={`inspector-finding-resolve-${finding.id}`}
+                                  disabled={updatingFindingId !== null}
+                                  onClick={() => void handleUpdateFindingStatus(finding, 'resolved')}
+                                  className="px-3 py-1.5 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  {isUpdatingThis ? '处理中…' : '标记已处理'}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`inspector-finding-ignore-${finding.id}`}
+                                  disabled={updatingFindingId !== null}
+                                  onClick={() => void handleUpdateFindingStatus(finding, 'ignored')}
+                                  className="px-3 py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                  忽略
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"

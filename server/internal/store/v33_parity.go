@@ -785,8 +785,27 @@ func (m *MemoryStore) SetChannelThemeAndTTL(_ context.Context, userUID, channelI
 		pref.ThemeEmoticon = *themeEmoticon
 	}
 	if historyTTLSec != nil {
-		pref.HistoryTTLSec = *historyTTLSec
-		pref.AutoDeleteTTLSec = *historyTTLSec
+		ttl := *historyTTLSec
+		if ttl < 0 {
+			ttl = 0
+		}
+		pref.HistoryTTLSec = ttl
+		pref.AutoDeleteTTLSec = ttl
+		if channelType == models.ChannelTypeGroup {
+			if g, ok := m.groups[channelID]; ok && g != nil {
+				g.HistoryTTLSec = ttl
+			}
+		} else if channelType == models.ChannelTypePerson && channelID != "" && channelID != userUID {
+			// SRV-07: Atomically update peer's 1v1 DM row with both TTL fields so either party can change/disable TTL.
+			pk := fmt.Sprintf("%s:%d:%s", channelID, channelType, userUID)
+			peerPref := m.channelPrefs[pk]
+			peerPref.UserUID = channelID
+			peerPref.ChannelID = userUID
+			peerPref.ChannelType = channelType
+			peerPref.HistoryTTLSec = ttl
+			peerPref.AutoDeleteTTLSec = ttl
+			m.channelPrefs[pk] = peerPref
+		}
 	}
 	m.channelPrefs[k] = pref
 	return nil
@@ -1592,17 +1611,46 @@ func (s *PostgresStore) SetChannelThemeAndTTL(ctx context.Context, userUID, chan
 	hasTTL := false
 	if historyTTLSec != nil {
 		ttl = *historyTTLSec
+		if ttl < 0 {
+			ttl = 0
+		}
 		hasTTL = true
 	}
-	_, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO user_channel_prefs (user_uid, channel_id, channel_type, theme_emoticon, history_ttl_sec, auto_delete_ttl_sec)
 		VALUES ($1, $2, $3, $4, $5, $5)
 		ON CONFLICT (user_uid, channel_id, channel_type) DO UPDATE
 		SET theme_emoticon = CASE WHEN $6 THEN EXCLUDED.theme_emoticon ELSE user_channel_prefs.theme_emoticon END,
 		    history_ttl_sec = CASE WHEN $7 THEN EXCLUDED.history_ttl_sec ELSE user_channel_prefs.history_ttl_sec END,
 		    auto_delete_ttl_sec = CASE WHEN $7 THEN EXCLUDED.auto_delete_ttl_sec ELSE user_channel_prefs.auto_delete_ttl_sec END
-	`, userUID, channelID, channelType, theme, ttl, hasTheme, hasTTL)
-	return err
+	`, userUID, channelID, channelType, theme, ttl, hasTheme, hasTTL); err != nil {
+		return err
+	}
+	if hasTTL {
+		if channelType == models.ChannelTypeGroup {
+			if _, err := tx.Exec(ctx, `UPDATE groups SET history_ttl_sec = $2 WHERE group_id = $1`, channelID, ttl); err != nil {
+				return err
+			}
+		} else if channelType == models.ChannelTypePerson && channelID != "" && channelID != userUID {
+			// SRV-07: Atomically update peer's 1v1 DM row with both TTL fields so either party can change/disable TTL.
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO user_channel_prefs (user_uid, channel_id, channel_type, history_ttl_sec, auto_delete_ttl_sec)
+				VALUES ($1, $2, $3, $4, $4)
+				ON CONFLICT (user_uid, channel_id, channel_type) DO UPDATE
+				SET history_ttl_sec = EXCLUDED.history_ttl_sec,
+				    auto_delete_ttl_sec = EXCLUDED.auto_delete_ttl_sec
+			`, channelID, userUID, channelType, ttl); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PostgresStore) ListUnreadMentions(ctx context.Context, userUID, username, channelKey string, channelType uint8, limit int) ([]models.AuditMessage, error) {

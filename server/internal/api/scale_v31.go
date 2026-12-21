@@ -150,6 +150,7 @@ func (s *Server) handleListDialogs(w http.ResponseWriter, r *http.Request) {
 		if dialogs[i].Group != nil {
 			s.hydrateGroupMedia(dialogs[i].Group)
 			s.attachGroupViewerRights(r.Context(), dialogs[i].Group, claims.UID)
+			dialogs[i].Group = s.sanitizeGroupForViewer(r.Context(), claims, dialogs[i].Group)
 		}
 		if dialogs[i].PeerUser != nil {
 			s.sanitizeContactForViewer(r.Context(), viewer, dialogs[i].PeerUser, showPresence)
@@ -534,7 +535,7 @@ func (s *Server) handleFindMessageByDate(w http.ResponseWriter, r *http.Request)
 	}
 
 	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
-	msg, err := s.store.FindFirstMessageAfterDate(r.Context(), key, uint8(chTypeInt), after)
+	msg, err := s.store.FindFirstMessageAfterDateForViewer(r.Context(), claims.UID, key, uint8(chTypeInt), after)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"message": nil})
 		return
@@ -669,17 +670,75 @@ func (s *Server) handleClearAllChannelPins(w http.ResponseWriter, r *http.Reques
 	}
 	claims := getClaims(r.Context())
 	chID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	if chID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id required")
+		return
+	}
 	chTypeInt, _ := strconv.Atoi(r.URL.Query().Get("channel_type"))
 	if chTypeInt == 0 {
 		chTypeInt = models.ChannelTypePerson
 	}
-	if uint8(chTypeInt) == models.ChannelTypeGroup && !s.requireGroupPinRights(w, r, chID) {
-		return
+	chType := uint8(chTypeInt)
+	if chType == models.ChannelTypeGroup {
+		if !s.requireGroupPinRights(w, r, chID) {
+			return
+		}
+	} else {
+		if models.IsSystemUser(chID, "") && !models.IsAdminRole(claims.Role) {
+			writeErr(w, http.StatusForbidden, "官方服务通知不支持取消置顶")
+			return
+		}
+		if chID != claims.UID {
+			if s.store.IsBlocked(r.Context(), chID, claims.UID) || s.store.IsBlocked(r.Context(), claims.UID, chID) {
+				writeErr(w, http.StatusForbidden, "双方存在拉黑关系，无法取消置顶")
+				return
+			}
+			if !s.canInteractWithUser(r.Context(), claims, chID) {
+				writeErr(w, http.StatusForbidden, "无权操作该会话的置顶消息")
+				return
+			}
+		}
 	}
-	key := auditChannelKey(claims.UID, chID, uint8(chTypeInt))
-	if err := s.store.ClearAllChannelPins(r.Context(), key, uint8(chTypeInt)); err != nil {
+	key := auditChannelKey(claims.UID, chID, chType)
+	var unpinnedIDs []string
+	if existingPins, pErr := s.store.ListChannelPins(r.Context(), key, chType); pErr == nil {
+		for _, pm := range existingPins {
+			if pm.MessageID != "" {
+				unpinnedIDs = append(unpinnedIDs, pm.MessageID)
+			}
+		}
+	}
+	if err := s.store.ClearAllChannelPins(r.Context(), key, chType); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	_ = s.store.ClearPinnedMessage(r.Context(), key, chType)
+	if s.hub != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"action":       "unpin_all",
+			"channel_id":   chID,
+			"channel_type": chType,
+			"message_ids":  unpinnedIDs,
+			"actor_uid":    claims.UID,
+		})
+		ev := wshub.Event{
+			Type:        "pin.updated",
+			ChannelID:   key,
+			ChannelType: chType,
+			FromUID:     claims.UID,
+			Payload:     payload,
+			Timestamp:   time.Now().UnixMilli(),
+		}
+		var targets []string
+		if chType == models.ChannelTypeGroup {
+			targets = s.groupMemberUIDs(r.Context(), chID)
+		} else {
+			targets = []string{claims.UID}
+			if chID != claims.UID {
+				targets = append(targets, chID)
+			}
+		}
+		s.hub.PushToUIDs(targets, ev)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -800,7 +859,8 @@ func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available": false,
 			"locked":    false,
-			"reason":    "用户名需为 5-32 位字母开头，可含字母、数字或下划线",
+			"reason":    "USERNAME_INVALID",
+			"message":   "用户名需为 5-32 位字母开头，可含字母、数字或下划线",
 		})
 		return
 	}
@@ -813,7 +873,12 @@ func (s *Server) handleCheckUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"available": ok, "locked": false})
+	resp := map[string]any{"available": ok, "locked": false}
+	if !ok {
+		resp["reason"] = "USERNAME_OCCUPIED"
+		resp["message"] = "该用户名已被占用"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {

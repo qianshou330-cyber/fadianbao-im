@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -304,8 +305,16 @@ func (s *Server) handleListPeerStories(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	peerID := chi.URLParam(r, "peerID")
 	settings, _ := s.store.GetSettings(r.Context())
-	includeExpired := peerID == claims.UID || models.IsAdminRole(claims.Role)
-	stories, err := s.store.ListUserStories(r.Context(), peerID, claims.UID, includeExpired)
+	var (
+		stories []models.UserStory
+		err     error
+	)
+	if r.URL.Query().Get("pinned") == "1" {
+		stories, err = s.store.ListPinnedUserStories(r.Context(), peerID, claims.UID)
+	} else {
+		includeExpired := peerID == claims.UID || models.IsAdminRole(claims.Role)
+		stories, err = s.store.ListUserStories(r.Context(), peerID, claims.UID, includeExpired)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -650,6 +659,11 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		noForwards = true
 	}
 
+	cleanEntitiesJSON, entErr := validateStoryEntitiesJSON(strings.TrimSpace(req.EntitiesJSON))
+	if entErr != "" {
+		writeErr(w, http.StatusBadRequest, entErr)
+		return
+	}
 	st := &models.UserStory{
 		UserUID:      claims.UID,
 		MediaURL:     req.MediaURL,
@@ -662,7 +676,7 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		Height:       height,
 		NoForwards:   noForwards,
 		Caption:      caption,
-		EntitiesJSON: strings.TrimSpace(req.EntitiesJSON),
+		EntitiesJSON: cleanEntitiesJSON,
 		Privacy:      privacy,
 		AllowUserIDs: req.AllowUserIDs,
 		BlockUserIDs: req.BlockUserIDs,
@@ -681,6 +695,40 @@ func (s *Server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 	s.hydrateStoryForAPI(r.Context(), st, settings)
 	s.broadcastStoryUpdate(r.Context(), claims.UID, "created", st)
 	writeJSON(w, http.StatusCreated, map[string]any{"story": st})
+}
+
+func validateStoryEntitiesJSON(raw string) (string, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	var ents []map[string]any
+	if err := json.Unmarshal([]byte(raw), &ents); err != nil {
+		return "", "entities_json 格式错误"
+	}
+	if len(ents) > MaxMessageEntities {
+		return "", fmt.Sprintf("动态格式实体超过上限（最多 %d 个）", MaxMessageEntities)
+	}
+	for _, m := range ents {
+		if m == nil {
+			continue
+		}
+		rawType := m["type"]
+		if rawType == nil {
+			rawType = m["t"]
+		}
+		et := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rawType)))
+		if et == "text_url" || et == "texturl" || et == "messageentitytexturl" || et == "url" || et == "messageentityurl" {
+			if rawURL, ok := m["url"].(string); ok && strings.TrimSpace(rawURL) != "" {
+				if !ValidateTextURLScheme(rawURL) {
+					return "", "链接协议不受支持（仅允许 http/https/fdb/mailto）"
+				}
+			} else if et == "text_url" || et == "texturl" || et == "messageentitytexturl" {
+				return "", "text_url 实体缺少合法链接"
+			}
+		}
+	}
+	return raw, ""
 }
 
 func (s *Server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
@@ -734,7 +782,12 @@ func (s *Server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 		st.Caption = capTrim
 	}
 	if req.EntitiesJSON != nil {
-		st.EntitiesJSON = strings.TrimSpace(*req.EntitiesJSON)
+		cleanEnts, entErr := validateStoryEntitiesJSON(*req.EntitiesJSON)
+		if entErr != "" {
+			writeErr(w, http.StatusBadRequest, entErr)
+			return
+		}
+		st.EntitiesJSON = cleanEnts
 	}
 	if req.Privacy != nil {
 		p := strings.ToLower(strings.TrimSpace(*req.Privacy))

@@ -4273,14 +4273,54 @@ class FdbClient {
       } else if (payload.emoji) {
         const emoji = String(payload.emoji);
         const count = Number(payload.count ?? 1);
-        const reactions = {
-          results: count > 0 ? [{
+        const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
+        const baseReactions = existing?.reactions
+          ?? getGlobal()?.messages?.byChatId?.[tgChatId]?.byId?.[tgMsgId]?.reactions;
+        const prevResults = baseReactions?.results ? [...baseReactions.results] : [];
+        const prevRecent = baseReactions?.recentReactions ? [...baseReactions.recentReactions] : [];
+        const isSelfActor = Boolean(evt.from_uid && evt.from_uid === this.currentUser?.uid);
+        const isRemoval = payload.removed === true || payload.action === 'remove' || payload.toggled === false;
+        const idx = prevResults.findIndex((r) => (
+          r.reaction.type === 'emoji' && r.reaction.emoticon === emoji
+        ));
+        if (count > 0) {
+          const prevChosenOrder = idx >= 0 ? prevResults[idx].chosenOrder : undefined;
+          const nextEntry = {
             reaction: { type: 'emoji' as const, emoticon: emoji },
             count,
-            chosenOrder: evt.from_uid === this.currentUser?.uid ? 0 : undefined,
-          }] : [],
+            chosenOrder: isSelfActor
+              ? (isRemoval ? undefined : (prevChosenOrder ?? 0))
+              : prevChosenOrder,
+          };
+          if (idx >= 0) {
+            prevResults[idx] = nextEntry;
+          } else {
+            prevResults.push(nextEntry);
+          }
+        } else if (idx >= 0) {
+          prevResults.splice(idx, 1);
+        }
+        const actorTgId = evt.from_uid ? goUserIdToTgId(evt.from_uid) : undefined;
+        let nextRecent = prevRecent;
+        if (actorTgId) {
+          nextRecent = prevRecent.filter((rr) => !(
+            rr.peerId === actorTgId && rr.reaction.type === 'emoji' && rr.reaction.emoticon === emoji
+          ));
+          if (count > 0 && !isRemoval) {
+            nextRecent.unshift({
+              peerId: actorTgId,
+              reaction: { type: 'emoji' as const, emoticon: emoji },
+              isOwn: isSelfActor || undefined,
+              addedDate: Math.floor(Date.now() / 1000),
+            });
+            if (nextRecent.length > 10) nextRecent = nextRecent.slice(0, 10);
+          }
+        }
+        const reactions = {
+          canSeeList: baseReactions?.canSeeList ?? true,
+          results: prevResults,
+          recentReactions: nextRecent.length ? nextRecent : undefined,
         };
-        const existing = this.messagesByChatTgId.get(tgChatId)?.get(tgMsgId);
         if (existing) {
           existing.reactions = reactions;
         }
@@ -4511,22 +4551,6 @@ class FdbClient {
         id: tgChatId,
         lastMessage: apiMsg,
       });
-
-      // Native Web / Tauri Desktop OS Notification when tab or window is hidden/minimized
-      if (!apiMsg.isOutgoing && typeof document !== 'undefined' && document.hidden) {
-        const sender = evt.from_uid ? this.usersByUid.get(evt.from_uid) : undefined;
-        const senderTitle = sender?.nickname || payload.from_name || '发电报新消息';
-        const bodyText = apiMsg.content?.text?.text
-          || (apiMsg.content?.photo ? '[图片]' : apiMsg.content?.video ? '[视频]' : apiMsg.content?.voice ? '[语音消息]' : apiMsg.content?.todo ? `📋 ${apiMsg.content.todo.todo.title.text}` : '[新消息]');
-        try {
-          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-            // eslint-disable-next-line no-new
-            new Notification(senderTitle, { body: bodyText.slice(0, 120), tag: `fdb_${tgChatId}` });
-          }
-        } catch {
-          // ignore notification permission errors
-        }
-      }
     }
   }
 

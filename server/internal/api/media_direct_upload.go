@@ -1697,6 +1697,8 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 
 		var posterKey, thumbDataURI string
 		var posterSize int64
+		ossSynced := true
+		localEvicted := true
 		if len(posterBytes) > 0 {
 			pRel := blobBaseRel + "_poster.jpg"
 			pAbs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(pRel))
@@ -1712,12 +1714,18 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 						height = ph
 					}
 				}
-				// Upload small client poster to OSS asynchronously (or inline <256KB) without blocking main video!
-				go func(rk string, raw []byte) {
-					pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-					defer cancel()
-					_ = ossStore.PutBytes(pctx, rk, "image/jpeg", raw)
-				}(posterKey, append([]byte(nil), posterBytes...))
+				// SRV-15: Upload poster synchronously to OSS before setting OSSSynced/LocalEvicted=true,
+				// and unlink local pAbs only once OSS confirms the upload.
+				pctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+				putErr := ossStore.PutBytes(pctx, posterKey, "image/jpeg", posterBytes)
+				cancel()
+				if putErr == nil {
+					ossStore.markKeySynced(posterKey, posterSize)
+					_ = os.Remove(pAbs)
+				} else {
+					ossSynced = false
+					localEvicted = false
+				}
 			}
 		}
 
@@ -1739,15 +1747,17 @@ func (s *Server) handleDirectUploadComplete(w http.ResponseWriter, r *http.Reque
 			Height:          height,
 			DurationMS:      durationMS,
 			FastStartReady:  fastStartReady,
-			OSSSynced:       true,
-			LocalEvicted:    true,
+			OSSSynced:       ossSynced,
+			LocalEvicted:    localEvicted,
 			CreatedAt:       time.Now().UTC(),
 		}
 		if err := s.store.SaveMediaFile(r.Context(), mf); err != nil {
 			abortOSSObject(http.StatusInternalServerError, err.Error())
 			return
 		}
-		_ = s.store.MarkMediaLocalEvicted(r.Context(), mf.FileID, true)
+		if localEvicted {
+			_ = s.store.MarkMediaLocalEvicted(r.Context(), mf.FileID, true)
+		}
 		s.ensureMTProtoFileIDMapped(r.Context(), mf.FileID)
 		s.populateMediaURLs(mf)
 		s.mediaCache.Put(mf)

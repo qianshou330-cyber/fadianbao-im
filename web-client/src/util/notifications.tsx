@@ -220,8 +220,8 @@ function checkIfShouldNotify(chat: ApiChat, message: Partial<ApiMessage>) {
     } = selectCurrentMessageList(global) || {};
     return !(chatId === chat.id && type === 'thread');
   }
-  // On desktop show notifications when window is not focused
-  return !document.hasFocus();
+  // On desktop show notifications when window is not focused or tab is hidden
+  return !document.hasFocus() || document.hidden;
 }
 
 function getNotificationContent(chat: ApiChat, message: ApiMessage, reaction?: ApiPeerReaction) {
@@ -358,8 +358,7 @@ export async function notifyAboutMessage({
 
   if (!message.id) return;
 
-  const canUseServiceWorker = checkIfServiceWorkerNotificationsSupported();
-  if (canUseServiceWorker && !navigator.serviceWorker?.controller) return;
+  const canUseServiceWorker = checkIfServiceWorkerNotificationsSupported() && Boolean(navigator.serviceWorker?.controller);
 
   const activeReaction = getMessageRecentReaction(message);
   // Do not notify about reactions on messages that are not outgoing
@@ -402,6 +401,7 @@ export async function notifyAboutMessage({
       },
     });
   } else {
+    if (Notification.permission !== 'granted') return;
     const dispatch = getActions();
     const options: NotificationOptions = {
       body,

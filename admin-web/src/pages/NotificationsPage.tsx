@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
   CheckCircle2,
@@ -125,11 +125,25 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   // Feedback
   const [toast, setToast] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const toastTimerRef = useRef<number | null>(null);
+
+  const clearToastTimer = () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearToastTimer(), []);
 
   const showToast = (msg: string) => {
+    clearToastTimer();
     setToast(msg);
     setErrorMsg('');
-    window.setTimeout(() => setToast(''), 5000);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast('');
+      toastTimerRef.current = null;
+    }, 5000);
   };
 
   const loadHistory = async () => {
@@ -445,14 +459,17 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
       setManualSelectedMap(restored);
       const expectedTotal = Math.max(task.matched_count || 0, task.sent_count || 0);
       if (expectedTotal > restoredCount) {
-        truncatedNote = `注意：原任务共指定 ${expectedTotal} 人，但历史预览仅保留前 ${restoredCount} 人（超 20 人部分未随服务端摘要返回），请补全其余名单后再发送！`;
-        setErrorMsg(truncatedNote);
+        truncatedNote = `模板已复用，但注意：原任务共指定 ${expectedTotal} 人，历史预览仅保留前 ${restoredCount} 人（超 20 人部分未随服务端摘要返回），请补全其余名单后再发送！`;
       }
     }
 
-    showToast(
-      truncatedNote || '已一键复用历史模板，请点击「预览受众名单」确认后发送',
-    );
+    if (truncatedNote) {
+      clearToastTimer();
+      setToast('');
+      setErrorMsg(truncatedNote);
+    } else {
+      showToast('已一键复用历史模板，请点击「预览受众名单」确认后发送');
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 

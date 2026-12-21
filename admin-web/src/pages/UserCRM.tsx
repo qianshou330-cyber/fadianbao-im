@@ -507,6 +507,8 @@ export default function UserCRMWorkbench({ client, currentUserRole, currentUserU
     toastTimer.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
   const reqSeqRef = useRef(0);
   const countsReqSeqRef = useRef(0);
 
@@ -757,8 +759,8 @@ export default function UserCRMWorkbench({ client, currentUserRole, currentUserU
   const submitRename = async () => {
     if (!renameRow) return;
     const v = renameValue.trim().replace(/^@/, '');
-    if (!/^[a-zA-Z0-9_]{3,32}$/.test(v)) {
-      showToast('用户名需为 3~32 位字母、数字或下划线', 'err');
+    if (!/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(v)) {
+      showToast('用户名需为 5~32 位，以字母开头，仅含字母、数字或下划线', 'err');
       return;
     }
     setBusy(true);
@@ -1702,7 +1704,7 @@ export default function UserCRMWorkbench({ client, currentUserRole, currentUserU
           }
         >
           <div>
-            <div className="text-xs text-slate-400 mb-1.5">新用户名（3~32 位字母、数字或下划线）</div>
+            <div className="text-xs text-slate-400 mb-1.5">新用户名（5~32 位，以字母开头，仅含字母、数字或下划线）</div>
             <div className="relative">
               <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500">@</span>
               <input
