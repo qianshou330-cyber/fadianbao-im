@@ -206,7 +206,7 @@ func (s *Server) StartHousekeepingLoop(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(5 * time.Minute):
+	case <-time.After(15 * time.Second):
 	}
 	s.RunSafeHousekeeping(ctx, time.Now().UTC())
 

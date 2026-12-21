@@ -517,20 +517,22 @@ func (s *PostgresStore) DeleteMessagesByRetention(ctx context.Context, now time.
 	if groupDays <= 0 && privateDays <= 0 {
 		return nil, nil
 	}
+	groupCutoff := now.Add(-time.Duration(groupDays) * 24 * time.Hour)
+	privateCutoff := now.Add(-time.Duration(privateDays) * 24 * time.Hour)
 	rows, err := s.pool.Query(ctx, `
 		DELETE FROM message_audit_logs
 		WHERE message_id IN (
 			SELECT a.message_id FROM message_audit_logs a
 			WHERE ($1 > 0 AND a.channel_type = 2
 			       AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.group_id = a.channel_id AND g.kind = 'channel')
-			       AND a.created_at <= $3 - ($1 * INTERVAL '1 day'))
+			       AND a.created_at <= $3)
 			   OR ($2 > 0 AND a.channel_type = 1
 			       AND NOT (a.channel_id LIKE 'p:%:%' AND split_part(a.channel_id, ':', 2) = split_part(a.channel_id, ':', 3))
-			       AND a.created_at <= $3 - ($2 * INTERVAL '1 day'))
+			       AND a.created_at <= $4)
 			LIMIT 1000
 		)
 		RETURNING message_id, channel_id, channel_type, from_uid, msg_type, payload_json, created_at
-	`, groupDays, privateDays, now)
+	`, groupDays, privateDays, groupCutoff, privateCutoff)
 	if err != nil {
 		return nil, err
 	}

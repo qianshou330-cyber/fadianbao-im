@@ -475,6 +475,11 @@ func (s *PostgresStore) RunSafeHousekeepingBatch(ctx context.Context, now time.T
 	}
 	var res models.HousekeepingResult
 
+	tempExpCutoff := now.Add(-24 * time.Hour)
+	tempUpdCutoff := now.Add(-48 * time.Hour)
+	sessCutoff := now.Add(-30 * 24 * time.Hour)
+	wdCutoff := now.Add(-14 * 24 * time.Hour)
+
 	// (a) Expired temporary auth keys ONLY (never touches permanent auth keys!)
 	if tag, err := s.pool.Exec(ctx, `
 		DELETE FROM mtproto_auth_keys
@@ -482,12 +487,12 @@ func (s *PostgresStore) RunSafeHousekeepingBatch(ctx context.Context, now time.T
 			SELECT auth_key_id FROM mtproto_auth_keys
 			WHERE is_temp = TRUE
 			  AND (
-				(expires_at IS NOT NULL AND expires_at < $1 - INTERVAL '1 day')
-				OR (expires_at IS NULL AND updated_at < $1 - INTERVAL '2 days')
+				(expires_at IS NOT NULL AND expires_at < $1)
+				OR (expires_at IS NULL AND updated_at < $2)
 			  )
-			LIMIT $2
+			LIMIT $3
 		)
-	`, now, batchLimit); err == nil {
+	`, tempExpCutoff, tempUpdCutoff, batchLimit); err == nil {
 		res.PrunedTempAuthKeys = int(tag.RowsAffected())
 	} else {
 		return res, err
@@ -499,10 +504,10 @@ func (s *PostgresStore) RunSafeHousekeepingBatch(ctx context.Context, now time.T
 		WHERE session_id IN (
 			SELECT session_id FROM user_sessions
 			WHERE revoked_at IS NOT NULL
-			   OR last_active_at < $1 - INTERVAL '30 days'
+			   OR last_active_at < $1
 			LIMIT $2
 		)
-	`, now, batchLimit); err == nil {
+	`, sessCutoff, batchLimit); err == nil {
 		res.PrunedUserSessions = int(tag.RowsAffected())
 	} else {
 		return res, err
@@ -513,10 +518,10 @@ func (s *PostgresStore) RunSafeHousekeepingBatch(ctx context.Context, now time.T
 		DELETE FROM watchdog_runs
 		WHERE id IN (
 			SELECT id FROM watchdog_runs
-			WHERE created_at < $1 - INTERVAL '14 days'
+			WHERE created_at < $1
 			LIMIT $2
 		)
-	`, now, batchLimit); err == nil {
+	`, wdCutoff, batchLimit); err == nil {
 		res.PrunedWatchdogRuns = int(tag.RowsAffected())
 	} else {
 		return res, err
