@@ -180,7 +180,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
 
   const shouldCollectWorkerReportBundles = bundleStatsVisualizerValue === '1' || bundleStatsValue === '1';
 
-  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.16';
+  const fdbAppVersion = env.FDB_APP_VERSION || process.env.FDB_APP_VERSION || '4.6.17';
   plugins.push({
     name: 'fdb-version-manifest',
     generateBundle() {
@@ -190,7 +190,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
         source: JSON.stringify({
           version: fdbAppVersion,
           buildTime: new Date().toISOString(),
-          changelog: 'v4.6.16：修复锁定码解锁保持登录态与来电隔离、聊天分组编辑保存修复、小程序短票据鉴权隔离、防撤回与权限边界加固及跨端共同群组同步',
+          changelog: 'v4.6.17：官方 Web A 动效与核心特性对齐（表情回应与发送特效、圆形短视频、媒体剧透、问答投票、语音转文字、SFU 多人群通话）、+721 条中文补齐及 59 项功能开关零绕过与多标签实时同步',
         }, null, 2),
       });
     },
