@@ -1,6 +1,7 @@
 // Dynamic Server Built-in + Public DB Animated Sticker Packs with Offline Local Fallback
 import type { ApiSticker, ApiStickerSet } from '../types';
 
+import { readSessionValue } from '../../util/passcode/sessionStore';
 import {
   getServerBaseUrl,
   invokeTauriNativeHttp,
@@ -571,7 +572,7 @@ function applyMappedStickerPacks(remotePacks: BackendStickerPack[], baseUrl: str
 function readStoredToken(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return (localStorage.getItem(STORAGE_TOKEN_KEY) || '').trim();
+    return (readSessionValue(STORAGE_TOKEN_KEY) || '').trim();
   } catch {
     return '';
   }

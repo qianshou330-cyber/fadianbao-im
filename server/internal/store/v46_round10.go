@@ -343,30 +343,51 @@ func (m *MemoryStore) CountMissingMTProtoMsgIDs(_ context.Context) (int, error) 
 			missing++
 		}
 	}
+	for storyID := range m.stories {
+		if m.mtprotoMsgGoToTG[storyID] == 0 {
+			missing++
+		}
+	}
 	return missing, nil
 }
 
 func (m *MemoryStore) ReindexMissingMTProtoMsgIDs(_ context.Context) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	missing := make([]*models.AuditMessage, 0)
+	type reindexItem struct {
+		id        string
+		createdAt time.Time
+		msg       *models.AuditMessage
+		story     *models.UserStory
+	}
+	missing := make([]reindexItem, 0)
 	for _, msg := range m.messages {
 		if m.mtprotoMsgGoToTG[msg.MessageID] == 0 {
-			missing = append(missing, msg)
+			missing = append(missing, reindexItem{id: msg.MessageID, createdAt: msg.CreatedAt, msg: msg})
+		}
+	}
+	for _, st := range m.stories {
+		if st != nil && m.mtprotoMsgGoToTG[st.StoryID] == 0 {
+			missing = append(missing, reindexItem{id: st.StoryID, createdAt: st.CreatedAt, story: st})
 		}
 	}
 	sort.Slice(missing, func(i, j int) bool {
-		if !missing[i].CreatedAt.Equal(missing[j].CreatedAt) {
-			return missing[i].CreatedAt.Before(missing[j].CreatedAt)
+		if !missing[i].createdAt.Equal(missing[j].createdAt) {
+			return missing[i].createdAt.Before(missing[j].createdAt)
 		}
-		return missing[i].MessageID < missing[j].MessageID
+		return missing[i].id < missing[j].id
 	})
-	for _, msg := range missing {
+	for _, it := range missing {
 		m.mtprotoNextMsgID++
 		id := m.mtprotoNextMsgID
-		m.mtprotoMsgGoToTG[msg.MessageID] = id
-		m.mtprotoMsgTGToGo[id] = msg.MessageID
-		msg.TGMsgID = id
+		m.mtprotoMsgGoToTG[it.id] = id
+		m.mtprotoMsgTGToGo[id] = it.id
+		if it.msg != nil {
+			it.msg.TGMsgID = id
+		}
+		if it.story != nil {
+			it.story.StoryIntID = id
+		}
 	}
 	return len(missing), nil
 }
@@ -1284,18 +1305,28 @@ func (s *PostgresStore) DeleteForumTopicHistory(ctx context.Context, groupID, to
 }
 
 func (s *PostgresStore) CountMissingMTProtoMsgIDs(ctx context.Context) (int, error) {
-	var cnt int
-	err := s.pool.QueryRow(ctx, `
+	var msgCnt, storyCnt int
+	if err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM message_audit_logs m
 		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = m.message_id
 		WHERE mi.message_id IS NULL
-	`).Scan(&cnt)
-	return cnt, err
+	`).Scan(&msgCnt); err != nil {
+		return 0, err
+	}
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM user_stories st
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = st.story_id
+		WHERE mi.message_id IS NULL
+	`).Scan(&storyCnt); err != nil {
+		return msgCnt, err
+	}
+	return msgCnt + storyCnt, nil
 }
 
 func (s *PostgresStore) ReindexMissingMTProtoMsgIDs(ctx context.Context) (int, error) {
-	tag, err := s.pool.Exec(ctx, `
+	tagMsg, err := s.pool.Exec(ctx, `
 		INSERT INTO mtproto_msg_ids (message_id)
 		SELECT m.message_id
 		FROM message_audit_logs m
@@ -1307,7 +1338,19 @@ func (s *PostgresStore) ReindexMissingMTProtoMsgIDs(ctx context.Context) (int, e
 	if err != nil {
 		return 0, err
 	}
-	return int(tag.RowsAffected()), nil
+	tagStory, err := s.pool.Exec(ctx, `
+		INSERT INTO mtproto_msg_ids (message_id)
+		SELECT st.story_id
+		FROM user_stories st
+		LEFT JOIN mtproto_msg_ids mi ON mi.message_id = st.story_id
+		WHERE mi.message_id IS NULL
+		ORDER BY st.created_at ASC, st.story_id ASC
+		ON CONFLICT (message_id) DO NOTHING
+	`)
+	if err != nil {
+		return int(tagMsg.RowsAffected()), err
+	}
+	return int(tagMsg.RowsAffected() + tagStory.RowsAffected()), nil
 }
 
 func (s *PostgresStore) UpdateGroupAvatarVideo(ctx context.Context, groupID, avatarURL, videoFileID string, videoStartTS float64, videoEmojiMarkup string) (*models.Group, error) {

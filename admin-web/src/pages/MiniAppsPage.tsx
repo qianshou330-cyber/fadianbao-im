@@ -40,6 +40,7 @@ import {
   safeHttpHref,
   UpsertMiniAppPayload,
 } from '../api';
+import ConfirmActionModal from '../components/ConfirmActionModal';
 
 const OPEN_MODE_LABELS: Record<string, string> = {
   inline_webview: '应用内打开',
@@ -164,6 +165,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
     meta?: { version?: number; sha256?: string; file_count?: number; size_bytes?: number; url?: string };
   } | null>(null);
   const [rollingBackVer, setRollingBackVer] = useState<number | null>(null);
+  const [pendingRollbackPkg, setPendingRollbackPkg] = useState<MiniAppPkgHistoryItem | null>(null);
   const pkgInputRef = useRef<HTMLInputElement | null>(null);
   const pkgSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -1330,7 +1332,7 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
                                   <button
                                     type="button"
                                     disabled={rollingBackVer !== null}
-                                    onClick={() => void handleRollbackPackage(pkg.version)}
+                                    onClick={() => setPendingRollbackPkg(pkg)}
                                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-500/40 text-amber-300 text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                   >
                                     <RotateCcw className={`w-3 h-3 ${isRolling ? 'animate-spin' : ''}`} />
@@ -1640,6 +1642,35 @@ export default function MiniAppsPage({ client }: { client: AdminApiClient }) {
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(pendingRollbackPkg)}
+        danger
+        loading={rollingBackVer !== null}
+        testId="confirm-miniapp-rollback-modal"
+        confirmTestId="confirm-miniapp-rollback-submit"
+        title="确认回滚生产小程序静态包？"
+        description={
+          pendingRollbackPkg
+            ? `确定将小程序「${editingItem?.title || form.title || '当前小程序'}」回滚至历史版本 v${pendingRollbackPkg.version} 吗？`
+            : ''
+        }
+        impactSummary={
+          pendingRollbackPkg
+            ? `回滚生效后，线上全部 Web / Android / iOS / Windows 客户端将立即加载 v${pendingRollbackPkg.version}（${pendingRollbackPkg.file_count} 文件 · ${formatBytes(pendingRollbackPkg.size_bytes)}）。`
+            : undefined
+        }
+        confirmText="确认回滚"
+        onCancel={() => {
+          if (rollingBackVer === null) setPendingRollbackPkg(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingRollbackPkg) return;
+          const ver = pendingRollbackPkg.version;
+          await handleRollbackPackage(ver);
+          setPendingRollbackPkg(null);
+        }}
+      />
     </div>
   );
 }

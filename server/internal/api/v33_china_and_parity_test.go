@@ -219,6 +219,7 @@ func TestV33ChinaNetworkAndOfficialParity(t *testing.T) {
 	}))
 	defer mockUpstream.Close()
 
+	srv.SetAllowLocalProxyTargetsForTest(true)
 	rrSetUp := reqJSON(http.MethodPatch, "/api/v1/admin/settings", adminTok, map[string]any{
 		"translate_api_url": mockUpstream.URL + "/v1/chat/completions",
 		"translate_api_key": "sk-secret-do-not-leak-12345",

@@ -262,6 +262,7 @@ func writeValidationErr(w http.ResponseWriter, code, detail string) {
 type miniAppWSTicketClaims struct {
 	UID       string `json:"uid"`
 	Role      string `json:"role"`
+	SessionID string `json:"sid,omitempty"`
 	MiniAppID int64  `json:"mini_app_id"`
 	Purpose   string `json:"purpose"`
 	Exp       int64  `json:"exp"`
@@ -272,7 +273,7 @@ func (s *Server) miniAppWSTicketSigningKey() []byte {
 	return []byte("fdb-miniapp-ws-ticket-v1:" + s.cfg.JWTSecret)
 }
 
-func (s *Server) signMiniAppWSTicket(uid, role string, miniAppID int64, ttl time.Duration) (string, int64, error) {
+func (s *Server) signMiniAppWSTicket(uid, role, sessionID string, miniAppID int64, ttl time.Duration) (string, int64, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
@@ -282,6 +283,7 @@ func (s *Server) signMiniAppWSTicket(uid, role string, miniAppID int64, ttl time
 	payloadJSON, err := json.Marshal(miniAppWSTicketClaims{
 		UID:       uid,
 		Role:      role,
+		SessionID: sessionID,
 		MiniAppID: miniAppID,
 		Purpose:   "miniapp_ws",
 		Exp:       exp,
@@ -355,7 +357,7 @@ func (s *Server) handleIssueMiniAppWSTicket(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusForbidden, "仅管理员可访问该小程序")
 		return
 	}
-	ticket, exp, err := s.signMiniAppWSTicket(claims.UID, claims.Role, app.ID, 5*time.Minute)
+	ticket, exp, err := s.signMiniAppWSTicket(claims.UID, claims.Role, claims.SessionID, app.ID, 5*time.Minute)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

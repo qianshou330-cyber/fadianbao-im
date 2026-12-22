@@ -312,7 +312,7 @@ func (s *Server) handleListPeerStories(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("pinned") == "1" {
 		stories, err = s.store.ListPinnedUserStories(r.Context(), peerID, claims.UID)
 	} else {
-		includeExpired := peerID == claims.UID || models.IsAdminRole(claims.Role)
+		includeExpired := r.URL.Query().Get("include_expired") == "1" && (peerID == claims.UID || models.IsAdminRole(claims.Role))
 		stories, err = s.store.ListUserStories(r.Context(), peerID, claims.UID, includeExpired)
 	}
 	if err != nil {
@@ -394,7 +394,7 @@ func (s *Server) canViewerUIDSeeStory(ctx context.Context, st *models.UserStory,
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(st.Privacy)) {
-	case "", "everybody":
+	case "", "everybody", "everyone":
 		return true
 	case "contacts":
 		return s.store.HasContact(ctx, st.UserUID, viewerUID) || inAllow
@@ -1020,7 +1020,7 @@ func (s *Server) canViewerSeeStoryREST(ctx context.Context, st *models.UserStory
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(st.Privacy)) {
-	case "", "everybody":
+	case "", "everybody", "everyone":
 		return true
 	case "contacts":
 		return s.store.HasContact(ctx, st.UserUID, claims.UID) || inAllow

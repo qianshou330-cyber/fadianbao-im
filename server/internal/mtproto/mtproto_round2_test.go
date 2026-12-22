@@ -429,7 +429,7 @@ func TestRound2SecurityIDORsAndAccessControl(t *testing.T) {
 		}
 		if _, err := api2.ChannelsDeleteHistory(ctx, &tg.ChannelsDeleteHistoryRequest{
 			Channel:     &tg.InputChannel{ChannelID: grpID, AccessHash: grpHash},
-			ForEveryone: false,
+			ForEveryone: true,
 		}); !tgerr.Is(err, "CHAT_ADMIN_REQUIRED") {
 			t.Fatalf("P0-2: non-admin test02 cleared group history! err=%v", err)
 		}

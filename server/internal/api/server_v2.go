@@ -602,7 +602,7 @@ func (s *Server) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusForbidden, "已过期的消息不允许转发")
 				return
 			}
-			if !s.canAccessChannel(r.Context(), claims, audit.ChannelID, audit.ChannelType) {
+			if !s.canAccessChannel(r.Context(), claims, audit.ChannelID, audit.ChannelType) || s.isMessageHiddenForViewer(r.Context(), claims, audit) {
 				writeErr(w, http.StatusForbidden, "无权转发该消息")
 				return
 			}
@@ -1504,12 +1504,16 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 	if req.MarkedUnread != nil {
 		pref.MarkedUnread = *req.MarkedUnread
 	}
+	var syncedTTL *int
 	if req.AutoDeleteTTLSec != nil {
 		ttl := *req.AutoDeleteTTLSec
 		if ttl < 0 {
 			ttl = 0
 		}
 		pref.AutoDeleteTTLSec = ttl
+		pref.HistoryTTLSec = ttl
+		v := ttl
+		syncedTTL = &v
 	}
 	if req.ProtectContent != nil {
 		pref.ProtectContent = *req.ProtectContent
@@ -1523,10 +1527,26 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 			ttl = 0
 		}
 		pref.HistoryTTLSec = ttl
+		pref.AutoDeleteTTLSec = ttl
+		v := ttl
+		syncedTTL = &v
 	}
 	if err := s.store.UpsertChannelPref(r.Context(), pref); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if wantsTTL && syncedTTL != nil {
+		if err := s.store.SetChannelThemeAndTTL(r.Context(), claims.UID, req.ChannelID, req.ChannelType, nil, syncedTTL); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if req.ChannelType == models.ChannelTypeGroup {
+			if grp, gErr := s.store.GetGroup(r.Context(), req.ChannelID); gErr == nil && grp != nil {
+				s.hydrateGroupMedia(grp)
+				s.broadcastGroupUpdated(r.Context(), grp)
+			}
+		}
+		s.emitSetChatTTLServiceMessage(r.Context(), claims, req.ChannelID, req.ChannelType, *syncedTTL)
 	}
 	if wantsProtect {
 		if req.ChannelType == models.ChannelTypeGroup {

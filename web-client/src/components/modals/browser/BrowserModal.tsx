@@ -450,7 +450,13 @@ const BrowserModal = ({
     const externalUrl = getMiniAppOriginalUrl(bot?.id || activeWebApp?.botId) || activeWebApp?.url;
     if (!externalUrl) return;
     handleContextMenuClose();
-    window.open(externalUrl, '_blank', 'noopener,noreferrer');
+    try {
+      const parsed = new URL(externalUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+    } catch {
+      // Reject malformed or non-HTTP(S) schemes (e.g. javascript:, data:)
+    }
   });
 
   const MoreMenuButton = useMemo(() => {

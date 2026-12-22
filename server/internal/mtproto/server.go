@@ -63,6 +63,8 @@ const (
 	defaultDHSemAcquireWait           = 2 * time.Second
 	authCacheTTL                      = 5 * time.Second
 	authCacheMaxEntries               = 8192
+	maxPtsCacheEntries                = 20000
+	pushWriteTimeout                  = 1500 * time.Millisecond
 	ossBackedUploadTTL                = 15 * time.Minute
 )
 
@@ -126,6 +128,7 @@ type Gateway struct {
 	ptsMu      sync.Mutex
 	userPts    map[string]*atomic.Int64 // uid -> monotonic personal pts
 	channelPts map[string]*atomic.Int64 // groupID -> monotonic channel pts
+	ptsLoading map[string]chan struct{} // scopeKey -> per-scope singleflight while seeding from DB outside ptsMu
 
 	recentSentMu     sync.Mutex
 	recentSentBySess map[string]recentOrigin // msgID -> originating MTProto sessionKey + assigned channelPts
@@ -177,11 +180,15 @@ type Gateway struct {
 
 	// v4.6 (Round 10): Persistent PTS pruning counter, serialized per-channel bridge workers,
 	// and 5-minute (uid, random_id) send idempotency cache.
-	bridgeShards   [ptsBridgeShardCount]chan func()
-	randIDMu       sync.Mutex
-	randIDCache    map[string]randIDCacheEntry
-	randIDInFlight map[string]*randIDFlight
-	ptsWrites      atomic.Int64
+	bridgeMu        sync.RWMutex
+	bridgeShards    [ptsBridgeShardCount]chan func()
+	bridgeCloseOnce sync.Once
+	bridgeClosed    atomic.Bool
+	bridgeWG        sync.WaitGroup
+	randIDMu        sync.Mutex
+	randIDCache     map[string]randIDCacheEntry
+	randIDInFlight  map[string]*randIDFlight
+	ptsWrites       atomic.Int64
 
 	// v4.6.3 (Round 12): short-TTL per-user privacy map cache avoiding 14x redundant SQL queries on startup
 	privacyCacheMu sync.RWMutex
@@ -661,6 +668,7 @@ func NewGateway(cfg config.Config, st store.Store, hub *wshub.Hub, apiSrv *api.S
 		unknownAuthKeyNeg:  newUnknownAuthKeyNegCache(unknownAuthKeyNegCacheMax, unknownAuthKeyNegCacheTTL),
 		userPts:            make(map[string]*atomic.Int64),
 		channelPts:         make(map[string]*atomic.Int64),
+		ptsLoading:         make(map[string]chan struct{}),
 		recentSentBySess:   make(map[string]recentOrigin),
 		dbStickerByDocID:   make(map[int64]dbStickerRef),
 		dbStickerBySetID:   make(map[int64]models.StickerPack),
@@ -898,16 +906,57 @@ func (g *Gateway) groupMemberUIDs(ctx context.Context, groupID string, fallback 
 	return fallback
 }
 
-func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
-	g.ptsMu.Lock()
-	defer g.ptsMu.Unlock()
-	c, ok := g.userPts[uid]
-	if !ok {
-		c = &atomic.Int64{}
-		c.Store(g.seedScopePts(userPtsScope(uid)))
-		g.userPts[uid] = c
+func (g *Gateway) getOrLoadPtsCounter(target map[string]*atomic.Int64, key, scopeKey string) *atomic.Int64 {
+	for {
+		g.ptsMu.Lock()
+		if c, ok := target[key]; ok {
+			g.ptsMu.Unlock()
+			return c
+		}
+		if g.ptsLoading == nil {
+			g.ptsLoading = make(map[string]chan struct{})
+		}
+		if waitCh, loading := g.ptsLoading[scopeKey]; loading {
+			g.ptsMu.Unlock()
+			<-waitCh
+			continue
+		}
+		done := make(chan struct{})
+		g.ptsLoading[scopeKey] = done
+		g.ptsMu.Unlock()
+
+		// Seed from persistent DB OUTSIDE global ptsMu so slow DB queries never stall other scopes.
+		seed := g.seedScopePts(scopeKey)
+
+		g.ptsMu.Lock()
+		delete(g.ptsLoading, scopeKey)
+		close(done)
+		if c, ok := target[key]; ok {
+			g.ptsMu.Unlock()
+			return c
+		}
+		if len(target) >= maxPtsCacheEntries {
+			// Evict ~25% of cached entries; DB mtproto_pts_state remains authoritative on next reload.
+			evictTarget := maxPtsCacheEntries / 4
+			evicted := 0
+			for k := range target {
+				delete(target, k)
+				evicted++
+				if evicted >= evictTarget {
+					break
+				}
+			}
+		}
+		c := &atomic.Int64{}
+		c.Store(seed)
+		target[key] = c
+		g.ptsMu.Unlock()
+		return c
 	}
-	return c
+}
+
+func (g *Gateway) getUserPtsCounter(uid string) *atomic.Int64 {
+	return g.getOrLoadPtsCounter(g.userPts, uid, userPtsScope(uid))
 }
 
 func (g *Gateway) currentUserPts(uid string) int {
@@ -926,15 +975,7 @@ func (g *Gateway) addUserPts(uid string, delta int) int {
 }
 
 func (g *Gateway) getChannelPtsCounter(gid string) *atomic.Int64 {
-	g.ptsMu.Lock()
-	defer g.ptsMu.Unlock()
-	c, ok := g.channelPts[gid]
-	if !ok {
-		c = &atomic.Int64{}
-		c.Store(g.seedScopePts(channelPtsScope(gid)))
-		g.channelPts[gid] = c
-	}
-	return c
+	return g.getOrLoadPtsCounter(g.channelPts, gid, channelPtsScope(gid))
 }
 
 func (g *Gateway) currentChannelPts(gid string) int {

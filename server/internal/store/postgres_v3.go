@@ -98,9 +98,11 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSess
 		now := time.Now().UTC()
 		sess.ConfirmedAt = &now
 	}
+	isAux := models.IsAuxiliarySession(*sess)
+	sess.IsAuxiliary = isAux
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO user_sessions (session_id, uid, device_name, platform, system_version, app_version, ip_addr, user_agent, perm_auth_key_id, unconfirmed, confirmed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO user_sessions (session_id, uid, device_name, platform, system_version, app_version, ip_addr, user_agent, perm_auth_key_id, is_auxiliary, unconfirmed, confirmed_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (session_id) DO UPDATE SET
 			device_name = CASE WHEN EXCLUDED.device_name <> '' THEN EXCLUDED.device_name ELSE user_sessions.device_name END,
 			platform = CASE WHEN EXCLUDED.platform <> '' THEN EXCLUDED.platform ELSE user_sessions.platform END,
@@ -108,23 +110,25 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSess
 			app_version = CASE WHEN EXCLUDED.app_version <> '' THEN EXCLUDED.app_version ELSE user_sessions.app_version END,
 			ip_addr = CASE WHEN EXCLUDED.ip_addr <> '' THEN EXCLUDED.ip_addr ELSE user_sessions.ip_addr END,
 			perm_auth_key_id = CASE WHEN EXCLUDED.perm_auth_key_id <> 0 THEN EXCLUDED.perm_auth_key_id ELSE user_sessions.perm_auth_key_id END,
+			is_auxiliary = EXCLUDED.is_auxiliary,
 			unconfirmed = CASE WHEN user_sessions.confirmed_at IS NOT NULL THEN FALSE ELSE EXCLUDED.unconfirmed END,
 			confirmed_at = COALESCE(user_sessions.confirmed_at, EXCLUDED.confirmed_at),
 			last_active_at = NOW(),
 			revoked_at = NULL
-	`, sess.SessionID, sess.UID, sess.DeviceName, sess.Platform, sess.SystemVersion, sess.AppVersion, sess.IPAddr, sess.UserAgent, sess.PermAuthKeyID, sess.Unconfirmed, sess.ConfirmedAt)
+	`, sess.SessionID, sess.UID, sess.DeviceName, sess.Platform, sess.SystemVersion, sess.AppVersion, sess.IPAddr, sess.UserAgent, sess.PermAuthKeyID, isAux, sess.Unconfirmed, sess.ConfirmedAt)
 	if err != nil {
 		return err
 	}
 	if sess.UID != "" {
-		// Round 11 (P0-6): NEVER evict confirmed sessions! Strictly restrict eviction to unconfirmed=TRUE AND confirmed_at IS NULL.
+		// Round 11 (P0-6) + Round 25 (R25-SRV-08): NEVER evict confirmed sessions!
+		// Strictly restrict eviction to unconfirmed=TRUE AND confirmed_at IS NULL, tightened to OFFSET 10.
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE user_sessions SET revoked_at = NOW()
 			WHERE unconfirmed = TRUE AND confirmed_at IS NULL AND session_id <> $2 AND session_id IN (
 				SELECT session_id FROM user_sessions
 				WHERE uid = $1 AND revoked_at IS NULL AND unconfirmed = TRUE AND confirmed_at IS NULL
 				ORDER BY (session_id = $2) DESC, last_active_at DESC, created_at DESC
-				OFFSET 50
+				OFFSET 10
 			)
 		`, sess.UID, sess.SessionID)
 	}
@@ -134,7 +138,7 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess *models.UserSess
 func (s *PostgresStore) ListSessions(ctx context.Context, uid string) ([]models.UserSession, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT session_id, uid, device_name, platform, COALESCE(system_version, ''), COALESCE(app_version, ''), ip_addr, user_agent,
-		       COALESCE(perm_auth_key_id, 0), COALESCE(unconfirmed, FALSE), confirmed_at, created_at, last_active_at, revoked_at
+		       COALESCE(perm_auth_key_id, 0), COALESCE(is_auxiliary, FALSE), COALESCE(unconfirmed, FALSE), confirmed_at, created_at, last_active_at, revoked_at
 		FROM user_sessions
 		WHERE uid = $1 AND revoked_at IS NULL AND last_active_at >= NOW() - INTERVAL '365 days'
 		ORDER BY last_active_at DESC
@@ -148,7 +152,7 @@ func (s *PostgresStore) ListSessions(ctx context.Context, uid string) ([]models.
 		var item models.UserSession
 		if err := rows.Scan(
 			&item.SessionID, &item.UID, &item.DeviceName, &item.Platform, &item.SystemVersion, &item.AppVersion,
-			&item.IPAddr, &item.UserAgent, &item.PermAuthKeyID, &item.Unconfirmed, &item.ConfirmedAt,
+			&item.IPAddr, &item.UserAgent, &item.PermAuthKeyID, &item.IsAuxiliary, &item.Unconfirmed, &item.ConfirmedAt,
 			&item.CreatedAt, &item.LastActiveAt, &item.RevokedAt,
 		); err != nil {
 			return nil, err

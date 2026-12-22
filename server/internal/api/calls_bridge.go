@@ -321,6 +321,9 @@ func (b *apiFallbackCallBridge) RequestCall(ctx context.Context, callerUID, call
 		if b.s.store.IsBlocked(ctx, calleeUID, callerUID) || b.s.store.IsBlocked(ctx, callerUID, calleeUID) {
 			return nil, ErrCallForbidden
 		}
+		if !b.s.canCallTargetByPrivacy(ctx, callerUID, callerRole, target) {
+			return nil, ErrCallForbidden
+		}
 	}
 	b.mu.Lock()
 	for _, existing := range b.calls {

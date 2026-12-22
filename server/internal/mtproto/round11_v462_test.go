@@ -191,7 +191,7 @@ func TestRound11V462PtsPaginationBrandingLangpackAndEmojiGroups(t *testing.T) {
 	}
 	// Check sanitization helper directly for raw Android emulator string
 	andAPI, andApp, andVer, andDev := resolveAuthorizationBranding(2040, "android", "unknownAndroid SDK built for x86_64", "4.5.0")
-	if andAPI != 21724 || andApp != "发电报 Android" || andVer != "4.6.15" || andDev != "Android 设备" {
+	if andAPI != 21724 || andApp != "发电报 Android" || andVer != "4.6.16" || andDev != "Android 设备" {
 		t.Fatalf("unexpected Android branding: api=%d app=%q ver=%q dev=%q", andAPI, andApp, andVer, andDev)
 	}
 	// Find primaryHash from sSecond's view

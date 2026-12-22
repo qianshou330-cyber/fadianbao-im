@@ -164,7 +164,7 @@ export default function InspectorPage({
   const [jobs, setJobs] = useState<InspectorRepairJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<'open' | 'verified_fixed' | 'resolved' | 'all'>('open');
+  const [statusFilter, setStatusFilter] = useState<'open' | 'verified_fixed' | 'resolved' | 'ignored' | 'all'>('open');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'P0' | 'P1' | 'P2'>('all');
   const [query, setQuery] = useState('');
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -273,19 +273,19 @@ export default function InspectorPage({
 
   const handleUpdateFindingStatus = async (
     finding: InspectorFinding,
-    nextStatus: 'resolved' | 'ignored',
+    nextStatus: 'resolved' | 'ignored' | 'open',
   ) => {
     if (updatingFindingId !== null) return;
     setUpdatingFindingId(finding.id);
     try {
       await client.updateInspectorFindingStatus(finding.id, nextStatus);
       await loadAll(true);
-      showToast(
-        'ok',
-        nextStatus === 'resolved'
-          ? `已将「${finding.title}」标记为已处理，巡检横幅与统计已实时更新`
-          : `已忽略「${finding.title}」，巡检横幅与统计已实时更新`,
-      );
+      const msg = nextStatus === 'resolved'
+        ? `已将「${finding.title}」标记为已处理，巡检横幅与统计已实时更新`
+        : nextStatus === 'ignored'
+          ? `已忽略「${finding.title}」，巡检横幅与统计已实时更新`
+          : `已重新打开「${finding.title}」，该异常已回到待处理异常清单`;
+      showToast('ok', msg);
     } catch (err) {
       showToast('err', `更新异常状态失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
@@ -661,6 +661,7 @@ export default function InspectorPage({
                 { k: 'open', label: '待处理异常' },
                 { k: 'verified_fixed', label: '已复验转绿' },
                 { k: 'resolved', label: '已人工处理' },
+                { k: 'ignored', label: '已忽略' },
                 { k: 'all', label: '全部记录' },
               ] as const
             ).map((opt) => (
@@ -819,6 +820,18 @@ export default function InspectorPage({
                                   忽略
                                 </button>
                               </>
+                            )}
+                            {(finding.status === 'resolved' || finding.status === 'ignored') && (
+                              <button
+                                type="button"
+                                data-testid={`inspector-finding-reopen-${finding.id}`}
+                                disabled={updatingFindingId !== null}
+                                onClick={() => void handleUpdateFindingStatus(finding, 'open')}
+                                className="px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/35 text-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isUpdatingThis ? 'animate-spin' : ''}`} />
+                                {isUpdatingThis ? '处理中…' : '重新打开'}
+                              </button>
                             )}
                             <button
                               type="button"

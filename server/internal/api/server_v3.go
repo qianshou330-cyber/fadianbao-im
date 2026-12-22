@@ -991,40 +991,80 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	sessions, err := s.store.ListSessions(r.Context(), claims.UID)
+	rawSessions, err := s.store.ListSessions(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for i := range sessions {
-		sessions[i].IPAddr = maskedSessionIPDisplay
+	now := time.Now().UTC()
+	staleCutoff := now.Add(-30 * 24 * time.Hour)
+	unconfCutoff := now.Add(-24 * time.Hour)
+	auxCutoff := now.Add(-1 * time.Hour)
+	filtered := make([]models.UserSession, 0, len(rawSessions))
+	var toRevoke []string
+	for _, sess := range rawSessions {
+		if sess.RevokedAt != nil {
+			continue
+		}
+		lastAct := sess.LastActiveAt
+		if lastAct.IsZero() {
+			lastAct = sess.CreatedAt
+		}
+		if models.IsAuxiliarySession(sess) {
+			if !lastAct.IsZero() && lastAct.Before(auxCutoff) {
+				toRevoke = append(toRevoke, sess.SessionID)
+			}
+			continue
+		}
+		if models.IsHistoricalAuxiliarySession(sess) && !lastAct.IsZero() && lastAct.Before(auxCutoff) {
+			toRevoke = append(toRevoke, sess.SessionID)
+			continue
+		}
+		if (!lastAct.IsZero() && lastAct.Before(staleCutoff)) || (sess.Unconfirmed && !sess.CreatedAt.IsZero() && sess.CreatedAt.Before(unconfCutoff)) {
+			toRevoke = append(toRevoke, sess.SessionID)
+			continue
+		}
+		sess.IPAddr = maskedSessionIPDisplay
+		filtered = append(filtered, sess)
+	}
+	if len(toRevoke) > 0 {
+		uidCopy := claims.UID
+		go func(sids []string) {
+			pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for _, sid := range sids {
+				_ = s.store.RevokeSession(pctx, uidCopy, sid)
+			}
+		}(toRevoke)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"current_session_id": claims.SessionID,
-		"sessions":           sessions,
+		"sessions":           filtered,
 	})
 }
 
 func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if claims == nil || strings.TrimSpace(claims.SessionID) == "" {
+		writeErr(w, http.StatusForbidden, "当前登录令牌缺少会话绑定，请重新登录后操作")
+		return
+	}
 	sid := strings.TrimSpace(chi.URLParam(r, "sessionID"))
 	targetSess, tErr := s.store.GetSessionByID(r.Context(), sid)
 	if tErr != nil || targetSess == nil || targetSess.UID != claims.UID || targetSess.RevokedAt != nil {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
-	// P0-6: An unconfirmed (or missing/unverified) session may NEVER kick confirmed or older devices.
-	if claims.SessionID != "" && sid != claims.SessionID {
-		callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
-		if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil {
-			writeErr(w, http.StatusForbidden, "当前会话状态无效，无法注销其他设备")
+	// P0-6 + R25-SRV-09: Fail-closed — verify caller session exists and unconfirmed sessions NEVER kick confirmed/older devices.
+	callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+	if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil {
+		writeErr(w, http.StatusForbidden, "当前会话状态无效，无法注销设备")
+		return
+	}
+	if sid != claims.SessionID && callerSess.Unconfirmed {
+		if !targetSess.Unconfirmed || targetSess.ConfirmedAt != nil || targetSess.CreatedAt.Before(callerSess.CreatedAt) {
+			writeErr(w, http.StatusForbidden, "未确认的新设备无权注销已确认或更早登录的设备")
 			return
-		}
-		if callerSess.Unconfirmed {
-			if !targetSess.Unconfirmed || targetSess.ConfirmedAt != nil || targetSess.CreatedAt.Before(callerSess.CreatedAt) {
-				writeErr(w, http.StatusForbidden, "未确认的新设备无权注销已确认或更早登录的设备")
-				return
-			}
 		}
 	}
 	permKeyID := targetSess.PermAuthKeyID
@@ -1044,13 +1084,10 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
-	// P0-6: An unconfirmed (or missing/unverified) session cannot terminate all other (older/confirmed) devices.
-	if claims.SessionID != "" {
-		callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
-		if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil || callerSess.Unconfirmed {
-			writeErr(w, http.StatusForbidden, "未确认的新设备无权注销其他已登录设备，请先在旧设备确认")
-			return
-		}
+	// P0-6 + R25-SRV-09: Fail-closed — require non-empty confirmed session before terminating all other devices.
+	if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "未确认的新设备无权注销其他已登录设备，请先在旧设备确认"); code != 0 {
+		writeErr(w, code, errMsg)
+		return
 	}
 	if err := s.store.RevokeOtherSessions(r.Context(), claims.UID, claims.SessionID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1332,9 +1369,6 @@ func (s *Server) handleRemoveChannelPin(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
-	if !s.requireFeature(w, r, "allow_auto_delete") {
-		return
-	}
 	claims := getClaims(r.Context())
 	var req struct {
 		ChannelID        string `json:"channel_id"`
@@ -1344,6 +1378,9 @@ func (s *Server) handleSetAutoDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.AutoDeleteTTLSec > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
 		return
 	}
 	req.ChannelID = strings.TrimSpace(req.ChannelID)
@@ -2200,6 +2237,15 @@ func (s *Server) handleCreateForumTopic(w http.ResponseWriter, r *http.Request) 
 	if !s.requireGroupMember(w, r, gid) {
 		return
 	}
+	grp, gErr := s.store.GetGroup(r.Context(), gid)
+	if gErr != nil || grp == nil {
+		writeErr(w, http.StatusNotFound, "群组不存在")
+		return
+	}
+	if code, errMsg := s.checkGroupSendRestrictions(r.Context(), claims, grp, models.MsgTypeText, false, false); code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
 	var req struct {
 		Title     string `json:"title"`
 		IconEmoji string `json:"icon_emoji"`
@@ -2387,15 +2433,33 @@ func (s *Server) handleAddChannelComment(w http.ResponseWriter, r *http.Request)
 	if !s.requireGroupMember(w, r, chID) {
 		return
 	}
-	if postMsg, err := s.store.GetMessageByID(r.Context(), postID); err == nil && postMsg != nil && postMsg.ChannelID != "" && postMsg.ChannelID != chID {
+	grp, gErr := s.store.GetGroup(r.Context(), chID)
+	if gErr != nil || grp == nil {
+		writeErr(w, http.StatusNotFound, "频道或群组不存在")
+		return
+	}
+	if code, errMsg := s.checkGroupSendRestrictionsEx(r.Context(), claims, grp, models.MsgTypeText, false, true, true); code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
+	postMsg, err := s.store.GetMessageByID(r.Context(), postID)
+	if err != nil || postMsg == nil {
+		writeErr(w, http.StatusNotFound, "帖子不存在")
+		return
+	}
+	if postMsg.ChannelID != chID {
 		writeErr(w, http.StatusForbidden, "帖子不属于指定频道")
 		return
 	}
 	var req struct {
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
 		writeErr(w, http.StatusBadRequest, "评论内容不能为空")
+		return
+	}
+	if code, msg := ValidateMessageLength(req.Text, false); code != "" {
+		writeValidationErr(w, code, msg)
 		return
 	}
 	u, _ := s.store.GetUserByUID(r.Context(), claims.UID)

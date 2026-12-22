@@ -62,33 +62,69 @@ type AuthCodeResult struct {
 }
 
 type smsCodeEntry struct {
-	Code      string
-	Scene     string
-	Channel   string // "app" | "sms"
-	SentAt    time.Time
-	ExpiresAt time.Time
-	Attempts  int
-	InFlight  bool
+	Code          string
+	PhoneCodeHash string
+	Scene         string
+	Channel       string // "app" | "sms"
+	SentAt        time.Time
+	ExpiresAt     time.Time
+	Attempts      int
+	InFlight      bool
 }
 
 type SMSManager struct {
-	mu         sync.Mutex
-	codes      map[string]*smsCodeEntry
-	phoneDaily map[string][]time.Time
-	ipHourly   map[string][]time.Time
-	logs       []SMSLogEntry
-	httpClient *http.Client
-	nowFn      func() time.Time
+	mu           sync.Mutex
+	codes        map[string]*smsCodeEntry
+	phoneDaily   map[string][]time.Time
+	ipHourly     map[string][]time.Time
+	cancelIPHits map[string][]time.Time
+	logs         []SMSLogEntry
+	httpClient   *http.Client
+	allowLocalFn func() bool
+	nowFn        func() time.Time
 }
 
 func newSMSManager() *SMSManager {
-	return &SMSManager{
-		codes:      make(map[string]*smsCodeEntry),
-		phoneDaily: make(map[string][]time.Time),
-		ipHourly:   make(map[string][]time.Time),
-		logs:       make([]SMSLogEntry, 0, 32),
-		httpClient: &http.Client{Timeout: 15 * time.Second},
-		nowFn:      time.Now,
+	m := &SMSManager{
+		codes:        make(map[string]*smsCodeEntry),
+		phoneDaily:   make(map[string][]time.Time),
+		ipHourly:     make(map[string][]time.Time),
+		cancelIPHits: make(map[string][]time.Time),
+		logs:         make([]SMSLogEntry, 0, 32),
+		nowFn:        time.Now,
+	}
+	m.configureSSRFTransport(defaultSafeDialContext, nil)
+	return m
+}
+
+func (m *SMSManager) configureSSRFTransport(dialFn translateDialFunc, allowLocalFn func() bool) {
+	if dialFn == nil {
+		dialFn = defaultSafeDialContext
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.allowLocalFn = allowLocalFn
+	m.httpClient = &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			DialContext:           dialFn,
+			ResponseHeaderTimeout: 15 * time.Second,
+			DisableKeepAlives:     true,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("disallowed redirect scheme")
+			}
+			allowLocal := allowLocalFn != nil && allowLocalFn()
+			if !allowLocal && isSSRFBlockedHostname(req.URL.Hostname()) {
+				return errProxySSRFBlocked
+			}
+			return nil
+		},
 	}
 }
 
@@ -394,12 +430,27 @@ func pruneTimeWindow(list []time.Time, cutoff time.Time) []time.Time {
 }
 
 func (m *SMSManager) postForm(ctx context.Context, targetURL string, form url.Values) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(form.Encode()))
+	parsed, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("invalid sms gateway url")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("sms gateway url must use http or https")
+	}
+	m.mu.Lock()
+	allowLocal := m.allowLocalFn != nil && m.allowLocalFn()
+	client := m.httpClient
+	m.mu.Unlock()
+	if !allowLocal && isSSRFBlockedHostname(parsed.Hostname()) {
+		return nil, errProxySSRFBlocked
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := m.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +511,7 @@ func IsSMSRegisterRequired(settings models.SystemSettings, cfg config.Config) bo
 }
 
 // hasActiveLoggedInDevice reports whether uid has at least one active WebSocket, MTProto,
-// recently active (<=30 days) session row, or bound MTProto auth key capable of receiving 777000 login codes.
+// recently active (<=30 days) primary session row, or bound MTProto auth key capable of receiving 777000 login codes.
 func (s *Server) hasActiveLoggedInDevice(ctx context.Context, uid string) bool {
 	if uid == "" {
 		return false
@@ -474,10 +525,12 @@ func (s *Server) hasActiveLoggedInDevice(ctx context.Context, uid string) bool {
 	if s.store != nil {
 		recencyCutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
 		if sessions, err := s.store.ListSessions(ctx, uid); err == nil {
+			primaryCount := 0
 			for _, sess := range sessions {
-				if sess.RevokedAt != nil {
+				if sess.RevokedAt != nil || models.IsAuxiliarySession(sess) {
 					continue
 				}
+				primaryCount++
 				lastAct := sess.LastActiveAt
 				if lastAct.IsZero() {
 					lastAct = sess.CreatedAt
@@ -486,8 +539,8 @@ func (s *Server) hasActiveLoggedInDevice(ctx context.Context, uid string) bool {
 					return true
 				}
 			}
-			// If sessions exist in DB and ALL of them are older than 30 days (or revoked), do not hijack SMS!
-			if len(sessions) > 0 {
+			// If primary sessions exist in DB and ALL of them are older than 30 days (or revoked), do not hijack SMS!
+			if primaryCount > 0 {
 				return false
 			}
 		}
@@ -514,7 +567,66 @@ func (s *Server) GetStoredOTPChannel(rawPhone string) string {
 	return entry.Channel
 }
 
-// CancelAuthCode invalidates any pending login OTP for rawPhone (MTProto auth.cancelCode).
+// BindAuthCodeHash binds the server-issued PhoneCodeHash to the pending OTP for rawPhone (R25-SRV-10).
+func (s *Server) BindAuthCodeHash(rawPhone, phoneCodeHash string) {
+	phone, ok := NormalizeChinaPhone(rawPhone)
+	if !ok || s.sms == nil || strings.TrimSpace(phoneCodeHash) == "" {
+		return
+	}
+	s.sms.mu.Lock()
+	defer s.sms.mu.Unlock()
+	if entry, exists := s.sms.codes[phone]; exists && entry != nil {
+		entry.PhoneCodeHash = strings.TrimSpace(phoneCodeHash)
+	}
+}
+
+// CancelAuthCodeWithHash invalidates a pending login OTP ONLY when phoneCodeHash matches the bound
+// PhoneCodeHash in constant time and the caller IP/session is within rate limits (R25-SRV-10).
+func (s *Server) CancelAuthCodeWithHash(rawPhone, phoneCodeHash, rateKey string) (canceled bool, rateLimited bool) {
+	if s.sms == nil {
+		return false, false
+	}
+	now := s.sms.now()
+	rk := strings.TrimSpace(rateKey)
+	if rk == "" {
+		rk = "unknown"
+	}
+	s.sms.mu.Lock()
+	defer s.sms.mu.Unlock()
+	if s.sms.cancelIPHits == nil {
+		s.sms.cancelIPHits = make(map[string][]time.Time)
+	}
+	hits := pruneTimeWindow(s.sms.cancelIPHits[rk], now.Add(-time.Minute))
+	if len(hits) >= 20 {
+		s.sms.cancelIPHits[rk] = hits
+		return false, true
+	}
+	s.sms.cancelIPHits[rk] = append(hits, now)
+	if len(s.sms.cancelIPHits) > smsMaxTrackedKeys {
+		for k, v := range s.sms.cancelIPHits {
+			if len(pruneTimeWindow(v, now.Add(-time.Minute))) == 0 {
+				delete(s.sms.cancelIPHits, k)
+			}
+		}
+	}
+
+	phone, ok := NormalizeChinaPhone(rawPhone)
+	hash := strings.TrimSpace(phoneCodeHash)
+	if !ok || hash == "" {
+		return false, false
+	}
+	entry, exists := s.sms.codes[phone]
+	if !exists || entry == nil || entry.PhoneCodeHash == "" {
+		return false, false
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.PhoneCodeHash), []byte(hash)) != 1 {
+		return false, false
+	}
+	delete(s.sms.codes, phone)
+	return true, false
+}
+
+// CancelAuthCode invalidates any pending login OTP for rawPhone (internal/test helper).
 func (s *Server) CancelAuthCode(rawPhone string) {
 	if phone, ok := NormalizeChinaPhone(rawPhone); ok && s.sms != nil {
 		s.sms.mu.Lock()

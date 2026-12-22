@@ -236,6 +236,8 @@ interface PendingPresetConfirm {
 }
 
 function clampStoryInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (val === '' || val === null || val === undefined) return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(num)));
@@ -257,9 +259,9 @@ export default function FeatureFlagsPage({
   const [translateUrl, setTranslateUrl] = useState('');
   const [translateKey, setTranslateKey] = useState('');
   const [translateModel, setTranslateModel] = useState('');
-  const [storyDailyLimit, setStoryDailyLimit] = useState(5);
-  const [storyMaxVideoSec, setStoryMaxVideoSec] = useState(30);
-  const [storyArchiveRetentionDays, setStoryArchiveRetentionDays] = useState(30);
+  const [storyDailyLimit, setStoryDailyLimit] = useState('5');
+  const [storyMaxVideoSec, setStoryMaxVideoSec] = useState('30');
+  const [storyArchiveRetentionDays, setStoryArchiveRetentionDays] = useState('30');
   const [storyDefaultNoforwards, setStoryDefaultNoforwards] = useState(true);
   const [savingStoryPolicy, setSavingStoryPolicy] = useState(false);
   const [activeUserCount, setActiveUserCount] = useState<number | null>(null);
@@ -292,9 +294,9 @@ export default function FeatureFlagsPage({
   }, []);
 
   const syncStoryPolicyFromSettings = (s?: SystemSettings | null) => {
-    setStoryDailyLimit(clampStoryInt(s?.story_daily_limit, 5, 1, 50));
-    setStoryMaxVideoSec(clampStoryInt(s?.story_max_video_sec, 30, 5, 120));
-    setStoryArchiveRetentionDays(clampStoryInt(s?.story_archive_retention_days, 30, 1, 365));
+    setStoryDailyLimit(String(clampStoryInt(s?.story_daily_limit, 5, 1, 50)));
+    setStoryMaxVideoSec(String(clampStoryInt(s?.story_max_video_sec, 30, 5, 120)));
+    setStoryArchiveRetentionDays(String(clampStoryInt(s?.story_archive_retention_days, 30, 1, 365)));
     setStoryDefaultNoforwards(s?.story_default_noforwards !== false);
   };
 
@@ -1116,7 +1118,8 @@ export default function FeatureFlagsPage({
               min={1}
               max={50}
               value={storyDailyLimit}
-              onChange={(e) => setStoryDailyLimit(clampStoryInt(e.target.value, 5, 1, 50))}
+              onChange={(e) => setStoryDailyLimit(e.target.value)}
+              onBlur={() => setStoryDailyLimit(String(clampStoryInt(storyDailyLimit, 5, 1, 50)))}
               className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
             />
             <div className="text-[11px] text-slate-500">默认 5 条/人/天，可调范围 1–50</div>
@@ -1132,7 +1135,8 @@ export default function FeatureFlagsPage({
               min={5}
               max={120}
               value={storyMaxVideoSec}
-              onChange={(e) => setStoryMaxVideoSec(clampStoryInt(e.target.value, 30, 5, 120))}
+              onChange={(e) => setStoryMaxVideoSec(e.target.value)}
+              onBlur={() => setStoryMaxVideoSec(String(clampStoryInt(storyMaxVideoSec, 30, 5, 120)))}
               className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
             />
             <div className="text-[11px] text-slate-500">默认 30 秒，可调范围 5–120 秒</div>
@@ -1148,7 +1152,8 @@ export default function FeatureFlagsPage({
               min={1}
               max={365}
               value={storyArchiveRetentionDays}
-              onChange={(e) => setStoryArchiveRetentionDays(clampStoryInt(e.target.value, 30, 1, 365))}
+              onChange={(e) => setStoryArchiveRetentionDays(e.target.value)}
+              onBlur={() => setStoryArchiveRetentionDays(String(clampStoryInt(storyArchiveRetentionDays, 30, 1, 365)))}
               className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
             />
             <div className="text-[11px] text-amber-300/90">默认 30 天（1–365）；已置顶资料页动态不受自动清理影响</div>

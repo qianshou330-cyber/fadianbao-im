@@ -228,12 +228,14 @@ func (g *Gateway) pushUpdatesToUsers(targetUIDs []string, exclude sessionKey, bu
 		primaryDC := g.connDC(sessions[0])
 		sessCtx := withSessionDC(ctx, primaryDC)
 		upd := buildForUser(sessCtx, uid)
+		unlock()
 		if upd != nil {
 			for _, sess := range sessions {
-				_ = g.sendEncrypted(withSessionDC(ctx, g.connDC(sess)), sess, proto.MessageFromServer, true, upd)
+				wctx, wcancel := context.WithTimeout(withSessionDC(ctx, g.connDC(sess)), pushWriteTimeout)
+				_ = g.sendEncrypted(wctx, sess, proto.MessageFromServer, true, upd)
+				wcancel()
 			}
 		}
-		unlock()
 	}
 }
 
@@ -288,7 +290,9 @@ func (g *Gateway) pushDMUpdatesSerialized(
 		upd := allocateAndBuild(sessCtx, uid, len(sessions) > 0)
 		if upd != nil && len(sessions) > 0 {
 			for _, sess := range sessions {
-				_ = g.sendEncrypted(withSessionDC(ctx, g.connDC(sess)), sess, proto.MessageFromServer, true, upd)
+				wctx, wcancel := context.WithTimeout(withSessionDC(ctx, g.connDC(sess)), pushWriteTimeout)
+				_ = g.sendEncrypted(wctx, sess, proto.MessageFromServer, true, upd)
+				wcancel()
 			}
 		}
 		unlock()
@@ -459,12 +463,17 @@ func (g *Gateway) onHubEvent(uids []string, evt wshub.Event) {
 }
 
 func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
-	// Offline users need pts_log persisted for all PTS-bearing events so getDifference replays cleanly on reconnect!
+	// Offline users need pts_log persisted for all PTS-bearing events so getDifference replays cleanly on reconnect,
+	// and media ACL invalidation events must always run even when no live MTProto session is currently attached.
 	isPtsCritical := evt.Type == "message.event" ||
 		evt.Type == "message.deleted" ||
 		evt.Type == "history.cleared" ||
 		evt.Type == "noforwards.updated" ||
-		evt.Type == "todo.updated"
+		evt.Type == "todo.updated" ||
+		evt.Type == "pin.updated" ||
+		evt.Type == "group.deleted" ||
+		evt.Type == "group.updated" ||
+		evt.Type == "block.updated"
 	g.mu.RLock()
 	hasLive := len(g.liveSessions) > 0
 	g.mu.RUnlock()
@@ -533,12 +542,192 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 		})
 		return
 
-	case "group.updated":
+	case "group.deleted":
 		var p struct {
 			GroupID string `json:"group_id"`
+			Title   string `json:"title"`
 			Origin  string `json:"origin"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
+		g.invalidateMediaACLCache()
+		if p.Origin == "mtproto" {
+			return
+		}
+		groupID := evt.ChannelID
+		if groupID == "" {
+			groupID = p.GroupID
+		}
+		if groupID == "" {
+			return
+		}
+		gid := g.idMap.GroupID(ctx, g.store, groupID)
+		if gid == 0 {
+			return
+		}
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			title = "已解散的群组"
+		}
+		now := int(time.Now().Unix())
+		g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+			ch := &tg.ChannelForbidden{
+				ID:         gid,
+				AccessHash: g.idMap.AccessHash("channel", gid),
+				Title:      title,
+				Megagroup:  true,
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: gid}},
+				Chats:   []tg.ChatClass{ch},
+				Date:    now,
+			}
+		})
+		return
+
+	case "pin.updated":
+		var p struct {
+			Action      string   `json:"action"`
+			ChannelID   string   `json:"channel_id"`
+			ChannelType uint8    `json:"channel_type"`
+			MessageID   string   `json:"message_id"`
+			MessageIDs  []string `json:"message_ids"`
+			ActorUID    string   `json:"actor_uid"`
+			Origin      string   `json:"origin"`
+		}
+		if err := json.Unmarshal(evt.Payload, &p); err != nil || p.Origin == "mtproto" {
+			return
+		}
+		chType := p.ChannelType
+		if chType == 0 {
+			chType = evt.ChannelType
+		}
+		chID := p.ChannelID
+		if chID == "" {
+			chID = evt.ChannelID
+		}
+		tgIDs := make([]int, 0, len(p.MessageIDs)+1)
+		seenTG := make(map[int]struct{}, len(p.MessageIDs)+1)
+		addGoID := func(goID string) {
+			if goID == "" {
+				return
+			}
+			if id := g.idMap.MsgID(goID); id > 0 {
+				if _, dup := seenTG[id]; !dup {
+					seenTG[id] = struct{}{}
+					tgIDs = append(tgIDs, id)
+				}
+			}
+		}
+		for _, mid := range p.MessageIDs {
+			addGoID(mid)
+		}
+		if p.MessageID != "" {
+			addGoID(p.MessageID)
+		}
+		pinned := strings.EqualFold(p.Action, "pin")
+		now := int(time.Now().Unix())
+		if chType == models.ChannelTypeGroup && chID != "" {
+			tgChID := g.idMap.GroupID(ctx, g.store, chID)
+			if tgChID == 0 {
+				return
+			}
+			if len(tgIDs) > 0 {
+				chPts := g.logChannelPtsPin(ctx, chID, tgIDs, pinned)
+				g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdatePinnedChannelMessages{
+							Pinned:    pinned,
+							ChannelID: tgChID,
+							Messages:  tgIDs,
+							Pts:       chPts,
+							PtsCount:  1,
+						}},
+						Date: now,
+					}
+				})
+			} else {
+				g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: tgChID}},
+						Date:    now,
+					}
+				})
+			}
+			return
+		}
+		if len(tgIDs) == 0 {
+			return
+		}
+		actorUID := p.ActorUID
+		if actorUID == "" {
+			actorUID = evt.FromUID
+		}
+		g.pushDMUpdatesSerialized(ctx, uids, sessionKey{}, func(sessCtx context.Context, viewerUID string, hasLive bool) tg.UpdatesClass {
+			otherUID := chID
+			if strings.HasPrefix(otherUID, "p:") {
+				parts := strings.SplitN(strings.TrimPrefix(otherUID, "p:"), ":", 2)
+				if len(parts) == 2 {
+					if parts[0] == viewerUID {
+						otherUID = parts[1]
+					} else {
+						otherUID = parts[0]
+					}
+				}
+			} else if viewerUID == chID && actorUID != "" {
+				otherUID = actorUID
+			}
+			if otherUID == "" {
+				otherUID = viewerUID
+			}
+			uPts := g.logUserPtsPin(sessCtx, viewerUID, otherUID, tgIDs, pinned)
+			if !hasLive {
+				return nil
+			}
+			return &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdatePinnedMessages{
+					Pinned:   pinned,
+					Peer:     &tg.PeerUser{UserID: g.idMap.UserID(sessCtx, g.store, otherUID)},
+					Messages: tgIDs,
+					Pts:      uPts,
+					PtsCount: 1,
+				}},
+				Date: now,
+			}
+		})
+		return
+
+	case "group.updated":
+		var p struct {
+			GroupID   string `json:"group_id"`
+			Action    string `json:"action"`
+			TargetUID string `json:"target_uid"`
+			MemberUID string `json:"member_uid"`
+			UID       string `json:"uid"`
+			Origin    string `json:"origin"`
+		}
+		_ = json.Unmarshal(evt.Payload, &p)
+		// Round 25 (R25-SRV-25): Immediately invalidate cached media ACL when membership/ban state changes.
+		act := strings.ToLower(strings.TrimSpace(p.Action))
+		if act == "kicked" || act == "banned" || act == "member_kicked" || act == "member_banned" ||
+			act == "left" || act == "removed" || act == "member_removed" || act == "unbanned" {
+			affected := p.TargetUID
+			if affected == "" {
+				affected = p.MemberUID
+			}
+			if affected == "" {
+				affected = p.UID
+			}
+			if affected == "" {
+				affected = evt.TargetUID
+			}
+			if affected != "" {
+				g.invalidateMediaACLForUser(affected)
+			} else {
+				g.invalidateMediaACLCache()
+			}
+		} else if p.TargetUID != "" {
+			g.invalidateMediaACLForUser(p.TargetUID)
+		}
 		if p.Origin == "mtproto" {
 			// MTProto origin already pushed UpdateChannel / UpdateChatDefaultBannedRights directly.
 			return
@@ -762,6 +951,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			PeerUID        string   `json:"peer_uid"`
 			Scope          string   `json:"scope"`
 			MessageIDs     []string `json:"message_ids"`
+			TGMsgIDs       []int    `json:"tg_msg_ids"`
 			ClearAll       bool     `json:"clear_all"`
 			Origin         string   `json:"origin"`
 		}
@@ -769,19 +959,60 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			return
 		}
 		g.invalidateMediaACLCache()
-		tgIDs := make([]int, 0, len(p.MessageIDs))
+		tgIDs := make([]int, 0, len(p.MessageIDs)+len(p.TGMsgIDs))
+		seenTG := make(map[int]struct{}, len(p.MessageIDs)+len(p.TGMsgIDs))
 		for _, mid := range p.MessageIDs {
 			if id := g.idMap.MsgID(mid); id > 0 {
-				tgIDs = append(tgIDs, id)
+				if _, dup := seenTG[id]; !dup {
+					seenTG[id] = struct{}{}
+					tgIDs = append(tgIDs, id)
+				}
 			}
 		}
-		if len(tgIDs) == 0 {
-			return
+		for _, id := range p.TGMsgIDs {
+			if id > 0 {
+				if _, dup := seenTG[id]; !dup {
+					seenTG[id] = struct{}{}
+					tgIDs = append(tgIDs, id)
+				}
+			}
+		}
+		chType := p.ChannelType
+		if chType == 0 {
+			chType = evt.ChannelType
+		}
+		chID := p.ChannelID
+		if chID == "" {
+			chID = evt.ChannelID
+		}
+		if len(tgIDs) == 0 && (p.ClearAll || chID != "") {
+			lookupCh := p.AuditChannelID
+			if lookupCh == "" {
+				lookupCh = chID
+			}
+			if lookupCh != "" {
+				tgIDs = g.collectChannelTGMsgIDsForDelete(ctx, "", lookupCh, chType, 5000)
+			}
 		}
 		now := int(time.Now().Unix())
-		if p.ChannelType == models.ChannelTypeGroup {
-			tgChID := g.idMap.GroupID(ctx, g.store, p.ChannelID)
-			chPts := g.logChannelPtsDelete(ctx, p.ChannelID, tgIDs, len(tgIDs))
+		if chType == models.ChannelTypeGroup {
+			tgChID := g.idMap.GroupID(ctx, g.store, chID)
+			if tgChID == 0 {
+				return
+			}
+			if len(tgIDs) == 0 {
+				// Even if all rows were already physically deleted before bridging, push UpdateChannel
+				// so MTProto clients refresh the cleared group history immediately.
+				g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
+					return &tg.Updates{
+						Updates: []tg.UpdateClass{&tg.UpdateChannel{ChannelID: tgChID}},
+						Date:    now,
+						Seq:     0,
+					}
+				})
+				return
+			}
+			chPts := g.logChannelPtsDelete(ctx, chID, tgIDs, len(tgIDs))
 			g.pushUpdatesToUsers(uids, sessionKey{}, func(_ context.Context, _ string) tg.UpdatesClass {
 				return &tg.Updates{
 					Updates: []tg.UpdateClass{
@@ -798,8 +1029,14 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			})
 			return
 		}
-		g.pushDMUpdatesSerialized(ctx, uids, sessionKey{}, func(sessCtx context.Context, viewerUID string, _ bool) tg.UpdatesClass {
+		if len(tgIDs) == 0 {
+			return
+		}
+		g.pushDMUpdatesSerialized(ctx, uids, sessionKey{}, func(sessCtx context.Context, viewerUID string, hasLive bool) tg.UpdatesClass {
 			pts := g.logUserPtsDelete(sessCtx, viewerUID, tgIDs, len(tgIDs))
+			if !hasLive {
+				return nil
+			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateDeleteMessages{
@@ -1059,6 +1296,12 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			Origin    string `json:"origin"`
 		}
 		_ = json.Unmarshal(evt.Payload, &p)
+		if p.ActorUID != "" {
+			g.invalidateMediaACLForUser(p.ActorUID)
+		}
+		if p.TargetUID != "" {
+			g.invalidateMediaACLForUser(p.TargetUID)
+		}
 		if p.Origin == "mtproto" || p.ActorUID == "" || p.TargetUID == "" {
 			return
 		}
@@ -1344,6 +1587,7 @@ func (g *Gateway) processHubEventOrdered(uids []string, evt wshub.Event) {
 			}
 
 		case models.MsgTypeRecall:
+			g.invalidateMediaACLCache()
 			targetID := extractTargetMsgID(payload)
 			if targetID == "" {
 				return

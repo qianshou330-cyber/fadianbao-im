@@ -212,6 +212,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			}
 			return tgerr.New(code, rpcCode)
 		}
+		newCodeHashNonce := func() string {
+			var b [8]byte
+			_, _ = rand.Read(b[:])
+			return hex.EncodeToString(b[:])
+		}
 		sendUnifiedAuthCode := func(mobile, inviteCode string, forceSMS bool) (bin.Encoder, bool, error) {
 			if g.apiSrv == nil {
 				return nil, true, tgerr.New(500, "SMS_SEND_FAILED")
@@ -221,8 +226,10 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				return nil, true, mapSMSErr(smsErr)
 			}
 			norm, _ := api.NormalizeChinaPhone(mobile)
+			hash := "fdb-sms-auth:" + norm + "|" + strings.TrimSpace(inviteCode) + "|" + newCodeHashNonce()
+			g.apiSrv.BindAuthCodeHash(norm, hash)
 			out := &tg.AuthSentCode{
-				PhoneCodeHash: "fdb-sms-auth:" + norm + "|" + strings.TrimSpace(inviteCode),
+				PhoneCodeHash: hash,
 				Timeout:       res.CooldownSec,
 			}
 			if res.DeliveryChannel == "app" {
@@ -254,9 +261,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				return nil, true, mapSMSErr(smsErr)
 			}
 			norm, _ := api.NormalizeChinaPhone(rest)
+			hash := "fdb-sms:" + norm + "|" + newCodeHashNonce()
+			g.apiSrv.BindAuthCodeHash(norm, hash)
 			return &tg.AuthSentCode{
 				Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
-				PhoneCodeHash: "fdb-sms:" + norm,
+				PhoneCodeHash: hash,
 				Timeout:       cooldown,
 			}, true, nil
 		}
@@ -279,14 +288,18 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		inviteCode := ""
 		if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms-auth:") {
 			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms-auth:")
-			hMobile, hInvite, _ := strings.Cut(rest, "|")
-			if strings.TrimSpace(hMobile) != "" {
-				mobile = strings.TrimSpace(hMobile)
+			parts := strings.SplitN(rest, "|", 3)
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				mobile = strings.TrimSpace(parts[0])
 			}
-			inviteCode = strings.TrimSpace(hInvite)
+			if len(parts) > 1 {
+				inviteCode = strings.TrimSpace(parts[1])
+			}
 		} else if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms:") {
-			if hMobile := strings.TrimSpace(strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms:")); hMobile != "" {
-				mobile = hMobile
+			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms:")
+			parts := strings.SplitN(rest, "|", 2)
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				mobile = strings.TrimSpace(parts[0])
 			}
 		}
 		if g.apiSrv == nil {
@@ -307,9 +320,13 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 			return nil, true, tgerr.New(code, rpcCode)
 		}
 		norm, _ := api.NormalizeChinaPhone(mobile)
+		var nb [8]byte
+		_, _ = rand.Read(nb[:])
+		hash := "fdb-sms-auth:" + norm + "|" + inviteCode + "|" + hex.EncodeToString(nb[:])
+		g.apiSrv.BindAuthCodeHash(norm, hash)
 		return &tg.AuthSentCode{
 			Type:          &tg.AuthSentCodeTypeSMS{Length: 6},
-			PhoneCodeHash: "fdb-sms-auth:" + norm + "|" + inviteCode,
+			PhoneCodeHash: hash,
 			Timeout:       res.CooldownSec,
 		}, true, nil
 
@@ -318,15 +335,35 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		hash := strings.TrimSpace(req.PhoneCodeHash)
+		if hash == "" {
+			return nil, true, tgerr.New(400, "PHONE_CODE_HASH_EMPTY")
+		}
 		mobile := strings.TrimSpace(req.PhoneNumber)
-		if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms-auth:") {
-			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms-auth:")
-			if hMobile, _, _ := strings.Cut(rest, "|"); strings.TrimSpace(hMobile) != "" {
-				mobile = strings.TrimSpace(hMobile)
+		if strings.HasPrefix(hash, "fdb-sms-auth:") {
+			rest := strings.TrimPrefix(hash, "fdb-sms-auth:")
+			parts := strings.SplitN(rest, "|", 3)
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				mobile = strings.TrimSpace(parts[0])
+			}
+		} else if strings.HasPrefix(hash, "fdb-sms:") {
+			rest := strings.TrimPrefix(hash, "fdb-sms:")
+			parts := strings.SplitN(rest, "|", 2)
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				mobile = strings.TrimSpace(parts[0])
 			}
 		}
-		if g.apiSrv != nil && mobile != "" {
-			g.apiSrv.CancelAuthCode(mobile)
+		if g.apiSrv == nil || mobile == "" {
+			return nil, true, tgerr.New(400, "PHONE_NUMBER_INVALID")
+		}
+		// Round 25 (R25-SRV-10): Require exact constant-time bound PhoneCodeHash match + per-IP rate limit
+		// so unauthenticated callers cannot DoS another user's pending login OTP.
+		canceled, rateLimited := g.apiSrv.CancelAuthCodeWithHash(mobile, hash, g.remoteIP(r))
+		if rateLimited {
+			return nil, true, tgerr.New(420, "FLOOD_WAIT_60")
+		}
+		if !canceled {
+			return nil, true, tgerr.New(400, "PHONE_CODE_INVALID")
 		}
 		return &tg.BoolTrue{}, true, nil
 
@@ -338,8 +375,15 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		ip := g.remoteIP(r)
 		if strings.HasPrefix(req.PhoneCodeHash, "fdb-sms-auth:") {
 			rest := strings.TrimPrefix(req.PhoneCodeHash, "fdb-sms-auth:")
-			normPhone, inviteCode, _ := strings.Cut(rest, "|")
-			normPhone = strings.TrimSpace(normPhone)
+			parts := strings.SplitN(rest, "|", 3)
+			normPhone := ""
+			inviteCode := ""
+			if len(parts) > 0 {
+				normPhone = strings.TrimSpace(parts[0])
+			}
+			if len(parts) > 1 {
+				inviteCode = strings.TrimSpace(parts[1])
+			}
 			if normPhone == "" {
 				normPhone = strings.TrimSpace(req.PhoneNumber)
 			}
@@ -825,31 +869,34 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		}
 		staleCutoff := nowTime.Add(-30 * 24 * time.Hour)
 		unconfCutoff := nowTime.Add(-24 * time.Hour)
+		histAuxCutoff := nowTime.Add(-1 * time.Hour)
 		seenSID := map[string]struct{}{}
 		if curDBSid != "" {
 			seenSID[curDBSid] = struct{}{}
 		}
+		var toRevoke []string
 		for _, s := range sessions {
 			if s.RevokedAt != nil {
+				continue
+			}
+			// Round 25 (R25-SRV-08): Hide cross-DC auxiliary media sessions from active device list.
+			if models.IsAuxiliarySession(s) {
 				continue
 			}
 			if _, dup := seenSID[s.SessionID]; dup {
 				continue
 			}
 			seenSID[s.SessionID] = struct{}{}
-			// Prune ghost/expired sessions (>30d inactive or unconfirmed >24h) so active device list stays clean.
+			// Prune ghost/expired sessions (>30d inactive, unconfirmed >24h, or historical idle auxiliary >1h).
 			lastAct := s.LastActiveAt
 			if lastAct.IsZero() {
 				lastAct = s.CreatedAt
 			}
-			if (!lastAct.IsZero() && lastAct.Before(staleCutoff)) || (s.Unconfirmed && !s.CreatedAt.IsZero() && s.CreatedAt.Before(unconfCutoff)) {
-				sidCopy := s.SessionID
-				uidCopy := u.UID
-				go func() {
-					pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					defer cancel()
-					_ = g.store.RevokeSession(pctx, uidCopy, sidCopy)
-				}()
+			isHistAuxIdle := models.IsHistoricalAuxiliarySession(s) && !lastAct.IsZero() && lastAct.Before(histAuxCutoff)
+			if (!lastAct.IsZero() && lastAct.Before(staleCutoff)) ||
+				(s.Unconfirmed && !s.CreatedAt.IsZero() && s.CreatedAt.Before(unconfCutoff)) ||
+				isHistAuxIdle {
+				toRevoke = append(toRevoke, s.SessionID)
 				continue
 			}
 			cleanDev, cleanPlat := api.SanitizeDeviceDisplay(s.DeviceName, s.SystemVersion, s.Platform)
@@ -873,6 +920,17 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 				IP:            "安全加密连接",
 				Country:       "安全加密连接",
 			})
+		}
+		if len(toRevoke) > 0 {
+			uidCopy := u.UID
+			batch := toRevoke
+			go func() {
+				pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				for _, sidCopy := range batch {
+					_ = g.store.RevokeSession(pctx, uidCopy, sidCopy)
+				}
+			}()
 		}
 		return &tg.AccountAuthorizations{
 			AuthorizationTTLDays: 365,
@@ -1108,18 +1166,31 @@ func (g *Gateway) recordMTProtoUserSession(r *reqCtx, uid string) error {
 	// P0-6: Clear any prior revocation entry for this permKeyID/sessionID upon fresh successful login!
 	g.clearRevoked(permKeyID, sid)
 
-	// Check if user already has >=1 older active session -> mark new login unconfirmed for banner!
+	// Check if user already has >=1 older active non-auxiliary session -> mark new login unconfirmed for banner!
+	now := time.Now()
 	hasOlderActive := false
 	if existing, err := g.store.ListSessions(r.ctx, uid); err == nil {
 		for _, s := range existing {
-			if s.RevokedAt == nil && s.SessionID != sid {
-				hasOlderActive = true
-				break
+			if s.RevokedAt != nil || s.SessionID == sid || models.IsAuxiliarySession(s) {
+				continue
 			}
+			if s.Unconfirmed && !s.CreatedAt.IsZero() && now.Sub(s.CreatedAt) > 24*time.Hour {
+				continue
+			}
+			if models.IsHistoricalAuxiliarySession(s) {
+				lastAct := s.LastActiveAt
+				if lastAct.IsZero() {
+					lastAct = s.CreatedAt
+				}
+				if !lastAct.IsZero() && now.Sub(lastAct) > time.Hour {
+					continue
+				}
+			}
+			hasOlderActive = true
+			break
 		}
 	}
 
-	now := time.Now()
 	var confirmedAt *time.Time
 	if !hasOlderActive {
 		c := now
@@ -1225,8 +1296,8 @@ func (g *Gateway) requireConfirmedSession(ctx context.Context, sess *liveSession
 	return rec, sid, nil
 }
 
-// recordImportedAuthSession persists a user_sessions row for cross-DC auth.importAuthorization so imported
-// auth keys never operate as ghost sessions outside P0-6 / session-revocation tracking (P0-MTP-3).
+// recordImportedAuthSession persists an auxiliary user_sessions row for cross-DC auth.importAuthorization so imported
+// auth keys remain tracked by P0-6 / session-revocation while staying hidden from device lists (R25-SRV-08).
 func (g *Gateway) recordImportedAuthSession(r *reqCtx, uid string, unconfirmed bool) error {
 	if g.store == nil || r == nil || r.session == nil || uid == "" {
 		return nil
@@ -1235,7 +1306,7 @@ func (g *Gateway) recordImportedAuthSession(r *reqCtx, uid string, unconfirmed b
 	if permKeyID == 0 {
 		permKeyID = r.session.AuthKeyID64
 	}
-	_, devModel, sysVer, appVer, plat, _, sid := r.session.getClientMeta()
+	_, devModel, sysVer, appVer, _, _, sid := r.session.getClientMeta()
 	if sid == "" {
 		sid = mtSessionIDForPermKey(permKeyID)
 		r.session.setDBSessionID(sid)
@@ -1243,9 +1314,9 @@ func (g *Gateway) recordImportedAuthSession(r *reqCtx, uid string, unconfirmed b
 	if devModel == "" {
 		devModel = "FaDianBao Client"
 	}
-	if plat == "" {
-		plat = "MTProto"
-	}
+	// Mark imported cross-DC media sessions as auxiliary so account.getAuthorizations & GET /account/sessions
+	// exclude them, while keeping permKeyID tracking and cascade revocation on RevokeOtherSessions intact.
+	plat := "MTProto-Aux"
 	now := time.Now()
 	var confirmedAt *time.Time
 	if !unconfirmed {
@@ -1261,6 +1332,7 @@ func (g *Gateway) recordImportedAuthSession(r *reqCtx, uid string, unconfirmed b
 		AppVersion:    appVer,
 		IPAddr:        g.remoteIP(r),
 		PermAuthKeyID: permKeyID,
+		IsAuxiliary:   true,
 		Unconfirmed:   unconfirmed,
 		ConfirmedAt:   confirmedAt,
 		CreatedAt:     now,

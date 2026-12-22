@@ -294,6 +294,7 @@ func TestRound9Module2InApp777000OTPAndForceSMSFallback(t *testing.T) {
 	}))
 	defer smsMock.Close()
 
+	srv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.SMSEnabled = true
 	sys.SMSGatewayURL = smsMock.URL + "/v2sms.aspx"

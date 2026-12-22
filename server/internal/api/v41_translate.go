@@ -452,6 +452,10 @@ func decodeTranslatedEntities(translated string, prepped []preparedEntity) (stri
 // tailored to the active provider (LLM <= 1500 runes, MyMemory <= 450 UTF-8 bytes)
 // with bounded concurrency.
 func translateTextChunked(ctx context.Context, apiURL, apiKey, model, text, targetLang string) (string, string) {
+	return translateTextChunkedWithDialer(ctx, apiURL, apiKey, model, text, targetLang, nil)
+}
+
+func translateTextChunkedWithDialer(ctx context.Context, apiURL, apiKey, model, text, targetLang string, dialFn translateDialFunc) (string, string) {
 	if strings.TrimSpace(text) == "" {
 		return text, "builtin"
 	}
@@ -464,7 +468,7 @@ func translateTextChunked(ctx context.Context, apiURL, apiKey, model, text, targ
 
 	chunks := splitTextIntoChunks(text, maxRunes, maxBytes)
 	if len(chunks) <= 1 {
-		res, prov := translateSingleChunkWithMyMemorySplit(ctx, apiURL, apiKey, model, text, targetLang)
+		res, prov := translateSingleChunkWithMyMemorySplit(ctx, apiURL, apiKey, model, text, targetLang, dialFn)
 		return res, prov
 	}
 
@@ -478,7 +482,7 @@ func translateTextChunked(ctx context.Context, apiURL, apiKey, model, text, targ
 		go func(idx int, part string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			r, p := translateSingleChunkWithMyMemorySplit(ctx, apiURL, apiKey, model, part, targetLang)
+			r, p := translateSingleChunkWithMyMemorySplit(ctx, apiURL, apiKey, model, part, targetLang, dialFn)
 			results[idx] = r
 			providers[idx] = p
 		}(i, ch)
@@ -497,7 +501,7 @@ func translateTextChunked(ctx context.Context, apiURL, apiKey, model, text, targ
 
 // translateSingleChunkWithMyMemorySplit executes upstream translation and if it falls back
 // to MyMemory (whose API caps queries at 500 bytes), automatically sub-chunks to <= 450 UTF-8 bytes.
-func translateSingleChunkWithMyMemorySplit(ctx context.Context, apiURL, apiKey, model, chunk, targetLang string) (string, string) {
+func translateSingleChunkWithMyMemorySplit(ctx context.Context, apiURL, apiKey, model, chunk, targetLang string, dialFn translateDialFunc) (string, string) {
 	if strings.TrimSpace(chunk) == "" {
 		return chunk, "builtin"
 	}
@@ -514,7 +518,7 @@ func translateSingleChunkWithMyMemorySplit(ctx context.Context, apiURL, apiKey, 
 	wantUpstream := strings.TrimSpace(apiURL) != "" || isGeminiProvider(apiURL, apiKey)
 	if wantUpstream {
 		prov := detectTranslateProviderName(apiURL, apiKey)
-		res, err := translateWithUpstream(ctx, apiURL, apiKey, model, trimmed, targetLang)
+		res, err := translateWithUpstreamWithDialer(ctx, apiURL, apiKey, model, trimmed, targetLang, dialFn)
 		if err == nil && strings.TrimSpace(res) != "" {
 			return lead + strings.TrimSpace(res) + trail, prov
 		}
@@ -590,7 +594,7 @@ func (s *Server) TranslateRichItems(ctx context.Context, items []TranslateItem, 
 				return
 			}
 			marked, prepped := encodeEntitiesForTranslation(item.Text, item.Entities)
-			translatedMarked, prov := translateTextChunked(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, marked, targetLang)
+			translatedMarked, prov := translateTextChunkedWithDialer(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, marked, targetLang, s.proxyDialContext)
 			cleanText, restoredEntities := decodeTranslatedEntities(translatedMarked, prepped)
 			results[idx] = TranslateItem{
 				Text:     cleanText,

@@ -246,6 +246,9 @@ func (s *PostgresStore) InitSchema(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.V4615Round24TTLIndexesAndCleanupSQL); err != nil {
 		return fmt.Errorf("init v4.6.15 round24 ttl, indexes & cleanup schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx, migrations.V4616Round25AuxiliarySessionsSQL); err != nil {
+		return fmt.Errorf("init v4.6.16 round25 auxiliary sessions schema: %w", err)
+	}
 	defaults := DefaultSettings()
 	featBytes, _ := json.Marshal(defaults.Features)
 	pairs := map[string]string{

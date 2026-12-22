@@ -162,6 +162,7 @@ func TestRound4VoiceStreamingUploadFixAndTranscribeAudio(t *testing.T) {
 		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"测试语音转文字成功"}]}}]}`))
 	}))
 	defer mockGemini.Close()
+	gw.apiSrv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.TranslateAPIURL = mockGemini.URL
 	sys.TranslateAPIKey = "AQ.dummy-mtproto-test-key"
@@ -258,6 +259,7 @@ func TestRound4MTProtoUnifiedSMSAuthAndPasswordCompat(t *testing.T) {
 	}))
 	defer mockSMS.Close()
 
+	gw.apiSrv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.RegistrationMode = models.RegModeSMSAndInvite
 	sys.SMSEnabled = true
@@ -282,7 +284,7 @@ func TestRound4MTProtoUnifiedSMSAuthAndPasswordCompat(t *testing.T) {
 	if _, ok := sent.Type.(*tg.AuthSentCodeTypeSMS); !ok {
 		t.Fatalf("expected AuthSentCodeTypeSMS, got %T", sent.Type)
 	}
-	if sent.PhoneCodeHash != "fdb-sms-auth:13900001234|"+adminInv.Code {
+	if !strings.HasPrefix(sent.PhoneCodeHash, "fdb-sms-auth:13900001234|"+adminInv.Code+"|") {
 		t.Fatalf("unexpected PhoneCodeHash: %q", sent.PhoneCodeHash)
 	}
 	mu.Lock()

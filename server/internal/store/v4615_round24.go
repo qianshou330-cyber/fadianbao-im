@@ -222,8 +222,11 @@ func (m *MemoryStore) RunSafeHousekeepingBatch(_ context.Context, now time.Time,
 		}
 	}
 
-	// (b) Revoked or >30-day inactive user_sessions (NEVER touch active sessions within 30 days!)
+	// (b) Revoked, >30-day inactive, >24h unconfirmed, or >1h idle auxiliary/historical-auxiliary user_sessions
+	// (NEVER touches active confirmed primary sessions within 30 days!)
 	sessCutoff := now.Add(-30 * 24 * time.Hour)
+	unconfCutoff := now.Add(-24 * time.Hour)
+	auxCutoff := now.Add(-1 * time.Hour)
 	for sid, sess := range m.sessions {
 		if res.PrunedUserSessions >= batchLimit {
 			break
@@ -231,7 +234,13 @@ func (m *MemoryStore) RunSafeHousekeepingBatch(_ context.Context, now time.Time,
 		if sess == nil {
 			continue
 		}
-		if sess.RevokedAt != nil || sess.LastActiveAt.Before(sessCutoff) {
+		lastAct := sess.LastActiveAt
+		if lastAct.IsZero() {
+			lastAct = sess.CreatedAt
+		}
+		isExpiredUnconf := sess.Unconfirmed && !sess.CreatedAt.IsZero() && sess.CreatedAt.Before(unconfCutoff)
+		isIdleAux := models.IsHistoricalAuxiliarySession(*sess) && !lastAct.IsZero() && lastAct.Before(auxCutoff)
+		if sess.RevokedAt != nil || lastAct.Before(sessCutoff) || isExpiredUnconf || isIdleAux {
 			delete(m.sessions, sid)
 			res.PrunedUserSessions++
 		}
@@ -367,17 +376,19 @@ func (s *PostgresStore) FindGroupVideoAvatarByStaticFileID(ctx context.Context, 
 		return "", nil
 	}
 	escFID := escapeLikePattern(staticFileID)
-	mediaURLLike := "%/api/v1/media/" + escFID + "%"
+	mediaURLEnd := "%/api/v1/media/" + escFID
+	mediaURLSlash := "%/api/v1/media/" + escFID + "/%"
+	mediaURLQuery := "%/api/v1/media/" + escFID + "?%"
 
-	// 1. Single indexed query on groups (uses idx_groups_video_file_id)
+	// 1. Single indexed query on groups (uses idx_groups_video_file_id) with exact file_id boundary (R25-SRV-05)
 	var vFID string
 	err := s.pool.QueryRow(ctx, `
 		SELECT video_file_id
 		FROM groups
 		WHERE video_file_id <> ''
-		  AND (video_file_id = $1 OR avatar_url LIKE $2 ESCAPE '\')
+		  AND (video_file_id = $1 OR avatar_url LIKE $2 ESCAPE '\' OR avatar_url LIKE $3 ESCAPE '\' OR avatar_url LIKE $4 ESCAPE '\')
 		LIMIT 1
-	`, staticFileID, mediaURLLike).Scan(&vFID)
+	`, staticFileID, mediaURLEnd, mediaURLSlash, mediaURLQuery).Scan(&vFID)
 	if err == nil && strings.TrimSpace(vFID) != "" {
 		return strings.TrimSpace(vFID), nil
 	}
@@ -478,6 +489,8 @@ func (s *PostgresStore) RunSafeHousekeepingBatch(ctx context.Context, now time.T
 	tempExpCutoff := now.Add(-24 * time.Hour)
 	tempUpdCutoff := now.Add(-48 * time.Hour)
 	sessCutoff := now.Add(-30 * 24 * time.Hour)
+	unconfCutoff := now.Add(-24 * time.Hour)
+	auxCutoff := now.Add(-1 * time.Hour)
 	wdCutoff := now.Add(-14 * 24 * time.Hour)
 
 	// (a) Expired temporary auth keys ONLY (never touches permanent auth keys!)
@@ -498,16 +511,27 @@ func (s *PostgresStore) RunSafeHousekeepingBatch(ctx context.Context, now time.T
 		return res, err
 	}
 
-	// (b) Revoked or >30-day inactive user_sessions (NEVER touches active sessions within 30 days!)
+	// (b) Revoked, >30-day inactive, >24h unconfirmed, or >1h idle auxiliary/historical-auxiliary user_sessions
+	// (NEVER touches active confirmed primary sessions within 30 days; all cutoffs are Go-computed typed time.Time!)
 	if tag, err := s.pool.Exec(ctx, `
 		DELETE FROM user_sessions
 		WHERE session_id IN (
 			SELECT session_id FROM user_sessions
 			WHERE revoked_at IS NOT NULL
 			   OR last_active_at < $1
-			LIMIT $2
+			   OR (COALESCE(unconfirmed, FALSE) = TRUE AND created_at < $2)
+			   OR (
+					(
+						COALESCE(is_auxiliary, FALSE) = TRUE
+						OR platform = 'MTProto-Aux'
+						OR session_id LIKE 'mt\_dc\_%' ESCAPE '\'
+						OR (device_name = 'FaDianBao Client' AND platform = 'MTProto')
+					)
+					AND last_active_at < $3
+			   )
+			LIMIT $4
 		)
-	`, sessCutoff, batchLimit); err == nil {
+	`, sessCutoff, unconfCutoff, auxCutoff, batchLimit); err == nil {
 		res.PrunedUserSessions = int(tag.RowsAffected())
 	} else {
 		return res, err

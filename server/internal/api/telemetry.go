@@ -28,7 +28,7 @@ const (
 var (
 	rxTelemetryJWT       = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 	rxTelemetryBearer    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	rxTelemetryQuerySec  = regexp.MustCompile(`(?i)([?&](?:token|fdb_proxy_token|password|passwd|pwd|secret|access_token|api_key|ak|sk)=)([^&\s#]+)`)
+	rxTelemetryQuerySec  = regexp.MustCompile(`(?i)([?&](?:token|fdb_proxy_token|fdb_proxy_ticket|password|passwd|pwd|secret|access_token|api_key|ak|sk)=)([^&\s#]+)`)
 	rxTelemetryKVSecret  = regexp.MustCompile(`(?i)(["']?(?:password|passwd|pwd|secret|access_key_secret|access_key_id|api_key|auth_token|refresh_token|authorization)["']?\s*[:=]\s*["']?)([^"'\s,;}\]]+)`)
 	rxTelemetryPhone     = regexp.MustCompile(`(^|[^0-9])(?:\+?86[-\s]?)?(1[3-9]\d{9})([^0-9]|$)`)
 	rxTelemetryPrivateIP = regexp.MustCompile(`\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b`)

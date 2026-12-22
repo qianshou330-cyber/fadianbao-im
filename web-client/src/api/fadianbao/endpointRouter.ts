@@ -3,6 +3,7 @@
 // - Supports multi-endpoint build-time injection (FDB_DEFAULT_SERVER_URLS) + signed route beacons
 // - Supports Tauri native Rust HTTP fallback bypassing broken Windows system proxies/PNA
 
+import { isSessionStoreLocked, readSessionValue } from '../../util/passcode/sessionStore';
 import { verifyEd25519PureJs } from './ed25519Verify';
 
 declare const __FDB_DEFAULT_SERVER_URL__: string | undefined;
@@ -175,8 +176,9 @@ function hasExistingAuthSession(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     return Boolean(
-      (localStorage.getItem(STORAGE_TOKEN_KEY) || '').trim()
-      || (localStorage.getItem(STORAGE_SESSION_ID_KEY) || '').trim(),
+      isSessionStoreLocked()
+      || (readSessionValue(STORAGE_TOKEN_KEY) || '').trim()
+      || (readSessionValue(STORAGE_SESSION_ID_KEY) || '').trim(),
     );
   } catch {
     return false;

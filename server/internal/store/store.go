@@ -518,6 +518,14 @@ type Store interface {
 	RunSafeHousekeepingBatch(ctx context.Context, now time.Time, batchLimit int) (models.HousekeepingResult, error)
 	UpdateInspectorFindingStatusByFingerprint(ctx context.Context, fingerprint, status string) (bool, error)
 	UpdateTelemetryIssueStatusByFingerprint(ctx context.Context, fingerprint, status string) (bool, error)
+
+	// v4.6.16 (Round 25): Anti-recall-safe soft history clear, bounded history clear,
+	// cursor-paginated OSS retry, direct story viewer lookup, and owner succession preview.
+	SoftRecallChannelHistory(ctx context.Context, channelID string, channelType uint8, actorUID string, maxCreatedAt *time.Time) ([]string, error)
+	ClearChannelHistoryBefore(ctx context.Context, channelID string, channelType uint8, maxCreatedAt *time.Time) ([]string, error)
+	ListUnsyncedMediaFilesAfter(ctx context.Context, afterCreatedAt time.Time, afterFileID string, limit int) ([]models.MediaFile, error)
+	GetStoryViewer(ctx context.Context, storyID, viewerUID string) (*models.StoryViewer, bool, error)
+	PredictGroupSuccessor(ctx context.Context, groupID, ownerUID string) (string, error)
 }
 
 func DefaultSettings() models.SystemSettings {

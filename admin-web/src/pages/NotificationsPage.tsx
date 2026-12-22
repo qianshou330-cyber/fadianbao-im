@@ -108,6 +108,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   const [previewRecipients, setPreviewRecipients] = useState<NotificationRecipient[]>([]);
   const [excludedUids, setExcludedUids] = useState<Set<string>>(() => new Set());
   const [excludeAll, setExcludeAll] = useState(false);
+  const [includedOverrideUids, setIncludedOverrideUids] = useState<Set<string>>(() => new Set());
 
   // Compose state
   const [title, setTitle] = useState('');
@@ -212,6 +213,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     });
     setHasPreviewed(false);
     setExcludeAll(false);
+    setIncludedOverrideUids(new Set());
   };
 
   const manualSelectedUids = useMemo(() => Object.keys(manualSelectedMap), [manualSelectedMap]);
@@ -223,6 +225,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     setPreviewTotal(0);
     setExcludedUids(new Set());
     setExcludeAll(false);
+    setIncludedOverrideUids(new Set());
     setErrorMsg('');
   };
 
@@ -253,6 +256,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
       setPreviewTotal(matchedCount);
       setExcludedUids(new Set());
       setExcludeAll(false);
+      setIncludedOverrideUids(new Set());
       setHasPreviewed(true);
       return matchedCount;
     } catch (err) {
@@ -264,7 +268,15 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   };
 
   const toggleExcludeUid = (uid: string) => {
-    setExcludeAll(false);
+    if (excludeAll) {
+      setIncludedOverrideUids((prev) => {
+        const next = new Set(prev);
+        if (next.has(uid)) next.delete(uid);
+        else next.add(uid);
+        return next;
+      });
+      return;
+    }
     setExcludedUids((prev) => {
       const next = new Set(prev);
       if (next.has(uid)) next.delete(uid);
@@ -274,11 +286,23 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
   };
 
   const toggleAllPreviewRows = () => {
-    if (excludeAll || excludedUids.size >= previewRecipients.length) {
-      setExcludeAll(false);
+    if (excludeAll) {
+      if (previewTotal > previewRecipients.length) {
+        if (includedOverrideUids.size >= previewRecipients.length) {
+          setIncludedOverrideUids(new Set());
+        } else {
+          setIncludedOverrideUids(new Set(previewRecipients.map((r) => r.uid)));
+        }
+      } else {
+        setExcludeAll(false);
+        setExcludedUids(new Set());
+        setIncludedOverrideUids(new Set());
+      }
+      return;
+    }
+    if (excludedUids.size >= previewRecipients.length) {
       setExcludedUids(new Set());
     } else {
-      setExcludeAll(false);
       setExcludedUids(new Set(previewRecipients.map((r) => r.uid)));
     }
   };
@@ -287,20 +311,22 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     if (excludeAll) {
       setExcludeAll(false);
       setExcludedUids(new Set());
+      setIncludedOverrideUids(new Set());
     } else {
       setExcludeAll(true);
       setExcludedUids(new Set(previewRecipients.map((r) => r.uid)));
+      setIncludedOverrideUids(new Set());
     }
   };
 
   const effectiveSendCount = useMemo(() => {
-    if (excludeAll) return 0;
+    if (excludeAll) return includedOverrideUids.size;
     if (targetMode === 'uids' && !hasPreviewed) {
       return manualSelectedUids.length;
     }
     if (!hasPreviewed) return 0;
     return Math.max(0, previewTotal - excludedUids.size);
-  }, [excludeAll, targetMode, hasPreviewed, manualSelectedUids.length, previewTotal, excludedUids.size]);
+  }, [excludeAll, includedOverrideUids.size, targetMode, hasPreviewed, manualSelectedUids.length, previewTotal, excludedUids.size]);
 
   const highlightKeywords = useMemo(
     () => (targetMode === 'keyword' ? splitKeywords(keyword) : splitKeywords(manualSearch)),
@@ -342,20 +368,23 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     setSending(true);
     setErrorMsg('');
     try {
+      const useOverrideUids = excludeAll && includedOverrideUids.size > 0;
       const excludedArr = Array.from(excludedUids);
-      const effectiveUids =
-        targetMode === 'uids'
+      const effectiveTargetMode: NotificationTargetMode = useOverrideUids ? 'uids' : targetMode;
+      const effectiveUids = useOverrideUids
+        ? Array.from(includedOverrideUids)
+        : targetMode === 'uids'
           ? manualSelectedUids.filter((id) => !excludedUids.has(id))
           : undefined;
 
       const res = await client.sendNotification({
-        target_mode: targetMode,
-        keyword: targetMode === 'keyword' ? keyword.trim() : undefined,
-        remark_only: targetMode === 'keyword' ? remarkOnly : undefined,
-        include_member_remarks: targetMode === 'keyword' ? includeMemberRemarks : undefined,
+        target_mode: effectiveTargetMode,
+        keyword: effectiveTargetMode === 'keyword' ? keyword.trim() : undefined,
+        remark_only: effectiveTargetMode === 'keyword' ? remarkOnly : undefined,
+        include_member_remarks: effectiveTargetMode === 'keyword' ? includeMemberRemarks : undefined,
         uids: effectiveUids,
-        exclude_uids: targetMode !== 'uids' && excludedArr.length > 0 ? excludedArr : undefined,
-        exclude_all: targetMode !== 'uids' && excludeAll ? true : undefined,
+        exclude_uids: effectiveTargetMode !== 'uids' && excludedArr.length > 0 ? excludedArr : undefined,
+        exclude_all: effectiveTargetMode !== 'uids' && excludeAll ? true : undefined,
         title: title.trim(),
         body: body.trim(),
         show_banner: showBanner,
@@ -366,9 +395,15 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
       const sent = res.sent_count ?? res.task?.sent_count ?? effectiveSendCount;
       const failed = res.failed_count ?? res.task?.failed_count ?? 0;
       const matched = res.matched_count ?? res.task?.matched_count ?? effectiveSendCount;
-      if (targetMode === 'uids' && res.task?.id && effectiveUids && effectiveUids.length > 0) {
+      if (effectiveTargetMode === 'uids' && res.task?.id && effectiveUids && effectiveUids.length > 0) {
         try {
-          const fullSnapshot = effectiveUids.map((id) => manualSelectedMap[id] || { uid: id, username: id, nickname: id });
+          const previewByUid: Record<string, NotificationRecipient> = {};
+          for (const item of previewRecipients) {
+            previewByUid[item.uid] = item;
+          }
+          const fullSnapshot = effectiveUids.map(
+            (id) => manualSelectedMap[id] || previewByUid[id] || { uid: id, username: id, nickname: id },
+          );
           localStorage.setItem(`fdb_admin_notif_uids_${res.task.id}`, JSON.stringify(fullSnapshot));
         } catch {
           // ignore storage quota errors
@@ -402,6 +437,7 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
     setPreviewTotal(0);
     setExcludedUids(new Set());
     setExcludeAll(false);
+    setIncludedOverrideUids(new Set());
     setErrorMsg('');
 
     let truncatedNote = '';
@@ -799,9 +835,15 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                   <span className="text-slate-400 font-normal">
                     共命中 <strong className="text-sky-300">{previewTotal}</strong> 位客户
                     {excludeAll ? (
-                      <>
-                        {' '}· <strong className="text-amber-300">已全部排除（0 人待发）</strong>
-                      </>
+                      includedOverrideUids.size > 0 ? (
+                        <>
+                          {' '}· <strong className="text-amber-300">已排除其余全部 · 仅发已勾选 {includedOverrideUids.size} 位</strong>
+                        </>
+                      ) : (
+                        <>
+                          {' '}· <strong className="text-amber-300">已全部排除（0 人待发）</strong>
+                        </>
+                      )
                     ) : excludedUids.size > 0 && (
                       <>
                         {' '}· 已手工排除 <strong className="text-amber-300">{excludedUids.size}</strong> 位
@@ -820,13 +862,19 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                     onClick={toggleAllPreviewRows}
                     className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
                   >
-                    {excludeAll || excludedUids.size >= previewRecipients.length
-                      ? previewTotal > previewRecipients.length
-                        ? `恢复本页 ${previewRecipients.length} 人`
-                        : '恢复全选'
-                      : previewTotal > previewRecipients.length
+                    {excludeAll
+                      ? includedOverrideUids.size >= previewRecipients.length
                         ? `取消本页 ${previewRecipients.length} 人`
-                        : '全部取消勾选'}
+                        : previewTotal > previewRecipients.length
+                          ? `仅勾选本页 ${previewRecipients.length} 人`
+                          : '恢复全选'
+                      : excludedUids.size >= previewRecipients.length
+                        ? previewTotal > previewRecipients.length
+                          ? `恢复本页 ${previewRecipients.length} 人`
+                          : '恢复全选'
+                        : previewTotal > previewRecipients.length
+                          ? `取消本页 ${previewRecipients.length} 人`
+                          : '全部取消勾选'}
                   </button>
                   {previewTotal > previewRecipients.length && (
                     <button
@@ -863,7 +911,9 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
                       {previewRecipients.map((r) => {
-                        const isExcluded = excludedUids.has(r.uid);
+                        const isExcluded = excludeAll
+                          ? !includedOverrideUids.has(r.uid)
+                          : excludedUids.has(r.uid);
                         const remarks = collectRemarks(r);
                         return (
                           <tr
@@ -1165,8 +1215,9 @@ export default function NotificationsPage({ client }: { client: AdminApiClient }
               <div className="flex justify-between">
                 <span className="text-slate-400">筛选方式</span>
                 <span className="text-white">
-                  {modeLabel(targetMode)}
-                  {targetMode === 'keyword' && keyword.trim() ? `（关键词：${keyword.trim()}）` : ''}
+                  {excludeAll && includedOverrideUids.size > 0
+                    ? `手动反选指定客户（排除其余全部匹配）`
+                    : `${modeLabel(targetMode)}${targetMode === 'keyword' && keyword.trim() ? `（关键词：${keyword.trim()}）` : ''}`}
                 </span>
               </div>
               <div className="flex justify-between">

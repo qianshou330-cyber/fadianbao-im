@@ -505,6 +505,7 @@ func TestRound24_SRV16_DedupOSSSafeEviction(t *testing.T) {
 	// Two deduped rows pointing to same StorageKey, BOTH OSSSynced -> local file MUST be evicted!
 	p1 := filepath.Join(srv.cfg.MediaDir, "dedup_all_synced.bin")
 	_ = os.WriteFile(p1, []byte("DEDUP-SYNCED"), 0o644)
+	mockOSS.objects["media/dedup_all_synced.bin"] = []byte("DEDUP-SYNCED")
 	_ = st.SaveMediaFile(ctx, &models.MediaFile{
 		FileID: "mf_dedup_1", UploaderUID: "u1", StorageKey: "dedup_all_synced.bin",
 		OSSSynced: true, CreatedAt: oldTime,

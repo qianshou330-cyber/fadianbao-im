@@ -278,7 +278,7 @@ const App = ({
       </Transition>
       {activeKey === AppScreens.auth && isTestServer && <div className="test-server-badge">{lang('TestServer')}</div>}
       <Notifications />
-      <FdbCallOverlay />
+      {!isScreenLocked && <FdbCallOverlay />}
     </UiLoader>
   );
 };

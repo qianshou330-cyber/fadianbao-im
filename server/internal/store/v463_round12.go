@@ -153,11 +153,14 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 		return true, nil
 	}
 	// Check non-text messages in channels user participates in (structured media fields only).
-	// SRV-08: Enforce is_recalled=FALSE, expires_at, user_hidden_messages, clear watermarks,
-	// pre_history_hidden (joined_at), and public channel preview (non-banned).
+	// SRV-08 + R25-SRV-05: Enforce anti-recall policy (allow recalled media when keep_with_notice + all_users),
+	// expires_at, user_hidden_messages, clear watermarks, pre_history_hidden (for both members and public non-members),
+	// and public channel preview (non-banned).
 	now := time.Now().UTC()
+	allowRecalledAll := models.EffectiveAntiRecallMode(m.settings) == models.AntiRecallModeKeepWithNotice &&
+		strings.EqualFold(strings.TrimSpace(m.settings.AntiRecallPolicy), models.PolicyAllUsers)
 	for _, msg := range m.messages {
-		if msg == nil || msg.IsRecalled {
+		if msg == nil || (msg.IsRecalled && !allowRecalledAll) {
 			continue
 		}
 		if msg.ExpiresAt != nil && !msg.ExpiresAt.After(now) {
@@ -182,7 +185,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 			}
 			if isMember {
 				if grp != nil && grp.PreHistoryHidden && grp.OwnerUID != uid && msg.FromUID != uid {
-					if roles := m.groupMemberRoles[msg.ChannelID]; roles[uid] != "admin" {
+					if roles := m.groupMemberRoles[msg.ChannelID]; roles == nil || (roles[uid] != "admin" && roles[uid] != "owner") {
 						if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
 							if joinedAt, ok := jm[uid]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
 								continue
@@ -192,7 +195,7 @@ func (m *MemoryStore) CanUserAccessMediaFile(_ context.Context, uid, fileID stri
 				}
 				return true, nil
 			}
-			if grp != nil && strings.TrimSpace(grp.PublicUsername) != "" {
+			if grp != nil && strings.TrimSpace(grp.PublicUsername) != "" && !grp.PreHistoryHidden {
 				if banned := m.groupBannedUIDs[msg.ChannelID]; banned != nil {
 					if _, isBanned := banned[uid]; isBanned {
 						continue
@@ -465,7 +468,9 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	}
 	escFID := escapeLikePattern(fileID)
 	like := "%" + escFID + "%"
-	mediaURLLike := "%/api/v1/media/" + escFID + "%"
+	mediaURLEnd := "%/api/v1/media/" + escFID
+	mediaURLSlash := "%/api/v1/media/" + escFID + "/%"
+	mediaURLQuery := "%/api/v1/media/" + escFID + "?%"
 	dmPrefix := "p:" + escapeLikePattern(uid) + ":%"
 	dmSuffix := "%:" + escapeLikePattern(uid)
 	var allowed bool
@@ -474,25 +479,29 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 			SELECT 1 FROM media_files WHERE file_id = $1 AND uploader_uid = $2
 		) OR EXISTS(
 			SELECT 1 FROM groups g
-			WHERE (g.avatar_url LIKE $3 ESCAPE '\' OR g.video_file_id = $1)
+			WHERE (g.avatar_url LIKE $3 ESCAPE '\' OR g.avatar_url LIKE $4 ESCAPE '\' OR g.avatar_url LIKE $5 ESCAPE '\' OR g.video_file_id = $1)
 			  AND (COALESCE(g.public_username, '') <> '' OR EXISTS (
 					SELECT 1 FROM group_members gm WHERE gm.group_id = g.group_id AND gm.user_uid = $2
 			  ))
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_saved_gifs sg
-			WHERE sg.user_uid = $2 AND (sg.gif_id = $1 OR sg.url LIKE $3 ESCAPE '\' OR sg.thumb_url LIKE $3 ESCAPE '\')
+			WHERE sg.user_uid = $2 AND (
+				sg.gif_id = $1
+				OR sg.url LIKE $3 ESCAPE '\' OR sg.url LIKE $4 ESCAPE '\' OR sg.url LIKE $5 ESCAPE '\'
+				OR sg.thumb_url LIKE $3 ESCAPE '\' OR sg.thumb_url LIKE $4 ESCAPE '\' OR sg.thumb_url LIKE $5 ESCAPE '\'
+			)
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_wallpapers wp
-			WHERE wp.user_uid = $2 AND wp.url LIKE $3 ESCAPE '\'
+			WHERE wp.user_uid = $2 AND (wp.url LIKE $3 ESCAPE '\' OR wp.url LIKE $4 ESCAPE '\' OR wp.url LIKE $5 ESCAPE '\')
 			LIMIT 1
 		) OR EXISTS(
 			SELECT 1 FROM user_contact_photos cp
-			WHERE cp.user_uid = $2 AND cp.photo_url LIKE $3 ESCAPE '\'
+			WHERE cp.user_uid = $2 AND (cp.photo_url LIKE $3 ESCAPE '\' OR cp.photo_url LIKE $4 ESCAPE '\' OR cp.photo_url LIKE $5 ESCAPE '\')
 			LIMIT 1
 		)
-	`, fileID, uid, mediaURLLike).Scan(&allowed)
+	`, fileID, uid, mediaURLEnd, mediaURLSlash, mediaURLQuery).Scan(&allowed)
 	if err != nil || allowed {
 		return allowed, err
 	}
@@ -502,17 +511,17 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 		FROM (
 			SELECT u.uid AS owner_uid, u.privacy_settings_json
 			FROM users u
-			WHERE u.avatar_url LIKE $2 ESCAPE '\'
-			  AND (u.uid = $3 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.target_uid = $3))
+			WHERE (u.avatar_url LIKE $2 ESCAPE '\' OR u.avatar_url LIKE $3 ESCAPE '\' OR u.avatar_url LIKE $4 ESCAPE '\')
+			  AND (u.uid = $5 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = u.uid AND b.target_uid = $5))
 			UNION
 			SELECT pp.user_uid AS owner_uid, COALESCE(u.privacy_settings_json, '{}') AS privacy_settings_json
 			FROM user_profile_photos pp
 			LEFT JOIN users u ON u.uid = pp.user_uid
-			WHERE (pp.url LIKE $2 ESCAPE '\' OR pp.video_file_id = $1)
-			  AND (pp.user_uid = $3 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.target_uid = $3))
+			WHERE (pp.url LIKE $2 ESCAPE '\' OR pp.url LIKE $3 ESCAPE '\' OR pp.url LIKE $4 ESCAPE '\' OR pp.video_file_id = $1)
+			  AND (pp.user_uid = $5 OR NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.user_uid = pp.user_uid AND b.target_uid = $5))
 		) t
 		LIMIT 20
-	`, fileID, mediaURLLike, uid)
+	`, fileID, mediaURLEnd, mediaURLSlash, mediaURLQuery, uid)
 	if avErr != nil {
 		return false, avErr
 	}
@@ -586,13 +595,19 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 	spRows.Close()
 
 	// Check non-text messages in channels user participates in (or public channels), strictly verifying structured media fields in JSON.
-	// SRV-08: Enforce is_recalled=FALSE, expires_at, user_hidden_messages, clear watermarks,
-	// pre_history_hidden (joined_at), and public channel preview (non-banned).
+	// SRV-08 + R25-SRV-05: Enforce anti-recall policy (allow recalled media when keep_with_notice + all_users),
+	// expires_at, user_hidden_messages, clear watermarks, pre_history_hidden (for both members and public non-members),
+	// and exact JSONB banned_uids_json membership check.
+	allowRecalledAll := false
+	if sys, sErr := s.GetSettings(ctx); sErr == nil {
+		allowRecalledAll = models.EffectiveAntiRecallMode(sys) == models.AntiRecallModeKeepWithNotice &&
+			strings.EqualFold(strings.TrimSpace(sys.AntiRecallPolicy), models.PolicyAllUsers)
+	}
 	msgRows, mErr := s.pool.Query(ctx, `
 		SELECT m.msg_type, m.payload_json
 		FROM message_audit_logs m
 		WHERE m.msg_type <> $1
-		  AND m.is_recalled = FALSE
+		  AND (m.is_recalled = FALSE OR $6 = TRUE)
 		  AND (m.expires_at IS NULL OR m.expires_at > NOW())
 		  AND m.payload_json LIKE $2 ESCAPE '\'
 		  AND NOT EXISTS (
@@ -622,12 +637,16 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 					SELECT 1 FROM groups g
 					WHERE g.group_id = m.channel_id
 					  AND COALESCE(g.public_username, '') <> ''
-					  AND NOT (COALESCE(g.banned_uids_json, '[]') LIKE '%' || '"' || $5 || '"' || '%')
+					  AND NOT COALESCE(g.pre_history_hidden, FALSE)
+					  AND NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(g.banned_uids_json, ''), '[]')::jsonb) AS b(uid)
+						WHERE b.uid = $5
+					  )
 				)
 			))
 		  )
 		LIMIT 50
-	`, models.MsgTypeText, like, dmPrefix, dmSuffix, uid)
+	`, models.MsgTypeText, like, dmPrefix, dmSuffix, uid, allowRecalledAll)
 	if mErr != nil {
 		return false, mErr
 	}
@@ -655,10 +674,15 @@ func (s *PostgresStore) CanUserAccessMediaFile(ctx context.Context, uid, fileID 
 		       is_pinned, expires_at,
 		       COALESCE(media_file_id,''), COALESCE(thumb_file_id,''), COALESCE(media_url,''), COALESCE(thumb_url,'')
 		FROM user_stories
-		WHERE (media_file_id = $1 OR thumb_file_id = $1 OR media_url LIKE $2 ESCAPE '\' OR thumb_url LIKE $2 ESCAPE '\')
-		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $3)
+		WHERE (
+			media_file_id = $1
+			OR thumb_file_id = $1
+			OR media_url LIKE $2 ESCAPE '\' OR media_url LIKE $3 ESCAPE '\' OR media_url LIKE $4 ESCAPE '\'
+			OR thumb_url LIKE $2 ESCAPE '\' OR thumb_url LIKE $3 ESCAPE '\' OR thumb_url LIKE $4 ESCAPE '\'
+		)
+		  AND (expires_at > NOW() OR is_pinned = TRUE OR user_uid = $5)
 		LIMIT 20
-	`, fileID, mediaURLLike, uid)
+	`, fileID, mediaURLEnd, mediaURLSlash, mediaURLQuery, uid)
 	if qErr != nil {
 		return false, qErr
 	}

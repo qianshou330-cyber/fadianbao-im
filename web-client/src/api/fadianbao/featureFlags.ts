@@ -1,6 +1,7 @@
 // Live Feature Flags Store synchronized with FaDianBao Admin Console via REST + WS `config.updated`
 import { useEffect, useState } from '../../lib/teact/teact';
 
+import { readSessionValue } from '../../util/passcode/sessionStore';
 import { getServerBaseUrl, normalizeBaseUrl, setMediaCdnBaseUrl, setMediaCdnUrls } from './endpointRouter';
 import { setLocalCacheEnabled } from './localCache';
 
@@ -481,7 +482,7 @@ class FdbFeatureFlagStore {
     try {
       const headers: Record<string, string> = {};
       try {
-        const tok = localStorage.getItem('fdb_jwt_token');
+        const tok = readSessionValue('fdb_jwt_token');
         if (tok) headers.Authorization = `Bearer ${tok}`;
       } catch {
         // ignore

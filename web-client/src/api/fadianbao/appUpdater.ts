@@ -14,7 +14,7 @@ declare const __FDB_APP_VERSION__: string | undefined;
 export const FDB_CLIENT_VERSION = (
   typeof __FDB_APP_VERSION__ === 'string' && __FDB_APP_VERSION__.trim()
     ? __FDB_APP_VERSION__.trim()
-    : '4.6.15'
+    : '4.6.16'
 );
 
 export interface FdbPendingUpdate {

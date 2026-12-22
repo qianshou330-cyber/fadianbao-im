@@ -2051,14 +2051,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			if !g.canViewerSeeStory(r.ctx, st, me.UID) {
 				continue
 			}
-			if viewers, vErr := g.store.ListStoryViewers(r.ctx, goID, 500); vErr == nil {
-				for _, v := range viewers {
-					if v.UID == me.UID {
-						st.ViewedByMe = true
-						st.MyReaction = v.Reaction
-						break
-					}
-				}
+			if v, found, vErr := g.store.GetStoryViewer(r.ctx, goID, me.UID); vErr == nil && found && v != nil {
+				st.ViewedByMe = true
+				st.MyReaction = v.Reaction
 			}
 			items = append(items, g.mapStoryItem(r.ctx, *st, me.UID))
 		}
@@ -3255,6 +3250,40 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.StoriesToggleAllStoriesHiddenRequest
 		_ = req.Decode(r.buf)
 		return &tg.BoolTrue{}, true, nil
+
+	// Round 25 (R25-SRV-18): Clean spec-compliant empty responses for disabled commercial/wallet polling RPCs
+	// so native clients never spin in retry storms against HK production logs.
+	case tg.WalletGetStateRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.WalletGetStateRequest
+		_ = req.Decode(r.buf)
+		return &tg.WalletStateEmpty{}, true, nil
+
+	case tg.WalletTonConnectGetSessionsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.WalletTonConnectGetSessionsRequest
+		_ = req.Decode(r.buf)
+		return &tg.WalletTonConnectSessions{}, true, nil
+
+	case tg.PaymentsGetCurrencyRatesRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.PaymentsGetCurrencyRatesRequest
+		_ = req.Decode(r.buf)
+		return &tg.PaymentsCurrencyRates{}, true, nil
+
+	case tg.PaymentsGetPremiumGiftCodeOptionsRequestTypeID:
+		if _, err := g.requireAuth(r); err != nil {
+			return nil, true, err
+		}
+		var req tg.PaymentsGetPremiumGiftCodeOptionsRequest
+		_ = req.Decode(r.buf)
+		return &tg.PremiumGiftCodeOptionVector{}, true, nil
 	}
 
 	return nil, false, nil

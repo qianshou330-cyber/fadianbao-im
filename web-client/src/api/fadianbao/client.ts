@@ -17,8 +17,19 @@ import type {
   GoWSEvent,
 } from './types';
 
+import { IS_SCREEN_LOCKED_CACHE_KEY } from '../../config';
 import { getGlobal } from '../../global';
 import { clearAllMediaCaches, seedMemoryBlob } from '../../util/mediaLoader';
+import { updateSessionStorage } from '../../util/multiaccount';
+import {
+  addSessionStoreChangeListener,
+  isEncryptedSessionStoreEnabled,
+  isEncryptedSessionStoreHydrated,
+  isSessionStoreLocked,
+  readSessionValue,
+  removeSessionValue,
+  writeSessionValue,
+} from '../../util/passcode/sessionStore';
 import {
   discoverHealthyEndpoint,
   getAllCandidateEndpoints,
@@ -361,6 +372,12 @@ class FdbClient {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', (ev) => {
+        // When passcode vaulting is active/transitioning, plaintext fdb_* keys are
+        // intentionally removed from localStorage and kept inside the encrypted vault;
+        // never treat that plaintext cleanup as a cross-tab logout!
+        if (this.isPasscodeManagedStorage()) {
+          return;
+        }
         // Cross-tab logout detection: disconnect WS and clean local session immediately
         const tokenRemoved = (ev.key === STORAGE_TOKEN_KEY && !ev.newValue)
           || (ev.key === null && !localStorage.getItem(STORAGE_TOKEN_KEY));
@@ -376,6 +393,27 @@ class FdbClient {
             this.usersByUid.set(this.currentUser.uid, this.currentUser);
             fdbFeatureFlags.setCurrentRole(this.currentUser.role);
           }
+        }
+      });
+      addSessionStoreChangeListener(() => {
+        if (!isEncryptedSessionStoreEnabled() || !isEncryptedSessionStoreHydrated()) {
+          return;
+        }
+        const nextToken = readSessionValue(STORAGE_TOKEN_KEY) || '';
+        if (!nextToken) {
+          if (
+            (this.token || this.ws)
+            && !this.voluntaryLogoutInFlight
+            && !getGlobal().passcode?.isScreenLocked
+          ) {
+            this.forceLocalSignOut();
+          }
+          return;
+        }
+        this.restoreFromStorage();
+        if (this.currentUser) {
+          this.usersByUid.set(this.currentUser.uid, this.currentUser);
+          fdbFeatureFlags.setCurrentRole(this.currentUser.role);
         }
       });
       window.addEventListener('online', () => {
@@ -525,9 +563,40 @@ class FdbClient {
     this.pendingClientMsgs.delete(clientMsgId);
   }
 
+  private isPasscodeManagedStorage(): boolean {
+    try {
+      if (isEncryptedSessionStoreEnabled() || isSessionStoreLocked()) return true;
+      const passcode = getGlobal()?.passcode;
+      if (passcode?.isScreenLocked || passcode?.hasPasscode) return true;
+      return Boolean(localStorage.getItem(IS_SCREEN_LOCKED_CACHE_KEY));
+    } catch {
+      return false;
+    }
+  }
+
+  private writeAuthSessionValues(entries: Record<string, string | undefined>) {
+    try {
+      const pairs = Object.entries(entries);
+      if (!pairs.length) return;
+      pairs.forEach(([key, value]) => {
+        if (value === undefined) {
+          removeSessionValue(key);
+        } else {
+          writeSessionValue(key, value);
+        }
+      });
+      if (isEncryptedSessionStoreEnabled()) {
+        // Persist dirty sessionStore keys into encrypted IDB vault and notify sibling tabs
+        void updateSessionStorage(() => undefined).catch(() => undefined);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
   public syncFromStorageIfNeeded() {
     try {
-      const storedToken = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
+      const storedToken = readSessionValue(STORAGE_TOKEN_KEY) || '';
       if (storedToken && storedToken !== this.token) {
         this.restoreFromStorage();
         if (this.currentUser) {
@@ -566,9 +635,9 @@ class FdbClient {
 
   private restoreFromStorage() {
     try {
-      this.token = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
-      this.sessionId = localStorage.getItem(STORAGE_SESSION_ID_KEY) || '';
-      const rawUser = localStorage.getItem(STORAGE_USER_KEY);
+      this.token = readSessionValue(STORAGE_TOKEN_KEY) || '';
+      this.sessionId = readSessionValue(STORAGE_SESSION_ID_KEY) || '';
+      const rawUser = readSessionValue(STORAGE_USER_KEY);
       if (rawUser) {
         this.currentUser = JSON.parse(rawUser) as GoUser;
         if (this.currentUser?.uid && this.currentUser.fdb_id) {
@@ -589,13 +658,14 @@ class FdbClient {
       registerGoUserFdbId(user.uid, user.fdb_id);
     }
     if (sessionId) this.sessionId = sessionId;
-    try {
-      localStorage.setItem(STORAGE_TOKEN_KEY, token);
-      localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(user));
-      if (sessionId) localStorage.setItem(STORAGE_SESSION_ID_KEY, sessionId);
-    } catch {
-      // ignore
+    const entries: Record<string, string | undefined> = {
+      [STORAGE_TOKEN_KEY]: token,
+      [STORAGE_USER_KEY]: JSON.stringify(user),
+    };
+    if (sessionId) {
+      entries[STORAGE_SESSION_ID_KEY] = sessionId;
     }
+    this.writeAuthSessionValues(entries);
   }
 
   public buildPeerSettings(uid: string | undefined) {
@@ -672,7 +742,7 @@ class FdbClient {
     }
   }
 
-  public clearAuthStorage() {
+  public clearInMemoryAuthState() {
     this.token = '';
     this.sessionId = '';
     this.currentUser = undefined;
@@ -683,6 +753,10 @@ class FdbClient {
       window.clearTimeout(this.meRefreshTimer);
       this.meRefreshTimer = undefined;
     }
+    this.peerProfileRefreshTimers.forEach((timerId) => {
+      window.clearTimeout(timerId);
+    });
+    this.peerProfileRefreshTimers.clear();
     try { webrtcCallManager.hangUp(); } catch { /* ignore */ }
     try { groupCallMesh.leave(); } catch { /* ignore */ }
     try { fdbAppUpdater.stopMonitor(false); } catch { /* ignore */ }
@@ -705,6 +779,15 @@ class FdbClient {
     clearIdMappings();
     resetRemoteStickerPacks();
     void clearAllLocalCache();
+  }
+
+  public clearAuthStorage() {
+    this.clearInMemoryAuthState();
+    this.writeAuthSessionValues({
+      [STORAGE_TOKEN_KEY]: undefined,
+      [STORAGE_USER_KEY]: undefined,
+      [STORAGE_SESSION_ID_KEY]: undefined,
+    });
     try {
       localStorage.removeItem(STORAGE_TOKEN_KEY);
       localStorage.removeItem(STORAGE_USER_KEY);
@@ -1070,11 +1153,7 @@ class FdbClient {
     const nextToken = rawResp.refreshToken?.trim();
     if (nextToken && this.token && nextToken !== this.token) {
       this.token = nextToken;
-      try {
-        localStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
-      } catch {
-        // ignore
-      }
+      this.writeAuthSessionValues({ [STORAGE_TOKEN_KEY]: nextToken });
     }
 
     let data: any = {};
@@ -1235,11 +1314,7 @@ class FdbClient {
     const nextToken = refreshToken?.trim();
     if (nextToken && this.token && nextToken !== this.token) {
       this.token = nextToken;
-      try {
-        localStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
-      } catch {
-        // ignore
-      }
+      this.writeAuthSessionValues({ [STORAGE_TOKEN_KEY]: nextToken });
     }
   }
 
@@ -2746,11 +2821,7 @@ class FdbClient {
     const isSelf = Boolean(this.currentUser && this.currentUser.uid === merged.uid);
     if (isSelf) {
       this.currentUser = merged;
-      try {
-        localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(merged));
-      } catch {
-        // ignore storage quota errors
-      }
+      this.writeAuthSessionValues({ [STORAGE_USER_KEY]: JSON.stringify(merged) });
     }
 
     const mapped = mapGoUserToApiUser(merged, this.currentUser?.uid);
@@ -3196,11 +3267,7 @@ class FdbClient {
       case 'ws.ready': {
         if (evt.payload?.session_id) {
           this.sessionId = String(evt.payload.session_id);
-          try {
-            localStorage.setItem(STORAGE_SESSION_ID_KEY, this.sessionId);
-          } catch {
-            // ignore
-          }
+          this.writeAuthSessionValues({ [STORAGE_SESSION_ID_KEY]: this.sessionId });
         }
         break;
       }
@@ -3717,11 +3784,7 @@ class FdbClient {
             muted_until: mutedUntil,
             muted_reason: reason,
           };
-          try {
-            localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(this.currentUser));
-          } catch {
-            // ignore
-          }
+          this.writeAuthSessionValues({ [STORAGE_USER_KEY]: JSON.stringify(this.currentUser) });
         }
         if (!mutedUntil) {
           this.showToast('您的禁言已解除，现可正常发送消息');

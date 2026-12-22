@@ -89,14 +89,24 @@ func sqlClearWatermarkOrScreenshot(watermarkExpr, viewerParam string) string {
 }
 
 func sqlPreHistoryVisibleCond(viewerParam string) string {
-	return fmt.Sprintf(`(m.channel_type <> 2 OR EXISTS (SELECT 1 FROM users vu WHERE vu.uid = %s AND vu.role IN ('super_admin', 'admin')) OR NOT EXISTS (
-		SELECT 1 FROM groups g
-		JOIN group_members gm ON gm.group_id = g.group_id AND gm.user_uid = %s
-		WHERE g.group_id = m.channel_id
-		  AND g.pre_history_hidden = TRUE
-		  AND g.owner_uid <> %s
-		  AND gm.joined_at > m.created_at
-	))`, viewerParam, viewerParam, viewerParam)
+	return fmt.Sprintf(`(m.channel_type <> 2
+		OR m.from_uid = %s
+		OR EXISTS (SELECT 1 FROM users vu WHERE vu.uid = %s AND vu.role IN ('super_admin', 'admin'))
+		OR EXISTS (
+			SELECT 1 FROM groups g
+			WHERE g.group_id = m.channel_id
+			  AND (
+				NOT COALESCE(g.pre_history_hidden, FALSE)
+				OR g.owner_uid = %s
+				OR EXISTS (
+					SELECT 1 FROM group_members gm
+					WHERE gm.group_id = g.group_id
+					  AND gm.user_uid = %s
+					  AND (gm.role IN ('owner', 'admin') OR m.created_at >= gm.joined_at)
+				)
+			  )
+		)
+	)`, viewerParam, viewerParam, viewerParam, viewerParam)
 }
 
 func (m *MemoryStore) isHiddenForViewerLocked(viewerUID, channelID string, msg *models.AuditMessage) bool {
@@ -122,11 +132,21 @@ func (m *MemoryStore) isHiddenForViewerLocked(viewerUID, channelID string, msg *
 			return true
 		}
 	}
-	if msg.ChannelType == models.ChannelTypeGroup && !viewerIsAdmin {
+	if msg.ChannelType == models.ChannelTypeGroup && !viewerIsAdmin && msg.FromUID != viewerUID {
 		if g := m.groups[msg.ChannelID]; g != nil && g.PreHistoryHidden && g.OwnerUID != viewerUID {
-			if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
-				if joinedAt, ok := jm[viewerUID]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
-					return true
+			isMember := false
+			if mems := m.groupMemberSet[msg.ChannelID]; mems != nil {
+				_, isMember = mems[viewerUID]
+			}
+			if !isMember {
+				return true
+			}
+			roles := m.groupMemberRoles[msg.ChannelID]
+			if roles == nil || (roles[viewerUID] != "owner" && roles[viewerUID] != "admin") {
+				if jm := m.groupMemberJoinedAt[msg.ChannelID]; jm != nil {
+					if joinedAt, ok := jm[viewerUID]; ok && !joinedAt.IsZero() && msg.CreatedAt.Before(joinedAt) {
+						return true
+					}
 				}
 			}
 		}

@@ -36,6 +36,7 @@ import {
   HealthProbeRun,
   HealthStatusLevel,
 } from '../api';
+import ConfirmActionModal from '../components/ConfirmActionModal';
 
 type StatusFilter = 'open' | 'resolved' | 'ignored' | 'all';
 type PlatformFilter = 'all' | 'web' | 'android' | 'ios' | 'windows' | 'admin';
@@ -333,6 +334,7 @@ export default function HealthWatchdogPage({
   const [toast, setToast] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [purgingLegacy777000, setPurgingLegacy777000] = useState(false);
+  const [confirmPurge777000Open, setConfirmPurge777000Open] = useState(false);
   const [backfillingMedia, setBackfillingMedia] = useState(false);
   const [markingAlertsRead, setMarkingAlertsRead] = useState(false);
 
@@ -718,7 +720,7 @@ export default function HealthWatchdogPage({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void handlePurgeLegacy777000()}
+            onClick={() => setConfirmPurge777000Open(true)}
             disabled={purgingLegacy777000}
             className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-500/20 hover:text-rose-200 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
@@ -1679,6 +1681,25 @@ export default function HealthWatchdogPage({
           </>
         )}
       </div>
+
+      <ConfirmActionModal
+        open={confirmPurge777000Open}
+        danger
+        loading={purgingLegacy777000}
+        testId="confirm-purge-777000-modal"
+        confirmTestId="confirm-purge-777000-submit"
+        title="确认清理历史 777000 巡检告警消息？"
+        description="将批量删除历史由系统健康巡检写入「发电报 服务通知 (777000)」的旧告警消息，并同步向所有在线客户端广播清理本地缓存。"
+        impactSummary="此操作为不可逆的数据清理，仅影响历史巡检告警记录，不会删除正常官方通知与普通聊天记录。"
+        confirmText="确认清理"
+        onCancel={() => {
+          if (!purgingLegacy777000) setConfirmPurge777000Open(false);
+        }}
+        onConfirm={async () => {
+          await handlePurgeLegacy777000();
+          setConfirmPurge777000Open(false);
+        }}
+      />
     </div>
   );
 }

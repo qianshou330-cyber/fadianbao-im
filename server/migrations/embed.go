@@ -77,3 +77,6 @@ var V4612Round21MiniAppDefaultURLAndInlineSQL string
 //go:embed 025_round24_ttl_indexes_and_cleanup.sql
 var V4615Round24TTLIndexesAndCleanupSQL string
 
+//go:embed 026_round25_auxiliary_sessions.sql
+var V4616Round25AuxiliarySessionsSQL string
+

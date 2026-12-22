@@ -82,7 +82,7 @@ func TestRound20AppConfigAndDirectUploadStubBridge(t *testing.T) {
 	for _, entry := range appCfgObj.(*tg.HelpAppConfig).Config.(*tg.JSONObject).Value {
 		kv[entry.Key] = entry.Value
 	}
-	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.15" {
+	if v, ok := kv["fdb_version"].(*tg.JSONString); !ok || v.Value != "4.6.16" {
 		t.Fatalf("expected fdb_version=4.6.15, got %#v", kv["fdb_version"])
 	}
 	if v, ok := kv["fdb_direct_upload_enabled"].(*tg.JSONBool); !ok || !v.Value {

@@ -146,11 +146,33 @@ type UserSession struct {
 	IPAddr        string     `json:"ip_addr"`
 	UserAgent     string     `json:"user_agent"`
 	PermAuthKeyID int64      `json:"perm_auth_key_id,omitempty"`
+	IsAuxiliary   bool       `json:"is_auxiliary,omitempty"`
 	Unconfirmed   bool       `json:"unconfirmed"`
 	ConfirmedAt   *time.Time `json:"confirmed_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	LastActiveAt  time.Time  `json:"last_active_at"`
 	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+}
+
+// IsAuxiliarySession reports whether a session row represents a cross-DC media-only
+// auxiliary connection that must be excluded from user-facing active device lists (R25-SRV-08).
+func IsAuxiliarySession(s UserSession) bool {
+	if s.IsAuxiliary {
+		return true
+	}
+	if strings.HasPrefix(s.SessionID, "mt_dc_") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(s.Platform), "MTProto-Aux")
+}
+
+// IsHistoricalAuxiliarySession identifies legacy pre-v4.6.16 cross-DC imported media rows
+// created with generic ("FaDianBao Client", "MTProto") metadata so idle copies (>1h) can be cleaned up.
+func IsHistoricalAuxiliarySession(s UserSession) bool {
+	if IsAuxiliarySession(s) {
+		return true
+	}
+	return strings.TrimSpace(s.DeviceName) == "FaDianBao Client" && strings.TrimSpace(s.Platform) == "MTProto"
 }
 
 const DefaultInviteGreetingTemplate = "用户{nickname}通过你的邀请码{code}成功注册，现在可以开始聊天了"

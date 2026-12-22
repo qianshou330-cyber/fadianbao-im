@@ -107,6 +107,7 @@ func TestTranslatePreserveEntitiesAndLongChunking(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
+	srv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.TranslateAPIURL = mockLLM.URL + "/v1/chat/completions"
 	sys.TranslateAPIKey = "sk-test-round5"

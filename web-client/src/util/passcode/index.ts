@@ -834,6 +834,9 @@ function getSessionStorageKeys() {
     ...DC_IDS.map((dcId) => `dc${dcId}_auth_key`),
     ...DC_IDS.map((dcId) => `dc${dcId}_hash`),
     ...DC_IDS.map((dcId) => `dc${dcId}_server_salt`),
+    'fdb_jwt_token',
+    'fdb_current_user',
+    'fdb_session_id',
   ];
 }
 

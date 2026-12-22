@@ -201,7 +201,8 @@ func TestRetentionFriendsDefaultAndSMSRegistration(t *testing.T) {
 	}))
 	defer mockSMS.Close()
 
-	// Admin configures SMS gateway & switches registration_mode to sms_open
+	// Admin configures SMS gateway & switches registration_mode to sms_open (allow loopback mock in test)
+	srv.SetAllowLocalProxyTargetsForTest(true)
 	cfgSMS := doReq(t, h, http.MethodPatch, "/api/v1/admin/settings", superToken, map[string]any{
 		"registration_mode": models.RegModeSMSOpen,
 		"sms_enabled":       true,

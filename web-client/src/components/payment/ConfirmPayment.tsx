@@ -51,8 +51,32 @@ const ConfirmPayment = ({
       switch (eventType) {
         case 'web_app_open_tg_link':
           if (!noRedirect) {
-            const linkUrl = TME_LINK_PREFIX + eventData.path_full!;
-            openTelegramLink({ url: linkUrl });
+            const rawPath = String(eventData.path_full || '').trim().replace(/^\/+/, '');
+            const pathOnly = rawPath.split(/[?#]/, 1)[0];
+            const segments = pathOnly.split('/').filter(Boolean);
+            let isSafePath = Boolean(rawPath) && segments.length > 0;
+            if (isSafePath) {
+              for (const seg of segments) {
+                if (seg === '..' || seg.includes('\\')) {
+                  isSafePath = false;
+                  break;
+                }
+                try {
+                  const decoded = decodeURIComponent(seg);
+                  if (decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+                    isSafePath = false;
+                    break;
+                  }
+                } catch {
+                  isSafePath = false;
+                  break;
+                }
+              }
+            }
+            if (isSafePath) {
+              const prefix = TME_LINK_PREFIX.endsWith('/') ? TME_LINK_PREFIX : `${TME_LINK_PREFIX}/`;
+              openTelegramLink({ url: `${prefix}${rawPath}` });
+            }
           }
           onClose();
           break;

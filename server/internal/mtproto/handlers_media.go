@@ -714,6 +714,25 @@ func detectImageDimsFromFile(path string) (int, int) {
 	return cfg.Width, cfg.Height
 }
 
+// validateMTProtoThumbBytes strictly enforces that uploaded thumbnails are valid JPEG, PNG, or WebP images
+// within safe dimension bounds (R25-SRV-19).
+func validateMTProtoThumbBytes(tb []byte) bool {
+	if len(tb) == 0 {
+		return false
+	}
+	if err := api.ValidateImageDimensions(tb); err != nil {
+		return false
+	}
+	if len(tb) >= 12 && string(tb[:4]) == "RIFF" && string(tb[8:12]) == "WEBP" {
+		return true
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(tb))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return false
+	}
+	return format == "jpeg" || format == "png"
+}
+
 func inputFileIDOf(in tg.InputFileClass) int64 {
 	switch f := in.(type) {
 	case *tg.InputFile:
@@ -958,20 +977,26 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 			return nil, 0, 0, tgerr.New(400, "MEDIA_INVALID")
 		}
 		if thumbIn != nil {
-			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && len(tb) > 0 {
-				if dimErr := api.ValidateImageDimensions(tb); dimErr == nil {
-					mediaDir := g.mediaDirPath()
-					if err := os.MkdirAll(mediaDir, 0o755); err == nil {
-						tKey := directMF.FileID + ".thumb.jpg"
-						if wErr := os.WriteFile(filepath.Join(mediaDir, tKey), tb, 0o644); wErr == nil {
-							if directMF.ThumbKey == "" {
-								directMF.ThumbKey = tKey
-								directMF.ThumbSizeBytes = int64(len(tb))
-							}
-							if directMF.PosterKey == "" && strings.EqualFold(directMF.Kind, "video") {
-								directMF.PosterKey = tKey
-								directMF.PosterSizeBytes = int64(len(tb))
-							}
+			if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
+				mediaDir := g.mediaDirPath()
+				if err := os.MkdirAll(mediaDir, 0o755); err == nil {
+					tKey := directMF.FileID + ".thumb.jpg"
+					if wErr := os.WriteFile(filepath.Join(mediaDir, tKey), tb, 0o644); wErr == nil {
+						changed := false
+						if directMF.ThumbKey == "" {
+							directMF.ThumbKey = tKey
+							directMF.ThumbSizeBytes = int64(len(tb))
+							changed = true
+						}
+						if directMF.PosterKey == "" && strings.EqualFold(directMF.Kind, "video") {
+							directMF.PosterKey = tKey
+							directMF.PosterSizeBytes = int64(len(tb))
+							changed = true
+						}
+						if changed {
+							directMF.OSSSynced = false
+							directMF.LocalEvicted = false
+							_ = g.store.MarkMediaOSSSynced(ctx, directMF.FileID, false)
 							_ = g.store.UpdateMediaFileMetadata(ctx, directMF)
 							if g.apiSrv != nil {
 								g.apiSrv.SyncMediaFileToOSS(ctx, directMF)
@@ -1107,10 +1132,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 		return nil, 0, 0, err
 	}
 
-	// Optional client-uploaded thumbnail (e.g., JPEG preview for GIF or video)
+	// Optional client-uploaded thumbnail (e.g., JPEG/PNG/WebP preview for GIF or video)
 	var uploadedThumbBytes []byte
 	if thumbIn != nil {
-		if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && len(tb) > 0 {
+		if tb, tErr := g.readUploadedFileBytes(uploaderUID, thumbIn, 2<<20); tErr == nil && validateMTProtoThumbBytes(tb) {
 			uploadedThumbBytes = tb
 		}
 	}
@@ -1131,7 +1156,7 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 	}
 
 	saveThumbForFile := func(goFileID string, thumbBytes []byte) string {
-		if len(thumbBytes) == 0 {
+		if !validateMTProtoThumbBytes(thumbBytes) {
 			return ""
 		}
 		tKey := goFileID + ".thumb.jpg"
@@ -1260,6 +1285,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 					if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
 						existing.ThumbKey = tk
 						existing.ThumbSizeBytes = int64(len(uploadedThumbBytes))
+						existing.OSSSynced = false
+						existing.LocalEvicted = false
+						_ = g.store.MarkMediaOSSSynced(ctx, existing.FileID, false)
 						_ = g.store.UpdateMediaFileMetadata(ctx, existing)
 					}
 				}
@@ -1371,8 +1399,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 
 		isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
 		isImageMime := strings.HasPrefix(strings.ToLower(mimeType), "image/") && !strings.EqualFold(mimeType, "image/svg+xml")
-		if (isImageMime || kind == "gif" || ((kind == "image" || kind == "avatar" || kind == "sticker") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
-			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) {
+		isRasterKind := kind == "gif" || ((kind == "image" || kind == "photo" || kind == "avatar") && !isVideoAvatar)
+		if (isImageMime || isRasterKind || (kind == "sticker" && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
+			if dimErr := api.ValidateImageFileDimensions(fullPath); errors.Is(dimErr, api.ErrImageTooLarge) ||
+				((isImageMime || isRasterKind) && errors.Is(dimErr, api.ErrImageInvalidHeader)) {
 				_ = os.Remove(fullPath)
 				committed = true
 				return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
@@ -1583,6 +1613,9 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 				if tk := saveThumbForFile(existing.FileID, uploadedThumbBytes); tk != "" {
 					existing.ThumbKey = tk
 					existing.ThumbSizeBytes = int64(len(uploadedThumbBytes))
+					existing.OSSSynced = false
+					existing.LocalEvicted = false
+					_ = g.store.MarkMediaOSSSynced(ctx, existing.FileID, false)
 					_ = g.store.UpdateMediaFileMetadata(ctx, existing)
 				}
 			}
@@ -1609,8 +1642,10 @@ func (g *Gateway) commitInputFileWithThumb(ctx context.Context, uploaderUID stri
 
 	isVideoAvatar := kind == "avatar" && (strings.HasPrefix(strings.ToLower(mimeType), "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm")
 	isImageMime := strings.HasPrefix(strings.ToLower(mimeType), "image/") && !strings.EqualFold(mimeType, "image/svg+xml")
-	if (isImageMime || kind == "gif" || ((kind == "image" || kind == "avatar" || kind == "sticker") && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
-		if dimErr := api.ValidateImageDimensions(assembled); errors.Is(dimErr, api.ErrImageTooLarge) {
+	isRasterKind := kind == "gif" || ((kind == "image" || kind == "photo" || kind == "avatar") && !isVideoAvatar)
+	if (isImageMime || isRasterKind || (kind == "sticker" && !isVideoAvatar)) && !strings.EqualFold(mimeType, "image/svg+xml") {
+		if dimErr := api.ValidateImageDimensions(assembled); errors.Is(dimErr, api.ErrImageTooLarge) ||
+			((isImageMime || isRasterKind) && errors.Is(dimErr, api.ErrImageInvalidHeader)) {
 			return nil, 0, 0, tgerr.New(400, "IMAGE_PROCESS_FAILED")
 		}
 	}

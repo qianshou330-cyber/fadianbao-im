@@ -289,6 +289,9 @@ func TestRound23MTProtoP0SearchChannelDiffTTLStickersAndLangpack(t *testing.T) {
 	if _, err := callRPC(t, gw, s2, &tg.ChannelsEditTitleRequest{Channel: inputCh, Title: "Hijacked"}); err == nil {
 		t.Fatalf("P1 #8: admin without change_info must NOT edit channel title")
 	}
+	// Demote u2 back to regular member before testing late-member pre_history_hidden enforcement
+	// (Round 25 R25-SRV-06 exempts group admins from pre_history_hidden).
+	_ = st.SetGroupAdmin(ctx, grp.GroupID, u2.UID, u1.UID, "member", nil, "")
 
 	// ==================== 6. P0 fetchMessagesByInputIDs (channels.getMessages & messages.getMessages) ====================
 	// Seed locally-hidden, recalled, and reply-to-prehistory messages in PreHistoryHidden group, plus cleared DM message.

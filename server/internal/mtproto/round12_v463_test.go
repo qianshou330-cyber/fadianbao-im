@@ -338,7 +338,7 @@ func TestRound12CDNFileRefVideoAvatarDomainsAndUsernameLock(t *testing.T) {
 			kvMap[kv.Key] = v.Value
 		}
 	}
-	if kvMap["fdb_version"] != "4.6.15" {
+	if kvMap["fdb_version"] != "4.6.16" {
 		t.Fatalf("expected fdb_version=4.6.15, got %v", kvMap["fdb_version"])
 	}
 	if kvMap["fdb_media_cdn_base_url"] != "https://cdn.aiwl2027.com" {

@@ -1302,8 +1302,9 @@ func (s *Server) StartOSSRetryLoop(ctx context.Context) {
 	}
 }
 
-// RunOSSRetryBatch scans up to limit unsynced media_files records (oldest first), uploads local files to OSS
-// (sync <= 10MB, async > 10MB), and returns counts of queued, synced, and remaining unsynced records.
+// RunOSSRetryBatch scans unsynced media_files records (oldest first) using cursor pagination so
+// unrecoverable/dead rows never starve newer files, uploads local files to OSS (sync <= 10MB, async > 10MB),
+// and returns counts of queued, synced, and remaining unsynced records (R25-SRV-15).
 func (s *Server) RunOSSRetryBatch(ctx context.Context, limit int) (queued, synced, remaining int, err error) {
 	if s == nil || s.store == nil {
 		return 0, 0, 0, nil
@@ -1319,65 +1320,103 @@ func (s *Server) RunOSSRetryBatch(ctx context.Context, limit int) (queued, synce
 	if limit > 500 {
 		limit = 500
 	}
-	unsynced, err := s.store.ListUnsyncedMediaFiles(ctx, limit)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	for i := range unsynced {
-		mf := unsynced[i]
-		keys := mediaKeysForOSS(&mf)
-		if len(keys) == 0 {
-			continue
+	now := time.Now().UTC()
+	var afterTS time.Time
+	var afterID string
+	actionable := 0
+	const maxScanPages = 10
+	for page := 0; page < maxScanPages && actionable < limit; page++ {
+		batch, lErr := s.store.ListUnsyncedMediaFilesAfter(ctx, afterTS, afterID, limit)
+		if lErr != nil {
+			return queued, synced, 0, lErr
 		}
-		hasLocal := false
-		for _, k := range keys {
-			abs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(k.relKey))
-			if _, statErr := os.Stat(abs); statErr == nil {
-				hasLocal = true
+		if len(batch) == 0 {
+			break
+		}
+		for i := range batch {
+			mf := batch[i]
+			afterTS = mf.CreatedAt
+			afterID = mf.FileID
+			if actionable >= limit {
 				break
 			}
-		}
-		if !hasLocal {
-			// Check if primary object already exists in OSS (e.g., DB flag lost after crash)
-			if mf.StorageKey != "" {
-				hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
-				_, _, exists, hErr := ossStore.HeadObject(hctx, mf.StorageKey)
-				hcancel()
-				if hErr == nil && exists {
+			if s.isOSSDeadQuarantined(mf.FileID, now) {
+				continue
+			}
+			keys := mediaKeysForOSS(&mf)
+			if len(keys) == 0 {
+				s.markOSSDeadQuarantined(mf.FileID, now)
+				continue
+			}
+			hasLocal := false
+			for _, k := range keys {
+				abs := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(k.relKey))
+				if _, statErr := os.Stat(abs); statErr == nil {
+					hasLocal = true
+					break
+				}
+			}
+			if !hasLocal {
+				// Verify ALL keys exist in OSS before marking synced; if missing locally AND 404 in OSS, quarantine so it never starves newer rows.
+				allInOSS := true
+				anyHeadErr := false
+				for _, k := range keys {
+					hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+					_, _, exists, hErr := ossStore.HeadObject(hctx, k.relKey)
+					hcancel()
+					if hErr != nil {
+						anyHeadErr = true
+						allInOSS = false
+						break
+					}
+					if !exists {
+						allInOSS = false
+						break
+					}
+				}
+				if allInOSS {
 					_ = s.store.MarkMediaOSSSynced(ctx, mf.FileID, true)
 					mf.OSSSynced = true
 					s.mediaCache.Put(&mf)
 					synced++
+					actionable++
+				} else if !anyHeadErr {
+					log.Printf("[oss-retry] quarantining dead media row (missing locally and 404 in OSS) file_id=%s", mf.FileID)
+					s.markOSSDeadQuarantined(mf.FileID, now)
+				}
+				continue
+			}
+			actionable++
+			if mf.SizeBytes <= ossMediaSyncThresholdBytes {
+				s.SyncMediaFileToOSS(ctx, &mf)
+				if mf.OSSSynced {
+					synced++
+				}
+			} else {
+				snap := mf
+				fileID := snap.FileID
+				mediaDir := s.cfg.MediaDir
+				enq := ossStore.enqueueAsync(ossSyncJob{
+					fileID:   fileID,
+					mediaDir: mediaDir,
+					keys:     keys,
+					onSynced: func() {
+						mctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = s.store.MarkMediaOSSSynced(mctx, fileID, true)
+						if latest, gErr := s.store.GetMediaFile(mctx, fileID); gErr == nil && latest != nil {
+							latest.OSSSynced = true
+							s.mediaCache.Put(latest)
+						}
+						cancel()
+					},
+				})
+				if enq {
+					queued++
 				}
 			}
-			continue
 		}
-		if mf.SizeBytes <= ossMediaSyncThresholdBytes {
-			s.SyncMediaFileToOSS(ctx, &mf)
-			if mf.OSSSynced {
-				synced++
-			}
-		} else {
-			snap := mf
-			fileID := snap.FileID
-			mediaDir := s.cfg.MediaDir
-			enq := ossStore.enqueueAsync(ossSyncJob{
-				fileID:   fileID,
-				mediaDir: mediaDir,
-				keys:     keys,
-				onSynced: func() {
-					mctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = s.store.MarkMediaOSSSynced(mctx, fileID, true)
-					if latest, gErr := s.store.GetMediaFile(mctx, fileID); gErr == nil && latest != nil {
-						latest.OSSSynced = true
-						s.mediaCache.Put(latest)
-					}
-					cancel()
-				},
-			})
-			if enq {
-				queued++
-			}
+		if len(batch) < limit {
+			break
 		}
 	}
 	if stats, sErr := s.store.GetMediaOSSStats(ctx); sErr == nil {
@@ -1443,7 +1482,8 @@ func (s *Server) StartLocalMediaCacheEvictionLoop(ctx context.Context) {
 // EvictOldLocalMediaCache removes local SSD hot-cache copies for OSS-synced media older than maxAge
 // (and continues oldest-first if local media dir still exceeds maxLocalBytes). Unsynced media is NEVER evicted.
 func (s *Server) EvictOldLocalMediaCache(ctx context.Context, maxAge time.Duration, maxLocalBytes int64) (evictedFiles int, freedBytes int64) {
-	if s == nil || s.store == nil || s.MediaObjectStore() == nil || strings.TrimSpace(s.cfg.MediaDir) == "" {
+	ossStore := s.MediaObjectStore()
+	if s == nil || s.store == nil || ossStore == nil || strings.TrimSpace(s.cfg.MediaDir) == "" {
 		return 0, 0
 	}
 	evictKeys := func(mf models.MediaFile) {
@@ -1451,6 +1491,7 @@ func (s *Server) EvictOldLocalMediaCache(ctx context.Context, maxAge time.Durati
 			return
 		}
 		allEvicted := true
+		needResync := false
 		for _, k := range mediaKeysForOSS(&mf) {
 			if refs, err := s.store.CountUnsyncedMediaStorageKeyRefs(ctx, k.relKey, mf.FileID); err != nil {
 				allEvicted = false
@@ -1467,6 +1508,17 @@ func (s *Server) EvictOldLocalMediaCache(ctx context.Context, maxAge time.Durati
 				}
 				continue
 			}
+			// R25-SRV-15: Verify each individual key exists in OSS via HeadObject BEFORE os.Remove!
+			hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _, existsInOSS, hErr := ossStore.HeadObject(hctx, k.relKey)
+			hcancel()
+			if hErr != nil || !existsInOSS {
+				allEvicted = false
+				if hErr == nil && !existsInOSS {
+					needResync = true
+				}
+				continue
+			}
 			if remErr := os.Remove(abs); remErr == nil {
 				evictedFiles++
 				freedBytes += st.Size()
@@ -1474,7 +1526,11 @@ func (s *Server) EvictOldLocalMediaCache(ctx context.Context, maxAge time.Durati
 				allEvicted = false
 			}
 		}
-		if allEvicted {
+		if needResync {
+			_ = s.store.MarkMediaOSSSynced(ctx, mf.FileID, false)
+			mf.OSSSynced = false
+			s.mediaCache.Put(&mf)
+		} else if allEvicted {
 			_ = s.store.MarkMediaLocalEvicted(ctx, mf.FileID, true)
 		}
 	}

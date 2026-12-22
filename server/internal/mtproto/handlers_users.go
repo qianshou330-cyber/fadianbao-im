@@ -117,8 +117,11 @@ func (g *Gateway) ensureNormalizedVideoAvatar(ctx context.Context, vmf *models.M
 		vmf.DurationMS = nav.DurationMS
 	}
 	vmf.FastStartReady = true
+	vmf.OSSSynced = false
+	vmf.LocalEvicted = false
 	api.PopulateMediaDerivativeSizes(mediaDir, vmf)
 	if g.store != nil {
+		_ = g.store.MarkMediaOSSSynced(ctx, vmf.FileID, false)
 		_ = g.store.UpdateMediaFileMetadata(ctx, vmf)
 	}
 	g.putMediaFileCache(vmf)
@@ -968,6 +971,36 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 				}
 				if u.UID != me.UID && !isAdminViewer && g.store.IsBlocked(r.ctx, u.UID, me.UID) {
 					return nil, true, tgerr.New(403, "USER_IS_BLOCKED")
+				}
+				// Round 25 (R25-SRV-07): Prevent u_<uid> fallback from bypassing allow_add_contact=false
+				// unless caller is self, contact, admin with AdminBypassFlags, or target has a story visible to caller.
+				if u.UID != me.UID {
+					settings, _ := g.store.GetSettings(r.ctx)
+					allowStranger := settings.Features.AllowAddContact || (isAdminViewer && settings.AdminBypassFlags)
+					if !allowStranger && !g.store.HasContact(r.ctx, me.UID, u.UID) {
+						hasVisibleStory := false
+						if activeStories, sErr := g.store.ListUserStories(r.ctx, u.UID, me.UID, false); sErr == nil {
+							for i := range activeStories {
+								if g.canViewerSeeStory(r.ctx, &activeStories[i], me.UID) {
+									hasVisibleStory = true
+									break
+								}
+							}
+						}
+						if !hasVisibleStory {
+							if pinnedStories, sErr := g.store.ListPinnedUserStories(r.ctx, u.UID, me.UID); sErr == nil {
+								for i := range pinnedStories {
+									if g.canViewerSeeStory(r.ctx, &pinnedStories[i], me.UID) {
+										hasVisibleStory = true
+										break
+									}
+								}
+							}
+						}
+						if !hasVisibleStory {
+							return nil, true, tgerr.New(403, "USERNAME_SEARCH_DISABLED")
+						}
+					}
 				}
 				tu := g.mapUser(r.ctx, u, me.UID, u.UID == me.UID)
 				return &tg.ContactsResolvedPeer{

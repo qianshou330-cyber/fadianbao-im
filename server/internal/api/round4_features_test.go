@@ -37,7 +37,8 @@ func TestRound4UnifiedOneStepSMSLoginOrAutoRegister(t *testing.T) {
 	}))
 	defer mockSMS.Close()
 
-	// Configure SMS gateway under RegModeSMSAndInvite first
+	// Configure SMS gateway under RegModeSMSAndInvite first (allow loopback mock in test)
+	srv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.RegistrationMode = models.RegModeSMSAndInvite
 	sys.SMSEnabled = true

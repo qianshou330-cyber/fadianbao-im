@@ -127,6 +127,15 @@ type Server struct {
 	authInvalidatorMu      sync.RWMutex
 	onInvalidateUserAuth   func(uid string)
 	onInvalidateSessAuth   func(sessionID string)
+	lifecycleCtx           context.Context
+	lifecycleCancel        context.CancelFunc
+	broadcastRunMu         sync.Mutex
+	broadcastActiveTasks   map[string]struct{}
+	broadcastActiveByUser  map[string]int
+	miniAppProxyTicketMu   sync.Mutex
+	miniAppProxyTicketUsed map[string]time.Time
+	ossDeadMu              sync.Mutex
+	ossDeadQuarantine      map[string]time.Time
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -142,31 +151,39 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		}
 	})
 	trustedCIDRs := parseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:                 cfg,
-		store:               st,
-		messenger:           hub,
-		hub:                 hub,
-		mediaCache:          newMediaMetaCache(mediaMetaCacheCapacity),
-		sms:                 newSMSManager(),
-		trustedProxyCIDRs:   trustedCIDRs,
-		strictProxyCIDRs:    len(trustedCIDRs) > 0,
-		apnsSender:          NewAPNSSender(cfg),
-		sessionLastTouch:    make(map[string]time.Time),
-		slowModeLastSent:    make(map[string]time.Time),
-		watchdogLastAlert:   make(map[string]time.Time),
-		miniAppWSConns:      make(map[int64]*atomic.Int64),
-		miniAppQuotaAlerted: make(map[string]bool),
-		mediaOSS:            NewMediaObjectStoreFromEnvFile(cfg.OSSSyncEnvFile),
-		translateRateMap:    make(map[string][]time.Time),
-		transcribeRateMap:   make(map[string][]time.Time),
-		viewsRateMap:        make(map[string][]time.Time),
-		viewsDedupMap:       make(map[string]time.Time),
-		directUploads:       make(map[string]*directUploadSession),
-		directUploadPending: make(map[string]int),
-		directUploadDone:    make(map[string]completedDirectUploadEntry),
-		directUploadStopCh:  make(chan struct{}),
+		cfg:                    cfg,
+		store:                  st,
+		messenger:              hub,
+		hub:                    hub,
+		mediaCache:             newMediaMetaCache(mediaMetaCacheCapacity),
+		sms:                    newSMSManager(),
+		trustedProxyCIDRs:      trustedCIDRs,
+		strictProxyCIDRs:       len(trustedCIDRs) > 0,
+		apnsSender:             NewAPNSSender(cfg),
+		sessionLastTouch:       make(map[string]time.Time),
+		slowModeLastSent:       make(map[string]time.Time),
+		watchdogLastAlert:      make(map[string]time.Time),
+		miniAppWSConns:         make(map[int64]*atomic.Int64),
+		miniAppQuotaAlerted:    make(map[string]bool),
+		mediaOSS:               NewMediaObjectStoreFromEnvFile(cfg.OSSSyncEnvFile),
+		translateRateMap:       make(map[string][]time.Time),
+		transcribeRateMap:      make(map[string][]time.Time),
+		viewsRateMap:           make(map[string][]time.Time),
+		viewsDedupMap:          make(map[string]time.Time),
+		directUploads:          make(map[string]*directUploadSession),
+		directUploadPending:    make(map[string]int),
+		directUploadDone:       make(map[string]completedDirectUploadEntry),
+		directUploadStopCh:     make(chan struct{}),
+		lifecycleCtx:           lifeCtx,
+		lifecycleCancel:        lifeCancel,
+		broadcastActiveTasks:   make(map[string]struct{}),
+		broadcastActiveByUser:  make(map[string]int),
+		miniAppProxyTicketUsed: make(map[string]time.Time),
+		ossDeadQuarantine:      make(map[string]time.Time),
 	}
+	s.sms.configureSSRFTransport(s.proxyDialContext, s.allowLocalProxyTargetsForTest.Load)
 	hub.SetPresenceFilter(func(viewerUID, targetUID string) bool {
 		if viewerUID == "" || targetUID == "" {
 			return false
@@ -470,6 +487,7 @@ func (s *Server) routes() chi.Router {
 		pr.Get("/api/v1/users/resolve/{username}", s.handleResolveUsername)
 		pr.Patch("/api/v1/account/sessions/{sessionID}", s.handleConfirmSession)
 		pr.Post("/api/v1/mini-apps/{id}/ws-ticket", s.handleIssueMiniAppWSTicket)
+		pr.Post("/api/v1/mini-apps/{id}/proxy-session", s.handleCreateMiniAppProxySession)
 		pr.Get("/api/v1/privacy/rules", s.handleGetPrivacySettings)
 		pr.Put("/api/v1/privacy/rules", s.handlePutPrivacyRules)
 
@@ -673,7 +691,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		claims.Role = u.Role
 		// Sliding session renewal: when remaining JWT TTL < 90 days, transparently emit fresh 365-day token.
-		if claims.ExpiresAt != nil && time.Until(claims.ExpiresAt.Time) < jwtSlidingRefreshLeft {
+		// Round 25 (R25-SRV-09): NEVER sliding-refresh legacy sessionless JWTs (SessionID == "").
+		if strings.TrimSpace(claims.SessionID) != "" && claims.ExpiresAt != nil && time.Until(claims.ExpiresAt.Time) < jwtSlidingRefreshLeft {
 			if fresh, signErr := s.signJWTWithSession(u, claims.SessionID); signErr == nil {
 				w.Header().Set("X-Fdb-Refresh-Token", fresh)
 			}
@@ -1121,10 +1140,30 @@ func (s *Server) finishAuthResponseWithExtra(w http.ResponseWriter, r *http.Requ
 		deviceName = cleanDevice
 	}
 	existingSessions, _ := s.store.ListSessions(r.Context(), u.UID)
-	isNewDevice := len(existingSessions) > 0
+	nowUTC := time.Now().UTC()
+	isNewDevice := false
+	for _, ex := range existingSessions {
+		if ex.RevokedAt != nil || models.IsAuxiliarySession(ex) {
+			continue
+		}
+		if ex.Unconfirmed && !ex.CreatedAt.IsZero() && nowUTC.Sub(ex.CreatedAt) > 24*time.Hour {
+			continue
+		}
+		if models.IsHistoricalAuxiliarySession(ex) {
+			lastAct := ex.LastActiveAt
+			if lastAct.IsZero() {
+				lastAct = ex.CreatedAt
+			}
+			if !lastAct.IsZero() && nowUTC.Sub(lastAct) > time.Hour {
+				continue
+			}
+		}
+		isNewDevice = true
+		break
+	}
 	var confirmedAt *time.Time
 	if !isNewDevice {
-		now := time.Now().UTC()
+		now := nowUTC
 		confirmedAt = &now
 	}
 	newSess := &models.UserSession{
@@ -3295,41 +3334,52 @@ func (s *Server) handleCreateBroadcastTask(w http.ResponseWriter, r *http.Reques
 			Status:       "pending",
 		})
 	}
+	if code, msg := s.tryAcquireBroadcastRun(claims.UID, task.ID); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
 	if err := s.store.CreateBroadcastTask(r.Context(), task, targets); err != nil {
+		s.releaseBroadcastRun(claims.UID, task.ID)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	// Dispatch synchronously if tiny & fast (throttle == 0) or asynchronously with throttle
 	if task.ThrottleMS == 0 {
-		s.executeBroadcast(context.Background(), task)
+		s.executeBroadcast(s.lifecycleContext(), task)
 		updated, _ := s.store.GetBroadcastTask(r.Context(), claims.UID, task.ID)
 		writeJSON(w, http.StatusCreated, map[string]any{"task": updated})
 		return
 	}
-	go s.executeBroadcast(context.Background(), task)
+	go s.executeBroadcast(s.lifecycleContext(), task)
 	writeJSON(w, http.StatusCreated, map[string]any{"task": task})
 }
 
 func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTask) {
+	defer s.releaseBroadcastRun(task.OwnerUID, task.ID)
 	sent := 0
 	failed := 0
-	owner, _ := s.store.GetUserByUID(ctx, task.OwnerUID)
-	ownerClaims := &Claims{UID: task.OwnerUID}
-	ownerNickname := ""
-	if owner != nil {
-		ownerClaims.Role = owner.Role
-		ownerClaims.Username = owner.Username
-		ownerNickname = owner.Nickname
-	}
-	settings, _ := s.store.GetSettings(ctx)
-	ownerMutedOrInactive := owner == nil || owner.Status != "active" || owner.IsMuted(time.Now().UTC()) ||
-		(settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(ownerClaims.Role)) ||
-		!isClientSendableMsgType(task.MediaType)
-	if !ownerMutedOrInactive {
-		if feat := s.broadcastMediaFeatureFlag(task.MediaType); feat != "" && !s.checkFeature(ctx, ownerClaims, feat) {
-			ownerMutedOrInactive = true
+	evalOwnerState := func() (*models.User, *Claims, string, bool) {
+		owner, _ := s.store.GetUserByUID(ctx, task.OwnerUID)
+		ownerClaims := &Claims{UID: task.OwnerUID}
+		ownerNickname := ""
+		if owner != nil {
+			ownerClaims.Role = owner.Role
+			ownerClaims.Username = owner.Username
+			ownerNickname = owner.Nickname
 		}
+		settings, _ := s.store.GetSettings(ctx)
+		blocked := owner == nil || owner.Status != "active" || owner.IsFrozen() || owner.IsMuted(time.Now().UTC()) ||
+			(settings.BroadcastPolicy == models.PolicyAdminsOnly && !models.IsAdminRole(ownerClaims.Role)) ||
+			!isClientSendableMsgType(task.MediaType)
+		if !blocked {
+			if feat := s.broadcastMediaFeatureFlag(task.MediaType); feat != "" && !s.checkFeature(ctx, ownerClaims, feat) {
+				blocked = true
+			}
+		}
+		return owner, ownerClaims, ownerNickname, blocked
 	}
+
+	_, ownerClaims, ownerNickname, ownerMutedOrInactive := evalOwnerState()
 	mediaDeniedMsg := ""
 	isGIF := false
 	if !ownerMutedOrInactive && strings.TrimSpace(task.MediaFileID) != "" {
@@ -3344,17 +3394,34 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 	if throttle > maxBroadcastThrottleMS {
 		throttle = maxBroadcastThrottleMS
 	}
+	interrupted := false
 	for i, tg := range task.Targets {
 		if tg.Status == "sent" {
 			sent++
 			continue
 		}
-		if i > 0 && throttle > 0 {
-			time.Sleep(time.Duration(throttle) * time.Millisecond)
+		if ctx.Err() != nil {
+			interrupted = true
+			break
 		}
+		if i > 0 && throttle > 0 {
+			timer := time.NewTimer(time.Duration(throttle) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				interrupted = true
+			case <-timer.C:
+			}
+			if interrupted {
+				break
+			}
+		}
+		// Round 25 (R25-SRV-20): Re-check live owner ban/freeze/mute/policy on every target iteration
+		// so throttling cannot continue sending after an admin suspends or mutes the sender mid-flight.
+		_, ownerClaims, ownerNickname, ownerMutedOrInactive = evalOwnerState()
 		if ownerMutedOrInactive {
 			failed++
-			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", "发送方权限受限或已被禁言")
+			_ = s.store.UpdateBroadcastTarget(ctx, tg.ID, "failed", "发送方权限受限或已被禁言/封禁")
 			_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
 			continue
 		}
@@ -3426,12 +3493,20 @@ func (s *Server) executeBroadcast(ctx context.Context, task *models.BroadcastTas
 		_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, "running", sent, failed, false)
 	}
 	finalStatus := "completed"
-	if failed > 0 && sent == 0 {
+	if interrupted {
+		finalStatus = "interrupted"
+	} else if failed > 0 && sent == 0 {
 		finalStatus = "failed"
 	} else if failed > 0 {
 		finalStatus = "partial"
 	}
-	_ = s.store.UpdateBroadcastTaskStats(ctx, task.ID, finalStatus, sent, failed, true)
+	statCtx := ctx
+	if statCtx.Err() != nil {
+		var cancel context.CancelFunc
+		statCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+	}
+	_ = s.store.UpdateBroadcastTaskStats(statCtx, task.ID, finalStatus, sent, failed, true)
 }
 
 func (s *Server) handleListBroadcastTasks(w http.ResponseWriter, r *http.Request) {
@@ -3482,13 +3557,17 @@ func (s *Server) handleRetryBroadcastTask(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	if code, msg := s.tryAcquireBroadcastRun(claims.UID, task.ID); code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
 	if task.ThrottleMS == 0 {
-		s.executeBroadcast(context.Background(), task)
+		s.executeBroadcast(s.lifecycleContext(), task)
 		updated, _ := s.store.GetBroadcastTask(r.Context(), claims.UID, taskID)
 		writeJSON(w, http.StatusOK, map[string]any{"task": updated})
 		return
 	}
-	go s.executeBroadcast(context.Background(), task)
+	go s.executeBroadcast(s.lifecycleContext(), task)
 	writeJSON(w, http.StatusOK, map[string]any{"task": task})
 }
 
@@ -3678,11 +3757,12 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	hasCustomAvatarCrop := formVal("start_sec") != "" || formVal("end_sec") != "" || formVal("cover_sec") != "" ||
 		formVal("crop_x") != "" || formVal("crop_y") != "" || formVal("crop_w") != "" || formVal("crop_h") != ""
 
-	// Layer 1A: SHA-256 Content-Addressed Deduplication (strictly skipped for voice and custom-cropped video avatars).
-	// For cross-user uploads of identical bytes, create a per-uploader media_files row referencing the shared blob
-	// so UploaderUID ownership and access control never leak across tenants.
-	if !strings.EqualFold(kind, "voice") && !(isVideoAvatarUpload && hasCustomAvatarCrop) {
-		if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil && strings.EqualFold(existing.Kind, kind) {
+	// Layer 1A: Round 25 (R25-SRV-16) — Scope SHA-256 deduplication strictly to the SAME UploaderUID
+	// and skip when custom client poster bytes, voice, or custom-cropped video avatars are supplied.
+	// This prevents cross-user existence oracles, video poster poisoning, and LocalEvicted desync.
+	if !strings.EqualFold(kind, "voice") && !(isVideoAvatarUpload && hasCustomAvatarCrop) && len(clientPosterBytes) == 0 {
+		if existing, err := s.store.GetMediaFileBySHA256(r.Context(), shaHex); err == nil && existing != nil &&
+			existing.UploaderUID == claims.UID && strings.EqualFold(existing.Kind, kind) {
 			existingPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(existing.StorageKey))
 			_, statErr := os.Stat(existingPath)
 			if statErr == nil || existing.OSSSynced {
@@ -3690,54 +3770,19 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 				if !existing.OSSSynced && statErr == nil {
 					s.SyncMediaFileToOSS(r.Context(), existing)
 				}
-				if existing.UploaderUID == claims.UID {
-					s.populateMediaURLs(existing)
-					s.mediaCache.Put(existing)
-					writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
-					return
-				}
-				cloned := &models.MediaFile{
-					FileID:           "f_" + randomHex(8),
-					UploaderUID:      claims.UID,
-					Kind:             existing.Kind,
-					FileName:         fileName,
-					MimeType:         existing.MimeType,
-					SizeBytes:        existing.SizeBytes,
-					SHA256:           existing.SHA256,
-					StorageKey:       existing.StorageKey,
-					TranscodedKey:    existing.TranscodedKey,
-					ThumbKey:         existing.ThumbKey,
-					PreviewKey:       existing.PreviewKey,
-					PosterKey:        existing.PosterKey,
-					ThumbSizeBytes:   existing.ThumbSizeBytes,
-					PreviewSizeBytes: existing.PreviewSizeBytes,
-					PosterSizeBytes:  existing.PosterSizeBytes,
-					ThumbDataURI:     existing.ThumbDataURI,
-					Width:            existing.Width,
-					Height:           existing.Height,
-					FastStartReady:   existing.FastStartReady,
-					DurationMS:       existing.DurationMS,
-					OSSSynced:        existing.OSSSynced,
-				}
-				if err := s.store.SaveMediaFile(r.Context(), cloned); err == nil {
-					s.ensureMTProtoFileIDMapped(r.Context(), cloned.FileID)
-					if !cloned.OSSSynced && statErr == nil {
-						s.SyncMediaFileToOSS(r.Context(), cloned)
-					}
-					s.populateMediaURLs(cloned)
-					s.mediaCache.Put(cloned)
-					writeJSON(w, http.StatusCreated, map[string]any{"file": cloned, "deduplicated": true})
-					return
-				}
+				// Returning existing preserves existing.LocalEvicted and ownership metadata intact.
+				s.populateMediaURLs(existing)
+				s.mediaCache.Put(existing)
+				writeJSON(w, http.StatusCreated, map[string]any{"file": existing, "deduplicated": true})
+				return
 			}
 		}
 	}
 
 	fileID := "f_" + randomHex(8)
-	blobBaseRel := filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex))
-	if strings.EqualFold(kind, "voice") || (isVideoAvatarUpload && hasCustomAvatarCrop) {
-		blobBaseRel = filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex+"_"+fileID))
-	}
+	// Always isolate newly written blob paths by fileID so cross-user or cross-kind uploads
+	// with identical bytes can never overwrite each other's files or derivative thumbnails/posters.
+	blobBaseRel := filepath.ToSlash(filepath.Join("blobs", shaHex[:2], shaHex[2:4], shaHex+"_"+fileID))
 	storageKey := blobBaseRel + ext
 	dstPath := filepath.Join(s.cfg.MediaDir, filepath.FromSlash(storageKey))
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
@@ -4011,6 +4056,8 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 			OrigName:    fileName,
 			Store:       s.store,
 			OnUpdated: func(updated *models.MediaFile) {
+				updated.OSSSynced = false
+				_ = s.store.MarkMediaOSSSynced(context.Background(), updated.FileID, false)
 				s.populateMediaURLs(updated)
 				s.mediaCache.Put(updated)
 				BroadcastMediaUpdated(updated)
@@ -4805,7 +4852,12 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		cur.InviteGreetingTemplate = strings.TrimSpace(*patch.InviteGreetingTemplate)
 	}
 	if patch.TranslateAPIURL != nil {
-		cur.TranslateAPIURL = strings.TrimSpace(*patch.TranslateAPIURL)
+		u, err := s.validateAdminExternalURL(*patch.TranslateAPIURL, "翻译 API 地址")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.TranslateAPIURL = u
 	}
 	if patch.TranslateAPIKey != nil {
 		trimmedKey := strings.TrimSpace(*patch.TranslateAPIKey)
@@ -4834,13 +4886,28 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		cur.SMSEnabled = *patch.SMSEnabled
 	}
 	if patch.SMSGatewayURL != nil {
-		cur.SMSGatewayURL = strings.TrimSpace(*patch.SMSGatewayURL)
+		u, err := s.validateAdminExternalURL(*patch.SMSGatewayURL, "短信网关地址")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.SMSGatewayURL = u
 	}
 	if patch.SMSStatusURL != nil {
-		cur.SMSStatusURL = strings.TrimSpace(*patch.SMSStatusURL)
+		u, err := s.validateAdminExternalURL(*patch.SMSStatusURL, "短信状态回调地址")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.SMSStatusURL = u
 	}
 	if patch.SMSCallURL != nil {
-		cur.SMSCallURL = strings.TrimSpace(*patch.SMSCallURL)
+		u, err := s.validateAdminExternalURL(*patch.SMSCallURL, "语音通知网关地址")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.SMSCallURL = u
 	}
 	if patch.SMSUserID != nil {
 		cur.SMSUserID = strings.TrimSpace(*patch.SMSUserID)

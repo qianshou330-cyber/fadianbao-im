@@ -6,7 +6,7 @@ import { getActions, getGlobal, withGlobal } from '../../../global';
 import type { ApiChat, ApiUser } from '../../../api/types';
 import { ManagementProgress } from '../../../types';
 
-import { PURCHASE_USERNAME, USERNAME_PURCHASE_ERROR } from '../../../config';
+import { USERNAME_PURCHASE_ERROR } from '../../../config';
 import { getMainUsername, isChatChannel, isChatPublic } from '../../../global/helpers';
 import {
   selectChat, selectChatFullInfo,
@@ -94,7 +94,7 @@ const ManageChatPrivacyType = ({
 
   const [isProfileFieldsTouched, setIsProfileFieldsTouched] = useState(false);
   const [privacyType, setPrivacyType] = useState<PrivacyType>(isPublic ? 'public' : 'private');
-  const [editableUsername, setEditableUsername] = useState<string>();
+  const [editableUsername, setEditableUsername] = useState<string | false | undefined>();
   const [isRevokeConfirmDialogOpen, openRevokeConfirmDialog, closeRevokeConfirmDialog] = useFlag();
   const [isUsernameLostDialogOpen, openUsernameLostDialog, closeUsernameLostDialog] = useFlag();
   const [isApplyToInvitesDialogOpen, openApplyToInvitesDialog, closeApplyToInvitesDialog] = useFlag();
@@ -104,10 +104,26 @@ const ManageChatPrivacyType = ({
   const previousIsUsernameAvailable = usePreviousDeprecated(isUsernameAvailable);
   const renderingIsUsernameAvailable = isUsernameAvailable ?? previousIsUsernameAvailable;
 
+  const isPublicUsernameReady = editableUsername !== false
+    && editableUsername !== undefined
+    && (
+      editableUsername === ''
+      || editableUsername === currentUsername
+      || checkedUsername === editableUsername
+    )
+    && (
+      (Boolean(currentUsername) && editableUsername === '')
+      || (
+        Boolean(editableUsername)
+        && (
+          editableUsername === currentUsername
+          || Boolean(renderingIsUsernameAvailable)
+        )
+      )
+    );
+
   const canUpdate = isProfileFieldsTouched && Boolean(
-    (privacyType === 'public'
-      && (editableUsername || (currentUsername && editableUsername === ''))
-      && renderingIsUsernameAvailable)
+    (privacyType === 'public' && isPublicUsernameReady)
     || (privacyType === 'private' && isPublic),
   );
 
@@ -136,7 +152,7 @@ const ManageChatPrivacyType = ({
     }
   }, [privacyType, privateInviteLink, updatePrivateLink]);
 
-  const handleUsernameChange = useCallback((value: string) => {
+  const handleUsernameChange = useCallback((value: string | false) => {
     setEditableUsername(value);
     setIsProfileFieldsTouched(true);
 
@@ -202,9 +218,12 @@ const ManageChatPrivacyType = ({
     if (isPublic && privacyType === 'private') {
       openUsernameLostDialog();
     } else {
-      updatePublicLink({ username: privacyType === 'public' ? (editableUsername || '') : '' });
+      if (privacyType === 'public' && !isPublicUsernameReady) return;
+      updatePublicLink({
+        username: privacyType === 'public' && typeof editableUsername === 'string' ? editableUsername : '',
+      });
     }
-  }, [isPublic, openUsernameLostDialog, privacyType, updatePublicLink, editableUsername]);
+  }, [isPublic, isPublicUsernameReady, openUsernameLostDialog, privacyType, updatePublicLink, editableUsername]);
 
   const handleMakeChannelPrivateConfirm = useCallback(() => {
     updatePublicLink({ username: '', shouldDisableUsernames: true });
@@ -245,16 +264,6 @@ const ManageChatPrivacyType = ({
 
   const isLoading = progress === ManagementProgress.InProgress;
   const shouldRenderUsernamesManage = privacyType === 'public' && chat.usernames && chat.usernames.length > 0;
-
-  function renderPurchaseLink() {
-    return (
-      <IslandDescription dir="auto">
-        {lang('UsernamePurchaseAvailable', {
-          link: <SafeLink url={formatUsername(PURCHASE_USERNAME, true)} text={formatUsername(PURCHASE_USERNAME)} />,
-        }, { withNodes: true, withMarkdown: true })}
-      </IslandDescription>
-    );
-  }
 
   return (
     <div className="Management">
@@ -318,7 +327,6 @@ const ManageChatPrivacyType = ({
                 />
               </div>
             </Island>
-            {error === USERNAME_PURCHASE_ERROR && renderPurchaseLink()}
             <IslandDescription dir="auto">
               {lang(isChannel ? 'ChannelUsernameCreatePublicLinkHelp' : 'GroupUsernameCreatePublicLinkHelp')}
             </IslandDescription>

@@ -199,6 +199,7 @@ func TestRound9MTProtoInAppOTPResendAndCancelCode(t *testing.T) {
 	}))
 	defer smsSrv.Close()
 
+	gw.apiSrv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.RegistrationMode = models.RegModeSMSOpen
 	sys.SMSEnabled = true

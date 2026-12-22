@@ -134,6 +134,8 @@ function normalizeRetentionDays(val: unknown, fallback: number): number {
 }
 
 function clampPolicyInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (val === '' || val === null || val === undefined) return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(num)));
@@ -254,6 +256,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     direct_oss_upload_enabled: true,
     oss_upload_endpoint: '',
   });
+  const [storyDailyLimitInput, setStoryDailyLimitInput] = useState('5');
+  const [storyMaxVideoSecInput, setStoryMaxVideoSecInput] = useState('30');
+  const [storyArchiveRetentionDaysInput, setStoryArchiveRetentionDaysInput] = useState('30');
   const [smsPasswordInput, setSmsPasswordInput] = useState('');
   const [translateApiKeyInput, setTranslateApiKeyInput] = useState('');
   const [showTranslateKey, setShowTranslateKey] = useState(false);
@@ -493,6 +498,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       if (seq !== reqSeqRef.current) return;
       const normalized = normalizeSettings(s.settings);
       setSettings(normalized);
+      setStoryDailyLimitInput(String(normalized.story_daily_limit ?? 5));
+      setStoryMaxVideoSecInput(String(normalized.story_max_video_sec ?? 30));
+      setStoryArchiveRetentionDaysInput(String(normalized.story_archive_retention_days ?? 30));
       setSettingsLoaded(true);
       const initialCdnList =
         normalized.media_cdn_urls && normalized.media_cdn_urls.length > 0
@@ -570,9 +578,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
         };
       } else if (section === 'stories') {
         payload = {
-          story_daily_limit: clampPolicyInt(settings.story_daily_limit, 5, 1, 50),
-          story_max_video_sec: clampPolicyInt(settings.story_max_video_sec, 30, 5, 120),
-          story_archive_retention_days: clampPolicyInt(settings.story_archive_retention_days, 30, 1, 365),
+          story_daily_limit: clampPolicyInt(storyDailyLimitInput, 5, 1, 50),
+          story_max_video_sec: clampPolicyInt(storyMaxVideoSecInput, 30, 5, 120),
+          story_archive_retention_days: clampPolicyInt(storyArchiveRetentionDaysInput, 30, 1, 365),
           story_default_noforwards: settings.story_default_noforwards !== false,
         };
       } else if (section === 'sms') {
@@ -607,6 +615,9 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
       const res = await client.updateSettings(payload);
       const normalized = normalizeSettings(res.settings);
       setSettings(normalized);
+      setStoryDailyLimitInput(String(normalized.story_daily_limit ?? 5));
+      setStoryMaxVideoSecInput(String(normalized.story_max_video_sec ?? 30));
+      setStoryArchiveRetentionDaysInput(String(normalized.story_archive_retention_days ?? 30));
       if (section === 'media_cdn') {
         setMediaCdnUrlsText((normalized.media_cdn_urls || parsedCdnUrls).join('\n'));
       }
@@ -1130,13 +1141,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 type="number"
                 min={1}
                 max={50}
-                value={settings.story_daily_limit ?? 5}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    story_daily_limit: clampPolicyInt(e.target.value, 5, 1, 50),
-                  })
-                }
+                value={storyDailyLimitInput}
+                onChange={(e) => setStoryDailyLimitInput(e.target.value)}
+                onBlur={() => {
+                  const clamped = clampPolicyInt(storyDailyLimitInput, 5, 1, 50);
+                  setStoryDailyLimitInput(String(clamped));
+                  setSettings((prev) => ({ ...prev, story_daily_limit: clamped }));
+                }}
                 className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
               />
               <span className="text-xs text-slate-400">条 / 人 / 天</span>
@@ -1146,9 +1157,12 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 <button
                   key={v}
                   type="button"
-                  onClick={() => setSettings({ ...settings, story_daily_limit: v })}
+                  onClick={() => {
+                    setStoryDailyLimitInput(String(v));
+                    setSettings({ ...settings, story_daily_limit: v });
+                  }}
                   className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
-                    (settings.story_daily_limit ?? 5) === v
+                    clampPolicyInt(storyDailyLimitInput, 5, 1, 50) === v
                       ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 font-semibold'
                       : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                   }`}
@@ -1172,13 +1186,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 type="number"
                 min={5}
                 max={120}
-                value={settings.story_max_video_sec ?? 30}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    story_max_video_sec: clampPolicyInt(e.target.value, 30, 5, 120),
-                  })
-                }
+                value={storyMaxVideoSecInput}
+                onChange={(e) => setStoryMaxVideoSecInput(e.target.value)}
+                onBlur={() => {
+                  const clamped = clampPolicyInt(storyMaxVideoSecInput, 30, 5, 120);
+                  setStoryMaxVideoSecInput(String(clamped));
+                  setSettings((prev) => ({ ...prev, story_max_video_sec: clamped }));
+                }}
                 className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
               />
               <span className="text-xs text-slate-400">秒（四端拍摄与服务端联动校验）</span>
@@ -1188,9 +1202,12 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 <button
                   key={v}
                   type="button"
-                  onClick={() => setSettings({ ...settings, story_max_video_sec: v })}
+                  onClick={() => {
+                    setStoryMaxVideoSecInput(String(v));
+                    setSettings({ ...settings, story_max_video_sec: v });
+                  }}
                   className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
-                    (settings.story_max_video_sec ?? 30) === v
+                    clampPolicyInt(storyMaxVideoSecInput, 30, 5, 120) === v
                       ? 'bg-sky-500/20 border-sky-500/40 text-sky-300 font-semibold'
                       : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                   }`}
@@ -1214,13 +1231,13 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 type="number"
                 min={1}
                 max={365}
-                value={settings.story_archive_retention_days ?? 30}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    story_archive_retention_days: clampPolicyInt(e.target.value, 30, 1, 365),
-                  })
-                }
+                value={storyArchiveRetentionDaysInput}
+                onChange={(e) => setStoryArchiveRetentionDaysInput(e.target.value)}
+                onBlur={() => {
+                  const clamped = clampPolicyInt(storyArchiveRetentionDaysInput, 30, 1, 365);
+                  setStoryArchiveRetentionDaysInput(String(clamped));
+                  setSettings((prev) => ({ ...prev, story_archive_retention_days: clamped }));
+                }}
                 className="w-24 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white"
               />
               <span className="text-xs text-slate-400">天后自动清理并回收 OSS 媒体</span>
@@ -1230,9 +1247,12 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                 <button
                   key={v}
                   type="button"
-                  onClick={() => setSettings({ ...settings, story_archive_retention_days: v })}
+                  onClick={() => {
+                    setStoryArchiveRetentionDaysInput(String(v));
+                    setSettings({ ...settings, story_archive_retention_days: v });
+                  }}
                   className={`px-2 py-0.5 rounded-lg text-[11px] border cursor-pointer ${
-                    (settings.story_archive_retention_days ?? 30) === v
+                    clampPolicyInt(storyArchiveRetentionDaysInput, 30, 1, 365) === v
                       ? 'bg-amber-500/20 border-amber-500/40 text-amber-300 font-semibold'
                       : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                   }`}

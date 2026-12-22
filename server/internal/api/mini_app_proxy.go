@@ -235,7 +235,7 @@ func isRequestHTTPS(r *http.Request) bool {
 }
 
 func stripProxyTokenQuery(rawQuery string) string {
-	if rawQuery == "" || !strings.Contains(rawQuery, "fdb_proxy_token") {
+	if rawQuery == "" || (!strings.Contains(rawQuery, "fdb_proxy_token") && !strings.Contains(rawQuery, "fdb_proxy_ticket")) {
 		return rawQuery
 	}
 	q, err := url.ParseQuery(rawQuery)
@@ -243,6 +243,7 @@ func stripProxyTokenQuery(rawQuery string) string {
 		return rawQuery
 	}
 	q.Del("fdb_proxy_token")
+	q.Del("fdb_proxy_ticket")
 	return q.Encode()
 }
 
@@ -503,20 +504,33 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 	}
 
 	if strings.EqualFold(app.Visibility, "admin_only") {
+		queryTicket := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_ticket"))
+		if queryTicket != "" {
+			if c, ok := s.redeemMiniAppProxyTicket(r.Context(), queryTicket, app.ID); ok && models.IsAdminRole(c.Role) {
+				if sErr := s.setMiniAppScopedSessionCookie(w, r, app.ID, c); sErr != nil {
+					writeErr(w, http.StatusInternalServerError, "failed to set mini app session")
+					return
+				}
+				cleanPath := r.URL.Path
+				if cleanQuery := stripProxyTokenQuery(r.URL.RawQuery); cleanQuery != "" {
+					cleanPath += "?" + cleanQuery
+				}
+				w.Header().Del("X-Frame-Options")
+				w.Header().Set("Referrer-Policy", "same-origin")
+				http.Redirect(w, r, cleanPath, http.StatusFound)
+				return
+			}
+			writeErr(w, http.StatusForbidden, "admin permission required")
+			return
+		}
 		queryTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token"))
 		if queryTok != "" {
 			if c, ok := s.parseRawJWTClaims(r.Context(), queryTok); ok && models.IsAdminRole(c.Role) {
-				// Scope _fdb_ma_auth strictly to /api/v1/mini-apps/<id>/ (HttpOnly, SameSite=Lax, stripped before upstream forwarding)
-				// so a compromised mini-app cookie never leaks across unrelated API routes or other mini-apps.
-				http.SetCookie(w, &http.Cookie{
-					Name:     miniAppAuthCookieName,
-					Value:    queryTok,
-					Path:     fmt.Sprintf("/api/v1/mini-apps/%d/", app.ID),
-					HttpOnly: true,
-					Secure:   isRequestHTTPS(r),
-					SameSite: http.SameSiteLaxMode,
-					MaxAge:   12 * 3600,
-				})
+				// Convert legacy ?fdb_proxy_token= into an app-scoped signed session cookie (never storing raw main Bearer JWT).
+				if sErr := s.setMiniAppScopedSessionCookie(w, r, app.ID, c); sErr != nil {
+					writeErr(w, http.StatusInternalServerError, "failed to set mini app session")
+					return
+				}
 				cleanPath := r.URL.Path
 				if cleanQuery := stripProxyTokenQuery(r.URL.RawQuery); cleanQuery != "" {
 					cleanPath += "?" + cleanQuery
@@ -533,7 +547,7 @@ func (s *Server) serveMiniAppProxyByID(w http.ResponseWriter, r *http.Request, i
 		isAdmin := bearerClaims != nil && models.IsAdminRole(bearerClaims.Role)
 		if !isAdmin {
 			if ck, ckErr := r.Cookie(miniAppAuthCookieName); ckErr == nil && ck != nil {
-				if c, ok := s.parseRawJWTClaims(r.Context(), ck.Value); ok && models.IsAdminRole(c.Role) {
+				if c, ok := s.parseMiniAppAuthCookie(r.Context(), ck.Value, app.ID); ok && models.IsAdminRole(c.Role) {
 					isAdmin = true
 				}
 			}

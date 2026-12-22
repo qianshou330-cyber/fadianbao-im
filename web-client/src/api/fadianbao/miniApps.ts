@@ -203,10 +203,70 @@ export async function fetchMiniAppWsTicket(
   }
 }
 
+export interface MiniAppProxySessionResult {
+  ok: boolean;
+  ticket?: string;
+}
+
+const MINI_APP_PROXY_SESSION_CACHE_TTL_MS = 10_000;
+const recentProxySessionsByAppId = new Map<string, { ok: boolean; ticket?: string; createdAt: number }>();
+
+export function peekFreshMiniAppProxySession(
+  appId?: string | number,
+): MiniAppProxySessionResult | undefined {
+  const idStr = String(appId ?? '').trim();
+  if (!idStr) return undefined;
+  const cached = recentProxySessionsByAppId.get(idStr);
+  if (!cached) return undefined;
+  if (Date.now() - cached.createdAt > MINI_APP_PROXY_SESSION_CACHE_TTL_MS) {
+    recentProxySessionsByAppId.delete(idStr);
+    return undefined;
+  }
+  return { ok: cached.ok, ticket: cached.ticket };
+}
+
+export function clearCachedMiniAppProxySession(appId?: string | number): void {
+  const idStr = String(appId ?? '').trim();
+  if (idStr) {
+    recentProxySessionsByAppId.delete(idStr);
+  } else {
+    recentProxySessionsByAppId.clear();
+  }
+}
+
+export async function createMiniAppProxySession(
+  appId: string | number,
+  apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>,
+): Promise<MiniAppProxySessionResult> {
+  const idStr = String(appId || '').trim();
+  if (!idStr) return { ok: false };
+  try {
+    const res = await apiFetch<{ ok?: boolean; ticket?: string }>(
+      `/api/v1/mini-apps/${encodeURIComponent(idStr)}/proxy-session`,
+      {
+        method: 'POST',
+        body: '{}',
+        credentials: 'include',
+      },
+    );
+    const ticket = typeof res?.ticket === 'string' ? res.ticket.trim() : '';
+    const result: MiniAppProxySessionResult = {
+      ok: res?.ok !== false,
+      ticket: ticket || undefined,
+    };
+    if (result.ok) {
+      recentProxySessionsByAppId.set(idStr, { ...result, createdAt: Date.now() });
+    }
+    return result;
+  } catch {
+    return { ok: false };
+  }
+}
+
 export function buildMiniAppProxyUrl(
   app: GoMiniApp,
   apiBaseUrl: string,
-  adminProxyToken?: string,
+  adminProxyTicket?: string,
   serverProxyUrl?: string,
 ): string {
   const cleanBase = (apiBaseUrl || '').trim().replace(/\/+$/, '');
@@ -216,10 +276,19 @@ export function buildMiniAppProxyUrl(
   );
   const basePath = preferredProxy
     || (cleanBase ? `${cleanBase}/api/v1/mini-apps/${encodeURIComponent(String(app.id))}/proxy/` : app.url);
-  const cleanToken = (adminProxyToken || '').trim();
-  if (app.visibility === 'admin_only' && cleanToken && basePath && !basePath.includes('fdb_proxy_token=')) {
+  const cleanTicket = (adminProxyTicket || '').trim();
+  // Same-origin admin_only proxy authenticates via HttpOnly `_fdb_ma_auth` cookie set by POST /proxy-session
+  // (zero query token/ticket). Cross-origin fallback uses ONLY the 30s single-use app-scoped `fdb_proxy_ticket`
+  // — NEVER the main admin Bearer JWT.
+  if (
+    app.visibility === 'admin_only'
+    && cleanTicket
+    && basePath
+    && !isSameOriginAsWindow(basePath)
+    && !basePath.includes('fdb_proxy_ticket=')
+  ) {
     const sep = basePath.includes('?') ? '&' : '?';
-    return `${basePath}${sep}fdb_proxy_token=${encodeURIComponent(cleanToken)}`;
+    return `${basePath}${sep}fdb_proxy_ticket=${encodeURIComponent(cleanTicket)}`;
   }
   return basePath;
 }
@@ -280,7 +349,7 @@ export function resolveMiniAppRoutes(
   apiBaseUrl: string,
   options?: {
     wsTicket?: string;
-    adminProxyToken?: string;
+    adminProxyTicket?: string;
     launch?: GoMiniAppLaunchMetadata;
   },
 ): MiniAppRouteConfig {
@@ -317,7 +386,7 @@ export function resolveMiniAppRoutes(
     && (effectiveApp.use_compat_proxy !== false || routeMode === 'proxy_only'),
   );
   const proxyUrl = shouldBuildProxy
-    ? buildMiniAppProxyUrl(effectiveApp!, apiBaseUrl, options?.adminProxyToken, launch?.proxy_url)
+    ? buildMiniAppProxyUrl(effectiveApp!, apiBaseUrl, options?.adminProxyTicket, launch?.proxy_url)
     : undefined;
 
   const routes: MiniAppRouteOption[] = [];

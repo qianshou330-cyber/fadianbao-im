@@ -347,6 +347,7 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 		t := now
 		sess.ConfirmedAt = &t
 	}
+	sess.IsAuxiliary = models.IsAuxiliarySession(*sess)
 	cp := *sess
 	if prev, ok := m.sessions[sess.SessionID]; ok && prev != nil {
 		if cp.DeviceName == "" {
@@ -377,14 +378,15 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 	cp.RevokedAt = nil
 	m.sessions[sess.SessionID] = &cp
 	if sess.UID != "" {
-		// Round 11 (P0-6): NEVER evict confirmed sessions! Strictly restrict eviction to unconfirmed=true AND ConfirmedAt==nil.
+		// Round 11 (P0-6) + Round 25 (R25-SRV-08): NEVER evict confirmed sessions!
+		// Strictly restrict eviction to unconfirmed=true AND ConfirmedAt==nil, tightened to 10.
 		var unconfirmedActive []*models.UserSession
 		for _, s := range m.sessions {
 			if s.UID == sess.UID && s.RevokedAt == nil && s.Unconfirmed && s.ConfirmedAt == nil {
 				unconfirmedActive = append(unconfirmedActive, s)
 			}
 		}
-		if len(unconfirmedActive) > 50 {
+		if len(unconfirmedActive) > 10 {
 			sort.Slice(unconfirmedActive, func(i, j int) bool {
 				if unconfirmedActive[i].SessionID == sess.SessionID {
 					return true
@@ -397,7 +399,7 @@ func (m *MemoryStore) CreateSession(_ context.Context, sess *models.UserSession)
 				}
 				return unconfirmedActive[i].CreatedAt.After(unconfirmedActive[j].CreatedAt)
 			})
-			for _, old := range unconfirmedActive[50:] {
+			for _, old := range unconfirmedActive[10:] {
 				if old.SessionID == sess.SessionID || !old.Unconfirmed || old.ConfirmedAt != nil {
 					continue
 				}

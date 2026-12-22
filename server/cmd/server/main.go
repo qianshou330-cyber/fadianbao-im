@@ -93,11 +93,13 @@ func main() {
 		log.Fatalf("ensure test accounts failed: %v", err)
 	}
 
+	var mtGW *mtproto.Gateway
 	if cfg.MTProtoListenAddr != "" {
 		gw, err := mtproto.NewGateway(cfg, st, srv.Hub(), srv, nil)
 		if err != nil {
 			log.Fatalf("init MTProto 2.0 gateway failed: %v", err)
 		}
+		mtGW = gw
 		srv.SetMTProtoOnlineCounter(gw.OnlineUserCount)
 		srv.SetQRLoginBridge(gw)
 		srv.SetInspectorHooks(api.InspectorHooks{
@@ -165,7 +167,11 @@ func main() {
 	}()
 
 	<-ctx.Done()
+	srv.Shutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	if mtGW != nil {
+		mtGW.Close()
+	}
 }

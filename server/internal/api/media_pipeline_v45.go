@@ -878,6 +878,9 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 				}
 				if changed {
 					PopulateMediaDerivativeSizes(s.cfg.MediaDir, &mf)
+					mf.OSSSynced = false
+					mf.LocalEvicted = false
+					_ = s.store.MarkMediaOSSSynced(r.Context(), mf.FileID, false)
 					if err := s.store.UpdateMediaFileMetadata(r.Context(), &mf); err != nil {
 						failed++
 						continue
@@ -912,6 +915,8 @@ func (s *Server) handleAdminMediaBackfill(w http.ResponseWriter, r *http.Request
 			skipped++
 			continue
 		}
+		mf.OSSSynced = false
+		_ = s.store.MarkMediaOSSSynced(r.Context(), mf.FileID, false)
 		if err := s.store.UpdateMediaFileMetadata(r.Context(), &mf); err != nil {
 			failed++
 			continue

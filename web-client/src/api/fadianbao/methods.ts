@@ -104,6 +104,7 @@ import {
   verifyPhoneCallKeyFingerprint as phoneCallVerifyFingerprint,
 } from '../gramjs/methods/phoneCallState';
 import {
+  createMiniAppProxySession,
   fetchMiniAppLaunchMetadata,
   getInlineMiniAppSvg,
   getMiniAppByBotId,
@@ -114,6 +115,7 @@ import {
   setMiniAppHiddenLocally,
   syncMiniAppsCatalog,
 } from './miniApps';
+import { readSessionValue } from '../../util/passcode/sessionStore';
 import { seedMemoryBlob } from '../../util/mediaLoader';
 import buildUploadingMedia from '../../util/buildUploadingMedia';
 import { getMessageKey } from '../../util/keys/messageKey';
@@ -551,7 +553,7 @@ export async function dispatchFdbMethod(
       fdbClient.beginVoluntaryLogout();
       const token = fdbClient.token || (() => {
         try {
-          return localStorage.getItem('fdb_jwt_token') || '';
+          return readSessionValue('fdb_jwt_token') || '';
         } catch {
           return '';
         }
@@ -5085,34 +5087,65 @@ export async function dispatchFdbMethod(
       return { byId, orderedIds };
     }
     case 'editChatFolder': {
-      const folder: ApiChatFolder = p?.folder || p;
+      const folder: ApiChatFolder = p?.folderUpdate || p?.folder || p;
+      const folderId = Number(p?.id ?? folder?.id);
       const title = folder?.title?.text || '自定义分组';
       const items = (folder?.includedChatIds || [])
         .map((cid) => resolveGoPeer(cid))
         .filter(Boolean)
         .map((peer) => ({ channel_id: peer!.channelId, channel_type: peer!.channelType }));
-      const existingGoId = folder?.id ? folderTgToGoId.get(folder.id) : undefined;
+      const existingGoId = Number.isFinite(folderId) ? folderTgToGoId.get(folderId) : undefined;
+      let isSuccess = false;
       if (existingGoId) {
-        await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}`, {
+        const patchRes = await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}`, {
           method: 'PATCH',
           body: JSON.stringify({ name: title }),
         }).catch(() => undefined);
-        await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}/items`, {
+        const itemsRes = await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}/items`, {
           method: 'PUT',
           body: JSON.stringify({ items }),
         }).catch(() => undefined);
+        isSuccess = Boolean(patchRes && itemsRes);
       } else {
-        await fdbClient.apiFetch('/api/v1/folders', {
+        const res = await fdbClient.apiFetch<{ folder?: GoFolder; id?: string }>('/api/v1/folders', {
           method: 'POST',
           body: JSON.stringify({ name: title, items }),
         }).catch(() => undefined);
+        const createdGoId = res?.folder?.id || res?.id;
+        if (createdGoId) {
+          if (Number.isFinite(folderId)) {
+            folderTgToGoId.set(folderId, String(createdGoId));
+          }
+          isSuccess = true;
+        }
       }
-      return true;
+      if (isSuccess && Number.isFinite(folderId)) {
+        fdbClient.emit({
+          '@type': 'updateChatFolder',
+          id: folderId,
+          folder: { ...folder, id: folderId },
+        });
+      }
+      return isSuccess;
     }
     case 'deleteChatFolder': {
-      const goId = folderTgToGoId.get(Number(p?.id || p));
+      const targetId = Number(p?.id ?? p);
+      const goId = Number.isFinite(targetId) ? folderTgToGoId.get(targetId) : undefined;
       if (goId) {
-        await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(goId)}`, { method: 'DELETE' }).catch(() => undefined);
+        const deleted = await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(goId)}`, {
+          method: 'DELETE',
+        }).then(() => true).catch(() => false);
+        if (!deleted) {
+          return false;
+        }
+      }
+      if (Number.isFinite(targetId)) {
+        folderTgToGoId.delete(targetId);
+        fdbClient.emit({
+          '@type': 'updateChatFolder',
+          id: targetId,
+          folder: undefined,
+        });
       }
       return true;
     }
@@ -6690,12 +6723,28 @@ export async function dispatchFdbMethod(
       const effectiveOpenMode = String(launch?.open_mode || app?.open_mode || '').trim().toLowerCase();
       if (effectiveOpenMode === 'external_browser' && typeof window !== 'undefined') {
         const externalUrl = String(launch?.url || targetUrl).trim();
-        window.open(externalUrl, '_blank', 'noopener,noreferrer');
+        try {
+          const parsed = new URL(externalUrl);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+          }
+        } catch {
+          // Reject invalid or disallowed URL schemes (e.g. javascript:, data:)
+        }
         return undefined;
       }
 
+      let adminProxyTicket: string | undefined;
+      if (app?.visibility === 'admin_only' && app?.id !== undefined) {
+        const proxySession = await createMiniAppProxySession(
+          app.id,
+          (path, init) => fdbClient.apiFetch(path, init),
+        );
+        adminProxyTicket = proxySession.ticket;
+      }
+
       const routeConfig = resolveMiniAppRoutes(app, targetUrl, apiBase, {
-        adminProxyToken: app?.visibility === 'admin_only' ? fdbClient.token : undefined,
+        adminProxyTicket,
         launch,
       });
       const resolvedUrl = routeConfig.initialRoute.url || targetUrl;

@@ -7,6 +7,8 @@ import type { LocalDb } from '../gramjs/localDb';
 import type { MethodArgs, MethodResponse, Methods } from '../gramjs/methods/types';
 import type { ApiError, ApiInitialArgs, ApiOnProgress, OnApiUpdate } from '../types';
 
+import { IS_SCREEN_LOCKED_CACHE_KEY } from '../../config';
+import { getGlobal } from '../../global';
 import Deferred from '../../util/Deferred';
 import { getCurrentTabId, subscribeToMasterChange } from '../../util/establishMultitabRole';
 import generateUniqueId from '../../util/generateUniqueId';
@@ -127,7 +129,17 @@ export function initReadOnlyApi(onUpdate: OnApiUpdate) {
 
 export async function closeApi(shouldClearLocalDb: boolean) {
   fdbClient.disconnectWS();
-  if (shouldClearLocalDb) {
+  let isPasscodeLock = Boolean(getGlobal().passcode?.isScreenLocked);
+  if (!isPasscodeLock) {
+    try {
+      isPasscodeLock = localStorage.getItem(IS_SCREEN_LOCKED_CACHE_KEY) === 'true';
+    } catch {
+      // ignore storage access errors
+    }
+  }
+  if (isPasscodeLock) {
+    fdbClient.clearInMemoryAuthState();
+  } else if (shouldClearLocalDb) {
     fdbClient.clearAuthStorage();
   }
   isInited = false;

@@ -154,17 +154,31 @@ const SettingsEditProfile = ({
   const previousIsUsernameAvailable = usePreviousDeprecated(isUsernameAvailable);
   const renderingIsUsernameAvailable = isUsernameAvailable ?? previousIsUsernameAvailable;
   const shouldRenderUsernamesManage = usernames && usernames.length > 1;
+  const isUsernameCheckReady = editableUsername !== false && (
+    editableUsername === ''
+    || editableUsername === currentUsername
+    || (checkedUsername === editableUsername && renderingIsUsernameAvailable === true)
+  );
+  const canSaveNewUsername = !isUsernameLocked
+    && isUsernameTouched
+    && typeof editableUsername === 'string'
+    && Boolean(editableUsername)
+    && editableUsername !== currentUsername
+    && checkedUsername === editableUsername
+    && renderingIsUsernameAvailable === true;
 
   const isSaveButtonShown = useMemo(() => {
     if (isUsernameError) {
       return false;
     }
+    if (!isUsernameLocked && isUsernameTouched && (!isUsernameCheckReady || !editableUsername)) {
+      return false;
+    }
 
-    return Boolean(photo) || isProfileFieldsTouched || isPersonalChannelTouched
-      || (!isUsernameLocked && isUsernameTouched && renderingIsUsernameAvailable === true);
+    return Boolean(photo) || isProfileFieldsTouched || isPersonalChannelTouched || canSaveNewUsername;
   }, [
-    isUsernameError, photo, isProfileFieldsTouched, isPersonalChannelTouched,
-    isUsernameLocked, isUsernameTouched, renderingIsUsernameAvailable,
+    isUsernameError, isUsernameLocked, isUsernameTouched, isUsernameCheckReady, editableUsername,
+    photo, isProfileFieldsTouched, isPersonalChannelTouched, canSaveNewUsername,
   ]);
 
   const filteredPersonalChannelIds = useMemo(() => {
@@ -309,7 +323,7 @@ const SettingsEditProfile = ({
     const trimmedBio = bio.trim();
 
     if (!isUsernameLocked && editableUsername === false) return;
-    if (!isUsernameLocked && isUsernameTouched && !editableUsername) return;
+    if (!isUsernameLocked && isUsernameTouched && (!editableUsername || !isUsernameCheckReady)) return;
 
     if (!trimmedFirstName.length) {
       setError(ERROR_FIRST_NAME_MISSING);
@@ -331,7 +345,7 @@ const SettingsEditProfile = ({
   const handleProfileSave = useLastCallback(() => {
     const trimmedFirstName = firstName.trim();
     if (!isUsernameLocked && editableUsername === false) return;
-    if (!isUsernameLocked && isUsernameTouched && !editableUsername) return;
+    if (!isUsernameLocked && isUsernameTouched && (!editableUsername || !isUsernameCheckReady)) return;
     if (!trimmedFirstName.length) {
       setError(ERROR_FIRST_NAME_MISSING);
       return;

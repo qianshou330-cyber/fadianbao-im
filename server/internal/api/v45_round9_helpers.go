@@ -147,6 +147,15 @@ func parseMTProtoPermKeyFromSessionID(sid string) (int64, bool) {
 // handleRefreshToken serves POST /api/v1/auth/refresh, extending the caller's 365-day session JWT.
 func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if claims == nil || strings.TrimSpace(claims.SessionID) == "" {
+		writeErr(w, http.StatusUnauthorized, "旧版无会话令牌不支持续期，请重新登录")
+		return
+	}
+	sess, sErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+	if sErr != nil || sess == nil || sess.UID != claims.UID || sess.RevokedAt != nil {
+		writeErr(w, http.StatusUnauthorized, "当前会话已失效，请重新登录")
+		return
+	}
 	u, err := s.store.GetUserByUID(r.Context(), claims.UID)
 	if err != nil || u == nil {
 		writeErr(w, http.StatusUnauthorized, "账号不存在")
@@ -196,6 +205,10 @@ func (s *Server) handleGetFeatures(w http.ResponseWriter, r *http.Request) {
 // to dismiss the new-device confirmation banner across Web and MTProto sessions.
 func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if claims == nil || strings.TrimSpace(claims.SessionID) == "" {
+		writeErr(w, http.StatusForbidden, "当前登录令牌缺少会话绑定，请重新登录后操作")
+		return
+	}
 	sid := strings.TrimSpace(chi.URLParam(r, "sessionID"))
 	if sid == "" {
 		writeErr(w, http.StatusBadRequest, "sessionID required")
@@ -228,13 +241,10 @@ func (s *Server) handleConfirmSession(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "confirmed must be true")
 			return
 		}
-		// P0-6: Reject self-confirmation (or confirmation from an unconfirmed/invalid session).
-		if claims.SessionID != "" {
-			callerSess, cErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
-			if cErr != nil || callerSess == nil || callerSess.UID != claims.UID || callerSess.RevokedAt != nil || callerSess.Unconfirmed {
-				writeErr(w, http.StatusForbidden, "未确认的新设备无权确认登录会话，请在已确认的旧设备上操作")
-				return
-			}
+		// P0-6 + R25-SRV-09: Fail-closed — reject self-confirmation and missing/empty/unconfirmed sessions.
+		if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "未确认的新设备无权确认登录会话，请在已确认的旧设备上操作"); code != 0 {
+			writeErr(w, code, errMsg)
+			return
 		}
 		if claims.SessionID == sid && targetSess.Unconfirmed {
 			writeErr(w, http.StatusForbidden, "新设备不能自行确认，请在已确认的旧设备上操作")
@@ -598,6 +608,10 @@ func checkBannedRightsForMsg(br apiBannedRights, msgType int, isGIF bool) (bool,
 // checkGroupSendRestrictions enforces channel ownership, group mute, default/member banned rights,
 // and slow mode while honoring group owner/admin and system admin bypass.
 func (s *Server) checkGroupSendRestrictions(ctx context.Context, claims *Claims, g *models.Group, msgType int, isGIF bool, recordSlowMode bool) (int, string) {
+	return s.checkGroupSendRestrictionsEx(ctx, claims, g, msgType, isGIF, recordSlowMode, false)
+}
+
+func (s *Server) checkGroupSendRestrictionsEx(ctx context.Context, claims *Claims, g *models.Group, msgType int, isGIF bool, recordSlowMode bool, allowChannelComment bool) (int, string) {
 	if g == nil || claims == nil {
 		return 0, ""
 	}
@@ -611,7 +625,7 @@ func (s *Server) checkGroupSendRestrictions(ctx context.Context, claims *Claims,
 	if isGroupMgr {
 		return 0, ""
 	}
-	if g.Kind == models.GroupKindChannel {
+	if !allowChannelComment && g.Kind == models.GroupKindChannel {
 		return http.StatusForbidden, "仅频道管理员可发布频道帖"
 	}
 	if g.IsMutedAll {

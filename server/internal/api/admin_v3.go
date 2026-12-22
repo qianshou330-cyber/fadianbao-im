@@ -11,6 +11,7 @@ import (
 
 	"fadianbao/server/internal/models"
 	"fadianbao/server/internal/store"
+	"fadianbao/server/internal/wshub"
 
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -586,12 +587,39 @@ func (s *Server) handleAdminUpdateGroup(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	claims := getClaims(r.Context())
 	gid := chi.URLParam(r, "groupID")
+	memberUIDs := s.groupMemberUIDs(r.Context(), gid)
+	if len(memberUIDs) == 0 {
+		if grp, err := s.store.GetGroup(r.Context(), gid); err == nil && grp != nil {
+			memberUIDs = append([]string(nil), grp.MemberUIDs...)
+		}
+	}
 	if err := s.store.DeleteGroup(r.Context(), gid); err != nil {
 		writeErr(w, http.StatusNotFound, "group not found")
 		return
 	}
 	if s.hub != nil {
+		actorUID := ""
+		if claims != nil {
+			actorUID = claims.UID
+		}
+		evPayload, _ := json.Marshal(map[string]any{
+			"group_id":   gid,
+			"channel_id": gid,
+			"actor_uid":  actorUID,
+			"origin":     "admin",
+		})
+		if len(memberUIDs) > 0 {
+			s.hub.PushToUIDs(memberUIDs, wshub.Event{
+				Type:        "group.deleted",
+				ChannelID:   gid,
+				ChannelType: models.ChannelTypeGroup,
+				FromUID:     actorUID,
+				Payload:     evPayload,
+				Timestamp:   time.Now().UnixMilli(),
+			})
+		}
 		s.hub.RemoveGroup(gid)
 	}
 	s.recordAdminAction(r, "delete_group", "group", gid, nil)

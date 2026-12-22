@@ -469,8 +469,8 @@ func TestRound12SecuritySSRFMediaIDORAdminHierarchyAndEndpoints(t *testing.T) {
 	}
 	mfAlice, _ := st.GetMediaFile(ctx, upRes.File.FileID)
 	mfBob, _ := st.GetMediaFile(ctx, upResBob.File.FileID)
-	if mfBob.UploaderUID != "u_r6_bob" || mfBob.StorageKey != mfAlice.StorageKey {
-		t.Fatalf("expected bob UploaderUID with shared StorageKey, got bob=%+v alice=%+v", mfBob, mfAlice)
+	if mfBob.UploaderUID != "u_r6_bob" || mfBob.StorageKey == mfAlice.StorageKey {
+		t.Fatalf("R25-SRV-16: expected bob UploaderUID with isolated per-uploader StorageKey, got bob=%+v alice=%+v", mfBob, mfAlice)
 	}
 
 	// 3. Admin batch hierarchy: regular admin CANNOT freeze another admin!

@@ -1,5 +1,5 @@
 import {
-  memo, useCallback, useEffect, useMemo, useState,
+  memo, useCallback, useEffect, useMemo, useRef, useState,
 } from '../../lib/teact/teact';
 import { getActions } from '../../global';
 
@@ -24,7 +24,7 @@ type OwnProps = {
   externalError?: string;
   isUsernameAvailable?: boolean;
   checkedUsername?: string;
-  onChange: (value: string) => void;
+  onChange: (value: string | false) => void;
 };
 
 function escapeRegExp(value: string) {
@@ -53,6 +53,7 @@ const UsernameInput = ({
 }: OwnProps) => {
   const { checkUsername, checkPublicLink } = getActions();
   const [username, setUsername] = useState(currentUsername || '');
+  const checkSeqRef = useRef(0);
 
   const lang = useLang();
   const label = asLink ? lang('SetUrlPlaceholder') : lang('Username');
@@ -60,7 +61,11 @@ const UsernameInput = ({
   const previousIsUsernameAvailable = usePreviousDeprecated(isUsernameAvailable);
   const renderingIsUsernameAvailable = currentUsername !== username
     ? (isUsernameAvailable ?? previousIsUsernameAvailable) : undefined;
-  const isChecking = !disabled && username && currentUsername !== username && checkedUsername !== username;
+  const isChecking = !disabled
+    && Boolean(username)
+    && isUsernameValid(username, true)
+    && currentUsername !== username
+    && checkedUsername !== username;
 
   const [usernameSuccess, usernameError] = useMemo(() => {
     if (disabled) {
@@ -103,6 +108,7 @@ const UsernameInput = ({
   }, [disabled, externalError, username, renderingIsUsernameAvailable, isChecking, lang, asLink, label]);
 
   useEffect(() => {
+    checkSeqRef.current += 1;
     setUsername(currentUsername || '');
   }, [asLink, currentUsername]);
 
@@ -112,6 +118,7 @@ const UsernameInput = ({
     // Prevent prefix editing
     if (asLink && !LINK_PREFIX_REGEX.test(value)) {
       if (!value.length) {
+        checkSeqRef.current += 1;
         setUsername('');
         onChange?.('');
       }
@@ -126,11 +133,19 @@ const UsernameInput = ({
     setUsername(newUsername);
 
     const isValid = newUsername === '' ? true : isUsernameValid(newUsername, true);
-    if (!isValid) return;
+    if (!isValid) {
+      checkSeqRef.current += 1;
+      onChange?.(false);
+      return;
+    }
 
+    const seq = ++checkSeqRef.current;
     onChange?.(newUsername);
 
+    if (!newUsername || newUsername === currentUsername) return;
+
     runDebouncedForCheckUsername(() => {
+      if (checkSeqRef.current !== seq) return;
       if (newUsername === currentUsername) return;
 
       if (chatId) {

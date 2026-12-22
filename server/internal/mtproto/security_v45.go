@@ -446,8 +446,12 @@ func (g *Gateway) broadcastUpdateConfig() {
 		Updates: []tg.UpdateClass{&tg.UpdateConfig{}},
 		Date:    int(time.Now().Unix()),
 	}
+	const maxConcurrentConfigPushes = 32
+	sem := make(chan struct{}, maxConcurrentConfigPushes)
 	for _, ls := range targets {
+		sem <- struct{}{}
 		go func(s *liveSession) {
+			defer func() { <-sem }()
 			pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_ = g.sendEncrypted(pctx, s, proto.MessageFromServer, true, upd)

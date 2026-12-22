@@ -1549,7 +1549,7 @@ func (s *Server) TranslateText(ctx context.Context, text, targetLang string) (st
 	}
 	settings, err := s.store.GetSettings(ctx)
 	if err == nil {
-		out, prov := translateTextChunked(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang)
+		out, prov := translateTextChunkedWithDialer(ctx, settings.TranslateAPIURL, settings.TranslateAPIKey, settings.TranslateModel, trimmed, targetLang, s.proxyDialContext)
 		if strings.TrimSpace(out) != "" {
 			return strings.TrimSpace(out), prov
 		}
@@ -1671,9 +1671,59 @@ func parseGeminiTextResponse(raw []byte) (string, error) {
 
 type translateDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+func defaultSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if isSSRFBlockedHostname(host) {
+		return nil, errProxySSRFBlocked
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isSSRFBlockedIP(ip) {
+			return nil, errProxySSRFBlocked
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("resolve upstream host %q: %w", host, err)
+	}
+	for _, ipAddr := range ips {
+		if isSSRFBlockedIP(ipAddr.IP) {
+			return nil, errProxySSRFBlocked
+		}
+	}
+	var lastErr error
+	for _, ipAddr := range ips {
+		conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("upstream dial failed")
+}
+
 func newTranslateHTTPClient(timeout time.Duration, dialFn translateDialFunc) *http.Client {
+	effectiveDial := dialFn
+	if effectiveDial == nil {
+		effectiveDial = defaultSafeDialContext
+	}
 	client := &http.Client{
 		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:           effectiveDial,
+			ResponseHeaderTimeout: timeout,
+			DisableKeepAlives:     true,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -1682,15 +1732,11 @@ func newTranslateHTTPClient(timeout time.Duration, dialFn translateDialFunc) *ht
 			if scheme != "http" && scheme != "https" {
 				return errors.New("disallowed redirect scheme")
 			}
+			if dialFn == nil && isSSRFBlockedHostname(req.URL.Hostname()) {
+				return errProxySSRFBlocked
+			}
 			return nil
 		},
-	}
-	if dialFn != nil {
-		client.Transport = &http.Transport{
-			DialContext:           dialFn,
-			ResponseHeaderTimeout: timeout,
-			DisableKeepAlives:     true,
-		}
 	}
 	return client
 }
@@ -2101,8 +2147,11 @@ func (s *Server) TranscribeAudio(ctx context.Context, oggBytes []byte, mimeType 
 			"text": "Transcribe this voice message accurately in its original spoken language. Output ONLY the transcription text.",
 		},
 	}
-	text, err := callGeminiGenerateContent(ctx, 25*time.Second, apiURL, apiKey, model, parts, 0.0)
+	text, err := callGeminiGenerateContentWithDialer(ctx, 25*time.Second, apiURL, apiKey, model, parts, 0.0, s.proxyDialContext)
 	if err != nil {
+		if errors.Is(err, errProxySSRFBlocked) {
+			return "", fmt.Errorf("翻译/语音接口地址被安全策略拦截")
+		}
 		if errors.Is(err, errGeminiGeoBlocked) {
 			return "", fmt.Errorf("当前服务器区域受限，请在后台配置翻译中转代理地址以使用语音转文字")
 		}

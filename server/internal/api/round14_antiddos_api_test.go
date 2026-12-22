@@ -332,13 +332,24 @@ func TestRound14MediaPrivacyAndHistoryAudit(t *testing.T) {
 
 	// 2. Local SSD LRU eviction past >500 rows (local_evicted flag breaks 500-row stall!)
 	{
+		headOKClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Length": []string{"10"}, "Content-Type": []string{"application/octet-stream"}},
+					ContentLength: 10,
+					Body:          http.NoBody,
+					Request:       req,
+				}, nil
+			}),
+		}
 		srv.mediaOSS = NewMediaObjectStore(&ossRuntimeConfig{
 			Bucket:          "r14-test-bucket",
 			Region:          "cn-hongkong",
 			Endpoint:        "oss-cn-hongkong.aliyuncs.com",
 			AccessKeyID:     "AKID_R14",
 			AccessKeySecret: "SECRET_R14",
-		}, http.DefaultClient)
+		}, headOKClient)
 		oldTime := time.Now().Add(-10 * 24 * time.Hour)
 		for i := 0; i < 550; i++ {
 			key := fmt.Sprintf("r14_evict_%03d.bin", i)

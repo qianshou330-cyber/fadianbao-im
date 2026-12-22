@@ -1,5 +1,6 @@
 // Lightweight, privacy-scrubbed client anomaly telemetry reporter (Stage 3)
 import { getPlatformTag, getServerBaseUrl } from '../api/fadianbao/endpointRouter';
+import { readSessionValue } from '../util/passcode/sessionStore';
 
 export type TelemetrySeverity = 'P0' | 'P1' | 'P2';
 
@@ -24,7 +25,7 @@ export function sanitizeTelemetryText(raw?: string, maxLen = MAX_MESSAGE_LEN): s
   // Redact sensitive query/body parameters
   text = text.replace(
     new RegExp(
-      '([?&"\'\\s](?:token|fdb_proxy_token|access_token|refresh_token|sig|password|passwd|secret|api_key|ak|sk)'
+      '([?&"\'\\s](?:token|fdb_proxy_token|fdb_proxy_ticket|access_token|refresh_token|sig|password|passwd|secret|api_key|ak|sk)'
       + '\\s*[=:]\\s*["\']?)([^&\\s"\',;)}]+)',
       'gi',
     ),
@@ -109,7 +110,7 @@ function dispatchReport(payload: {
     'Content-Type': 'application/json',
   };
   try {
-    const token = (localStorage.getItem(STORAGE_TOKEN_KEY) || '').trim();
+    const token = (readSessionValue(STORAGE_TOKEN_KEY) || '').trim();
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }

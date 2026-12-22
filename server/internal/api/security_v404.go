@@ -160,7 +160,7 @@ func (s *Server) requireMessageAccess(w http.ResponseWriter, r *http.Request, me
 		writeErr(w, http.StatusNotFound, "消息不存在")
 		return nil, false
 	}
-	if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) {
+	if !s.canAccessChannel(r.Context(), claims, msg.ChannelID, msg.ChannelType) || s.isMessageHiddenForViewer(r.Context(), claims, msg) {
 		writeErr(w, http.StatusForbidden, "无权访问此消息")
 		return nil, false
 	}
@@ -205,8 +205,8 @@ func (s *Server) requireGroupPinRights(w http.ResponseWriter, r *http.Request, g
 	return false
 }
 
-// validateCallPeerAccess enforces uniform account status, system user, blocklist, and interaction
-// checks before initiating or relaying a 1v1 call offer/invite.
+// validateCallPeerAccess enforces uniform account status, system user, blocklist, interaction,
+// and callee PrivacyKeyPhoneCall checks before initiating or relaying a 1v1 call offer/invite (R25-SRV-21).
 func (s *Server) validateCallPeerAccess(ctx context.Context, claims *Claims, targetUID string) (int, string) {
 	if claims == nil || claims.UID == "" {
 		return http.StatusUnauthorized, "unauthorized"
@@ -230,6 +230,9 @@ func (s *Server) validateCallPeerAccess(ctx context.Context, claims *Claims, tar
 	}
 	if !s.canInteractWithUser(ctx, claims, targetUID) {
 		return http.StatusForbidden, "当前暂不支持向非好友发起通话"
+	}
+	if !s.canCallTargetByPrivacy(ctx, claims.UID, claims.Role, target) {
+		return http.StatusForbidden, "对方已通过隐私设置限制接听语音或视频通话"
 	}
 	return 0, ""
 }

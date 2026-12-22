@@ -652,7 +652,35 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
-		return g.handleForwardMessages(r.ctx, r.session.key(), me, &req)
+		var batchRandID int64
+		if len(req.RandomID) == 1 {
+			batchRandID = req.RandomID[0]
+		} else if len(req.RandomID) > 1 {
+			// Combine all random IDs in the forward batch into a deterministic non-zero key.
+			var h uint64 = 14695981039346656037
+			for _, rid := range req.RandomID {
+				u := uint64(rid)
+				for b := 0; b < 8; b++ {
+					h ^= uint64(byte(u >> (8 * b)))
+					h *= 1099511628211
+				}
+			}
+			batchRandID = int64(h)
+			if batchRandID == 0 {
+				batchRandID = 1
+			}
+		}
+		res, sendErr := g.doWithRandomID(r.ctx, me.UID, batchRandID, func() (tg.UpdatesClass, error) {
+			u, _, fErr := g.handleForwardMessages(r.ctx, r.session.key(), me, &req)
+			if fErr != nil {
+				return nil, fErr
+			}
+			if u != nil {
+				return u, nil
+			}
+			return &tg.Updates{Date: int(time.Now().Unix())}, nil
+		})
+		return res, true, sendErr
 
 	// Round 17 (R17-D2/D3/D4): Mobile 1v1 Screenshot Notification (Layer 236 + legacy Android constructor 0xc97df020)
 	case tg.MessagesSendScreenshotNotificationRequestTypeID:
@@ -1111,7 +1139,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+		if !g.canReadChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 		limit := req.Limit
@@ -2917,16 +2945,19 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
-		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
+		if !g.canReadChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
 		cappedIDs := capDedupIntIDs(req.ID, maxMTProtoBatchIDs)
 		views := make([]tg.MessageViews, 0, len(cappedIDs))
+		hiddenCache := map[string]map[string]struct{}{}
+		clearCache := map[string]*time.Time{}
 		for _, mid := range cappedIDs {
 			mv := tg.MessageViews{}
 			if goID := g.idMap.ResolveGoMsgID(mid); goID != "" {
 				if audit, err := g.store.GetAuditMessage(r.ctx, goID); err == nil && audit != nil &&
-					audit.ChannelID == rp.ChannelKey && audit.ChannelType == rp.ChannelType {
+					audit.ChannelID == rp.ChannelKey && audit.ChannelType == rp.ChannelType &&
+					!g.isAuditHiddenForViewer(r.ctx, me.UID, audit, hiddenCache, clearCache) {
 					cnt := audit.ViewsCount
 					if req.Increment {
 						canInc := true
@@ -3895,11 +3926,10 @@ func (g *Gateway) resolveAutoDeleteExpiresAt(ctx context.Context, selfUID string
 	}
 	var ttl int
 	if rp.ChannelType == models.ChannelTypeGroup {
+		// Round 25 (R25-SRV-04): grp.HistoryTTLSec is the single source of truth for group auto-delete TTL;
+		// never resurrect a disabled (0) group TTL from stale per-user user_channel_prefs.
 		if grp, err := g.store.GetGroup(ctx, rp.TargetID); err == nil && grp != nil && grp.HistoryTTLSec > 0 {
 			ttl = grp.HistoryTTLSec
-		}
-		if ttl == 0 {
-			ttl = prefTTL(g.loadChannelPref(ctx, selfUID, rp.TargetID, rp.ChannelType))
 		}
 	} else {
 		ttl = prefTTL(g.loadChannelPref(ctx, selfUID, rp.TargetID, rp.ChannelType))
@@ -5737,6 +5767,10 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		}
 	}
 
+	hiddenCache := map[string]map[string]struct{}{}
+	clearCache := map[string]*time.Time{}
+	groupIDRemap := map[int64]int64{}
+
 	for _, item := range fwdItems {
 		srcTGMsgID := item.srcTGMsgID
 		goSrcID := g.idMap.ResolveGoMsgID(srcTGMsgID)
@@ -5747,11 +5781,13 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		if err != nil || srcAudit == nil {
 			continue
 		}
-		// P0-1 IDOR fix + Round 9: block forwarding recalled messages or unauthorized channels.
+		// P0-1 IDOR fix + Round 9 + Round 25 (R25-SRV-06): block forwarding recalled, expired,
+		// unauthorized, cleared, or pre_history_hidden messages!
 		if srcAudit.IsRecalled ||
 			(srcAudit.ExpiresAt != nil && !srcAudit.ExpiresAt.IsZero() && !srcAudit.ExpiresAt.After(time.Now().UTC())) ||
 			srcAudit.ChannelID != fromRP.ChannelKey || srcAudit.ChannelType != fromRP.ChannelType ||
-			!g.canAccessChannel(ctx, me.UID, srcAudit.ChannelID, srcAudit.ChannelType) {
+			!g.canAccessChannel(ctx, me.UID, srcAudit.ChannelID, srcAudit.ChannelType) ||
+			g.isAuditHiddenForViewer(ctx, me.UID, srcAudit, hiddenCache, clearCache) {
 			denied++
 			continue
 		}
@@ -5786,6 +5822,23 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		fwdPayload["from_name"] = me.Nickname
 		fwdPayload["from_username"] = me.Username
 		fwdPayload["sent_at"] = time.Now().UTC().Format(time.RFC3339)
+		// Round 25 (R25-SRV-22): Strip stale source tg_msg_id and remap source grouped_id per forward batch
+		// so forwarded albums never collide with source albums or emit stale source TG IDs over WS.
+		delete(fwdPayload, "tg_msg_id")
+		if srcGID := asInt64(srcPayload["grouped_id"]); srcGID != 0 {
+			newGID, ok := groupIDRemap[srcGID]
+			if !ok {
+				newGID = (time.Now().UnixNano() & 0x7fffffffffffffff) ^ (g.editSeq.Add(1) * 2654435761)
+				if newGID == 0 || newGID == srcGID {
+					newGID = srcGID + 1
+					if newGID == 0 {
+						newGID = 2
+					}
+				}
+				groupIDRemap[srcGID] = newGID
+			}
+			fwdPayload["grouped_id"] = strconv.FormatInt(newGID, 10)
+		}
 		if req.Silent {
 			fwdPayload["silent"] = true
 		}
@@ -5878,6 +5931,18 @@ func (g *Gateway) handleForwardMessages(ctx context.Context, originSessionKey se
 		}
 		if err := g.store.SaveAuditMessage(ctx, newAudit); err != nil {
 			continue
+		}
+		// Ensure newAudit.TGMsgID is assigned and stamped into the WS payload before broadcasting.
+		if newAudit.TGMsgID <= 0 {
+			if tid, tErr := g.store.GetOrCreateMTProtoMsgID(ctx, newAudit.MessageID); tErr == nil && tid > 0 {
+				newAudit.TGMsgID = tid
+			}
+		}
+		if newAudit.TGMsgID > 0 {
+			fwdPayload["tg_msg_id"] = newAudit.TGMsgID
+			if updatedBytes, mErr := json.Marshal(fwdPayload); mErr == nil {
+				rawBytes = updatedBytes
+			}
 		}
 
 		var pts int

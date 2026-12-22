@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -1213,18 +1214,13 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.EqualFold(app.Visibility, "admin_only") {
-		queryTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token"))
-		if queryTok != "" {
-			if c, ok := s.parseRawJWTClaims(r.Context(), queryTok); ok && models.IsAdminRole(c.Role) {
-				http.SetCookie(w, &http.Cookie{
-					Name:     miniAppAuthCookieName,
-					Value:    queryTok,
-					Path:     fmt.Sprintf("/api/v1/mini-apps/%d/", app.ID),
-					HttpOnly: true,
-					Secure:   isRequestHTTPS(r),
-					SameSite: http.SameSiteLaxMode,
-					MaxAge:   12 * 3600,
-				})
+		queryTicket := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_ticket"))
+		if queryTicket != "" {
+			if c, ok := s.redeemMiniAppProxyTicket(r.Context(), queryTicket, app.ID); ok && models.IsAdminRole(c.Role) {
+				if sErr := s.setMiniAppScopedSessionCookie(w, r, app.ID, c); sErr != nil {
+					writeErr(w, http.StatusInternalServerError, "failed to set mini app session")
+					return
+				}
 				cleanPath := r.URL.Path
 				if cleanQuery := stripProxyTokenQuery(r.URL.RawQuery); cleanQuery != "" {
 					cleanPath += "?" + cleanQuery
@@ -1237,7 +1233,26 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
 		}
-		claims, ok, _ := s.parseMiniAppRequestClaims(r)
+		queryTok := strings.TrimSpace(r.URL.Query().Get("fdb_proxy_token"))
+		if queryTok != "" {
+			if c, ok := s.parseRawJWTClaims(r.Context(), queryTok); ok && models.IsAdminRole(c.Role) {
+				if sErr := s.setMiniAppScopedSessionCookie(w, r, app.ID, c); sErr != nil {
+					writeErr(w, http.StatusInternalServerError, "failed to set mini app session")
+					return
+				}
+				cleanPath := r.URL.Path
+				if cleanQuery := stripProxyTokenQuery(r.URL.RawQuery); cleanQuery != "" {
+					cleanPath += "?" + cleanQuery
+				}
+				w.Header().Del("X-Frame-Options")
+				w.Header().Set("Referrer-Policy", "same-origin")
+				http.Redirect(w, r, cleanPath, http.StatusFound)
+				return
+			}
+			writeErr(w, http.StatusForbidden, "admin permission required")
+			return
+		}
+		claims, ok, _ := s.parseMiniAppRequestClaimsForApp(r, app.ID)
 		if !ok || claims == nil || !models.IsAdminRole(claims.Role) {
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
@@ -1308,7 +1323,7 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.EqualFold(app.Visibility, "admin_only") {
-		claims, ok, _ := s.parseMiniAppRequestClaims(r)
+		claims, ok, _ := s.parseMiniAppRequestClaimsForApp(r, app.ID)
 		if !ok || claims == nil || !models.IsAdminRole(claims.Role) {
 			writeErr(w, http.StatusForbidden, "admin permission required")
 			return
@@ -1445,6 +1460,10 @@ func (s *Server) notifyMiniAppQuotaExceededOnce(ctx context.Context, app *models
 }
 
 func (s *Server) parseMiniAppRequestClaims(r *http.Request) (*Claims, bool, bool) {
+	return s.parseMiniAppRequestClaimsForApp(r, 0)
+}
+
+func (s *Server) parseMiniAppRequestClaimsForApp(r *http.Request, expectedAppID int64) (*Claims, bool, bool) {
 	if hdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(hdr, "Bearer ") {
 		if c, ok := s.parseRawJWTClaims(r.Context(), strings.TrimPrefix(hdr, "Bearer ")); ok {
 			return c, true, false
@@ -1461,7 +1480,7 @@ func (s *Server) parseMiniAppRequestClaims(r *http.Request) (*Claims, bool, bool
 		}
 	}
 	if ck, err := r.Cookie(miniAppAuthCookieName); err == nil && ck != nil {
-		if c, ok := s.parseRawJWTClaims(r.Context(), ck.Value); ok {
+		if c, ok := s.parseMiniAppAuthCookie(r.Context(), ck.Value, expectedAppID); ok {
 			return c, true, true
 		}
 	}
@@ -1552,7 +1571,7 @@ func buildMiniAppWSUpstreamTarget(baseRaw, wildcardSubpath, rawClientQuery strin
 		if cq, qErr := url.ParseQuery(rawClientQuery); qErr == nil {
 			for k, vals := range cq {
 				lk := strings.ToLower(k)
-				if lk == "token" || lk == "fdb_proxy_token" || lk == "ticket" {
+				if lk == "token" || lk == "fdb_proxy_token" || lk == "fdb_proxy_ticket" || lk == "ticket" {
 					continue
 				}
 				for _, v := range vals {
@@ -1590,7 +1609,7 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 
 	var claims *Claims
 	var ok, authedByCookie bool
-	// Preferred: short-lived scoped WS ticket bound strictly to (user_id, mini_app_id, purpose="miniapp_ws").
+	// Preferred: short-lived scoped WS ticket bound strictly to (user_id, session_id, mini_app_id, purpose="miniapp_ws").
 	rawTicket := strings.TrimSpace(r.URL.Query().Get("ticket"))
 	if rawTicket == "" {
 		rawTicket = strings.TrimSpace(r.URL.Query().Get("token"))
@@ -1602,12 +1621,15 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	if rawTicket != "" {
 		if tc, tErr := s.VerifyMiniAppWSTicket(rawTicket, id); tErr == nil && tc != nil {
-			claims = &Claims{UID: tc.UID, Role: tc.Role}
-			ok = true
+			// R25-SRV-11: Re-verify live user status (active & !frozen), live Role, and !IsSessionRevoked!
+			if liveClaims, liveOK := s.verifyLiveClaims(r.Context(), tc.UID, tc.SessionID); liveOK && liveClaims != nil {
+				claims = liveClaims
+				ok = true
+			}
 		}
 	}
 	if !ok {
-		claims, ok, authedByCookie = s.parseMiniAppRequestClaims(r)
+		claims, ok, authedByCookie = s.parseMiniAppRequestClaimsForApp(r, id)
 	}
 	if !ok || claims == nil {
 		writeErr(w, http.StatusUnauthorized, "missing or invalid token")
@@ -1688,7 +1710,8 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "WebSocket 上游目标被 SSRF 安全策略拦截")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "无法连接小程序 WebSocket 上游："+dialErr.Error())
+		log.Printf("[mini-app-ws] upstream dial failed app_id=%d: %v", app.ID, dialErr)
+		writeErr(w, http.StatusBadGateway, "无法连接小程序 WebSocket 上游")
 		return
 	}
 	upConn.SetReadLimit(miniAppWSReadLimit)

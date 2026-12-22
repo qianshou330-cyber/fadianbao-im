@@ -1861,13 +1861,18 @@ addActionHandler('openTelegramLink', async (global, actions, payload): Promise<v
   const hostParts = hostname.split('.');
   if (hostParts.length > 3) return;
 
-  const adaptedPathname = uri.pathname.replace(/^\/?s\//, '');
+  const strippedUserPrefixPathname = uri.pathname.replace(/^\/+u(?=\/|$)/i, '');
+  const adaptedPathname = strippedUserPrefixPathname.replace(/^\/?s\//i, '');
   const pathname = hostParts.length === 3 ? `${hostParts[0]}/${adaptedPathname}` : adaptedPathname;
-  const rawParts = pathname.split('/').filter(Boolean).map((part) => decodeURI(part));
-  const normalizedParts = rawParts[0]?.toLowerCase() === 'u' && rawParts.length >= 2
-    ? rawParts.slice(1)
-    : rawParts;
+  const normalizedParts = pathname.split('/').filter(Boolean).map((part) => {
+    try {
+      return decodeURI(part);
+    } catch {
+      return part;
+    }
+  });
   const [part1, part2, part3] = normalizedParts;
+  if (!part1) return;
   const params = Object.fromEntries(uri.searchParams);
 
   let hash: string | undefined;

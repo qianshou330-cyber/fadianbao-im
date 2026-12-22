@@ -592,6 +592,8 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ChannelID   string `json:"channel_id"`
 		ChannelType uint8  `json:"channel_type"`
+		ForEveryone *bool  `json:"for_everyone"`
+		Scope       string `json:"scope"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -606,17 +608,32 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
+	now := time.Now().UTC()
 	if req.ChannelType == models.ChannelTypePerson {
-		if err := s.store.SetUserChannelClearWatermark(r.Context(), claims.UID, key, time.Now().UTC()); err != nil {
+		isAdmin := models.IsAdminRole(claims.Role)
+		var delIDs []string
+		if msgs, err := s.store.ListChannelMessages(r.Context(), key, req.ChannelType, 5000); err == nil {
+			delIDs = make([]string, 0, len(msgs))
+			for i := range msgs {
+				if !isAdmin && models.IsScreenshotTakenServiceMessage(&msgs[i]) {
+					continue
+				}
+				delIDs = append(delIDs, msgs[i].MessageID)
+			}
+		}
+		if err := s.store.SetUserChannelClearWatermark(r.Context(), claims.UID, key, now); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		if s.hub != nil {
 			evPayload, _ := json.Marshal(map[string]any{
-				"channel_id":   req.ChannelID,
-				"channel_type": req.ChannelType,
-				"scope":        "self",
-				"operator_uid": claims.UID,
+				"channel_id":       req.ChannelID,
+				"audit_channel_id": key,
+				"channel_type":     req.ChannelType,
+				"scope":            "self",
+				"clear_all":        true,
+				"message_ids":      delIDs,
+				"operator_uid":     claims.UID,
 			})
 			s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
 				Type:        "history.cleared",
@@ -625,7 +642,7 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 				FromUID:     claims.UID,
 				TargetUID:   claims.UID,
 				Payload:     evPayload,
-				Timestamp:   time.Now().UnixMilli(),
+				Timestamp:   now.UnixMilli(),
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scope": "self"})
@@ -637,29 +654,126 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "群组不存在")
 			return
 		}
+		// Self-only group clear: never delete group history; only advance caller's watermark (R25-SRV-02).
+		if strings.EqualFold(strings.TrimSpace(req.Scope), "self") || (req.ForEveryone != nil && !*req.ForEveryone) {
+			if !s.requireGroupMember(w, r, req.ChannelID) {
+				return
+			}
+			var delIDs []string
+			if msgs, mErr := s.store.ListChannelMessages(r.Context(), key, req.ChannelType, 5000); mErr == nil {
+				delIDs = make([]string, 0, len(msgs))
+				for i := range msgs {
+					delIDs = append(delIDs, msgs[i].MessageID)
+				}
+			}
+			if err := s.store.SetUserChannelClearWatermark(r.Context(), claims.UID, key, now); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if s.hub != nil {
+				evPayload, _ := json.Marshal(map[string]any{
+					"channel_id":   req.ChannelID,
+					"channel_type": req.ChannelType,
+					"scope":        "self",
+					"clear_all":    true,
+					"message_ids":  delIDs,
+					"operator_uid": claims.UID,
+				})
+				s.hub.PushToUIDs([]string{claims.UID}, wshub.Event{
+					Type:        "history.cleared",
+					ChannelID:   req.ChannelID,
+					ChannelType: req.ChannelType,
+					FromUID:     claims.UID,
+					TargetUID:   claims.UID,
+					Payload:     evPayload,
+					Timestamp:   now.UnixMilli(),
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scope": "self"})
+			return
+		}
 		if !s.requireGroupAdminRight(w, r, req.ChannelID, "delete_messages", "仅群主或拥有删除消息权限的管理员可清空群历史消息") {
 			return
 		}
+		settings, _ := s.store.GetSettings(r.Context())
+		antiRecallActive := models.EffectiveAntiRecallMode(settings) != models.AntiRecallModeAllowNormal ||
+			strings.EqualFold(strings.TrimSpace(settings.AntiRecallPolicy), models.PolicyAllUsers) ||
+			strings.EqualFold(strings.TrimSpace(settings.AntiRecallPolicy), models.PolicyAdminsOnly)
+		isSysAdminBypass := models.IsAdminRole(claims.Role) && settings.AdminBypassFlags
+
+		var delIDs []string
+		softClear := false
+		if antiRecallActive && !isSysAdminBypass {
+			// Decision 3A (R25-SRV-02): Preserve message_audit_logs & admin audit history; soft-mark recalled
+			// and advance clear watermarks for non-admin members.
+			softClear = true
+			var sErr error
+			delIDs, sErr = s.store.SoftRecallChannelHistory(r.Context(), key, req.ChannelType, claims.UID, nil)
+			if sErr != nil {
+				writeErr(w, http.StatusInternalServerError, sErr.Error())
+				return
+			}
+			memberUIDs := s.groupMemberUIDs(r.Context(), req.ChannelID)
+			var nonAdminUIDs []string
+			for _, muid := range memberUIDs {
+				if u, uErr := s.store.GetUserByUID(r.Context(), muid); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
+					continue
+				}
+				_ = s.store.SetUserChannelClearWatermark(r.Context(), muid, key, now)
+				nonAdminUIDs = append(nonAdminUIDs, muid)
+			}
+			if s.hub != nil && len(nonAdminUIDs) > 0 {
+				evPayload, _ := json.Marshal(map[string]any{
+					"channel_id":   req.ChannelID,
+					"channel_type": req.ChannelType,
+					"scope":        "all",
+					"soft_clear":   true,
+					"clear_all":    true,
+					"message_ids":  delIDs,
+					"operator_uid": claims.UID,
+				})
+				s.hub.PushToUIDs(nonAdminUIDs, wshub.Event{
+					Type:        "history.cleared",
+					ChannelID:   req.ChannelID,
+					ChannelType: req.ChannelType,
+					FromUID:     claims.UID,
+					Payload:     evPayload,
+					Timestamp:   now.UnixMilli(),
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "soft_clear": softClear})
+			return
+		}
+		var cErr error
+		delIDs, cErr = s.store.ClearChannelHistoryBefore(r.Context(), key, req.ChannelType, nil)
+		if cErr != nil {
+			writeErr(w, http.StatusInternalServerError, cErr.Error())
+			return
+		}
+		if s.hub != nil {
+			evPayload, _ := json.Marshal(map[string]any{
+				"channel_id":   req.ChannelID,
+				"channel_type": req.ChannelType,
+				"scope":        "all",
+				"clear_all":    true,
+				"message_ids":  delIDs,
+				"operator_uid": claims.UID,
+			})
+			s.hub.PushToGroupOnline(req.ChannelID, "", wshub.Event{
+				Type:        "history.cleared",
+				ChannelID:   req.ChannelID,
+				ChannelType: req.ChannelType,
+				FromUID:     claims.UID,
+				Payload:     evPayload,
+				Timestamp:   now.UnixMilli(),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	}
 	if err := s.store.ClearChannelHistory(r.Context(), key, req.ChannelType); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if s.hub != nil && req.ChannelType == models.ChannelTypeGroup {
-		evPayload, _ := json.Marshal(map[string]any{
-			"channel_id":   req.ChannelID,
-			"channel_type": req.ChannelType,
-			"scope":        "all",
-			"operator_uid": claims.UID,
-		})
-		s.hub.PushToGroupOnline(req.ChannelID, "", wshub.Event{
-			Type:        "history.cleared",
-			ChannelID:   req.ChannelID,
-			ChannelType: req.ChannelType,
-			FromUID:     claims.UID,
-			Payload:     evPayload,
-			Timestamp:   time.Now().UnixMilli(),
-		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

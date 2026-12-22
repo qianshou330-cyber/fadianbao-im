@@ -1,8 +1,16 @@
 // Official Telegram-style glassmorphic 1v1 WebRTC Audio/Video & Screen Share Call Overlay
 import { memo, useEffect, useRef, useState } from '../../lib/teact/teact';
 
+import type { GlobalState } from '../../global/types';
+
 import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { type ActiveCallState, webrtcCallManager } from '../../api/fadianbao/webrtcCall';
+
+import useSelector from '../../hooks/data/useSelector';
+
+function selectIsScreenLocked(global: GlobalState) {
+  return Boolean(global.passcode?.isScreenLocked);
+}
 
 function formatElapsed(startedAt?: number) {
   if (!startedAt) return '00:00';
@@ -13,6 +21,7 @@ function formatElapsed(startedAt?: number) {
 }
 
 const FdbCallOverlay = () => {
+  const isScreenLocked = useSelector(selectIsScreenLocked);
   const { isAllowed } = useFdbFeatureFlags();
   const [callState, setCallState] = useState<ActiveCallState | undefined>(() => webrtcCallManager.getState());
   const [, setTick] = useState(0);
@@ -39,7 +48,7 @@ const FdbCallOverlay = () => {
     }
   }, [callState?.localStream]);
 
-  if (!callState) return undefined;
+  if (isScreenLocked || !callState) return undefined;
 
   const phaseLabel = callState.error
     || (callState.phase === 'incoming'

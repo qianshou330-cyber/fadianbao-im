@@ -38,6 +38,8 @@ import { extractCurrentThemeParams, FALLBACK_THEME_PARAMS, validateHexColor } fr
 import { fdbClient } from '../../../api/fadianbao/client';
 import { getServerBaseUrl } from '../../../api/fadianbao/endpointRouter';
 import {
+  clearCachedMiniAppProxySession,
+  createMiniAppProxySession,
   type FdbNetworkBridgePayload,
   fetchMiniAppLaunchMetadata,
   fetchMiniAppWsTicket,
@@ -47,6 +49,7 @@ import {
   type GoMiniAppLaunchMetadata,
   isSameOriginAsWindow,
   type MiniAppRouteId,
+  peekFreshMiniAppProxySession,
   publishFdbNetworkBridgeState,
   resolveMiniAppRoutes,
 } from '../../../api/fadianbao/miniApps';
@@ -283,6 +286,67 @@ const WebAppTab = ({
     };
   }, [isOpen, miniApp?.id, miniApp?.ws_relay_enabled]);
 
+  const [proxySessionNonce, setProxySessionNonce] = useState(0);
+  const [proxySessionState, setProxySessionState] = useState<{
+    appId: string;
+    nonce: number;
+    ready: boolean;
+    ticket?: string;
+  } | undefined>();
+
+  useEffect(() => {
+    if (!isOpen || !miniApp || miniApp.visibility !== 'admin_only') {
+      setProxySessionState(undefined);
+      return undefined;
+    }
+    const appIdStr = String(miniApp.id);
+    if (proxySessionNonce === 0) {
+      const fresh = peekFreshMiniAppProxySession(appIdStr);
+      if (fresh?.ok) {
+        setProxySessionState({
+          appId: appIdStr,
+          nonce: 0,
+          ready: true,
+          ticket: fresh.ticket,
+        });
+        return undefined;
+      }
+    }
+    let cancelled = false;
+    setProxySessionState({
+      appId: appIdStr,
+      nonce: proxySessionNonce,
+      ready: false,
+    });
+    void createMiniAppProxySession(
+      appIdStr,
+      (path, init) => fdbClient.apiFetch(path, init),
+    ).then((res) => {
+      if (cancelled) return;
+      setProxySessionState({
+        appId: appIdStr,
+        nonce: proxySessionNonce,
+        ready: true,
+        ticket: res.ticket,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, miniApp?.id, miniApp?.visibility, proxySessionNonce]);
+
+  const isAdminProxySessionReady = !miniApp
+    || miniApp.visibility !== 'admin_only'
+    || (proxySessionState?.appId === String(miniApp.id)
+      && proxySessionState?.nonce === proxySessionNonce
+      && proxySessionState.ready);
+
+  const adminProxyTicket = miniApp?.visibility === 'admin_only'
+    && proxySessionState?.appId === String(miniApp.id)
+    && proxySessionState?.nonce === proxySessionNonce
+    ? proxySessionState.ticket
+    : undefined;
+
   const routeConfig = useMemo(() => {
     if (!miniApp) return undefined;
     const baseUrl = getServerBaseUrl();
@@ -292,11 +356,11 @@ const WebAppTab = ({
       baseUrl,
       {
         wsTicket,
-        adminProxyToken: miniApp.visibility === 'admin_only' ? fdbClient.token : undefined,
+        adminProxyTicket,
         launch: launchMeta,
       },
     );
-  }, [miniApp, webApp?.requestUrl, url, wsTicket, launchMeta]);
+  }, [miniApp, webApp?.requestUrl, url, wsTicket, adminProxyTicket, launchMeta]);
 
   const [activeRouteId, setActiveRouteId] = useState<MiniAppRouteId | undefined>(
     () => routeConfig?.initialRoute.id,
@@ -319,7 +383,12 @@ const WebAppTab = ({
     return routeConfig.routes.find((r) => r.id === activeRouteId) || routeConfig.initialRoute;
   }, [routeConfig, activeRouteId]);
 
-  const effectiveUrl = activeRouteOption?.url || url;
+  const shouldWaitForAdminProxySession = Boolean(
+    miniApp?.visibility === 'admin_only'
+    && activeRouteOption?.id === 'proxy'
+    && !isAdminProxySessionReady,
+  );
+  const effectiveUrl = shouldWaitForAdminProxySession ? undefined : (activeRouteOption?.url || url);
 
   const isSameOriginFrame = useMemo(() => (
     effectiveUrl ? isSameOriginAsWindow(effectiveUrl) : false
@@ -725,6 +794,12 @@ const WebAppTab = ({
 
   const handleReloadFrame = useLastCallback((frameUrl: string) => {
     markPermissionsApplied();
+    if (miniApp?.visibility === 'admin_only' && activeRouteOption?.id === 'proxy') {
+      clearCachedMiniAppProxySession(miniApp.id);
+      markUnloaded();
+      setProxySessionNonce((n) => n + 1);
+      return;
+    }
     reloadFrame(effectiveUrl || frameUrl);
   });
 
@@ -742,6 +817,10 @@ const WebAppTab = ({
     failoverTriggeredRef.current = true;
     frameConfirmedLoadedRef.current = false;
     markUnloaded();
+    if (miniApp?.visibility === 'admin_only' && nextOption.id === 'proxy') {
+      clearCachedMiniAppProxySession(miniApp.id);
+      setProxySessionNonce((n) => n + 1);
+    }
     setActiveRouteId(nextOption.id);
     showNotification({
       message: `已切换至${nextOption.label}`,
@@ -1173,9 +1252,34 @@ const WebAppTab = ({
     if (eventType === 'web_app_open_tg_link') {
       // A background tab must not navigate the client
       if (!isInForeground) return;
+      const rawPath = String(eventData.path_full || '').trim().replace(/^\/+/, '');
+      const pathOnly = rawPath.split(/[?#]/, 1)[0];
+      const segments = pathOnly.split('/').filter(Boolean);
+      let isSafePath = Boolean(rawPath) && segments.length > 0;
+      if (isSafePath) {
+        for (const seg of segments) {
+          if (seg === '..' || seg.includes('\\')) {
+            isSafePath = false;
+            break;
+          }
+          try {
+            const decoded = decodeURIComponent(seg);
+            if (decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+              isSafePath = false;
+              break;
+            }
+          } catch {
+            isSafePath = false;
+            break;
+          }
+        }
+      }
+      if (!isSafePath) return;
+
       changeBrowserModalState({ state: 'minimized' });
 
-      const linkUrl = TME_LINK_PREFIX + eventData.path_full;
+      const prefix = TME_LINK_PREFIX.endsWith('/') ? TME_LINK_PREFIX : `${TME_LINK_PREFIX}/`;
+      const linkUrl = `${prefix}${rawPath}`;
       openTelegramLink({ url: linkUrl, shouldIgnoreCache: eventData.force_request });
     }
 

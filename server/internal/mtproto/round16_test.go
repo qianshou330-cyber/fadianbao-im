@@ -10,6 +10,9 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -749,7 +752,11 @@ func TestRound16StoriesFullParity(t *testing.T) {
 	// 3. Send valid video story with thumbnail + noforwards=true + contacts privacy -> pushes UpdateStory to friend s2!
 	vidFID := int64(880002)
 	thumbFID := int64(880003)
-	dummyJPG := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9}
+	var thumbBuf bytes.Buffer
+	thumbImg := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	thumbImg.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	_ = jpeg.Encode(&thumbBuf, thumbImg, nil)
+	dummyJPG := thumbBuf.Bytes()
 	_, _ = callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: vidFID, FilePart: 0, Bytes: bytes.Repeat([]byte("V"), 512)})
 	_, _ = callRPC(t, gw, s1, &tg.UploadSaveFilePartRequest{FileID: thumbFID, FilePart: 0, Bytes: dummyJPG})
 	sendReq := &tg.StoriesSendStoryRequest{

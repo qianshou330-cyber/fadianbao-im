@@ -18,6 +18,8 @@ const (
 	PrivacyKeyProfilePhoto = "profilePhoto"
 	// PrivacyKeyChatInvite is the privacy_settings_json key controlling who may invite a user to groups/channels.
 	PrivacyKeyChatInvite = "chatInvite"
+	// PrivacyKeyPhoneCall is the privacy_settings_json key controlling who may call a user.
+	PrivacyKeyPhoneCall = "phoneCall"
 
 	ContactRemarkMaxRunes = 128
 	ContactNoteMaxRunes   = 256

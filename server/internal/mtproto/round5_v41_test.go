@@ -1148,6 +1148,7 @@ func TestProtectContent1v1AndRestForward(t *testing.T) {
 		})
 	}))
 	defer mockLLM.Close()
+	gw.apiSrv.SetAllowLocalProxyTargetsForTest(true)
 	sys, _ := st.GetSettings(ctx)
 	sys.TranslateAPIURL = mockLLM.URL + "/v1/chat/completions"
 	sys.TranslateAPIKey = "sk-mtproto-test"

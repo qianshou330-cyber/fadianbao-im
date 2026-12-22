@@ -342,7 +342,9 @@ func (g *Gateway) startBridgeWorkers() {
 	for i := 0; i < ptsBridgeShardCount; i++ {
 		ch := make(chan func(), ptsBridgeQueueDepth)
 		g.bridgeShards[i] = ch
+		g.bridgeWG.Add(1)
 		go func(q chan func()) {
+			defer g.bridgeWG.Done()
 			for fn := range q {
 				if fn != nil {
 					fn()
@@ -352,20 +354,50 @@ func (g *Gateway) startBridgeWorkers() {
 	}
 }
 
+// Close gracefully closes all bridge worker shards and waits for in-flight bridge tasks to drain (R25-SRV-17).
+func (g *Gateway) Close() {
+	if g == nil {
+		return
+	}
+	g.bridgeCloseOnce.Do(func() {
+		g.bridgeMu.Lock()
+		g.bridgeClosed.Store(true)
+		for i := 0; i < ptsBridgeShardCount; i++ {
+			if g.bridgeShards[i] != nil {
+				close(g.bridgeShards[i])
+				g.bridgeShards[i] = nil
+			}
+		}
+		g.bridgeMu.Unlock()
+		g.bridgeWG.Wait()
+	})
+}
+
 func (g *Gateway) enqueueBridgeTask(channelKey string, fn func()) {
-	if fn == nil {
+	if fn == nil || g.bridgeClosed.Load() {
 		return
 	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(channelKey))
-	shard := g.bridgeShards[h.Sum32()%ptsBridgeShardCount]
+	idx := h.Sum32() % ptsBridgeShardCount
+
+	g.bridgeMu.RLock()
+	if g.bridgeClosed.Load() {
+		g.bridgeMu.RUnlock()
+		return
+	}
+	shard := g.bridgeShards[idx]
 	if shard == nil {
+		g.bridgeMu.RUnlock()
 		fn()
 		return
 	}
 	select {
 	case shard <- fn:
+		g.bridgeMu.RUnlock()
+		return
 	default:
+		g.bridgeMu.RUnlock()
 		// Under extreme saturation, run inline rather than dropping updates
 		fn()
 	}
@@ -655,15 +687,22 @@ func (g *Gateway) isAuditHiddenForViewer(
 	if clearedBefore != nil && !audit.CreatedAt.After(*clearedBefore) {
 		return true
 	}
-	if audit.ChannelType == models.ChannelTypeGroup {
+	if audit.ChannelType == models.ChannelTypeGroup && audit.FromUID != viewerUID {
 		if grp, gErr := g.store.GetGroup(ctx, audit.ChannelID); gErr == nil && grp != nil && grp.PreHistoryHidden && grp.OwnerUID != viewerUID {
 			isSysAdmin := false
 			if u, uErr := g.store.GetUserByUID(ctx, viewerUID); uErr == nil && u != nil && models.IsAdminRole(u.Role) {
 				isSysAdmin = true
 			}
 			if !isSysAdmin {
-				if mi, mErr := g.store.GetGroupMemberInfo(ctx, audit.ChannelID, viewerUID); mErr == nil && mi != nil && !mi.JoinedAt.IsZero() && audit.CreatedAt.Before(mi.JoinedAt) {
+				mi, mErr := g.store.GetGroupMemberInfo(ctx, audit.ChannelID, viewerUID)
+				if mErr != nil || mi == nil {
+					// Round 25 (R25-SRV-06): Non-members MUST NOT view or forward pre_history_hidden group messages!
 					return true
+				}
+				if mi.Role != "owner" && mi.Role != "admin" {
+					if !mi.JoinedAt.IsZero() && audit.CreatedAt.Before(mi.JoinedAt) {
+						return true
+					}
 				}
 			}
 		}
@@ -758,9 +797,9 @@ func (g *Gateway) handleGetDifferenceV46(ctx context.Context, me *models.User, r
 		entries = entries[:pageLimit]
 	}
 
-	// P0-2 / v4.6.5: NEVER pass req.Pts into ListChannelMessagesAfterTGID (PTS and tg_msg_id are distinct namespaces).
-	// Only treat as pruned-floor gap when pts_log actually reached pruning capacity (logCount >= ptsLogKeepPerScope).
-	if len(entries) > 0 && floorErr == nil && logCount >= ptsLogKeepPerScope {
+	// P0-2 / Round 25 (R25-SRV-13): Always detect pruned-floor gaps (both age-pruned and capacity-pruned)
+	// whenever logCount > 0 so offline clients never silently skip pruned messages.
+	if len(entries) > 0 && floorErr == nil && logCount > 0 {
 		firstCount := int64(maxInt(entries[0].PtsCount, 1))
 		if minPts > defaultInitialPts+firstCount && int64(req.Pts) < minPts-firstCount {
 			return &tg.UpdatesDifferenceTooLong{Pts: curPts}
@@ -1030,12 +1069,12 @@ func (g *Gateway) handleGetChannelDifferenceV46(ctx context.Context, me *models.
 	hiddenCache := make(map[string]map[string]struct{}, 1)
 	clearCache := make(map[string]*time.Time, 1)
 
-	// Try exact pts_log replay first; check for pruned-floor gap only when logCount >= ptsLogKeepPerScope!
+	// Try exact pts_log replay first; Round 25 (R25-SRV-13): check pruned-floor gap whenever logCount > 0 (both age-pruned and capacity-pruned).
 	scopeKey := channelPtsScope(gid)
 	entries, err := g.store.ListMTProtoPtsLog(ctx, scopeKey, int64(req.Pts), limit+1)
 	minPts, logCount, floorErr := g.store.GetMTProtoPtsLogFloor(ctx, scopeKey)
 	hasLogGap := false
-	if err == nil && len(entries) > 0 && floorErr == nil && logCount >= ptsLogKeepPerScope {
+	if err == nil && len(entries) > 0 && floorErr == nil && logCount > 0 {
 		firstCount := int64(maxInt(entries[0].PtsCount, 1))
 		if minPts > defaultInitialPts+firstCount && int64(req.Pts) < minPts-firstCount {
 			hasLogGap = true

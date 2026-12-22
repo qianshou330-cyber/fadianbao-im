@@ -750,11 +750,9 @@ func (s *Server) handleQRLoginAccept(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if claims.SessionID != "" {
-		if curSess, err := s.store.GetSessionByID(r.Context(), claims.SessionID); err == nil && curSess != nil && curSess.Unconfirmed {
-			writeErr(w, http.StatusForbidden, "新设备未确认前无法批准扫码登录")
-			return
-		}
+	if _, code, errMsg := s.requireConfirmedActiveSession(r.Context(), claims, "新设备未确认前无法批准扫码登录"); code != 0 {
+		writeErr(w, code, errMsg)
+		return
 	}
 	var req struct {
 		Token string `json:"token"`

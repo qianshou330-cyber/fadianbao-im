@@ -339,7 +339,7 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     'SetAutoDeleteTimer', 'SettingsItemPrivacyOff', 'SetCustomTime',
   ]),
 
-  ...buildEntries(SettingsScreens.TwoFaEnabled, ['ChangePassword', 'TurnPasswordOff', 'SetRecoveryEmail'], {
+  ...buildEntries(SettingsScreens.TwoFaEnabled, ['ChangePassword'], {
     requires: 'hasPassword',
   }),
   ...buildEntries(SettingsScreens.PasscodeEnabled, [

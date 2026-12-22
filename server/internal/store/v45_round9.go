@@ -351,20 +351,26 @@ func (m *MemoryStore) UpdateMediaFileMetadata(_ context.Context, mf *models.Medi
 	if mf.SHA256 != "" {
 		existing.SHA256 = mf.SHA256
 	}
-	if mf.StorageKey != "" {
+	keyChanged := false
+	if mf.StorageKey != "" && mf.StorageKey != existing.StorageKey {
 		existing.StorageKey = mf.StorageKey
+		keyChanged = true
 	}
-	if mf.TranscodedKey != "" {
+	if mf.TranscodedKey != "" && mf.TranscodedKey != existing.TranscodedKey {
 		existing.TranscodedKey = mf.TranscodedKey
+		keyChanged = true
 	}
-	if mf.ThumbKey != "" {
+	if mf.ThumbKey != "" && mf.ThumbKey != existing.ThumbKey {
 		existing.ThumbKey = mf.ThumbKey
+		keyChanged = true
 	}
-	if mf.PreviewKey != "" {
+	if mf.PreviewKey != "" && mf.PreviewKey != existing.PreviewKey {
 		existing.PreviewKey = mf.PreviewKey
+		keyChanged = true
 	}
-	if mf.PosterKey != "" {
+	if mf.PosterKey != "" && mf.PosterKey != existing.PosterKey {
 		existing.PosterKey = mf.PosterKey
+		keyChanged = true
 	}
 	if mf.ThumbSizeBytes > 0 {
 		existing.ThumbSizeBytes = mf.ThumbSizeBytes
@@ -375,7 +381,10 @@ func (m *MemoryStore) UpdateMediaFileMetadata(_ context.Context, mf *models.Medi
 	if mf.PosterSizeBytes > 0 {
 		existing.PosterSizeBytes = mf.PosterSizeBytes
 	}
-	if mf.OSSSynced {
+	if keyChanged {
+		existing.OSSSynced = false
+		existing.LocalEvicted = false
+	} else if mf.OSSSynced {
 		existing.OSSSynced = true
 	}
 	if mf.ThumbDataURI != "" {
@@ -423,11 +432,11 @@ func (s *PostgresStore) GetSessionByID(ctx context.Context, sessionID string) (*
 	var item models.UserSession
 	err := s.pool.QueryRow(ctx, `
 		SELECT session_id, uid, device_name, platform, COALESCE(system_version, ''), COALESCE(app_version, ''), ip_addr, user_agent,
-		       COALESCE(perm_auth_key_id, 0), COALESCE(unconfirmed, FALSE), confirmed_at, created_at, last_active_at, revoked_at
+		       COALESCE(perm_auth_key_id, 0), COALESCE(is_auxiliary, FALSE), COALESCE(unconfirmed, FALSE), confirmed_at, created_at, last_active_at, revoked_at
 		FROM user_sessions WHERE session_id = $1
 	`, sessionID).Scan(
 		&item.SessionID, &item.UID, &item.DeviceName, &item.Platform, &item.SystemVersion, &item.AppVersion,
-		&item.IPAddr, &item.UserAgent, &item.PermAuthKeyID, &item.Unconfirmed, &item.ConfirmedAt,
+		&item.IPAddr, &item.UserAgent, &item.PermAuthKeyID, &item.IsAuxiliary, &item.Unconfirmed, &item.ConfirmedAt,
 		&item.CreatedAt, &item.LastActiveAt, &item.RevokedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -758,7 +767,24 @@ func (s *PostgresStore) UpdateMediaFileMetadata(ctx context.Context, mf *models.
 		    height = CASE WHEN $12 > 0 THEN $12 ELSE height END,
 		    duration_ms = CASE WHEN $13 > 0 THEN $13 ELSE duration_ms END,
 		    faststart_ready = faststart_ready OR $14,
-		    oss_synced = oss_synced OR $15,
+		    oss_synced = CASE
+		        WHEN ($5 <> '' AND $5 <> COALESCE(storage_key, ''))
+		          OR ($6 <> '' AND $6 <> COALESCE(transcoded_key, ''))
+		          OR ($7 <> '' AND $7 <> COALESCE(thumb_key, ''))
+		          OR ($8 <> '' AND $8 <> COALESCE(preview_key, ''))
+		          OR ($9 <> '' AND $9 <> COALESCE(poster_key, ''))
+		        THEN FALSE
+		        ELSE (oss_synced OR $15)
+		    END,
+		    local_evicted = CASE
+		        WHEN ($5 <> '' AND $5 <> COALESCE(storage_key, ''))
+		          OR ($6 <> '' AND $6 <> COALESCE(transcoded_key, ''))
+		          OR ($7 <> '' AND $7 <> COALESCE(thumb_key, ''))
+		          OR ($8 <> '' AND $8 <> COALESCE(preview_key, ''))
+		          OR ($9 <> '' AND $9 <> COALESCE(poster_key, ''))
+		        THEN FALSE
+		        ELSE local_evicted
+		    END,
 		    thumb_size_bytes = CASE WHEN $16 > 0 THEN $16 ELSE thumb_size_bytes END,
 		    preview_size_bytes = CASE WHEN $17 > 0 THEN $17 ELSE preview_size_bytes END,
 		    poster_size_bytes = CASE WHEN $18 > 0 THEN $18 ELSE poster_size_bytes END

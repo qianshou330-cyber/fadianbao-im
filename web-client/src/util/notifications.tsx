@@ -302,15 +302,27 @@ export async function notifyAboutCall({
 }: {
   call: ApiPhoneCall; user: ApiUser;
 }) {
-  const { hasWebNotifications } = selectSettingsKeys(getGlobal());
-  if (document.hasFocus() || !hasWebNotifications) return;
+  const global = getGlobal();
+  const { hasWebNotifications } = selectSettingsKeys(global);
+  if (
+    (document.hasFocus() && !document.hidden)
+    || !hasWebNotifications
+    || typeof Notification === 'undefined'
+    || Notification.permission !== 'granted'
+  ) {
+    return;
+  }
   const areNotificationsSupported = checkIfNotificationsSupported();
   if (!areNotificationsSupported) return;
 
-  const icon = await getAvatar(user);
+  const isScreenLocked = Boolean(global.passcode?.isScreenLocked);
+  const lang = getTranslationFn();
+  const icon = isScreenLocked ? './icon-192x192.png' : await getAvatar(user);
+  const title = isScreenLocked ? APP_NAME : lang('VoipIncoming');
+  const body = isScreenLocked ? lang('VoipIncoming') : getUserFullName(lang, user);
 
   const options: NotificationOptions = {
-    body: getUserFullName(getTranslationFn(), user),
+    body,
     icon,
     badge: icon,
     tag: `call_${call.id}`,
@@ -321,14 +333,18 @@ export async function notifyAboutCall({
     options.vibrate = [200, 100, 200];
   }
 
-  const notification = new Notification(getTranslationFn()('VoipIncoming'), options);
+  try {
+    const notification = new Notification(title, options);
 
-  notification.onclick = () => {
-    notification.close();
-    if (window.focus) {
-      window.focus();
-    }
-  };
+    notification.onclick = () => {
+      notification.close();
+      if (window.focus) {
+        window.focus();
+      }
+    };
+  } catch {
+    // Ignore environments where direct Notification constructor is restricted
+  }
 }
 
 export async function notifyAboutMessage({
