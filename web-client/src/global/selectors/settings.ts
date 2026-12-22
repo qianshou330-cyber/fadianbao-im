@@ -37,7 +37,7 @@ export function selectLanguageCode<T extends GlobalState>(global: T) {
 }
 
 export function selectCanSetPasscode<T extends GlobalState>(global: T) {
-  return Boolean(global.auth.rememberMe);
+  return Boolean(global.auth.rememberMe && typeof crypto !== 'undefined' && crypto.subtle);
 }
 
 export function selectAvailableSettingsScreen<T extends GlobalState>(global: T, screen: SettingsScreens) {
