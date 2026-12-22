@@ -29,6 +29,7 @@ import { selectPremiumLimit } from '../../../global/selectors/limits';
 import { selectSharedSettings } from '../../../global/selectors/sharedState';
 import { IS_MULTIACCOUNT_SUPPORTED, IS_TAURI } from '../../../util/browser/globalEnvironment';
 import { getAdminConsoleUrl } from '../../../api/fadianbao/endpointRouter';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { getPromptInstall } from '../../../util/installPrompt';
 import { switchPermanentWebVersion } from '../../../util/permanentWebVersion';
 import { openLocalQrImagePicker } from '../../../util/qrImageDecoder';
@@ -101,6 +102,11 @@ const LeftSideMenuItems = ({
     openWalletModal,
   } = getActions();
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowMultiAccount = fdbFlags.isAllowed('allow_multi_account');
+  const allowSavedMessages = fdbFlags.isAllowed('allow_saved_messages');
+  const allowAddContact = fdbFlags.isAllowed('allow_add_contact');
+  const allowMiniApps = fdbFlags.isAllowed('allow_mini_apps');
   const [isSwitchToWebKDialogOpen, openSwitchToWebKDialog, closeSwitchToWebKDialog] = useFlag();
 
   const animationLevelValue = animationLevel !== ANIMATION_LEVEL_MIN
@@ -110,9 +116,9 @@ const LeftSideMenuItems = ({
 
   const archivedUnreadChatsCount = useFolderManagerForUnreadCounters()[ARCHIVED_FOLDER_ID]?.chatsCount || 0;
 
-  const bots = useMemo(() => Object.values(attachBots).filter((bot) => (
+  const bots = useMemo(() => (allowMiniApps ? Object.values(attachBots).filter((bot) => (
     bot.isForSideMenu && bot.id !== oldWalletBotId
-  )), [attachBots, oldWalletBotId]);
+  )) : []), [allowMiniApps, attachBots, oldWalletBotId]);
 
   const handleOpenWallet = useLastCallback(() => {
     openWalletModal();
@@ -123,10 +129,12 @@ const LeftSideMenuItems = ({
   });
 
   const handleSelectSaved = useLastCallback(() => {
+    if (!allowSavedMessages) return;
     openChat({ id: currentUserId, shouldReplaceHistory: true });
   });
 
   const handleScanQrImage = useLastCallback(() => {
+    if (!allowAddContact) return;
     openLocalQrImagePicker();
   });
 
@@ -183,7 +191,7 @@ const LeftSideMenuItems = ({
 
   return (
     <>
-      {IS_MULTIACCOUNT_SUPPORTED && currentUser && (
+      {IS_MULTIACCOUNT_SUPPORTED && allowMultiAccount && currentUser && (
         <>
           <AccountMenuItems
             currentUser={currentUser}
@@ -200,13 +208,15 @@ const LeftSideMenuItems = ({
       >
         {lang('MenuMyProfile')}
       </MenuItem>
-      <MenuItem
-        icon="saved-messages"
-        onClick={handleSelectSaved}
-        testId="main-menu-saved"
-      >
-        {lang('MenuSavedMessages')}
-      </MenuItem>
+      {allowSavedMessages && (
+        <MenuItem
+          icon="saved-messages"
+          onClick={handleSelectSaved}
+          testId="main-menu-saved"
+        >
+          {lang('MenuSavedMessages')}
+        </MenuItem>
+      )}
       {archiveSettings.isHidden && (
         <MenuItem
           icon="archive"
@@ -224,13 +234,15 @@ const LeftSideMenuItems = ({
       >
         {lang('MenuContacts')}
       </MenuItem>
-      <MenuItem
-        icon="camera"
-        onClick={handleScanQrImage}
-        testId="main-menu-scan-qr"
-      >
-        扫图加好友
-      </MenuItem>
+      {allowAddContact && (
+        <MenuItem
+          icon="camera"
+          onClick={handleScanQrImage}
+          testId="main-menu-scan-qr"
+        >
+          扫图加好友
+        </MenuItem>
+      )}
       {false && isWalletAvailable && (
         <MenuItem
           icon="gram-outline"

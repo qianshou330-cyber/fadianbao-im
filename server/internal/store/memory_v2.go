@@ -90,8 +90,12 @@ func (m *MemoryStore) CreatePoll(_ context.Context, poll *models.Poll) error {
 		poll.Options[i].VoterUIDs = []string{}
 		poll.Options[i].VoteCount = 0
 	}
+	if poll.IsQuiz && poll.CorrectOption >= 0 && len(poll.CorrectAnswers) == 0 {
+		poll.CorrectAnswers = []int{poll.CorrectOption}
+	}
 	cp := *poll
 	cp.Options = append([]models.PollOption(nil), poll.Options...)
+	cp.CorrectAnswers = append([]int(nil), poll.CorrectAnswers...)
 	m.polls[poll.PollID] = &cp
 	m.pollVotes[poll.PollID] = make(map[string][]int)
 	return nil
@@ -103,6 +107,11 @@ func (m *MemoryStore) computePollLocked(pollID string) (*models.Poll, error) {
 		return nil, ErrNotFound
 	}
 	cp := *orig
+	if cp.IsQuiz && cp.CorrectOption >= 0 && len(cp.CorrectAnswers) == 0 {
+		cp.CorrectAnswers = []int{cp.CorrectOption}
+	} else {
+		cp.CorrectAnswers = append([]int(nil), orig.CorrectAnswers...)
+	}
 	cp.Options = make([]models.PollOption, len(orig.Options))
 	for i, opt := range orig.Options {
 		cp.Options[i] = models.PollOption{

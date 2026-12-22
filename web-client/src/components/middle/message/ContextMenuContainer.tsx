@@ -379,10 +379,10 @@ const ContextMenuContainer = ({
   }, [canManageMusicInProfile, isOpen, isSavedMusicLoading, loadSavedMusicIds, savedMusicById]);
 
   useEffect(() => {
-    if (canShowSeenBy && isOpen) {
+    if (canShowSeenBy && isOpen && fdbFlags.isAllowed('allow_read_receipts')) {
       loadSeenBy({ chatId: message.chatId, messageId: message.id });
     }
-  }, [loadSeenBy, isOpen, message.chatId, message.id, canShowSeenBy]);
+  }, [loadSeenBy, isOpen, message.chatId, message.id, canShowSeenBy, fdbFlags]);
 
   useEffect(() => {
     if (canEdit && isOpen && message.content.richMessage?.isPart) {

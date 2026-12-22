@@ -3,6 +3,7 @@ import { getActions } from '../../../../global';
 
 import type { ApiAttachment, ApiMessage } from '../../../../api/types';
 
+import { fdbFeatureFlags } from '../../../../api/fadianbao/featureFlags';
 import { GIF_MIME_TYPE, SUPPORTED_PHOTO_CONTENT_TYPES } from '../../../../config';
 import { canReplaceMessageMedia, getAttachmentMediaType } from '../../../../global/helpers';
 import { revokeAttachmentUrls } from '../../../../util/attachments';
@@ -122,7 +123,7 @@ export default function useAttachmentModal({
         }
 
         shouldNotifyPreparationFailure = hasPhotoPreparationFailed;
-        if (hasPhotoPreparationFailed && !canSendDocuments) {
+        if (hasPhotoPreparationFailed && (!canSendDocuments || !fdbFeatureFlags.isAllowed('allow_send_original_image'))) {
           revokeAttachmentUrls(preparedAttachment);
           return currentAttachments.filter(({ uniqueId }) => uniqueId !== pendingAttachment.uniqueId);
         }
@@ -161,8 +162,17 @@ export default function useAttachmentModal({
         return;
       }
 
+      const allowImage = fdbFeatureFlags.isAllowed('allow_send_image');
+      const allowVideo = fdbFeatureFlags.isAllowed('allow_send_video');
+      const allowFile = fdbFeatureFlags.isAllowed('allow_send_file');
+      const allowOriginalImage = fdbFeatureFlags.isAllowed('allow_send_original_image');
+
       if (newAttachments.some((attachment) => {
         const type = getAttachmentMediaType(attachment);
+
+        if (type === 'photo' && !allowImage) return true;
+        if (type === 'video' && !allowVideo) return true;
+        if (type === 'file' && !allowFile) return true;
 
         return (type === 'audio' && !canSendAudios && !canSendDocuments)
           || (type === 'video' && !canSendVideos && !canSendDocuments)
@@ -188,11 +198,11 @@ export default function useAttachmentModal({
 
           return (type === 'audio' && !canSendAudios)
             || (type === 'video' && !canSendVideos)
-            || (type === 'photo' && !canSendPhotos);
+            || (type === 'photo' && !canSendPhotos && allowOriginalImage);
         });
 
-        setShouldForceAsFile(Boolean(shouldForce && canSendDocuments));
-        setShouldForceCompression(!canSendDocuments);
+        setShouldForceAsFile(Boolean(shouldForce && canSendDocuments && allowFile));
+        setShouldForceCompression(!canSendDocuments || !allowFile);
       }
     },
   );

@@ -861,6 +861,10 @@ func (m *MemoryStore) CreateFolder(_ context.Context, f *models.Folder) error {
 	if f.Items == nil {
 		f.Items = make([]models.FolderItem, 0)
 	}
+	if f.FilterJSON == "" && f.FiltersJSON != "" {
+		f.FilterJSON = f.FiltersJSON
+	}
+	f.FiltersJSON = f.FilterJSON
 	cp := *f
 	m.folders[f.ID] = &cp
 	return nil
@@ -909,6 +913,7 @@ func (m *MemoryStore) ListFolders(_ context.Context, ownerUID string) ([]models.
 	for _, f := range m.folders {
 		if f.OwnerUID == ownerUID {
 			cp := *f
+			cp.FiltersJSON = cp.FilterJSON
 			cp.Items = append([]models.FolderItem(nil), f.Items...)
 			out = append(out, cp)
 		}

@@ -368,6 +368,24 @@ class FdbClient {
       fetchIceServers: fetchIce,
       tgToUid: (tgId) => tgIdToGoUserId(tgId),
       uidToTg: (uid) => goUserIdToTgId(uid),
+      joinSfu: async (groupId, sdpOffer, callId) => {
+        try {
+          return await this.apiFetch<{ sfu_enabled?: boolean; sdp_answer?: string; answer?: string; sdp?: string }>(
+            `/api/v1/groups/${encodeURIComponent(groupId)}/call/sfu-join`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                call_id: callId,
+                sdp_offer: sdpOffer,
+                offer: sdpOffer,
+                sdp: sdpOffer,
+              }),
+            },
+          );
+        } catch {
+          return { sfu_enabled: false };
+        }
+      },
     });
 
     if (typeof window !== 'undefined') {
@@ -3285,6 +3303,18 @@ class FdbClient {
               '@type': 'updateChat',
               id: tgId,
               chat: { isProtected: Boolean(g.protect_content || globalProtect) },
+            });
+          });
+          this.usersByUid.forEach((u) => {
+            const tgId = goUserIdToTgId(u.uid, u.fdb_id);
+            this.enqueueEmit({
+              '@type': 'updateChat',
+              id: tgId,
+              chat: {
+                isProtected: Boolean(
+                  u.no_forwards_my_enabled || u.no_forwards_peer_enabled || globalProtect,
+                ),
+              },
             });
           });
           this.enqueueEmit({ '@type': 'updateConfig' });

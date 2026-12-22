@@ -3,6 +3,7 @@ package mtproto
 import (
 	"context"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -247,6 +248,37 @@ func (g *Gateway) buildAvailableReactions(dcID int, clientHash int) tg.MessagesA
 	}
 }
 
+// encodeReactionKey encodes a Telegram ReactionClass into the store's string representation:
+// standard emoji stays verbatim, custom emoji is encoded as "ce:<documentID>".
+func encodeReactionKey(r tg.ReactionClass) (string, bool) {
+	switch v := r.(type) {
+	case *tg.ReactionEmoji:
+		emo := strings.TrimSpace(v.Emoticon)
+		if emo == "" {
+			return "", false
+		}
+		return emo, true
+	case *tg.ReactionCustomEmoji:
+		if v.DocumentID == 0 {
+			return "", false
+		}
+		return "ce:" + strconv.FormatInt(v.DocumentID, 10), true
+	default:
+		return "", false
+	}
+}
+
+// decodeReactionKey decodes a stored reaction key back into a Telegram ReactionClass.
+func decodeReactionKey(key string) tg.ReactionClass {
+	trimmed := strings.TrimSpace(key)
+	if strings.HasPrefix(trimmed, "ce:") {
+		if docID, err := strconv.ParseInt(strings.TrimPrefix(trimmed, "ce:"), 10, 64); err == nil && docID != 0 {
+			return &tg.ReactionCustomEmoji{DocumentID: docID}
+		}
+	}
+	return &tg.ReactionEmoji{Emoticon: key}
+}
+
 func (g *Gateway) buildMessageReactions(ctx context.Context, goMsgID, viewerUID string) tg.MessageReactions {
 	if g.store == nil || goMsgID == "" {
 		return tg.MessageReactions{}
@@ -272,8 +304,9 @@ func (g *Gateway) buildMessageReactions(ctx context.Context, goMsgID, viewerUID 
 	chosenIdx := 1
 	for _, emoji := range emojis {
 		uids := rm[emoji]
+		reactObj := decodeReactionKey(emoji)
 		rc := tg.ReactionCount{
-			Reaction: &tg.ReactionEmoji{Emoticon: emoji},
+			Reaction: reactObj,
 			Count:    len(uids),
 		}
 		for _, uid := range uids {
@@ -287,7 +320,7 @@ func (g *Gateway) buildMessageReactions(ctx context.Context, goMsgID, viewerUID 
 					My:       isMy,
 					PeerID:   &tg.PeerUser{UserID: g.idMap.UserID(ctx, g.store, uid)},
 					Date:     now,
-					Reaction: &tg.ReactionEmoji{Emoticon: emoji},
+					Reaction: reactObj,
 				}
 				recent = append(recent, mpr)
 			}

@@ -104,6 +104,9 @@ func (s *PostgresStore) CreatePoll(ctx context.Context, poll *models.Poll) error
 		poll.Options[i].Index = i
 		poll.Options[i].VoterUIDs = []string{}
 	}
+	if poll.IsQuiz && poll.CorrectOption >= 0 && len(poll.CorrectAnswers) == 0 {
+		poll.CorrectAnswers = []int{poll.CorrectOption}
+	}
 	return tx.Commit(ctx)
 }
 
@@ -120,6 +123,9 @@ func (s *PostgresStore) GetPoll(ctx context.Context, pollID string) (*models.Pol
 	}
 	if err != nil {
 		return nil, err
+	}
+	if p.IsQuiz && p.CorrectOption >= 0 {
+		p.CorrectAnswers = []int{p.CorrectOption}
 	}
 	optRows, err := s.pool.Query(ctx, `
 		SELECT option_index, option_text FROM poll_options WHERE poll_id = $1 ORDER BY option_index ASC

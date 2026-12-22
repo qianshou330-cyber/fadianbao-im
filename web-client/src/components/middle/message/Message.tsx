@@ -45,6 +45,7 @@ import type {
 import type { Signal } from '../../../util/signals';
 import { MAIN_THREAD_ID } from '../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { EMOJI_STATUS_LOOP_LIMIT, MESSAGE_APPEARANCE_DELAY } from '../../../config';
 import {
   areReactionsEmpty,
@@ -535,6 +536,15 @@ const Message = ({
   const quickReactionRef = useRef<HTMLDivElement>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const isGlobalProtected = fdbFlags.isAllowed('global_protect_content');
+  const effectiveCanForward = Boolean(
+    canForward && !isGlobalProtected && fdbFlags.isAllowed('allow_forward_messages'),
+  );
+  const effectiveCanTranscribeVoice = Boolean(
+    fdbFlags.isAllowed('allow_voice_transcription') && (canTranscribeVoice || true),
+  );
+  const effectiveCanDownloadMedia = !isProtected && !isGlobalProtected && fdbFlags.isAllowed('allow_media_download');
   const {
     id: messageId, chatId, forwardInfo, viaBotId, guestChatViaId, isTranscriptionError, factCheck,
     isTypingDraft, previousLocalId, fromRank,
@@ -1473,7 +1483,7 @@ const Message = ({
             onHideTranscription={setIsTranscriptionHidden}
             isTranscriptionError={isTranscriptionError}
             isTranscribed={Boolean(transcribedText)}
-            canTranscribe={canTranscribeVoice && !hasTtl}
+            canTranscribe={effectiveCanTranscribeVoice && !hasTtl}
             isTranscriptionHidden={isTranscriptionHidden}
             isTranscribing={isTranscribing}
           />
@@ -1498,9 +1508,9 @@ const Message = ({
             isTranscriptionHidden={isTranscriptionHidden}
             isTranscribed={Boolean(transcribedText)}
             isTranscriptionError={isTranscriptionError}
-            canDownload={!isProtected}
+            canDownload={effectiveCanDownloadMedia}
             onHideTranscription={setIsTranscriptionHidden}
-            canTranscribe={canTranscribeVoice && !hasTtl}
+            canTranscribe={effectiveCanTranscribeVoice && !hasTtl}
           />
         )}
         {document && (
@@ -2113,7 +2123,7 @@ const Message = ({
                     isCustomShape
                   />
                 )}
-                {canForward && (
+                {effectiveCanForward && (
                   <Button
                     className="message-action-button"
                     color="translucent-white"

@@ -430,6 +430,9 @@ func (s *Server) handleCreateMiniAppProxySession(w http.ResponseWriter, r *http.
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	if !s.requireFeature(w, r, "allow_mini_apps") {
+		return
+	}
 	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, http.StatusBadRequest, "invalid mini app id")

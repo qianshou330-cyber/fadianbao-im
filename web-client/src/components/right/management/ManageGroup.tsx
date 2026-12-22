@@ -134,6 +134,8 @@ const ManageGroup = ({
   const lang = useLang();
   const { isAllowed } = useFdbFeatureFlags();
   const allowForumTopics = isAllowed('allow_forum_topics');
+  const allowInviteLinks = isAllowed('allow_group_invite_link');
+  const allowJoinRequests = isAllowed('allow_group_join_requests');
   const isPreHistoryHiddenCheckboxRef = useRef<HTMLDivElement>();
 
   useHistoryBack({
@@ -143,11 +145,15 @@ const ManageGroup = ({
 
   useEffect(() => {
     if (canInvite) {
-      loadExportedChatInvites({ chatId });
-      loadExportedChatInvites({ chatId, isRevoked: true });
-      loadChatJoinRequests({ chatId });
+      if (allowInviteLinks) {
+        loadExportedChatInvites({ chatId });
+        loadExportedChatInvites({ chatId, isRevoked: true });
+      }
+      if (allowJoinRequests) {
+        loadChatJoinRequests({ chatId });
+      }
     }
-  }, [chatId, canInvite]);
+  }, [chatId, canInvite, allowInviteLinks, allowJoinRequests]);
 
   // Resetting `isForum` switch on flood wait error
   useEffect(() => {
@@ -396,7 +402,7 @@ const ManageGroup = ({
             dividerInset={RowDividerInset.IconRegular}
             onClick={handleClickAdministrators}
           />
-          {canInvite && (
+          {canInvite && allowInviteLinks && (
             <Row
               before={<RowIcon name="link" />}
               title={lang('GroupInfoInviteLinks')}
@@ -406,7 +412,7 @@ const ManageGroup = ({
               disabled={!exportedInvites}
             />
           )}
-          {Boolean(chat.joinRequests?.length) && (
+          {allowJoinRequests && Boolean(chat.joinRequests?.length) && (
             <Row
               before={<RowIcon name="add-user-filled" />}
               title={lang('MemberRequests')}

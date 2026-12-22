@@ -5,6 +5,7 @@ import { getActions, withGlobal } from '../../../global';
 
 import type { ApiEmojiGroup, ApiVideo } from '../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { SLIDE_TRANSITION_DURATION } from '../../../config';
 import { selectCurrentMessageList, selectIsChatWithSelf } from '../../../global/selectors';
 import { IS_TOUCH_ENV } from '../../../util/browser/windowEnvironment';
@@ -60,8 +61,10 @@ const GifPicker = ({
   const [activeGroup, setActiveGroup] = useState<ApiEmojiGroup>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowGifSearch = fdbFlags.isAllowed('allow_gif_search');
 
-  const effectiveQuery = activeGroup ? activeGroup.emoticons.join('') : query.trim();
+  const effectiveQuery = allowGifSearch ? (activeGroup ? activeGroup.emoticons.join('') : query.trim()) : '';
   const isSearchActive = Boolean(effectiveQuery);
 
   const { results: searchResults, searchMore } = useGifSearch({ query: effectiveQuery || undefined });
@@ -170,7 +173,7 @@ const GifPicker = ({
       className={buildClassName(styles.root, className, IS_TOUCH_ENV ? 'no-scrollbar' : 'custom-scroll')}
       onScroll={handleScroll}
     >
-      {canSendGifs && (
+      {canSendGifs && allowGifSearch && (
         <EmojiSearch
           value={query}
           groups={emojiGroups}

@@ -15,6 +15,7 @@ import {
   type ApiSticker,
 } from '../../../../api/types';
 
+import { useFdbFeatureFlags } from '../../../../api/fadianbao/featureFlags';
 import { FOLDER_TITLE_MAX_LENGTH, STICKER_SIZE_FOLDER_SETTINGS } from '../../../../config';
 import { selectCanShareFolder, selectCustomEmoji, selectIsCurrentUserPremium } from '../../../../global/selectors';
 import { selectCurrentLimit } from '../../../../global/selectors/limits';
@@ -113,6 +114,8 @@ const SettingsFoldersEdit = ({
     openPremiumModal,
   } = getActions();
 
+  const fdbFlags = useFdbFeatureFlags();
+  const allowSharedFolders = fdbFlags.isAllowed('allow_shared_folders');
   const isCreating = state.mode === 'create';
   const isEditingChatList = state.folder.isChatList;
 
@@ -127,10 +130,10 @@ const SettingsFoldersEdit = ({
   }, [isRemoved, onReset]);
 
   useEffect(() => {
-    if (isActive && state.folderId && state.folder.isChatList) {
+    if (allowSharedFolders && isActive && state.folderId && state.folder.isChatList) {
       loadChatlistInvites({ folderId: state.folderId });
     }
-  }, [isActive, state.folder.isChatList, state.folderId]);
+  }, [allowSharedFolders, isActive, state.folder.isChatList, state.folderId]);
 
   const {
     selectedChatIds: includedChatIds,
@@ -519,32 +522,36 @@ const SettingsFoldersEdit = ({
           {lang('FilterColorHint')}
         </IslandDescription>
 
-        <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>
-          {lang('FolderLinkScreenTitle')}
-        </IslandTitle>
-        <Island>
-          <Row
-            before={<RowIcon name="add" className={buildClassName(styles.actionIcon, styles.primary)} />}
-            title={lang('ChatListFilterCreateLinkNew')}
-            dividerInset={RowDividerInset.IconCompact}
-            tone="primary"
-            onClick={handleCreateInviteClick}
-          />
+        {allowSharedFolders && (
+          <>
+            <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>
+              {lang('FolderLinkScreenTitle')}
+            </IslandTitle>
+            <Island>
+              <Row
+                before={<RowIcon name="add" className={buildClassName(styles.actionIcon, styles.primary)} />}
+                title={lang('ChatListFilterCreateLinkNew')}
+                dividerInset={RowDividerInset.IconCompact}
+                tone="primary"
+                onClick={handleCreateInviteClick}
+              />
 
-          {invites?.map((invite) => (
-            <Row
-              key={invite.url}
-              before={<RowIcon name="link" className={styles.actionIcon} />}
-              title={invite.title || invite.url}
-              titleDir="auto"
-              subtitle={lang('ChatListFilterLinkLabelChatCount', {
-                count: lang.number(invite.peerIds.length),
-              }, { pluralValue: invite.peerIds.length })}
-              dividerInset={RowDividerInset.IconCompact}
-              onClick={(e) => handleEditInviteClick(e, invite.url)}
-            />
-          ))}
-        </Island>
+              {invites?.map((invite) => (
+                <Row
+                  key={invite.url}
+                  before={<RowIcon name="link" className={styles.actionIcon} />}
+                  title={invite.title || invite.url}
+                  titleDir="auto"
+                  subtitle={lang('ChatListFilterLinkLabelChatCount', {
+                    count: lang.number(invite.peerIds.length),
+                  }, { pluralValue: invite.peerIds.length })}
+                  dividerInset={RowDividerInset.IconCompact}
+                  onClick={(e) => handleEditInviteClick(e, invite.url)}
+                />
+              ))}
+            </Island>
+          </>
+        )}
       </Surface>
 
       <FloatingActionButton

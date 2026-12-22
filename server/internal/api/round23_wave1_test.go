@@ -539,6 +539,8 @@ func TestRound23ServerP0SecurityAndDeepWaterFixes(t *testing.T) {
 	}
 
 	// P1 #4: Transcribe rejects PreHistoryHidden / expired messages
+	settings.Features.AllowVoiceTranscription = true
+	_ = st.UpdateSettings(ctx, settings)
 	if rec := doReq(t, h, http.MethodPost, "/api/v1/messages/msg_r23_grp_old/transcribe", charlieTok, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("P1 #4: transcribe pre-history msg expected 403, got %d %s", rec.Code, rec.Body.String())
 	}

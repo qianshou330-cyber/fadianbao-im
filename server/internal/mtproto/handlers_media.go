@@ -1972,6 +1972,7 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 
 	case *tg.InputMediaUploadedDocument:
 		kind := "file"
+		roundMessage := false
 		isGIF := !media.ForceFile && isGIFUploadedDocument(media)
 		if isGIF {
 			kind = "gif"
@@ -1987,6 +1988,9 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 				case *tg.DocumentAttributeVideo:
 					if kind != "sticker" {
 						kind = "video"
+						if a.RoundMessage {
+							roundMessage = true
+						}
 					}
 				}
 			}
@@ -1998,6 +2002,9 @@ func (g *Gateway) handleUploadMedia(r *reqCtx, me *models.User, req *tg.Messages
 		}
 		if err := g.checkMediaAllowed(r.ctx, me, kind); err != nil {
 			return nil, true, err
+		}
+		if roundMessage && !g.isFeatureAllowed(r.ctx, me, "allow_video_notes") {
+			return nil, true, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
 		}
 		thumbIn, _ := media.GetThumb()
 		mf, w, h, err := g.commitInputFileWithThumb(r.ctx, me.UID, media.File, thumbIn, kind, media.MimeType)

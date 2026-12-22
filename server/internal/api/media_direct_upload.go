@@ -538,14 +538,16 @@ func (s *Server) requireMediaKindFeature(w http.ResponseWriter, r *http.Request,
 		return s.requireFeature(w, r, "allow_send_image")
 	case "voice", "audio":
 		return s.requireFeature(w, r, "allow_send_voice")
-	case "video", "video_note":
+	case "video":
 		return s.requireFeature(w, r, "allow_send_video")
+	case "video_note", "round_video", "roundvideo":
+		return s.requireFeature(w, r, "allow_send_video") && s.requireFeature(w, r, "allow_video_notes")
 	case "sticker", "gif":
 		return s.requireFeature(w, r, "allow_stickers_and_gif")
 	case "avatar":
 		return s.requireFeature(w, r, "allow_change_avatar")
 	case "wallpaper":
-		return true
+		return s.requireFeature(w, r, "allow_chat_themes")
 	default:
 		return s.requireFeature(w, r, "allow_send_file")
 	}
@@ -1024,6 +1026,11 @@ func (s *Server) handleDirectUploadInit(w http.ResponseWriter, r *http.Request) 
 			mimeType = "image/jpeg"
 		default:
 			mimeType = "application/octet-stream"
+		}
+	}
+	if kindLower == "avatar" && strings.HasPrefix(strings.ToLower(mimeType), "video/") {
+		if !s.requireFeature(w, r, "allow_video_avatar") {
+			return
 		}
 	}
 	fileName := NormalizeMediaFileNameForMIME(rawName, mimeType)

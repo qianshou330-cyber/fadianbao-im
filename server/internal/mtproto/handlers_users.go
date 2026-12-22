@@ -590,6 +590,9 @@ func (g *Gateway) handleUsersRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error
 		fileObj, hasFileObj := req.GetFile()
 
 		if hasVideoObj && videoObj != nil {
+			if !g.isFeatureAllowed(r.ctx, me, "allow_video_avatar") {
+				return nil, true, tgerr.New(403, "VIDEO_AVATAR_DISABLED_BY_ADMIN")
+			}
 			vmf, vw, vh, err := g.commitInputFile(r.ctx, me.UID, videoObj, "avatar", "video/mp4")
 			if err != nil {
 				return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")

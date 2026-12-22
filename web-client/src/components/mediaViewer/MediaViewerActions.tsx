@@ -7,6 +7,7 @@ import type { IconName } from '../../types/icons';
 import type { MenuItemProps } from '../ui/MenuItem';
 import type { MediaViewerItem } from './helpers/getViewableMedia';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   canEditMediaInEditor,
   getAllowedAttachmentOptions,
@@ -118,6 +119,7 @@ const MediaViewerActions = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
   const closeLabel = useKeyboardShortcutHint(lang('Close'), 'closeMediaViewer');
   const [isDeleteModalOpen, openDeleteModal, closeDeleteModal] = useFlag(false);
   const [getZoomChange, setZoomChange] = useZoomChange();
@@ -125,11 +127,22 @@ const MediaViewerActions = ({
 
   const isMessage = item?.type === 'message';
   const message = item?.type === 'message' ? item.message : undefined;
+  const isGlobalProtected = fdbFlags.isAllowed('global_protect_content');
+  const effectiveCanDownload = !isProtected && !isGlobalProtected && fdbFlags.isAllowed('allow_media_download');
+  const effectiveCanForward = Boolean(
+    canForward && !isGlobalProtected && fdbFlags.isAllowed('allow_forward_messages'),
+  );
+  const effectiveCanDelete = Boolean(
+    canDelete && (!isMessage || fdbFlags.isAllowed('allow_message_recall')),
+  );
+  const effectiveCanReportAvatar = Boolean(canReportAvatar && fdbFlags.isAllowed('allow_user_reports'));
+  const effectiveCanReportMessage = Boolean(canReportMessage && fdbFlags.isAllowed('allow_user_reports'));
 
   const { canSendPhotos, canSendVideos } = getAllowedAttachmentOptions(chat, chatFullInfo);
   const canEditViewedMedia = Boolean(
     message && !message.isEphemeral && !message.isScheduled && !isMobile && !isProtected && !isChatProtected
     && message.chatId === chat?.id && canPost
+    && fdbFlags.isAllowed('allow_message_edit')
     && (message.content.video ? canSendVideos : canSendPhotos)
     && canEditMediaInEditor(message),
   );
@@ -144,7 +157,7 @@ const MediaViewerActions = ({
   );
 
   const handleDownloadClick = useLastCallback(() => {
-    if (!media) return;
+    if (!media || !effectiveCanDownload) return;
 
     if (isDownloading) {
       cancelMediaDownload({ media });
@@ -235,7 +248,7 @@ const MediaViewerActions = ({
   }
 
   function renderDownloadButton() {
-    if (isProtected || item?.type === 'standalone') {
+    if (!effectiveCanDownload || item?.type === 'standalone') {
       return undefined;
     }
 
@@ -267,6 +280,7 @@ const MediaViewerActions = ({
   }
 
   const openDeleteModalHandler = useLastCallback(() => {
+    if (!effectiveCanDelete) return;
     if (item?.type === 'message' && chat) {
       if (item.message.isEphemeral) {
         deleteEphemeralMessage({
@@ -289,7 +303,7 @@ const MediaViewerActions = ({
   });
 
   const handleReportMessage = useLastCallback(() => {
-    if (!message) return;
+    if (!message || !effectiveCanReportMessage) return;
     reportMessages({
       chatId: message.chatId,
       messageIds: [message.id],
@@ -298,14 +312,14 @@ const MediaViewerActions = ({
 
   if (isMobile) {
     const menuItems: MenuItemProps[] = [];
-    if (isMessage && canForward) {
+    if (isMessage && effectiveCanForward) {
       menuItems.push({
         icon: 'forward',
         onClick: onForward,
         children: lang('Forward'),
       });
     }
-    if (!isProtected) {
+    if (effectiveCanDownload) {
       if (isVideo) {
         menuItems.push({
           icon: isDownloading ? 'close' : 'download',
@@ -324,7 +338,7 @@ const MediaViewerActions = ({
       }
     }
 
-    if (canReportAvatar) {
+    if (effectiveCanReportAvatar) {
       menuItems.push({
         icon: 'flag',
         onClick: onReport,
@@ -332,7 +346,7 @@ const MediaViewerActions = ({
       });
     }
 
-    if (canReportMessage) {
+    if (effectiveCanReportMessage) {
       menuItems.push({
         icon: 'flag',
         onClick: handleReportMessage,
@@ -348,7 +362,7 @@ const MediaViewerActions = ({
       });
     }
 
-    if (canDelete) {
+    if (effectiveCanDelete) {
       menuItems.push({
         icon: 'delete',
         onClick: openDeleteModalHandler,
@@ -383,7 +397,7 @@ const MediaViewerActions = ({
           ))}
         </DropdownMenu>
         {isDownloading && <ProgressSpinner progress={downloadProgress} size="s" noCross />}
-        {canDelete && renderDeleteModal()}
+        {effectiveCanDelete && renderDeleteModal()}
       </div>
     );
   }
@@ -400,7 +414,7 @@ const MediaViewerActions = ({
           iconName="edit"
         />
       )}
-      {isMessage && canForward && (
+      {isMessage && effectiveCanForward && (
         <Button
           round
           size="smaller"
@@ -427,7 +441,7 @@ const MediaViewerActions = ({
         onClick={handleZoomIn}
         iconName="zoom-in"
       />
-      {canReportAvatar && (
+      {effectiveCanReportAvatar && (
         <Button
           round
           size="smaller"
@@ -437,7 +451,7 @@ const MediaViewerActions = ({
           iconName="flag"
         />
       )}
-      {canReportMessage && (
+      {effectiveCanReportMessage && (
         <Button
           round
           size="smaller"
@@ -457,7 +471,7 @@ const MediaViewerActions = ({
           iconName="copy-media"
         />
       )}
-      {canDelete && (
+      {effectiveCanDelete && (
         <Button
           round
           size="smaller"
@@ -476,7 +490,7 @@ const MediaViewerActions = ({
         iconName="close"
         testId="media-viewer-close"
       />
-      {canDelete && renderDeleteModal()}
+      {effectiveCanDelete && renderDeleteModal()}
     </div>
   );
 };

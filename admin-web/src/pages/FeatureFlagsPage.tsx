@@ -29,7 +29,10 @@ import {
 } from '../api';
 import ConfirmActionModal from '../components/ConfirmActionModal';
 
-type FlagKey = Exclude<keyof FeatureFlags, 'voice_call_policy' | 'anti_recall_mode'>;
+type FlagKey = Exclude<
+  keyof FeatureFlags,
+  'voice_call_policy' | 'anti_recall_mode' | 'enable_screenshot_notify'
+>;
 type CatalogFlagKey = FlagKey | 'enable_screenshot_notify';
 type CategoryId = 'media' | 'calls' | 'social' | 'profile' | 'security';
 
@@ -118,12 +121,22 @@ function resolveAntiRecallMode(settings?: SystemSettings | null): AntiRecallMode
 }
 
 const FLAG_CATALOG: FlagMeta[] = [
-  // 1. Media & Input (11)
+  // 1. Media & Input (15)
   { key: 'allow_send_image', label: '发送图片与相册', desc: '关闭后隐藏附件与拖拽图片上传，全端与后端拒绝图片消息', category: 'media' },
   { key: 'allow_send_original_image', label: '原图无损发送', desc: '关闭后禁止以原图文件形式发送图片，仅保留标准压缩图', category: 'media' },
   { key: 'allow_send_file', label: '发送文档与文件', desc: '关闭后隐藏文件发送按钮，后端拦截文档类上传与投递', category: 'media' },
   { key: 'allow_send_voice', label: '语音消息录制', desc: '关闭后隐藏输入框麦克风录制按钮，拦截语音消息', category: 'media' },
-  { key: 'allow_send_video', label: '视频与圆形短视频', desc: '关闭后禁止发送视频与圆形视频消息', category: 'media' },
+  {
+    key: 'allow_voice_transcription',
+    label: '语音/视频消息转文字 (AI)',
+    desc: '默认关闭，全局生效不豁免（含管理员）；开启后调用 AI 转写语音与圆形短视频消息内容',
+    category: 'media',
+    defaultBadge: '默认全局关闭',
+  },
+  { key: 'allow_send_video', label: '发送视频消息', desc: '关闭后禁止上传与发送常规视频文件消息（圆形短视频由下方开关独立管控）', category: 'media' },
+  { key: 'allow_video_notes', label: '圆形短视频消息', desc: '独立管控圆形即时短视频消息录制与投递，关闭后不影响常规视频发送', category: 'media' },
+  { key: 'allow_message_effects', label: '消息全屏动画特效', desc: '控制 6 种全屏发送动画特效（❤️🔥🎉👍👎💩），关闭后隐藏特效面板并拦截发送', category: 'media' },
+  { key: 'allow_scheduled_messages', label: '定时发送消息', desc: '控制创建与定时投递消息，关闭后隐藏定时发送入口并拦截服务端定时排期', category: 'media' },
   { key: 'allow_stickers_and_gif', label: '动态贴纸与表情包', desc: '关闭后隐藏贴纸/表情面板入口并拦截贴纸发送', category: 'media' },
   { key: 'allow_gif_search', label: '内置零墙 GIF 动图搜索', desc: '关闭后禁止搜索与收藏动图，后端拒绝 GIF 搜索与保存', category: 'media' },
   { key: 'allow_message_translate', label: '单条消息一键翻译', desc: '关闭后禁止右键翻译消息，后端返回 403 拒绝翻译请求', category: 'media' },
@@ -131,7 +144,7 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_todo_lists', label: '群内协作待办清单 (TodoList)', desc: '关闭后隐藏附件菜单待办清单入口，后端禁止创建与勾选', category: 'media' },
   { key: 'allow_quick_replies', label: '客服/个人快捷回复短语库', desc: '关闭后禁止新建或调用 /快捷短语模板，后端 403 拦截', category: 'media' },
 
-  // 2. Calls & Presence (8)
+  // 2. Calls & Presence (9)
   {
     key: 'allow_voice_call',
     label: '1v1 加密语音通话',
@@ -149,17 +162,34 @@ const FLAG_CATALOG: FlagMeta[] = [
   {
     key: 'allow_group_call',
     label: '多人语音/视频群通话',
-    desc: '默认全局隐藏，含管理员；开启后四端实时生效，关闭后全端隐藏群语音房入口并禁止建房入房',
+    desc: '四端互通 Go Pion SFU 多人音视频群通话（默认关闭，验收后可一键开启；单房上限 30 语音 / 9 视频屏享）',
     category: 'calls',
     defaultBadge: '默认全局隐藏',
   },
-  { key: 'allow_screen_share', label: '通话屏幕共享', desc: '关闭后隐藏通话中的共享桌面/屏幕按钮', category: 'calls' },
+  {
+    key: 'allow_screen_share',
+    label: '通话屏幕共享',
+    desc: '适用 Windows / Android / Web（iOS 单主包免扩展架构自动隐藏）；关闭后隐藏通话中的共享桌面/屏幕按钮',
+    category: 'calls',
+  },
+  {
+    key: 'allow_dice_games',
+    label: '趣味表情/骰子/老虎机动画',
+    desc: '控制 🎲🎯🏀⚽🎳🎰 互动游戏消息，关闭后禁止发送互动随机动画游戏并由后端拦截',
+    category: 'calls',
+  },
   { key: 'allow_typing_indicator', label: '对方正在输入提示', desc: '关闭后不再上报或推送「正在输入/录音」实时状态', category: 'calls' },
   { key: 'allow_online_presence', label: '在线状态与最后上线时间', desc: '关闭后全站隐藏绿点在线状态与最近活跃时间', category: 'calls' },
   { key: 'allow_read_receipts', label: '消息已读回执与已读名单', desc: '关闭后不再上报双勾已读状态与群消息已读人员列表', category: 'calls' },
   { key: 'allow_reactions', label: '消息快捷表情回应', desc: '关闭后隐藏消息气泡上的表情回应栏并禁止点赞回应', category: 'calls' },
 
-  // 3. Social, Groups & Anti-Poaching (13)
+  // 3. Social, Groups & Anti-Poaching (14)
+  {
+    key: 'allow_mini_apps',
+    label: '小程序生态总开关',
+    desc: '关闭后四端即时隐藏全部侧边栏/附件栏小程序入口并拦截启动，后端同步拒绝小程序列表与鉴权请求',
+    category: 'social',
+  },
   { key: 'allow_add_contact', label: '主动搜索与添加好友', desc: '默认开启：普通成员默认可互加好友，管理后台可一键关闭（关闭后仅管理员可添加成员或由邀请码自动加好友）', category: 'social', defaultBadge: '默认开启' },
   { key: 'allow_stranger_dm', label: '非好友 / 群内陌生人私聊', desc: '默认开启；关闭后普通成员禁止私聊非好友，仍可与已有好友及系统管理员客服正常私聊（防挖人可关闭）', category: 'social', defaultBadge: '默认开启' },
   { key: 'allow_view_group_members', label: '普通成员查看群成员列表', desc: '关闭后普通成员无法在群资料页查看群友名单，从根源阻断群内私加挖人', category: 'social' },
@@ -174,16 +204,19 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_shared_folders', label: '共享文件夹一键进多群', desc: '关闭后禁止创建或通过共享文件夹链接批量加入多群', category: 'social' },
   { key: 'allow_channel_stats', label: '频道/大群数据统计看板', desc: '关闭后隐藏群组与频道数据图表统计入口，后端 403 拦截', category: 'social' },
 
-  // 4. Profile, History & Retention Audit (7)
+  // 4. Profile, History & Retention Audit (10)
   { key: 'allow_change_profile', label: '修改个人昵称与简介', desc: '关闭后普通用户锁定昵称与简介，防止冒充客服/管理员', category: 'profile' },
   { key: 'allow_change_avatar', label: '更换个人头像', desc: '关闭后禁止上传或更换个人头像，防止违规图片或冒充头像', category: 'profile' },
+  { key: 'allow_video_avatar', label: '动态视频头像', desc: '独立管控动态视频头像上传与转码，关闭后不影响静态图片头像更换', category: 'profile' },
   { key: 'allow_change_username', label: '修改用户名 (@username)', desc: '关闭后禁止普通用户自助修改唯一用户名标识', category: 'profile' },
+  { key: 'allow_chat_folders', label: '个人聊天分组文件夹', desc: '控制自建与编辑个人聊天分组文件夹，关闭后隐藏分组管理入口并拦截保存', category: 'profile' },
+  { key: 'allow_chat_themes', label: '自定义聊天壁纸与主题', desc: '控制自定义上传壁纸与切换聊天主题配色，关闭后锁定系统默认主题与壁纸', category: 'profile' },
   { key: 'allow_pin_messages', label: '置顶 / 取消置顶消息', desc: '关闭后隐藏消息置顶入口，后端拦截置顶与取消置顶操作', category: 'profile' },
   { key: 'allow_clear_history', label: '清空 / 删除聊天历史记录', desc: '合规留痕开关：关闭后禁止普通用户清空聊天记录或删除整个会话', category: 'profile' },
   { key: 'allow_saved_messages', label: '个人收藏夹（自聊存储）', desc: '关闭后禁用「收藏夹 (Saved Messages)」自聊消息存储', category: 'profile' },
   { key: 'allow_global_search', label: '全局搜索消息与公开对象', desc: '关闭后禁止全局检索用户、公开群组与跨会话历史消息', category: 'profile' },
 
-  // 5. Security & Compliance (10)
+  // 5. Security & Compliance (11)
   { key: 'allow_message_edit', label: '编辑已发送消息', desc: '关闭后隐藏消息右键「编辑」按钮，消息发出后不可修改', category: 'security' },
   {
     key: 'allow_message_recall',
@@ -201,6 +234,12 @@ const FLAG_CATALOG: FlagMeta[] = [
     category: 'security',
     defaultBadge: '默认开启',
   },
+  {
+    key: 'allow_qr_login',
+    label: '扫码跨设备快捷登录',
+    desc: '控制桌面/网页扫码登录授权，关闭后隐藏跨设备扫码登录入口并拒绝扫码 Token 签发',
+    category: 'security',
+  },
   { key: 'allow_auto_delete', label: '阅后即焚定时自动清理', desc: '关闭后禁止设置会话定时自毁策略', category: 'security' },
   { key: 'allow_user_reports', label: '用户违规举报入口', desc: '关闭后禁止普通用户提交消息/群组举报，后端返回 403', category: 'security' },
   { key: 'allow_user_register', label: '登录页开放「注册新号」', desc: '关闭后客户端与网页登录页立即隐藏注册入口，后端拒绝自助注册', category: 'security' },
@@ -208,17 +247,19 @@ const FLAG_CATALOG: FlagMeta[] = [
   { key: 'allow_multi_account', label: '单客户端多账号切换', desc: '关闭后隐藏侧边栏「添加账号」入口，每端仅限单账号登录', category: 'security' },
 ];
 
+export const FEATURE_FLAG_COUNT = FLAG_CATALOG.length;
+
 const CATEGORIES: {
   id: CategoryId;
   title: string;
   subtitle: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、语音、视频、贴纸、GIF 搜索、待办清单、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
-  { id: 'calls', title: '音视频通话与实时状态', subtitle: '1v1 语音通话三档策略、视频/群通话、屏幕共享、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
-  { id: 'social', title: '社交关系与群防挖人', subtitle: '加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
-  { id: 'profile', title: '个人资料与留痕审计', subtitle: '改昵称、改头像、改用户名、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
-  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、撤回、转发、媒体下载、截屏提醒、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
+  { id: 'media', title: '媒体、协作与输入控制', subtitle: '图片、原图、文件、AI 语音转文字、圆形短视频、动画特效、定时消息、贴纸、GIF、待办、快捷回复与翻译', icon: <ImageIcon className="w-4 h-4 text-sky-400" /> },
+  { id: 'calls', title: '音视频通话、互动与实时状态', subtitle: '1v1 语音三档策略、视频/SFU 群通话、屏幕共享、趣味骰子游戏、在线状态与已读回执', icon: <PhoneCall className="w-4 h-4 text-indigo-400" /> },
+  { id: 'social', title: '小程序生态、社交与群防挖人', subtitle: '小程序总开关、加好友、陌生人私聊、群成员可见性、群邀请链接、建群/频道与动态', icon: <Users className="w-4 h-4 text-emerald-400" /> },
+  { id: 'profile', title: '个人资料、个性化与留痕审计', subtitle: '改昵称、动态视频头像、聊天分组、自定义主题壁纸、置顶消息、清空历史、收藏夹与全局搜索', icon: <UserCog className="w-4 h-4 text-cyan-400" /> },
+  { id: 'security', title: '安全合规与权限边界', subtitle: '编辑、防撤回、转发、媒体下载、截屏提醒、扫码登录、举报、注册入口、多账号与全局防泄密', icon: <Lock className="w-4 h-4 text-amber-400" /> },
 ];
 
 interface PendingPresetConfirm {
@@ -310,17 +351,22 @@ export default function FeatureFlagsPage({
       ]);
       const resolvedPolicy = resolveVoiceCallPolicy(res.settings);
       const resolvedAntiRecall = resolveAntiRecallMode(res.settings);
+      const resolvedScreenshotNotify =
+        res.settings.enable_screenshot_notify !== undefined
+          ? res.settings.enable_screenshot_notify
+          : res.settings.features?.enable_screenshot_notify !== false;
       setSettings(res.settings);
       setFlags({
         ...DEFAULT_FEATURE_FLAGS,
         ...(res.settings.features || {}),
         voice_call_policy: resolvedPolicy,
         anti_recall_mode: resolvedAntiRecall,
+        enable_screenshot_notify: resolvedScreenshotNotify,
       });
       setVoiceCallPolicy(resolvedPolicy);
       setAntiRecallMode(resolvedAntiRecall);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
-      setEnableScreenshotNotify(res.settings.enable_screenshot_notify !== false);
+      setEnableScreenshotNotify(resolvedScreenshotNotify);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
@@ -354,11 +400,19 @@ export default function FeatureFlagsPage({
     const effectiveVoicePolicy = voicePolicyOverride ?? voiceCallPolicy;
     const effectiveAntiRecallMode = antiRecallModeOverride ?? antiRecallMode;
     const effectiveScreenshotNotify = enableScreenshotNotifyOverride ?? enableScreenshotNotify;
+    // Guarantee allow_message_recall is never left stuck at false when recall is allowed
+    // (allow_normal or keep_with_notice require allow_message_recall=true on backend & clients).
+    const effectiveAllowMessageRecall =
+      effectiveAntiRecallMode === 'allow_normal' || effectiveAntiRecallMode === 'keep_with_notice'
+        ? true
+        : nextFlags.allow_message_recall;
     const syncedFlags: FeatureFlags = {
       ...nextFlags,
       voice_call_policy: effectiveVoicePolicy,
       allow_voice_call: effectiveVoicePolicy === 'all_users',
       anti_recall_mode: effectiveAntiRecallMode,
+      allow_message_recall: effectiveAllowMessageRecall,
+      enable_screenshot_notify: effectiveScreenshotNotify,
     };
     setSavingKey(keyTag);
     setFlags(syncedFlags);
@@ -368,12 +422,15 @@ export default function FeatureFlagsPage({
     setEnableScreenshotNotify(effectiveScreenshotNotify);
     try {
       const currentAntiRecallPolicy = settings?.anti_recall_policy;
-      // Normalize anti_recall_policy when anti-recall protection is active so backend does not ignore it
+      // Keep anti_recall_policy aligned with anti_recall_mode:
+      // - allow_normal => 'disabled' so recalled messages are genuinely removed
+      // - hide_member_revoke / keep_with_notice => never 'disabled' (default 'all_users')
       const normalizedAntiRecallPolicy =
-        (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
-        (!currentAntiRecallPolicy || currentAntiRecallPolicy === 'disabled')
-          ? 'all_users'
-          : currentAntiRecallPolicy;
+        effectiveAntiRecallMode === 'allow_normal'
+          ? 'disabled'
+          : !currentAntiRecallPolicy || currentAntiRecallPolicy === 'disabled'
+            ? 'all_users'
+            : currentAntiRecallPolicy;
       // Send partial PATCH with ONLY FeatureFlagsPage-owned fields so PoliciesPage fields are never overwritten
       const patchPayload: Partial<SystemSettings> = {
         voice_call_policy: effectiveVoicePolicy,
@@ -393,17 +450,22 @@ export default function FeatureFlagsPage({
       const res = await client.updateSettings(patchPayload);
       const returnedPolicy = resolveVoiceCallPolicy(res.settings);
       const returnedAntiRecall = resolveAntiRecallMode(res.settings);
+      const returnedScreenshotNotify =
+        res.settings.enable_screenshot_notify !== undefined
+          ? res.settings.enable_screenshot_notify
+          : res.settings.features?.enable_screenshot_notify !== false;
       setSettings(res.settings);
       setFlags({
         ...DEFAULT_FEATURE_FLAGS,
         ...(res.settings.features || {}),
         voice_call_policy: returnedPolicy,
         anti_recall_mode: returnedAntiRecall,
+        enable_screenshot_notify: returnedScreenshotNotify,
       });
       setVoiceCallPolicy(returnedPolicy);
       setAntiRecallMode(returnedAntiRecall);
       setAdminBypass(res.settings.admin_bypass_flags !== false);
-      setEnableScreenshotNotify(res.settings.enable_screenshot_notify !== false);
+      setEnableScreenshotNotify(returnedScreenshotNotify);
       setTranslateUrl(res.settings.translate_api_url || '');
       setTranslateKey(res.settings.translate_api_key || '');
       setTranslateModel(res.settings.translate_model || '');
@@ -502,7 +564,10 @@ export default function FeatureFlagsPage({
   };
 
   const changeAntiRecallMode = (nextMode: AntiRecallMode) => {
-    if (isBusy || nextMode === antiRecallMode) return;
+    if (isBusy) return;
+    const needsRecallRepair =
+      (nextMode === 'allow_normal' || nextMode === 'keep_with_notice') && !flags.allow_message_recall;
+    if (nextMode === antiRecallMode && !needsRecallRepair) return;
     const opt = ANTI_RECALL_MODE_OPTIONS.find((o) => o.value === nextMode);
     const nextFlags: FeatureFlags = {
       ...flags,
@@ -587,20 +652,37 @@ export default function FeatureFlagsPage({
 
   const applyPresetAllOn = () => {
     if (isBusy) return;
+    // Defaults: allow_voice_transcription=false, allow_voice_call/allow_video_call/allow_group_call=false,
+    // other 9 Round-26 flags=true, allow_message_recall=true, global_protect_content=false.
     const allOn: FeatureFlags = {
       ...DEFAULT_FEATURE_FLAGS,
       allow_add_contact: true,
       allow_stranger_dm: true,
+      allow_voice_transcription: false,
+      allow_voice_call: false,
+      allow_video_call: false,
+      allow_group_call: false,
+      allow_mini_apps: true,
+      allow_message_effects: true,
+      allow_scheduled_messages: true,
+      allow_video_avatar: true,
+      allow_video_notes: true,
+      allow_dice_games: true,
+      allow_chat_folders: true,
+      allow_chat_themes: true,
+      allow_qr_login: true,
+      allow_message_recall: true,
       global_protect_content: false,
+      enable_screenshot_notify: true,
     };
     const changes = buildDiffItems(allOn, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
-      title: '确认应用「恢复标准全开」预设',
-      description: '将全站功能开关恢复为标准运营配置（保留管理员呼叫与默认防撤回保护），变更立即生效。',
-      confirmText: '确认恢复标准全开',
+      title: '确认应用「恢复标准默认」预设',
+      description: `将全站 ${FLAG_CATALOG.length} 项功能开关恢复为标准运营默认配置（保留管理员呼叫与默认防撤回保护；AI 语音转文字与视频/群通话保持默认关闭），变更立即生效。`,
+      confirmText: '确认恢复标准默认',
       danger: false,
       keyTag: 'preset_all',
-      toastLabel: '已恢复全功能标准全开模式',
+      toastLabel: '已恢复全功能标准默认模式',
       nextFlags: allOn,
       nextVoicePolicy: 'admin_to_member',
       nextAntiRecall: 'hide_member_revoke',
@@ -621,14 +703,21 @@ export default function FeatureFlagsPage({
       allow_create_channel: false,
       allow_change_profile: false,
       allow_change_avatar: false,
+      allow_video_avatar: false,
       allow_change_username: false,
       allow_global_search: false,
+      allow_voice_transcription: false,
+      allow_voice_call: false,
+      allow_video_call: false,
+      allow_group_call: false,
+      allow_message_recall: true,
       global_protect_content: false,
+      enable_screenshot_notify: true,
     };
     const changes = buildDiffItems(antiPoach, 'admin_to_member', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「商业防挖人运营模式」',
-      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、建群/频道、改资料及全局搜索等防挖人相关开关。',
+      description: '将统一关闭普通成员加好友、陌生人私聊、查看群成员、分享群邀请链接、建群/频道、改资料/动态视频头像及全局搜索等防挖人相关开关。',
       confirmText: '确认应用防挖人模式',
       danger: false,
       keyTag: 'preset_antipoach',
@@ -647,6 +736,9 @@ export default function FeatureFlagsPage({
       ...DEFAULT_FEATURE_FLAGS,
       allow_send_original_image: false,
       allow_send_file: false,
+      allow_voice_transcription: false,
+      allow_mini_apps: false,
+      allow_qr_login: false,
       allow_voice_call: false,
       allow_video_call: false,
       allow_group_call: false,
@@ -659,6 +751,7 @@ export default function FeatureFlagsPage({
       allow_create_channel: false,
       allow_change_profile: false,
       allow_change_avatar: false,
+      allow_video_avatar: false,
       allow_change_username: false,
       allow_clear_history: false,
       allow_global_search: false,
@@ -668,11 +761,12 @@ export default function FeatureFlagsPage({
       allow_user_register: false,
       allow_multi_account: false,
       global_protect_content: true,
+      enable_screenshot_notify: true,
     };
     const changes = buildDiffItems(strict, 'disabled', 'hide_member_revoke', true);
     setPendingConfirm({
       title: '确认切换「一键高安全防泄密模式」',
-      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、注册、多账号与防挖人相关能力！',
+      description: '高危全局管控 preset：将立即开启全站防转发/防截屏/零本地缓存，并关闭转发、下载、通话、小程序、扫码登录、AI 转文字、注册、多账号与防挖人相关能力！',
       confirmText: '确认开启高安全防泄密',
       danger: true,
       keyTag: 'preset_strict',
@@ -754,7 +848,7 @@ export default function FeatureFlagsPage({
             className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            恢复标准全开
+            恢复标准默认
           </button>
           <button
             onClick={applyPresetAntiPoach}
@@ -852,7 +946,7 @@ export default function FeatureFlagsPage({
         </div>
       </div>
 
-      {/* Categorized 48 Toggle Cards across 5 Groups */}
+      {/* Categorized 59 Toggle Cards across 5 Groups */}
       <div className="space-y-6">
         {filteredByCategory.map((group) => (
           <section key={group.id} className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">

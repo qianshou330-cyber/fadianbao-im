@@ -9,6 +9,7 @@ import type {
 import type { GlobalState } from '../../../global/types';
 import { ProfileEditProgress, SettingsScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { PURCHASE_USERNAME, USERNAME_PURCHASE_ERROR } from '../../../config';
 import { getChatAvatarHash } from '../../../global/helpers';
 import { filterPeersByQuery } from '../../../global/helpers/peers';
@@ -114,9 +115,14 @@ const SettingsEditProfile = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowChangeAvatar = fdbFlags.isAllowed('allow_change_avatar');
+  const allowChangeProfile = fdbFlags.isAllowed('allow_change_profile');
+  const allowChangeUsername = fdbFlags.isAllowed('allow_change_username');
 
   const isAdminUser = currentUserRole === 'admin' || currentUserRole === 'super_admin';
-  const isUsernameLocked = !isAdminUser && (Boolean(isCurrentUsernameLocked) || editUsernameError === 'USERNAME_CHANGE_LOCKED');
+  const isUsernameLocked = !allowChangeUsername
+    || (!isAdminUser && (Boolean(isCurrentUsernameLocked) || editUsernameError === 'USERNAME_CHANGE_LOCKED'));
 
   const firstEditableUsername = useMemo(() => usernames?.find(({ isEditable }) => isEditable) || usernames?.[0], [usernames]);
   const currentUsername = firstEditableUsername?.username || '';
@@ -331,14 +337,14 @@ const SettingsEditProfile = ({
     }
 
     updateProfile({
-      photo,
-      firstName: isProfileFieldsTouched ? trimmedFirstName : undefined,
-      lastName: isProfileFieldsTouched ? trimmedLastName : undefined,
-      bio: isProfileFieldsTouched ? trimmedBio : undefined,
-      username: (!isUsernameLocked && isUsernameTouched && typeof editableUsername === 'string')
+      photo: allowChangeAvatar ? photo : undefined,
+      firstName: allowChangeProfile && isProfileFieldsTouched ? trimmedFirstName : undefined,
+      lastName: allowChangeProfile && isProfileFieldsTouched ? trimmedLastName : undefined,
+      bio: allowChangeProfile && isProfileFieldsTouched ? trimmedBio : undefined,
+      username: (allowChangeUsername && !isUsernameLocked && isUsernameTouched && typeof editableUsername === 'string')
         ? editableUsername
         : undefined,
-      personalChannelId: isPersonalChannelTouched ? personalChannelId || false : undefined,
+      personalChannelId: allowChangeProfile && isPersonalChannelTouched ? personalChannelId || false : undefined,
     });
   });
 
@@ -397,6 +403,7 @@ const SettingsEditProfile = ({
             currentAvatarPhoto={currentAvatarPhoto}
             onChange={handlePhotoChange}
             title={lang('AriaSettingsEditProfilePhoto')}
+            disabled={!allowChangeAvatar}
             isLoading={isLoading}
           />
         </IslandOutside>
@@ -407,7 +414,7 @@ const SettingsEditProfile = ({
               onChange={handleFirstNameChange}
               onKeyDown={handleNameKeyDown}
               label={lang('FirstName')}
-              disabled={isLoading}
+              disabled={isLoading || !allowChangeProfile}
               error={error === ERROR_FIRST_NAME_MISSING ? lang(ERROR_FIRST_NAME_MISSING) : undefined}
             />
             <InputText
@@ -415,13 +422,13 @@ const SettingsEditProfile = ({
               onChange={handleLastNameChange}
               onKeyDown={handleNameKeyDown}
               label={lang('LastName')}
-              disabled={isLoading}
+              disabled={isLoading || !allowChangeProfile}
             />
             <TextArea
               value={bio}
               onChange={handleBioChange}
               label={lang('UserBio')}
-              disabled={isLoading}
+              disabled={isLoading || !allowChangeProfile}
               maxLength={maxBioLength}
               maxLengthIndicator={maxBioLength ? (maxBioLength - bio.length).toString() : undefined}
             />
@@ -431,27 +438,31 @@ const SettingsEditProfile = ({
           {renderText(lang('SettingsAboutBio'), ['br', 'simple_markdown'])}
         </IslandDescription>
 
-        <Island>
-          <Row
-            before={<RowIcon name="birthday-filled" color="purple" />}
-            title={lang('SettingsBirthday')}
-            after={formattedBirthday ?
-              <span className="settings-birthday-date">{formattedBirthday}</span>
-              : undefined}
-            dividerInset={RowDividerInset.IconCompact}
-            onClick={handleBirthdayClick}
-          />
-        </Island>
-        <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
-          {lang('BirthdayPrivacySuggestion', {
-            link: (
-              <Link isPrimary onClick={handleBirthdayPrivacyClick}>
-                {lang('BirthdayPrivacySuggestionLink',
-                  undefined, { withNodes: true, specialReplacement: NEXT_ARROW_REPLACEMENT })}
-              </Link>
-            ),
-          }, { withNodes: true })}
-        </IslandDescription>
+        {allowChangeProfile && (
+          <>
+            <Island>
+              <Row
+                before={<RowIcon name="birthday-filled" color="purple" />}
+                title={lang('SettingsBirthday')}
+                after={formattedBirthday ?
+                  <span className="settings-birthday-date">{formattedBirthday}</span>
+                  : undefined}
+                dividerInset={RowDividerInset.IconCompact}
+                onClick={handleBirthdayClick}
+              />
+            </Island>
+            <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
+              {lang('BirthdayPrivacySuggestion', {
+                link: (
+                  <Link isPrimary onClick={handleBirthdayPrivacyClick}>
+                    {lang('BirthdayPrivacySuggestionLink',
+                      undefined, { withNodes: true, specialReplacement: NEXT_ARROW_REPLACEMENT })}
+                  </Link>
+                ),
+              }, { withNodes: true })}
+            </IslandDescription>
+          </>
+        )}
 
         <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>
           {lang('Username')}{isUsernameLocked ? '（已锁定）' : ''}
@@ -472,7 +483,7 @@ const SettingsEditProfile = ({
         {isUsernameLocked ? (
           <IslandDescription dir={lang.isRtl ? 'rtl' : undefined}>
             <span data-testid="username-locked-hint" style="color: var(--color-error, #e53935); font-weight: 500;">
-              🔒 {USERNAME_LOCKED_HINT}
+              🔒 {!allowChangeUsername ? '管理员已关闭修改用户名功能' : USERNAME_LOCKED_HINT}
             </span>
           </IslandDescription>
         ) : !isAdminUser ? (

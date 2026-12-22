@@ -486,10 +486,13 @@ func TestRound25_SRV13_GetDifferenceAgePrunedFloorTooLong(t *testing.T) {
 	chID := gw.idMap.GroupID(ctx, st, grp.GroupID)
 	chHash := gw.idMap.AccessHash("channel", chID)
 
-	// Simulate age-pruned scope: only 2 entries (<2000) remaining at PTS 1050 & 1051 (1001..1049 pruned by age)
+	// Simulate age-pruned scope: only 2 entries (<2000) remaining at PTS 1050 & 1051 (1001..1049 pruned by age).
+	// Wait briefly for signIn's async 777000 login notification and prune older entries so minPts is deterministically 1050.
+	time.Sleep(50 * time.Millisecond)
 	uScope := userPtsScope(u1.UID)
 	_, _ = st.AdvanceMTProtoPts(ctx, uScope, 1, 1049, &models.MTProtoPtsLogEntry{ScopeKey: uScope, PtsCount: 1, Kind: "new_message", CreatedAt: time.Now().UTC()})
 	_, _ = st.AdvanceMTProtoPts(ctx, uScope, 1, 1050, &models.MTProtoPtsLogEntry{ScopeKey: uScope, PtsCount: 1, Kind: "new_message", CreatedAt: time.Now().UTC()})
+	_, _ = st.PruneMTProtoPtsLog(ctx, 2, 0)
 	gw.getUserPtsCounter(u1.UID).Store(1051)
 
 	diffRes, err := callRPC(t, gw, s1, &tg.UpdatesGetDifferenceRequest{Pts: 1005, Date: int(time.Now().Unix())})

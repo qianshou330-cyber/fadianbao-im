@@ -6,6 +6,7 @@ import type { MenuItemContextAction } from '../components/ui/ListItem';
 import type { GlobalState } from '../global/types';
 import type { ThreadReadState } from '../types';
 
+import { useFdbFeatureFlags } from '../api/fadianbao/featureFlags';
 import { ARCHIVED_FOLDER_ID, SERVICE_NOTIFICATIONS_USER_ID } from '../config';
 import {
   getCanDeleteChat, isChatArchived, isChatChannel, isChatCommunity, isChatGroup,
@@ -69,6 +70,10 @@ const useChatContextActions = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowChatFolders = fdbFlags.isAllowed('allow_chat_folders');
+  const allowUserReports = fdbFlags.isAllowed('allow_user_reports');
+  const allowClearHistory = fdbFlags.isAllowed('allow_clear_history');
 
   const { isSelf } = user || {};
   const isServiceNotifications = user?.id === SERVICE_NOTIFICATIONS_USER_ID;
@@ -158,8 +163,11 @@ const useChatContextActions = ({
         handler: togglePinned,
       };
 
-    const actionDelete = deleteTitle ? {
-      title: deleteTitle,
+    const canShowDelete = Boolean(
+      deleteTitle && (!(isSavedDialog || isUserId(chat.id)) || allowClearHistory),
+    );
+    const actionDelete = canShowDelete ? {
+      title: deleteTitle!,
       icon: 'delete',
       destructive: true,
       handler: handleDelete,
@@ -169,7 +177,7 @@ const useChatContextActions = ({
       return compact([actionOpenInNewTab, actionQuickPreview, actionPin, actionDelete]);
     }
 
-    const actionAddToFolder = canChangeFolder ? {
+    const actionAddToFolder = canChangeFolder && allowChatFolders ? {
       title: lang('ChatListContextAddToFolder'),
       icon: 'folder',
       handler: handleChatFolderChange,
@@ -222,7 +230,7 @@ const useChatContextActions = ({
       ? { title: lang('Unarchive'), icon: 'unarchive', handler: () => toggleChatArchived({ id: chat.id }) }
       : { title: lang('Archive'), icon: 'archive', handler: () => toggleChatArchived({ id: chat.id }) };
 
-    const canReport = handleReport && !user && (isChatChannel(chat) || isChatGroup(chat));
+    const canReport = allowUserReports && handleReport && !user && (isChatChannel(chat) || isChatGroup(chat));
     const actionReport = canReport
       ? { title: lang('ReportPeerReport'), icon: 'flag', handler: handleReport } satisfies MenuItemContextAction
       : undefined;
@@ -246,7 +254,7 @@ const useChatContextActions = ({
     chat, isPreview, lang, isSavedDialog, isResolvedPinned, deleteTitle, handleDelete, canChangeFolder,
     handleChatFolderChange, isMuted, handleUnmute, handleMute, isInSearch, chatReadState, topicsReadStates,
     handleReport, user, folderId, isSelf, isServiceNotifications, currentUserId, isInCommunityPanel,
-    isLinkedCommunityCollapsed,
+    isLinkedCommunityCollapsed, allowChatFolders, allowUserReports, allowClearHistory,
   ]);
 
   return preparedActions;

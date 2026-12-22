@@ -14,6 +14,7 @@ import { getCurrentTabId, subscribeToMasterChange } from '../../util/establishMu
 import generateUniqueId from '../../util/generateUniqueId';
 import { DATA_BROADCAST_CHANNEL_NAME } from '../../util/multiaccount';
 import { FdbApiError, fdbClient } from './client';
+import { fdbFeatureFlags } from './featureFlags';
 import { dispatchFdbMethod } from './methods';
 
 type EnsurePromise<T> = Promise<Awaited<T>>;
@@ -119,7 +120,16 @@ export function initApi(onUpdate: OnApiUpdate, initialArgs: ApiInitialArgs) {
   fdbClient.setUpdateHandler(onUpdate);
   isInited = true;
   flushApiRequestsQueue(false);
-  return fdbClient.bootstrapSession();
+  return fdbClient.bootstrapSession().finally(() => {
+    try {
+      channel?.postMessage({
+        type: 'fdbFeatureFlagsSync',
+        payload: fdbFeatureFlags.getSyncPayload(),
+      });
+    } catch {
+      // ignore broadcast errors
+    }
+  });
 }
 
 export function initReadOnlyApi(onUpdate: OnApiUpdate) {

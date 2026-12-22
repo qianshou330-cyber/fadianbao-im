@@ -87,6 +87,19 @@ export interface BatchResult {
   skipped: { uid: string; reason: string }[];
 }
 
+export interface UpdateGroupPayload {
+  name?: string;
+  description?: string;
+  announcement?: string;
+  invite_slug?: string;
+  slow_mode_sec?: number;
+  is_muted_all?: boolean;
+  kind?: string;
+  avatar_url?: string;
+  protect_content?: boolean;
+  [key: string]: unknown;
+}
+
 export interface AdminGroup {
   group_id: string;
   name: string;
@@ -190,6 +203,18 @@ export interface FeatureFlags {
   allow_saved_messages: boolean;
   allow_global_search: boolean;
   allow_media_download: boolean;
+  // v4.6.8+ screenshot notify mirror & v4.6.17 (Round 26: 10 new -> 59 total)
+  enable_screenshot_notify?: boolean;
+  allow_voice_transcription: boolean;
+  allow_mini_apps: boolean;
+  allow_message_effects: boolean;
+  allow_scheduled_messages: boolean;
+  allow_video_avatar: boolean;
+  allow_video_notes: boolean;
+  allow_dice_games: boolean;
+  allow_chat_folders: boolean;
+  allow_chat_themes: boolean;
+  allow_qr_login: boolean;
 }
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
@@ -243,6 +268,17 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   allow_saved_messages: true,
   allow_global_search: true,
   allow_media_download: true,
+  enable_screenshot_notify: true,
+  allow_voice_transcription: false,
+  allow_mini_apps: true,
+  allow_message_effects: true,
+  allow_scheduled_messages: true,
+  allow_video_avatar: true,
+  allow_video_notes: true,
+  allow_dice_games: true,
+  allow_chat_folders: true,
+  allow_chat_themes: true,
+  allow_qr_login: true,
 };
 
 export interface SystemSettings {
@@ -1284,7 +1320,7 @@ export class AdminApiClient {
     return this.req<{ groups: AdminGroup[] }>('GET', `/api/v1/admin/groups?q=${encodeURIComponent(q)}`);
   }
 
-  updateGroup(groupId: string, payload: Record<string, unknown>) {
+  updateGroup(groupId: string, payload: UpdateGroupPayload) {
     return this.req<{ group: AdminGroup }>('PATCH', `/api/v1/admin/groups/${encodeURIComponent(groupId)}`, payload);
   }
 
@@ -1371,7 +1407,7 @@ export class AdminApiClient {
     return this.req<{ settings: SystemSettings }>('GET', '/api/v1/admin/settings');
   }
 
-  updateSettings(settings: Partial<SystemSettings>) {
+  updateSettings(settings: Partial<Omit<SystemSettings, 'features'>> & { features?: Partial<FeatureFlags> }) {
     return this.req<{ settings: SystemSettings }>('PATCH', '/api/v1/admin/settings', settings);
   }
 

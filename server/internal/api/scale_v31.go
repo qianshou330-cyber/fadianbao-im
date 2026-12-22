@@ -1059,6 +1059,9 @@ func (s *Server) handleUpdateUsername(w http.ResponseWriter, r *http.Request) {
 // --- Reschedule Message ---
 
 func (s *Server) handleRescheduleMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_scheduled_messages") {
+		return
+	}
 	claims := getClaims(r.Context())
 	id := chi.URLParam(r, "id")
 	var req struct {

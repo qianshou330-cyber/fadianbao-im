@@ -43,8 +43,8 @@ func TestRound16RESTStoriesAndAdminModeration(t *testing.T) {
 	}
 	var pub map[string]any
 	_ = json.Unmarshal(pubRec.Body.Bytes(), &pub)
-	if pub["version"] != "4.6.16" {
-		t.Fatalf("expected version 4.6.16, got %v", pub["version"])
+	if pub["version"] != "4.6.17" {
+		t.Fatalf("expected version 4.6.17, got %v", pub["version"])
 	}
 	if pub["story_daily_limit"] != float64(5) || pub["story_max_video_sec"] != float64(30) ||
 		pub["story_archive_retention_days"] != float64(30) || pub["story_default_noforwards"] != true {

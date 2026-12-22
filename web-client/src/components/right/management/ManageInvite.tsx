@@ -4,6 +4,7 @@ import { getActions, withGlobal } from '../../../global';
 import type { ApiExportedInvite } from '../../../api/types';
 import { ManagementScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { isChatChannel, isChatPublic } from '../../../global/helpers';
 import { selectChat, selectTabState } from '../../../global/selectors';
 import { formatDateTime } from '../../../util/localization/dateFormat';
@@ -55,6 +56,8 @@ const ManageInvite = ({
   const { editExportedChatInvite, exportChatInvite } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowJoinRequests = fdbFlags.isAllowed('allow_group_join_requests');
   const [isCalendarOpened, openCalendar, closeCalendar] = useFlag();
   const [isRequestNeeded, setIsRequestNeeded] = useState(false);
   const [title, setTitle] = useState('');
@@ -64,7 +67,7 @@ const ManageInvite = ({
   const [selectedUsageOption, setSelectedUsageOption] = useState('0');
   const [isSubmitBlocked, setIsSubmitBlocked] = useState(false);
 
-  const effectiveIsRequestNeeded = !isPublic && isRequestNeeded;
+  const effectiveIsRequestNeeded = !isPublic && allowJoinRequests && isRequestNeeded;
 
   useHistoryBack({
     isActive,
@@ -164,7 +167,7 @@ const ManageInvite = ({
   return (
     <div className="Management ManageInvite">
       <div className="panel-content custom-scroll">
-        {!(isPublic && isChannel) && (
+        {!(isPublic && isChannel) && allowJoinRequests && (
           <>
             <Island>
               <SwitchField

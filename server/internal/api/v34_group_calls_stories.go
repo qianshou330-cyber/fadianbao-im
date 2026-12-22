@@ -35,9 +35,11 @@ func (s *Server) mountV34StoriesAndCallsRoutes(pr chi.Router) {
 	pr.Post("/api/v1/stories/{storyID}/react", s.handleReactStory)
 	pr.Get("/api/v1/stories/{storyID}/viewers", s.handleListStoryViewers)
 
-	// Multi-Person Group Voice/Video Calls (Built-in WebRTC Mesh + LiveKit SFU Ready)
+	// Multi-Person Group Voice/Video Calls (Go Pion Native Telegram-SFU + WebRTC Mesh fallback)
 	pr.Post("/api/v1/groups/{groupID}/call", s.handleStartGroupCall)
 	pr.Get("/api/v1/groups/{groupID}/call", s.handleGetGroupActiveCall)
+	pr.Post("/api/v1/groups/{groupID}/call/sfu-join", s.handleGroupCallSFUJoin)
+	pr.Post("/api/v1/groups/{groupID}/call/sfu-renegotiate", s.handleGroupCallSFURenegotiate)
 	pr.Get("/api/v1/calls/group/{callID}", s.handleGetGroupCallByID)
 	pr.Post("/api/v1/calls/group/{callID}/join", s.handleJoinGroupCall)
 	pr.Post("/api/v1/calls/group/{callID}/leave", s.handleLeaveGroupCall)
@@ -1493,8 +1495,23 @@ func (s *Server) handleStartGroupCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.syncSFURoomCreate(r.Context(), gc)
 	s.broadcastGroupCallEvent(r.Context(), "group_call.updated", gc)
-	writeJSON(w, http.StatusOK, map[string]any{"call": gc, "mode": "webrtc_mesh", "max_mesh_peers": 8})
+	mode := "webrtc_mesh"
+	maxVoice, maxVideo := 8, 8
+	sfuEnabled := s.isSFUEnabled()
+	if sfuEnabled {
+		mode = "pion_sfu"
+		maxVoice, maxVideo = 30, 9
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"call":            gc,
+		"mode":            mode,
+		"sfu_enabled":     sfuEnabled,
+		"max_mesh_peers":  maxVoice,
+		"max_voice_peers": maxVoice,
+		"max_video_peers": maxVideo,
+	})
 }
 
 func (s *Server) handleGetGroupActiveCall(w http.ResponseWriter, r *http.Request) {
@@ -1504,10 +1521,10 @@ func (s *Server) handleGetGroupActiveCall(w http.ResponseWriter, r *http.Request
 	}
 	gc, err := s.store.GetActiveGroupCallByGroup(r.Context(), gid)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"call": nil})
+		writeJSON(w, http.StatusOK, map[string]any{"call": nil, "sfu_enabled": s.isSFUEnabled()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"call": gc})
+	writeJSON(w, http.StatusOK, map[string]any{"call": gc, "sfu_enabled": s.isSFUEnabled()})
 }
 
 func (s *Server) handleGetGroupCallByID(w http.ResponseWriter, r *http.Request) {
@@ -1520,7 +1537,7 @@ func (s *Server) handleGetGroupCallByID(w http.ResponseWriter, r *http.Request) 
 	if !s.requireGroupMember(w, r, gc.GroupID) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"call": gc})
+	writeJSON(w, http.StatusOK, map[string]any{"call": gc, "sfu_enabled": s.isSFUEnabled()})
 }
 
 func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
@@ -1552,12 +1569,13 @@ func (s *Server) handleJoinGroupCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.broadcastGroupCallEvent(r.Context(), "group_call.updated", updated)
-	writeJSON(w, http.StatusOK, map[string]any{"call": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"call": updated, "sfu_enabled": s.isSFUEnabled()})
 }
 
 func (s *Server) handleLeaveGroupCall(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	callID := chi.URLParam(r, "callID")
+	s.syncSFUPeerLeave(r.Context(), callID, claims.UID)
 	updated, err := s.store.LeaveGroupCall(r.Context(), callID, claims.UID)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"left": true})
@@ -1566,6 +1584,7 @@ func (s *Server) handleLeaveGroupCall(w http.ResponseWriter, r *http.Request) {
 	evType := "group_call.updated"
 	if !updated.IsActive {
 		evType = "group_call.ended"
+		s.syncSFURoomDelete(r.Context(), callID)
 	}
 	s.broadcastGroupCallEvent(r.Context(), evType, updated)
 	writeJSON(w, http.StatusOK, map[string]any{"call": updated, "left": true})
@@ -1610,6 +1629,9 @@ func (s *Server) handleUpdateGroupCallParticipant(w http.ResponseWriter, r *http
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "成员不在通话房间内")
 		return
+	}
+	if req.IsMuted != nil {
+		s.syncSFUPeerMute(r.Context(), callID, targetUID, *req.IsMuted)
 	}
 	s.broadcastGroupCallEvent(r.Context(), "group_call.updated", updated)
 	writeJSON(w, http.StatusOK, map[string]any{"call": updated})
@@ -1680,6 +1702,7 @@ func (s *Server) handleDiscardGroupCall(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusForbidden, "仅主持人或群管理员可结束群通话")
 		return
 	}
+	s.syncSFURoomDelete(r.Context(), callID)
 	_ = s.store.EndGroupCall(r.Context(), callID)
 	gc.IsActive = false
 	s.broadcastGroupCallEvent(r.Context(), "group_call.ended", gc)

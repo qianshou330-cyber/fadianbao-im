@@ -178,6 +178,10 @@ type Gateway struct {
 	callByUser  map[string]int64
 	callSeq     atomic.Int64
 
+	groupCallsMu      sync.RWMutex
+	groupCallByID     map[int64]*mtGroupCallMeta
+	groupCallByCallID map[string]*mtGroupCallMeta
+
 	// v4.6 (Round 10): Persistent PTS pruning counter, serialized per-channel bridge workers,
 	// and 5-minute (uid, random_id) send idempotency cache.
 	bridgeMu        sync.RWMutex
@@ -3636,6 +3640,10 @@ func (g *Gateway) dispatchRPC(r *reqCtx, id uint32) (bin.Encoder, error) {
 	}
 	// 0b. 1-on-1 E2E Voice Calls (messages.getDhConfig, phone.*)
 	if res, handled, err := g.handleCallsRPC(r, id); handled {
+		return res, err
+	}
+	// 0c. Multi-Party Group Calls backed by Go Pion fadianbao-sfu (14 phone.*GroupCall RPCs)
+	if res, handled, err := g.handleGroupCallsRPC(r, id); handled {
 		return res, err
 	}
 	// 1. System, Config, LangPack & Bootstrap RPCs

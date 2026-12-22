@@ -86,6 +86,7 @@ var inspectorAllProbeKeys = []string{
 	"rest_mtproto_text_parity",
 	"reconnect_device_metadata",
 	"media_oss_cdn_and_assets",
+	"sfu_health",
 	"client_telemetry",
 }
 
@@ -227,6 +228,8 @@ func (s *Server) RunInspectorProbe(ctx context.Context, probeKey string) Inspect
 		drafts, detail = s.probeReconnectDeviceMetadata(ctx)
 	case "media_oss_cdn_and_assets":
 		drafts, detail = s.probeMediaOSSCDNAndAssets(ctx)
+	case "sfu_health":
+		drafts, detail = s.probeSFUHealth(ctx)
 	default:
 		return InspectorProbeResult{
 			ProbeKey:   probeKey,

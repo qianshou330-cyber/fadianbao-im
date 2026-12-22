@@ -917,6 +917,9 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if reqVideoFID != "" || reqVideoURL != "" {
+			if !s.requireFeature(w, r, "allow_video_avatar") {
+				return
+			}
 			vidMF, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL)
 			if code != 0 {
 				writeErr(w, code, msg)
@@ -1812,6 +1815,9 @@ func (s *Server) handleUpdateGroupSettings(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if reqVideoFID != "" || reqVideoURL != "" {
+		if !s.requireFeature(w, r, "allow_video_avatar") {
+			return
+		}
 		vidMF, code, msg := s.authorizeMediaRef(r.Context(), claims, reqVideoFID, reqVideoURL)
 		if code != 0 {
 			writeErr(w, code, msg)

@@ -1208,6 +1208,11 @@ func (s *Server) handleServeHostedMiniApp(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
+	optClaims, _, _ := s.parseMiniAppRequestClaimsForApp(r, id)
+	if !s.checkFeature(r.Context(), optClaims, "allow_mini_apps") {
+		writeErr(w, http.StatusForbidden, "管理员已关闭小程序功能")
+		return
+	}
 	app, err := s.store.GetMiniAppByID(r.Context(), id)
 	if err != nil || app == nil || !app.Enabled {
 		http.NotFound(w, r)
@@ -1315,6 +1320,11 @@ func (s *Server) handleLaunchMiniApp(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(strings.TrimSpace(chi.URLParam(r, "id")), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, http.StatusBadRequest, "invalid mini app id")
+		return
+	}
+	optClaims, _, _ := s.parseMiniAppRequestClaimsForApp(r, id)
+	if !s.checkFeature(r.Context(), optClaims, "allow_mini_apps") {
+		writeErr(w, http.StatusForbidden, "管理员已关闭小程序功能")
 		return
 	}
 	app, err := s.store.GetMiniAppByID(r.Context(), id)
@@ -1633,6 +1643,10 @@ func (s *Server) handleMiniAppWSRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok || claims == nil {
 		writeErr(w, http.StatusUnauthorized, "missing or invalid token")
+		return
+	}
+	if !s.checkFeature(r.Context(), claims, "allow_mini_apps") {
+		writeErr(w, http.StatusForbidden, "管理员已关闭小程序功能")
 		return
 	}
 	if authedByCookie && !s.isAllowedMiniAppWSOrigin(r) {

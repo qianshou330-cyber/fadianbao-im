@@ -22,6 +22,10 @@ import { deepMerge } from '../deepMerge';
 import { getCurrentTabId, subscribeToTokenDied } from '../establishMultitabRole';
 import { omit } from '../iteratees';
 import {
+  type FdbFeatureSyncPayload,
+  fdbFeatureFlags,
+} from '../../api/fadianbao/featureFlags';
+import {
   DATA_BROADCAST_CHANNEL_NAME,
   LOCAL_DB_BROADCAST_CHANNEL_NAME,
   MULTITAB_STORAGE_KEY,
@@ -30,6 +34,11 @@ import {
 type BroadcastChannelRefreshLangpack = {
   type: 'langpackRefresh';
   langCode: string;
+};
+
+type BroadcastChannelFeatureFlagsSync = {
+  type: 'fdbFeatureFlagsSync';
+  payload: FdbFeatureSyncPayload;
 };
 
 type BroadcastChannelRequestGlobal = {
@@ -110,6 +119,7 @@ export type TypedBroadcastChannel = {
 type BroadcastChannelMessage = (
   BroadcastChannelRequestGlobal | BroadcastChannelGlobalUpdate | BroadcastChannelCallApi |
   BroadcastChannelMessageResponse | BroadcastChannelRefreshLangpack |
+  BroadcastChannelFeatureFlagsSync |
   BroadcastChannelMessageCallback | BroadcastChannelCancelApiProgress |
   BroadcastChannelGlobalDiff | BroadcastChannelInitApi
 );
@@ -159,13 +169,27 @@ function broadcastDiffOnIdle() {
   broadcastDiffFallbackTimeout = window.setTimeout(flushBroadcastDiff, BROADCAST_DIFF_FALLBACK_TIMEOUT);
 }
 
+export function broadcastFeatureFlagsSync(payload: FdbFeatureSyncPayload) {
+  if (isDisabled) return;
+  try {
+    channel.postMessage({
+      type: 'fdbFeatureFlagsSync',
+      payload,
+    });
+  } catch {
+    // ignore clone/channel errors
+  }
+}
+
 export function unsubcribeFromMultitabBroadcastChannel() {
   channel.removeEventListener('message', handleMessage);
   localDbChannel.removeEventListener('message', handleLocalDbMessage);
+  fdbFeatureFlags.setBroadcastHandler(undefined);
   isDisabled = true;
 }
 
 export function subscribeToMultitabBroadcastChannel() {
+  fdbFeatureFlags.setBroadcastHandler(broadcastFeatureFlagsSync);
   subscribeToTokenDied((token) => {
     if (token === getCurrentTabId()) {
       unsubcribeFromMultitabBroadcastChannel();
@@ -276,6 +300,10 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
         type: 'globalUpdate',
         global,
       });
+      channel.postMessage({
+        type: 'fdbFeatureFlagsSync',
+        payload: fdbFeatureFlags.getSyncPayload(),
+      });
       break;
     }
 
@@ -368,6 +396,11 @@ export function handleMessage({ data }: { data: BroadcastChannelMessage }) {
 
     case 'langpackRefresh': {
       getActions().refreshLangPackFromCache({ langCode: data.langCode });
+      break;
+    }
+
+    case 'fdbFeatureFlagsSync': {
+      fdbFeatureFlags.applySnapshot(data.payload, { fromBroadcast: true });
       break;
     }
   }

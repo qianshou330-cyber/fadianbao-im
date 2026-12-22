@@ -1789,7 +1789,7 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 			periodSec = p
 		}
 		forceNoForwards := !isAdminBypass && (settings.Features.GlobalProtectContent || !settings.Features.AllowMediaDownload)
-		noForwards := req.Noforwards || forceNoForwards
+		noForwards := req.Noforwards || forceNoForwards || settings.StoryDefaultNoForwards
 		now := time.Now().UTC()
 		st := &models.UserStory{
 			StoryID:      "st_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -2594,6 +2594,12 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var req tg.AccountGetWallPapersRequest
 		_ = req.Decode(r.buf)
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_themes") {
+			return &tg.AccountWallPapers{
+				Hash:       0,
+				Wallpapers: []tg.WallPaperClass{},
+			}, true, nil
+		}
 		out := make([]tg.WallPaperClass, 0, len(builtinWallpapers)+4)
 		for _, bw := range builtinWallpapers {
 			out = append(out, buildBuiltinWallPaperNoFile(bw))
@@ -2613,6 +2619,24 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.AccountGetChatThemesRequestTypeID:
 		var req tg.AccountGetChatThemesRequest
 		_ = req.Decode(r.buf)
+		allowThemes := true
+		if g.store != nil {
+			if uid := r.session.getUserUID(); uid != "" {
+				if u, uErr := g.store.GetUserByUID(r.ctx, uid); uErr == nil && u != nil {
+					allowThemes = g.isFeatureAllowed(r.ctx, u, "allow_chat_themes")
+				} else if sys, sErr := g.store.GetSettings(r.ctx); sErr == nil {
+					allowThemes = sys.Features.AllowChatThemes
+				}
+			} else if sys, sErr := g.store.GetSettings(r.ctx); sErr == nil {
+				allowThemes = sys.Features.AllowChatThemes
+			}
+		}
+		if !allowThemes {
+			return &tg.AccountThemes{
+				Hash:   0,
+				Themes: []tg.Theme{},
+			}, true, nil
+		}
 		themes := make([]tg.Theme, 0, len(builtinChatThemes))
 		for _, ct := range builtinChatThemes {
 			dayWS := tg.WallPaperSettings{}
@@ -2661,6 +2685,9 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_themes") {
+			return nil, true, tgerr.New(403, "CHAT_THEMES_DISABLED_BY_ADMIN")
+		}
 		var req tg.MessagesSetChatWallPaperRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -2672,52 +2699,98 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if !g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 			return nil, true, tgerr.New(403, "CHANNEL_PRIVATE")
 		}
+		nowUnix := int(time.Now().Unix())
 		if req.Revert {
 			_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(me.UID, rp.TargetID, rp.ChannelType), "")
 			if req.ForBoth && rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
 				_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(rp.TargetID, me.UID, rp.ChannelType), "")
 			}
-			return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
-		}
-		sw := storedChatWallpaper{}
-		if wpIn, ok := req.GetWallpaper(); ok && wpIn != nil {
-			switch v := wpIn.(type) {
-			case *tg.InputWallPaperSlug:
-				sw.Slug = strings.TrimSpace(v.Slug)
-			case *tg.InputWallPaper:
-				sw.ID = v.ID
-			case *tg.InputWallPaperNoFile:
-				sw.ID = v.ID
+		} else {
+			sw := storedChatWallpaper{}
+			if wpIn, ok := req.GetWallpaper(); ok && wpIn != nil {
+				switch v := wpIn.(type) {
+				case *tg.InputWallPaperSlug:
+					sw.Slug = strings.TrimSpace(v.Slug)
+				case *tg.InputWallPaper:
+					sw.ID = v.ID
+				case *tg.InputWallPaperNoFile:
+					sw.ID = v.ID
+				}
+			}
+			if s, ok := req.GetSettings(); ok {
+				sw.Blur = s.Blur
+				sw.Motion = s.Motion
+				sw.BgColor = s.BackgroundColor
+				sw.BgColor2 = s.SecondBackgroundColor
+				sw.BgColor3 = s.ThirdBackgroundColor
+				sw.Rotation = s.Rotation
+				sw.Emoticon = s.Emoticon
+			}
+			rawBytes, _ := json.Marshal(sw)
+			_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(me.UID, rp.TargetID, rp.ChannelType), string(rawBytes))
+			if req.ForBoth && rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
+				_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(rp.TargetID, me.UID, rp.ChannelType), string(rawBytes))
+			}
+			if sw.Slug != "" {
+				_ = g.store.AddUserWallpaper(r.ctx, &models.UserWallpaper{
+					ID:      "wp_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
+					UserUID: me.UID,
+					Slug:    sw.Slug,
+					IsDark:  sw.Dark,
+				})
 			}
 		}
-		if s, ok := req.GetSettings(); ok {
-			sw.Blur = s.Blur
-			sw.Motion = s.Motion
-			sw.BgColor = s.BackgroundColor
-			sw.BgColor2 = s.SecondBackgroundColor
-			sw.BgColor3 = s.ThirdBackgroundColor
-			sw.Rotation = s.Rotation
-			sw.Emoticon = s.Emoticon
+		wpSelf := g.loadChatWallpaper(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
+		updSelf := &tg.UpdatePeerWallpaper{Peer: rp.TGPeer}
+		if wpSelf != nil {
+			updSelf.SetWallpaper(wpSelf)
 		}
-		rawBytes, _ := json.Marshal(sw)
-		_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(me.UID, rp.TargetID, rp.ChannelType), string(rawBytes))
+		var respUsers []tg.UserClass
+		var respChats []tg.ChatClass
+		if rp.ChannelType == models.ChannelTypeGroup {
+			if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil {
+				respChats = append(respChats, g.mapChannel(r.ctx, grp, me.UID))
+			}
+		} else if u, uErr := g.store.GetUserByUID(r.ctx, rp.TargetID); uErr == nil && u != nil {
+			respUsers = append(respUsers, g.mapUser(r.ctx, u, me.UID, u.UID == me.UID))
+		}
+		respSelf := &tg.Updates{
+			Updates: []tg.UpdateClass{updSelf},
+			Users:   respUsers,
+			Chats:   respChats,
+			Date:    nowUnix,
+			Seq:     0,
+		}
+		g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+			return respSelf
+		})
 		if req.ForBoth && rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
-			_ = g.store.SetSystemKV(r.ctx, chatWallpaperKVKey(rp.TargetID, me.UID, rp.ChannelType), string(rawBytes))
-		}
-		if sw.Slug != "" {
-			_ = g.store.AddUserWallpaper(r.ctx, &models.UserWallpaper{
-				ID:      "wp_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10],
-				UserUID: me.UID,
-				Slug:    sw.Slug,
-				IsDark:  sw.Dark,
+			g.pushUpdatesToUsers([]string{rp.TargetID}, sessionKey{}, func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				meTGForPeer := g.mapUser(sessCtx, me, viewerUID, false)
+				updPeer := &tg.UpdatePeerWallpaper{
+					Peer:                &tg.PeerUser{UserID: meTGForPeer.ID},
+					WallpaperOverridden: wpSelf != nil,
+				}
+				if wpSelf != nil {
+					updPeer.SetWallpaper(wpSelf)
+				}
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{updPeer},
+					Users:   []tg.UserClass{meTGForPeer},
+					Date:    nowUnix,
+					Seq:     0,
+				}
 			})
 		}
-		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		return respSelf, true, nil
 
 	case tg.MessagesSetChatThemeRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_themes") {
+			return nil, true, tgerr.New(403, "CHAT_THEMES_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesSetChatThemeRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -2745,12 +2818,119 @@ func (g *Gateway) handleParityRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if rp.ChannelType == models.ChannelTypePerson && rp.TargetID != me.UID {
 			_ = g.store.SetChannelThemeAndTTL(r.ctx, rp.TargetID, me.UID, rp.ChannelType, &emoticon, nil)
 		}
-		return &tg.Updates{Date: int(time.Now().Unix())}, true, nil
+		now := time.Now().UTC()
+		svcMsgID := "svc_theme_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		tgMsgID := g.idMap.MsgID(svcMsgID)
+		svcText := "已恢复默认聊天主题"
+		if emoticon != "" {
+			svcText = fmt.Sprintf("已将聊天主题更换为 %s", emoticon)
+		}
+		payloadMap := map[string]any{
+			"type":           models.MsgTypeService,
+			"message_id":     svcMsgID,
+			"tg_msg_id":      tgMsgID,
+			"from_uid":       me.UID,
+			"from_name":      me.Nickname,
+			"service_action": "set_chat_theme",
+			"theme_emoticon": emoticon,
+			"text":           svcText,
+			"sent_at":        now.Format(time.RFC3339),
+		}
+		payloadBytes, _ := json.Marshal(payloadMap)
+		audit := &models.AuditMessage{
+			MessageID:   svcMsgID,
+			ChannelID:   rp.ChannelKey,
+			ChannelType: rp.ChannelType,
+			FromUID:     me.UID,
+			MsgType:     models.MsgTypeService,
+			PayloadJSON: string(payloadBytes),
+			TGMsgID:     tgMsgID,
+			CreatedAt:   now,
+		}
+		_ = g.store.SaveAuditMessage(r.ctx, audit)
+		var pts int
+		if rp.ChannelType == models.ChannelTypeGroup {
+			pts = g.logChannelPtsMessage(r.ctx, rp.ChannelKey, "new_message", audit)
+			g.markOriginSession(svcMsgID, r.session.key(), pts)
+		} else {
+			unlock := g.lockUserPush(me.UID)
+			pts = g.logUserPtsMessage(r.ctx, me.UID, "new_message", audit)
+			g.markOriginSession(svcMsgID, r.session.key(), pts)
+			unlock()
+		}
+		if g.hub != nil {
+			_ = g.hub.SendMessage(r.ctx, me.UID, rp.TargetID, rp.ChannelType, payloadBytes)
+			wsBody, _ := json.Marshal(map[string]any{
+				"channel_id":     rp.TargetID,
+				"channel_type":   rp.ChannelType,
+				"theme_emoticon": emoticon,
+				"actor_uid":      me.UID,
+			})
+			var wsUIDs []string
+			if rp.ChannelType == models.ChannelTypeGroup {
+				if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil {
+					wsUIDs = grp.MemberUIDs
+				}
+			} else {
+				wsUIDs = []string{me.UID}
+				if rp.TargetID != me.UID {
+					wsUIDs = append(wsUIDs, rp.TargetID)
+				}
+			}
+			if len(wsUIDs) > 0 {
+				g.hub.PushToUIDs(wsUIDs, wshub.Event{Type: "channel.theme_updated", Payload: wsBody})
+			}
+		} else {
+			var pushUIDs []string
+			if rp.ChannelType == models.ChannelTypeGroup {
+				if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil {
+					pushUIDs = grp.MemberUIDs
+				}
+			} else {
+				pushUIDs = []string{me.UID}
+				if rp.TargetID != me.UID {
+					pushUIDs = append(pushUIDs, rp.TargetID)
+				}
+			}
+			g.pushUpdatesToUsers(pushUIDs, r.session.key(), func(sessCtx context.Context, viewerUID string) tg.UpdatesClass {
+				m, us, cs := g.mapAuditMessageClass(sessCtx, audit, viewerUID)
+				var u tg.UpdateClass
+				if rp.ChannelType == models.ChannelTypeGroup {
+					u = &tg.UpdateNewChannelMessage{Message: m, Pts: pts, PtsCount: 1}
+				} else {
+					u = &tg.UpdateNewMessage{Message: m, Pts: g.currentUserPts(viewerUID), PtsCount: 1}
+				}
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{u},
+					Users:   us,
+					Chats:   cs,
+					Date:    int(now.Unix()),
+					Seq:     0,
+				}
+			})
+		}
+		svcMsg, us, cs := g.mapAuditMessageClass(r.ctx, audit, me.UID)
+		var upd tg.UpdateClass
+		if rp.ChannelType == models.ChannelTypeGroup {
+			upd = &tg.UpdateNewChannelMessage{Message: svcMsg, Pts: pts, PtsCount: 1}
+		} else {
+			upd = &tg.UpdateNewMessage{Message: svcMsg, Pts: pts, PtsCount: 1}
+		}
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{upd},
+			Users:   us,
+			Chats:   cs,
+			Date:    int(now.Unix()),
+			Seq:     0,
+		}, true, nil
 
 	case tg.AccountUpdateBirthdayRequestTypeID:
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_change_profile") {
+			return nil, true, tgerr.New(403, "PROFILE_EDIT_DISABLED_BY_ADMIN")
 		}
 		var req tg.AccountUpdateBirthdayRequest
 		if err := req.Decode(r.buf); err != nil {

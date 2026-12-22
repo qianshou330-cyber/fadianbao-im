@@ -1,10 +1,13 @@
 // Complete Telegram Web A `callApi(...)` method dispatcher backed by FaDianBao Go v3.0 REST + WebSocket API
 import type {
+  ApiAvailableEffect,
   ApiAvailableReaction,
   ApiChat,
   ApiChatFolder,
+  ApiDocument,
   ApiMessage,
   ApiOnProgress,
+  ApiSticker,
   ApiUser,
   ApiUserStatus,
   ApiWebPageFull,
@@ -25,7 +28,7 @@ import type {
   GoUserSession,
 } from './types';
 
-import { ALL_FOLDER_ID } from '../../config';
+import { ALL_FOLDER_ID, SCHEDULED_WHEN_ONLINE } from '../../config';
 import { getGlobal } from '../../global';
 import { fdbClient, FdbApiError } from './client';
 import {
@@ -129,13 +132,173 @@ import {
   getCustomEmojiStickerSets,
   getRegularStickerSets,
   getStickerSetsHash,
+  isBundledBuiltinStickerId,
   loadRemoteStickerPacks,
   resolveStickerAssetInfo,
 } from './stickers';
 import { webrtcCallManager } from './webrtcCall';
 import { EN_LANGUAGE, ZH_HANS_LANGUAGE, ZH_HANS_STRINGS } from './zhHansPack';
 
-const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝'];
+const AVAILABLE_REACTION_EMOJIS = ['👍', '❤️', '🔥', '🎉', '😂', '😮', '😢', '🙏', '👏', '🤝', '⭐', '💎'];
+const REACTION_TGS_BY_EMOJI: Record<string, { iconDocId: string; aroundDocId?: string; title: string }> = {
+  '👍': { iconDocId: '900611', aroundDocId: '900104', title: '赞' },
+  '❤️': { iconDocId: '900601', aroundDocId: '900104', title: '红心' },
+  '❤': { iconDocId: '900601', aroundDocId: '900104', title: '红心' },
+  '🔥': { iconDocId: '900708', aroundDocId: '900314', title: '火热' },
+  '🎉': { iconDocId: '900714', aroundDocId: '900316', title: '庆祝' },
+  '😂': { iconDocId: '900501', aroundDocId: '900316', title: '大笑' },
+  '😢': { iconDocId: '900525', aroundDocId: '900104', title: '难过' },
+  '🙏': { iconDocId: '900615', aroundDocId: '900311', title: '感谢' },
+  '👏': { iconDocId: '900613', aroundDocId: '900316', title: '鼓掌' },
+  '🤝': { iconDocId: '900616', aroundDocId: '900311', title: '合作' },
+  '⭐': { iconDocId: '900311', aroundDocId: '900313', title: '星标' },
+  '💎': { iconDocId: '900704', aroundDocId: '900106', title: '钻石' },
+};
+
+// Matches official MTProto & server free TGS message send effects 1:1
+const BUILTIN_FREE_MESSAGE_EFFECTS: ReadonlyArray<{ id: string; emoticon: string; docId: string }> = [
+  { id: '5104841245755180586', emoticon: '❤️', docId: '900104' },
+  { id: '5104841245755180587', emoticon: '🎉', docId: '900316' },
+  { id: '5104841245755180588', emoticon: '🔥', docId: '900314' },
+  { id: '5104841245755180589', emoticon: '👍', docId: '900611' },
+  { id: '5104841245755180590', emoticon: '⭐', docId: '900313' },
+  { id: '5104841245755180591', emoticon: '💎', docId: '900106' },
+];
+
+function buildReactionTgsDocument(docId: string): ApiDocument {
+  return {
+    mediaType: 'document',
+    id: docId,
+    fileName: `${docId}.tgs`,
+    size: 8192,
+    mimeType: 'application/x-tgsticker',
+  };
+}
+
+function buildEffectSticker(docId: string, emoticon: string): ApiSticker {
+  return {
+    mediaType: 'sticker',
+    id: docId,
+    stickerSetInfo: { shortName: 'fdb_official_tgs' },
+    emoji: emoticon,
+    isLottie: true,
+    isVideo: false,
+    width: 512,
+    height: 512,
+    isFree: true,
+  };
+}
+
+interface StoredFolderFilters {
+  contacts?: boolean;
+  nonContacts?: boolean;
+  groups?: boolean;
+  channels?: boolean;
+  bots?: boolean;
+  excludeMuted?: boolean;
+  excludeRead?: boolean;
+  excludeArchived?: boolean;
+  excludedPeers?: Array<{ channel_id: string; channel_type: number }>;
+  pinnedPeers?: Array<{ channel_id: string; channel_type: number }>;
+  emoticon?: string;
+  color?: number;
+}
+
+function getFolderFiltersStorageKey(): string {
+  const uid = fdbClient.currentUser?.uid || 'anon';
+  return `fdb_folder_filters_v1_${uid}`;
+}
+
+function readLocalFolderFiltersMap(): Record<string, StoredFolderFilters> {
+  try {
+    const raw = localStorage.getItem(getFolderFiltersStorageKey());
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalFolderFilters(goFolderId: string, filters: StoredFolderFilters) {
+  try {
+    const map = readLocalFolderFiltersMap();
+    map[goFolderId] = filters;
+    localStorage.setItem(getFolderFiltersStorageKey(), JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function deleteLocalFolderFilters(goFolderId: string) {
+  try {
+    const map = readLocalFolderFiltersMap();
+    if (goFolderId in map) {
+      delete map[goFolderId];
+      localStorage.setItem(getFolderFiltersStorageKey(), JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function serializeFolderFilters(folder: ApiChatFolder): StoredFolderFilters {
+  const mapPeers = (ids?: string[]) => (ids || [])
+    .map((cid) => resolveGoPeer(cid))
+    .filter(Boolean)
+    .map((peer) => ({ channel_id: peer!.channelId, channel_type: peer!.channelType }));
+  return {
+    ...(folder.contacts ? { contacts: true } : {}),
+    ...(folder.nonContacts ? { nonContacts: true } : {}),
+    ...(folder.groups ? { groups: true } : {}),
+    ...(folder.channels ? { channels: true } : {}),
+    ...(folder.bots ? { bots: true } : {}),
+    ...(folder.excludeMuted ? { excludeMuted: true } : {}),
+    ...(folder.excludeRead ? { excludeRead: true } : {}),
+    ...(folder.excludeArchived ? { excludeArchived: true } : {}),
+    ...(folder.excludedChatIds?.length ? { excludedPeers: mapPeers(folder.excludedChatIds) } : {}),
+    ...(folder.pinnedChatIds?.length ? { pinnedPeers: mapPeers(folder.pinnedChatIds) } : {}),
+    ...(folder.emoticon ? { emoticon: folder.emoticon } : {}),
+    ...(typeof folder.color === 'number' ? { color: folder.color } : {}),
+  };
+}
+
+function deserializeFolderFilters(rawJson?: string, fallback?: StoredFolderFilters): Partial<ApiChatFolder> {
+  let obj: StoredFolderFilters | undefined = fallback;
+  if (typeof rawJson === 'string' && rawJson.trim()) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object') {
+        obj = parsed as StoredFolderFilters;
+      }
+    } catch {
+      // ignore malformed filters_json
+    }
+  }
+  if (!obj) return {};
+  const mapToTgIds = (peers?: Array<{ channel_id: string; channel_type: number }>) => (
+    Array.isArray(peers)
+      ? peers
+        .filter((it) => it && it.channel_id)
+        .map((it) => (it.channel_type === 2 ? goGroupIdToTgId(it.channel_id) : goUserIdToTgId(it.channel_id)))
+      : []
+  );
+  return {
+    ...(obj.contacts ? { contacts: true as const } : {}),
+    ...(obj.nonContacts ? { nonContacts: true as const } : {}),
+    ...(obj.groups ? { groups: true as const } : {}),
+    ...(obj.channels ? { channels: true as const } : {}),
+    ...(obj.bots ? { bots: true as const } : {}),
+    ...(obj.excludeMuted ? { excludeMuted: true as const } : {}),
+    ...(obj.excludeRead ? { excludeRead: true as const } : {}),
+    ...(obj.excludeArchived ? { excludeArchived: true as const } : {}),
+    excludedChatIds: mapToTgIds(obj.excludedPeers),
+    pinnedChatIds: mapToTgIds(obj.pinnedPeers),
+    ...(obj.emoticon ? { emoticon: String(obj.emoticon) } : {}),
+    ...(typeof obj.color === 'number' ? { color: obj.color } : {}),
+  };
+}
+
 const DEFAULT_VOICE_WAVEFORM = [4, 12, 22, 16, 28, 19, 10, 24, 30, 18, 14, 22, 26, 15, 9, 18, 25, 19, 12, 8];
 const SEND_FAILED_TOAST = '发送失败，请点击消息旁重试';
 const folderTgToGoId = new Map<number, string>();
@@ -270,7 +433,7 @@ function buildDefaultAppConfig() {
     isMessagePrimaryEditedDateEnabled: true,
     arePasskeysAvailable: false,
     passkeysMaxCount: 0,
-    diceEmojies: ['🎲', '🎯', '🏀', '⚽', '🎳', '🎰'],
+    diceEmojies: fdbFeatureFlags.isAllowed('allow_dice_games') ? ['🎲', '🎯', '🏀', '⚽', '🎳', '🎰'] : [],
     diceEmojiesSuccess: {},
     limits: {
       uploadMaxFileparts: [1000, 1000],
@@ -517,6 +680,8 @@ function buildAndEmitLocalMessage(p: any): ApiMessage | undefined {
     groupedId,
     ...(groupedId && uploadingMedia && (uploadingMedia.photo || uploadingMedia.video) ? { isInAlbum: true } : {}),
     ...(isScheduled ? { isScheduled: true } : {}),
+    ...(p?.isSilent ? { isSilent: true } : {}),
+    ...(p?.effectId && fdbFeatureFlags.isAllowed('allow_message_effects') ? { effectId: String(p.effectId) } : {}),
   };
 
   fdbClient.emit({
@@ -695,6 +860,9 @@ export async function dispatchFdbMethod(
       return { wallpapers: uploadedWallpapers };
     }
     case 'fetchChatThemes': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
+        return { chatThemes: [] };
+      }
       return {
         chatThemes: [
           { emoticon: '🌊', lightSettings: { accentColor: 0x2AABEE }, darkSettings: { accentColor: 0x38BDF8 } },
@@ -1940,6 +2108,14 @@ export async function dispatchFdbMethod(
       const kind = fnName === 'createChannel'
         ? ((p?.isMegagroup || p?.isSuperGroup) ? (p?.isForum ? 'forum' : 'group') : 'channel')
         : 'group';
+      if (kind === 'channel' && !fdbFeatureFlags.isAllowed('allow_create_channel')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止创建频道', isSlowMode: false } });
+        return undefined;
+      }
+      if (kind !== 'channel' && !fdbFeatureFlags.isAllowed('allow_create_group')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止创建群组', isSlowMode: false } });
+        return undefined;
+      }
 
       const res = await fdbClient.apiFetch<{ group: GoGroup }>('/api/v1/groups', {
         method: 'POST',
@@ -2842,6 +3018,9 @@ export async function dispatchFdbMethod(
 
         // 0. Collaborative TodoList (Checklist) creation
         if (todo) {
+          if (!fdbFeatureFlags.isAllowed('allow_todo_lists')) {
+            throw new Error('管理员已禁用协作待办清单功能');
+          }
           const todoObj = todo.todo || todo;
           const todoRes = await fdbClient.apiFetch<{ todo?: any; message_id?: string; tg_msg_id?: number }>('/api/v1/todos', {
             method: 'POST',
@@ -2879,19 +3058,53 @@ export async function dispatchFdbMethod(
           return undefined;
         }
 
-        // 1. Poll creation
+        // 1. Poll creation (standard + quiz polls with correctAnswers, solution, closePeriod/closeDate)
         if (poll) {
+          if (!fdbFeatureFlags.isAllowed('allow_create_poll')) {
+            throw new Error('管理员已禁止发起投票');
+          }
+          const isQuiz = Boolean(poll.summary?.isQuiz);
+          const answerOptions = (poll.summary?.answers || []).map((a: any) => a.text?.text || String(a.text || ''));
+          const correctAnswerKeys: string[] = [];
+          if (Array.isArray(poll.correctAnswers)) {
+            poll.correctAnswers.forEach((v: unknown) => {
+              if (v !== undefined && v !== null) correctAnswerKeys.push(String(v));
+            });
+          } else if (poll.results?.resultByOption && typeof poll.results.resultByOption === 'object') {
+            Object.entries(poll.results.resultByOption).forEach(([k, v]: [string, any]) => {
+              if (v?.isCorrect) correctAnswerKeys.push(String(k));
+            });
+          }
+          const correctIndices = correctAnswerKeys
+            .map((key) => {
+              const foundIdx = (poll.summary?.answers || []).findIndex((a: any, idx: number) => (
+                String(a?.option ?? idx) === key
+              ));
+              return foundIdx >= 0 ? foundIdx : Number.parseInt(key, 10);
+            })
+            .filter((n) => Number.isFinite(n) && n >= 0);
+          const solutionText = typeof poll.results?.solution === 'string'
+            ? poll.results.solution.trim()
+            : (typeof poll.solution === 'string' ? poll.solution.trim() : '');
+          const closePeriod = Number(poll.summary?.closePeriod || 0) || undefined;
+          const closeDate = Number(poll.summary?.closeDate || 0) || undefined;
+
           const pollRes = await fdbClient.apiFetch<{ poll: any; message_id?: string; tg_msg_id?: number; message?: GoAuditMessage }>('/api/v1/polls', {
             method: 'POST',
             body: JSON.stringify({
               channel_id: peer.channelId,
               channel_type: peer.channelType,
               question: poll.summary?.question?.text || '投票',
-              options: (poll.summary?.answers || []).map((a: any) => a.text?.text || String(a.text || '')),
+              options: answerOptions,
               multi_select: Boolean(poll.summary?.isMultipleChoice),
               allow_multiple: Boolean(poll.summary?.isMultipleChoice),
               anonymous: !poll.summary?.isPublic,
               is_anonymous: !poll.summary?.isPublic,
+              ...(isQuiz ? { is_quiz: true, quiz: true } : {}),
+              ...(correctIndices.length > 0 ? { correct_answers: correctIndices, correct_option: correctIndices[0] } : {}),
+              ...(solutionText ? { solution: solutionText } : {}),
+              ...(closePeriod ? { close_period: closePeriod } : {}),
+              ...(closeDate ? { close_date: closeDate } : {}),
             }),
           });
           if (!pollRes?.poll) {
@@ -2931,7 +3144,7 @@ export async function dispatchFdbMethod(
           return undefined;
         }
 
-        // 2. Build payload (Text / Compressed Photo / Original Uncompressed File / Voice / Video / Sticker)
+        // 2. Build payload (Text / Compressed Photo / Original Uncompressed File / Voice / Video / Video Note / Sticker / Dice)
         const serverEntities = apiEntitiesToServerEntities(p?.entities);
         const rawQuoteText = replyToGoMsgId && typeof p?.replyInfo?.quoteText?.text === 'string'
           ? p.replyInfo.quoteText.text
@@ -2944,6 +3157,9 @@ export async function dispatchFdbMethod(
           && p.replyInfo.quoteOffset > 0
           ? Math.floor(p.replyInfo.quoteOffset)
           : undefined;
+        const requestedEffectId = p?.effectId && fdbFeatureFlags.isAllowed('allow_message_effects')
+          ? String(p.effectId).trim()
+          : '';
         const payload: Record<string, any> = {
           type: 1,
           text,
@@ -2953,6 +3169,8 @@ export async function dispatchFdbMethod(
           ...(rawQuoteText ? { reply_quote_text: rawQuoteText } : {}),
           ...(rawQuoteText && replyQuoteEntities.length > 0 ? { reply_quote_entities: replyQuoteEntities } : {}),
           ...(replyQuoteOffset !== undefined ? { reply_quote_offset: replyQuoteOffset } : {}),
+          ...(p?.isSilent ? { is_silent: true } : {}),
+          ...(requestedEffectId ? { effect_id: requestedEffectId } : {}),
         };
 
         if (!p?.noWebPage && fdbFeatureFlags.isAllowed('allow_link_preview')) {
@@ -2978,7 +3196,19 @@ export async function dispatchFdbMethod(
 
         let uploadedVoiceBlob: Blob | undefined;
         const directGif = p?.gif;
-        if (sticker) {
+        const diceEmoji = p?.dice ? String(p.dice).trim() : '';
+        if (diceEmoji) {
+          if (!fdbFeatureFlags.isAllowed('allow_dice_games')) {
+            throw new Error('管理员已禁用骰子小游戏');
+          }
+          payload.type = 12;
+          payload.emoticon = diceEmoji;
+          payload.emoji = diceEmoji;
+          payload.text = diceEmoji;
+        } else if (sticker) {
+          if (!fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
+            throw new Error('管理员已禁止发送贴纸与动图');
+          }
           const asset = resolveStickerAssetInfo('sticker', String(sticker.id || ''));
           payload.type = 7;
           payload.sticker_id = sticker.id;
@@ -2993,6 +3223,9 @@ export async function dispatchFdbMethod(
             payload.sticker_url = asset.rawUrl;
           }
         } else if (directGif) {
+          if (!fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
+            throw new Error('管理员已禁止发送贴纸与动图');
+          }
           const gifId = String(directGif.id || '');
           const meta = gifId ? gifMetaRegistry.get(gifId) : undefined;
           const reg = gifId ? mediaUrlRegistry.get(`document${gifId}`) : undefined;
@@ -3025,6 +3258,9 @@ export async function dispatchFdbMethod(
           }
           if (!blob || blob.size === 0) {
             if (attachment.gif) {
+              if (!fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
+                throw new Error('管理员已禁止发送贴纸与动图');
+              }
               const gifId = String(attachment.gif.id || '');
               const meta = gifId ? gifMetaRegistry.get(gifId) : undefined;
               const reg = gifId ? mediaUrlRegistry.get(`document${gifId}`) : undefined;
@@ -3036,6 +3272,7 @@ export async function dispatchFdbMethod(
                 payload.is_animated = true;
                 payload.is_gif = true;
                 payload.no_sound = true;
+                if (attachment.shouldSendAsSpoiler) payload.has_spoiler = true;
                 if (meta?.file_id) payload.file_id = meta.file_id;
                 if (resolvedUrl) payload.url = resolvedUrl;
                 if (meta?.thumb_url) payload.thumb_url = meta.thumb_url;
@@ -3055,21 +3292,48 @@ export async function dispatchFdbMethod(
             }
           } else {
             const isVoice = Boolean(attachment.voice);
+            const isRoundVideo = Boolean(attachment.isRoundVideo);
+            const rawMime = (attachment.mimeType || blob.type || '').toLowerCase();
+            const rawName = (attachment.filename || '').toLowerCase();
+            const isGifFile = !attachment.shouldSendAsFile && !isRoundVideo
+              && (Boolean(attachment.shouldSendAsGif) || rawMime === 'image/gif' || rawName.endsWith('.gif'));
+            const isRawImageMime = rawMime.startsWith('image/') && !isGifFile;
+            const isRawVideoMime = rawMime.startsWith('video/') && !isGifFile;
+            const isImage = !attachment.shouldSendAsFile && !isGifFile && !isRoundVideo && isRawImageMime;
+            const isVideo = !attachment.shouldSendAsFile && !isGifFile && (isRoundVideo || isRawVideoMime);
+
+            // Strict zero-bypass media flag enforcement (blocks UI/drag-drop/paste/send-as-file bypasses!)
+            if (isVoice && !fdbFeatureFlags.isAllowed('allow_send_voice')) {
+              throw new Error('管理员已禁止发送语音消息');
+            }
+            if (isRoundVideo && (!fdbFeatureFlags.isAllowed('allow_video_notes') || !fdbFeatureFlags.isAllowed('allow_send_video'))) {
+              throw new Error('管理员已禁止发送圆形视频消息');
+            }
+            if (isGifFile && !fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
+              throw new Error('管理员已禁止发送动图');
+            }
+            if ((isImage || (attachment.shouldSendAsFile && isRawImageMime)) && !fdbFeatureFlags.isAllowed('allow_send_image')) {
+              throw new Error('管理员已禁止发送图片');
+            }
+            if (attachment.shouldSendAsFile && isRawImageMime && !fdbFeatureFlags.isAllowed('allow_send_original_image')) {
+              throw new Error('管理员已禁止以原图文件形式发送图片');
+            }
+            if ((isVideo || (attachment.shouldSendAsFile && isRawVideoMime)) && !fdbFeatureFlags.isAllowed('allow_send_video')) {
+              throw new Error('管理员已禁止发送视频');
+            }
+            if (!isVoice && !isGifFile && !isImage && !isVideo && !fdbFeatureFlags.isAllowed('allow_send_file')) {
+              throw new Error('管理员已禁止发送文件');
+            }
+
             if (isVoice) {
               uploadedVoiceBlob = blob;
               if (localMessageArg?.id) {
                 seedMemoryBlob(`msg${chat.id}-${localMessageArg.id}`, blob);
               }
             }
-            const rawMime = (attachment.mimeType || blob.type || '').toLowerCase();
-            const rawName = (attachment.filename || '').toLowerCase();
-            const isGifFile = !attachment.shouldSendAsFile
-              && (Boolean(attachment.shouldSendAsGif) || rawMime === 'image/gif' || rawName.endsWith('.gif'));
-            const isImage = !attachment.shouldSendAsFile && !isGifFile && rawMime.startsWith('image/');
-            const isVideo = !attachment.shouldSendAsFile && !isGifFile && rawMime.startsWith('video/');
             const kind = isVoice ? 'voice' : isGifFile ? 'gif' : isImage ? 'image' : isVideo ? 'video' : 'file';
             const fname = attachment.filename
-              || (isVoice ? 'voice.ogg' : isGifFile ? (rawMime.startsWith('video/') ? 'animation.mp4' : 'animation.gif') : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
+              || (isVoice ? 'voice.ogg' : isRoundVideo ? 'video_note.mp4' : isGifFile ? (rawMime.startsWith('video/') ? 'animation.mp4' : 'animation.gif') : isImage ? 'photo.jpg' : isVideo ? 'video.mp4' : 'file.bin');
             const durationMs = attachment.voice?.duration ? Math.max(1000, Math.round(attachment.voice.duration * 1000)) : 0;
 
             const isUploadCanceled = () => Boolean(onProgress?.isCanceled || onProgress?.abortController?.signal.aborted);
@@ -3136,6 +3400,12 @@ export async function dispatchFdbMethod(
             payload.file_name = uploaded.file_name || fname;
             payload.mime_type = uploaded.mime_type || attachment.mimeType || blob.type;
             payload.size_bytes = uploaded.size_bytes || blob.size;
+            if (attachment.shouldSendAsSpoiler) {
+              payload.has_spoiler = true;
+            }
+            if (typeof attachment.ttlSeconds === 'number' && Number.isFinite(attachment.ttlSeconds) && attachment.ttlSeconds > 0) {
+              payload.ttl_seconds = Math.round(attachment.ttlSeconds);
+            }
 
             if (isVoice) {
               payload.type = 4;
@@ -3172,8 +3442,12 @@ export async function dispatchFdbMethod(
               payload.height = uploaded.height || dims.height || 960;
             } else if (isVideo) {
               payload.type = 9;
-              payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || 640;
-              payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || 360;
+              if (isRoundVideo) {
+                payload.is_round = true;
+                payload.msg_type = 'video_note';
+              }
+              payload.width = uploaded.width || videoMeta.width || attachment.quick?.width || (isRoundVideo ? 400 : 640);
+              payload.height = uploaded.height || videoMeta.height || attachment.quick?.height || (isRoundVideo ? 400 : 360);
               payload.duration_ms = Number((uploaded as any).duration_ms || ((videoMeta.duration || attachment.quick?.duration || 5) * 1000));
             } else {
               // Uncompressed original image OR arbitrary file (1:1 "Send as File" parity!)
@@ -3189,14 +3463,26 @@ export async function dispatchFdbMethod(
 
         // Support Scheduled Messages when `scheduledAt` is specified
         if (isScheduled) {
-          const sendAtIso = new Date(Number(p.scheduledAt) * 1000).toISOString();
-          const schedRes = await fdbClient.apiFetch<{ scheduled?: { id: string; send_at: string } }>('/api/v1/scheduled', {
+          if (!fdbFeatureFlags.isAllowed('allow_scheduled_messages')) {
+            throw new Error('管理员已禁用定时消息功能');
+          }
+          const scheduledTs = Number(p.scheduledAt);
+          const isWhenOnline = scheduledTs === SCHEDULED_WHEN_ONLINE;
+          if (isWhenOnline) {
+            payload.schedule_when_online = true;
+          }
+          // Avoid turning SCHEDULED_WHEN_ONLINE (0x7FFFFFFE) into year 2038 timestamp on backend
+          const sendAtIso = isWhenOnline
+            ? new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
+            : new Date(scheduledTs * 1000).toISOString();
+          const schedRes = await fdbClient.apiFetch<{ scheduled?: { id: string; send_at: string; send_when_online?: boolean } }>('/api/v1/scheduled', {
             method: 'POST',
             body: JSON.stringify({
               channel_id: peer.channelId,
               channel_type: peer.channelType,
               payload,
               send_at: sendAtIso,
+              ...(isWhenOnline ? { send_when_online: true } : {}),
             }),
           });
           if (!schedRes?.scheduled) {
@@ -3227,7 +3513,8 @@ export async function dispatchFdbMethod(
             ...mappedScheduled,
             id: msgNum,
             chatId: chat.id,
-            date: Number(p.scheduledAt),
+            date: isWhenOnline ? SCHEDULED_WHEN_ONLINE : scheduledTs,
+            isScheduled: true,
             isOutgoing: true,
             senderId: goUserIdToTgId(fdbClient.currentUser!.uid),
             sendingState: undefined,
@@ -3412,12 +3699,29 @@ export async function dispatchFdbMethod(
       const messages: ApiMessage[] = (res?.scheduled || []).map((sm) => {
         let pay: Record<string, any> = {};
         try { pay = JSON.parse(sm.payload_json || '{}'); } catch { /* ignore */ }
+        const isWhenOnline = Boolean(sm.send_when_online || pay.schedule_when_online || pay.send_when_online);
         const num = goMsgIdToTgNum(chat.id, `sched_${sm.id}`, sm.created_at || sm.send_at);
+        const syntheticAudit: GoAuditMessage = {
+          message_id: `sched_${sm.id}`,
+          channel_id: peer.channelId,
+          channel_type: peer.channelType,
+          from_uid: fdbClient.currentUser?.uid || '',
+          msg_type: Number(pay.type || 1),
+          payload_json: sm.payload_json || JSON.stringify(pay),
+          created_at: sm.created_at || sm.send_at,
+        };
+        const mapped = mapGoAuditMessageToApiMessage(
+          syntheticAudit,
+          chat.id,
+          fdbClient.currentUser?.uid,
+          peer.channelType === 2 ? peer.channelId : undefined,
+        );
         return {
+          ...mapped,
           id: num,
           chatId: chat.id,
-          content: { text: { text: String(pay.text || '') } },
-          date: isoToUnixSec(sm.send_at),
+          date: isWhenOnline ? SCHEDULED_WHEN_ONLINE : isoToUnixSec(sm.send_at),
+          isScheduled: true,
           isOutgoing: true,
           senderId: fdbClient.currentUser ? goUserIdToTgId(fdbClient.currentUser.uid) : undefined,
         };
@@ -3426,15 +3730,26 @@ export async function dispatchFdbMethod(
     }
 
     case 'rescheduleMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_scheduled_messages')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用定时消息功能', isSlowMode: false } });
+        return false;
+      }
       const chat: ApiChat = p?.chat;
       const msg: ApiMessage = p?.message;
       const scheduleDate = Number(p?.scheduleDate || 0);
       const rawId = chat?.id && msg?.id ? tgMsgNumToGoId(chat.id, msg.id) : undefined;
       const schedId = rawId?.replace(/^sched_/, '');
       if (schedId && scheduleDate > 0) {
+        const isWhenOnline = scheduleDate === SCHEDULED_WHEN_ONLINE;
+        const sendAtIso = isWhenOnline
+          ? new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
+          : new Date(scheduleDate * 1000).toISOString();
         await fdbClient.apiFetch(`/api/v1/scheduled/${encodeURIComponent(schedId)}`, {
           method: 'PATCH',
-          body: JSON.stringify({ send_at: new Date(scheduleDate * 1000).toISOString() }),
+          body: JSON.stringify({
+            send_at: sendAtIso,
+            ...(isWhenOnline ? { send_when_online: true } : { send_when_online: false }),
+          }),
         }).catch(() => undefined);
       }
       return true;
@@ -3579,6 +3894,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'editMessage': {
+      if (!fdbFeatureFlags.isAllowed('allow_message_edit')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止编辑消息', isSlowMode: false } });
+        return undefined;
+      }
       const chat: ApiChat = p?.chat;
       const msg: ApiMessage = p?.message;
       const newText = String(p?.text || '');
@@ -3618,6 +3937,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'deleteMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_message_recall')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止撤回或删除消息', isSlowMode: false } });
+        return undefined;
+      }
       const chat: ApiChat = p?.chat;
       const messageIds: number[] = p?.messageIds || [];
       if (!chat?.id || !messageIds.length) return undefined;
@@ -3766,9 +4089,8 @@ export async function dispatchFdbMethod(
           ...(maxId ? { lastReadInboxMessageId: maxId } : {}),
         },
       });
-      // Always notify server so the user's own unread badge clears even when allow_read_receipts=false
-      // (the server suppresses peer read-receipt broadcasts when allow_read_receipts=false).
-      if (peer) {
+      // Unified allow_read_receipts semantic: suppress outgoing read-receipt network call when disabled
+      if (peer && fdbFeatureFlags.isAllowed('allow_read_receipts')) {
         void fdbClient.apiFetch('/api/v1/messages/read', {
           method: 'POST',
           body: JSON.stringify({
@@ -3783,6 +4105,7 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchSeenBy': {
+      if (!fdbFeatureFlags.isAllowed('allow_read_receipts')) return undefined;
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
@@ -3799,6 +4122,7 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchOutboxReadDate': {
+      if (!fdbFeatureFlags.isAllowed('allow_read_receipts')) return undefined;
       const chat: ApiChat = p?.chat;
       const messageId = Number(p?.messageId || 0);
       const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
@@ -3862,6 +4186,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'unpinAllMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_pin_messages')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止置顶或取消置顶消息', isSlowMode: false } });
+        return false;
+      }
       const chat: ApiChat = p?.chat;
       const peer = chat?.id ? resolveGoPeer(chat.id) : undefined;
       if (peer) {
@@ -3935,6 +4263,10 @@ export async function dispatchFdbMethod(
 
     case 'forwardMessages':
     case 'forwardApiMessages': {
+      if (!fdbFeatureFlags.isAllowed('allow_forward_messages') || fdbFeatureFlags.isAllowed('global_protect_content')) {
+        fdbClient.showToast('管理员已禁止转发消息');
+        return false;
+      }
       const fromChat: ApiChat | undefined = p?.fromChat;
       const toChat: ApiChat = p?.toChat;
       const msgs: ApiMessage[] = p?.messages || [];
@@ -4037,6 +4369,10 @@ export async function dispatchFdbMethod(
 
     case 'setChatTtl':
     case 'setDefaultHistoryTtl': {
+      if (!fdbFeatureFlags.isAllowed('allow_auto_delete')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用自动删除消息设置', isSlowMode: false } });
+        return false;
+      }
       const period = Number(p?.period || 0);
       if (fnName === 'setDefaultHistoryTtl') {
         defaultHistoryTtlSec = period;
@@ -4899,10 +5235,29 @@ export async function dispatchFdbMethod(
 
     // --- Reactions & Polls ---
     case 'fetchAvailableReactions': {
-      const list: ApiAvailableReaction[] = AVAILABLE_REACTION_EMOJIS.map((emoticon) => ({
-        reaction: { type: 'emoji', emoticon },
-        title: emoticon,
-      }));
+      const list: ApiAvailableReaction[] = AVAILABLE_REACTION_EMOJIS.map((emoticon) => {
+        const tgsInfo = REACTION_TGS_BY_EMOJI[emoticon];
+        if (tgsInfo && isBundledBuiltinStickerId(tgsInfo.iconDocId)) {
+          const iconDoc = buildReactionTgsDocument(tgsInfo.iconDocId);
+          const aroundDoc = tgsInfo.aroundDocId && isBundledBuiltinStickerId(tgsInfo.aroundDocId)
+            ? buildReactionTgsDocument(tgsInfo.aroundDocId)
+            : undefined;
+          return {
+            reaction: { type: 'emoji', emoticon },
+            title: tgsInfo.title || emoticon,
+            appearAnimation: iconDoc,
+            selectAnimation: iconDoc,
+            centerIcon: iconDoc,
+            ...(aroundDoc ? { aroundAnimation: aroundDoc } : {}),
+            isLocalCache: true,
+          };
+        }
+        return {
+          reaction: { type: 'emoji', emoticon },
+          title: emoticon,
+          isLocalCache: true,
+        };
+      });
       return list;
     }
     case 'setDefaultReaction': {
@@ -5064,10 +5419,14 @@ export async function dispatchFdbMethod(
 
     // --- Folders ---
     case 'fetchChatFolders': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_folders')) {
+        return { byId: {}, orderedIds: [] };
+      }
       const res = await fdbClient.apiFetch<{ folders?: GoFolder[] }>('/api/v1/folders').catch(() => ({ folders: [] }));
       const byId: Record<number, ApiChatFolder> = {};
       const folders = res?.folders || [];
       const orderedIds: number[] = folders.length > 0 ? [ALL_FOLDER_ID] : [];
+      const localFiltersMap = readLocalFolderFiltersMap();
       folderTgToGoId.clear();
       folders.forEach((f, idx) => {
         const id = idx + 2;
@@ -5075,18 +5434,33 @@ export async function dispatchFdbMethod(
         const includedChatIds = (f.items || []).map((item) => (
           item.channel_type === 2 ? goGroupIdToTgId(item.channel_id) : goUserIdToTgId(item.channel_id)
         ));
+        const restoredFilters = deserializeFolderFilters(f.filters_json, localFiltersMap[f.id]);
         byId[id] = {
           id,
           title: { text: f.name },
           includedChatIds,
-          excludedChatIds: [],
-          pinnedChatIds: [],
+          excludedChatIds: restoredFilters.excludedChatIds || [],
+          pinnedChatIds: restoredFilters.pinnedChatIds || [],
+          ...(restoredFilters.contacts ? { contacts: true } : {}),
+          ...(restoredFilters.nonContacts ? { nonContacts: true } : {}),
+          ...(restoredFilters.groups ? { groups: true } : {}),
+          ...(restoredFilters.channels ? { channels: true } : {}),
+          ...(restoredFilters.bots ? { bots: true } : {}),
+          ...(restoredFilters.excludeMuted ? { excludeMuted: true } : {}),
+          ...(restoredFilters.excludeRead ? { excludeRead: true } : {}),
+          ...(restoredFilters.excludeArchived ? { excludeArchived: true } : {}),
+          ...(restoredFilters.emoticon ? { emoticon: restoredFilters.emoticon } : {}),
+          ...(typeof restoredFilters.color === 'number' ? { color: restoredFilters.color } : {}),
         };
         orderedIds.push(id);
       });
       return { byId, orderedIds };
     }
     case 'editChatFolder': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_folders')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用聊天分组功能', isSlowMode: false } });
+        return false;
+      }
       const folder: ApiChatFolder = p?.folderUpdate || p?.folder || p;
       const folderId = Number(p?.id ?? folder?.id);
       const title = folder?.title?.text || '自定义分组';
@@ -5094,28 +5468,44 @@ export async function dispatchFdbMethod(
         .map((cid) => resolveGoPeer(cid))
         .filter(Boolean)
         .map((peer) => ({ channel_id: peer!.channelId, channel_type: peer!.channelType }));
+      const storedFilters = serializeFolderFilters(folder);
+      const filtersJson = JSON.stringify(storedFilters);
       const existingGoId = Number.isFinite(folderId) ? folderTgToGoId.get(folderId) : undefined;
       let isSuccess = false;
       if (existingGoId) {
         const patchRes = await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}`, {
           method: 'PATCH',
-          body: JSON.stringify({ name: title }),
+          body: JSON.stringify({
+            name: title,
+            filters_json: filtersJson,
+            ...(folder?.emoticon ? { icon_name: folder.emoticon } : {}),
+          }),
         }).catch(() => undefined);
         const itemsRes = await fdbClient.apiFetch(`/api/v1/folders/${encodeURIComponent(existingGoId)}/items`, {
           method: 'PUT',
           body: JSON.stringify({ items }),
         }).catch(() => undefined);
         isSuccess = Boolean(patchRes && itemsRes);
+        if (isSuccess) {
+          saveLocalFolderFilters(existingGoId, storedFilters);
+        }
       } else {
         const res = await fdbClient.apiFetch<{ folder?: GoFolder; id?: string }>('/api/v1/folders', {
           method: 'POST',
-          body: JSON.stringify({ name: title, items }),
+          body: JSON.stringify({
+            name: title,
+            items,
+            filters_json: filtersJson,
+            ...(folder?.emoticon ? { icon_name: folder.emoticon } : {}),
+          }),
         }).catch(() => undefined);
         const createdGoId = res?.folder?.id || res?.id;
         if (createdGoId) {
+          const goIdStr = String(createdGoId);
           if (Number.isFinite(folderId)) {
-            folderTgToGoId.set(folderId, String(createdGoId));
+            folderTgToGoId.set(folderId, goIdStr);
           }
+          saveLocalFolderFilters(goIdStr, storedFilters);
           isSuccess = true;
         }
       }
@@ -5129,6 +5519,9 @@ export async function dispatchFdbMethod(
       return isSuccess;
     }
     case 'deleteChatFolder': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_folders')) {
+        return false;
+      }
       const targetId = Number(p?.id ?? p);
       const goId = Number.isFinite(targetId) ? folderTgToGoId.get(targetId) : undefined;
       if (goId) {
@@ -5138,6 +5531,7 @@ export async function dispatchFdbMethod(
         if (!deleted) {
           return false;
         }
+        deleteLocalFolderFilters(goId);
       }
       if (Number.isFinite(targetId)) {
         folderTgToGoId.delete(targetId);
@@ -5150,6 +5544,9 @@ export async function dispatchFdbMethod(
       return true;
     }
     case 'sortChatFolders': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_folders')) {
+        return false;
+      }
       const ids: number[] = Array.isArray(p) ? p : (p?.ids || []);
       await Promise.allSettled(
         ids.map((tgId, idx) => {
@@ -5250,6 +5647,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'updateIsOnline': {
+      if (!fdbFeatureFlags.isAllowed('allow_online_presence')) {
+        return true;
+      }
       if (fdbClient.isAuthenticated()) {
         fdbClient.sendWSJson({ type: 'ping', online: Boolean(p) });
       }
@@ -5289,6 +5689,10 @@ export async function dispatchFdbMethod(
       const videoBlob: Blob | undefined = p?.photo?.video instanceof Blob
         ? p.photo.video
         : (rawFile instanceof Blob && rawFile.type.startsWith('video/') ? rawFile : undefined);
+      if (videoBlob && !fdbFeatureFlags.isAllowed('allow_video_avatar')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁止上传动态视频头像', isSlowMode: false } });
+        return { photo: undefined };
+      }
       const imageBlob: Blob | undefined = rawFile instanceof Blob && !rawFile.type.startsWith('video/')
         ? rawFile
         : undefined;
@@ -6028,6 +6432,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'hideChatJoinRequest': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_join_requests')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用入群审批功能', isSlowMode: false } });
+        return false;
+      }
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       const userUid = p?.user?.id ? tgIdToGoUserId(p.user.id) : undefined;
       if (groupId && userUid) {
@@ -6040,6 +6448,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'hideAllChatJoinRequests': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_join_requests')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用入群审批功能', isSlowMode: false } });
+        return false;
+      }
       const groupId = tgIdToGoGroupId(p?.chat?.id);
       if (groupId) {
         await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/join-requests/review`, {
@@ -6052,6 +6464,9 @@ export async function dispatchFdbMethod(
 
     // 2. Multi-Link Group Invites & Importers
     case 'fetchExportedChatInvites': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_invite_link')) {
+        return { invites: [] };
+      }
       const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
       if (!groupId) return { invites: [] };
       const isRevoked = Boolean(p?.isRevoked);
@@ -6075,6 +6490,14 @@ export async function dispatchFdbMethod(
     }
 
     case 'editExportedChatInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_invite_link') || !fdbFeatureFlags.isAllowed('allow_multi_invites')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用多链接群邀请管理', isSlowMode: false } });
+        return false;
+      }
+      if (p?.isRequestNeeded && !fdbFeatureFlags.isAllowed('allow_group_join_requests')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用入群审批链接', isSlowMode: false } });
+        return false;
+      }
       const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
       const slug = String(p?.link || '').split('/').pop() || '';
       if (groupId && slug) {
@@ -6093,6 +6516,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'deleteExportedChatInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_invite_link') || !fdbFeatureFlags.isAllowed('allow_multi_invites')) {
+        return false;
+      }
       const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
       const slug = String(p?.link || '').split('/').pop() || '';
       if (groupId && slug) {
@@ -6104,6 +6530,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'deleteRevokedExportedChatInvites': {
+      if (!fdbFeatureFlags.isAllowed('allow_group_invite_link') || !fdbFeatureFlags.isAllowed('allow_multi_invites')) {
+        return false;
+      }
       const groupId = tgIdToGoGroupId(p?.peer?.id || p?.chat?.id);
       if (groupId) {
         await fdbClient.apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/invites/revoked`, {
@@ -6118,6 +6547,9 @@ export async function dispatchFdbMethod(
       if (!groupId) return { importers: [], users: [] };
       const isRequested = Boolean(p?.isRequested);
       if (isRequested) {
+        if (!fdbFeatureFlags.isAllowed('allow_group_join_requests')) {
+          return { importers: [], users: [] };
+        }
         const res = await fdbClient.apiFetch<{ requests?: any[] }>(
           `/api/v1/groups/${encodeURIComponent(groupId)}/join-requests?status=pending`,
         ).catch(() => ({ requests: [] }));
@@ -6130,6 +6562,9 @@ export async function dispatchFdbMethod(
           return { userId: mapped.user.id, date: isoToUnixSec(r.created_at), about: r.bio || undefined };
         });
         return { importers, users };
+      }
+      if (!fdbFeatureFlags.isAllowed('allow_group_invite_link')) {
+        return { importers: [], users: [] };
       }
       const slug = String(p?.link || '').split('/').pop() || '';
       if (!slug) return { importers: [], users: [] };
@@ -6150,6 +6585,12 @@ export async function dispatchFdbMethod(
     // 3. Zero-Wall Built-in & Saved GIFs
     case 'fetchSavedGifs':
     case 'searchGifs': {
+      if (fnName === 'searchGifs' && (!fdbFeatureFlags.isAllowed('allow_gif_search') || !fdbFeatureFlags.isAllowed('allow_stickers_and_gif'))) {
+        return { gifs: [], nextOffset: undefined };
+      }
+      if (fnName === 'fetchSavedGifs' && !fdbFeatureFlags.isAllowed('allow_stickers_and_gif')) {
+        return { hash: '0', gifs: [] };
+      }
       const q = fnName === 'searchGifs' ? String(p?.query || '').trim() : '';
       let rawList: any[] = [];
       if (fnName === 'searchGifs') {
@@ -6454,6 +6895,10 @@ export async function dispatchFdbMethod(
     case 'reportPeer':
     case 'reportSpam':
     case 'reportChannelSpam': {
+      if (!fdbFeatureFlags.isAllowed('allow_user_reports')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用举报功能', isSlowMode: false } });
+        return { result: false };
+      }
       const peer = p?.peer?.id ? resolveGoPeer(p.peer.id) : (p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined);
       const firstMsgNum = Array.isArray(p?.messageIds) ? Number(p.messageIds[0] || 0) : 0;
       const chatId = p?.peer?.id || p?.chat?.id || '';
@@ -6598,6 +7043,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'setShareTheme': {
+      if (!fdbFeatureFlags.isAllowed('allow_chat_themes')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用会话主题设置', isSlowMode: false } });
+        return false;
+      }
       const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
       if (peer) {
         await fdbClient.apiFetch('/api/v1/channels/theme', {
@@ -6613,6 +7062,10 @@ export async function dispatchFdbMethod(
     }
 
     case 'setHistoryTtl': {
+      if (!fdbFeatureFlags.isAllowed('allow_auto_delete')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用自动删除消息设置', isSlowMode: false } });
+        return false;
+      }
       const peer = p?.chat?.id ? resolveGoPeer(p.chat.id) : undefined;
       if (peer) {
         await fdbClient.apiFetch('/api/v1/channels/theme', {
@@ -6649,6 +7102,9 @@ export async function dispatchFdbMethod(
     case 'loadAttachBots':
     case 'fetchAttachMenuBots': {
       if (!fdbClient.isAuthenticated()) return undefined;
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return { hash: 'fdb_miniapps_disabled', bots: {} };
+      }
       const res = await fdbClient.apiFetch<{ items?: GoMiniApp[]; mini_apps?: GoMiniApp[]; apps?: GoMiniApp[] }>(
         '/api/v1/mini-apps',
       ).catch(() => ({} as { items?: GoMiniApp[]; mini_apps?: GoMiniApp[]; apps?: GoMiniApp[] }));
@@ -6667,6 +7123,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'loadAttachBot': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return undefined;
+      }
       const botId = String(p?.bot?.id || '');
       const res = await fdbClient.apiFetch<{ items?: GoMiniApp[]; mini_apps?: GoMiniApp[] }>('/api/v1/mini-apps')
         .catch(() => ({} as { items?: GoMiniApp[]; mini_apps?: GoMiniApp[] }));
@@ -6680,6 +7139,9 @@ export async function dispatchFdbMethod(
     }
 
     case 'fetchBotApp': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        return undefined;
+      }
       const botId = String(p?.bot?.id || '');
       const app = getMiniAppByBotId(botId);
       if (!app) return undefined;
@@ -6698,6 +7160,10 @@ export async function dispatchFdbMethod(
     case 'requestWebView':
     case 'requestMainWebView':
     case 'requestAppWebView': {
+      if (!fdbFeatureFlags.isAllowed('allow_mini_apps')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用小程序应用', isSlowMode: false } });
+        return undefined;
+      }
       const botId = String(p?.bot?.id || p?.app?.botId || '');
       const app = getMiniAppByBotId(botId);
 
@@ -6823,13 +7289,84 @@ export async function dispatchFdbMethod(
       return mapped.user;
     }
 
+    case 'transcribeAudio': {
+      if (!fdbFeatureFlags.isAllowed('allow_voice_transcription')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员未开启语音转文字功能', isSlowMode: false } });
+        return undefined;
+      }
+      const chat: ApiChat = p?.chat;
+      const messageId = Number(p?.messageId || 0);
+      const goMsgId = chat?.id && messageId ? tgMsgNumToGoId(chat.id, messageId) : undefined;
+      if (!goMsgId) return undefined;
+      try {
+        const res = await fdbClient.apiFetch<{ ok?: boolean; text?: string; cached?: boolean }>(
+          `/api/v1/messages/${encodeURIComponent(goMsgId)}/transcribe`,
+          { method: 'POST' },
+        );
+        const transcribedText = String(res?.text || '').trim();
+        const transcriptionId = `tr_${goMsgId}`;
+        fdbClient.emit({
+          '@type': 'updateTranscribedAudio',
+          isPending: false,
+          transcriptionId,
+          text: transcribedText,
+        });
+        return transcriptionId;
+      } catch (err: any) {
+        fdbClient.showToast(err?.message || '语音转文字失败');
+        return undefined;
+      }
+    }
+
+    case 'fetchAvailableEffects': {
+      if (!fdbFeatureFlags.isAllowed('allow_message_effects')) {
+        return { effects: [], emojis: [], stickers: [] };
+      }
+      const serverEffects = fdbFeatureFlags.getAvailableEffectsConfig();
+      const sourceList = (Array.isArray(serverEffects) && serverEffects.length > 0)
+        ? serverEffects.map((item, idx) => {
+          const fallback = BUILTIN_FREE_MESSAGE_EFFECTS[idx % BUILTIN_FREE_MESSAGE_EFFECTS.length];
+          const docId = String(
+            item.effect_animation_id
+            ?? item.effect_sticker_id
+            ?? item.doc_id
+            ?? item.sticker_id
+            ?? fallback.docId,
+          ).trim() || fallback.docId;
+          return {
+            id: String(item.id || fallback.id),
+            emoticon: String(item.emoticon || fallback.emoticon),
+            docId: isBundledBuiltinStickerId(docId) ? docId : fallback.docId,
+            isPremium: Boolean(item.is_premium),
+          };
+        })
+        : BUILTIN_FREE_MESSAGE_EFFECTS.map((e) => ({ ...e, isPremium: false }));
+
+      const effects: ApiAvailableEffect[] = [];
+      const emojis: ApiSticker[] = [];
+      const stickers: ApiSticker[] = [];
+      for (const item of sourceList) {
+        const effect: ApiAvailableEffect = {
+          id: item.id,
+          emoticon: item.emoticon,
+          effectAnimationId: item.docId,
+          effectStickerId: item.docId,
+          ...(item.isPremium ? { isPremium: true } : {}),
+        };
+        effects.push(effect);
+        const st = buildEffectSticker(item.docId, item.emoticon);
+        emojis.push(st);
+        stickers.push(st);
+      }
+      return { effects, emojis, stickers };
+    }
+
     // --- Safe Empty Returns for Non-IM / Telegram-Only Subsystems (Zero Console Errors) ---
     case 'fetchTopInlineBots':
     case 'fetchTopBotApps':
     case 'fetchRecentEmojiStatuses':
     case 'fetchDefaultStatusEmojis':
     case 'fetchCollectibleEmojiStatuses':
-    case 'fetchAvailableEffects':
     case 'fetchAllStories':
     case 'fetchPeerStories':
     case 'fetchPeerStoriesByIds':

@@ -599,17 +599,31 @@ func (s *PostgresStore) GetSettings(ctx context.Context) (models.SystemSettings,
 }
 
 func (s *PostgresStore) loadSettingsFromDB(ctx context.Context) (models.SystemSettings, error) {
-	out := DefaultSettings()
 	rows, err := s.pool.Query(ctx, `SELECT key, value FROM system_settings`)
 	if err != nil {
-		return out, err
+		return DefaultSettings(), err
 	}
 	defer rows.Close()
+	kv := make(map[string]string, 32)
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
-			return out, err
+			return DefaultSettings(), err
 		}
+		kv[k] = v
+	}
+	if err := rows.Err(); err != nil {
+		return DefaultSettings(), err
+	}
+	return ApplySettingsKVMap(kv), nil
+}
+
+// ApplySettingsKVMap overlays persisted system_settings key/value rows on top of DefaultSettings().
+// In particular, features_json is always unmarshaled on top of models.DefaultFeatureFlags() so
+// legacy 49-flag production rows retain every persisted flag while newly added flags inherit safe defaults.
+func ApplySettingsKVMap(kv map[string]string) models.SystemSettings {
+	out := DefaultSettings()
+	for k, v := range kv {
 		switch k {
 		case "registration_mode":
 			out.RegistrationMode = v
@@ -628,8 +642,7 @@ func (s *PostgresStore) loadSettingsFromDB(ctx context.Context) (models.SystemSe
 				out.InviteGreetingTemplate = v
 			}
 		case "features_json":
-			f := models.DefaultFeatureFlags()
-			if err := json.Unmarshal([]byte(v), &f); err == nil {
+			if f, err := models.UnmarshalFeatureFlagsWithDefaults([]byte(v)); err == nil {
 				out.Features = f
 			}
 		case "translate_api_url":
@@ -708,7 +721,7 @@ func (s *PostgresStore) loadSettingsFromDB(ctx context.Context) (models.SystemSe
 	out.Features.EnableScreenshotNotify = effSN
 	effDirectOSS := models.EffectiveDirectOSSUploadEnabled(out)
 	out.DirectOSSUploadEnabled = &effDirectOSS
-	return out, rows.Err()
+	return out
 }
 
 func (s *PostgresStore) UpdateSettings(ctx context.Context, set models.SystemSettings) error {
@@ -1141,6 +1154,10 @@ func (s *PostgresStore) ListRecalledMessages(ctx context.Context, limit int) ([]
 }
 
 func (s *PostgresStore) CreateFolder(ctx context.Context, f *models.Folder) error {
+	if f.FilterJSON == "" && f.FiltersJSON != "" {
+		f.FilterJSON = f.FiltersJSON
+	}
+	f.FiltersJSON = f.FilterJSON
 	return s.pool.QueryRow(ctx, `
 		INSERT INTO folders (id, owner_uid, name, color_hex, icon_name, sort_order, filter_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -1217,6 +1234,7 @@ func (s *PostgresStore) ListFolders(ctx context.Context, ownerUID string) ([]mod
 			rows.Close()
 			return nil, err
 		}
+		f.FiltersJSON = f.FilterJSON
 		f.Items = make([]models.FolderItem, 0)
 		folderIdx[f.ID] = len(folders)
 		folderIDs = append(folderIDs, f.ID)

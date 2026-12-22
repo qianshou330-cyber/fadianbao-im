@@ -266,7 +266,7 @@ const SettingsPrivacy = ({
             onClick={() => openSettingsScreen({ screen: SettingsScreens.ActiveWebsites })}
           />
         )}
-        {!isCurrentUserFrozen && (
+        {!isCurrentUserFrozen && fdbFlags.isAllowed('allow_auto_delete') && (
           <Row
             before={<RowIcon name="timer-filled" color="orange" />}
             title={lang('AutoDeleteMessages')}

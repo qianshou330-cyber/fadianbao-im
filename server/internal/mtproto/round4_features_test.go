@@ -166,6 +166,7 @@ func TestRound4VoiceStreamingUploadFixAndTranscribeAudio(t *testing.T) {
 	sys, _ := st.GetSettings(ctx)
 	sys.TranslateAPIURL = mockGemini.URL
 	sys.TranslateAPIKey = "AQ.dummy-mtproto-test-key"
+	sys.Features.AllowVoiceTranscription = true
 	_ = st.UpdateSettings(ctx, sys)
 
 	trRes, err := callRPC(t, gw, sess2, &tg.MessagesTranscribeAudioRequest{

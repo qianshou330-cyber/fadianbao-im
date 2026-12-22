@@ -944,12 +944,20 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID     string   `json:"channel_id"`
-		ChannelType   uint8    `json:"channel_type"`
-		Question      string   `json:"question"`
-		Options       []string `json:"options"`
-		AllowMultiple bool     `json:"allow_multiple"`
-		IsAnonymous   bool     `json:"is_anonymous"`
+		ChannelID      string   `json:"channel_id"`
+		ChannelType    uint8    `json:"channel_type"`
+		Question       string   `json:"question"`
+		Options        []string `json:"options"`
+		AllowMultiple  bool     `json:"allow_multiple"`
+		MultiSelect    bool     `json:"multi_select"`
+		IsAnonymous    *bool    `json:"is_anonymous"`
+		Anonymous      *bool    `json:"anonymous"`
+		IsQuiz         bool     `json:"is_quiz"`
+		CorrectOption  *int     `json:"correct_option"`
+		CorrectAnswers []any    `json:"correct_answers"`
+		Solution       string   `json:"solution"`
+		ClosePeriod    int      `json:"close_period"`
+		CloseDate      int64    `json:"close_date"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -989,6 +997,52 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		writeValidationErr(w, "MESSAGE_TOO_LONG", fmt.Sprintf("投票选项超过上限（最多 %d 个）", MaxPollOptions))
 		return
 	}
+	solution := strings.TrimSpace(req.Solution)
+	if len([]rune(solution)) > 500 {
+		writeValidationErr(w, "MESSAGE_TOO_LONG", "测验解析不能超过 500 字")
+		return
+	}
+	isAnonymous := false
+	if req.IsAnonymous != nil {
+		isAnonymous = *req.IsAnonymous
+	} else if req.Anonymous != nil {
+		isAnonymous = *req.Anonymous
+	}
+	allowMultiple := (req.AllowMultiple || req.MultiSelect) && !req.IsQuiz
+	correctOpt := -1
+	var correctAnswers []int
+	if req.IsQuiz {
+		correctOpt = 0
+		if req.CorrectOption != nil {
+			correctOpt = *req.CorrectOption
+		} else if len(req.CorrectAnswers) > 0 {
+			switch v := req.CorrectAnswers[0].(type) {
+			case float64:
+				correctOpt = int(v)
+			case string:
+				if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+					correctOpt = parsed
+				}
+			}
+		}
+		if correctOpt < 0 || correctOpt >= len(opts) {
+			writeErr(w, http.StatusBadRequest, "测验正确答案索引无效")
+			return
+		}
+		correctAnswers = []int{correctOpt}
+	}
+	closePeriod := req.ClosePeriod
+	if closePeriod < 0 {
+		closePeriod = 0
+	}
+	var closeDate *time.Time
+	if req.CloseDate > 0 {
+		t := time.Unix(req.CloseDate, 0).UTC()
+		closeDate = &t
+	} else if closePeriod > 0 {
+		t := time.Now().UTC().Add(time.Duration(closePeriod) * time.Second)
+		closeDate = &t
+	}
 	if req.ChannelType == 0 {
 		req.ChannelType = models.ChannelTypeGroup
 	}
@@ -1027,15 +1081,21 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	msgID := uuid.NewString()
 	pollID := "poll_" + randomHex(6)
 	poll := &models.Poll{
-		PollID:        pollID,
-		MessageID:     msgID,
-		ChannelID:     canonChannelID,
-		ChannelType:   req.ChannelType,
-		CreatorUID:    claims.UID,
-		Question:      question,
-		AllowMultiple: req.AllowMultiple,
-		IsAnonymous:   req.IsAnonymous,
-		Options:       opts,
+		PollID:         pollID,
+		MessageID:      msgID,
+		ChannelID:      canonChannelID,
+		ChannelType:    req.ChannelType,
+		CreatorUID:     claims.UID,
+		Question:       question,
+		AllowMultiple:  allowMultiple,
+		IsAnonymous:    isAnonymous,
+		IsQuiz:         req.IsQuiz,
+		CorrectOption:  correctOpt,
+		CorrectAnswers: correctAnswers,
+		Solution:       solution,
+		ClosePeriod:    closePeriod,
+		CloseDate:      closeDate,
+		Options:        opts,
 	}
 	if err := s.store.CreatePoll(r.Context(), poll); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1075,6 +1135,7 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 		payload["tg_msg_id"] = audit.TGMsgID
 		if upd, mErr := json.Marshal(payload); mErr == nil {
 			raw = upd
+			audit.PayloadJSON = string(upd)
 		}
 	}
 	if s.messenger != nil {
@@ -1087,7 +1148,12 @@ func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, realNickname, pushPreview)
 	s.NotifyMessageAPNs(r.Context(), claims.UID, req.ChannelID, req.ChannelType, audit.TGMsgID, realNickname, pushPreview)
-	writeJSON(w, http.StatusCreated, map[string]any{"poll": poll, "message_id": msgID})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"poll":       poll,
+		"message_id": msgID,
+		"tg_msg_id":  audit.TGMsgID,
+		"message":    audit,
+	})
 }
 
 func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
@@ -1205,15 +1271,25 @@ func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_scheduled_messages") {
+		return
+	}
 	if s.rejectIfMuted(w, r) {
 		return
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		ChannelID   string         `json:"channel_id"`
-		ChannelType uint8          `json:"channel_type"`
-		Payload     map[string]any `json:"payload"`
-		SendAt      string         `json:"send_at"`
+		ChannelID          string          `json:"channel_id"`
+		ChannelType        uint8           `json:"channel_type"`
+		Payload            map[string]any  `json:"payload"`
+		SendAt             string          `json:"send_at"`
+		IsRound            bool            `json:"is_round"`
+		HasSpoiler         bool            `json:"has_spoiler"`
+		TTLSeconds         int             `json:"ttl_seconds"`
+		EffectID           json.RawMessage `json:"effect_id"`
+		IsSilent           bool            `json:"is_silent"`
+		Silent             bool            `json:"silent"`
+		ScheduleWhenOnline bool            `json:"schedule_when_online"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1223,10 +1299,25 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
 		return
 	}
-	sendAt, err := time.Parse(time.RFC3339, req.SendAt)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid send_at RFC3339 timestamp")
-		return
+	isRound, _, mediaTTL, effectID, schedWhenOnline := normalizeParityMessagePayload(
+		req.Payload,
+		req.IsRound,
+		req.HasSpoiler,
+		req.IsSilent || req.Silent,
+		req.TTLSeconds,
+		parseEffectIDRaw(req.EffectID),
+		req.ScheduleWhenOnline,
+	)
+	var sendAt time.Time
+	var err error
+	if strings.TrimSpace(req.SendAt) == "" && schedWhenOnline {
+		sendAt = time.Now().UTC().Add(7 * 24 * time.Hour)
+	} else {
+		sendAt, err = time.Parse(time.RFC3339, req.SendAt)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid send_at RFC3339 timestamp")
+			return
+		}
 	}
 	normalizeMessageTextPayload(req.Payload)
 	// P0-SRV-1: Strict client MsgType allowlist — block control-plane (101..107), service (13), call (10), and unknown types!
@@ -1315,8 +1406,17 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 			if !s.requireFeature(w, r, "allow_send_video") {
 				return
 			}
+			if isRound || strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note")) {
+				if !s.requireFeature(w, r, "allow_video_notes") {
+					return
+				}
+			}
 		case models.MsgTypeSticker:
 			if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+				return
+			}
+		case models.MsgTypeDice:
+			if !s.requireFeature(w, r, "allow_dice_games") {
 				return
 			}
 		case models.MsgTypePoll:
@@ -1328,6 +1428,12 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
+	}
+	if effectID != "" && !s.requireFeature(w, r, "allow_message_effects") {
+		return
+	}
+	if mediaTTL > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
+		return
 	}
 	if req.ChannelType == models.ChannelTypeGroup {
 		if g, gErr := s.store.GetGroup(r.Context(), req.ChannelID); gErr == nil && g != nil {
@@ -1361,12 +1467,41 @@ func (s *Server) handleCreateScheduledMessage(w http.ResponseWriter, r *http.Req
 
 func (s *Server) handleListScheduledMessages(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if !s.checkFeature(r.Context(), claims, "allow_scheduled_messages") {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scheduled_messages": []models.ScheduledMessage{},
+			"scheduled":          []models.ScheduledMessage{},
+		})
+		return
+	}
 	list, err := s.store.ListScheduledMessages(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"scheduled_messages": list})
+	filterChID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	filterChTypeRaw := strings.TrimSpace(r.URL.Query().Get("channel_type"))
+	if filterChID != "" {
+		filterChType := uint8(0)
+		if ct, convErr := strconv.Atoi(filterChTypeRaw); convErr == nil && ct > 0 {
+			filterChType = uint8(ct)
+		}
+		filtered := make([]models.ScheduledMessage, 0, len(list))
+		for _, sm := range list {
+			if sm.ChannelID != filterChID {
+				continue
+			}
+			if filterChType != 0 && sm.ChannelType != filterChType {
+				continue
+			}
+			filtered = append(filtered, sm)
+		}
+		list = filtered
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scheduled_messages": list,
+		"scheduled":          list,
+	})
 }
 
 func (s *Server) handleCancelScheduledMessage(w http.ResponseWriter, r *http.Request) {
@@ -1519,6 +1654,9 @@ func (s *Server) handleUpsertChannelPref(w http.ResponseWriter, r *http.Request)
 		pref.ProtectContent = *req.ProtectContent
 	}
 	if req.ThemeEmoticon != nil {
+		if !s.requireFeature(w, r, "allow_chat_themes") {
+			return
+		}
 		pref.ThemeEmoticon = strings.TrimSpace(*req.ThemeEmoticon)
 	}
 	if req.HistoryTTLSec != nil {

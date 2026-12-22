@@ -46,6 +46,7 @@ import {
   registerOssMediaFallback,
   resolveMediaUrl,
 } from './endpointRouter';
+import { fdbFeatureFlags } from './featureFlags';
 import {
   goGroupIdToTgId,
   goMsgIdToTgNum,
@@ -695,6 +696,11 @@ export function mapGoUserToPrivateChat(
   }
   const peerColorIdx = Math.abs(Number(tgId.slice(-6))) % 7;
   const remark = !isServiceNotice ? ((u as GoUser).contact_remark || (u as GoContact).remark || '') : '';
+  const isProtected = Boolean(
+    (u as GoUser).no_forwards_my_enabled
+    || (u as GoUser).no_forwards_peer_enabled
+    || fdbFeatureFlags.isAllowed('global_protect_content'),
+  );
   return {
     id: tgId,
     type: 'chatTypePrivate',
@@ -702,6 +708,7 @@ export function mapGoUserToPrivateChat(
       ? (u.nickname || '发电报 服务通知')
       : (isSelf ? '收藏夹' : (remark || u.nickname || u.username || u.uid)),
     isVerified: isServiceNotice || (u as GoUser).role === 'super_admin' || (u as GoUser).role === 'admin' ? true : undefined,
+    isProtected: isProtected || undefined,
     usernames: !isServiceNotice && u.username ? [{ username: u.username, isActive: true }] : undefined,
     hasUsername: !isServiceNotice && Boolean(u.username),
     accessHash: tgId,
@@ -1031,6 +1038,21 @@ export function mapGoPollToApiPoll(
   const uniqueVoters = new Set<string>();
   let fallbackSum = 0;
   const resultByOption: NonNullable<ApiPollResults['resultByOption']> = {};
+
+  const correctSet = new Set<string>();
+  const rawCorrectAnswers = (p as any).correct_answers ?? (p as any).correctAnswers;
+  if (Array.isArray(rawCorrectAnswers)) {
+    rawCorrectAnswers.forEach((v: unknown) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        correctSet.add(String(v).trim());
+      }
+    });
+  }
+  const rawCorrectOpt = (p as any).correct_option ?? (p as any).correctOption;
+  if (typeof rawCorrectOpt === 'number' && Number.isFinite(rawCorrectOpt) && rawCorrectOpt >= 0) {
+    correctSet.add(String(rawCorrectOpt));
+  }
+
   const answers = (p.options || []).map((opt) => {
     const key = String(opt.index);
     const voters = opt.voter_uids || [];
@@ -1040,10 +1062,12 @@ export function mapGoPollToApiPoll(
     const count = Math.max(opt.vote_count || 0, voters.length);
     fallbackSum += count;
     const isChosen = Boolean(currentUid && voters.includes(currentUid));
+    const isCorrect = correctSet.has(key);
     resultByOption[key] = {
       option: key,
       votersCount: count,
       isChosen: isChosen ? true : undefined,
+      isCorrect: isCorrect ? true : undefined,
     };
     return {
       option: key,
@@ -1054,6 +1078,16 @@ export function mapGoPollToApiPoll(
   const isClosed = Boolean((p as any).is_closed ?? p.closed);
   const isAnonymous = Boolean((p as any).is_anonymous ?? p.anonymous);
   const isMultiple = Boolean((p as any).allow_multiple ?? p.multi_select);
+  const isQuiz = Boolean((p as any).is_quiz ?? (p as any).quiz ?? correctSet.size > 0);
+  const rawClosePeriod = Number((p as any).close_period ?? (p as any).closePeriod ?? 0);
+  const closePeriod = Number.isFinite(rawClosePeriod) && rawClosePeriod > 0 ? Math.round(rawClosePeriod) : undefined;
+  const rawCloseDate = Number((p as any).close_date ?? (p as any).closeDate ?? 0);
+  const closeDate = Number.isFinite(rawCloseDate) && rawCloseDate > 0
+    ? Math.round(rawCloseDate)
+    : ((p as any).close_at ? isoToUnixSec((p as any).close_at) : undefined);
+  const rawSolution = (p as any).solution;
+  const solution = typeof rawSolution === 'string' && rawSolution.trim() ? rawSolution.trim() : undefined;
+
   const totalVoters = uniqueVoters.size > 0 ? uniqueVoters.size : fallbackSum;
   const recentVoterIds = !isAnonymous && uniqueVoters.size > 0
     ? Array.from(uniqueVoters).slice(0, 3).map((uid) => goUserIdToTgId(uid))
@@ -1069,12 +1103,16 @@ export function mapGoPollToApiPoll(
       isClosed: isClosed ? true : undefined,
       isPublic: isAnonymous ? undefined : true,
       isMultipleChoice: isMultiple ? true : undefined,
+      isQuiz: isQuiz ? true : undefined,
       isCreator: isCreator || undefined,
+      ...(closePeriod ? { closePeriod } : {}),
+      ...(closeDate ? { closeDate } : {}),
     },
     results: {
       totalVoters,
       recentVoterIds,
       resultByOption,
+      ...(solution ? { solution } : {}),
     },
   };
 }
@@ -1423,6 +1461,15 @@ export function mapGoAuditMessageToApiMessage(
     ),
   );
 
+  const hasSpoiler = Boolean(payload.has_spoiler || payload.spoiler);
+  const rawTtlSeconds = Number(payload.ttl_seconds || 0);
+  const mediaTtlSeconds = Number.isFinite(rawTtlSeconds) && rawTtlSeconds > 0 ? Math.round(rawTtlSeconds) : undefined;
+  const isRoundVideo = Boolean(
+    payload.is_round
+    || String(payload.msg_type || '').toLowerCase() === 'video_note'
+    || String(payload.kind || '').toLowerCase() === 'video_note',
+  );
+
   if (msgType === 13) {
     // Standard centered group/channel/DM system notification (channel_create / chat_add_user / screenshot_taken / chat_edit_photo / chat_delete_photo)
     const serviceAction = String(payload.service_action || '').trim();
@@ -1519,7 +1566,7 @@ export function mapGoAuditMessageToApiMessage(
   } else if (msgType === 5 && payload.poll?.poll_id) {
     // Native Interactive Poll
     content.pollId = String(payload.poll.poll_id);
-  } else if ((isGifMessage || msgType === 9) && (mediaUrl || mediaFileId)) {
+  } else if ((isGifMessage || msgType === 9 || isRoundVideo) && (mediaUrl || mediaFileId)) {
     // Animated GIF (transcoded silent MP4 or legacy raw .gif) OR Video / Video Note
     const vidId = isGifMessage ? `fdbgif_${uniqueMediaKey}` : `fdbvid_${uniqueMediaKey}`;
     const isLegacyRawGif = isGifMessage && (
@@ -1548,15 +1595,17 @@ export function mapGoAuditMessageToApiMessage(
       fileName: fileName && fileName !== 'file'
         ? fileName
         : (isGifMessage ? (isLegacyRawGif ? 'animation.gif' : 'animation.mp4') : 'video.mp4'),
-      width: Number(payload.width || (isGifMessage ? 320 : 640)),
-      height: Number(payload.height || (isGifMessage ? 240 : 360)),
+      width: Number(payload.width || (isRoundVideo ? 400 : (isGifMessage ? 320 : 640))),
+      height: Number(payload.height || (isRoundVideo ? 400 : (isGifMessage ? 240 : 360))),
       size: fileSize || 102400,
-      isRound: Boolean(payload.is_round),
+      isRound: isRoundVideo || undefined,
+      isSpoiler: hasSpoiler || undefined,
       isGif: isGifMessage ? true : undefined,
       noSound: isGifMessage ? true : undefined,
       supportsStreaming: !isLegacyRawGif,
       thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
     };
+    if (mediaTtlSeconds) content.ttlSeconds = mediaTtlSeconds;
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 2 && (mediaUrl || mediaFileId)) {
     // Photo (v3.2.0 3-tier pyramid: 0ms micro Base64 -> m 480px -> x 1280px -> orig lossless)
@@ -1587,6 +1636,7 @@ export function mapGoAuditMessageToApiMessage(
       mediaType: 'photo',
       id: photoId,
       date,
+      isSpoiler: hasSpoiler || undefined,
       thumbnail: thumbDataUri ? { dataUri: thumbDataUri, width: 32, height: 32 } : undefined,
       sizes: [
         { type: 'm', width: sizeM.width, height: sizeM.height },
@@ -1594,6 +1644,7 @@ export function mapGoAuditMessageToApiMessage(
       ],
     };
     content.photo = photo;
+    if (mediaTtlSeconds) content.ttlSeconds = mediaTtlSeconds;
     if (rawText) content.text = { text: rawText };
   } else if (msgType === 3 && (mediaUrl || mediaFileId)) {
     // Uncompressed Original File / Document
@@ -1616,6 +1667,7 @@ export function mapGoAuditMessageToApiMessage(
     registerMediaUrl(`document${voiceId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
     registerMediaUrl(`msg${tgChatId}-${tgMsgId}`, mediaUrl, mimeType || 'audio/ogg', origFallbackUrl);
     registerDirectStreamUrl(`document${voiceId}`, mediaUrl);
+    if (mediaTtlSeconds) content.ttlSeconds = mediaTtlSeconds;
     const decodedWaveformBytes = Array.isArray(payload.waveform) && payload.waveform.length > 0
       ? payload.waveform.map((v: unknown) => Math.max(0, Math.min(255, Math.trunc(Number(v) || 0))))
       : (typeof payload.waveform === 'string' && payload.waveform.trim()
@@ -1795,6 +1847,11 @@ export function mapGoAuditMessageToApiMessage(
   }
 
   const isMsgProtected = Boolean(payload.noforwards || (msg as any).noforwards);
+  const rawEffectId = payload.effect_id ?? payload.effectId;
+  const effectId = rawEffectId !== undefined && rawEffectId !== null && String(rawEffectId).trim()
+    ? String(rawEffectId).trim()
+    : undefined;
+  const isSilent = Boolean(payload.is_silent || payload.isSilent);
 
   const apiMessage: ApiMessage = {
     id: tgMsgId,
@@ -1807,6 +1864,8 @@ export function mapGoAuditMessageToApiMessage(
     editDate: msg.is_edited ? date : undefined,
     isProtected: isMsgProtected || undefined,
     isForwardingAllowed: !isMsgProtected,
+    isSilent: isSilent || undefined,
+    effectId,
     viewsCount: msg.views_count || undefined,
     replyInfo,
     groupedId: payload.grouped_id ? String(payload.grouped_id) : undefined,

@@ -618,6 +618,10 @@ export async function dispatchFdbV34Method(
     }
 
     case 'setDefaultHistoryTtl': {
+      if (!fdbFeatureFlags.isAllowed('allow_auto_delete')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用自动删除消息设置', isSlowMode: false } });
+        return { handled: true, value: false };
+      }
       const period = Number(p?.period || 0);
       await fdbClient.apiFetch('/api/v1/account/default-ttl', {
         method: 'PUT',
@@ -704,7 +708,7 @@ export async function dispatchFdbV34Method(
 
     case 'fetchWallpapers': {
       const res = await fdbClient.apiFetch<{ wallpapers?: any[] }>('/api/v1/account/wallpapers').catch(() => ({ wallpapers: [] }));
-      const wallpapers = (res?.wallpapers || []).map((w: any) => {
+      const userWallpapers = (res?.wallpapers || []).map((w: any) => {
         const slug = String(w.slug || `wp_${w.id}`);
         const resolved = resolveMediaUrl(w.url || '');
         if (resolved) {
@@ -722,6 +726,133 @@ export async function dispatchFdbV34Method(
           },
         };
       });
+      const builtinGradientPresets = [
+        // Classic Official-Style Light Gradient Presets
+        {
+          slug: 'fdb_grad_meadow',
+          isDefault: true,
+          isDark: false,
+          settings: {
+            backgroundColor: 0xDBDDBB,
+            secondBackgroundColor: 0x6BA587,
+            thirdBackgroundColor: 0xD5D88D,
+            fourthBackgroundColor: 0x88B884,
+            rotation: 45,
+          },
+        },
+        {
+          slug: 'fdb_grad_arctic',
+          isDefault: true,
+          isDark: false,
+          settings: {
+            backgroundColor: 0xD4E8FF,
+            secondBackgroundColor: 0x7EB4E2,
+            thirdBackgroundColor: 0xB8DCFF,
+            fourthBackgroundColor: 0x5E9CD3,
+            rotation: 45,
+          },
+        },
+        {
+          slug: 'fdb_grad_sunset',
+          isDefault: true,
+          isDark: false,
+          settings: {
+            backgroundColor: 0xFEE1C6,
+            secondBackgroundColor: 0xF59F7F,
+            thirdBackgroundColor: 0xFAD0C4,
+            fourthBackgroundColor: 0xE67E8A,
+            rotation: 135,
+          },
+        },
+        {
+          slug: 'fdb_grad_lavender',
+          isDefault: true,
+          isDark: false,
+          settings: {
+            backgroundColor: 0xE6DCFA,
+            secondBackgroundColor: 0xA895E8,
+            thirdBackgroundColor: 0xD5C8F7,
+            fourthBackgroundColor: 0x8E79D9,
+            rotation: 45,
+          },
+        },
+        {
+          slug: 'fdb_grad_mint_sky',
+          isDefault: true,
+          isDark: false,
+          settings: {
+            backgroundColor: 0xCFEFE7,
+            secondBackgroundColor: 0x6EC4B5,
+            thirdBackgroundColor: 0xA7E3DC,
+            fourthBackgroundColor: 0x4EA8A1,
+            rotation: 90,
+          },
+        },
+        {
+          slug: 'fdb_grad_golden',
+          isDefault: true,
+          isDark: false,
+          settings: {
+            backgroundColor: 0xFBF0C9,
+            secondBackgroundColor: 0xE8BE6B,
+            thirdBackgroundColor: 0xF5DE9B,
+            fourthBackgroundColor: 0xD99E4E,
+            rotation: 135,
+          },
+        },
+        // Classic Official-Style Dark Gradient Presets
+        {
+          slug: 'fdb_grad_midnight_aurora',
+          isDefault: true,
+          isDark: true,
+          settings: {
+            backgroundColor: 0x131B2E,
+            secondBackgroundColor: 0x1E3A5F,
+            thirdBackgroundColor: 0x0F2942,
+            fourthBackgroundColor: 0x264A73,
+            rotation: 45,
+          },
+        },
+        {
+          slug: 'fdb_grad_obsidian_violet',
+          isDefault: true,
+          isDark: true,
+          settings: {
+            backgroundColor: 0x1A132B,
+            secondBackgroundColor: 0x352259,
+            thirdBackgroundColor: 0x231942,
+            fourthBackgroundColor: 0x4A2E7A,
+            rotation: 135,
+          },
+        },
+        {
+          slug: 'fdb_grad_emerald_night',
+          isDefault: true,
+          isDark: true,
+          settings: {
+            backgroundColor: 0x0E1F1C,
+            secondBackgroundColor: 0x1A423A,
+            thirdBackgroundColor: 0x122E29,
+            fourthBackgroundColor: 0x22574C,
+            rotation: 45,
+          },
+        },
+        {
+          slug: 'fdb_grad_crimson_dusk',
+          isDefault: true,
+          isDark: true,
+          settings: {
+            backgroundColor: 0x24131B,
+            secondBackgroundColor: 0x4D2234,
+            thirdBackgroundColor: 0x331826,
+            fourthBackgroundColor: 0x632D42,
+            rotation: 135,
+          },
+        },
+      ];
+      const wallpapers = userWallpapers.length < 4
+        ? [...builtinGradientPresets, ...userWallpapers]
+        : userWallpapers;
       return { handled: true, value: { wallpapers } };
     }
 
@@ -1256,6 +1387,10 @@ export async function dispatchFdbV34Method(
 
     case 'createChalistInvite':
     case 'createChatlistInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用共享文件夹链接功能', isSlowMode: false } });
+        return { handled: true, value: undefined };
+      }
       const peers: ApiChat[] = p?.peers || [];
       const groupIds = peers.map((c) => tgIdToGoGroupId(c.id)).filter(Boolean) as string[];
       if (!groupIds.length) return { handled: true, value: undefined };
@@ -1289,6 +1424,9 @@ export async function dispatchFdbV34Method(
     }
 
     case 'checkChatlistInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
+        return { handled: true, value: undefined };
+      }
       const slug = String(p?.slug || '').replace(/^.*addlist\//, '').trim();
       if (!slug) return { handled: true, value: undefined };
       const res = await fdbClient.apiFetch<{ invite?: any }>(`/api/v1/chatlists/invites/${encodeURIComponent(slug)}`).catch(() => undefined);
@@ -1306,6 +1444,10 @@ export async function dispatchFdbV34Method(
     }
 
     case 'joinChatlistInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用共享文件夹链接功能', isSlowMode: false } });
+        return { handled: true, value: false };
+      }
       const slug = String(p?.slug || '').replace(/^.*addlist\//, '').trim();
       if (!slug) return { handled: true, value: false };
       await fdbClient.apiFetch(`/api/v1/chatlists/invites/${encodeURIComponent(slug)}/join`, { method: 'POST' });
@@ -1313,6 +1455,9 @@ export async function dispatchFdbV34Method(
     }
 
     case 'deleteChatlistInvite': {
+      if (!fdbFeatureFlags.isAllowed('allow_shared_folders')) {
+        return { handled: true, value: false };
+      }
       const slug = String(p?.slug || '').replace(/^.*addlist\//, '').trim();
       if (slug) {
         await fdbClient.apiFetch(`/api/v1/chatlists/invites/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => undefined);
@@ -2105,6 +2250,10 @@ export async function dispatchFdbV34Method(
     }
 
     case 'reportStory': {
+      if (!fdbFeatureFlags.isAllowed('allow_user_reports')) {
+        fdbClient.showToast('管理员已禁用举报功能');
+        return { handled: true, value: undefined };
+      }
       const numId = Number(p?.storyId || 0);
       const goStoryId = (numId > 0 ? numStoryIdToGo(numId) : undefined) || String(p?.storyId || '').trim();
       const rawPeerId = String(p?.peer?.id || p?.peerId || '').trim();
@@ -2220,7 +2369,7 @@ export async function dispatchFdbV34Method(
       }
     }
 
-    // ==================== 11. Multi-Person Group Voice/Video Calls (WebRTC Mesh) ====================
+    // ==================== 11. Multi-Person Group Voice/Video Calls (Unified SFU + WebRTC Mesh Fallback) ====================
     case 'createGroupCall': {
       if (!fdbFeatureFlags.isAllowed('allow_group_call')) {
         return { handled: true, value: undefined };
@@ -2233,7 +2382,7 @@ export async function dispatchFdbV34Method(
       });
       if (!res?.call) return { handled: true, value: undefined };
       const apiCall = mapGoGroupCallToApiGroupCall(res.call, meUid);
-      groupCallMesh.setActiveCallContext(apiCall.id, meUid, goUserIdToTgId(meUid));
+      groupCallMesh.setActiveCallContext(apiCall.id, meUid, goUserIdToTgId(meUid), res.call.group_id || groupId);
       return { handled: true, value: apiCall };
     }
 
@@ -2251,14 +2400,15 @@ export async function dispatchFdbV34Method(
       }
       const callId = String(p?.call?.id || '');
       if (!callId) return { handled: true, value: undefined };
-      const res = await fdbClient.apiFetch<{ call?: any }>(`/api/v1/calls/group/${encodeURIComponent(callId)}/join`, {
+      const res = await fdbClient.apiFetch<{ call?: any; sfu_enabled?: boolean }>(`/api/v1/calls/group/${encodeURIComponent(callId)}/join`, {
         method: 'POST',
         body: JSON.stringify({ is_muted: true, is_video_on: false }),
       }).catch(() => undefined);
       if (!res?.call) return { handled: true, value: undefined };
       const apiCall = mapGoGroupCallToApiGroupCall(res.call, meUid);
-      groupCallMesh.setActiveCallContext(apiCall.id, meUid, goUserIdToTgId(meUid));
-      // Hydrate participants into store and establish WebRTC Mesh peer connections
+      const targetGroupId = String(res.call.group_id || tgIdToGoGroupId(apiCall.chatId || '') || '');
+      groupCallMesh.setActiveCallContext(apiCall.id, meUid, goUserIdToTgId(meUid), targetGroupId);
+      // Hydrate participants into store
       for (const part of res.call.participants || []) {
         if (part.user_uid && !fdbClient.usersByUid.has(part.user_uid)) {
           const stub: GoUser = {
@@ -2273,7 +2423,17 @@ export async function dispatchFdbV34Method(
           fdbClient.emit({ '@type': 'updateUser', id: mappedU.user.id, user: mappedU.user, fullInfo: mappedU.fullInfo });
         }
       }
-      void groupCallMesh.syncParticipants(Object.values(apiCall.participants));
+      const participantList = Object.values(apiCall.participants);
+      const sfuAllowedByServer = res.sfu_enabled !== false && res.call.sfu_enabled !== false;
+      const joinedSfu = sfuAllowedByServer && targetGroupId
+        ? await groupCallMesh.tryJoinSfu(targetGroupId)
+        : false;
+      if (!joinedSfu) {
+        void groupCallMesh.syncParticipants(participantList);
+      } else {
+        // Track participant list for SFU stream-to-peer mapping
+        void groupCallMesh.syncParticipants(participantList);
+      }
       return { handled: true, value: apiCall };
     }
 
@@ -2331,6 +2491,10 @@ export async function dispatchFdbV34Method(
 
     case 'joinGroupCallPresentation':
     case 'leaveGroupCallPresentation': {
+      if (fnName === 'joinGroupCallPresentation' && !fdbFeatureFlags.isAllowed('allow_screen_share')) {
+        fdbClient.emit({ '@type': 'error', error: { message: '管理员已禁用屏幕共享功能', isSlowMode: false } });
+        return { handled: true, value: false };
+      }
       const callId = String(p?.call?.id || '');
       if (callId && meUid) {
         await fdbClient.apiFetch(`/api/v1/calls/group/${encodeURIComponent(callId)}/participants/${encodeURIComponent(meUid)}`, {

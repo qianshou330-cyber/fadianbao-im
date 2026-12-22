@@ -17,6 +17,7 @@ import type { QrEmojiSource, QrLayerSnapshot, QrMediaSource } from './generateQr
 import type { ShareThemeDraft } from './helpers/shareTheme';
 import type { QrThemePanel } from './QrCodeThemeEditor';
 
+import { FDB_PUBLIC_ORIGIN } from '../../../config';
 import { requestMeasure, requestMutation } from '../../../lib/fasterdom/fasterdom';
 import {
   getHasAdminRight, getReactionKey, getStickerMediaHash, isChatChannel, isChatSuperGroup,
@@ -172,7 +173,7 @@ const QrCodeModal = ({
           setContactTokenUrl(rawUrl);
           setContactTokenFailed(false);
         } else if (rawTok) {
-          setContactTokenUrl(`https://aiwl2027.com/contact/${encodeURIComponent(rawTok)}`);
+          setContactTokenUrl(`${FDB_PUBLIC_ORIGIN}/contact/${encodeURIComponent(rawTok)}`);
           setContactTokenFailed(false);
         } else {
           setContactTokenUrl(undefined);
@@ -190,7 +191,7 @@ const QrCodeModal = ({
   }, [modal, peer, username, isSelf]);
 
   const fallbackPhoneUrl = !username && !isLoadingContactToken && canFallbackToPhone
-    ? `https://aiwl2027.com/+${normalizedPhoneForLink}`
+    ? `${FDB_PUBLIC_ORIGIN}/+${normalizedPhoneForLink}`
     : undefined;
   const url = username ? formatUsername(username, true) : (contactTokenUrl || fallbackPhoneUrl);
   const isUnavailable = Boolean(modal) && Boolean(peer) && !username && !isLoadingContactToken && !url

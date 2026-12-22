@@ -62,6 +62,27 @@ export interface FdbFeatureFlags {
   allow_media_download: boolean;
   // v4.6.8 (Round 17)
   enable_screenshot_notify: boolean;
+  // v4.6.17 (Round 26 -> 59 total)
+  allow_voice_transcription: boolean;
+  allow_mini_apps: boolean;
+  allow_message_effects: boolean;
+  allow_scheduled_messages: boolean;
+  allow_video_avatar: boolean;
+  allow_video_notes: boolean;
+  allow_dice_games: boolean;
+  allow_chat_folders: boolean;
+  allow_chat_themes: boolean;
+  allow_qr_login: boolean;
+}
+
+export interface FdbAvailableEffectConfig {
+  id: string;
+  emoticon: string;
+  doc_id?: string | number;
+  sticker_id?: string | number;
+  effect_animation_id?: string | number;
+  effect_sticker_id?: string | number;
+  is_premium?: boolean;
 }
 
 export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
@@ -114,6 +135,16 @@ export const DEFAULT_FDB_FEATURE_FLAGS: FdbFeatureFlags = {
   allow_global_search: true,
   allow_media_download: true,
   enable_screenshot_notify: true,
+  allow_voice_transcription: false,
+  allow_mini_apps: true,
+  allow_message_effects: true,
+  allow_scheduled_messages: true,
+  allow_video_avatar: true,
+  allow_video_notes: true,
+  allow_dice_games: true,
+  allow_chat_folders: true,
+  allow_chat_themes: true,
+  allow_qr_login: true,
 };
 
 // Call & global policy flags are governed explicitly instead of generic admin_bypass_flags.
@@ -122,6 +153,7 @@ const NO_ADMIN_BYPASS_FLAGS = new Set<keyof FdbFeatureFlags>([
   'allow_video_call',
   'allow_group_call',
   'enable_screenshot_notify',
+  'allow_voice_transcription',
 ]);
 
 function normalizeVoiceCallPolicy(raw?: string): VoiceCallPolicy | undefined {
@@ -175,9 +207,16 @@ export interface FdbFeatureSnapshot {
   directUploadChunkBytes: number;
   directUploadConcurrency: number;
   directUploadBaseUrl: string;
+  availableEffects?: FdbAvailableEffectConfig[];
+}
+
+export interface FdbFeatureSyncPayload extends FdbFeatureSnapshot {
+  hasExplicitVoicePolicy?: boolean;
+  serverIsAdmin?: boolean;
 }
 
 type Listener = (snap: FdbFeatureSnapshot) => void;
+type BroadcastHandler = (payload: FdbFeatureSyncPayload) => void;
 
 class FdbFeatureFlagStore {
   private flags: FdbFeatureFlags = { ...DEFAULT_FDB_FEATURE_FLAGS };
@@ -205,7 +244,13 @@ class FdbFeatureFlagStore {
   private directUploadChunkBytes = 4 * 1024 * 1024;
   private directUploadConcurrency = 4;
   private directUploadBaseUrl = '';
+  private availableEffects?: FdbAvailableEffectConfig[];
   private listeners = new Set<Listener>();
+  private broadcastHandler?: BroadcastHandler;
+
+  public setBroadcastHandler(handler?: BroadcastHandler) {
+    this.broadcastHandler = handler;
+  }
 
   public getSnapshot(): FdbFeatureSnapshot {
     return {
@@ -233,7 +278,69 @@ class FdbFeatureFlagStore {
       directUploadChunkBytes: this.directUploadChunkBytes,
       directUploadConcurrency: this.directUploadConcurrency,
       directUploadBaseUrl: this.directUploadBaseUrl,
+      availableEffects: this.availableEffects,
     };
+  }
+
+  public getSyncPayload(): FdbFeatureSyncPayload {
+    return {
+      ...this.getSnapshot(),
+      hasExplicitVoicePolicy: this.hasExplicitVoicePolicy,
+      serverIsAdmin: this.serverIsAdmin,
+    };
+  }
+
+  public getAvailableEffectsConfig(): FdbAvailableEffectConfig[] | undefined {
+    return this.availableEffects;
+  }
+
+  public applySnapshot(
+    snap?: Partial<FdbFeatureSyncPayload>,
+    options?: { fromBroadcast?: boolean },
+  ) {
+    if (!snap || typeof snap !== 'object') return;
+    if (snap.flags && typeof snap.flags === 'object') {
+      this.flags = { ...DEFAULT_FDB_FEATURE_FLAGS, ...this.flags, ...snap.flags };
+    }
+    if (typeof snap.adminBypassFlags === 'boolean') this.adminBypassFlags = snap.adminBypassFlags;
+    if (typeof snap.registrationMode === 'string') this.registrationMode = snap.registrationMode;
+    if (typeof snap.currentRole === 'string') this.currentRole = snap.currentRole;
+    if (snap.serverIsAdmin !== undefined) {
+      this.serverIsAdmin = snap.serverIsAdmin;
+    } else if (typeof snap.isAdmin === 'boolean' && !isAdminRole(this.currentRole)) {
+      this.serverIsAdmin = snap.isAdmin;
+    }
+    if (typeof snap.smsEnabled === 'boolean') this.smsEnabled = snap.smsEnabled;
+    if (typeof snap.smsRegisterRequired === 'boolean') this.smsRegisterRequired = snap.smsRegisterRequired;
+    if (typeof snap.groupMessageRetentionDays === 'number') this.groupMessageRetentionDays = snap.groupMessageRetentionDays;
+    if (typeof snap.privateMessageRetentionDays === 'number') this.privateMessageRetentionDays = snap.privateMessageRetentionDays;
+    if (typeof snap.loginLogoTgsUrl === 'string') this.loginLogoTgsUrl = snap.loginLogoTgsUrl;
+    if (snap.voiceCallPolicy) this.voiceCallPolicy = snap.voiceCallPolicy;
+    if (typeof snap.hasExplicitVoicePolicy === 'boolean') this.hasExplicitVoicePolicy = snap.hasExplicitVoicePolicy;
+    if (typeof snap.allowIncomingAdminCall === 'boolean') this.allowIncomingAdminCall = snap.allowIncomingAdminCall;
+    if (snap.antiRecallMode) this.antiRecallMode = snap.antiRecallMode;
+    if (Array.isArray(snap.mediaCdnUrls)) {
+      const parsedUrls = setMediaCdnUrls(snap.mediaCdnUrls);
+      this.mediaCdnUrls = parsedUrls;
+      this.mediaCdnBaseUrl = parsedUrls[0] || (typeof snap.mediaCdnBaseUrl === 'string' ? setMediaCdnBaseUrl(snap.mediaCdnBaseUrl) : '');
+    } else if (typeof snap.mediaCdnBaseUrl === 'string') {
+      this.mediaCdnBaseUrl = setMediaCdnBaseUrl(snap.mediaCdnBaseUrl);
+      this.mediaCdnUrls = this.mediaCdnBaseUrl ? [this.mediaCdnBaseUrl] : [];
+    }
+    if (typeof snap.storyDailyLimit === 'number') this.storyDailyLimit = snap.storyDailyLimit;
+    if (typeof snap.storyMaxVideoSec === 'number') this.storyMaxVideoSec = snap.storyMaxVideoSec;
+    if (typeof snap.storyArchiveRetentionDays === 'number') this.storyArchiveRetentionDays = snap.storyArchiveRetentionDays;
+    if (typeof snap.storyDefaultNoForwards === 'boolean') this.storyDefaultNoForwards = snap.storyDefaultNoForwards;
+    if (typeof snap.directUploadEnabled === 'boolean') this.directUploadEnabled = snap.directUploadEnabled;
+    if (typeof snap.directUploadMinBytes === 'number') this.directUploadMinBytes = snap.directUploadMinBytes;
+    if (typeof snap.directUploadChunkBytes === 'number') this.directUploadChunkBytes = snap.directUploadChunkBytes;
+    if (typeof snap.directUploadConcurrency === 'number') this.directUploadConcurrency = snap.directUploadConcurrency;
+    if (typeof snap.directUploadBaseUrl === 'string') this.directUploadBaseUrl = normalizeBaseUrl(snap.directUploadBaseUrl);
+    if (Array.isArray(snap.availableEffects)) {
+      this.availableEffects = snap.availableEffects;
+    }
+    setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
+    this.notify(!options?.fromBroadcast);
   }
 
   public getDirectUploadConfig(): {
@@ -361,6 +468,7 @@ class FdbFeatureFlagStore {
     fdb_direct_upload_concurrency?: number;
     direct_upload_base_url?: string;
     fdb_direct_upload_base_url?: string;
+    available_effects?: FdbAvailableEffectConfig[];
   }) {
     if (!settings) return;
     if (settings.registration_mode) {
@@ -472,9 +580,12 @@ class FdbFeatureFlagStore {
     if (typeof settings.enable_screenshot_notify === 'boolean') {
       this.flags = { ...this.flags, enable_screenshot_notify: settings.enable_screenshot_notify };
     }
+    if (Array.isArray(settings.available_effects)) {
+      this.availableEffects = settings.available_effects;
+    }
     // Automatically disable & wipe IndexedDB local cache when high-security anti-leak mode is active!
     setLocalCacheEnabled(!this.isAllowed('global_protect_content'));
-    this.notify();
+    this.notify(true);
   }
 
   public async fetchPublicConfig(baseUrl = getServerBaseUrl()): Promise<void> {
@@ -534,6 +645,7 @@ class FdbFeatureFlagStore {
         fdb_direct_upload_concurrency?: number;
         direct_upload_base_url?: string;
         fdb_direct_upload_base_url?: string;
+        available_effects?: FdbAvailableEffectConfig[];
       } = {
         ...(data?.settings && typeof data.settings === 'object' ? data.settings : {}),
       };
@@ -542,6 +654,9 @@ class FdbFeatureFlagStore {
       }
       if (typeof data?.enable_screenshot_notify === 'boolean') {
         merged.enable_screenshot_notify = data.enable_screenshot_notify;
+      }
+      if (Array.isArray(data?.available_effects)) {
+        merged.available_effects = data.available_effects;
       }
       if (typeof data?.is_admin === 'boolean' && (Boolean(headers.Authorization) || data.is_admin)) {
         merged.is_admin = data.is_admin;
@@ -643,7 +758,7 @@ class FdbFeatureFlagStore {
     };
   }
 
-  private notify() {
+  private notify(shouldBroadcast = true) {
     const snap = this.getSnapshot();
     this.listeners.forEach((fn) => {
       try {
@@ -652,6 +767,13 @@ class FdbFeatureFlagStore {
         // ignore listener errors
       }
     });
+    if (shouldBroadcast && this.broadcastHandler) {
+      try {
+        this.broadcastHandler(this.getSyncPayload());
+      } catch {
+        // ignore broadcast errors
+      }
+    }
   }
 }
 
@@ -674,6 +796,7 @@ export function useFdbFeatureFlags() {
     flags: snap.flags,
     registrationMode: snap.registrationMode,
     adminBypassFlags: snap.adminBypassFlags,
+    currentRole: snap.currentRole,
     isAdmin: snap.isAdmin,
     smsEnabled: snap.smsEnabled,
     smsRegisterRequired: snap.smsRegisterRequired,
@@ -689,6 +812,7 @@ export function useFdbFeatureFlags() {
     storyMaxVideoSec: snap.storyMaxVideoSec,
     storyArchiveRetentionDays: snap.storyArchiveRetentionDays,
     storyDefaultNoForwards: snap.storyDefaultNoForwards,
+    availableEffects: snap.availableEffects,
     isAllowed,
     isEnabled: isAllowed,
     isCurrentUserAdmin,

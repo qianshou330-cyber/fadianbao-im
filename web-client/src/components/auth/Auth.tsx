@@ -79,6 +79,7 @@ const Auth = (_props: StateProps) => {
   const canPasswordRegister = isAllowed('allow_user_register')
     && registrationMode !== 'admin_only'
     && !smsRegisterRequired;
+  const allowQrLogin = isAllowed('allow_qr_login');
   const needsInvite = registrationMode === 'invite_only' || registrationMode === 'sms_and_invite';
 
   // Animated Lottie login logo (Style 3 default + cloud hot-swap via public config)
@@ -510,10 +511,17 @@ const Auth = (_props: StateProps) => {
   };
 
   const switchToQrMode = () => {
+    if (!allowQrLogin) return;
     setAuthMode('qr');
     setErrorMsg('');
     setIsNetError(false);
   };
+
+  useEffect(() => {
+    if (!allowQrLogin && authMode === 'qr') {
+      setAuthMode('sms');
+    }
+  }, [allowQrLogin, authMode]);
 
   const cleanPhonePreview = normalizeCnPhone(phone);
 
@@ -647,15 +655,17 @@ const Auth = (_props: StateProps) => {
               >
                 使用账号密码登录
               </button>
-              <button
-                type="button"
-                className="FdbAuth__linkBtn"
-                onClick={switchToQrMode}
-                disabled={isSendingSms || isSubmitting}
-                data-testid="auth-switch-qr"
-              >
-                扫码登录
-              </button>
+              {allowQrLogin && (
+                <button
+                  type="button"
+                  className="FdbAuth__linkBtn"
+                  onClick={switchToQrMode}
+                  disabled={isSendingSms || isSubmitting}
+                  data-testid="auth-switch-qr"
+                >
+                  扫码登录
+                </button>
+              )}
             </div>
           </form>
         )}
@@ -914,20 +924,22 @@ const Auth = (_props: StateProps) => {
               >
                 使用手机号验证码登录
               </button>
-              <button
-                type="button"
-                className="FdbAuth__linkBtn"
-                onClick={switchToQrMode}
-                disabled={isSubmitting}
-                data-testid="auth-switch-qr"
-              >
-                扫码登录
-              </button>
+              {allowQrLogin && (
+                <button
+                  type="button"
+                  className="FdbAuth__linkBtn"
+                  onClick={switchToQrMode}
+                  disabled={isSubmitting}
+                  data-testid="auth-switch-qr"
+                >
+                  扫码登录
+                </button>
+              )}
             </div>
           </form>
         )}
 
-        {authMode === 'qr' && (
+        {allowQrLogin && authMode === 'qr' && (
           <div className="FdbAuth__qrPanel" data-testid="auth-qr-panel">
             <div className="FdbAuth__qrBox">
               <div ref={qrCanvasRef} className="FdbAuth__qrCanvas" />

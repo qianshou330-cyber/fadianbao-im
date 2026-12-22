@@ -100,9 +100,19 @@ const ReactionSelector = ({
 
     const filteredReactions: RenderableReactions = reactions?.map((reaction) => {
       const isCustomReaction = reaction.type === 'custom';
-      const availableReaction = allAvailableReactions?.find((r) => isSameReaction(r.reaction, reaction));
+      const availableReaction = allAvailableReactions?.find((r) => (
+        isSameReaction(r.reaction, reaction)
+        || (
+          reaction.type === 'emoji'
+          && r.reaction.type === 'emoji'
+          && r.reaction.emoticon.replace(/\uFE0F/g, '') === reaction.emoticon.replace(/\uFE0F/g, '')
+        )
+      ));
 
-      if (isForEffects) return availableReaction;
+      if (isForEffects) {
+        if (availableReaction) return availableReaction;
+        return reaction.type === 'emoji' ? { reaction, title: reaction.emoticon } : undefined;
+      }
 
       if ((!isCustomReaction && !availableReaction) || availableReaction?.isInactive) return undefined;
 

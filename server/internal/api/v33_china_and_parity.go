@@ -1027,6 +1027,9 @@ func (s *Server) handleAddProfilePhoto(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if strings.TrimSpace(req.VideoFileID) != "" || strings.TrimSpace(req.AvatarVideoURL) != "" {
+		if !s.requireFeature(w, r, "allow_video_avatar") {
+			return
+		}
 		vidMF, code, msg := s.authorizeMediaRef(r.Context(), claims, req.VideoFileID, req.AvatarVideoURL)
 		if code != 0 {
 			writeErr(w, code, msg)
@@ -2242,6 +2245,9 @@ func (s *Server) TranscribeMessageByID(ctx context.Context, msgID string) (strin
 }
 
 func (s *Server) handleTranscribeMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_voice_transcription") {
+		return
+	}
 	claims := getClaims(r.Context())
 	if claims != nil && !models.IsAdminRole(claims.Role) {
 		if !allowSlidingWindowRate(&s.transcribeRateMu, &s.transcribeRateMap, claims.UID, 20, time.Minute) {
@@ -2345,6 +2351,11 @@ func (s *Server) handleSetChannelTheme(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ChannelID) == "" {
 		writeErr(w, http.StatusBadRequest, "channel_id is required")
 		return
+	}
+	if req.ThemeEmoticon != nil {
+		if !s.requireFeature(w, r, "allow_chat_themes") {
+			return
+		}
 	}
 	if req.ChannelType != models.ChannelTypeGroup {
 		req.ChannelType = models.ChannelTypePerson

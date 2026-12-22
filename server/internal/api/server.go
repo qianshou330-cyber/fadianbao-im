@@ -25,6 +25,7 @@ import (
 
 	"fadianbao/server/internal/config"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/sfu"
 	"fadianbao/server/internal/store"
 	"fadianbao/server/internal/wshub"
 	"fadianbao/server/internal/wukong"
@@ -136,6 +137,8 @@ type Server struct {
 	miniAppProxyTicketUsed map[string]time.Time
 	ossDeadMu              sync.Mutex
 	ossDeadQuarantine      map[string]time.Time
+	sfuMu                  sync.RWMutex
+	sfuClient              *sfu.Client
 }
 
 func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server {
@@ -182,6 +185,7 @@ func NewServer(cfg config.Config, st store.Store, msg wukong.Messenger) *Server 
 		broadcastActiveByUser:  make(map[string]int),
 		miniAppProxyTicketUsed: make(map[string]time.Time),
 		ossDeadQuarantine:      make(map[string]time.Time),
+		sfuClient:              sfu.NewClientFromEnv(),
 	}
 	s.sms.configureSSRFTransport(s.proxyDialContext, s.allowLocalProxyTargetsForTest.Load)
 	hub.SetPresenceFilter(func(viewerUID, targetUID string) bool {
@@ -863,11 +867,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 	if optClaims, ok := s.parseOptionalMediaClaims(r); ok && optClaims != nil {
 		viewerRole = optClaims.Role
 	}
-	effectiveFeatures := settings.Features
-	effectiveFeatures.VoiceCallPolicy = policy
-	effectiveFeatures.AllowVoiceCall = models.CanInitiateVoiceCall(settings, viewerRole)
-	effectiveFeatures.AntiRecallMode = antiRecallMode
-	effectiveFeatures.EnableScreenshotNotify = enableScreenshotNotify
+	effectiveFeatures := models.EffectiveFeatureFlagsForRole(settings, viewerRole)
 	pubSettings.Features = effectiveFeatures
 
 	directOSSUploadEnabled := models.EffectiveDirectOSSUploadEnabled(settings)
@@ -911,6 +911,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"vapid_public_key":               s.ensureVAPIDPublicKey(r.Context()),
 		"login_logo_tgs_url":             resolvedLogoURL,
 		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(r.Context(), s.store),
+		"available_effects":              models.BuiltinMessageEffectsIfEnabled(effectiveFeatures.AllowMessageEffects),
 	})
 }
 
@@ -1932,12 +1933,20 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := getClaims(r.Context())
 	var req struct {
-		MessageID   string         `json:"message_id"`
-		ChannelID   string         `json:"channel_id"`
-		ChannelType uint8          `json:"channel_type"`
-		TopicID     string         `json:"topic_id"`
-		TTLSec      int            `json:"ttl_sec"`
-		Payload     map[string]any `json:"payload"`
+		MessageID          string          `json:"message_id"`
+		ChannelID          string          `json:"channel_id"`
+		ChannelType        uint8           `json:"channel_type"`
+		TopicID            string          `json:"topic_id"`
+		TTLSec             int             `json:"ttl_sec"`
+		TTLSeconds         int             `json:"ttl_seconds"`
+		IsRound            bool            `json:"is_round"`
+		HasSpoiler         bool            `json:"has_spoiler"`
+		EffectID           json.RawMessage `json:"effect_id"`
+		IsSilent           bool            `json:"is_silent"`
+		Silent             bool            `json:"silent"`
+		ScheduleWhenOnline bool            `json:"schedule_when_online"`
+		ScheduleDate       int64           `json:"schedule_date"`
+		Payload            map[string]any  `json:"payload"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONActionBodySize)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1946,6 +1955,19 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if req.ChannelID == "" || req.Payload == nil {
 		writeErr(w, http.StatusBadRequest, "channel_id and payload required")
 		return
+	}
+	isRound, isSilent, mediaTTL, effectID, schedWhenOnline := normalizeParityMessagePayload(
+		req.Payload,
+		req.IsRound,
+		req.HasSpoiler,
+		req.IsSilent || req.Silent,
+		req.TTLSeconds,
+		parseEffectIDRaw(req.EffectID),
+		req.ScheduleWhenOnline,
+	)
+	schedDate := req.ScheduleDate
+	if schedDate <= 0 {
+		schedDate = int64(intFromAny(req.Payload["schedule_date"]))
 	}
 	// P0-2: Always normalize legacy "content"/"caption" into canonical "text" so Windows/Android/iOS MTProto never see blank bubbles.
 	normalizeMessageTextPayload(req.Payload)
@@ -2067,8 +2089,17 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			if !s.requireFeature(w, r, "allow_send_video") {
 				return
 			}
+			if isRound || strings.EqualFold(strings.TrimSpace(payloadKind), "video_note") || (attachedMF != nil && strings.EqualFold(attachedMF.Kind, "video_note")) {
+				if !s.requireFeature(w, r, "allow_video_notes") {
+					return
+				}
+			}
 		case models.MsgTypeSticker:
 			if !s.requireFeature(w, r, "allow_stickers_and_gif") {
+				return
+			}
+		case models.MsgTypeDice:
+			if !s.requireFeature(w, r, "allow_dice_games") {
 				return
 			}
 		case models.MsgTypePoll:
@@ -2081,7 +2112,13 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if req.TTLSec > 0 && !s.requireFeature(w, r, "allow_auto_delete") {
+	if effectID != "" && !s.requireFeature(w, r, "allow_message_effects") {
+		return
+	}
+	if (req.TTLSec > 0 || mediaTTL > 0) && !s.requireFeature(w, r, "allow_auto_delete") {
+		return
+	}
+	if (schedWhenOnline || schedDate > time.Now().Unix()) && !s.requireFeature(w, r, "allow_scheduled_messages") {
 		return
 	}
 
@@ -2099,6 +2136,48 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			// Zero 50k member scan: Hub already tracks onlineGroupMembers on WS connect!
 		}
 	}
+
+	// Handle explicit schedule_date or schedule_when_online cleanly.
+	if schedDate > time.Now().Unix() || (schedWhenOnline && req.ChannelType == models.ChannelTypePerson && req.ChannelID != claims.UID && !s.isUserCurrentlyOnline(req.ChannelID)) {
+		realNickname := ""
+		if u, err := s.store.GetUserByUID(r.Context(), claims.UID); err == nil && u != nil {
+			realNickname = u.Nickname
+		}
+		sanitizeClientMessagePayload(req.Payload, realNickname)
+		req.Payload["from_uid"] = claims.UID
+		if req.TopicID != "" {
+			req.Payload["topic_id"] = req.TopicID
+		}
+		sendAt := time.Now().UTC().Add(7 * 24 * time.Hour)
+		if schedDate > time.Now().Unix() {
+			sendAt = time.Unix(schedDate, 0).UTC()
+		}
+		rawSched, _ := json.Marshal(req.Payload)
+		sm := &models.ScheduledMessage{
+			ID:          "sch_" + randomHex(6),
+			OwnerUID:    claims.UID,
+			ChannelID:   req.ChannelID,
+			ChannelType: req.ChannelType,
+			PayloadJSON: string(rawSched),
+			SendAt:      sendAt,
+			Status:      "pending",
+		}
+		if err := s.store.CreateScheduledMessage(r.Context(), sm); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scheduled":            sm,
+			"schedule_when_online": schedWhenOnline,
+			"deferred":             true,
+		})
+		return
+	}
+	if schedWhenOnline {
+		// Peer is already online (or self/group chat): deliver immediately and clear pending marker.
+		delete(req.Payload, "schedule_when_online")
+	}
+	_ = isSilent
 	expectedAuditKey := auditChannelKey(claims.UID, req.ChannelID, req.ChannelType)
 	if req.MessageID == "" {
 		req.MessageID = uuid.NewString()
@@ -2323,8 +2402,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if s.ShouldRedactPushPreview(r.Context(), claims.UID, req.ChannelID, req.ChannelType, req.Payload) {
 		previewText = "您有一条新消息"
 	}
-	s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, fromName, previewText)
-	s.NotifyMessageAPNs(r.Context(), claims.UID, req.ChannelID, req.ChannelType, audit.TGMsgID, fromName, previewText)
+	if !isSilent {
+		s.NotifyWebPushMessage(r.Context(), claims.UID, req.ChannelID, req.ChannelType, fromName, previewText)
+		s.NotifyMessageAPNs(r.Context(), claims.UID, req.ChannelID, req.ChannelType, audit.TGMsgID, fromName, previewText)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message":   audit,
@@ -3008,15 +3089,25 @@ func normalizeTopicAliasesREST(topicID string) []string {
 
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if !s.checkFeature(r.Context(), claims, "allow_chat_folders") {
+		writeJSON(w, http.StatusOK, map[string]any{"folders": []models.Folder{}})
+		return
+	}
 	folders, err := s.store.ListFolders(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range folders {
+		folders[i].FiltersJSON = folders[i].FilterJSON
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
 }
 
 func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_chat_folders") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		Name      string              `json:"name"`
@@ -3024,6 +3115,7 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		IconName  string              `json:"icon_name"`
 		SortOrder int                 `json:"sort_order"`
 		Items     []models.FolderItem `json:"items"`
+		folderFilterParityInput
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -3033,20 +3125,27 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "分组名称不能为空")
 		return
 	}
+	filterJSON, emo, _ := mergeFolderFiltersJSON("", req.folderFilterParityInput)
 	if req.ColorHex == "" {
 		req.ColorHex = "#16A34A"
 	}
 	if req.IconName == "" {
-		req.IconName = "folder"
+		if emo != "" {
+			req.IconName = emo
+		} else {
+			req.IconName = "folder"
+		}
 	}
 	f := &models.Folder{
-		ID:        "fld_" + randomHex(6),
-		OwnerUID:  claims.UID,
-		Name:      strings.TrimSpace(req.Name),
-		ColorHex:  req.ColorHex,
-		IconName:  req.IconName,
-		SortOrder: req.SortOrder,
-		Items:     req.Items,
+		ID:          "fld_" + randomHex(6),
+		OwnerUID:    claims.UID,
+		Name:        strings.TrimSpace(req.Name),
+		ColorHex:    req.ColorHex,
+		IconName:    req.IconName,
+		SortOrder:   req.SortOrder,
+		FilterJSON:  filterJSON,
+		FiltersJSON: filterJSON,
+		Items:       req.Items,
 	}
 	if err := s.store.CreateFolder(r.Context(), f); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -3059,26 +3158,90 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateFolder(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_chat_folders") {
+		return
+	}
 	claims := getClaims(r.Context())
 	folderID := chi.URLParam(r, "folderID")
 	var req struct {
-		Name      string `json:"name"`
-		ColorHex  string `json:"color_hex"`
-		IconName  string `json:"icon_name"`
-		SortOrder int    `json:"sort_order"`
+		Name      *string              `json:"name"`
+		ColorHex  *string              `json:"color_hex"`
+		IconName  *string              `json:"icon_name"`
+		SortOrder *int                 `json:"sort_order"`
+		Items     *[]models.FolderItem `json:"items"`
+		folderFilterParityInput
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if err := s.store.UpdateFolder(r.Context(), claims.UID, folderID, req.Name, req.ColorHex, req.IconName, req.SortOrder); err != nil {
+	folders, err := s.store.ListFolders(r.Context(), claims.UID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var existing *models.Folder
+	for i := range folders {
+		if folders[i].ID == folderID {
+			cp := folders[i]
+			existing = &cp
+			break
+		}
+	}
+	if existing == nil {
+		writeErr(w, http.StatusNotFound, store.ErrNotFound.Error())
+		return
+	}
+	name := existing.Name
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		name = strings.TrimSpace(*req.Name)
+	}
+	colorHex := existing.ColorHex
+	if req.ColorHex != nil && strings.TrimSpace(*req.ColorHex) != "" {
+		colorHex = strings.TrimSpace(*req.ColorHex)
+	}
+	iconName := existing.IconName
+	if req.IconName != nil {
+		iconName = strings.TrimSpace(*req.IconName)
+	}
+	sortOrder := existing.SortOrder
+	if req.SortOrder != nil {
+		sortOrder = *req.SortOrder
+	}
+	filterJSON, emo, hasFilterChange := mergeFolderFiltersJSON(existing.FilterJSON, req.folderFilterParityInput)
+	if req.IconName == nil && emo != "" {
+		iconName = emo
+	}
+	if err := s.store.UpdateFolder(r.Context(), claims.UID, folderID, name, colorHex, iconName, sortOrder); err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "updated"})
+	if hasFilterChange {
+		if err := s.store.UpdateFolderFilterJSON(r.Context(), claims.UID, folderID, filterJSON); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if req.Items != nil {
+		if err := s.store.SetFolderItems(r.Context(), claims.UID, folderID, *req.Items); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		existing.Items = *req.Items
+	}
+	existing.Name = name
+	existing.ColorHex = colorHex
+	existing.IconName = iconName
+	existing.SortOrder = sortOrder
+	existing.FilterJSON = filterJSON
+	existing.FiltersJSON = filterJSON
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "folder": existing})
 }
 
 func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_chat_folders") {
+		return
+	}
 	claims := getClaims(r.Context())
 	folderID := chi.URLParam(r, "folderID")
 	if err := s.store.DeleteFolder(r.Context(), claims.UID, folderID); err != nil {
@@ -3089,6 +3252,9 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetFolderItems(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_chat_folders") {
+		return
+	}
 	claims := getClaims(r.Context())
 	folderID := chi.URLParam(r, "folderID")
 	var req struct {
@@ -3754,6 +3920,10 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		kindLower = "gif"
 	}
 	isVideoAvatarUpload := kindLower == "avatar" && (strings.HasPrefix(mimeLower, "video/") || ext == ".mp4" || ext == ".mov" || ext == ".webm" || ext == ".m4v")
+	if isVideoAvatarUpload && !s.requireFeature(w, r, "allow_video_avatar") {
+		cleanupTmp()
+		return
+	}
 	hasCustomAvatarCrop := formVal("start_sec") != "" || formVal("end_sec") != "" || formVal("cover_sec") != "" ||
 		formVal("crop_x") != "" || formVal("crop_y") != "" || formVal("crop_w") != "" || formVal("crop_h") != ""
 
@@ -4817,11 +4987,15 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		cur.RegistrationMode = *patch.RegistrationMode
 	}
 	antiRecallModeExplicit := false
+	antiRecallModeSetToAllowNormal := false
 	if patch.AntiRecallMode != nil && strings.TrimSpace(*patch.AntiRecallMode) != "" {
 		normMode := models.NormalizeAntiRecallMode(*patch.AntiRecallMode)
 		cur.AntiRecallMode = normMode
 		cur.Features.AntiRecallMode = normMode
 		antiRecallModeExplicit = true
+		if normMode == models.AntiRecallModeAllowNormal {
+			antiRecallModeSetToAllowNormal = true
+		}
 		if patch.AntiRecallPolicy == nil {
 			if normMode == models.AntiRecallModeAllowNormal {
 				cur.AntiRecallPolicy = models.PolicyDisabled
@@ -4836,6 +5010,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			if strings.EqualFold(cur.AntiRecallPolicy, models.PolicyDisabled) {
 				cur.AntiRecallMode = models.AntiRecallModeAllowNormal
 				cur.Features.AntiRecallMode = models.AntiRecallModeAllowNormal
+				antiRecallModeSetToAllowNormal = true
 			} else if cur.AntiRecallMode == models.AntiRecallModeAllowNormal {
 				cur.AntiRecallMode = models.AntiRecallModeKeepWithNotice
 				cur.Features.AntiRecallMode = models.AntiRecallModeKeepWithNotice
@@ -4972,6 +5147,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		cur.Features.AllowVoiceCall = norm == models.VoiceCallPolicyAllUsers
 		policyExplicit = true
 	}
+	allowRecallExplicitFalse := false
 	if len(patch.Features) > 0 && string(patch.Features) != "null" {
 		mergedFeat := cur.Features
 		if err := json.Unmarshal(patch.Features, &mergedFeat); err != nil {
@@ -4980,6 +5156,12 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		}
 		var featKeys map[string]json.RawMessage
 		_ = json.Unmarshal(patch.Features, &featKeys)
+		if rawARecall, hasARecall := featKeys["allow_message_recall"]; hasARecall {
+			var explicitRecall bool
+			if err := json.Unmarshal(rawARecall, &explicitRecall); err == nil && !explicitRecall {
+				allowRecallExplicitFalse = true
+			}
+		}
 		if !policyExplicit {
 			if rawPol, hasPol := featKeys["voice_call_policy"]; hasPol && len(rawPol) > 0 && string(rawPol) != `""` && string(rawPol) != "null" {
 				norm := models.NormalizeVoiceCallPolicy(mergedFeat.VoiceCallPolicy)
@@ -5007,6 +5189,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				normMode := models.NormalizeAntiRecallMode(mergedFeat.AntiRecallMode)
 				cur.AntiRecallMode = normMode
 				mergedFeat.AntiRecallMode = normMode
+				if normMode == models.AntiRecallModeAllowNormal {
+					antiRecallModeSetToAllowNormal = true
+				}
 				if patch.AntiRecallPolicy == nil {
 					if normMode == models.AntiRecallModeAllowNormal {
 						cur.AntiRecallPolicy = models.PolicyDisabled
@@ -5029,6 +5214,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			mergedFeat.EnableScreenshotNotify = models.EffectiveEnableScreenshotNotify(cur)
 		}
 		cur.Features = mergedFeat
+	}
+	// Round 26: When anti_recall_mode is explicitly switched back to allow_normal and
+	// allow_message_recall was not explicitly set to false in the same request, automatically
+	// restore AllowMessageRecall=true so admins are never locked out of normal recall after
+	// applying batch-disable presets.
+	if antiRecallModeSetToAllowNormal && !allowRecallExplicitFalse {
+		cur.Features.AllowMessageRecall = true
 	}
 	// Ensure anti_recall_policy is never left "disabled" when anti_recall_mode != allow_normal.
 	if models.EffectiveAntiRecallMode(cur) != models.AntiRecallModeAllowNormal &&

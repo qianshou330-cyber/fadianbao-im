@@ -79,6 +79,13 @@ func (g *Gateway) visibleMiniAppsForUser(ctx context.Context, me *models.User) [
 	if g.store == nil {
 		return nil
 	}
+	if me != nil {
+		if !g.isFeatureAllowed(ctx, me, "allow_mini_apps") {
+			return nil
+		}
+	} else if sys, sErr := g.store.GetSettings(ctx); sErr == nil && !sys.Features.AllowMiniApps {
+		return nil
+	}
 	apps, err := g.store.ListMiniApps(ctx, false)
 	if err != nil || len(apps) == 0 {
 		return nil
@@ -446,6 +453,9 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
 		var req tg.MessagesGetAttachMenuBotRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -464,6 +474,9 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesRequestSimpleWebViewRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -492,6 +505,9 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
 		var req tg.MessagesRequestWebViewRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -506,6 +522,9 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesRequestMainWebViewRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -522,6 +541,9 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
+		}
 		var req tg.MessagesRequestAppWebViewRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -533,8 +555,12 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		return g.buildWebViewResult(app, false), true, nil
 
 	case tg.MessagesToggleBotInAttachMenuRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesToggleBotInAttachMenuRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -546,6 +572,9 @@ func (g *Gateway) handleMiniAppsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_mini_apps") {
+			return nil, true, tgerr.New(403, "MINI_APPS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesGetBotAppRequest
 		if err := req.Decode(r.buf); err != nil {

@@ -640,10 +640,12 @@ const Composer = ({
   const { emojiSet, members: groupChatMembers, botCommands: chatBotCommands } = chatFullInfo || {};
   const chatEmojiSetId = emojiSet?.id;
 
-  const isEphemeralReply = draft?.replyInfo?.type === 'ephemeral';
-  const canSchedule = !paidMessagesStars && !isPaidMessagesStarsUnknown && !isMonoforum && !isEphemeralReply;
-
   const fdbFlags = useFdbFeatureFlags();
+  const effectiveAreEffectsSupported = Boolean(areEffectsSupported && fdbFlags.isAllowed('allow_message_effects'));
+  const isEphemeralReply = draft?.replyInfo?.type === 'ephemeral';
+  const canSchedule = !paidMessagesStars && !isPaidMessagesStarsUnknown && !isMonoforum && !isEphemeralReply
+    && fdbFlags.isAllowed('allow_scheduled_messages');
+
   const {
     canSendStickers, canSendGifs, canAttachMedia, canAttachPolls, canAttachEmbedLinks, canAttachToDoLists,
     canSendVoices, canSendRoundVideos, canSendPlainText, canSendAudios, canSendVideos, canSendPhotos, canSendDocuments,
@@ -664,7 +666,9 @@ const Composer = ({
       const allowVideos = fdbFlags.isAllowed('allow_send_video');
       const allowFiles = fdbFlags.isAllowed('allow_send_file');
       const allowVoices = fdbFlags.isAllowed('allow_send_voice');
+      const allowVideoNotes = fdbFlags.isAllowed('allow_video_notes');
       const allowPolls = fdbFlags.isAllowed('allow_create_poll');
+      const allowToDoLists = fdbFlags.isAllowed('allow_todo_lists');
       const allowLinks = fdbFlags.isAllowed('allow_link_preview');
       return {
         ...base,
@@ -674,15 +678,17 @@ const Composer = ({
         canSendVideos: base.canSendVideos && allowVideos,
         canSendDocuments: base.canSendDocuments && allowFiles,
         canSendVoices: base.canSendVoices && allowVoices,
-        canSendRoundVideos: base.canSendRoundVideos && allowVideos,
+        canSendRoundVideos: base.canSendRoundVideos && allowVideos && allowVideoNotes,
         canAttachPolls: base.canAttachPolls && allowPolls,
+        canAttachToDoLists: base.canAttachToDoLists && allowToDoLists,
         canAttachEmbedLinks: base.canAttachEmbedLinks && allowLinks,
-        canAttachMedia: base.canAttachMedia && (allowPhotos || allowVideos || allowFiles || allowVoices || allowPolls),
+        canAttachMedia: base.canAttachMedia
+          && (allowPhotos || allowVideos || allowFiles || allowVoices || allowPolls || allowToDoLists),
       };
     },
     [
       chat, chatFullInfo, isChatWithBot, isChatWithSelf, isInStoryViewer, paidMessagesStars, isPaidMessagesStarsUnknown,
-      isInScheduledList, isEphemeralReply, fdbFlags.flags, fdbFlags.adminBypassFlags,
+      isInScheduledList, isEphemeralReply, fdbFlags.flags, fdbFlags.adminBypassFlags, fdbFlags.isAdmin, fdbFlags.currentRole,
     ],
   );
 
@@ -3244,7 +3250,7 @@ const Composer = ({
   const withBotCommands = isChatWithBot && botMenuButton?.type === 'commands' && !editingMessage
     && botCommands !== false && !activeRecording;
 
-  const effectEmoji = areEffectsSupported && effect?.emoticon;
+  const effectEmoji = effectiveAreEffectsSupported && effect?.emoticon;
 
   const canExpandRichInput = isInMessageList && !isRichInputExpansionActive && !isEditingMedia;
   const canOpenRichInput = shouldShowRichInputButton && isInMessageList && !hasAttachments && !isRichInputExpanded
@@ -3806,7 +3812,7 @@ const Composer = ({
           {renderText(effectEmoji)}
         </span>
       )}
-      {effect && canPlayEffect && (
+      {effectiveAreEffectsSupported && effect && canPlayEffect && (
         <MessageEffect
           shouldPlay={shouldPlayEffect}
           effect={effect}
@@ -3829,8 +3835,8 @@ const Composer = ({
           onCloseAnimationEnd={handleContextMenuHide}
           isSavedMessages={isChatWithSelf}
           chatId={chatId}
-          withEffects={areEffectsSupported}
-          hasCurrentEffect={Boolean(effect)}
+          withEffects={effectiveAreEffectsSupported}
+          hasCurrentEffect={Boolean(effectiveAreEffectsSupported && effect)}
           effectReactions={effectReactions}
           allAvailableReactions={availableReactions}
           onToggleReaction={handleToggleEffectReaction}

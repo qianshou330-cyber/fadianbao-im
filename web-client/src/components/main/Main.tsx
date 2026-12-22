@@ -11,6 +11,7 @@ import { getActions, getGlobal, withGlobal } from '../../global';
 import type { ApiChatFolder, ApiLimitTypeWithModal, ApiStarGiftAuctionState, ApiUser } from '../../api/types';
 import type { TabState } from '../../global/types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { BASE_EMOJI_KEYWORD_LANG, DEBUG, FOLDERS_POSITION_LEFT } from '../../config';
 import { requestNextMutation } from '../../lib/fasterdom/fasterdom';
 import {
@@ -291,6 +292,8 @@ const Main = ({
   }
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const effectiveFoldersSidebarShown = Boolean(isFoldersSidebarShown && fdbFlags.isAllowed('allow_chat_folders'));
 
   // Preload Calls bundle to initialize sounds for iOS
   useTimeout(() => {
@@ -596,7 +599,7 @@ const Main = ({
     isNarrowMessageList && 'narrow-message-list',
     shouldSkipHistoryAnimations && 'history-animation-disabled',
     isFullscreen && 'is-fullscreen',
-    isFoldersSidebarShown && 'folders-sidebar-visible',
+    effectiveFoldersSidebarShown && 'folders-sidebar-visible',
   );
 
   const handleBlur = useLastCallback(() => {
@@ -661,8 +664,8 @@ const Main = ({
       {IS_TAURI && IS_MAC_OS && (
         <div className="tauri-drag-region" data-tauri-drag-region />
       )}
-      <FoldersSidebar isMobile={isMobile} isActive={isFoldersSidebarShown} />
-      <LeftColumn ref={leftColumnRef} isFoldersSidebarShown={isFoldersSidebarShown} />
+      <FoldersSidebar isMobile={isMobile} isActive={effectiveFoldersSidebarShown} />
+      <LeftColumn ref={leftColumnRef} isFoldersSidebarShown={effectiveFoldersSidebarShown} />
       <MiddleColumn
         leftColumnRef={leftColumnRef}
         isMobile={isMobile}

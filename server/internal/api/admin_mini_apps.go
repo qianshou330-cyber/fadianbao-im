@@ -242,24 +242,46 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 	}
 	pubSettings := redactedSettings(updated)
 	pubSettings.SMSEnabled = resolveSMSConfig(updated, s.cfg).Enabled
+	policy := models.EffectiveVoiceCallPolicy(updated)
+	pubSettings.VoiceCallPolicy = policy
+	antiRecallMode := models.EffectiveAntiRecallMode(updated)
+	pubSettings.AntiRecallMode = antiRecallMode
 	cdnBase, cdnURLs, directOSS := s.EffectiveMediaCDNConfig(ctx)
 	if cdnURLs == nil {
 		cdnURLs = []string{}
 	}
 	resolvedLogo := s.resolveBrandingURL(ctx, updated.LoginLogoTgsURL)
 	pubSettings.LoginLogoTgsURL = resolvedLogo
+	pubSettings.MediaCDNURLs = cdnURLs
+	pubSettings.MediaCDNDirectOSSEnabled = directOSS
 	pubSettings.StoryDailyLimit = models.EffectiveStoryDailyLimit(updated)
 	pubSettings.StoryMaxVideoSec = models.EffectiveStoryMaxVideoSec(updated)
 	pubSettings.StoryArchiveRetentionDays = models.EffectiveStoryArchiveRetentionDays(updated)
 	pubSettings.StoryDefaultNoForwards = updated.StoryDefaultNoForwards
 	enableScreenshotNotify := models.EffectiveEnableScreenshotNotify(updated)
 	pubSettings.EnableScreenshotNotify = &enableScreenshotNotify
-	effectiveFeatures := updated.Features
-	effectiveFeatures.EnableScreenshotNotify = enableScreenshotNotify
-	pubSettings.Features = effectiveFeatures
+
+	memberFeatures := models.EffectiveFeatureFlagsForRole(updated, models.RoleMember)
+	adminFeatures := models.EffectiveFeatureFlagsForRole(updated, models.RoleAdmin)
+	pubSettings.Features = memberFeatures
+
+	directOSSUploadEnabled := models.EffectiveDirectOSSUploadEnabled(updated) && s.MediaObjectStore() != nil
+	ossUploadAccelerated := isOSSUploadEndpointAccelerated(strings.TrimSpace(updated.OSSUploadEndpoint))
+	allowIncomingAdminCall := models.CanReceiveAdminVoiceCall(updated)
+
 	payload, _ := json.Marshal(map[string]any{
 		"settings":                       pubSettings,
-		"features":                       effectiveFeatures,
+		"features":                       memberFeatures,
+		"effective_member_features":      memberFeatures,
+		"effective_admin_features":       adminFeatures,
+		"voice_call_policy":              policy,
+		"allow_voice_call":               memberFeatures.AllowVoiceCall,
+		"admin_allow_voice_call":         adminFeatures.AllowVoiceCall,
+		"allow_incoming_admin_call":      allowIncomingAdminCall,
+		"anti_recall_mode":               antiRecallMode,
+		"anti_recall_policy":             updated.AntiRecallPolicy,
+		"direct_oss_upload_enabled":      directOSSUploadEnabled,
+		"oss_upload_accelerated":         ossUploadAccelerated,
 		"enable_screenshot_notify":       enableScreenshotNotify,
 		"admin_bypass_flags":             updated.AdminBypassFlags,
 		"registration_mode":              updated.RegistrationMode,
@@ -276,6 +298,7 @@ func (s *Server) broadcastConfigUpdated(ctx context.Context, updated models.Syst
 		"media_cdn_urls":                 cdnURLs,
 		"media_cdn_direct_oss_enabled":   directOSS,
 		"fdb_miniapp_insecure_hosts":     CollectMiniAppInsecureHosts(ctx, s.store),
+		"available_effects":              models.BuiltinMessageEffectsIfEnabled(memberFeatures.AllowMessageEffects),
 	})
 	s.hub.BroadcastAll(wshub.Event{
 		Type:      "config.updated",
@@ -320,6 +343,10 @@ type publicMiniAppDTO struct {
 func (s *Server) handleListMiniApps(w http.ResponseWriter, r *http.Request) {
 	claims, hasAuth := s.parseOptionalMediaClaims(r)
 	isAdmin := hasAuth && claims != nil && models.IsAdminRole(claims.Role)
+	if !s.checkFeature(r.Context(), claims, "allow_mini_apps") {
+		writeJSON(w, http.StatusOK, map[string]any{"mini_apps": []publicMiniAppDTO{}})
+		return
+	}
 
 	apps, err := s.store.ListMiniApps(r.Context(), false)
 	if err != nil {

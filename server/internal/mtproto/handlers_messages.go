@@ -538,6 +538,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				payload["silent"] = true
 			}
 			if eff, ok := req.GetEffect(); ok && eff != 0 {
+				if !g.isFeatureAllowed(r.ctx, me, "allow_message_effects") {
+					return nil, tgerr.New(403, "MESSAGE_EFFECTS_DISABLED_BY_ADMIN")
+				}
 				payload["effect_id"] = strconv.FormatInt(eff, 10)
 			}
 			if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
@@ -1075,8 +1078,8 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		// Replace-set semantics: compute desired emoji set, remove omitted emojis, add newly requested emojis
 		desired := make(map[string]bool, len(req.Reaction))
 		for _, rItem := range req.Reaction {
-			if re, ok := rItem.(*tg.ReactionEmoji); ok && re.Emoticon != "" {
-				desired[re.Emoticon] = true
+			if rk, ok := encodeReactionKey(rItem); ok {
+				desired[rk] = true
 			}
 		}
 		currentMine := make(map[string]bool)
@@ -1803,6 +1806,11 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		}
 		if wp := g.loadChatWallpaper(r.ctx, me.UID, grp.GroupID, models.ChannelTypeGroup); wp != nil {
 			fullChat.SetWallpaper(wp)
+		}
+		if g.isFeatureAllowed(r.ctx, me, "allow_group_call") {
+			if activeCall := g.buildActiveChannelInputGroupCall(r.ctx, gid); activeCall != nil {
+				fullChat.SetCall(activeCall)
+			}
 		}
 		userMap := map[int64]*tg.User{}
 		meTG := g.mapUser(r.ctx, me, me.UID, true)
@@ -2698,6 +2706,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_scheduled_messages") {
+			return &tg.MessagesMessages{}, true, nil
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -2716,6 +2727,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_scheduled_messages") {
+			return &tg.MessagesMessages{}, true, nil
+		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil {
 			return nil, true, err
@@ -2729,6 +2743,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_scheduled_messages") {
+			return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesSendScheduledMessagesRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -3012,8 +3029,10 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 			return nil, true, tgerr.New(400, "MESSAGE_ID_INVALID")
 		}
 		emojiFilter := ""
-		if re, ok := req.Reaction.(*tg.ReactionEmoji); ok {
-			emojiFilter = re.Emoticon
+		if req.Reaction != nil {
+			if rk, ok := encodeReactionKey(req.Reaction); ok {
+				emojiFilter = rk
+			}
 		}
 		limit := req.Limit
 		if limit <= 0 || limit > 100 {
@@ -3037,7 +3056,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 				My:       d.UID == me.UID,
 				PeerID:   &tg.PeerUser{UserID: tgUID},
 				Date:     ts,
-				Reaction: &tg.ReactionEmoji{Emoticon: d.Emoji},
+				Reaction: decodeReactionKey(d.Emoji),
 			})
 		}
 		return &tg.MessagesMessageReactionsList{
@@ -3064,6 +3083,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		if err != nil || latest == nil {
 			return &tg.MessagesSavedDialogs{}, true, nil
 		}
+		pref := g.loadChannelPref(r.ctx, me.UID, me.UID, models.ChannelTypePerson)
 		meTG := g.mapUser(r.ctx, me, me.UID, true)
 		topMsg, us, cs := g.mapAuditMessage(r.ctx, latest, me.UID)
 		userMap := map[int64]*tg.User{meTG.ID: meTG}
@@ -3072,6 +3092,7 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		return &tg.MessagesSavedDialogs{
 			Dialogs: []tg.SavedDialogClass{
 				&tg.SavedDialog{
+					Pinned:     pref.IsPinned,
 					Peer:       &tg.PeerUser{UserID: meTG.ID},
 					TopMessage: topMsg.ID,
 				},
@@ -3270,6 +3291,9 @@ func (g *Gateway) handleMessagesRPC(r *reqCtx, id uint32) (bin.Encoder, bool, er
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_voice_transcription") {
+			return nil, true, tgerr.New(403, "TRANSCRIPTION_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesTranscribeAudioRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -4110,6 +4134,9 @@ func (g *Gateway) scheduleMTProtoMessage(
 	schedDate int,
 	randomID int64,
 ) (*tg.Updates, bool, error) {
+	if !g.isFeatureAllowed(ctx, me, "allow_scheduled_messages") {
+		return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
+	}
 	payload["type"] = msgType
 	rawBytes, _ := json.Marshal(payload)
 	sm := &models.ScheduledMessage{
@@ -4605,6 +4632,13 @@ func (g *Gateway) checkMediaAllowed(ctx context.Context, me *models.User, kind s
 		if !settings.Features.AllowSendVideo {
 			return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
 		}
+	case "roundvideo", "video_note", "round_video":
+		if !settings.Features.AllowSendVideo {
+			return tgerr.New(403, "CHAT_SEND_VIDEOS_FORBIDDEN")
+		}
+		if !settings.Features.AllowVideoNotes {
+			return tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+		}
 	case "file":
 		if !settings.Features.AllowSendFile {
 			return tgerr.New(403, "CHAT_SEND_DOCS_FORBIDDEN")
@@ -5007,6 +5041,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 		if err := g.checkMediaAllowed(ctx, me, kind); err != nil {
 			return 0, nil, err
 		}
+		if roundMessage && !g.isFeatureAllowed(ctx, me, "allow_video_notes") {
+			return 0, nil, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+		}
 		if kind == "file" && isImageUploadedDocument(media) {
 			if !g.isFeatureAllowed(ctx, me, "allow_send_original_image") {
 				return 0, nil, tgerr.New(403, "CHAT_SEND_MEDIA_FORBIDDEN")
@@ -5227,6 +5264,9 @@ func (g *Gateway) buildMediaPayloadFromInput(
 				msgType = models.MsgTypeVoice
 			case "video":
 				msgType = models.MsgTypeVideoNote
+			case "video_note", "roundvideo", "round_video":
+				kind = "roundvideo"
+				msgType = models.MsgTypeVideoNote
 			case "image":
 				msgType = models.MsgTypeImage
 			case "sticker":
@@ -5322,6 +5362,17 @@ func (g *Gateway) handleSendMedia(
 	msgID := uuid.NewString()
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 
+	if eff, ok := req.GetEffect(); ok && eff != 0 {
+		if !g.isFeatureAllowed(ctx, me, "allow_message_effects") {
+			return nil, true, tgerr.New(403, "MESSAGE_EFFECTS_DISABLED_BY_ADMIN")
+		}
+	}
+	if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
+		if !g.isFeatureAllowed(ctx, me, "allow_scheduled_messages") {
+			return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
+		}
+	}
+
 	attachCommon := func(payload map[string]any) {
 		if rt, ok := req.GetReplyTo(); ok {
 			g.applyReplyToPayload(payload, rt, rp.ChannelKey, rp.ChannelType)
@@ -5370,8 +5421,8 @@ func (g *Gateway) handleSendMedia(
 	switch media := req.Media.(type) {
 	// S2: Official Interactive Dice / Sports / Slot Machine Games (🎲 🎯 🏀 ⚽ 🎳 🎰)
 	case *tg.InputMediaDice:
-		if err := g.checkMediaAllowed(ctx, me, "sticker"); err != nil {
-			return nil, true, err
+		if !g.isFeatureAllowed(ctx, me, "allow_dice_games") {
+			return nil, true, tgerr.New(403, "CHAT_SEND_GAMES_FORBIDDEN")
 		}
 		if err := g.checkGroupGranularMediaAllowed(ctx, me, rp, "sticker", false); err != nil {
 			return nil, true, err
@@ -5489,8 +5540,10 @@ func (g *Gateway) handleSendMedia(
 		}
 		return dispatchOrSchedule(models.MsgTypeTodoList, payload)
 
-	default:
-		// Graceful fallback to caption text
+	case *tg.InputMediaEmpty:
+		if strings.TrimSpace(req.Message) == "" {
+			return nil, true, tgerr.New(400, "MEDIA_INVALID")
+		}
 		payload := map[string]any{
 			"type":       models.MsgTypeText,
 			"message_id": msgID,
@@ -5499,6 +5552,18 @@ func (g *Gateway) handleSendMedia(
 			"sent_at":    nowISO,
 		}
 		return dispatchOrSchedule(models.MsgTypeText, payload)
+
+	case *tg.InputMediaGeoPoint,
+		*tg.InputMediaGeoLive,
+		*tg.InputMediaVenue,
+		*tg.InputMediaContact,
+		*tg.InputMediaGame,
+		*tg.InputMediaStory,
+		*tg.InputMediaPaidMedia:
+		return nil, true, tgerr.New(400, "MEDIA_INVALID")
+
+	default:
+		return nil, true, tgerr.New(400, "MEDIA_INVALID")
 	}
 }
 
@@ -5514,6 +5579,17 @@ func (g *Gateway) handleSendMultiMedia(
 	}
 	if len(req.MultiMedia) > api.MaxAlbumItems {
 		return nil, true, tgerr.New(400, "MESSAGE_TOO_LONG")
+	}
+
+	if eff, ok := req.GetEffect(); ok && eff != 0 {
+		if !g.isFeatureAllowed(ctx, me, "allow_message_effects") {
+			return nil, true, tgerr.New(403, "MESSAGE_EFFECTS_DISABLED_BY_ADMIN")
+		}
+	}
+	if schedDate, ok := req.GetScheduleDate(); ok && schedDate > int(time.Now().Unix()) {
+		if !g.isFeatureAllowed(ctx, me, "allow_scheduled_messages") {
+			return nil, true, tgerr.New(403, "SCHEDULE_DISABLED_BY_ADMIN")
+		}
 	}
 
 	replyTo, hasReplyTo := req.GetReplyTo()
@@ -5559,6 +5635,9 @@ func (g *Gateway) handleSendMultiMedia(
 				}
 			}
 		}
+		if mediaKind == "roundvideo" && !g.isFeatureAllowed(ctx, me, "allow_video_notes") {
+			return nil, true, tgerr.New(403, "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN")
+		}
 		if albumFirstKind == "" {
 			albumFirstKind = mediaKind
 		}
@@ -5579,6 +5658,11 @@ func (g *Gateway) handleSendMultiMedia(
 		payload["grouped_id"] = groupedIDStr
 		if req.Silent {
 			payload["silent"] = true
+		}
+		if i == 0 {
+			if eff, ok := req.GetEffect(); ok && eff != 0 {
+				payload["effect_id"] = strconv.FormatInt(eff, 10)
+			}
 		}
 		if hasReplyTo && replyTo != nil {
 			// Thread TopMsgID / topic_id into every album item; keep reply_to_msg_id on the first item.
@@ -7080,6 +7164,8 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 	}
 	if silent, _ := payload["silent"].(bool); silent {
 		msg.SetSilent(true)
+	} else if isSilent, _ := payload["is_silent"].(bool); isSilent {
+		msg.SetSilent(true)
 	}
 	if effID := asInt64(payload["effect_id"]); effID != 0 {
 		msg.SetEffect(effID)
@@ -7216,7 +7302,7 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 			fileIDStr = extractMediaFileIDFromURL(uStr)
 		}
 	}
-	spoiler, _ := payload["spoiler"].(bool)
+	spoiler := api.PayloadHasSpoiler(payload)
 	ttlSec := int(asFloat(payload["ttl_seconds"]))
 	ttlRead, _ := payload["ttl_read"].(bool)
 
@@ -7380,6 +7466,9 @@ func (g *Gateway) mapAuditMessageWithBatch(ctx context.Context, audit *models.Au
 				isAnimated = true
 			}
 			roundMsg, _ := payload["round_message"].(bool)
+			if !roundMsg {
+				roundMsg, _ = payload["is_round"].(bool)
+			}
 			w := int(asFloat(payload["width"]))
 			h := int(asFloat(payload["height"]))
 			if (w <= 0 || h <= 0) && mf != nil && mf.Width > 0 && mf.Height > 0 {

@@ -6,6 +6,7 @@ import { getActions, withGlobal } from '../../../global';
 import type { ApiChat, ApiExportedInvite } from '../../../api/types';
 import { ManagementScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { STICKER_SIZE_INVITES, TME_LINK_PREFIX } from '../../../config';
 import { getMainUsername, isChatChannel } from '../../../global/helpers';
 import { selectChat, selectTabState } from '../../../global/selectors';
@@ -77,6 +78,8 @@ const ManageInvites = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowMultiInvites = fdbFlags.isAllowed('allow_multi_invites');
 
   const [isDeleteRevokeAllDialogOpen, openDeleteRevokeAllDialog, closeDeleteRevokeAllDialog] = useFlag();
   const [isRevokeDialogOpen, openRevokeDialog, closeRevokeDialog] = useFlag();
@@ -307,33 +310,37 @@ const ManageInvites = ({
             </Island>
           </>
         )}
-        <Island teactFastList>
-          <Row
-            key="create"
-            before={<RowIcon name="add" />}
-            title={lang('CreateNewLink')}
-            dividerInset={RowDividerInset.IconRegular}
-            tone="primary"
-            className="create-item"
-            onClick={handleCreateNewClick}
-          />
-          {(!temporalInvites || !temporalInvites.length) && <NothingFound text={lang('NoLinksFound')} key="nothing" />}
-          {temporalInvites?.map((invite) => (
-            <ContextMenuRow
-              key={invite.link}
-              before={<Icon name="link" className={`link-status-icon ${getInviteIconClass(invite)}`} />}
-              title={invite.title || invite.link}
-              titleClassName="invite-title"
-              subtitle={prepareUsageText(invite)}
-              subtitleDir="auto"
-              dividerInset={RowDividerInset.WideRegular}
-              withMenuButton
-              onClick={() => showInviteInfo(invite)}
-              contextActions={prepareContextActions(invite)}
-            />
-          ))}
-        </Island>
-        <IslandDescription>{lang('ManageLinksInfoHelp')}</IslandDescription>
+        {allowMultiInvites && (
+          <>
+            <Island teactFastList>
+              <Row
+                key="create"
+                before={<RowIcon name="add" />}
+                title={lang('CreateNewLink')}
+                dividerInset={RowDividerInset.IconRegular}
+                tone="primary"
+                className="create-item"
+                onClick={handleCreateNewClick}
+              />
+              {(!temporalInvites || !temporalInvites.length) && <NothingFound text={lang('NoLinksFound')} key="nothing" />}
+              {temporalInvites?.map((invite) => (
+                <ContextMenuRow
+                  key={invite.link}
+                  before={<Icon name="link" className={`link-status-icon ${getInviteIconClass(invite)}`} />}
+                  title={invite.title || invite.link}
+                  titleClassName="invite-title"
+                  subtitle={prepareUsageText(invite)}
+                  subtitleDir="auto"
+                  dividerInset={RowDividerInset.WideRegular}
+                  withMenuButton
+                  onClick={() => showInviteInfo(invite)}
+                  contextActions={prepareContextActions(invite)}
+                />
+              ))}
+            </Island>
+            <IslandDescription>{lang('ManageLinksInfoHelp')}</IslandDescription>
+          </>
+        )}
         {revokedExportedInvites && Boolean(revokedExportedInvites.length) && (
           <Island teactFastList>
             <IslandDescription key="title">{lang('RevokedLinks')}</IslandDescription>

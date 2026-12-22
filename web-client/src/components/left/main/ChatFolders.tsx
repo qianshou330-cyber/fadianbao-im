@@ -85,13 +85,22 @@ const ChatFolders = ({
   const lang = useLang();
   const fdbFlags = useFdbFeatureFlags();
   const allowStories = fdbFlags.isAllowed('allow_stories');
+  const allowChatFolders = fdbFlags.isAllowed('allow_chat_folders');
   const effectiveStoryRibbonShown = Boolean(isStoryRibbonShown && allowStories);
 
   const { isAtBeginning, handleScroll, updateScrollState } = useScrolledState();
 
   useEffect(() => {
-    loadChatFolders();
-  }, []);
+    if (allowChatFolders) {
+      loadChatFolders();
+    }
+  }, [allowChatFolders]);
+
+  useEffect(() => {
+    if (!allowChatFolders && activeChatFolder !== FIRST_FOLDER_INDEX) {
+      setActiveChatFolder({ activeChatFolder: FIRST_FOLDER_INDEX });
+    }
+  }, [allowChatFolders, activeChatFolder, setActiveChatFolder]);
 
   useEffect(() => {
     const activeList = transitionRef.current?.querySelector<HTMLElement>('.chat-list.Transition_slide-active');
@@ -116,7 +125,7 @@ const ChatFolders = ({
   });
 
   const openFolder = useLastCallback((index: number) => {
-    if (activeChatFolder === index) return;
+    if (!allowChatFolders || activeChatFolder === index) return;
 
     setActiveChatFolder({ activeChatFolder: index }, { forceOnHeavyAnimation: true });
   });
@@ -124,7 +133,7 @@ const ChatFolders = ({
   const { displayedFolders, folderTabs } = useFolderTabs({
     sidebarMode: false,
     noEmoticons: true,
-    orderedFolderIds,
+    orderedFolderIds: allowChatFolders ? orderedFolderIds : undefined,
     chatFoldersById,
     maxFolders,
     maxChatLists,
@@ -160,7 +169,7 @@ const ChatFolders = ({
   }, [activeChatFolder, folderTabs, setActiveChatFolder]);
 
   useEffect(() => {
-    if (!IS_TOUCH_ENV || !folderTabs?.length || isForumPanelOpen) {
+    if (!allowChatFolders || !IS_TOUCH_ENV || !folderTabs?.length || isForumPanelOpen) {
       return undefined;
     }
 
@@ -181,7 +190,7 @@ const ChatFolders = ({
         return false;
       },
     });
-  }, [activeChatFolder, folderTabs, isForumPanelOpen, setActiveChatFolder]);
+  }, [allowChatFolders, activeChatFolder, folderTabs, isForumPanelOpen, setActiveChatFolder]);
 
   const isNotInFirstFolderRef = useRef();
   isNotInFirstFolderRef.current = !isInFirstFolder;
@@ -196,7 +205,7 @@ const ChatFolders = ({
     onBack: () => setActiveChatFolder({ activeChatFolder: FIRST_FOLDER_INDEX }, { forceOnHeavyAnimation: true }),
   });
 
-  useKeyboardShortcuts(useMemo(() => (folderTabs ? {
+  useKeyboardShortcuts(useMemo(() => (allowChatFolders && folderTabs ? {
     openFolderByNumber: (e: KeyboardEvent) => {
       const [, digit] = e.code.match(/Digit(\d)/) || [];
       const folder = Number(digit) - 1;
@@ -205,20 +214,22 @@ const ChatFolders = ({
       setActiveChatFolder({ activeChatFolder: folder }, { forceOnHeavyAnimation: true });
       return true;
     },
-  } : undefined), [folderTabs]));
+  } : undefined), [allowChatFolders, folderTabs]));
 
   const {
     ref: placeholderRef,
     shouldRender: shouldRenderPlaceholder,
   } = useShowTransition({
-    isOpen: !orderedFolderIds && !isFoldersSidebarShown,
+    isOpen: allowChatFolders && !orderedFolderIds && !isFoldersSidebarShown,
     noMountTransition: true,
     withShouldRender: true,
   });
 
   function renderCurrentTab(isActive: boolean) {
-    const activeFolderId = folderTabs?.[activeChatFolder]?.id ?? ALL_FOLDER_ID;
-    const activeFolder = Object.values(chatFoldersById).find(({ id }) => id === activeFolderId);
+    const activeFolderId = allowChatFolders ? (folderTabs?.[activeChatFolder]?.id ?? ALL_FOLDER_ID) : ALL_FOLDER_ID;
+    const activeFolder = allowChatFolders
+      ? Object.values(chatFoldersById).find(({ id }) => id === activeFolderId)
+      : undefined;
     const isFolder = activeFolder && !isInAllChatsFolder;
     const isUnreadOnly = unreadOnlyFolderIds?.includes(activeFolderId);
 
@@ -233,7 +244,7 @@ const ChatFolders = ({
         isMainList
         canDisplayArchive={(hasArchivedChats || (allowStories && hasArchivedStories)) && !archiveSettings.isHidden}
         archiveSettings={archiveSettings}
-        isFoldersSidebarShown={isFoldersSidebarShown}
+        isFoldersSidebarShown={allowChatFolders && isFoldersSidebarShown}
         isStoryRibbonShown={effectiveStoryRibbonShown}
         withTags
         onScroll={handleScroll}
@@ -241,7 +252,7 @@ const ChatFolders = ({
     );
   }
 
-  const hasFolders = folderTabs && folderTabs.length > 1;
+  const hasFolders = allowChatFolders && folderTabs && folderTabs.length > 1;
   const shouldRenderFolders = hasFolders && !isFoldersSidebarShown;
 
   return (
@@ -250,7 +261,7 @@ const ChatFolders = ({
       className={buildClassName(
         'ChatFolders',
         shouldRenderStoryRibbon && 'with-story-ribbon',
-        isFoldersSidebarShown && 'ChatFolders--tabs-sidebar-shown',
+        allowChatFolders && isFoldersSidebarShown && 'ChatFolders--tabs-sidebar-shown',
       )}
     >
       {shouldRenderStoryRibbon && <StoryRibbon isClosing={isStoryRibbonClosing} />}
@@ -273,7 +284,7 @@ const ChatFolders = ({
         <Transition
           ref={transitionRef}
           name={resolveTransitionName('slideOptimized', animationLevel, shouldSkipHistoryAnimations, lang.isRtl)}
-          activeKey={activeChatFolder}
+          activeKey={allowChatFolders ? activeChatFolder : FIRST_FOLDER_INDEX}
           renderCount={hasFolders ? folderTabs.length : undefined}
         >
           {renderCurrentTab}

@@ -747,7 +747,7 @@ const HeaderMenuContainer = ({
               {lang('ChatContextViewAsTopics')}
             </MenuItem>
           )}
-          {withForumActions && Boolean(pendingJoinRequests) && (
+          {withForumActions && Boolean(pendingJoinRequests) && fdbFlags.isAllowed('allow_group_join_requests') && (
             <MenuItem
               icon="user"
               onClick={onJoinRequestsClick}
@@ -772,7 +772,7 @@ const HeaderMenuContainer = ({
               {lang(isChannel ? 'BoostingBoostChannelMenu' : 'BoostingBoostGroupMenu')}
             </MenuItem>
           )}
-          {canAddContact && (
+          {canAddContact && fdbFlags.isAllowed('allow_add_contact') && (
             <MenuItem
               icon="add-user"
               onClick={handleAddContactClick}
@@ -814,7 +814,7 @@ const HeaderMenuContainer = ({
               </MenuItem>
             )
           )}
-          {autoDeleteOptions && (
+          {autoDeleteOptions && fdbFlags.isAllowed('allow_auto_delete') && (
             <NestedMenuItem
               customIcon={<AutoDeleteOutlinedIcon period={historyTtl ?? 0} />}
               submenu={(
@@ -916,7 +916,7 @@ const HeaderMenuContainer = ({
               {lang('AiMessageEditorTranslate')}
             </MenuItem>
           )}
-          {canReportChat && (
+          {canReportChat && fdbFlags.isAllowed('allow_user_reports') && (
             <MenuItem
               icon="flag"
               onClick={handleReport}
@@ -973,7 +973,7 @@ const HeaderMenuContainer = ({
               {isBlocked ? lang('Unblock') : lang('NewContactBlock')}
             </MenuItem>
           )}
-          {canLeave && (
+          {canLeave && (!(isPrivate || savedDialog) || fdbFlags.isAllowed('allow_clear_history')) && (
             <>
               <MenuSeparator />
               <MenuItem

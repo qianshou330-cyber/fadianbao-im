@@ -749,6 +749,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		switch ph := req.Photo.(type) {
 		case *tg.InputChatUploadedPhoto:
 			if vObj, ok := ph.GetVideo(); ok && vObj != nil {
+				if !g.isFeatureAllowed(r.ctx, me, "allow_video_avatar") {
+					return nil, true, tgerr.New(403, "VIDEO_AVATAR_DISABLED_BY_ADMIN")
+				}
 				vmf, vw, vh, err := g.commitInputFile(r.ctx, me.UID, vObj, "avatar", "video/mp4")
 				if err != nil {
 					return nil, true, tgerr.New(400, "VIDEO_FILE_INVALID")
@@ -1355,6 +1358,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 				}
 			}
 		}
+		if req.RequestNeeded && !g.isFeatureAllowed(r.ctx, me, "allow_group_join_requests") {
+			return nil, true, tgerr.New(403, "JOIN_REQUESTS_DISABLED_BY_ADMIN")
+		}
 		slug := "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 		inv := &models.GroupInvite{
 			Slug:          slug,
@@ -1453,6 +1459,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}
 		var reqNeededPtr *bool
 		if rn, ok := req.GetRequestNeeded(); ok {
+			if rn && !g.isFeatureAllowed(r.ctx, me, "allow_group_join_requests") {
+				return nil, true, tgerr.New(403, "JOIN_REQUESTS_DISABLED_BY_ADMIN")
+			}
 			reqNeededPtr = &rn
 		}
 		var revokedPtr *bool
@@ -1991,14 +2000,51 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		folderPeers := make([]tg.FolderPeer, 0, len(req.FolderPeers))
+		userMap := map[int64]*tg.User{}
+		chatMap := map[int64]*tg.Channel{}
 		for _, fp := range req.FolderPeers {
 			if rp, err := g.resolveInputPeer(r.ctx, me, fp.Peer); err == nil && g.canAccessChannel(r.ctx, me.UID, rp.ChannelKey, rp.ChannelType) {
 				pref := g.loadChannelPref(r.ctx, me.UID, rp.TargetID, rp.ChannelType)
 				pref.IsArchived = fp.FolderID == 1
 				_ = g.store.UpsertChannelPref(r.ctx, pref)
+				folderPeers = append(folderPeers, tg.FolderPeer{
+					Peer:     rp.TGPeer,
+					FolderID: fp.FolderID,
+				})
+				if rp.ChannelType == models.ChannelTypeGroup {
+					if grp, gErr := g.store.GetGroup(r.ctx, rp.TargetID); gErr == nil && grp != nil {
+						ch := g.mapChannel(r.ctx, grp, me.UID)
+						chatMap[ch.ID] = ch
+					}
+				} else if u, uErr := g.store.GetUserByUID(r.ctx, rp.TargetID); uErr == nil && u != nil {
+					tu := g.mapUser(r.ctx, u, me.UID, u.UID == me.UID)
+					userMap[tu.ID] = tu
+				}
 			}
 		}
-		return &tg.Updates{Date: int(time.Now().Unix()), Seq: 0}, true, nil
+		nowUnix := int(time.Now().Unix())
+		var upds []tg.UpdateClass
+		if len(folderPeers) > 0 {
+			upds = append(upds, &tg.UpdateFolderPeers{
+				FolderPeers: folderPeers,
+				Pts:         g.currentUserPts(me.UID),
+				PtsCount:    0,
+			})
+		}
+		resp := &tg.Updates{
+			Updates: upds,
+			Users:   mapValuesUsers(userMap),
+			Chats:   mapValuesChats(chatMap),
+			Date:    nowUnix,
+			Seq:     0,
+		}
+		if len(upds) > 0 {
+			g.pushUpdatesToUsers([]string{me.UID}, r.session.key(), func(_ context.Context, _ string) tg.UpdatesClass {
+				return resp
+			})
+		}
+		return resp, true, nil
 
 	// A2: Join Request Queue & Invite Importers
 	case tg.MessagesGetChatInviteImportersRequestTypeID:
@@ -2009,6 +2055,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.MessagesGetChatInviteImportersRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if req.Requested && !g.isFeatureAllowed(r.ctx, me, "allow_group_join_requests") {
+			return nil, true, tgerr.New(403, "JOIN_REQUESTS_DISABLED_BY_ADMIN")
 		}
 		rp, err := g.resolveInputPeer(r.ctx, me, req.Peer)
 		if err != nil || rp.ChannelType != models.ChannelTypeGroup {
@@ -2097,6 +2146,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		if err != nil {
 			return nil, true, err
 		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_group_join_requests") {
+			return nil, true, tgerr.New(403, "JOIN_REQUESTS_DISABLED_BY_ADMIN")
+		}
 		var req tg.MessagesHideChatJoinRequestRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
@@ -2139,6 +2191,9 @@ func (g *Gateway) handleGroupsRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_group_join_requests") {
+			return nil, true, tgerr.New(403, "JOIN_REQUESTS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesHideAllChatJoinRequestsRequest
 		if err := req.Decode(r.buf); err != nil {

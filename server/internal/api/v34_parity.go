@@ -500,6 +500,10 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleListWallpapers(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
+	if !s.checkFeature(r.Context(), claims, "allow_chat_themes") {
+		writeJSON(w, http.StatusOK, map[string]any{"wallpapers": []models.UserWallpaper{}})
+		return
+	}
 	list, err := s.store.ListUserWallpapers(r.Context(), claims.UID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -512,6 +516,9 @@ func (s *Server) handleListWallpapers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddWallpaper(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_chat_themes") {
+		return
+	}
 	claims := getClaims(r.Context())
 	var req struct {
 		Slug   string `json:"slug"`

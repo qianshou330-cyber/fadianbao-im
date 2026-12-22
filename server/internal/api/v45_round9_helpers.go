@@ -176,7 +176,8 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleGetFeatures serves GET /api/v1/features with role-aware feature flags (including voice_call_policy).
+// handleGetFeatures serves GET /api/v1/features with role-aware feature flags
+// (respecting admin_bypass_flags while strictly honoring IsGlobalNonBypassFlag and voice_call_policy).
 func (s *Server) handleGetFeatures(w http.ResponseWriter, r *http.Request) {
 	claims := getClaims(r.Context())
 	settings, err := s.store.GetSettings(r.Context())
@@ -188,16 +189,18 @@ func (s *Server) handleGetFeatures(w http.ResponseWriter, r *http.Request) {
 	if claims != nil && claims.Role != "" {
 		role = claims.Role
 	}
-	feat := settings.Features
+	feat := models.EffectiveFeatureFlagsForRole(settings, role)
 	policy := models.EffectiveVoiceCallPolicy(settings)
-	feat.VoiceCallPolicy = policy
-	feat.AllowVoiceCall = models.CanInitiateVoiceCall(settings, role)
+	antiRecallMode := models.EffectiveAntiRecallMode(settings)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"features":                  feat,
 		"voice_call_policy":         policy,
 		"allow_voice_call":          feat.AllowVoiceCall,
 		"allow_incoming_admin_call": models.CanReceiveAdminVoiceCall(settings),
+		"anti_recall_mode":          antiRecallMode,
+		"anti_recall_policy":        settings.AntiRecallPolicy,
 		"admin_bypass_flags":        settings.AdminBypassFlags,
+		"is_admin":                  models.IsAdminRole(role),
 	})
 }
 

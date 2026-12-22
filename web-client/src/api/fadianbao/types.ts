@@ -236,6 +236,7 @@ export interface GoFolder {
   icon_name?: string;
   sort_order: number;
   items: GoFolderItem[];
+  filters_json?: string;
   created_at?: string;
 }
 
@@ -286,6 +287,14 @@ export interface GoPoll {
   multi_select?: boolean;
   anonymous?: boolean;
   closed?: boolean;
+  is_quiz?: boolean;
+  quiz?: boolean;
+  correct_option?: number;
+  correct_answers?: Array<number | string>;
+  solution?: string;
+  close_period?: number;
+  close_date?: number;
+  close_at?: string;
   created_at?: string;
 }
 

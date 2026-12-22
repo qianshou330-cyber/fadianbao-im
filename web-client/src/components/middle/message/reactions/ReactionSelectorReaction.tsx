@@ -44,6 +44,12 @@ const ReactionSelectorReaction = ({
     onToggleReaction(reaction.reaction);
   }
 
+  const hasStaticIcon = Boolean(staticIconData);
+  const hasAppearTgs = Boolean(reaction.appearAnimation?.id && mediaAppearData);
+  const hasSelectTgs = Boolean(reaction.selectAnimation?.id && mediaData);
+  const isShowingAnimated = !noAppearAnimation && (hasAppearTgs || isAnimationLoaded || (!isFirstPlay && hasSelectTgs));
+  const shouldShowFallbackEmoji = noAppearAnimation ? !hasStaticIcon : !isShowingAnimated;
+
   return (
     <div
       className={buildClassName(styles.root, chosen && styles.chosen)}
@@ -51,7 +57,7 @@ const ReactionSelectorReaction = ({
       onClick={handleClick}
       onMouseEnter={isReady && !isFirstPlay ? activate : undefined}
     >
-      {noAppearAnimation && (
+      {noAppearAnimation && hasStaticIcon && (
         <img
           className={styles.staticIcon}
           src={staticIconData}
@@ -59,7 +65,7 @@ const ReactionSelectorReaction = ({
           draggable={false}
         />
       )}
-      {!isAnimationLoaded && !noAppearAnimation && (
+      {!isAnimationLoaded && !noAppearAnimation && Boolean(reaction.appearAnimation?.id) && (
         <AnimatedSticker
           key={reaction.appearAnimation?.id}
           tgsUrl={mediaAppearData}
@@ -70,7 +76,7 @@ const ReactionSelectorReaction = ({
           forceAlways
         />
       )}
-      {!isFirstPlay && !noAppearAnimation && (
+      {!isFirstPlay && !noAppearAnimation && Boolean(reaction.selectAnimation?.id) && (
         <AnimatedSticker
           key={reaction.selectAnimation?.id}
           tgsUrl={mediaData}
@@ -82,8 +88,10 @@ const ReactionSelectorReaction = ({
           forceAlways
         />
       )}
-      {!reaction.appearAnimation?.id && !reaction.staticIcon?.id && (
-        <span style="font-size: 1.45rem; line-height: 1; user-select: none;">{reaction.reaction.emoticon}</span>
+      {shouldShowFallbackEmoji && (
+        <span className={styles.fallbackEmoji} aria-label={reaction.title || reaction.reaction.emoticon}>
+          {reaction.reaction.emoticon}
+        </span>
       )}
       {isLocked && (
         <Icon className={styles.lock} name="lock-filled" />

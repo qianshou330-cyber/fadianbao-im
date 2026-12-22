@@ -294,6 +294,9 @@ func TestRound4GeminiTranslateGeoFallbackAndTranscribe(t *testing.T) {
 
 	// 4. Multimodal Voice-to-Text (POST /api/v1/messages/{id}/transcribe) + caching without setting IsEdited!
 	geoBlocked.Store(false)
+	curSys, _ := st.GetSettings(ctx)
+	curSys.Features.AllowVoiceTranscription = true
+	_ = st.UpdateSettings(ctx, curSys)
 	oggBytes := []byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00dummy-opus-voice-data")
 	relKey := "m_voice_test.ogg"
 	if err := os.WriteFile(filepath.Join(srv.cfg.MediaDir, relKey), oggBytes, 0o644); err != nil {

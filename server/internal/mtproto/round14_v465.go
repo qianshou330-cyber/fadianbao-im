@@ -519,6 +519,11 @@ func (g *Gateway) mapServiceAuditMessage(ctx context.Context, audit *models.Audi
 			period = 0
 		}
 		action = &tg.MessageActionSetMessagesTTL{Period: period}
+	case "set_chat_theme":
+		emo, _ := payload["theme_emoticon"].(string)
+		action = &tg.MessageActionSetChatTheme{
+			Theme: &tg.ChatTheme{Emoticon: strings.TrimSpace(emo)},
+		}
 	case "chat_edit_photo":
 		var photo tg.PhotoClass = &tg.PhotoEmpty{ID: 0}
 		avatarURLStr, _ := payload["avatar_url"].(string)

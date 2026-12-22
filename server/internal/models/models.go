@@ -65,10 +65,10 @@ func IsSystemUser(uid, role string) bool {
 }
 
 // IsGlobalNonBypassFlag reports whether flagKey applies globally to ALL users including admins
-// (never bypassed by admin_bypass_flags). Call toggles hide call UI cleanly for everyone when OFF.
+// (never bypassed by admin_bypass_flags). Call & voice-transcription toggles apply globally to everyone.
 func IsGlobalNonBypassFlag(flagKey string) bool {
 	switch flagKey {
-	case "allow_voice_call", "allow_video_call", "allow_group_call":
+	case "allow_voice_call", "allow_video_call", "allow_group_call", "allow_voice_transcription":
 		return true
 	default:
 		return false
@@ -252,64 +252,175 @@ type FeatureFlags struct {
 	AllowGlobalSearch      bool   `json:"allow_global_search"`
 	AllowMediaDownload     bool   `json:"allow_media_download"`
 	EnableScreenshotNotify bool   `json:"enable_screenshot_notify"`
-	VoiceCallPolicy        string `json:"voice_call_policy,omitempty"`
-	AntiRecallMode         string `json:"anti_recall_mode,omitempty"`
+	// v4.6.17 (Round 26): Full 59-Flag Enterprise Matrix (+10 -> Total 59)
+	AllowVoiceTranscription bool   `json:"allow_voice_transcription"`
+	AllowMiniApps           bool   `json:"allow_mini_apps"`
+	AllowMessageEffects     bool   `json:"allow_message_effects"`
+	AllowScheduledMessages  bool   `json:"allow_scheduled_messages"`
+	AllowVideoAvatar        bool   `json:"allow_video_avatar"`
+	AllowVideoNotes         bool   `json:"allow_video_notes"`
+	AllowDiceGames          bool   `json:"allow_dice_games"`
+	AllowChatFolders        bool   `json:"allow_chat_folders"`
+	AllowChatThemes         bool   `json:"allow_chat_themes"`
+	AllowQRLogin            bool   `json:"allow_qr_login"`
+	VoiceCallPolicy         string `json:"voice_call_policy,omitempty"`
+	AntiRecallMode          string `json:"anti_recall_mode,omitempty"`
 }
 
 func DefaultFeatureFlags() FeatureFlags {
 	return FeatureFlags{
-		AllowSendImage:         true,
-		AllowSendOriginalImage: true,
-		AllowSendFile:          true,
-		AllowSendVoice:         true,
-		AllowSendVideo:         true,
-		AllowStickersAndGIF:    true,
-		AllowLinkPreview:       true,
-		AllowVoiceCall:         false,
-		AllowVideoCall:         false,
-		AllowScreenShare:       true,
-		AllowTypingIndicator:   true,
-		AllowOnlinePresence:    true,
-		AllowReadReceipts:      true,
-		AllowReactions:         true,
-		AllowAddContact:        true,
-		AllowCreateGroup:       true,
-		AllowCreateChannel:     true,
-		AllowCreatePoll:        true,
-		AllowForumTopics:       true,
-		AllowMessageEdit:       true,
-		AllowMessageRecall:     true,
-		AllowForwardMessages:   true,
-		AllowAutoDelete:        true,
-		AllowUserRegister:      true,
-		GlobalProtectContent:   false,
-		AllowMultiAccount:      true,
-		AllowGIFSearch:         true,
-		AllowMessageTranslate:  true,
-		AllowUserReports:       true,
-		AllowGroupJoinRequests: true,
-		AllowMultiInvites:      true,
-		AllowGroupCall:         false,
-		AllowStories:           true,
-		AllowTodoLists:         true,
-		AllowQuickReplies:      true,
-		AllowSharedFolders:     true,
-		AllowChannelStats:      true,
-		AllowStrangerDM:        true,
-		AllowChangeProfile:     true,
-		AllowChangeAvatar:      true,
-		AllowChangeUsername:    true,
-		AllowViewGroupMembers:  true,
-		AllowGroupInviteLink:   true,
-		AllowPinMessages:       true,
-		AllowClearHistory:      true,
-		AllowSavedMessages:     true,
-		AllowGlobalSearch:      true,
-		AllowMediaDownload:     true,
-		EnableScreenshotNotify: true,
-		VoiceCallPolicy:        VoiceCallPolicyAdminToMember,
-		AntiRecallMode:         AntiRecallModeHideMemberRevoke,
+		AllowSendImage:          true,
+		AllowSendOriginalImage:  true,
+		AllowSendFile:           true,
+		AllowSendVoice:          true,
+		AllowSendVideo:          true,
+		AllowStickersAndGIF:     true,
+		AllowLinkPreview:        true,
+		AllowVoiceCall:          false,
+		AllowVideoCall:          false,
+		AllowScreenShare:        true,
+		AllowTypingIndicator:    true,
+		AllowOnlinePresence:     true,
+		AllowReadReceipts:       true,
+		AllowReactions:          true,
+		AllowAddContact:         true,
+		AllowCreateGroup:        true,
+		AllowCreateChannel:      true,
+		AllowCreatePoll:         true,
+		AllowForumTopics:        true,
+		AllowMessageEdit:        true,
+		AllowMessageRecall:      true,
+		AllowForwardMessages:    true,
+		AllowAutoDelete:         true,
+		AllowUserRegister:       true,
+		GlobalProtectContent:    false,
+		AllowMultiAccount:       true,
+		AllowGIFSearch:          true,
+		AllowMessageTranslate:   true,
+		AllowUserReports:        true,
+		AllowGroupJoinRequests:  true,
+		AllowMultiInvites:       true,
+		AllowGroupCall:          false,
+		AllowStories:            true,
+		AllowTodoLists:          true,
+		AllowQuickReplies:       true,
+		AllowSharedFolders:      true,
+		AllowChannelStats:       true,
+		AllowStrangerDM:         true,
+		AllowChangeProfile:      true,
+		AllowChangeAvatar:       true,
+		AllowChangeUsername:     true,
+		AllowViewGroupMembers:   true,
+		AllowGroupInviteLink:    true,
+		AllowPinMessages:        true,
+		AllowClearHistory:       true,
+		AllowSavedMessages:      true,
+		AllowGlobalSearch:       true,
+		AllowMediaDownload:      true,
+		EnableScreenshotNotify:  true,
+		AllowVoiceTranscription: false,
+		AllowMiniApps:           true,
+		AllowMessageEffects:     true,
+		AllowScheduledMessages:  true,
+		AllowVideoAvatar:        true,
+		AllowVideoNotes:         true,
+		AllowDiceGames:          true,
+		AllowChatFolders:        true,
+		AllowChatThemes:         true,
+		AllowQRLogin:            true,
+		VoiceCallPolicy:         VoiceCallPolicyAdminToMember,
+		AntiRecallMode:          AntiRecallModeHideMemberRevoke,
 	}
+}
+
+// UnmarshalFeatureFlagsWithDefaults unmarshals stored features_json on top of DefaultFeatureFlags()
+// so legacy 49-key production JSON retains all 49 persisted flags untouched while missing new keys
+// safely inherit their v4.6.17 defaults (zero production override).
+func UnmarshalFeatureFlagsWithDefaults(raw []byte) (FeatureFlags, error) {
+	f := DefaultFeatureFlags()
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return f, nil
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return f, err
+	}
+	return f, nil
+}
+
+// EffectiveFeatureFlagsForRole computes the role-resolved 59-flag view matching MTProto help.getAppConfig,
+// REST /api/v1/config/public, /api/v1/features, and WS config.updated.
+// Global non-bypass flags (voice/video/group calls, voice transcription), registration, and screenshot notify
+// are NEVER blindly overridden by admin_bypass_flags.
+func EffectiveFeatureFlagsForRole(s SystemSettings, role string) FeatureFlags {
+	f := s.Features
+	isAdmin := IsAdminRole(role)
+	bypass := isAdmin && s.AdminBypassFlags
+	flagBool := func(v bool) bool {
+		if bypass {
+			return true
+		}
+		return v
+	}
+	f.AllowSendImage = flagBool(f.AllowSendImage)
+	f.AllowSendOriginalImage = flagBool(f.AllowSendOriginalImage)
+	f.AllowSendFile = flagBool(f.AllowSendFile)
+	f.AllowSendVoice = flagBool(f.AllowSendVoice)
+	f.AllowSendVideo = flagBool(f.AllowSendVideo)
+	f.AllowStickersAndGIF = flagBool(f.AllowStickersAndGIF)
+	f.AllowLinkPreview = flagBool(f.AllowLinkPreview)
+	f.AllowVoiceCall = CanInitiateVoiceCall(s, role)
+	// AllowVideoCall, AllowGroupCall, AllowVoiceTranscription are global non-bypass flags.
+	f.AllowScreenShare = flagBool(f.AllowScreenShare)
+	f.AllowTypingIndicator = flagBool(f.AllowTypingIndicator)
+	f.AllowOnlinePresence = flagBool(f.AllowOnlinePresence)
+	f.AllowReadReceipts = flagBool(f.AllowReadReceipts)
+	f.AllowReactions = flagBool(f.AllowReactions)
+	f.AllowAddContact = flagBool(f.AllowAddContact)
+	f.AllowCreateGroup = flagBool(f.AllowCreateGroup)
+	f.AllowCreateChannel = flagBool(f.AllowCreateChannel)
+	f.AllowCreatePoll = flagBool(f.AllowCreatePoll)
+	f.AllowForumTopics = flagBool(f.AllowForumTopics)
+	f.AllowMessageEdit = flagBool(f.AllowMessageEdit)
+	f.AllowMessageRecall = flagBool(f.AllowMessageRecall)
+	f.AllowForwardMessages = flagBool(f.AllowForwardMessages)
+	f.AllowAutoDelete = flagBool(f.AllowAutoDelete)
+	// AllowUserRegister is site-wide policy, not bypassed.
+	f.GlobalProtectContent = !bypass && f.GlobalProtectContent
+	f.AllowMultiAccount = flagBool(f.AllowMultiAccount)
+	f.AllowGIFSearch = flagBool(f.AllowGIFSearch)
+	f.AllowMessageTranslate = flagBool(f.AllowMessageTranslate)
+	f.AllowUserReports = flagBool(f.AllowUserReports)
+	f.AllowGroupJoinRequests = flagBool(f.AllowGroupJoinRequests)
+	f.AllowMultiInvites = flagBool(f.AllowMultiInvites)
+	f.AllowStories = flagBool(f.AllowStories)
+	f.AllowTodoLists = flagBool(f.AllowTodoLists)
+	f.AllowQuickReplies = flagBool(f.AllowQuickReplies)
+	f.AllowSharedFolders = flagBool(f.AllowSharedFolders)
+	f.AllowChannelStats = flagBool(f.AllowChannelStats)
+	f.AllowStrangerDM = flagBool(f.AllowStrangerDM)
+	f.AllowChangeProfile = flagBool(f.AllowChangeProfile)
+	f.AllowChangeAvatar = flagBool(f.AllowChangeAvatar)
+	f.AllowChangeUsername = flagBool(f.AllowChangeUsername)
+	f.AllowViewGroupMembers = flagBool(f.AllowViewGroupMembers)
+	f.AllowGroupInviteLink = flagBool(f.AllowGroupInviteLink)
+	f.AllowPinMessages = flagBool(f.AllowPinMessages)
+	f.AllowClearHistory = flagBool(f.AllowClearHistory)
+	f.AllowSavedMessages = flagBool(f.AllowSavedMessages)
+	f.AllowGlobalSearch = flagBool(f.AllowGlobalSearch)
+	f.AllowMediaDownload = flagBool(f.AllowMediaDownload)
+	f.EnableScreenshotNotify = EffectiveEnableScreenshotNotify(s)
+	f.AllowMiniApps = flagBool(f.AllowMiniApps)
+	f.AllowMessageEffects = flagBool(f.AllowMessageEffects)
+	f.AllowScheduledMessages = flagBool(f.AllowScheduledMessages)
+	f.AllowVideoAvatar = flagBool(f.AllowVideoAvatar)
+	f.AllowVideoNotes = flagBool(f.AllowVideoNotes)
+	f.AllowDiceGames = flagBool(f.AllowDiceGames)
+	f.AllowChatFolders = flagBool(f.AllowChatFolders)
+	f.AllowChatThemes = flagBool(f.AllowChatThemes)
+	f.AllowQRLogin = flagBool(f.AllowQRLogin)
+	f.VoiceCallPolicy = EffectiveVoiceCallPolicy(s)
+	f.AntiRecallMode = EffectiveAntiRecallMode(s)
+	return f
 }
 
 func (f FeatureFlags) IsEnabled(key string) bool {
@@ -412,6 +523,26 @@ func (f FeatureFlags) IsEnabled(key string) bool {
 		return f.AllowMediaDownload
 	case "enable_screenshot_notify":
 		return f.EnableScreenshotNotify
+	case "allow_voice_transcription":
+		return f.AllowVoiceTranscription
+	case "allow_mini_apps":
+		return f.AllowMiniApps
+	case "allow_message_effects":
+		return f.AllowMessageEffects
+	case "allow_scheduled_messages":
+		return f.AllowScheduledMessages
+	case "allow_video_avatar":
+		return f.AllowVideoAvatar
+	case "allow_video_notes":
+		return f.AllowVideoNotes
+	case "allow_dice_games":
+		return f.AllowDiceGames
+	case "allow_chat_folders":
+		return f.AllowChatFolders
+	case "allow_chat_themes":
+		return f.AllowChatThemes
+	case "allow_qr_login":
+		return f.AllowQRLogin
 	default:
 		return true
 	}
@@ -740,15 +871,48 @@ type FolderItem struct {
 }
 
 type Folder struct {
-	ID         string       `json:"id"`
-	OwnerUID   string       `json:"owner_uid"`
-	Name       string       `json:"name"`
-	ColorHex   string       `json:"color_hex"`
-	IconName   string       `json:"icon_name"`
-	SortOrder  int          `json:"sort_order"`
-	FilterJSON string       `json:"filter_json,omitempty"`
-	Items      []FolderItem `json:"items"`
-	CreatedAt  time.Time    `json:"created_at"`
+	ID          string       `json:"id"`
+	OwnerUID    string       `json:"owner_uid"`
+	Name        string       `json:"name"`
+	ColorHex    string       `json:"color_hex"`
+	IconName    string       `json:"icon_name"`
+	SortOrder   int          `json:"sort_order"`
+	FilterJSON  string       `json:"filter_json,omitempty"`
+	FiltersJSON string       `json:"filters_json,omitempty"`
+	Items       []FolderItem `json:"items"`
+	CreatedAt   time.Time    `json:"created_at"`
+}
+
+// MessageEffect describes one of the 6 builtin TGS message effects shared across MTProto & Web A REST.
+type MessageEffect struct {
+	ID                string `json:"id"`
+	IDInt64           int64  `json:"-"`
+	Emoticon          string `json:"emoticon"`
+	DocID             int64  `json:"doc_id"`
+	StickerID         int64  `json:"sticker_id"`
+	EffectStickerID   int64  `json:"effect_sticker_id"`
+	EffectAnimationID int64  `json:"effect_animation_id"`
+	IsPremium         bool   `json:"is_premium"`
+}
+
+// BuiltinMessageEffects returns the canonical 6 builtin TGS message effects shared by MTProto & Web A.
+func BuiltinMessageEffects() []MessageEffect {
+	return []MessageEffect{
+		{ID: "5104841245755180586", IDInt64: 5104841245755180586, Emoticon: "❤️", DocID: 900104, StickerID: 900104, EffectStickerID: 900104, EffectAnimationID: 900104, IsPremium: false},
+		{ID: "5104841245755180587", IDInt64: 5104841245755180587, Emoticon: "🎉", DocID: 900316, StickerID: 900316, EffectStickerID: 900316, EffectAnimationID: 900316, IsPremium: false},
+		{ID: "5104841245755180588", IDInt64: 5104841245755180588, Emoticon: "🔥", DocID: 900314, StickerID: 900314, EffectStickerID: 900314, EffectAnimationID: 900314, IsPremium: false},
+		{ID: "5104841245755180589", IDInt64: 5104841245755180589, Emoticon: "👍", DocID: 900611, StickerID: 900611, EffectStickerID: 900611, EffectAnimationID: 900611, IsPremium: false},
+		{ID: "5104841245755180590", IDInt64: 5104841245755180590, Emoticon: "⭐", DocID: 900313, StickerID: 900313, EffectStickerID: 900313, EffectAnimationID: 900313, IsPremium: false},
+		{ID: "5104841245755180591", IDInt64: 5104841245755180591, Emoticon: "💎", DocID: 900106, StickerID: 900106, EffectStickerID: 900106, EffectAnimationID: 900106, IsPremium: false},
+	}
+}
+
+// BuiltinMessageEffectsIfEnabled returns the 6 builtin effects when enabled, or an empty non-nil slice when disabled.
+func BuiltinMessageEffectsIfEnabled(enabled bool) []MessageEffect {
+	if !enabled {
+		return []MessageEffect{}
+	}
+	return BuiltinMessageEffects()
 }
 
 type QuickReply struct {
@@ -851,24 +1015,25 @@ type PollOption struct {
 }
 
 type Poll struct {
-	PollID        string       `json:"poll_id"`
-	MessageID     string       `json:"message_id"`
-	ChannelID     string       `json:"channel_id"`
-	ChannelType   uint8        `json:"channel_type"`
-	CreatorUID    string       `json:"creator_uid"`
-	Question      string       `json:"question"`
-	AllowMultiple bool         `json:"allow_multiple"`
-	IsAnonymous   bool         `json:"is_anonymous"`
-	IsClosed      bool         `json:"is_closed"`
-	IsQuiz        bool         `json:"is_quiz,omitempty"`
-	CorrectOption int          `json:"correct_option,omitempty"`
-	Solution      string       `json:"solution,omitempty"`
-	ClosePeriod   int          `json:"close_period,omitempty"`
-	CloseDate     *time.Time   `json:"close_date,omitempty"`
-	Options       []PollOption     `json:"options"`
-	TotalVoters   int              `json:"total_voters"`
-	UserVotes     map[string][]int `json:"-"`
-	CreatedAt     time.Time        `json:"created_at"`
+	PollID         string           `json:"poll_id"`
+	MessageID      string           `json:"message_id"`
+	ChannelID      string           `json:"channel_id"`
+	ChannelType    uint8            `json:"channel_type"`
+	CreatorUID     string           `json:"creator_uid"`
+	Question       string           `json:"question"`
+	AllowMultiple  bool             `json:"allow_multiple"`
+	IsAnonymous    bool             `json:"is_anonymous"`
+	IsClosed       bool             `json:"is_closed"`
+	IsQuiz         bool             `json:"is_quiz,omitempty"`
+	CorrectOption  int              `json:"correct_option,omitempty"`
+	CorrectAnswers []int            `json:"correct_answers,omitempty"`
+	Solution       string           `json:"solution,omitempty"`
+	ClosePeriod    int              `json:"close_period,omitempty"`
+	CloseDate      *time.Time       `json:"close_date,omitempty"`
+	Options        []PollOption     `json:"options"`
+	TotalVoters    int              `json:"total_voters"`
+	UserVotes      map[string][]int `json:"-"`
+	CreatedAt      time.Time        `json:"created_at"`
 }
 
 type ScheduledMessage struct {

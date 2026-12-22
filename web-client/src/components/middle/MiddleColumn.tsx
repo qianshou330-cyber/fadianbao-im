@@ -7,6 +7,7 @@ import type { ActiveEmojiInteraction, AnimationLevel, MessageListType, ThemeKey,
 import type { PaneState } from './hooks/useHeaderPane';
 import { MAIN_THREAD_ID } from '../../api/types';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   ANIMATION_END_DELAY,
   ANONYMOUS_USER_ID,
@@ -264,6 +265,8 @@ function MiddleColumn({
   const { isTablet, isDesktop } = useAppLayout();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const effectiveCanUnpin = Boolean(canUnpin && fdbFlags.isAllowed('allow_pin_messages'));
   const [dropAreaState, setDropAreaState] = useState(DropAreaState.None);
   const [isScrollDownNeeded, setIsScrollDownNeeded] = useState(false);
   const isScrollDownShown = isScrollDownNeeded && (!isMobile || !hasActiveMiddleSearch);
@@ -480,6 +483,7 @@ function MiddleColumn({
   });
 
   const handleOpenUnpinModal = useLastCallback(() => {
+    if (!effectiveCanUnpin) return;
     setIsUnpinModalOpen(true);
   });
 
@@ -488,6 +492,7 @@ function MiddleColumn({
   });
 
   const handleUnpinAllMessages = useLastCallback(() => {
+    if (!effectiveCanUnpin) return;
     unpinAllMessages({ chatId: chatId!, threadId: threadId! });
     closeUnpinModal();
     openPreviousChat();
@@ -536,7 +541,7 @@ function MiddleColumn({
   ) || (isAccountFrozen && freezeAppealChat?.id !== chatId);
   const hasFooterActionBar = getHasFooterActionBar({
     isPinnedMessageList,
-    canUnpin,
+    canUnpin: effectiveCanUnpin,
     canShowOpenChatButton,
     canSubscribe: renderingCanSubscribe,
     shouldJoinToSend: renderingShouldJoinToSend,
@@ -553,7 +558,7 @@ function MiddleColumn({
     canPost: renderingCanPost,
     withExtraShift,
     isPinnedMessageList,
-    canUnpin,
+    canUnpin: effectiveCanUnpin,
     canShowOpenChatButton,
     canSubscribe: renderingCanSubscribe,
     shouldJoinToSend: renderingShouldJoinToSend,
@@ -695,7 +700,7 @@ function MiddleColumn({
                     isMuted={renderingIsMuted}
                     linkedMonoforumId={renderingLinkedMonoforumId}
                     areGiftsAvailable={renderingAreGiftsAvailable}
-                    canUnpinAll={Boolean(isPinnedMessageList && canUnpin)}
+                    canUnpinAll={Boolean(isPinnedMessageList && effectiveCanUnpin)}
                     pinnedMessagesCount={pinnedMessagesCount}
                     canOpenSavedChat={canShowOpenChatButton}
                     savedChatId={canShowOpenChatButton ? String(renderingThreadId) : undefined}

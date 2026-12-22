@@ -172,7 +172,7 @@ const AttachMenu = ({
     updateAttachmentSettings({ shouldCompress: true });
     openSystemFilesDialog(
       Array.from(canSendVideoAndPhoto ? CONTENT_TYPES_WITH_PREVIEW : (
-        canSendPhotos ? SUPPORTED_PHOTO_CONTENT_TYPES : SUPPORTED_VIDEO_CONTENT_TYPES
+        effectivePhotos ? SUPPORTED_PHOTO_CONTENT_TYPES : SUPPORTED_VIDEO_CONTENT_TYPES
       )).join(','),
       (e) => handleFileSelect(e),
     );
@@ -180,7 +180,7 @@ const AttachMenu = ({
 
   const handleDocumentSelect = useLastCallback(() => {
     updateAttachmentSettings({ shouldCompress: false });
-    openSystemFilesDialog(!canSendDocuments && canSendAudios
+    openSystemFilesDialog(!effectiveDocuments && canSendAudios
       ? Array.from(SUPPORTED_AUDIO_CONTENT_TYPES).join(',') : (
         '*'
       ), (e) => handleFileSelect(e, true));
@@ -191,7 +191,9 @@ const AttachMenu = ({
     onFileSelect([file]);
   });
 
+  const allowMiniApps = isAllowed('allow_mini_apps');
   const bots = useMemo(() => {
+    if (!allowMiniApps) return undefined;
     return attachBots
       ? Object.values(attachBots).filter((bot) => {
         if (!peerType || !bot.isForAttachMenu || bot.id === oldWalletBotId) return false;
@@ -203,7 +205,7 @@ const AttachMenu = ({
         return bot.attachMenuPeerTypes!.includes(peerType);
       })
       : undefined;
-  }, [attachBots, chatId, peerType, oldWalletBotId]);
+  }, [allowMiniApps, attachBots, chatId, peerType, oldWalletBotId]);
 
   const lang = useLang();
 

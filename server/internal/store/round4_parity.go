@@ -18,6 +18,7 @@ func (m *MemoryStore) UpdateFolderFilterJSON(_ context.Context, ownerUID, folder
 		return ErrNotFound
 	}
 	f.FilterJSON = filterJSON
+	f.FiltersJSON = filterJSON
 	return nil
 }
 

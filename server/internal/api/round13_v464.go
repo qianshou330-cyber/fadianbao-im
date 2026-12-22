@@ -343,6 +343,9 @@ func (s *Server) handleIssueMiniAppWSTicket(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	if !s.requireFeature(w, r, "allow_mini_apps") {
+		return
+	}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, http.StatusBadRequest, "invalid mini app id")

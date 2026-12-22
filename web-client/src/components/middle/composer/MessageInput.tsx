@@ -17,6 +17,7 @@ import type {
   RichEditor, RichEditorMediaEditHandler, RichEditorMediaFilesHandler,
 } from './richEditorTypes';
 
+import { fdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { DEBUG, EDITABLE_INPUT_ID, EDITABLE_INPUT_MODAL_ID } from '../../../config';
 import { requestForcedReflow, requestMutation } from '../../../lib/fasterdom/fasterdom';
 import { getRichMessageUsage } from '../../../global/helpers/richMessage';
@@ -623,6 +624,9 @@ const MessageInput = ({
     if (!isMainInput || !richEditor.isEmpty()) return;
 
     if (getIsKeyboardShortcut(e, 'editLastMessage')) {
+      if (!fdbFeatureFlags.isAllowed('allow_message_edit')) {
+        return;
+      }
       handleEmptyInputShortcut(e);
       editLastMessage();
     } else if (getIsKeyboardShortcut(e, 'replyToPreviousMessage')) {

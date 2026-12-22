@@ -12,6 +12,7 @@ import (
 
 	"fadianbao/server/internal/api"
 	"fadianbao/server/internal/models"
+	"fadianbao/server/internal/store"
 
 	"github.com/google/uuid"
 	"github.com/gotd/td/bin"
@@ -376,9 +377,99 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.ChatOnlines{Onlines: 1}, true, nil
 
 	case tg.MessagesGetSavedHistoryRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetSavedHistoryRequest
-		_ = req.Decode(r.buf)
-		return &tg.MessagesMessages{}, true, nil
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
+			return &tg.MessagesMessages{}, true, nil
+		}
+		savedKey := auditChannelKey(me.UID, me.UID, models.ChannelTypePerson)
+		meTGID := g.idMap.UserID(r.ctx, g.store, me.UID)
+		savedRP := &resolvedPeer{
+			TargetID:    me.UID,
+			ChannelKey:  savedKey,
+			ChannelType: models.ChannelTypePerson,
+			TGPeer:      &tg.PeerUser{UserID: meTGID},
+		}
+		var filterFwdUID string
+		if req.Peer != nil {
+			switch req.Peer.(type) {
+			case *tg.InputPeerEmpty, *tg.InputPeerSelf:
+			default:
+				if peerRP, pErr := g.resolveInputPeer(r.ctx, me, req.Peer); pErr == nil && peerRP != nil && peerRP.ChannelType == models.ChannelTypePerson && peerRP.TargetID != me.UID {
+					filterFwdUID = peerRP.TargetID
+				}
+			}
+		}
+		if filterFwdUID == "" {
+			histReq := &tg.MessagesGetHistoryRequest{
+				Peer:       &tg.InputPeerSelf{},
+				OffsetID:   req.OffsetID,
+				OffsetDate: req.OffsetDate,
+				AddOffset:  req.AddOffset,
+				Limit:      req.Limit,
+				MaxID:      req.MaxID,
+				MinID:      req.MinID,
+				Hash:       req.Hash,
+			}
+			res, hErr := g.handleMessagesGetHistory(r.ctx, me, savedRP, histReq)
+			if hErr != nil {
+				return nil, true, hErr
+			}
+			return res, true, nil
+		}
+		// Filter saved messages forwarded from a specific peer
+		limit := req.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 40
+		}
+		settings, _ := g.store.GetSettings(r.ctx)
+		excludeRecalled := !g.shouldRetainRecalledForViewer(r.ctx, settings, me.UID)
+		rawMsgs, _, qErr := g.store.ListChannelMessagesByTGID(r.ctx, models.TGHistoryQuery{
+			ChannelID:       savedKey,
+			ChannelType:     models.ChannelTypePerson,
+			OffsetID:        req.OffsetID,
+			OffsetDate:      req.OffsetDate,
+			MaxID:           req.MaxID,
+			MinID:           req.MinID,
+			Limit:           200,
+			ViewerUID:       me.UID,
+			ExcludeRecalled: excludeRecalled,
+		})
+		if qErr != nil {
+			return nil, true, tgerr.New(500, "INTERNAL")
+		}
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		userMap := map[int64]*tg.User{meTG.ID: meTG}
+		chatMap := map[int64]*tg.Channel{}
+		bc := g.newAuditMessageBatchCtx(r.ctx, me.UID)
+		out := make([]tg.MessageClass, 0, limit)
+		for i := range rawMsgs {
+			var pm map[string]any
+			if json.Unmarshal([]byte(rawMsgs[i].PayloadJSON), &pm) != nil {
+				continue
+			}
+			if fwdUID, _ := pm["fwd_from_uid"].(string); fwdUID != filterFwdUID {
+				continue
+			}
+			m, us, cs := g.mapAuditMessageClassWithBatch(r.ctx, &rawMsgs[i], me.UID, bc)
+			collectUsersAndChats(userMap, chatMap, us, cs)
+			g.ensureMessageClassPeersPopulated(r.ctx, me.UID, m, userMap, chatMap)
+			out = append(out, m)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return &tg.MessagesMessages{
+			Messages: out,
+			Chats:    mapValuesChats(chatMap),
+			Users:    mapValuesUsers(userMap),
+		}, true, nil
 
 	case tg.MessagesGetMessagesReactionsRequestTypeID:
 		var req tg.MessagesGetMessagesReactionsRequest
@@ -386,9 +477,72 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.Updates{}, true, nil
 
 	case tg.ContactsGetBirthdaysRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.ContactsGetBirthdaysRequest
 		_ = req.Decode(r.buf)
-		return &tg.ContactsContactBirthdays{}, true, nil
+		if g.store == nil {
+			return &tg.ContactsContactBirthdays{}, true, nil
+		}
+		contacts, err := g.store.ListContacts(r.ctx, me.UID)
+		if err != nil || len(contacts) == 0 {
+			return &tg.ContactsContactBirthdays{}, true, nil
+		}
+		isAdmin := models.IsAdminRole(me.Role)
+		outContacts := make([]tg.ContactBirthday, 0, len(contacts))
+		userMap := map[int64]*tg.User{}
+		seen := make(map[string]struct{}, len(contacts))
+		for _, c := range contacts {
+			if c.UID == "" || c.UID == me.UID {
+				continue
+			}
+			if _, dup := seen[c.UID]; dup {
+				continue
+			}
+			seen[c.UID] = struct{}{}
+			u, uErr := g.store.GetUserByUID(r.ctx, c.UID)
+			if uErr != nil || u == nil || strings.TrimSpace(u.Birthday) == "" {
+				continue
+			}
+			if !isAdmin && g.store.IsBlocked(r.ctx, u.UID, me.UID) {
+				continue
+			}
+			if rules := g.getUserPrivacyCached(r.ctx, u.UID); rules != nil {
+				if rule, hasRule := rules["birthday"]; hasRule {
+					cp := rule
+					isReverseContact := g.store.HasContact(r.ctx, u.UID, me.UID)
+					if !evalPrivacyRule(me, u, isReverseContact, &cp) {
+						continue
+					}
+				}
+			}
+			bParts := strings.Split(strings.TrimSpace(u.Birthday), "-")
+			if len(bParts) != 3 {
+				continue
+			}
+			yr, _ := strconv.Atoi(bParts[0])
+			mo, _ := strconv.Atoi(bParts[1])
+			dy, _ := strconv.Atoi(bParts[2])
+			if mo < 1 || mo > 12 || dy < 1 || dy > 31 {
+				continue
+			}
+			bday := tg.Birthday{Day: dy, Month: mo}
+			if yr >= 1900 && yr <= 2100 {
+				bday.SetYear(yr)
+			}
+			tu := g.mapUser(r.ctx, u, me.UID, false)
+			userMap[tu.ID] = tu
+			outContacts = append(outContacts, tg.ContactBirthday{
+				ContactID: tu.ID,
+				Birthday:  bday,
+			})
+		}
+		return &tg.ContactsContactBirthdays{
+			Contacts: outContacts,
+			Users:    mapValuesUsers(userMap),
+		}, true, nil
 
 	case tg.AccountGetWebBrowserSettingsRequestTypeID:
 		var req tg.AccountGetWebBrowserSettingsRequest
@@ -882,28 +1036,25 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 	case tg.MessagesGetAvailableEffectsRequestTypeID:
 		var req tg.MessagesGetAvailableEffectsRequest
 		_ = req.Decode(r.buf)
+		allowEffects := true
+		if g.store != nil {
+			if uid := r.session.getUserUID(); uid != "" {
+				if u, uErr := g.store.GetUserByUID(r.ctx, uid); uErr == nil && u != nil {
+					allowEffects = g.isFeatureAllowed(r.ctx, u, "allow_message_effects")
+				} else if sys, sErr := g.store.GetSettings(r.ctx); sErr == nil {
+					allowEffects = sys.Features.AllowMessageEffects
+				}
+			} else if sys, sErr := g.store.GetSettings(r.ctx); sErr == nil {
+				allowEffects = sys.Features.AllowMessageEffects
+			}
+		}
+		if !allowEffects {
+			return &tg.MessagesAvailableEffects{Hash: 0}, true, nil
+		}
 		return g.buildAvailableEffects(g.sessionDC(r), req.Hash), true, nil
 
-	// 1-on-1 Voice/Video Call RPCs are handled in handlers_calls.go. Group call RPCs below remain gated by allow_group_call.
-	case tg.PhoneCreateGroupCallRequestTypeID:
-		me, err := g.requireAuth(r)
-		if err != nil {
-			return nil, true, err
-		}
-		var req tg.PhoneCreateGroupCallRequest
-		_ = req.Decode(r.buf)
-		if !g.isFeatureAllowed(r.ctx, me, "allow_group_call") {
-			return nil, true, tgerr.New(403, "GROUPCALL_FORBIDDEN")
-		}
-		return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
-
-	case tg.PhoneGetGroupCallRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
-			return nil, true, err
-		}
-		var req tg.PhoneGetGroupCallRequest
-		_ = req.Decode(r.buf)
-		return nil, true, tgerr.New(400, "GROUPCALL_INVALID")
+	// 1-on-1 Voice/Video Calls are handled in handlers_calls.go;
+	// Multi-party Group Calls (14 phone.*GroupCall RPCs) are handled in handlers_group_calls.go.
 
 	case tg.MessagesGetDialogFiltersRequestTypeID:
 		me, err := g.requireAuth(r)
@@ -913,6 +1064,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		var req tg.MessagesGetDialogFiltersRequest
 		_ = req.Decode(r.buf)
 		filters := []tg.DialogFilterClass{&tg.DialogFilterDefault{}}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_folders") {
+			return &tg.MessagesDialogFilters{
+				TagsEnabled: false,
+				Filters:     filters,
+			}, true, nil
+		}
 		if g.store != nil {
 			inviteByFolder := map[string]bool{}
 			if invs, err := g.store.ListChatlistInvites(r.ctx, me.UID); err == nil {
@@ -947,8 +1104,12 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		}, true, nil
 
 	case tg.MessagesToggleDialogFilterTagsRequestTypeID:
-		if _, err := g.requireAuth(r); err != nil {
+		me, err := g.requireAuth(r)
+		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_folders") {
+			return nil, true, tgerr.New(403, "CHAT_FOLDERS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesToggleDialogFilterTagsRequest
 		_ = req.Decode(r.buf)
@@ -958,6 +1119,9 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_folders") {
+			return nil, true, tgerr.New(403, "CHAT_FOLDERS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesUpdateDialogFilterRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -1071,6 +1235,9 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_chat_folders") {
+			return nil, true, tgerr.New(403, "CHAT_FOLDERS_DISABLED_BY_ADMIN")
 		}
 		var req tg.MessagesUpdateDialogFiltersOrderRequest
 		if err := req.Decode(r.buf); err != nil {
@@ -1594,9 +1761,58 @@ func (g *Gateway) handleSystemRPC(r *reqCtx, id uint32) (bin.Encoder, bool, erro
 		return &tg.MessagesAllStickers{Hash: 1}, true, nil
 
 	case tg.MessagesGetPinnedSavedDialogsRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
 		var req tg.MessagesGetPinnedSavedDialogsRequest
 		_ = req.Decode(r.buf)
-		return &tg.MessagesSavedDialogs{}, true, nil
+		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
+			return &tg.MessagesSavedDialogs{}, true, nil
+		}
+		pref := g.loadChannelPref(r.ctx, me.UID, me.UID, models.ChannelTypePerson)
+		if !pref.IsPinned {
+			return &tg.MessagesSavedDialogs{}, true, nil
+		}
+		savedKey := auditChannelKey(me.UID, me.UID, models.ChannelTypePerson)
+		latest, err := g.store.GetChannelLatestMessage(r.ctx, savedKey, models.ChannelTypePerson)
+		if err != nil || latest == nil {
+			return &tg.MessagesSavedDialogs{}, true, nil
+		}
+		meTG := g.mapUser(r.ctx, me, me.UID, true)
+		topMsg, us, cs := g.mapAuditMessage(r.ctx, latest, me.UID)
+		userMap := map[int64]*tg.User{meTG.ID: meTG}
+		chatMap := map[int64]*tg.Channel{}
+		collectUsersAndChats(userMap, chatMap, us, cs)
+		return &tg.MessagesSavedDialogs{
+			Dialogs: []tg.SavedDialogClass{
+				&tg.SavedDialog{
+					Pinned:     true,
+					Peer:       &tg.PeerUser{UserID: meTG.ID},
+					TopMessage: topMsg.ID,
+				},
+			},
+			Messages: []tg.MessageClass{topMsg},
+			Chats:    mapValuesChats(chatMap),
+			Users:    mapValuesUsers(userMap),
+		}, true, nil
+
+	case tg.MessagesToggleSavedDialogPinRequestTypeID:
+		me, err := g.requireAuth(r)
+		if err != nil {
+			return nil, true, err
+		}
+		var req tg.MessagesToggleSavedDialogPinRequest
+		if err := req.Decode(r.buf); err != nil {
+			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_saved_messages") {
+			return nil, true, tgerr.New(403, "SAVED_MESSAGES_DISABLED_BY_ADMIN")
+		}
+		pref := g.loadChannelPref(r.ctx, me.UID, me.UID, models.ChannelTypePerson)
+		pref.IsPinned = req.Pinned
+		_ = g.store.UpsertChannelPref(r.ctx, pref)
+		return &tg.BoolTrue{}, true, nil
 
 	case tg.MessagesGetEmojiGameInfoRequestTypeID:
 		var req tg.MessagesGetEmojiGameInfoRequest
@@ -1842,7 +2058,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		insecureHostValues = append(insecureHostValues, &tg.JSONString{Value: h})
 	}
 	miniAppRouteEntries := []tg.JSONObjectValue{}
-	if g.store != nil {
+	if g.store != nil && flagBool(f.AllowMiniApps) {
 		var viewerUser *models.User
 		if uid := r.session.getUserUID(); uid != "" {
 			viewerUser, _ = g.store.GetUserByUID(r.ctx, uid)
@@ -1932,7 +2148,18 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 			directUploadToken = g.apiSrv.IssueDirectUploadToken(uid, dbSid)
 		}
 	}
-	directUploadEnabled := true
+	directUploadEnabled := models.EffectiveDirectOSSUploadEnabled(settings)
+	diceEmojis := []tg.JSONValueClass{}
+	if flagBool(f.AllowDiceGames) {
+		diceEmojis = []tg.JSONValueClass{
+			&tg.JSONString{Value: "🎲"},
+			&tg.JSONString{Value: "🎯"},
+			&tg.JSONString{Value: "🏀"},
+			&tg.JSONString{Value: "⚽"},
+			&tg.JSONString{Value: "🎳"},
+			&tg.JSONString{Value: "🎰"},
+		}
+	}
 
 	items := []tg.JSONObjectValue{
 		{Key: "mtproto_engine_rust_disabled", Value: &tg.JSONBool{Value: true}},
@@ -1945,7 +2172,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "settings_display_passkeys", Value: &tg.JSONBool{Value: false}},
 		{Key: "wallet_enabled", Value: &tg.JSONBool{Value: false}},
 		{Key: "news_feed", Value: &tg.JSONString{Value: "disabled"}},
-		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: true}},
+		{Key: "dialog_filters_enabled", Value: &tg.JSONBool{Value: flagBool(f.AllowChatFolders)}},
 		{Key: "getfile_experimental_params", Value: &tg.JSONBool{Value: true}},
 		{Key: "keep_alive_service", Value: &tg.JSONBool{Value: true}},
 		{Key: "background_connection", Value: &tg.JSONBool{Value: true}},
@@ -1955,15 +2182,8 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "todo_item_length_max", Value: &tg.JSONNumber{Value: 256}},
 		{Key: "upload_max_fileparts_default", Value: &tg.JSONNumber{Value: maxFileParts}},
 		{Key: "upload_max_fileparts_premium", Value: &tg.JSONNumber{Value: maxFileParts}},
-		// S2: Enable all 6 official interactive dice/game animations
-		{Key: "emojies_send_dice", Value: &tg.JSONArray{Value: []tg.JSONValueClass{
-			&tg.JSONString{Value: "🎲"},
-			&tg.JSONString{Value: "🎯"},
-			&tg.JSONString{Value: "🏀"},
-			&tg.JSONString{Value: "⚽"},
-			&tg.JSONString{Value: "🎳"},
-			&tg.JSONString{Value: "🎰"},
-		}}},
+		// S2: Official interactive dice/game animations (empty when allow_dice_games=false)
+		{Key: "emojies_send_dice", Value: &tg.JSONArray{Value: diceEmojis}},
 		// S4: Free Enterprise Premium Unlocked Quotas (no paid subscription required)
 		{Key: "dialogs_pinned_limit_default", Value: &tg.JSONNumber{Value: 10}},
 		{Key: "dialogs_pinned_limit_premium", Value: &tg.JSONNumber{Value: 10}},
@@ -2019,6 +2239,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_media_cdn_urls", Value: &tg.JSONArray{Value: cdnURLVals}},
 		{Key: "fdb_media_cdn_direct_oss_enabled", Value: &tg.JSONBool{Value: directOSS}},
 		{Key: "fdb_direct_upload_enabled", Value: &tg.JSONBool{Value: directUploadEnabled}},
+		{Key: "fdb_oss_upload_accelerated", Value: &tg.JSONBool{Value: strings.TrimSpace(settings.OSSUploadEndpoint) != ""}},
 		{Key: "fdb_direct_upload_base_url", Value: &tg.JSONString{Value: directUploadBaseURL}},
 		{Key: "fdb_direct_upload_min_bytes", Value: &tg.JSONNumber{Value: float64(api.DirectUploadMinBytes)}},
 		{Key: "fdb_direct_upload_chunk_bytes", Value: &tg.JSONNumber{Value: 4194304}},
@@ -2040,7 +2261,7 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_anti_recall_mode", Value: &tg.JSONString{Value: antiRecallMode}},
 		{Key: "fdb_anti_recall_policy", Value: &tg.JSONString{Value: settings.AntiRecallPolicy}},
 
-		// Full 48 Enterprise Feature Flags (live-synced via UpdateConfig; call flags are policy-driven without blind bypass)
+		// Full 59 Enterprise Feature Flags (live-synced via UpdateConfig; global non-bypass flags have no blind admin bypass)
 		{Key: "fdb_allow_send_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendImage)}},
 		{Key: "fdb_allow_send_original_image", Value: &tg.JSONBool{Value: flagBool(f.AllowSendOriginalImage)}},
 		{Key: "fdb_allow_send_file", Value: &tg.JSONBool{Value: flagBool(f.AllowSendFile)}},
@@ -2093,6 +2314,17 @@ func (g *Gateway) buildAppConfig(r *reqCtx) *tg.HelpAppConfig {
 		{Key: "fdb_allow_global_search", Value: &tg.JSONBool{Value: flagBool(f.AllowGlobalSearch)}},
 		{Key: "fdb_allow_media_download", Value: &tg.JSONBool{Value: flagBool(f.AllowMediaDownload)}},
 		{Key: "fdb_enable_screenshot_notify", Value: &tg.JSONBool{Value: models.EffectiveEnableScreenshotNotify(settings)}},
+		// Round 26: 10 new flags (50..59)
+		{Key: "fdb_allow_voice_transcription", Value: &tg.JSONBool{Value: f.AllowVoiceTranscription}},
+		{Key: "fdb_allow_mini_apps", Value: &tg.JSONBool{Value: flagBool(f.AllowMiniApps)}},
+		{Key: "fdb_allow_message_effects", Value: &tg.JSONBool{Value: flagBool(f.AllowMessageEffects)}},
+		{Key: "fdb_allow_scheduled_messages", Value: &tg.JSONBool{Value: flagBool(f.AllowScheduledMessages)}},
+		{Key: "fdb_allow_video_avatar", Value: &tg.JSONBool{Value: flagBool(f.AllowVideoAvatar)}},
+		{Key: "fdb_allow_video_notes", Value: &tg.JSONBool{Value: flagBool(f.AllowVideoNotes)}},
+		{Key: "fdb_allow_dice_games", Value: &tg.JSONBool{Value: flagBool(f.AllowDiceGames)}},
+		{Key: "fdb_allow_chat_folders", Value: &tg.JSONBool{Value: flagBool(f.AllowChatFolders)}},
+		{Key: "fdb_allow_chat_themes", Value: &tg.JSONBool{Value: flagBool(f.AllowChatThemes)}},
+		{Key: "fdb_allow_qr_login", Value: &tg.JSONBool{Value: flagBool(f.AllowQRLogin)}},
 	}
 	return &tg.HelpAppConfig{
 		Hash:   int(time.Now().Unix()),
@@ -2133,17 +2365,7 @@ func (g *Gateway) effectiveMediaCDNConfig(ctx context.Context) (baseURL string, 
 }
 
 func storeDefaultSettings() models.SystemSettings {
-	return models.SystemSettings{
-		RegistrationMode:            models.RegModeInviteOnly,
-		AntiRecallPolicy:            models.PolicyAllUsers,
-		BroadcastPolicy:             models.PolicyAllUsers,
-		VoiceCallPolicy:             models.VoiceCallPolicyAdminToMember,
-		AdminBypassFlags:            true,
-		InviteGreetingTemplate:      models.DefaultInviteGreetingTemplate,
-		GroupMessageRetentionDays:   3,
-		PrivateMessageRetentionDays: 30,
-		Features:                    models.DefaultFeatureFlags(),
-	}
+	return store.DefaultSettings()
 }
 
 func mtprotoFolderID(uid string, filterID int) string {

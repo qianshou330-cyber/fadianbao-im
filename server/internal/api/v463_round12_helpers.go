@@ -623,6 +623,10 @@ func (s *Server) getQRLoginBridge() QRLoginBridge {
 }
 
 func (s *Server) handleQRLoginCreate(w http.ResponseWriter, r *http.Request) {
+	if settings, err := s.store.GetSettings(r.Context()); err == nil && !settings.Features.AllowQRLogin {
+		writeErr(w, http.StatusForbidden, "管理员已关闭扫码登录功能")
+		return
+	}
 	var req struct {
 		DeviceName string `json:"device_name"`
 		Platform   string `json:"platform"`
@@ -669,6 +673,10 @@ func (s *Server) handleQRLoginCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQRLoginStatus(w http.ResponseWriter, r *http.Request) {
+	if settings, err := s.store.GetSettings(r.Context()); err == nil && !settings.Features.AllowQRLogin {
+		writeErr(w, http.StatusForbidden, "管理员已关闭扫码登录功能")
+		return
+	}
 	tokB64 := strings.TrimSpace(r.URL.Query().Get("token"))
 	if tokB64 == "" {
 		tokB64 = strings.TrimSpace(chi.URLParam(r, "token"))
@@ -745,6 +753,9 @@ func (s *Server) handleQRLoginStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQRLoginAccept(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFeature(w, r, "allow_qr_login") {
+		return
+	}
 	claims := getClaims(r.Context())
 	if claims == nil || claims.UID == "" {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")

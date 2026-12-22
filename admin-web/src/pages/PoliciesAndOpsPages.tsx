@@ -43,6 +43,7 @@ import {
   AntiRecallMode,
   AppRelease,
   copyTextToClipboard,
+  FeatureFlags,
   InviteCode,
   MediaOSSStatusResponse,
   SmsLogItem,
@@ -553,23 +554,40 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
     setSavingSection(section);
     setSaveErr('');
     try {
-      let payload: Partial<SystemSettings>;
+      let payload: Partial<Omit<SystemSettings, 'features'>> & { features?: Partial<FeatureFlags> };
       const parsedCdnUrls = parseCdnUrlsText(mediaCdnUrlsText);
 
       if (section === 'policy') {
         const effectiveAntiRecallMode = resolveAntiRecallMode(settings);
         const normalizedAntiRecallPolicy =
-          (effectiveAntiRecallMode === 'keep_with_notice' || effectiveAntiRecallMode === 'hide_member_revoke') &&
-          (!settings.anti_recall_policy || settings.anti_recall_policy === 'disabled')
-            ? 'all_users'
-            : settings.anti_recall_policy;
-        // Patch only policy-section fields so unrelated feature flags or concurrent edits are never overwritten
+          effectiveAntiRecallMode === 'allow_normal'
+            ? 'disabled'
+            : !settings.anti_recall_policy || settings.anti_recall_policy === 'disabled'
+              ? 'all_users'
+              : settings.anti_recall_policy;
+        // Patch only policy-section fields so unrelated feature flags or concurrent edits are never overwritten.
+        // When switching to allow_normal (or keep_with_notice), also sync features.allow_message_recall=true
+        // so recall never stays stuck at false after high-security preset / category toggle.
         payload = {
           registration_mode: settings.registration_mode,
           broadcast_policy: settings.broadcast_policy,
           anti_recall_mode: effectiveAntiRecallMode,
           anti_recall_policy: normalizedAntiRecallPolicy,
           invite_greeting_template: settings.invite_greeting_template,
+          ...(effectiveAntiRecallMode === 'allow_normal' || effectiveAntiRecallMode === 'keep_with_notice'
+            ? {
+                features: settings.features
+                  ? {
+                      ...settings.features,
+                      anti_recall_mode: effectiveAntiRecallMode,
+                      allow_message_recall: true,
+                    }
+                  : {
+                      anti_recall_mode: effectiveAntiRecallMode,
+                      allow_message_recall: true,
+                    },
+              }
+            : {}),
         };
       } else if (section === 'retention') {
         payload = {
@@ -883,16 +901,23 @@ export function PoliciesPage({ client }: { client: AdminApiClient }) {
                     onChange={() =>
                       setSettings((prev) => {
                         const nextPolicy =
-                          (opt.value === 'keep_with_notice' || opt.value === 'hide_member_revoke') &&
-                          (!prev.anti_recall_policy || prev.anti_recall_policy === 'disabled')
-                            ? 'all_users'
-                            : prev.anti_recall_policy;
+                          opt.value === 'allow_normal'
+                            ? 'disabled'
+                            : !prev.anti_recall_policy || prev.anti_recall_policy === 'disabled'
+                              ? 'all_users'
+                              : prev.anti_recall_policy;
                         return {
                           ...prev,
                           anti_recall_mode: opt.value,
                           anti_recall_policy: nextPolicy,
                           features: prev.features
-                            ? { ...prev.features, anti_recall_mode: opt.value }
+                            ? {
+                                ...prev.features,
+                                anti_recall_mode: opt.value,
+                                ...(opt.value === 'allow_normal' || opt.value === 'keep_with_notice'
+                                  ? { allow_message_recall: true }
+                                  : {}),
+                              }
                             : prev.features,
                         };
                       })

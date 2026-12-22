@@ -12,6 +12,7 @@ import {
   type AnimationLevel, LeftColumnContent, type SettingsHighlight, SettingsScreens,
 } from '../../types';
 
+import { fdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   selectCurrentChat, selectIsChatListPanelOpen, selectIsCurrentUserFrozen, selectIsForumPanelOpen,
   selectPeerHasProfileBackground, selectTabState,
@@ -462,6 +463,7 @@ function LeftColumn({
   });
 
   const handleHotkeySavedMessages = useLastCallback(() => {
+    if (!fdbFeatureFlags.isAllowed('allow_saved_messages')) return;
     openChat({ id: currentUserId, shouldReplaceHistory: true });
   });
 

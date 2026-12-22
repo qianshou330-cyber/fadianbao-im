@@ -6,6 +6,8 @@ import {
 import type { ApiAvatarUpload, ApiPhoto } from '../../api/types';
 import { ApiMediaFormat } from '../../api/types';
 
+import { getActions } from '../../global';
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import { SUPPORTED_AVATAR_CONTENT_TYPES, SUPPORTED_VIDEO_CONTENT_TYPES } from '../../config';
 import { getVideoProfilePhotoMediaHash, getVideoProfilePhotoStartTs } from '../../global/helpers';
 import buildClassName from '../../util/buildClassName';
@@ -51,11 +53,20 @@ const AvatarEditable = ({
   currentAvatarPhoto,
   onChange,
 }: OwnProps) => {
+  const { showNotification } = getActions();
   const [selectedFile, setSelectedFile] = useState<File | undefined>();
   const [trimVideoFile, setTrimVideoFile] = useState<File | undefined>();
   const [selectedAvatar, setSelectedAvatar] = useState<SelectedAvatar | undefined>();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowVideoAvatar = fdbFlags.isAllowed('allow_video_avatar');
+  const acceptTypes = allowVideoAvatar
+    ? SUPPORTED_AVATAR_CONTENT_TYPES
+    : SUPPORTED_AVATAR_CONTENT_TYPES.split(',')
+      .map((s) => s.trim())
+      .filter((s) => !s.startsWith('video/') && !/\.(mp4|webm|mov)$/i.test(s))
+      .join(', ');
 
   const currentAvatarBlobUrl = useMedia(currentAvatarHash, false, ApiMediaFormat.BlobUrl);
   const currentAvatarPhotoUrl = useMedia(
@@ -101,6 +112,10 @@ const AvatarEditable = ({
 
     const isVideoFile = picked.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(picked.name);
     if (isVideoFile) {
+      if (!allowVideoAvatar) {
+        showNotification({ message: '管理员已关闭动态视频头像功能' });
+        return;
+      }
       const canUseMediaEditor = SUPPORTED_VIDEO_CONTENT_TYPES.has(picked.type)
         && typeof VideoEncoder !== 'undefined';
       if (!canUseMediaEditor) {
@@ -145,8 +160,9 @@ const AvatarEditable = ({
         <input
           className="avatar-input"
           type="file"
+          disabled={disabled}
           onChange={handleSelectFile}
-          accept={SUPPORTED_AVATAR_CONTENT_TYPES}
+          accept={acceptTypes}
         />
         <Icon name="camera-add" />
         {blobUrl && <img className="avatar-image" src={blobUrl} draggable={false} alt="" />}

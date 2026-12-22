@@ -603,6 +603,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
 		}
+		if g.store != nil {
+			if sys, sErr := g.store.GetSettings(r.ctx); sErr == nil && !sys.Features.AllowQRLogin {
+				return nil, true, tgerr.New(403, "QR_LOGIN_DISABLED_BY_ADMIN")
+			}
+		}
 		now := time.Now()
 		waiterPerm := g.permKeyForAuthKey(r.session.AuthKeyID64)
 		if waiterPerm == 0 {
@@ -673,6 +678,9 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		me, err := g.requireAuth(r)
 		if err != nil {
 			return nil, true, err
+		}
+		if !g.isFeatureAllowed(r.ctx, me, "allow_qr_login") {
+			return nil, true, tgerr.New(403, "QR_LOGIN_DISABLED_BY_ADMIN")
 		}
 		// Security (P0-6 / P0-MTP-3): fail-closed — an unconfirmed or missing session MUST NOT authorize another device via QR login!
 		if _, _, cErr := g.requireConfirmedSession(r.ctx, r.session, me.UID, "FRESH_ACCEPT_AUTHORISATION_FORBIDDEN"); cErr != nil {
@@ -751,6 +759,11 @@ func (g *Gateway) handleAuthRPC(r *reqCtx, id uint32) (bin.Encoder, bool, error)
 		var req tg.AuthImportLoginTokenRequest
 		if err := req.Decode(r.buf); err != nil {
 			return nil, true, err
+		}
+		if g.store != nil {
+			if sys, sErr := g.store.GetSettings(r.ctx); sErr == nil && !sys.Features.AllowQRLogin {
+				return nil, true, tgerr.New(403, "QR_LOGIN_DISABLED_BY_ADMIN")
+			}
 		}
 		tokKey := hex.EncodeToString(req.Token)
 		now := time.Now()

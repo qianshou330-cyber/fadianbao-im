@@ -13,6 +13,7 @@ import {
 } from '../api/types';
 import { SettingsScreens } from '../types';
 
+import { useFdbFeatureFlags } from '../api/fadianbao/featureFlags';
 import { ALL_FOLDER_ID } from '../config';
 import { selectCanShareFolder } from '../global/selectors';
 import { MEMO_EMPTY_ARRAY } from '../util/memo';
@@ -68,6 +69,8 @@ const useFolderTabs = (params: Params) => {
   } = !isReadOnly ? params : {};
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowSharedFolders = fdbFlags.isAllowed('allow_shared_folders');
   const { isMobile } = useAppLayout();
 
   const {
@@ -122,7 +125,7 @@ const useFolderTabs = (params: Params) => {
     return displayedFolders.map((folder, i) => {
       const { id, title } = folder;
       const isBlocked = false;
-      const canShareFolder = selectCanShareFolder(getGlobal(), id);
+      const canShareFolder = allowSharedFolders && selectCanShareFolder(getGlobal(), id);
       const contextActions: MenuItemContextAction[] = [];
 
       if (!isReadOnly) {
@@ -261,7 +264,7 @@ const useFolderTabs = (params: Params) => {
   }, [
     displayedFolders, maxFolders, folderCountersById, lang, chatFoldersById, maxChatLists, folderInvitesById,
     maxFolderInvites, folderUnreadChatsCountersById, isReadOnly, sidebarMode, isMobile, noEmoticons,
-    observeIntersectionForPlaying, unreadOnlyFolderIds, onOpenFolder,
+    observeIntersectionForPlaying, unreadOnlyFolderIds, onOpenFolder, allowSharedFolders,
   ]);
 
   return {

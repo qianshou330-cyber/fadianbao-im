@@ -12,18 +12,32 @@ import {
   AlertCircle,
   Search,
   X,
+  ShieldCheck,
+  Timer,
 } from 'lucide-react';
 import { AdminApiClient, AdminGroup, AnnouncementChannel } from '../api';
 import ConfirmActionModal from '../components/ConfirmActionModal';
 import { isImeEvent } from '../ime';
 
 type GroupKindFilter = 'all' | 'group' | 'forum' | 'channel';
+type GroupActionField = 'forum' | 'protect' | 'slow' | 'mute' | 'dissolve';
+
+const SLOW_MODE_OPTIONS: { value: number; label: string }[] = [
+  { value: 0, label: '关闭' },
+  { value: 10, label: '10秒' },
+  { value: 30, label: '30秒' },
+  { value: 60, label: '1分钟' },
+  { value: 300, label: '5分钟' },
+  { value: 900, label: '15分钟' },
+  { value: 3600, label: '1小时' },
+];
 
 export default function GroupsPage({ client }: { client: AdminApiClient }) {
   const [groups, setGroups] = useState<AdminGroup[]>([]);
   const [activeUserCount, setActiveUserCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{ groupId: string; field: GroupActionField } | null>(null);
+  const busyGroupId = busyAction?.groupId ?? null;
   const [searchQuery, setSearchQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<GroupKindFilter>('all');
   const [dissolveTarget, setDissolveTarget] = useState<AdminGroup | null>(null);
@@ -95,7 +109,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
 
   const toggleMuteAll = async (g: AdminGroup) => {
     if (busyGroupId) return;
-    setBusyGroupId(g.group_id);
+    setBusyAction({ groupId: g.group_id, field: 'mute' });
     setErrMsg('');
     try {
       await client.updateGroup(g.group_id, { is_muted_all: !g.is_muted_all });
@@ -104,14 +118,14 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '更新全员禁言状态失败');
     } finally {
-      setBusyGroupId(null);
+      setBusyAction(null);
     }
   };
 
   const toggleForumMode = async (g: AdminGroup) => {
     if (busyGroupId || g.kind === 'channel') return;
     const nextKind = g.kind === 'forum' ? 'group' : 'forum';
-    setBusyGroupId(g.group_id);
+    setBusyAction({ groupId: g.group_id, field: 'forum' });
     setErrMsg('');
     try {
       await client.updateGroup(g.group_id, { kind: nextKind });
@@ -120,14 +134,62 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '切换话题论坛模式失败');
     } finally {
-      setBusyGroupId(null);
+      setBusyAction(null);
+    }
+  };
+
+  const toggleProtectContent = async (g: AdminGroup) => {
+    if (busyGroupId) return;
+    const nextProtected = !Boolean(g.protect_content);
+    setBusyAction({ groupId: g.group_id, field: 'protect' });
+    setErrMsg('');
+    try {
+      const res = await client.updateGroup(g.group_id, { protect_content: nextProtected });
+      if (res?.group) {
+        setGroups((prev) => prev.map((item) => (item.group_id === g.group_id ? { ...item, ...res.group } : item)));
+      }
+      showMsg(
+        `${g.kind === 'channel' ? '频道' : '群组'}「${g.name}」已${nextProtected ? '开启防转发/防保存/防截屏保护' : '关闭防转发/防保存/防截屏保护'}`,
+        3500,
+      );
+      await load();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '更新群内防转发/防保存状态失败');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const changeSlowMode = async (g: AdminGroup, nextSec: number) => {
+    if (busyGroupId || g.kind === 'channel') return;
+    const curSec = Number(g.slow_mode_sec || 0);
+    if (!Number.isFinite(nextSec) || nextSec < 0 || nextSec === curSec) return;
+    setBusyAction({ groupId: g.group_id, field: 'slow' });
+    setErrMsg('');
+    try {
+      const res = await client.updateGroup(g.group_id, { slow_mode_sec: nextSec });
+      if (res?.group) {
+        setGroups((prev) => prev.map((item) => (item.group_id === g.group_id ? { ...item, ...res.group } : item)));
+      }
+      const label = SLOW_MODE_OPTIONS.find((opt) => opt.value === nextSec)?.label || `${nextSec}秒`;
+      showMsg(
+        nextSec === 0
+          ? `群组「${g.name}」已关闭慢速发言限制`
+          : `群组「${g.name}」慢速发言间隔已设为 ${label}`,
+        3500,
+      );
+      await load();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '更新慢速发言间隔失败');
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const confirmDissolveGroup = async () => {
     if (!dissolveTarget || busyGroupId) return;
     const g = dissolveTarget;
-    setBusyGroupId(g.group_id);
+    setBusyAction({ groupId: g.group_id, field: 'dissolve' });
     setErrMsg('');
     try {
       await client.deleteGroup(g.group_id);
@@ -138,7 +200,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       setDissolveTarget(null);
       setErrMsg(err instanceof Error ? err.message : '解散群组失败');
     } finally {
-      setBusyGroupId(null);
+      setBusyAction(null);
     }
   };
 
@@ -225,7 +287,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold text-white">群组、频道与话题论坛治理</h2>
-          <p className="text-sm text-slate-400">全站群聊/广播频道管控、单群话题论坛开关、一键全员禁言、解散与多通道官方系统公告推送</p>
+          <p className="text-sm text-slate-400">全站群聊/广播频道管控、单群话题论坛开关、群内防转发防保存、慢速发言间隔、一键全员禁言、解散与多通道官方系统公告推送</p>
         </div>
         <button
           onClick={() => void load()}
@@ -400,12 +462,24 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
       {/* Group Table */}
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm min-w-[780px]">
+          <table className="w-full text-left text-sm min-w-[1040px]">
             <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
               <tr>
                 <th className="px-4 py-3">名称 / ID</th>
                 <th className="px-4 py-3">类型</th>
                 <th className="px-4 py-3">话题论坛</th>
+                <th className="px-4 py-3" title="群内防转发 / 防保存 / 防截屏 (protect_content)">
+                  <span className="inline-flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+                    防转发/防保存
+                  </span>
+                </th>
+                <th className="px-4 py-3" title="慢速发言间隔 (slow_mode_sec)">
+                  <span className="inline-flex items-center gap-1">
+                    <Timer className="w-3.5 h-3.5 text-sky-400" />
+                    慢速发言
+                  </span>
+                </th>
                 <th className="px-4 py-3">成员数</th>
                 <th className="px-4 py-3">邀请短码</th>
                 <th className="px-4 py-3">全员禁言</th>
@@ -414,21 +488,26 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {filteredGroups.map((g) => {
-                const isRowBusy = busyGroupId === g.group_id;
+                const isForumBusy = busyAction?.groupId === g.group_id && busyAction.field === 'forum';
+                const isProtectBusy = busyAction?.groupId === g.group_id && busyAction.field === 'protect';
+                const isSlowBusy = busyAction?.groupId === g.group_id && busyAction.field === 'slow';
                 const isForum = g.kind === 'forum';
                 const isChannel = g.kind === 'channel';
+                const isProtected = Boolean(g.protect_content);
+                const curSlowSec = Number(g.slow_mode_sec || 0);
+                const hasCustomSlowSec = !SLOW_MODE_OPTIONS.some((opt) => opt.value === curSlowSec);
                 return (
                   <tr key={g.group_id} className="hover:bg-slate-800/30">
                     <td className="px-4 py-3">
                       <div className="font-semibold text-white">{g.name}</div>
                       <div className="text-xs font-mono text-slate-500">{g.group_id}</div>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-4 py-3 whitespace-nowrap">
                       <span className="px-2 py-0.5 rounded bg-slate-800 text-xs text-sky-300">
                         {isChannel ? '广播频道' : isForum ? '话题论坛群' : '普通群组'}
                       </span>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-4 py-3 whitespace-nowrap">
                       {isChannel ? (
                         <span className="text-xs text-slate-600">—</span>
                       ) : (
@@ -448,18 +527,73 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
                           <span
                             className={`w-2 h-2 rounded-full ${isForum ? 'bg-indigo-400' : 'bg-slate-600'}`}
                           />
-                          {isRowBusy ? '切换中…' : isForum ? '已开启' : '关闭'}
+                          {isForumBusy ? '切换中…' : isForum ? '已开启' : '关闭'}
                         </button>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-slate-300">
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        role="switch"
+                        data-testid={`group-protect-content-${g.group_id}`}
+                        aria-label={`${g.name} 群内防转发/防保存/防截屏`}
+                        aria-checked={isProtected}
+                        disabled={Boolean(busyGroupId)}
+                        title={
+                          isProtected
+                            ? '已开启群内防转发/防保存/防截屏（点击关闭）'
+                            : '点击开启群内防转发/防保存/防截屏'
+                        }
+                        onClick={() => void toggleProtectContent(g)}
+                        className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                          isProtected
+                            ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        } ${busyGroupId ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full ${isProtected ? 'bg-amber-400' : 'bg-slate-600'}`}
+                        />
+                        {isProtectBusy ? '保存中…' : isProtected ? '已防泄密' : '关闭'}
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      {isChannel ? (
+                        <span className="text-xs text-slate-600">—</span>
+                      ) : (
+                        <select
+                          data-testid={`group-slow-mode-${g.group_id}`}
+                          aria-label={`${g.name} 慢速发言间隔`}
+                          value={curSlowSec}
+                          disabled={Boolean(busyGroupId)}
+                          onChange={(e) => void changeSlowMode(g, Number(e.target.value))}
+                          className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition focus:outline-none focus:border-sky-500 ${
+                            curSlowSec > 0
+                              ? 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                          } ${busyGroupId ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                        >
+                          {SLOW_MODE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value} className="bg-slate-950 text-slate-200">
+                              {isSlowBusy && opt.value === curSlowSec ? '保存中…' : opt.label}
+                            </option>
+                          ))}
+                          {hasCustomSlowSec && (
+                            <option value={curSlowSec} className="bg-slate-950 text-slate-200">
+                              {curSlowSec}秒（自定义）
+                            </option>
+                          )}
+                        </select>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
                       <span className="inline-flex items-center gap-1">
                         <Users className="w-3.5 h-3.5 text-slate-500" />
                         {g.member_count ?? g.member_uids?.length ?? 0}
                       </span>
                     </td>
-                    <td className="px-4 py-3 font-mono text-xs text-emerald-400">{g.invite_slug || '-'}</td>
-                    <td className="px-4 py-3">
+                    <td className="px-4 py-3 font-mono text-xs text-emerald-400 whitespace-nowrap">{g.invite_slug || '-'}</td>
+                    <td className="px-4 py-3 whitespace-nowrap">
                       <span className={`text-xs ${g.is_muted_all ? 'text-amber-400 font-semibold' : 'text-slate-500'}`}>
                         {g.is_muted_all ? '已禁言' : '正常发言'}
                       </span>
@@ -487,7 +621,7 @@ export default function GroupsPage({ client }: { client: AdminApiClient }) {
               })}
               {filteredGroups.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500 text-sm">
+                  <td colSpan={9} className="px-4 py-8 text-center text-slate-500 text-sm">
                     {groups.length === 0 ? '暂无群组或频道' : '没有符合当前筛选条件的群组或频道'}
                   </td>
                 </tr>

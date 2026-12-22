@@ -8,6 +8,7 @@ import type { ThemeKey, TimeFormat } from '../../../types';
 import type { IRadioOption } from '../../ui/RadioGroup';
 import { SettingsScreens } from '../../../types';
 
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import { selectSharedSettings } from '../../../global/selectors/sharedState';
 import { IS_IOS } from '../../../util/browser/windowEnvironment';
 import { getSystemTheme } from '../../../util/systemTheme';
@@ -51,6 +52,8 @@ const SettingsGeneral = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowChatThemes = fdbFlags.isAllowed('allow_chat_themes');
 
   const timeFormatOptions: IRadioOption[] = [{
     label: lang('SettingsTimeFormat12'),
@@ -125,7 +128,7 @@ const SettingsGeneral = ({
 
       <IslandTitle dir={lang.isRtl ? 'rtl' : undefined}>{lang('ColorTheme')}</IslandTitle>
       <Island>
-        <ChatThemesPicker />
+        {allowChatThemes && <ChatThemesPicker />}
         <RadioGroup
           name="theme"
           options={appearanceThemeOptions}

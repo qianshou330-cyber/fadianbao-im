@@ -5,6 +5,7 @@ import type { ApiStarsAmount, ApiTonAmount } from '../../../api/types';
 import { SettingsScreens } from '../../../types';
 
 import { fdbClient } from '../../../api/fadianbao/client';
+import { useFdbFeatureFlags } from '../../../api/fadianbao/featureFlags';
 import {
   FAQ_URL, MIN_SHOWN_WALLET_NANOS, PRIVACY_URL, TON_CURRENCY_CODE,
 } from '../../../config';
@@ -75,6 +76,8 @@ const SettingsMain = ({
   } = getActions();
 
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const allowChatFolders = fdbFlags.isAllowed('allow_chat_folders');
 
   const { isMobile } = useAppLayout();
   const isMobileDevice = isMobile && (IS_IOS || IS_ANDROID);
@@ -202,14 +205,16 @@ const SettingsMain = ({
             testId="settings-data"
           />
 
-          <Row
-            before={<RowIcon name="folder-filled" color="blue" />}
-            title={lang('Filters')}
-            subtitle={lang('SettingsFoldersDesc')}
-            dividerInset={RowDividerInset.IconCompact}
-            onClick={() => openSettingsScreen({ screen: SettingsScreens.Folders })}
-            testId="settings-folders"
-          />
+          {allowChatFolders && (
+            <Row
+              before={<RowIcon name="folder-filled" color="blue" />}
+              title={lang('Filters')}
+              subtitle={lang('SettingsFoldersDesc')}
+              dividerInset={RowDividerInset.IconCompact}
+              onClick={() => openSettingsScreen({ screen: SettingsScreens.Folders })}
+              testId="settings-folders"
+            />
+          )}
 
           <Row
             before={<RowIcon name="animations-filled" color="purple" />}

@@ -73,7 +73,14 @@ const ReactionAnimatedEmoji = ({
   const isCustom = reaction.type === 'custom';
 
   const availableReaction = useMemo(() => (
-    availableReactions?.find((r) => isSameReaction(r.reaction, reaction))
+    availableReactions?.find((r) => (
+      isSameReaction(r.reaction, reaction)
+      || (
+        reaction.type === 'emoji'
+        && r.reaction.type === 'emoji'
+        && r.reaction.emoticon.replace(/\uFE0F/g, '') === reaction.emoticon.replace(/\uFE0F/g, '')
+      )
+    ))
   ), [availableReactions, reaction]);
   const centerIconId = availableReaction?.centerIcon?.id;
 
@@ -83,8 +90,10 @@ const ReactionAnimatedEmoji = ({
     if (!isCustom) return availableReaction?.aroundAnimation?.id;
 
     if (!customEmoji) return undefined;
-    const assignedId = availableReactions?.find((available) => available.reaction.emoticon === customEmoji.emoji)
-      ?.aroundAnimation?.id;
+    const normEmoji = customEmoji.emoji?.replace(/\uFE0F/g, '');
+    const assignedId = availableReactions?.find(
+      (available) => available.reaction.emoticon.replace(/\uFE0F/g, '') === normEmoji,
+    )?.aroundAnimation?.id;
     return assignedId;
   }, [availableReaction, availableReactions, customEmoji, isCustom]);
 

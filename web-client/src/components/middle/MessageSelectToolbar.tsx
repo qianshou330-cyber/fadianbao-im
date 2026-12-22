@@ -6,6 +6,7 @@ import type { TabState } from '../../global/types';
 import type { MessageListType } from '../../types';
 import type { IconName } from '../../types/icons';
 
+import { useFdbFeatureFlags } from '../../api/fadianbao/featureFlags';
 import {
   selectCanDeleteSelectedMessages,
   selectCanDownloadSelectedMessages,
@@ -85,6 +86,18 @@ const MessageSelectToolbar = ({
     setSharedSettingOption,
   } = getActions();
   const lang = useLang();
+  const fdbFlags = useFdbFeatureFlags();
+  const isGlobalProtected = fdbFlags.isAllowed('global_protect_content');
+  const effectiveCanDeleteMessages = Boolean(canDeleteMessages && fdbFlags.isAllowed('allow_message_recall'));
+  const effectiveCanReportMessages = Boolean(canReportMessages && fdbFlags.isAllowed('allow_user_reports'));
+  const effectiveCanDownloadMessages = Boolean(
+    canDownloadMessages && !isGlobalProtected && fdbFlags.isAllowed('allow_media_download'),
+  );
+  const effectiveCanForwardMessages = Boolean(
+    canForwardMessages && !isGlobalProtected && fdbFlags.isAllowed('allow_forward_messages'),
+  );
+  const effectiveHasProtectedMessage = Boolean(hasProtectedMessage || isGlobalProtected);
+
   const closeLabel = useKeyboardShortcutHint(lang('Close'), 'closeOrGoBack');
   const deleteLabel = useKeyboardShortcutHint(lang('EditAdminGroupDeleteMessages'), 'deleteSelectedMessages');
   const copyLabel = useKeyboardShortcutHint(lang('ContextCopySelectedItems'), 'copySelectedMessages');
@@ -99,7 +112,7 @@ const MessageSelectToolbar = ({
   });
 
   const handleDelete = useLastCallback(() => {
-    if (!selectedMessageIds || !chat) return;
+    if (!selectedMessageIds || !chat || !effectiveCanDeleteMessages) return;
     openDeleteMessageModal({
       chatId: chat.id,
       messageIds: selectedMessageIds,
@@ -110,14 +123,14 @@ const MessageSelectToolbar = ({
   useEffect(() => {
     return isActive && !isAnyModalOpen
       ? captureKeyboardListeners({
-        onBackspace: !reportContext && canDeleteMessages ? handleDelete : undefined,
-        onDelete: !reportContext && canDeleteMessages ? handleDelete : undefined,
+        onBackspace: !reportContext && effectiveCanDeleteMessages ? handleDelete : undefined,
+        onDelete: !reportContext && effectiveCanDeleteMessages ? handleDelete : undefined,
         onEsc: handleExitMessageSelectMode,
       })
       : undefined;
   }, [
     isActive, handleDelete, handleExitMessageSelectMode, isAnyModalOpen,
-    canDeleteMessages, reportContext,
+    effectiveCanDeleteMessages, reportContext,
   ]);
 
   const handleCopy = useLastCallback(() => {
@@ -126,11 +139,13 @@ const MessageSelectToolbar = ({
   });
 
   const handleDownload = useLastCallback(() => {
+    if (!effectiveCanDownloadMessages) return;
     downloadSelectedMessages();
     exitMessageSelectMode();
   });
 
   const handleMessageDownload = useLastCallback(() => {
+    if (!effectiveCanDownloadMessages) return;
     if (shouldWarnAboutFiles && hasIpRevealingMedia) {
       openFileIpDialog();
       return;
@@ -154,11 +169,11 @@ const MessageSelectToolbar = ({
 
   const rendering = useFrozenProps({
     selectedMessagesCount,
-    canDeleteMessages,
-    canReportMessages,
-    canDownloadMessages,
-    canForwardMessages,
-    hasProtectedMessage,
+    canDeleteMessages: effectiveCanDeleteMessages,
+    canReportMessages: effectiveCanReportMessages,
+    canDownloadMessages: effectiveCanDownloadMessages,
+    canForwardMessages: effectiveCanForwardMessages,
+    hasProtectedMessage: effectiveHasProtectedMessage,
     messageListType,
     reportContext,
   }, !isActive);
@@ -168,7 +183,7 @@ const MessageSelectToolbar = ({
     : lang('ReportChatMessagesRequired');
 
   const openMessageReport = useLastCallback(() => {
-    if (!selectedMessageIds || !chat) return;
+    if (!selectedMessageIds || !chat || !effectiveCanReportMessages) return;
     reportMessages({
       chatId: chat.id,
       messageIds: selectedMessageIds,
@@ -177,7 +192,7 @@ const MessageSelectToolbar = ({
   });
 
   const submitMessageReport = useLastCallback(() => {
-    if (!selectedMessageIds?.length || !chat || !reportContext) return;
+    if (!selectedMessageIds?.length || !chat || !reportContext || !fdbFlags.isAllowed('allow_user_reports')) return;
     reportMessages({
       chatId: chat.id,
       messageIds: selectedMessageIds,

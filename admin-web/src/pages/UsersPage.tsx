@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { AdminApiClient, AdminGroup, AdminUser, BatchCreatedAccount, copyTextToClipboard, isValidFdbUsername } from '../api';
 import UserCRMWorkbench from './UserCRM';
+import { FEATURE_FLAG_COUNT } from './FeatureFlagsPage';
 
 interface Props {
   client: AdminApiClient;
@@ -504,7 +505,7 @@ export default function UsersPage({ client, currentUserRole, currentUserUid, aut
                       <UserPlus className="w-3.5 h-3.5" />
                       普通成员账号
                     </div>
-                    <div className="text-[11px] opacity-80 mt-0.5">受后台 48 项功能开关管控</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">受后台 {FEATURE_FLAG_COUNT} 项功能开关管控</div>
                   </button>
                   {isSuperAdmin && (
                     <button

@@ -27,6 +27,10 @@ type OwnProps = {
   observeIntersection?: ObserveFn;
 };
 
+function normalizeEmoji(emoticon?: string): string {
+  return emoticon ? emoticon.replace(/\uFE0F/g, '') : '';
+}
+
 const ReactionStaticEmoji: FC<OwnProps> = ({
   reaction,
   availableReactions,
@@ -36,7 +40,14 @@ const ReactionStaticEmoji: FC<OwnProps> = ({
   observeIntersection,
 }) => {
   const availableReaction = useMemo(() => (
-    availableReactions?.find((available) => isSameReaction(available.reaction, reaction))
+    availableReactions?.find((available) => (
+      isSameReaction(available.reaction, reaction)
+      || (
+        reaction.type === 'emoji'
+        && available.reaction.type === 'emoji'
+        && normalizeEmoji(available.reaction.emoticon) === normalizeEmoji(reaction.emoticon)
+      )
+    ))
   ), [availableReactions, reaction]);
   const staticIcon = availableReaction?.staticIcon;
   const staticIconId = staticIcon?.id;
@@ -52,8 +63,9 @@ const ReactionStaticEmoji: FC<OwnProps> = ({
     hasMediaData: Boolean(mediaData),
   });
 
-  const shouldApplySizeFix = reaction.type === 'emoji' && reaction.emoticon === '🦄';
-  const shouldReplaceWithHeartIcon = withIconHeart && reaction.type === 'emoji' && reaction.emoticon === '❤';
+  const normalizedEmoticon = reaction.type === 'emoji' ? normalizeEmoji(reaction.emoticon) : '';
+  const shouldApplySizeFix = reaction.type === 'emoji' && normalizedEmoticon === '🦄';
+  const shouldReplaceWithHeartIcon = withIconHeart && reaction.type === 'emoji' && normalizedEmoticon === '❤';
 
   if (reaction.type === 'custom') {
     return (
@@ -72,23 +84,42 @@ const ReactionStaticEmoji: FC<OwnProps> = ({
     );
   }
 
+  const hasResolvedImage = Boolean(mediaData || thumbDataUri);
+
+  if (reaction.type === 'emoji' && !hasResolvedImage) {
+    const emojiFontSize = size ? `${Math.max(12, Math.round(size * 0.85))}px` : '0.92em';
+    return (
+      <span
+        className={buildClassName('ReactionStaticEmoji', 'emoji-fallback', className)}
+        style={size
+          ? `width: ${size}px; height: ${size}px; font-size: ${emojiFontSize};`
+          : `font-size: ${emojiFontSize};`}
+        aria-label={availableReaction?.title || reaction.emoticon}
+      >
+        {reaction.emoticon}
+      </span>
+    );
+  }
+
   return (
     <div
       className={buildClassName('ReactionStaticEmoji', className)}
       style={size ? `width: ${size}px; height: ${size}px` : undefined}
     >
-      <img
-        ref={thumbRef}
-        className="thumb"
-        src={thumbDataUri}
-        alt=""
-        draggable={false}
-      />
+      {thumbDataUri && (
+        <img
+          ref={thumbRef}
+          className="thumb"
+          src={thumbDataUri}
+          alt=""
+          draggable={false}
+        />
+      )}
       <img
         ref={mediaRef}
         className={buildClassName('media', shouldApplySizeFix && 'with-unicorn-fix')}
         src={mediaData || blankUrl}
-        alt={availableReaction?.title}
+        alt={availableReaction?.title || (reaction.type === 'emoji' ? reaction.emoticon : '')}
         draggable={false}
       />
     </div>

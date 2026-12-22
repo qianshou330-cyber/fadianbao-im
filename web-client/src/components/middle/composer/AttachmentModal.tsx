@@ -221,9 +221,12 @@ const AttachmentModal = ({
 
   const fdbFlags = useFdbFeatureFlags();
   const allowOriginalImage = fdbFlags.isAllowed('allow_send_original_image');
-  const shouldSendCompressed = !allowOriginalImage || attachmentSettings.shouldCompress;
+  const hasPhotoAttachments = attachments.some(({ mimeType }) => SUPPORTED_PHOTO_CONTENT_TYPES.has(mimeType));
+  const forcePhotoCompressed = !allowOriginalImage && hasPhotoAttachments;
+  const shouldSendCompressed = forcePhotoCompressed || !allowOriginalImage || attachmentSettings.shouldCompress;
   const isSendingCompressed = Boolean(
-    (shouldSendCompressed || shouldForceCompression || isInAlbum || hasGifFromPicker) && !shouldForceAsFile,
+    forcePhotoCompressed
+      || ((shouldSendCompressed || shouldForceCompression || isInAlbum || hasGifFromPicker) && !shouldForceAsFile),
   );
   const [canEncodeVideo, setCanEncodeVideo] = useState<boolean | undefined>();
   const hasVideoAttachments = attachments.some(({ mimeType }) => SUPPORTED_VIDEO_CONTENT_TYPES.has(mimeType));
